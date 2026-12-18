@@ -586,4 +586,66 @@ mod tests {
 
         tg_server.abort();
     }
+
+    #[test]
+    fn block3_notify_security_and_dedup_regressions() {
+        // 1) SmtpConfig rejects unknown fields (deny_unknown_fields, #35).
+        let bad_smtp = r#"{"host":"smtp.example.com","port":587,"username":"u","from":"a@example.com","to":["b@example.com"],"tls":"implicit_tls"}"#;
+        assert!(serde_json::from_str::<SmtpConfig>(bad_smtp).is_err());
+
+        // 2) Dedup preserves distinct IPv4 addresses & HTTP/SQL integer codes (#35).
+        let fp_ip1 = fingerprint_problems(&["Server 10.0.0.1 low disk".to_string()]);
+        let fp_ip2 = fingerprint_problems(&["Server 10.0.0.2 low disk".to_string()]);
+        assert_ne!(fp_ip1, fp_ip2);
+        let fp_401 = fingerprint_problems(&["Webhook returned HTTP 401".to_string()]);
+        let fp_503 = fingerprint_problems(&["Webhook returned HTTP 503".to_string()]);
+        assert_ne!(fp_401, fp_503);
+        let fp_sql1 = fingerprint_problems(&["DBCC Err 8939 table error".to_string()]);
+        let fp_sql2 = fingerprint_problems(&["DBCC Err 5001 table error".to_string()]);
+        assert_ne!(fp_sql1, fp_sql2);
+
+        // 3) RFC 2765 (::ffff:0:127.0.0.1) & 6to4 (2002:7f00:0001::) IPv6 SSRF blocked (#35).
+        assert!(validate_notification_url("http://[::ffff:0:127.0.0.1]/hook", false).is_err());
+        assert!(validate_notification_url("http://[2002:7f00:1::]/hook", false).is_err());
+        assert!(
+            validate_notification_url("http://[2002:a9fe:a9fe::]/latest/meta-data", true).is_err()
+        );
+
+        // 4) UTF-16 truncation respects surrogate pairs (non-BMP emoji = 2 UTF-16 units, #35).
+        let emoji_msg = "🔥".repeat(2500);
+        let truncated = channels::truncate_utf16_units(&emoji_msg, 3900, "\n… [truncated]");
+        let units: usize = truncated.chars().map(char::len_utf16).sum();
+        assert!(units <= 3900 + "\n… [truncated]".encode_utf16().count());
+        assert!(truncated.ends_with("\n… [truncated]"));
+        assert_eq!(channels::truncate_utf16_units("short", 100, "..."), "short");
+    }
+
+    #[tokio::test]
+    async fn dead_man_switch_returns_http_status_error_on_non_2xx() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let notifier = Notifier::new(NotifyConfig {
+            dead_man_switch_url: Some(format!("http://{addr}/ping")),
+            allow_insecure_local_urls: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = notifier
+            .ping_dead_man_switch(db2worm_core::OperationId::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NotifyError::HttpStatus { status: 503, .. }));
+        srv.await.unwrap();
+    }
 }

@@ -346,6 +346,39 @@ mod tests {
             check_available_space(std::path::Path::new("nonexistent_rel_staging_probe_xyz"), 0)
                 .is_ok()
         );
+        // u128 overflow clamping keeps Full staging requirement >= db_data_bytes (#34).
+        let huge_cfg = DiskGuardConfig {
+            staging_multiplier_percent: 120,
+            full_reserve_bytes: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            required_staging_bytes(u64::MAX - 10, BackupKind::Full, &huge_cfg),
+            u64::MAX
+        );
+        // Manifest rejects `+100` LSN and `first_lsn > last_lsn` (#34).
+        let mut plus_m = valid_manifest();
+        plus_m.mssql_lsn = Some(MsSqlLsnMetadata {
+            first_lsn: "+100".to_string(),
+            last_lsn: "200".to_string(),
+            checkpoint_lsn: "100".to_string(),
+            database_backup_lsn: "100".to_string(),
+            backup_set_guid: "g".to_string(),
+            recovery_fork_id: "f".to_string(),
+            ..Default::default()
+        });
+        assert!(plus_m.validate().is_err());
+        let mut inv_lsn = valid_manifest();
+        inv_lsn.mssql_lsn = Some(MsSqlLsnMetadata {
+            first_lsn: "300".to_string(),
+            last_lsn: "200".to_string(),
+            checkpoint_lsn: "200".to_string(),
+            database_backup_lsn: "100".to_string(),
+            backup_set_guid: "g".to_string(),
+            recovery_fork_id: "f".to_string(),
+            ..Default::default()
+        });
+        assert!(inv_lsn.validate().is_err());
         assert!(sha256_file(dir.path()).is_err());
 
         let sample = dir.path().join("hash_cancel.bin");

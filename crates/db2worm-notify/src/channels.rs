@@ -5,6 +5,7 @@ use std::time::Duration;
 use db2worm_core::{OperationId, SecretString};
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -26,6 +27,7 @@ pub enum SmtpTlsMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
@@ -171,6 +173,24 @@ fn extract_embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
             segs[7] as u8,
         ));
     }
+    // Deprecated RFC 2765 IPv4-translated IPv6 (`::ffff:0:a.b.c.d`, #35).
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    // 6to4 prefix (`2002::/16`, embeds IPv4 in segments 1..=2, #35).
+    if segs[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        ));
+    }
     // Well-known NAT64 prefix (`64:ff9b::/96`) and local-use NAT64 (`64:ff9b:1::/48`, RFC 8215).
     let is_nat64_wk = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
     let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
@@ -270,8 +290,9 @@ pub fn validate_notification_url(
     Ok(url)
 }
 
-/// Fail-closed DNS resolution & SSRF validation used both for pinned HTTP connects (zero DNS-rebinding TOCTOU)
-/// and SMTP target host verification (#92, #118).
+/// Fail-closed DNS resolution & SSRF validation returning validated `SocketAddr`s pinned directly
+/// for both HTTP (`SsrfValidatingResolver`) and SMTP (`TlsParameters` + pinned IP) connects,
+/// closing DNS-rebinding TOCTOU (#19, #92, #118).
 async fn resolve_and_validate_host(
     host: &str,
     port: u16,
@@ -349,6 +370,8 @@ fn shared_http_client(allow_insecure_local: bool) -> Result<&'static reqwest::Cl
     let built = reqwest::Client::builder()
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
+        // Disable ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY so proxies cannot bypass SsrfValidatingResolver (#35).
+        .no_proxy()
         .dns_resolver(Arc::new(SsrfValidatingResolver {
             allow_insecure_local,
         }))
@@ -494,11 +517,35 @@ impl Notifier {
         let ok = resp.status().is_success();
         if ok {
             info!(operation_id = %op_id, host = %safe_host, "Dead-Man's-Switch heartbeat sent");
+            Ok(true)
         } else {
-            warn!(operation_id = %op_id, host = %safe_host, status = %resp.status(), "Dead-Man's-Switch returned non-2xx");
+            let status = resp.status().as_u16();
+            warn!(operation_id = %op_id, host = %safe_host, status, "Dead-Man's-Switch returned non-2xx");
+            Err(NotifyError::HttpStatus {
+                host: safe_host,
+                status,
+            })
         }
-        Ok(ok)
     }
+}
+
+pub(crate) fn truncate_utf16_units(raw: &str, max_units: usize, suffix: &str) -> String {
+    let total_units: usize = raw.chars().map(char::len_utf16).sum();
+    if total_units <= max_units {
+        return raw.to_string();
+    }
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in raw.chars() {
+        let len = ch.len_utf16();
+        if used + len > max_units {
+            break;
+        }
+        out.push(ch);
+        used += len;
+    }
+    out.push_str(suffix);
+    out
 }
 
 pub fn resolve_smtp_tls_mode(mode: SmtpTlsMode, port: u16) -> SmtpTlsMode {
@@ -528,10 +575,20 @@ async fn send_smtp(
         ));
         return (0, errors);
     }
-    if let Err(err) = resolve_and_validate_host(&cfg.host, cfg.port, allow_insecure_local).await {
-        errors.push(NotifyError::Smtp(format!("SMTP host rejected: {err}")));
-        return (0, errors);
-    }
+    let resolved_addrs =
+        match resolve_and_validate_host(&cfg.host, cfg.port, allow_insecure_local).await {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                errors.push(NotifyError::Smtp(format!("SMTP host rejected: {err}")));
+                return (0, errors);
+            }
+        };
+    let tls_domain = cfg
+        .host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_string();
 
     let effective_mode = resolve_smtp_tls_mode(cfg.tls_mode, cfg.port);
     let username = cfg.username.trim();
@@ -543,33 +600,47 @@ async fn send_smtp(
         return (0, errors);
     }
 
-    let builder_res = match effective_mode {
-        SmtpTlsMode::ImplicitTls => AsyncSmtpTransport::<Tokio1Executor>::relay(cfg.host.trim()),
-        SmtpTlsMode::StartTls | SmtpTlsMode::Auto => {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(cfg.host.trim())
-        }
-        SmtpTlsMode::None => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
-            cfg.host.trim(),
-        )),
+    // Build transports pinned strictly to each validated IP (zero second DNS lookup / rebinding
+    // TOCTOU) while preserving TLS SNI/certificate hostname verification and multi-address fallback (#19).
+    let tls_cfg = match effective_mode {
+        SmtpTlsMode::ImplicitTls => match TlsParameters::new(tls_domain) {
+            Ok(p) => Tls::Wrapper(p),
+            Err(e) => {
+                errors.push(NotifyError::Smtp(format!("SMTP TLS init failed: {e}")));
+                return (0, errors);
+            }
+        },
+        SmtpTlsMode::StartTls | SmtpTlsMode::Auto => match TlsParameters::new(tls_domain) {
+            Ok(p) => Tls::Required(p),
+            Err(e) => {
+                errors.push(NotifyError::Smtp(format!("SMTP TLS init failed: {e}")));
+                return (0, errors);
+            }
+        },
+        SmtpTlsMode::None => Tls::None,
     };
-    let mut builder = match builder_res {
-        Ok(b) => b
-            .port(cfg.port)
-            .timeout(Some(Duration::from_secs(HTTP_TIMEOUT_SECS))),
-        Err(e) => {
-            errors.push(NotifyError::Smtp(e.to_string()));
-            return (0, errors);
-        }
-    };
-
-    if has_auth && let Some(pw) = &cfg.password {
-        builder = builder.credentials(Credentials::new(
+    let creds = if has_auth && let Some(pw) = &cfg.password {
+        Some(Credentials::new(
             username.to_string(),
             pw.expose().to_string(),
-        ));
-    }
-
-    let mailer = builder.build();
+        ))
+    } else {
+        None
+    };
+    let mailers: Vec<AsyncSmtpTransport<Tokio1Executor>> = resolved_addrs
+        .into_iter()
+        .map(|addr| {
+            let mut builder =
+                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(addr.ip().to_string())
+                    .port(addr.port())
+                    .tls(tls_cfg.clone())
+                    .timeout(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)));
+            if let Some(ref c) = creds {
+                builder = builder.credentials(c.clone());
+            }
+            builder.build()
+        })
+        .collect();
     let from_mbox: lettre::message::Mailbox = match cfg.from.trim().parse() {
         Ok(m) => m,
         Err(e) => {
@@ -603,9 +674,22 @@ async fn send_smtp(
             }
         };
 
-        match mailer.send(email).await {
-            Ok(_) => sent += 1,
-            Err(e) => errors.push(NotifyError::Smtp(format!("recipient '{recipient}': {e}"))),
+        let mut delivered = false;
+        let mut last_err: Option<String> = None;
+        for mailer in &mailers {
+            match mailer.send(email.clone()).await {
+                Ok(_) => {
+                    sent += 1;
+                    delivered = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                }
+            }
+        }
+        if !delivered && let Some(e) = last_err {
+            errors.push(NotifyError::Smtp(format!("recipient '{recipient}': {e}")));
         }
     }
     (sent, errors)
@@ -685,18 +769,14 @@ async fn send_telegram(
         Err(err) => return (0, vec![NotifyError::Telegram(err.to_string())]),
     };
 
-    const TELEGRAM_MAX_TEXT_CHARS: usize = 3900;
+    // Telegram measures message length in UTF-16 code units (max 4,096; cap at 3,900 leaving
+    // headroom for the truncation suffix even with non-BMP emoji, #35).
+    const TELEGRAM_MAX_TEXT_UTF16: usize = 3900;
     let raw_text = format!(
         "[DB2WORM {}] {}\n{}\n\nop={}",
         msg.severity, msg.title, msg.body, msg.operation_id
     );
-    let text = if raw_text.chars().count() > TELEGRAM_MAX_TEXT_CHARS {
-        let mut truncated: String = raw_text.chars().take(TELEGRAM_MAX_TEXT_CHARS).collect();
-        truncated.push_str("\n… [truncated]");
-        truncated
-    } else {
-        raw_text
-    };
+    let text = truncate_utf16_units(&raw_text, TELEGRAM_MAX_TEXT_UTF16, "\n… [truncated]");
     let payload = serde_json::json!({
         "chat_id": chat_id,
         "text": text,

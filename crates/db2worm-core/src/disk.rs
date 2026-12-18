@@ -55,7 +55,10 @@ pub fn required_staging_bytes(
 ) -> u64 {
     match backup_kind {
         BackupKind::Full => {
-            let scaled = db_data_bytes.saturating_mul(config.staging_multiplier_percent) / 100;
+            let scaled = (u128::from(db_data_bytes)
+                .saturating_mul(u128::from(config.staging_multiplier_percent))
+                / 100)
+                .min(u128::from(u64::MAX)) as u64;
             scaled.saturating_add(config.full_reserve_bytes)
         }
         BackupKind::Diff => {
@@ -78,7 +81,8 @@ pub fn check_available_space(
         .list()
         .iter()
         .filter(|disk| path_is_on_mount(&canonical, disk.mount_point()))
-        .max_by_key(|disk| disk.mount_point().as_os_str().len());
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .or_else(|| find_mapped_windows_drive_disk(&disks, target_path, &canonical));
 
     let Some(disk) = best_match else {
         return Err(CoreError::DiskVolumeNotFound(
@@ -156,6 +160,48 @@ pub(crate) fn path_is_on_mount(canonical_path: &Path, mount_point: &Path) -> boo
         // Component-boundary check ensures `/var2/staging` never matches mount `/var` (#50).
         Path::new(&norm_path).starts_with(Path::new(&norm_mount))
     }
+}
+
+#[cfg(windows)]
+fn find_mapped_windows_drive_disk<'a>(
+    disks: &'a Disks,
+    target_path: &Path,
+    canonical: &Path,
+) -> Option<&'a sysinfo::Disk> {
+    // Only match a logical drive letter (`Z:\...`) when the drive root ITSELF maps to the same UNC
+    // share as `canonical` — never let a local symlink (e.g. `C:\link -> \\server\share`) match `C:\` (#34).
+    let logical = std::path::absolute(target_path).ok()?;
+    let mut comps = logical.components();
+    let prefix = match comps.next()? {
+        std::path::Component::Prefix(p) => p,
+        _ => return None,
+    };
+    let drive_letter = match prefix.kind() {
+        std::path::Prefix::Disk(ch) | std::path::Prefix::VerbatimDisk(ch) => ch as char,
+        _ => return None,
+    };
+    let drive_root = PathBuf::from(format!("{drive_letter}:\\"));
+    let root_canonical = std::fs::canonicalize(&drive_root).ok()?;
+    let root_norm = normalize_mount_string(&root_canonical.to_string_lossy()).to_ascii_lowercase();
+    let canon_norm = normalize_mount_string(&canonical.to_string_lossy()).to_ascii_lowercase();
+    let is_unc_mapped = root_norm.starts_with(r"\\") && canon_norm.starts_with(&root_norm);
+    if !is_unc_mapped {
+        return None;
+    }
+    disks
+        .list()
+        .iter()
+        .filter(|disk| path_is_on_mount(&drive_root, disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+}
+
+#[cfg(not(windows))]
+fn find_mapped_windows_drive_disk<'a>(
+    _disks: &'a Disks,
+    _target_path: &Path,
+    _canonical: &Path,
+) -> Option<&'a sysinfo::Disk> {
+    None
 }
 
 pub(crate) fn normalize_mount_string(raw: &str) -> String {

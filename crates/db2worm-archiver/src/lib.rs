@@ -3,12 +3,20 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use db2worm_core::{CoreError, SecretString, sha256_file, validate_single_filename};
+use db2worm_core::{
+    CoreError, OperationId, SecretString, atomic_replace_file, sha256_file,
+    validate_single_filename,
+};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tracing::{debug, info};
 use zeroize::Zeroizing;
+
+/// Upper bound on captured `7z` stdout (16 MiB) to prevent OOM on rogue/corrupt `-slt` listings (#34).
+const MAX_SEVEN_ZIP_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on captured `7z` stderr (1 MiB).
+const MAX_SEVEN_ZIP_STDERR_BYTES: usize = 1024 * 1024;
 
 /// Balanced LZMA2 compression level: strong size reduction without saturating server RAM/CPU.
 pub const DEFAULT_COMPRESSION_LEVEL: u8 = 3;
@@ -143,6 +151,12 @@ impl SevenZipConfig {
                 self.compression_level,
             ));
         }
+        if self.max_threads.is_some_and(|t| !(1..=16).contains(&t)) {
+            return Err(ArchiverError::UnsupportedConfig(format!(
+                "max_threads ({:?}) must be within 1..=16",
+                self.max_threads
+            )));
+        }
         if self.split_volume_mb.is_some() {
             return Err(ArchiverError::UnsupportedConfig(
                 "Multi-volume split archives (split_volume_mb) are disabled until multi-volume WORM manifests exist; SMB3 streaming and S3 Multipart already support arbitrarily large single archives (#90)."
@@ -199,6 +213,67 @@ pub fn validate_extra_7z_switch(raw: &str) -> Result<(), ArchiverError> {
         return Err(ArchiverError::UnsupportedConfig(format!(
             "7-Zip thread switch '{raw}' must be 'off' or a bounded thread count 1..=16 (avoid unbounded CPU/RAM saturation)"
         )));
+    }
+    if *matched_prefix == "-m0=" {
+        validate_7z_method_params(raw, val)?;
+    }
+    Ok(())
+}
+
+/// Validates inline `:`-separated parameters inside `-m0=` / `-m1=` / `-m2=` switches so RAM/CPU
+/// caps cannot be bypassed via `-m0=lzma2:d=1g`, `-m0=lzma2:d1024m`, `-m0=ppmd:mem=2g`, or `mt=32` (#18).
+pub fn validate_7z_method_params(raw: &str, val: &str) -> Result<(), ArchiverError> {
+    let mut parts = val.split(':');
+    let codec = parts.next().unwrap_or_default();
+    if codec.is_empty() {
+        return Err(ArchiverError::UnsupportedConfig(format!(
+            "7-Zip method switch '{raw}' is missing a codec name"
+        )));
+    }
+    for param in parts {
+        let lower = param.to_ascii_lowercase();
+        if let Some(size) = lower.strip_prefix("d=") {
+            if !is_bounded_7z_dict_size(size) {
+                return Err(ArchiverError::UnsupportedConfig(format!(
+                    "7-Zip inline dictionary '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
+                )));
+            }
+        } else if let Some(size) = lower.strip_prefix('d')
+            && size.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            if !is_bounded_7z_dict_size(size) {
+                return Err(ArchiverError::UnsupportedConfig(format!(
+                    "7-Zip inline dictionary '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
+                )));
+            }
+        } else if let Some(size) = lower.strip_prefix("mem=") {
+            if !is_bounded_7z_dict_size(size) {
+                return Err(ArchiverError::UnsupportedConfig(format!(
+                    "7-Zip inline memory '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
+                )));
+            }
+        } else if let Some(size) = lower.strip_prefix("mem")
+            && size.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            if !is_bounded_7z_dict_size(size) {
+                return Err(ArchiverError::UnsupportedConfig(format!(
+                    "7-Zip inline memory '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
+                )));
+            }
+        } else if let Some(spec) = lower.strip_prefix("mt=") {
+            if !is_bounded_7z_thread_spec(spec) {
+                return Err(ArchiverError::UnsupportedConfig(format!(
+                    "7-Zip inline thread spec '{param}' in '{raw}' must be 'off' or 1..=16"
+                )));
+            }
+        } else if let Some(spec) = lower.strip_prefix("mt")
+            && (spec.as_bytes().first().is_some_and(u8::is_ascii_digit) || spec == "on")
+            && !is_bounded_7z_thread_spec(spec)
+        {
+            return Err(ArchiverError::UnsupportedConfig(format!(
+                "7-Zip inline thread spec '{param}' in '{raw}' must be 'off' or 1..=16"
+            )));
+        }
     }
     Ok(())
 }
@@ -395,9 +470,14 @@ impl SevenZipArchiver {
             original_size_bytes = original_size_bytes.saturating_add(em.len());
         }
 
-        if tokio::fs::try_exists(output_archive).await? {
-            tokio::fs::remove_file(output_archive).await?;
-        }
+        // Write to a short, unique sibling temp archive so long output stems near the 255-byte
+        // component limit never fail and failed runs never delete an existing live archive (#34).
+        let ext = match self.config.format {
+            ArchiveFormatKind::SevenZip => "7z",
+            ArchiveFormatKind::Zip => "zip",
+        };
+        let tmp_archive = build_temp_archive_path(output_archive, ext);
+        let _ = tokio::fs::remove_file(&tmp_archive).await;
 
         let mut cmd = self.build_base_command();
         let format_flag = match self.config.format {
@@ -442,7 +522,7 @@ impl SevenZipArchiver {
             cmd.arg("-p");
         }
 
-        cmd.arg("--").arg(output_archive).arg(input_file);
+        cmd.arg("--").arg(&tmp_archive).arg(input_file);
         for extra in extra_files {
             cmd.arg(extra);
         }
@@ -459,19 +539,19 @@ impl SevenZipArchiver {
         let output = match self.run_command_with_stdin(cmd, valid_password, true).await {
             Ok(out) => out,
             Err(err) => {
-                let _ = tokio::fs::remove_file(output_archive).await;
+                let _ = tokio::fs::remove_file(&tmp_archive).await;
                 return Err(err);
             }
         };
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(output_archive).await;
+            let _ = tokio::fs::remove_file(&tmp_archive).await;
             return Err(ArchiverError::CommandFailed {
                 code: output.status.code(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
 
-        if !tokio::fs::try_exists(output_archive).await? {
+        if !tokio::fs::try_exists(&tmp_archive).await? {
             return Err(ArchiverError::CommandFailed {
                 code: output.status.code(),
                 stderr: format!(
@@ -480,6 +560,7 @@ impl SevenZipArchiver {
                 ),
             });
         }
+        atomic_replace_file(&tmp_archive, output_archive)?;
         let primary_path = output_archive.to_path_buf();
         if let Err(err) = self
             .test_archive_verified(&primary_path, valid_password)
@@ -653,14 +734,11 @@ impl SevenZipArchiver {
             }
         }
 
-        // Move verified regular files from private staging subdir into destination_dir.
+        // Move verified regular files from private staging subdir into destination_dir atomically (#34).
         for member in &members {
             let src = tmp_stage.join(&member.path);
             let dest = destination_dir.join(&member.path);
-            if tokio::fs::try_exists(&dest).await? {
-                tokio::fs::remove_file(&dest).await?;
-            }
-            tokio::fs::rename(&src, &dest).await?;
+            atomic_replace_file(&src, &dest)?;
         }
 
         Ok(members)
@@ -748,7 +826,20 @@ impl SevenZipArchiver {
                 // Close stdin immediately so 7-Zip never blocks waiting for interactive input.
                 drop(stdin);
             }
-            child.wait_with_output().await
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let read_stdout = read_stream_capped(stdout_pipe, MAX_SEVEN_ZIP_STDOUT_BYTES);
+            let read_stderr = read_stream_capped(stderr_pipe, MAX_SEVEN_ZIP_STDERR_BYTES);
+            let (status, stdout_res, stderr_res) =
+                tokio::join!(child.wait(), read_stdout, read_stderr);
+            let status = status?;
+            let stdout = stdout_res?;
+            let stderr = stderr_res?;
+            Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
         };
 
         tokio::time::timeout(self.config.command_timeout, fut)
@@ -756,6 +847,38 @@ impl SevenZipArchiver {
             .map_err(|_| ArchiverError::Timeout(timeout_secs))?
             .map_err(ArchiverError::ProcessIo)
     }
+}
+
+fn build_temp_archive_path(output_archive: &Path, ext: &str) -> PathBuf {
+    let parent = output_archive.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".db2worm_tmp_{}.{ext}", OperationId::new()))
+}
+
+/// Reads a subprocess output pipe up to `max_bytes`, failing with `InvalidData` instead of
+/// buffering unbounded metadata into RAM (#34).
+async fn read_stream_capped<R>(pipe: Option<R>, max_bytes: usize) -> Result<Vec<u8>, std::io::Error>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(mut reader) = pipe else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("7-Zip output exceeded {max_bytes}-byte safety cap"),
+            ));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
 }
 
 fn validate_optional_password(
@@ -791,18 +914,25 @@ pub fn parse_slt_members_strict(listing: &str) -> Result<Vec<ArchiveMemberInfo>,
     }
 
     let mut members = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
     let mut cur_path: Option<String> = None;
     let mut cur_size: Option<u64> = None;
     let mut cur_dir = false;
     let mut cur_symlink = false;
 
     let flush = |members: &mut Vec<ArchiveMemberInfo>,
+                 seen_paths: &mut std::collections::HashSet<String>,
                  path: &mut Option<String>,
                  size: &mut Option<u64>,
                  is_dir: &mut bool,
                  is_symlink: &mut bool|
      -> Result<(), ArchiverError> {
         if let Some(p) = path.take() {
+            if !seen_paths.insert(p.clone()) {
+                return Err(ArchiverError::UnsafeArchiveMember(format!(
+                    "duplicate archive member path '{p}' across -slt blocks"
+                )));
+            }
             let final_size = match (*is_dir, *is_symlink, size.take()) {
                 (_, _, Some(sz)) => sz,
                 (true, _, None) | (_, true, None) => 0,
@@ -831,6 +961,7 @@ pub fn parse_slt_members_strict(listing: &str) -> Result<Vec<ArchiveMemberInfo>,
         if line.is_empty() {
             flush(
                 &mut members,
+                &mut seen_paths,
                 &mut cur_path,
                 &mut cur_size,
                 &mut cur_dir,
@@ -909,20 +1040,28 @@ pub fn parse_slt_members_strict(listing: &str) -> Result<Vec<ArchiveMemberInfo>,
             }
             "Attributes" => {
                 let attr = val.trim();
-                if attr.starts_with('D') || attr.starts_with('d') {
-                    cur_dir = true;
-                }
-                // Windows reparse point (`L`) or Unix symlink mode (`l...` after space).
-                if attr.contains('L') || attr.split_whitespace().any(|tok| tok.starts_with('l')) {
-                    cur_symlink = true;
-                }
-                // Unix special files: FIFO (`p`), socket (`s`), block (`b`), char (`c`) device nodes.
-                if attr.split_whitespace().skip(1).any(|tok| {
-                    tok.len() == 10 && matches!(tok.as_bytes()[0], b'p' | b's' | b'b' | b'c')
-                }) {
-                    return Err(ArchiverError::UnsafeArchiveMember(format!(
-                        "Unix special file attributes '{attr}' are forbidden"
-                    )));
+                for tok in attr.split_whitespace() {
+                    // Unix permission string (10 chars, e.g. `drwxr-xr-x`, `prw-r--r--`, `lrwxrwxrwx`).
+                    if tok.len() == 10 {
+                        match tok.as_bytes()[0] {
+                            b'd' => cur_dir = true,
+                            b'l' => cur_symlink = true,
+                            b'p' | b's' | b'b' | b'c' => {
+                                return Err(ArchiverError::UnsafeArchiveMember(format!(
+                                    "Unix special file attributes '{attr}' are forbidden"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    } else if tok.chars().all(|c| c.is_ascii_uppercase()) {
+                        // Windows combined attribute tokens (e.g. `D`, `RD`, `HD`, `RL`, `HSA`).
+                        if tok.contains('D') {
+                            cur_dir = true;
+                        }
+                        if tok.contains('L') {
+                            cur_symlink = true;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -930,6 +1069,7 @@ pub fn parse_slt_members_strict(listing: &str) -> Result<Vec<ArchiveMemberInfo>,
     }
     flush(
         &mut members,
+        &mut seen_paths,
         &mut cur_path,
         &mut cur_size,
         &mut cur_dir,
@@ -1406,6 +1546,13 @@ Attributes = D
             .await
             .unwrap();
 
+        // Long backup filename stem near the 255-byte component limit produces a short temp name
+        // independent of stem length (never exceeding OS filename limits, #34).
+        let long_archive = dir.path().join(format!("{}.7z", "a".repeat(236)));
+        let short_tmp = build_temp_archive_path(&long_archive, "7z");
+        assert_eq!(short_tmp.parent(), long_archive.parent());
+        assert!(short_tmp.file_name().unwrap().len() <= 48);
+
         // Standard ZIP + AES-256 + extra switches roundtrip:
         // WinZip AES-256 only accepts ASCII passphrases, so non-ASCII fails clearly while ASCII roundtrips cleanly.
         let mut zip_cfg = archiver.config().clone();
@@ -1534,5 +1681,150 @@ Attributes = D
         assert!(validate_extra_7z_switch("-mmt=on").is_err());
         assert!(validate_extra_7z_switch("-mmt=0").is_err());
         assert!(validate_extra_7z_switch("-mmt=32").is_err());
+
+        // Inline `-m0=` parameter caps (#18)
+        assert!(validate_extra_7z_switch("-m0=lzma2").is_ok());
+        assert!(validate_extra_7z_switch("-m0=lzma2:d=64m:mt=4").is_ok());
+        assert!(validate_extra_7z_switch("-m0=lzma2:d64m:mt4").is_ok());
+        assert!(validate_extra_7z_switch("-m0=ppmd:mem=32m").is_ok());
+        assert!(validate_extra_7z_switch("-m0=ppmd:mem32m").is_ok());
+        assert!(validate_extra_7z_switch("-m0=lzma2:d=1g").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:d1024m").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma:d=27").is_err());
+        assert!(validate_extra_7z_switch("-m0=ppmd:mem=2g").is_err());
+        assert!(validate_extra_7z_switch("-m0=ppmd:mem2g").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mt=32").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mt=on").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mt32").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mton").is_err());
+        assert!(validate_extra_7z_switch("-m0=:d=16m").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mt=off").is_ok());
+
+        // `SevenZipConfig::validate()` enforces `max_threads` 1..=16 (#18).
+        let mut cfg = SevenZipConfig::discover().unwrap_or_else(|_| SevenZipConfig {
+            binary_path: PathBuf::from(file!()),
+            expected_sha256: None,
+            expected_dll_sha256: None,
+            format: ArchiveFormatKind::SevenZip,
+            compression_level: 3,
+            max_threads: Some(2),
+            encrypt_headers: true,
+            low_priority: true,
+            split_volume_mb: None,
+            extra_switches: Vec::new(),
+            max_extract_bytes: None,
+            command_timeout: Duration::from_secs(60),
+        });
+        cfg.max_threads = Some(0);
+        assert!(matches!(
+            cfg.validate(),
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
+        cfg.max_threads = Some(255);
+        assert!(matches!(
+            cfg.validate(),
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
+
+        // Duplicate cross-block Path & single-token Unix special-file / Windows RD attrs (#34).
+        let dup_listing = "----------\nPath = dup.bak\nSize = 10\nAttributes = A\n\nPath = dup.bak\nSize = 20\nAttributes = A\n";
+        assert!(matches!(
+            parse_slt_members_strict(dup_listing),
+            Err(ArchiverError::UnsafeArchiveMember(_))
+        ));
+        let fifo_listing = "----------\nPath = pipe.bak\nSize = 0\nAttributes = prw-r--r--\n";
+        assert!(matches!(
+            parse_slt_members_strict(fifo_listing),
+            Err(ArchiverError::UnsafeArchiveMember(_))
+        ));
+        let win_dir_listing = "----------\nPath = subdir\nSize = 0\nAttributes = RD\n";
+        let win_members = parse_slt_members_strict(win_dir_listing).unwrap();
+        assert!(win_members[0].is_dir);
+        for special_attr in ["srwxrwxrwx", "brw-------", "crw-------"] {
+            let listing =
+                format!("----------\nPath = dev.bak\nSize = 0\nAttributes = {special_attr}\n");
+            assert!(matches!(
+                parse_slt_members_strict(&listing),
+                Err(ArchiverError::UnsafeArchiveMember(_))
+            ));
+        }
+        let unix_dir = parse_slt_members_strict(
+            "----------\nPath = udir\nSize = 0\nAttributes = drwxr-xr-x\n",
+        )
+        .unwrap();
+        assert!(unix_dir[0].is_dir);
+        let unix_link = parse_slt_members_strict(
+            "----------\nPath = ulink\nSize = 0\nAttributes = lrwxrwxrwx\n",
+        )
+        .unwrap();
+        assert!(unix_link[0].is_symlink);
+        let win_link =
+            parse_slt_members_strict("----------\nPath = wlink\nSize = 0\nAttributes = RL\n")
+                .unwrap();
+        assert!(win_link[0].is_symlink);
+    }
+
+    #[tokio::test]
+    async fn read_stream_capped_rejects_oversized_output() {
+        let big = [b'a'; 128];
+        let err = read_stream_capped(Some(&big[..]), 64).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let ok = read_stream_capped(Some(&big[..64]), 64).await.unwrap();
+        assert_eq!(ok.len(), 64);
+        assert!(
+            read_stream_capped::<&[u8]>(None, 64)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Additional branch coverage for switch/parser/config error paths
+        assert!(validate_extra_7z_switch(" -md=16m").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2/evil").is_err());
+        assert!(parse_slt_members_strict("----------\nBad!Key = 1\n").is_err());
+        assert!(parse_slt_members_strict("----------\nPath = a.bak\nSize = abc\n").is_err());
+        assert!(
+            parse_slt_members_strict("Path = a.bak\nSize = 1\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_slt_members_strict("----------\nPath = a.bak\nSize = \n").is_err());
+        let dir_symlink = parse_slt_members_strict(
+            "----------\nPath = d\nFolder = +\n\nPath = s\nSymbolic Link = /etc/passwd\n",
+        )
+        .unwrap();
+        assert!(dir_symlink[0].is_dir);
+        assert!(dir_symlink[1].is_symlink);
+
+        let dir = tempdir().unwrap();
+        let fake_bin = dir.path().join("fake7z");
+        std::fs::write(&fake_bin, b"bin").unwrap();
+        let mut cfg = SevenZipConfig {
+            binary_path: fake_bin,
+            expected_sha256: None,
+            expected_dll_sha256: None,
+            format: ArchiveFormatKind::SevenZip,
+            compression_level: 10,
+            max_threads: Some(2),
+            encrypt_headers: true,
+            low_priority: false,
+            split_volume_mb: None,
+            extra_switches: Vec::new(),
+            max_extract_bytes: None,
+            command_timeout: Duration::from_secs(60),
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(ArchiverError::InvalidCompressionLevel(10))
+        ));
+        cfg.compression_level = 3;
+        cfg.split_volume_mb = Some(100);
+        assert!(matches!(
+            cfg.validate(),
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
+        cfg.split_volume_mb = None;
+        cfg.binary_path = dir.path().join("missing_7z");
+        assert!(matches!(cfg.validate(), Err(ArchiverError::BinaryNotFound)));
     }
 }

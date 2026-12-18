@@ -535,6 +535,13 @@ pub fn parse_and_validate_7z_switches(raw: &str) -> Result<Vec<String>, String> 
                 "Unsupported or unsafe 7-Zip switch '{token}'. Allowed compression tuning switches: -m0=, -mmt=, -md=, -ms=, -mfb=, -mx=, -mqs=, -mf= (alphanumeric/=/:/_ only)."
             ));
         }
+        // Reuse archiver's single-source-of-truth bounds check for `-m0=`, `-m1=`, `-m2=`, `-md=`, `-mmt=` (#18).
+        if lower.starts_with("-m0=") || lower.starts_with("-m1=") || lower.starts_with("-m2=") {
+            db2worm_archiver::validate_7z_method_params(token, &token[4..])
+                .map_err(|e| e.to_string())?;
+        } else if lower.starts_with("-md=") || lower.starts_with("-mmt=") {
+            db2worm_archiver::validate_extra_7z_switch(token).map_err(|e| e.to_string())?;
+        }
         switches.push(token.to_string());
     }
     Ok(switches)
@@ -1242,6 +1249,11 @@ mod tests {
             "-o/tmp/evil",
             "-m0=lzma2;calc",
             "-m0=a/b",
+            "-m0=lzma2:d=1g",
+            "-m0=ppmd:mem=2g",
+            "-m1=lzma2:d1024m",
+            "-md=128m",
+            "-mmt=on",
         ] {
             assert!(
                 parse_and_validate_7z_switches(bad).is_err(),

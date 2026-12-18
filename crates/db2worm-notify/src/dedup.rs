@@ -161,9 +161,22 @@ fn is_iso_timestamp_token(tok: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(tok).is_ok()
 }
 
+fn is_ipv4_literal(tok: &str) -> bool {
+    tok.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+fn is_error_code_prefix(prev_tok: Option<&str>) -> bool {
+    prev_tok.is_some_and(|p| {
+        matches!(
+            p.trim_end_matches(':').to_ascii_lowercase().as_str(),
+            "http" | "status" | "code" | "err" | "error" | "msg" | "errno"
+        )
+    })
+}
+
 fn is_numeric_or_timestamp_token(tok: &str) -> bool {
     let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
-    if !has_digit {
+    if !has_digit || is_ipv4_literal(tok) {
         return false;
     }
     let numeric_like = tok
@@ -172,7 +185,7 @@ fn is_numeric_or_timestamp_token(tok: &str) -> bool {
     numeric_like || is_iso_timestamp_token(tok)
 }
 
-fn normalize_token(tok: &str) -> String {
+fn normalize_token(tok: &str, prev_tok: Option<&str>) -> String {
     if is_ulid_token(tok) {
         return "ULID".to_string();
     }
@@ -181,6 +194,11 @@ fn normalize_token(tok: &str) -> String {
     {
         return format!("ULID.{rest}");
     }
+    // Preserve integer status/error codes (e.g. HTTP 401/503, SQL Err 8939) while still collapsing
+    // volatile quantities like `240 GB` / `92%` (#35).
+    if is_error_code_prefix(prev_tok) && tok.bytes().all(|b| b.is_ascii_digit()) {
+        return tok.to_string();
+    }
     if is_numeric_or_timestamp_token(tok) {
         return "N".to_string();
     }
@@ -188,14 +206,18 @@ fn normalize_token(tok: &str) -> String {
 }
 
 fn normalize_volatile_tokens(input: &str) -> String {
-    input
+    let mut prev: Option<&str> = None;
+    let mut out = Vec::new();
+    for tok in input
         .split(|c: char| {
             c.is_whitespace() || matches!(c, '/' | '\\' | '\'' | '"' | '(' | ')' | ',' | ';' | '_')
         })
         .filter(|tok| !tok.is_empty())
-        .map(normalize_token)
-        .collect::<Vec<_>>()
-        .join(" ")
+    {
+        out.push(normalize_token(tok, prev));
+        prev = Some(tok);
+    }
+    out.join(" ")
 }
 
 fn evaluate_incident(
