@@ -197,7 +197,7 @@ fn generate_random_hex_token() -> String {
 type SummariesCacheSlot = (Instant, (u64, i64, u64), Vec<DatabaseSummary>);
 
 pub struct AppState {
-    pub config: Mutex<DaemonConfig>,
+    pub config: Mutex<Arc<DaemonConfig>>,
     /// Serializes concurrent config read-modify-save handlers to prevent lost updates (#99).
     pub config_write_lock: tokio::sync::Mutex<()>,
     /// Serializes manual software updates against concurrent update requests (#117, #126).
@@ -208,8 +208,10 @@ pub struct AppState {
     pub csrf_token: String,
     pub admin_token: Option<String>,
     pub session_tokens: Mutex<VecDeque<(String, Instant)>>,
-    /// Sliding-window timestamps of failed `/login` attempts to throttle brute force (#119).
+    /// Sliding-window timestamps of failed `/login` or API token attempts to throttle brute force (#119).
     login_failures: Mutex<VecDeque<Instant>>,
+    /// Cooldown timestamp so repeated brute-force login failures emit at most one external alert per window.
+    last_auth_alert_at: Mutex<Option<Instant>>,
     /// Active delayed WORM probe target keys to prevent duplicate grace-period tasks (#126).
     active_worm_probes: Arc<Mutex<HashSet<String>>>,
     /// Short-lived (20s) cache for `collect_host_health_snapshot` (`sysinfo::Disks` + IP probe, #104).
@@ -240,7 +242,7 @@ impl AppState {
     ) -> Self {
         let csrf_token = generate_random_hex_token();
         Self {
-            config: Mutex::new(config),
+            config: Mutex::new(Arc::new(config)),
             config_write_lock: tokio::sync::Mutex::new(()),
             update_lock: tokio::sync::Mutex::new(()),
             catalog: Mutex::new(catalog),
@@ -250,6 +252,7 @@ impl AppState {
             admin_token,
             session_tokens: Mutex::new(VecDeque::new()),
             login_failures: Mutex::new(VecDeque::new()),
+            last_auth_alert_at: Mutex::new(None),
             active_worm_probes: Arc::new(Mutex::new(HashSet::new())),
             host_health_cache: Mutex::new(None),
             summaries_cache: Mutex::new(None),
@@ -365,7 +368,7 @@ impl AppState {
         failures.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES
     }
 
-    fn record_login_failure(&self) {
+    fn record_login_failure(&self) -> usize {
         let now = Instant::now();
         let mut failures = self
             .login_failures
@@ -373,6 +376,20 @@ impl AppState {
             .unwrap_or_else(|p| p.into_inner());
         failures.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
         failures.push_back(now);
+        failures.len()
+    }
+
+    fn try_claim_auth_alert_slot(&self) -> bool {
+        let now = Instant::now();
+        let mut last = self
+            .last_auth_alert_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|ts| now.saturating_duration_since(ts) < LOGIN_RATE_LIMIT_WINDOW) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 
     fn clear_login_failures(&self) {
@@ -382,14 +399,75 @@ impl AppState {
             .clear();
     }
 
+    /// Returns a zero-copy shared reference (`Arc<DaemonConfig>`) to the active configuration,
+    /// avoiding deep cloning of targets/jobs/webhooks on read-only HTTP paths.
+    #[must_use]
+    pub fn config_arc(&self) -> Arc<DaemonConfig> {
+        Arc::clone(&self.config.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Atomically swaps the in-memory active configuration snapshot.
+    pub fn replace_config(&self, next: DaemonConfig) {
+        *self.config.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+    }
+
     /// Returns a cloned snapshot of the active configuration, recovering from poisoned locks
     /// instead of silently falling back to an empty default config (#63).
     #[must_use]
     pub fn config_snapshot(&self) -> DaemonConfig {
-        self.config
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        (*self.config_arc()).clone()
+    }
+}
+
+/// Dispatches a throttled external security alert (Webhook / Telegram / SMTP) when repeated
+/// failed login or API token attempts hit the brute-force threshold (at most once per 5 minutes).
+fn maybe_dispatch_auth_brute_force_alert(state: &AppState, channel: &'static str, failures: usize) {
+    if failures < LOGIN_RATE_LIMIT_MAX_FAILURES || !state.try_claim_auth_alert_slot() {
+        return;
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_arc();
+    if let Ok(cat) = state.catalog.lock() {
+        let _ = cat.record_audit_event(&AuditEvent::failure(
+            op_id,
+            "auth.brute_force_alert",
+            "E_AUTH_BRUTE_FORCE",
+            format!(
+                "Triggered security alert after {failures} failed {channel} auth attempts within 5 minutes"
+            ),
+        ));
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let cfg_for_hydrate = Arc::clone(&cfg);
+            let Ok(notify_cfg) = tokio::task::spawn_blocking(move || {
+                crate::executor::hydrated_notify_config(&cfg_for_hydrate)
+            })
+            .await
+            else {
+                return;
+            };
+            let Ok(notifier) = Notifier::new(notify_cfg) else {
+                return;
+            };
+            if !notifier.has_alert_channels() {
+                return;
+            }
+            let _ = notifier
+                .dispatch_report(&NotificationMessage {
+                    operation_id: op_id,
+                    severity: "CRITICAL".to_string(),
+                    title: format!(
+                        "DB2WORM Security Alert: repeated failed logins on '{}'",
+                        cfg.server.server_name
+                    ),
+                    body: format!(
+                        "Rate limit tripped after {failures} failed {channel} authentication attempts within 5 minutes on bind '{}'. Check audit logs (op={op_id}) and verify Tailscale ACLs / admin token.",
+                        cfg.bind_addr
+                    ),
+                })
+                .await;
+        });
     }
 }
 
@@ -510,7 +588,7 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
             state.clear_login_failures();
             return Ok(());
         }
-        state.record_login_failure();
+        let failures = state.record_login_failure();
         if let Ok(cat) = state.catalog.lock() {
             let _ = cat.record_audit_event(&AuditEvent::failure(
                 OperationId::new(),
@@ -519,6 +597,7 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
                 "Rejected invalid API Bearer/X-DB2WORM-Token header",
             ));
         }
+        maybe_dispatch_auth_brute_force_alert(state, "API token", failures);
     }
     Err((
         StatusCode::UNAUTHORIZED,
@@ -612,7 +691,7 @@ async fn login_page_handler(
     if state.admin_token.is_none() {
         return Redirect::to("/").into_response();
     }
-    let cfg = state.config_snapshot();
+    let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     Html(render_login_html(None, locale, theme)).into_response()
 }
@@ -625,7 +704,7 @@ async fn login_submit_handler(
     let Some(expected) = state.admin_token.as_deref() else {
         return Redirect::to("/").into_response();
     };
-    let cfg = state.config_snapshot();
+    let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, None);
     if state.is_login_rate_limited() {
         if let Ok(cat) = state.catalog.lock() {
@@ -649,7 +728,7 @@ async fn login_submit_handler(
     }
     let supplied = extract_urlencoded_field(&body, "token").unwrap_or_default();
     if !constant_time_eq(supplied.trim().as_bytes(), expected.as_bytes()) {
-        state.record_login_failure();
+        let failures = state.record_login_failure();
         if let Ok(cat) = state.catalog.lock() {
             let _ = cat.record_audit_event(&AuditEvent::failure(
                 OperationId::new(),
@@ -658,6 +737,7 @@ async fn login_submit_handler(
                 "Rejected invalid Web UI admin login attempt",
             ));
         }
+        maybe_dispatch_auth_brute_force_alert(&state, "Web UI login", failures);
         let msg = if locale == Locale::De {
             "Ungültiges Admin-Token."
         } else {
@@ -780,7 +860,7 @@ async fn security_and_auth_middleware(
                 && !p.starts_with("/export/")
                 && !p.starts_with("/jobs/");
             if wants_html && req.method() == axum::http::Method::GET {
-                let cfg_snap = state.config_snapshot();
+                let cfg_snap = state.config_arc();
                 let (locale, theme) = resolve_ui_prefs(&cfg_snap, req.headers(), None);
                 (status, Html(render_login_html(None, locale, theme))).into_response()
             } else {
@@ -1895,14 +1975,14 @@ async fn dashboard_handler(
     headers: HeaderMap,
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
-    let cfg = state.config_snapshot();
+    let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let chrome = UiChrome::build(locale, theme, cfg.mode);
 
     let now_utc = Utc::now();
     let since_epoch = (now_utc - chrono::Duration::days(FORECAST_WINDOW_DAYS)).timestamp();
     let st_bg = Arc::clone(&state);
-    let cfg_bg = cfg.clone();
+    let cfg_bg = Arc::clone(&cfg);
     // Offload blocking SQLite reads, cached summaries, StandbyStateStore, Vault, & sysinfo off Tokio workers (#104).
     let (summaries, forecast_samples, (_, used_bytes), last_test, host, sb_state, connections) =
         tokio::task::spawn_blocking(move || {
@@ -2227,7 +2307,7 @@ async fn restore_handler(
     headers: HeaderMap,
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
-    let cfg = state.config_snapshot();
+    let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let st = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
@@ -2603,7 +2683,7 @@ async fn history_handler(
     headers: HeaderMap,
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
-    let cfg = state.config_snapshot();
+    let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let chrome = UiChrome::build(locale, theme, cfg.mode);
     let search_query = params.q.clone().unwrap_or_default();
@@ -2934,7 +3014,7 @@ async fn save_settings_handler(
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -3011,7 +3091,7 @@ async fn save_update_settings_handler(
     }
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -3488,7 +3568,7 @@ async fn add_database_handler(
                     Err(e) => vault_err = Some(e.to_string()),
                 }
             }
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -3650,7 +3730,7 @@ async fn bulk_add_databases_handler(
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -5247,10 +5327,7 @@ async fn quick_save_connection_handler(
         .into_response();
     }
 
-    {
-        let mut guard = state.config.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = candidate.clone();
-    }
+    state.replace_config(candidate.clone());
 
     let mut vault_note = String::new();
     if !windows_auth && let (Some(key), Some(pw)) = (password_env, raw_pw) {
@@ -5333,7 +5410,7 @@ async fn remove_database_handler(
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -5536,7 +5613,7 @@ async fn cutover_action_handler(
         fresh.mode = OperatingMode::Test;
         return match save_config_async(fresh.clone(), state.config_path.clone()).await {
             Ok(()) => {
-                *state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
+                state.replace_config(fresh.clone());
                 {
                     let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                     let _ = cat.record_audit_event(&AuditEvent::success(
@@ -5649,7 +5726,7 @@ async fn cutover_action_handler(
         }
         return match save_config_async(fresh.clone(), state.config_path.clone()).await {
             Ok(()) => {
-                *state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
+                state.replace_config(fresh.clone());
                 {
                     let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                     let _ = cat.record_audit_event(&AuditEvent::success(
@@ -5947,7 +6024,7 @@ async fn cutover_action_handler(
             fresh_candidate.mode = sm.operating_mode();
             match save_config_async(fresh_candidate.clone(), bg_state.config_path.clone()).await {
                 Ok(()) => {
-                    *bg_state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh_candidate;
+                    bg_state.replace_config(fresh_candidate);
                     if let Ok(cat) = bg_state.catalog.lock() {
                         let _ = cat.record_audit_event(&AuditEvent::success(
                             bg_op_id,
@@ -6876,7 +6953,7 @@ async fn export_config_toml(State(state): State<Arc<AppState>>, headers: HeaderM
     if let Err(err) = verify_admin_token(&state, &headers) {
         return err.into_response();
     }
-    let cfg = state.config_snapshot();
+    let cfg = state.config_arc();
     // Always redact webhook URLs, Dead-Man's-Switch tokens, and URL userinfo on export (#119).
     let body = redact_config_for_preview(&cfg);
     (
@@ -7821,7 +7898,7 @@ async fn save_backup_job_handler(
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -7881,7 +7958,7 @@ async fn delete_backup_job_handler(
         .retain(|j| !j.id.eq_ignore_ascii_case(id.trim()));
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -8091,7 +8168,7 @@ async fn save_server_and_smtp_handler(
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -8254,7 +8331,7 @@ async fn save_connection_handler(
                     Err(e) => vault_err = Some(e.to_string()),
                 }
             }
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -8330,7 +8407,7 @@ async fn remove_connection_handler(
         .retain(|c| !c.id.eq_ignore_ascii_case(id.trim()));
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -8488,7 +8565,7 @@ async fn save_restore_task_handler(
     );
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -8555,7 +8632,7 @@ async fn toggle_restore_task_handler(
     );
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate;
+            state.replace_config(candidate);
             if let Ok(cat) = state.catalog.lock() {
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
@@ -8605,7 +8682,7 @@ async fn delete_restore_task_handler(
     );
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate;
+            state.replace_config(candidate);
             let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
             let _ = cat.record_audit_event(&AuditEvent::success(
                 op_id,
@@ -8816,7 +8893,7 @@ async fn promote_restore_task_handler(
                             .await
                             .is_ok()
                         {
-                            *bg_state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh;
+                            bg_state.replace_config(fresh);
                             if let Ok(cat) = bg_state.catalog.lock() {
                                 let _ = cat.record_audit_event(&AuditEvent::success(
                                     bg_op_id,
@@ -9202,12 +9279,12 @@ async fn setup_wizards_handler(
     headers: HeaderMap,
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
-    let cfg = state.config_snapshot();
+    let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let chrome = UiChrome::build(locale, theme, cfg.mode);
 
     let data_dir = cfg.data_dir.clone();
-    let cfg_for_bg = cfg.clone();
+    let cfg_for_bg = Arc::clone(&cfg);
     let st_bg = Arc::clone(&state);
     let sz_info = state.cached_seven_zip_status().await;
     let scope_tid = cfg.storage.target_id.clone();
@@ -10235,7 +10312,7 @@ async fn wizard_apply_backup_handler(
         .into_response();
     }
 
-    *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+    state.replace_config(candidate.clone());
     let mut dispatched_jobs = Vec::new();
     if req.start_first_backup.unwrap_or(false) {
         let act = match candidate.mode {
@@ -10553,7 +10630,7 @@ async fn wizard_apply_hotspare_handler(
         .into_response();
     }
 
-    *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+    state.replace_config(candidate.clone());
     let mut dispatched = Vec::new();
     if req.start_initial_sync.unwrap_or(false) {
         let jid = state

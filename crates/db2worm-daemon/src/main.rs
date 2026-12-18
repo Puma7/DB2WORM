@@ -1795,12 +1795,11 @@ mod tests {
         // Verify one-time password actually feeds SMB auth for BOTH test-upload & worm-probe, and never leaks in error HTML or SQLite audit logs!
         if std::env::var_os("DB2WORM_SMB_PASSWORD").is_none() {
             let saved_cfg = state_ref.config_snapshot();
-            {
-                let mut g = state_ref.config.lock().unwrap();
-                g.storage.local_path = None;
-                g.storage.smb_unc = Some("invalid-unc-no-slashes".to_string());
-                g.storage.smb_username = Some("sqlbackup".to_string());
-            }
+            let mut mutated = saved_cfg.clone();
+            mutated.storage.local_path = None;
+            mutated.storage.smb_unc = Some("invalid-unc-no-slashes".to_string());
+            mutated.storage.smb_username = Some("sqlbackup".to_string());
+            state_ref.replace_config(mutated);
             // Without one-time password -> fails at SMB password check
             let probe_no_pw = client
                 .post(format!("{base}/actions/worm-probe"))
@@ -1861,7 +1860,7 @@ mod tests {
                 !e.detail.contains("OneTimeTestSecret!99") && !e.detail.contains(secret)
             }));
 
-            *state_ref.config.lock().unwrap() = saved_cfg;
+            state_ref.replace_config(saved_cfg);
         }
 
         // POST /actions/backup-now & /actions/restore-test dispatch asynchronously via JobCoordinator (#61)
@@ -3171,7 +3170,9 @@ mod tests {
             .unwrap()
             .to_string();
         let js_body = js_resp.text().await.unwrap();
-        assert!(js_body.contains("link.getAttribute('href')"));
+        assert!(js_body.contains("buildSafeRelativeUrl"));
+        assert!(js_body.contains("SAFE_UI_PATHS"));
+        assert!(!js_body.contains("link.href ="));
         let js_304 = client
             .get(format!("{base}/assets/app.js"))
             .header("if-none-match", &js_etag)
@@ -5296,5 +5297,115 @@ mod tests {
         assert!(setup_en.contains("Optional NAS Watcher"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn repeated_login_failures_dispatch_single_throttled_security_alert_and_audit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig::for_config_path(&cfg_path, Some(dir.path().join("data")));
+
+        // Start a local mock webhook receiver to verify real alert delivery + 5-min anti-spam throttle.
+        let webhook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook_addr = webhook_listener.local_addr().unwrap();
+        let received_count = Arc::new(AtomicUsize::new(0));
+        let last_payload = Arc::new(std::sync::Mutex::new(String::new()));
+        let cnt_bg = Arc::clone(&received_count);
+        let pay_bg = Arc::clone(&last_payload);
+        let webhook_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = webhook_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Ok(mut g) = pay_bg.lock() {
+                        *g = req_text;
+                    }
+                    cnt_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            }
+        });
+
+        cfg.notify.allow_insecure_local_urls = true;
+        cfg.notify
+            .webhook_urls
+            .push(format!("http://{webhook_addr}/security-alert"));
+        cfg.save(&cfg_path).unwrap();
+        let catalog = CatalogStore::open(&cfg.data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new_with_token(
+            cfg.clone(),
+            catalog,
+            cfg_path.clone(),
+            Some("CorrectAdminSecret!99".to_string()),
+        ));
+        let state_ref = Arc::clone(&state);
+        // Also assert zero-copy `config_arc()` shares the exact same Arc allocation across reads!
+        assert!(Arc::ptr_eq(&state.config_arc(), &state.config_arc()));
+
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Send 10 failed Web UI logins -> 10th hits LOGIN_RATE_LIMIT_MAX_FAILURES and fires 1 CRITICAL alert!
+        for _ in 0..10 {
+            let resp = client
+                .post(format!("{base}/login"))
+                .form(&[("token", "wrong-secret")])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        }
+        // 11th & 12th attempts (Web UI + API Bearer) return 429 and MUST NOT trigger duplicate alerts.
+        let r11 = client
+            .post(format!("{base}/login"))
+            .form(&[("token", "wrong-secret")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r11.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let r12 = client
+            .get(format!("{base}/export/config.toml"))
+            .header("authorization", "Bearer wrong-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r12.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        // Wait up to 3s for the async background alert task to deliver to the mock webhook.
+        for _ in 0..30 {
+            if received_count.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(received_count.load(Ordering::SeqCst), 1);
+        let payload = last_payload.lock().unwrap().clone();
+        assert!(payload.contains("DB2WORM Security Alert"));
+        assert!(payload.contains("CRITICAL"));
+        assert!(!payload.contains("CorrectAdminSecret!99"));
+        assert!(!payload.contains("wrong-secret"));
+
+        // Verify `auth.brute_force_alert` is recorded in the SQLite audit log.
+        let events = state_ref
+            .catalog
+            .lock()
+            .unwrap()
+            .list_audit_events(None, 50)
+            .unwrap();
+        assert!(events.iter().any(|e| e.action == "auth.brute_force_alert"));
+
+        server.abort();
+        webhook_srv.abort();
     }
 }

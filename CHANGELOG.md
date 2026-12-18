@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Security, Alerting & Zero-Copy Hardening
+- **Closed CodeQL High Alert (`js/xss-through-dom`) in embedded Web UI (`app.js`):** Replaced raw DOM `href` URL rewriting with a strict allowlist-backed same-origin relative path builder (`buildSafeRelativeUrl`) so language/theme toggles and form actions never reflect arbitrary DOM URLs or schemes.
+- **Brute-Force Login Alerting (`web.rs`):** Repeated failed Web UI `/login` or API Bearer token attempts now dispatch a throttled (1 per 5-minute window) `CRITICAL` security alert via configured Webhook / Telegram / SMTP channels and log an `auth.brute_force_alert` audit event without leaking tokens.
+- **Doctor Bind-Guard & Remote Auth Check (`doctor.rs`):** `db2wormd doctor` now verifies `bind_addr` against `network_profile` (`tailscale_strict` rejects `0.0.0.0`) and confirms an admin token is configured in the Vault or environment for any non-loopback bind.
+- **Zero-Copy `Arc<DaemonConfig>` in Web UI (`web.rs`):** Switched `AppState::config` to `Mutex<Arc<DaemonConfig>>` with `config_arc()` / `replace_config()` so read-only dashboard, history, restore, setup, and auth middleware paths perform O(1) refcount bumps instead of deep-cloning the full configuration on every request.
+- **Dev-Lab Unverified Port Showcase (`db2worm-lab`):** Added an unverified loopback port-only listener alongside OS-verified services and informational engines so all 3 auto-discovery trust badges can be exercised visually.
+
 ### Zero-Friction Local Database Server Auto-Discovery & Streamlined Wizards
 - **Cross-Platform Local DB Server Auto-Discovery (`discovery.rs`, `web.rs`):** Added strictly loopback-only (`127.0.0.1`) auto-discovery combining concurrent TCP probes (`1433`, `5432`, `5433`, `3306`, `1521`, `27017`), pure-Rust MS SQL Server Browser UDP (`127.0.0.1:1434`) instance/port/version detection, and active OS service inspection (`sc.exe` on Windows, `systemctl` on Linux) behind `GET /api/databases/local-servers` (15s cache, `?refresh=1`). Officially supported **MS SQL Server (2019+)** and **PostgreSQL (14+)** instances appear as 1-click cards, while other detected engines (**MySQL/MariaDB**, **Oracle**, **MongoDB**; with `Sqlite` modeled in the extensible enum) are shown honestly as *"Detected · Not yet supported"*.
 - **Streamlined 1-Click UX Across All 3 Wizards & Settings (`setup.html`, `settings.html`, `web.rs`):**

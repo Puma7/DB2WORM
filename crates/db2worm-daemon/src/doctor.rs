@@ -288,6 +288,50 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }
     };
 
+    // 3b. Web UI Bind-Guard & Remote Admin Auth readiness (#134)
+    if let Err(err) = crate::validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile) {
+        checks.push(DoctorCheck {
+            name: "web_ui_bind_guard".to_string(),
+            status: CheckStatus::Fail,
+            detail: err,
+        });
+    } else {
+        let is_loopback = crate::config::is_loopback_bind(&cfg.bind_addr);
+        match crate::secrets::resolve_admin_token(&cfg.data_dir) {
+            Ok(Some((_, src))) => checks.push(DoctorCheck {
+                name: "web_ui_bind_guard".to_string(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "Bind '{}' allowed ({:?}); admin auth active (source: {})",
+                    cfg.bind_addr,
+                    cfg.network_profile,
+                    src.as_str()
+                ),
+            }),
+            Ok(None) if is_loopback => checks.push(DoctorCheck {
+                name: "web_ui_bind_guard".to_string(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "Bind '{}' is loopback-only ({:?}); run `db2wormd auth set --generate` to also require login over `tailscale serve`",
+                    cfg.bind_addr, cfg.network_profile
+                ),
+            }),
+            Ok(None) => checks.push(DoctorCheck {
+                name: "web_ui_bind_guard".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "Non-loopback bind '{}' requires an admin token — run `db2wormd auth set --generate` or set DB2WORM_ADMIN_TOKEN",
+                    cfg.bind_addr
+                ),
+            }),
+            Err(err) => checks.push(DoctorCheck {
+                name: "web_ui_bind_guard".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("Cannot verify admin auth token in Secret Vault: {err}"),
+            }),
+        }
+    }
+
     // 4. Local staging DiskGuard + writability check (#64)
     let disk_cfg = DiskGuardConfig::default();
     let min_req = required_staging_bytes(0, BackupKind::Log, &disk_cfg);
@@ -1276,5 +1320,55 @@ mod tests {
         assert!(hs_rep.checks.iter().any(|c| c.name == "storage"
             && c.status == CheckStatus::Ok
             && c.detail.contains("Read-only WORM source verified")));
+        assert!(
+            hs_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "web_ui_bind_guard" && c.status == CheckStatus::Ok)
+        );
+
+        // Bind-guard check MUST Fail on wildcard 0.0.0.0 under tailscale_strict AND on remote bind without admin token!
+        let mut bad_bind_cfg = hs_cfg.clone();
+        bad_bind_cfg.network_profile = NetworkProfile::TailscaleStrict;
+        bad_bind_cfg.bind_addr = "0.0.0.0:8742".to_string();
+        let bad_bind_rep = run_doctor(&bad_bind_cfg, Locale::En).await;
+        assert!(
+            bad_bind_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "web_ui_bind_guard" && c.status == CheckStatus::Fail)
+        );
+
+        if std::env::var("DB2WORM_ADMIN_TOKEN")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            let mut remote_no_auth = hs_cfg.clone();
+            remote_no_auth.bind_addr = "100.64.0.9:8742".to_string();
+            let no_auth_rep = run_doctor(&remote_no_auth, Locale::En).await;
+            assert!(
+                no_auth_rep
+                    .checks
+                    .iter()
+                    .any(|c| c.name == "web_ui_bind_guard"
+                        && c.status == CheckStatus::Fail
+                        && c.detail.contains("db2wormd auth set"))
+            );
+
+            crate::secrets::save_admin_token_in_vault(
+                &remote_no_auth.data_dir,
+                "DoctorTestAdminToken!2026",
+            )
+            .unwrap();
+            let with_auth_rep = run_doctor(&remote_no_auth, Locale::En).await;
+            assert!(
+                with_auth_rep
+                    .checks
+                    .iter()
+                    .any(|c| c.name == "web_ui_bind_guard"
+                        && c.status == CheckStatus::Ok
+                        && c.detail.contains("vault"))
+            );
+        }
     }
 }
