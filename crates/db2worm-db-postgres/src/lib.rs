@@ -173,6 +173,44 @@ mod tests {
             resolve_pg_pitr_chain(std::slice::from_ref(&base), &pre_base_only, None).unwrap();
         assert!(!pre_base_plan.commit_coverage_verified);
 
+        // Also cover loop 2 (beyond `stop_wal`): equal/earlier commit stays unverified, strictly later verifies (#36).
+        let mut loop2_eq = vec![
+            PgWalSegmentInfo {
+                file_name: "0000000100000001000000FE".to_string(),
+                path: "wal/FE".to_string(),
+                archived_at_utc: utc(2, 0),
+                last_commit_utc: None,
+            },
+            PgWalSegmentInfo {
+                file_name: "0000000100000001000000FF".to_string(),
+                path: "wal/FF".to_string(),
+                archived_at_utc: utc(2, 0),
+                last_commit_utc: None,
+            },
+            PgWalSegmentInfo {
+                file_name: "000000010000000200000000".to_string(),
+                path: "wal/00".to_string(),
+                archived_at_utc: utc(2, 0),
+                last_commit_utc: Some(utc(2, 0)),
+            },
+        ];
+        assert!(
+            !resolve_pg_pitr_chain(std::slice::from_ref(&base), &loop2_eq, None)
+                .unwrap()
+                .commit_coverage_verified
+        );
+        loop2_eq.push(PgWalSegmentInfo {
+            file_name: "000000010000000200000001".to_string(),
+            path: "wal/01".to_string(),
+            archived_at_utc: utc(2, 1),
+            last_commit_utc: Some(utc(2, 1)),
+        });
+        assert!(
+            resolve_pg_pitr_chain(std::slice::from_ref(&base), &loop2_eq, None)
+                .unwrap()
+                .commit_coverage_verified
+        );
+
         // Custom 64 MiB WAL segment size wraps at seg 0x3F instead of 0xFF (#36).
         let base_64m = PgBaseBackupInfo {
             backup_id: "b-64m".to_string(),

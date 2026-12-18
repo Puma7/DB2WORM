@@ -6399,12 +6399,28 @@ mod tests {
             Some("guid-full-ndf"),
             diff_files,
         );
-        db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &full_f, &full_m)
-            .await
-            .unwrap();
-        db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &diff_f, &diff_m)
-            .await
-            .unwrap();
+        let upload_opts = db2worm_storage::UploadOptions {
+            subfolder_per_database: true,
+            ..Default::default()
+        };
+        db2worm_storage::upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &full_f,
+            &full_m,
+            &upload_opts,
+        )
+        .await
+        .unwrap();
+        db2worm_storage::upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &diff_f,
+            &diff_m,
+            &upload_opts,
+        )
+        .await
+        .unwrap();
 
         let task = RestoreMirrorTaskConfig {
             id: "standby-ndf".to_string(),
@@ -6424,8 +6440,8 @@ mod tests {
         let mut state_store = StandbyStateStore::default();
         let manifests = vec![full_m.clone(), diff_m.clone()];
         let manifest_dirs = std::collections::HashMap::from([
-            (full_id, "erp_ndf/FULL".to_string()),
-            (diff_id, "erp_ndf/DIFF".to_string()),
+            (full_id, "DB2WORM/erp_ndf/FULL".to_string()),
+            (diff_id, "DB2WORM/erp_ndf/DIFF".to_string()),
         ]);
         let work_dir = data_dir.join("work");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -6498,9 +6514,15 @@ mod tests {
             None,
             log_files,
         );
-        db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &log_f, &log_m)
-            .await
-            .unwrap();
+        db2worm_storage::upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &log_f,
+            &log_m,
+            &upload_opts,
+        )
+        .await
+        .unwrap();
         executor
             .db_states
             .lock()
@@ -6509,7 +6531,7 @@ mod tests {
         let mut m2 = manifests;
         m2.push(log_m);
         let mut md2 = manifest_dirs;
-        md2.insert(log_id, "erp_ndf/LOG".to_string());
+        md2.insert(log_id, "DB2WORM/erp_ndf/LOG".to_string());
         let res_inc = execute_single_mssql_standby_db(
             &task,
             &m2,
