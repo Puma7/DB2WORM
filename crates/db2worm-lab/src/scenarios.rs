@@ -888,8 +888,7 @@ impl LabSandbox {
                 &self.worm_dir,
                 &cfg.storage.subdir,
                 &db_name,
-                existing
-                    .first()
+                latest_row
                     .and_then(|r| r.manifest.source_id.as_deref())
                     .unwrap_or("mssql:127.0.0.1:1433:WAWI:injected"),
                 kind,
@@ -1077,11 +1076,35 @@ impl LabSandbox {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (task_id, target_db, restore_mode) = cfg
+        let matched_task = cfg
             .restore_tasks
             .iter()
             .find(|t| t.source_database.eq_ignore_ascii_case(&db_name) || t.source_database == "*")
-            .or_else(|| cfg.restore_tasks.first())
+            .or_else(|| cfg.restore_tasks.first());
+        let engine = matched_task
+            .and_then(|t| {
+                cfg.connections
+                    .iter()
+                    .find(|c| c.id == t.target_connection_id)
+                    .map(|c| c.engine)
+            })
+            .or_else(|| {
+                cfg.databases
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(&db_name))
+                    .map(|d| d.engine)
+            })
+            .or_else(|| {
+                self.app_state.catalog.lock().ok().and_then(|cat| {
+                    cat.list_backups(Some(&db_name), 1)
+                        .ok()?
+                        .into_iter()
+                        .next()
+                        .map(|r| r.manifest.engine)
+                })
+            })
+            .unwrap_or(DatabaseEngine::MsSql);
+        let (task_id, target_db, restore_mode) = matched_task
             .map(|t| {
                 (
                     t.id.clone(),
@@ -1098,6 +1121,8 @@ impl LabSandbox {
                     RestoreMirrorMode::Standby,
                 )
             });
+        let is_pg = engine == DatabaseEngine::PostgreSql;
+        let full_guid = (!is_pg).then(|| "11111111-1111-1111-1111-111111111111".to_string());
         let mut store = StandbyStateStore::load(&self.data_dir);
         let key = format!("{task_id}::{db_name}");
         store.entries.insert(
@@ -1107,28 +1132,41 @@ impl LabSandbox {
                 source_key: db_name.clone(),
                 source_database: db_name.clone(),
                 target_database: target_db,
-                engine: DatabaseEngine::MsSql,
-                applied_full_guid: Some("11111111-1111-1111-1111-111111111111".to_string()),
-                applied_recovery_fork_id: Some("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".to_string()),
-                applied_last_lsn: Some("20000000004000001".to_string()),
+                engine,
+                applied_full_guid: full_guid.clone(),
+                applied_recovery_fork_id: (!is_pg)
+                    .then(|| "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".to_string()),
+                applied_last_lsn: (!is_pg).then(|| "20000000004000001".to_string()),
                 applied_backup_id: Some(BackupId::new().to_string()),
                 covered_until_utc: Some(now - Duration::minutes(1)),
                 last_sync_utc: Some(now),
                 last_checkdb_utc: Some(now),
                 last_checkdb_passed: Some(healthy),
-                last_checkdb_summary: Some(if healthy {
-                    format!("CHECKDB found 0 allocation and 0 consistency errors in {db_name}_DB2WORM_Check.")
-                } else {
-                    format!("Msg 8928: Simulated page corruption detected in {db_name}_DB2WORM_Check!")
+                last_checkdb_summary: Some(match (is_pg, healthy) {
+                    (true, true) => {
+                        format!("PostgreSQL pg_restore verification succeeded for {db_name}_DB2WORM_Check.")
+                    }
+                    (true, false) => {
+                        format!("pg_restore verification failed for {db_name}_DB2WORM_Check!")
+                    }
+                    (false, true) => {
+                        format!("CHECKDB found 0 allocation and 0 consistency errors in {db_name}_DB2WORM_Check.")
+                    }
+                    (false, false) => {
+                        format!("Msg 8928: Simulated page corruption detected in {db_name}_DB2WORM_Check!")
+                    }
                 }),
-                verified_full_guid: healthy
-                    .then(|| "11111111-1111-1111-1111-111111111111".to_string()),
-                last_applied_steps: 3,
-                last_error: (!healthy).then(|| format!("DBCC CHECKDB failed on {db_name}_DB2WORM_Check")),
+                verified_full_guid: if healthy { full_guid.clone() } else { None },
+                last_applied_steps: if is_pg { 1 } else { 3 },
+                last_error: (!healthy).then(|| {
+                    if is_pg {
+                        format!("pg_restore check failed on {db_name}_DB2WORM_Check")
+                    } else {
+                        format!("DBCC CHECKDB failed on {db_name}_DB2WORM_Check")
+                    }
+                }),
                 promoted_at_utc: None,
-                last_attempted_checkdb_full_guid: Some(
-                    "11111111-1111-1111-1111-111111111111".to_string(),
-                ),
+                last_attempted_checkdb_full_guid: full_guid,
                 last_attempted_checkdb_utc: Some(now),
                 applied_restore_mode: Some(restore_mode),
             },
@@ -1137,11 +1175,18 @@ impl LabSandbox {
             .save(&self.data_dir)
             .map_err(|e| format!("save standby_state.json: {e}"))?;
         if let Ok(cat) = self.app_state.catalog.lock() {
+            let check_label = if is_pg {
+                "PostgreSQL pg_restore check"
+            } else {
+                "CHECKDB"
+            };
             let ev = if healthy {
                 AuditEvent::success(
                     OperationId::new(),
                     "standby.checkdb",
-                    format!("Simulated healthy warm-standby sync + CHECKDB PASS for {db_name}"),
+                    format!(
+                        "Simulated healthy warm-standby sync + {check_label} PASS for {db_name}"
+                    ),
                 )
             } else {
                 AuditEvent::failure(
@@ -1316,6 +1361,15 @@ fn default_mssql_logical_files(db_name: &str) -> Vec<MsSqlLogicalFile> {
     ]
 }
 
+fn db_guid_suffix(db_name: &str, step: u64) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in db_name.to_ascii_lowercase().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash.wrapping_add(step) % 1_000_000_000_000
+}
+
 fn seed_mssql_chain(
     worm_dir: &Path,
     subdir: &str,
@@ -1325,8 +1379,8 @@ fn seed_mssql_chain(
     now: DateTime<Utc>,
     inject_gap: bool,
 ) -> Result<(), String> {
-    let full_guid = format!("11111111-1111-1111-1111-{:012}", db_name.len() * 1000 + 1);
-    let fork_id = format!("AAAAAAAA-AAAA-AAAA-AAAA-{:012}", db_name.len() * 1000 + 2);
+    let full_guid = format!("11111111-1111-1111-1111-{:012}", db_guid_suffix(db_name, 1));
+    let fork_id = format!("AAAAAAAA-AAAA-AAAA-AAAA-{:012}", db_guid_suffix(db_name, 2));
     let steps = [
         (
             BackupKind::Full,
@@ -1341,7 +1395,7 @@ fn seed_mssql_chain(
             now - Duration::hours(4),
             "20000000002000001",
             "20000000002500001",
-            format!("22222222-2222-2222-2222-{:012}", db_name.len() * 1000 + 3),
+            format!("22222222-2222-2222-2222-{:012}", db_guid_suffix(db_name, 3)),
             Some(full_guid.clone()),
         ),
         (
@@ -1349,7 +1403,7 @@ fn seed_mssql_chain(
             now - Duration::minutes(25),
             "20000000002500001",
             "20000000003000001",
-            format!("33333333-3333-3333-3333-{:012}", db_name.len() * 1000 + 4),
+            format!("33333333-3333-3333-3333-{:012}", db_guid_suffix(db_name, 4)),
             None,
         ),
         (
@@ -1365,7 +1419,7 @@ fn seed_mssql_chain(
             } else {
                 "20000000004000001"
             },
-            format!("44444444-4444-4444-4444-{:012}", db_name.len() * 1000 + 5),
+            format!("44444444-4444-4444-4444-{:012}", db_guid_suffix(db_name, 5)),
             None,
         ),
     ];

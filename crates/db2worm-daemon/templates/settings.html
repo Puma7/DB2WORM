@@ -1539,12 +1539,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   </details>
 </div>
 
-<script>
+<script id="settings-env-data" data-s3-ak-env="{{ s3_ak_env }}" data-s3-sk-env="{{ s3_sk_env }}" data-telegram-token-env="{{ telegram_token_env }}">
+  const SETTINGS_ENV_DATA = document.getElementById('settings-env-data')?.dataset || {};
   const CSRF_TOKEN = "{{ csrf_token }}";
   const IS_DE = {% if is_de %}true{% else %}false{% endif %};
-  const S3_AK_ENV = "{{ s3_ak_env }}";
-  const S3_SK_ENV = "{{ s3_sk_env }}";
-  const TELEGRAM_TOKEN_ENV = "{{ telegram_token_env }}";
+  const S3_AK_ENV = SETTINGS_ENV_DATA.s3AkEnv || '';
+  const S3_SK_ENV = SETTINGS_ENV_DATA.s3SkEnv || '';
+  const TELEGRAM_TOKEN_ENV = SETTINGS_ENV_DATA.telegramTokenEnv || '';
   let S3_AK_SRC = "{{ s3_ak_source }}";
   let S3_SK_SRC = "{{ s3_sk_source }}";
   let SMB_SRC = "{{ smb_secret_source }}";
@@ -1716,6 +1717,31 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     document.getElementById('wrap-conn-trust')?.classList.toggle('hidden', isPg);
   }
 
+  function updateTopStorageBadge(kind) {
+    const top = document.getElementById('badge-secret-storage-top');
+    if (!top) return;
+    if (kind === 'local') {
+      top.className = 'badge badge-ok';
+      top.textContent = IS_DE ? 'Lokaler Pfad aktiv' : 'Local Path Active';
+    } else if (kind === 's3') {
+      const akReady = S3_AK_SRC === 'vault' || S3_AK_SRC === 'env';
+      const skReady = S3_SK_SRC === 'vault' || S3_SK_SRC === 'env';
+      top.className = 'badge ' + (akReady && skReady ? 'badge-ok' : 'badge-warn');
+      top.textContent = (akReady && skReady)
+        ? '✓ S3 Keys OK'
+        : (IS_DE ? 'S3 Keys fehlen' : 'S3 Keys Missing');
+    } else if (SMB_SRC === 'vault') {
+      top.className = 'badge badge-ok';
+      top.textContent = IS_DE ? '✓ SMB-Passwort im Tresor' : '✓ SMB Password in Vault';
+    } else if (SMB_SRC === 'env') {
+      top.className = 'badge badge-ok';
+      top.textContent = '✓ DB2WORM_SMB_PASSWORD (Env)';
+    } else {
+      top.className = 'badge badge-warn';
+      top.textContent = IS_DE ? 'SMB-Passwort nicht gesetzt' : 'SMB Password not set';
+    }
+  }
+
   function selectStorageType(kind) {
     document.getElementById('storage_type_input').value = kind;
     document.querySelectorAll('[data-storage-tab]').forEach(function (btn) {
@@ -1725,6 +1751,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const panel = document.getElementById('panel-storage-' + k);
       if (panel) panel.classList.toggle('hidden', k !== kind);
     });
+    updateTopStorageBadge(kind);
   }
 
   function syncSmbTestPw(val) {

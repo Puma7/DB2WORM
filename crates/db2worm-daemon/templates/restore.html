@@ -488,7 +488,7 @@
       const orig = btn.textContent;
       btn.textContent = '{% if is_de %}✓ Kopiert{% else %}✓ Copied{% endif %}';
       setTimeout(function () { btn.textContent = orig; }, 1600);
-    });
+    }).catch(function () {});
   }
 </script>
 {% endblock %}
