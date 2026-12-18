@@ -1375,6 +1375,160 @@ mod tests {
         );
     }
 
+    #[test]
+    fn list_recent_per_timeline_keeps_older_daily_db_alongside_noisy_log_db() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let old_daily = mk_manifest_at(
+            "daily_db",
+            BackupKind::Full,
+            now - Duration::days(30),
+            GIB,
+            false,
+        );
+        store
+            .record_backup("nas-a", "daily_db/FULL/old.7z", &old_daily)
+            .unwrap();
+        for i in 0..40 {
+            let log_m = mk_manifest_at(
+                "noisy_db",
+                BackupKind::Log,
+                now - Duration::minutes(i),
+                1024,
+                false,
+            );
+            store
+                .record_backup("nas-a", &format!("noisy_db/LOG/l_{i}.7z"), &log_m)
+                .unwrap();
+        }
+        let other_target = mk_manifest_at("other_db", BackupKind::Full, now, GIB, false);
+        store
+            .record_backup("nas-b", "other_db/FULL/o.7z", &other_target)
+            .unwrap();
+
+        // Two servers sharing a DB name on the same target must retain separate quotas (#28).
+        let mut src_a = mk_manifest_at(
+            "shared_db",
+            BackupKind::Full,
+            now - Duration::days(10),
+            GIB,
+            false,
+        );
+        src_a.source_id = Some("mssql:srv-a:1433:-:shared_db".to_string());
+        store
+            .record_backup("nas-a", "shared_db/FULL/a.7z", &src_a)
+            .unwrap();
+        for i in 0..6 {
+            let mut src_b = mk_manifest_at(
+                "shared_db",
+                BackupKind::Full,
+                now - Duration::minutes(i),
+                GIB,
+                false,
+            );
+            src_b.source_id = Some("mssql:srv-b:1433:-:shared_db".to_string());
+            store
+                .record_backup("nas-a", &format!("shared_db/FULL/b_{i}.7z"), &src_b)
+                .unwrap();
+        }
+
+        let scoped = store
+            .list_recent_per_timeline(Some("nas-a"), None, 5)
+            .unwrap();
+        assert_eq!(
+            scoped.len(),
+            12,
+            "5 noisy logs + 1 older daily FULL + 1 srv-a + 5 srv-b must all appear (#28)"
+        );
+        // Subdirectory filter MUST apply before ROW_NUMBER() so newer FULLs under `current/`
+        // never consume the quota of an older FULL under `archive_old/` (escaping `_` literally).
+        let old_sub = mk_manifest_at(
+            "sub_db",
+            BackupKind::Full,
+            now - Duration::days(20),
+            GIB,
+            false,
+        );
+        store
+            .record_backup("nas-a", "archive_old/sub_db/FULL/old.7z", &old_sub)
+            .unwrap();
+        let lookalike_sub = mk_manifest_at(
+            "sub_db",
+            BackupKind::Full,
+            now - Duration::days(1),
+            GIB,
+            false,
+        );
+        store
+            .record_backup("nas-a", "archiveXold/sub_db/FULL/wrong.7z", &lookalike_sub)
+            .unwrap();
+        for i in 0..6 {
+            let newer_sub = mk_manifest_at(
+                "sub_db",
+                BackupKind::Full,
+                now - Duration::minutes(i),
+                GIB,
+                false,
+            );
+            store
+                .record_backup(
+                    "nas-a",
+                    &format!("current/sub_db/FULL/n_{i}.7z"),
+                    &newer_sub,
+                )
+                .unwrap();
+        }
+        let sub_only = store
+            .list_recent_per_timeline(Some("nas-a"), Some("archive_old"), 2)
+            .unwrap();
+        assert_eq!(sub_only.len(), 1);
+        assert_eq!(sub_only[0].rel_path, "archive_old/sub_db/FULL/old.7z");
+        assert!(
+            scoped
+                .iter()
+                .any(|r| r.manifest.source_id.as_deref() == Some("mssql:srv-a:1433:-:shared_db"))
+        );
+        assert!(
+            scoped
+                .iter()
+                .any(|r| r.manifest.database_name == "daily_db")
+        );
+        assert!(
+            !scoped
+                .iter()
+                .any(|r| r.manifest.database_name == "other_db")
+        );
+
+        let s1 = store.active_catalog_stamp_with_worm().unwrap();
+        store
+            .update_worm_level(
+                old_daily.backup_id,
+                "nas-a",
+                WormProtectionLevel::SnapshotProtected,
+            )
+            .unwrap();
+        let s2 = store.active_catalog_stamp_with_worm().unwrap();
+        store
+            .update_worm_level(
+                old_daily.backup_id,
+                "nas-a",
+                WormProtectionLevel::Configured,
+            )
+            .unwrap();
+        let s3 = store.active_catalog_stamp_with_worm().unwrap();
+        store
+            .update_worm_level(old_daily.backup_id, "nas-a", WormProtectionLevel::Verified)
+            .unwrap();
+        let s4 = store.active_catalog_stamp_with_worm().unwrap();
+        assert_ne!(s1.3, s2.3);
+        assert_ne!(s2.3, s3.3);
+        assert_ne!(s3.3, s4.3);
+        assert_ne!(
+            s1.3, s4.3,
+            "WORM level upgrade must invalidate summaries_cache stamp (#40)"
+        );
+    }
+
     #[tokio::test]
     async fn flat_layout_reconstruct_pg_casing_and_engine_size_lookup_work() {
         let dir = tempdir().unwrap();

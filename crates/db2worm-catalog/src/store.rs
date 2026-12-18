@@ -77,6 +77,7 @@ pub struct RestoreTestRecord {
 /// Never a Single Point of Failure: `reconstruct_from_storage` rebuilds all backup records from NAS manifests.
 pub struct CatalogStore {
     conn: Connection,
+    worm_revision: std::sync::atomic::AtomicU64,
 }
 
 impl CatalogStore {
@@ -90,14 +91,20 @@ impl CatalogStore {
             })?;
         }
         let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            worm_revision: std::sync::atomic::AtomicU64::new(0),
+        };
         store.configure_and_migrate()?;
         Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, CatalogError> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            worm_revision: std::sync::atomic::AtomicU64::new(0),
+        };
         store.configure_and_migrate()?;
         Ok(store)
     }
@@ -404,8 +411,23 @@ impl CatalogStore {
         Ok(out)
     }
 
-    /// Fast covering-index stamp `(active_count, max_created_epoch, total_active_bytes)` for
-    /// invalidating cached `database_summaries()` without touching `manifest_json` pages.
+    /// Fast covering-index stamp `(active_count, max_created_epoch, total_active_bytes, worm_rev)`
+    /// for invalidating cached `database_summaries()` without touching `manifest_json` pages.
+    /// Keeps `idx_backups_lifecycle_time_size` as a covering index while combining SQLite
+    /// `PRAGMA data_version` (cross-process writes) with the local `worm_revision` counter (#40).
+    pub fn active_catalog_stamp_with_worm(&self) -> Result<(u64, i64, u64, u64), CatalogError> {
+        let (cnt, max_ep, bytes) = self.active_catalog_stamp()?;
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        let local_rev = self
+            .worm_revision
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let combined_rev = (data_version.max(0).cast_unsigned() << 32) ^ (local_rev & 0xffff_ffff);
+        Ok((cnt, max_ep, bytes, combined_rev))
+    }
+
     pub fn active_catalog_stamp(&self) -> Result<(u64, i64, u64), CatalogError> {
         let (cnt, max_ep, bytes): (i64, i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(MAX(created_at_epoch), 0), COALESCE(SUM(archive_size_bytes), 0)
@@ -601,6 +623,10 @@ impl CatalogStore {
             "UPDATE backups SET verified_worm_level = ?1 WHERE backup_id = ?2 AND target_id = ?3",
             params![worm_json, backup_id.to_string(), target_id],
         )?;
+        if updated > 0 {
+            self.worm_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(updated)
     }
 
@@ -636,6 +662,77 @@ impl CatalogStore {
             for item in rows {
                 out.push(item?);
             }
+        }
+        Ok(out)
+    }
+
+    /// Returns up to `per_kind_limit` newest active backups per
+    /// `(target_id, database_name, engine, source_id, backup_kind)` using a SQLite window query
+    /// scoped by `scope_target_id` and `scope_subdir` **before** applying `ROW_NUMBER()` so busy
+    /// 10-minute LOG databases or other subdirectories can never hide older daily backups (#28).
+    pub fn list_recent_per_timeline(
+        &self,
+        scope_target_id: Option<&str>,
+        scope_subdir: Option<&str>,
+        per_kind_limit: usize,
+    ) -> Result<Vec<CatalogBackupRow>, CatalogError> {
+        let lim = i64::try_from(per_kind_limit.max(1)).unwrap_or(i64::MAX);
+        let mut where_sql = String::from("lifecycle_state = 'active'");
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(tid) = scope_target_id.map(str::trim).filter(|s| !s.is_empty()) {
+            bind_vals.push(rusqlite::types::Value::Text(tid.to_string()));
+            where_sql.push_str(&format!(
+                " AND LOWER(target_id) = LOWER(?{})",
+                bind_vals.len()
+            ));
+        }
+        if let Some(sub) = scope_subdir
+            .map(|s| {
+                s.split(['/', '\\'])
+                    .map(str::trim)
+                    .filter(|seg| !seg.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .filter(|s| !s.is_empty())
+        {
+            let mut escaped = String::with_capacity(sub.len());
+            for ch in sub.chars() {
+                if matches!(ch, '!' | '%' | '_') {
+                    escaped.push('!');
+                }
+                escaped.push(ch);
+            }
+            bind_vals.push(rusqlite::types::Value::Text(format!("{escaped}/%")));
+            let like_idx = bind_vals.len();
+            bind_vals.push(rusqlite::types::Value::Text(sub));
+            let eq_idx = bind_vals.len();
+            where_sql.push_str(&format!(
+                " AND (LOWER(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) LIKE LOWER(?{like_idx}) ESCAPE '!' \
+                   OR LOWER(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) = LOWER(?{eq_idx}))"
+            ));
+        }
+        bind_vals.push(rusqlite::types::Value::Integer(lim));
+        let lim_idx = bind_vals.len();
+        let sql = format!(
+            "SELECT target_id, rel_path, verified_worm_level, manifest_json
+             FROM (
+                 SELECT target_id, rel_path, verified_worm_level, manifest_json, created_at_epoch,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY target_id, database_name, engine, COALESCE(json_extract(manifest_json, '$.source_id'), ''), backup_kind
+                            ORDER BY created_at_epoch DESC
+                        ) AS rn
+                 FROM backups
+                 WHERE {where_sql}
+             )
+             WHERE rn <= ?{lim_idx}
+             ORDER BY created_at_epoch DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), parse_backup_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
         }
         Ok(out)
     }

@@ -194,7 +194,7 @@ fn generate_random_hex_token() -> String {
     )
 }
 
-type SummariesCacheSlot = (Instant, (u64, i64, u64), Vec<DatabaseSummary>);
+type SummariesCacheSlot = (Instant, (u64, i64, u64, u64), Vec<DatabaseSummary>);
 
 pub struct AppState {
     pub config: Mutex<Arc<DaemonConfig>>,
@@ -270,7 +270,7 @@ impl AppState {
     }
 
     fn cached_database_summaries(&self, cat: &CatalogStore) -> Vec<DatabaseSummary> {
-        let stamp = cat.active_catalog_stamp().unwrap_or((0, 0, 0));
+        let stamp = cat.active_catalog_stamp_with_worm().unwrap_or((0, 0, 0, 0));
         if let Ok(guard) = self.summaries_cache.lock()
             && let Some((captured_at, cached_stamp, summaries)) = guard.as_ref()
             && *cached_stamp == stamp
@@ -570,6 +570,12 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
                 .map(str::trim)
         });
     if let Some(tok) = supplied {
+        // Check valid token BEFORE rate-limit rejection so a legitimate admin can always
+        // authenticate even while an attacker trips the global brute-force counter (#40).
+        if constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
+            state.clear_login_failures();
+            return Ok(());
+        }
         if state.is_login_rate_limited() {
             if let Ok(cat) = state.catalog.lock() {
                 let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -583,10 +589,6 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many failed authentication attempts. Please wait 5 minutes.".to_string(),
             ));
-        }
-        if constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
-            state.clear_login_failures();
-            return Ok(());
         }
         let failures = state.record_login_failure();
         if let Ok(cat) = state.catalog.lock() {
@@ -706,28 +708,28 @@ async fn login_submit_handler(
     };
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, None);
-    if state.is_login_rate_limited() {
-        if let Ok(cat) = state.catalog.lock() {
-            let _ = cat.record_audit_event(&AuditEvent::failure(
-                OperationId::new(),
-                "auth.rate_limited",
-                "E_RATE_LIMITED",
-                "Web UI login blocked by brute-force rate limit",
-            ));
-        }
-        let msg = if locale == Locale::De {
-            "Zu viele fehlgeschlagene Anmeldeversuche. Bitte 5 Minuten warten."
-        } else {
-            "Too many failed login attempts. Please wait 5 minutes and try again."
-        };
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Html(render_login_html(Some(msg), locale, theme)),
-        )
-            .into_response();
-    }
     let supplied = extract_urlencoded_field(&body, "token").unwrap_or_default();
     if !constant_time_eq(supplied.trim().as_bytes(), expected.as_bytes()) {
+        if state.is_login_rate_limited() {
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    OperationId::new(),
+                    "auth.rate_limited",
+                    "E_RATE_LIMITED",
+                    "Web UI login blocked by brute-force rate limit",
+                ));
+            }
+            let msg = if locale == Locale::De {
+                "Zu viele fehlgeschlagene Anmeldeversuche. Bitte 5 Minuten warten."
+            } else {
+                "Too many failed login attempts. Please wait 5 minutes and try again."
+            };
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Html(render_login_html(Some(msg), locale, theme)),
+            )
+                .into_response();
+        }
         let failures = state.record_login_failure();
         if let Ok(cat) = state.catalog.lock() {
             let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -1089,6 +1091,7 @@ pub struct UiParams {
     pub theme: Option<String>,
     pub q: Option<String>,
     pub db: Option<String>,
+    pub engine: Option<String>,
     pub stop_at: Option<String>,
     pub edit: Option<String>,
     pub new: Option<String>,
@@ -1649,6 +1652,7 @@ struct RestoreTemplate {
     btn_calculate: String,
     heading_chain: String,
     selected_db_url: String,
+    selected_engine: String,
     stop_at: String,
     has_custom_stop_at: bool,
     default_worm_subdir: String,
@@ -2335,14 +2339,20 @@ fn render_restore_page(
         .map(|c| state.cached_database_summaries(&c))
         .unwrap_or_default();
 
-    let mut db_map: std::collections::BTreeMap<String, RestoreDbOption> =
+    let mut db_map: std::collections::BTreeMap<(String, String), RestoreDbOption> =
         std::collections::BTreeMap::new();
+    let db_id_key = |engine: DatabaseEngine, name: &str| match engine {
+        DatabaseEngine::MsSql => name.to_ascii_lowercase(),
+        DatabaseEngine::PostgreSql => name.to_string(),
+    };
     for s in summaries {
+        let eng = format!("{:?}", s.engine);
+        let id_key = db_id_key(s.engine, &s.database_name);
         db_map.insert(
-            s.database_name.to_ascii_lowercase(),
+            (eng.clone(), id_key),
             RestoreDbOption {
                 name: s.database_name,
-                engine: format!("{:?}", s.engine),
+                engine: eng,
                 backup_count: s.backup_count,
                 recoverable_until: fmt_opt_time(s.recoverable_until_utc),
                 selected: false,
@@ -2350,11 +2360,13 @@ fn render_restore_page(
         );
     }
     for d in &cfg.databases {
+        let eng = format!("{:?}", d.engine);
+        let id_key = db_id_key(d.engine, &d.name);
         db_map
-            .entry(d.name.to_ascii_lowercase())
+            .entry((eng.clone(), id_key))
             .or_insert_with(|| RestoreDbOption {
                 name: d.name.clone(),
-                engine: format!("{:?}", d.engine),
+                engine: eng,
                 backup_count: 0,
                 recoverable_until: "—".to_string(),
                 selected: false,
@@ -2362,18 +2374,52 @@ fn render_restore_page(
     }
 
     let mut selected_db = params.db.clone().unwrap_or_default().trim().to_string();
+    let requested_engine = params
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     // Auto-select the first database with real backups when visiting /restore without ?db=...
+    let mut selected_engine = requested_engine.map(str::to_string);
     if selected_db.is_empty() {
         if let Some(first_with_backups) = db_map.values().find(|d| d.backup_count > 0) {
             selected_db = first_with_backups.name.clone();
+            if selected_engine.is_none() {
+                selected_engine = Some(first_with_backups.engine.clone());
+            }
         } else if let Some(first_any) = db_map.values().next() {
             selected_db = first_any.name.clone();
+            if selected_engine.is_none() {
+                selected_engine = Some(first_any.engine.clone());
+            }
         }
+    }
+    let opt_matches_db = |engine_str: &str, opt_name: &str, target_name: &str| {
+        if engine_str.eq_ignore_ascii_case("PostgreSql") {
+            db2worm_core::db_names_match(DatabaseEngine::PostgreSql, opt_name, target_name)
+        } else {
+            db2worm_core::db_names_match(DatabaseEngine::MsSql, opt_name, target_name)
+        }
+    };
+    if selected_engine.is_none() {
+        // When `?db=` omits engine, prefer a colliding entry that actually has backups over an empty one.
+        selected_engine = db_map
+            .values()
+            .find(|d| opt_matches_db(&d.engine, &d.name, &selected_db) && d.backup_count > 0)
+            .or_else(|| {
+                db_map
+                    .values()
+                    .find(|d| opt_matches_db(&d.engine, &d.name, &selected_db))
+            })
+            .map(|d| d.engine.clone());
     }
     let available_databases: Vec<RestoreDbOption> = db_map
         .into_values()
         .map(|mut opt| {
-            opt.selected = opt.name.eq_ignore_ascii_case(&selected_db);
+            opt.selected = opt_matches_db(&opt.engine, &opt.name, &selected_db)
+                && selected_engine
+                    .as_deref()
+                    .is_none_or(|e| e.eq_ignore_ascii_case(&opt.engine));
             opt
         })
         .collect();
@@ -2400,6 +2446,9 @@ fn render_restore_page(
                     .unwrap_or_default()
             })
             .unwrap_or_default();
+        if let Some(ref eng) = selected_engine {
+            rows.retain(|r| format!("{:?}", r.manifest.engine).eq_ignore_ascii_case(eng));
+        }
         has_backups = !rows.is_empty();
         is_postgres = rows
             .first()
@@ -2528,24 +2577,53 @@ fn render_restore_page(
                                 native_steps.push((step.backup_kind, native_path));
                             }
                             let first_full = plan.steps.first();
+                            let per_step_logical_files: Vec<Vec<_>> =
+                                plan.steps.iter().map(|s| s.logical_files.clone()).collect();
+                            let use_checksum = plan
+                                .steps
+                                .iter()
+                                .all(|s| s.has_backup_checksums.unwrap_or(true));
+                            let offset_windows: Vec<_> = plan
+                                .steps
+                                .iter()
+                                .map(|s| {
+                                    (
+                                        s.backup_start_utc,
+                                        s.backup_finish_utc,
+                                        s.server_utc_offset_minutes,
+                                    )
+                                })
+                                .collect();
+                            let (stopat_offset, dst_ambiguous) =
+                                db2worm_core::select_stopat_offset_minutes(
+                                    &offset_windows,
+                                    target_utc,
+                                    None,
+                                );
                             let rendered = generate_mssql_restore_script_with_options(
                                 &test_db,
                                 &native_steps,
                                 &MsSqlRestoreScriptOptions {
                                     allow_overwrite: false,
                                     stop_at_utc: target_utc,
-                                    server_utc_offset_minutes: first_full
-                                        .and_then(|s| s.server_utc_offset_minutes),
+                                    server_utc_offset_minutes: stopat_offset,
                                     logical_files: first_full
                                         .map(|s| s.logical_files.as_slice())
                                         .unwrap_or(&[]),
+                                    per_step_logical_files: &per_step_logical_files,
                                     relocate_data_dir: None,
+                                    use_checksum,
                                     ..Default::default()
                                 },
                             )
                             .unwrap_or_else(|e| format!("-- error: {e}"));
+                            let dst_warn = if dst_ambiguous {
+                                "-- WARNING: target timestamp falls between backup steps spanning a DST transition; verify local STOPAT or re-run db2worm-restore with --server-tz-offset.\n"
+                            } else {
+                                ""
+                            };
                             sql_preview = format!(
-                                "-- Step 1: Extract & verify native files using:\n--   db2worm-restore prepare --database \"{}\" --output-dir C:\\DB2WORM-Restore{}\n\n{rendered}",
+                                "{dst_warn}-- Step 1: Extract & verify native files using:\n--   db2worm-restore prepare --database \"{}\" --output-dir C:\\DB2WORM-Restore{}\n\n{rendered}",
                                 plan.database_name,
                                 target_utc
                                     .map(|t| format!(" --stop-at {}", t.to_rfc3339()))
@@ -2600,6 +2678,7 @@ fn render_restore_page(
         btn_calculate: btn_calculate.to_string(),
         heading_chain: heading_chain.to_string(),
         selected_db_url: percent_encode_query_value(&selected_db),
+        selected_engine: selected_engine.unwrap_or_default(),
         stop_at,
         has_custom_stop_at,
         default_worm_subdir: cfg.storage.subdir.clone(),
@@ -3678,10 +3757,30 @@ async fn bulk_add_databases_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    let port = extract_urlencoded_field(&body, "port")
+    let port = match extract_urlencoded_field(&body, "port")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u16>().ok());
+    {
+        None => None,
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                let msg = match ui_locale {
+                    Locale::En => {
+                        format!(
+                            "Invalid TCP port '{raw}': expected integer 1..=65535 (op={op_id})."
+                        )
+                    }
+                    Locale::De => {
+                        format!(
+                            "Ungültiger TCP-Port '{raw}': Ganzzahl 1..=65535 erwartet (op={op_id})."
+                        )
+                    }
+                };
+                return (StatusCode::BAD_REQUEST, msg).into_response();
+            }
+        },
+    };
     let clean = |k: &str| {
         extract_urlencoded_field(&body, k)
             .map(|s| s.trim().to_string())
@@ -4609,7 +4708,17 @@ fn resolve_db_connection_request(
         _ => DatabaseEngine::MsSql,
     };
     let host = clean_opt(&req.host).ok_or_else(|| "Database host is required.".to_string())?;
-    let port = clean_opt(&req.port).and_then(|s| s.parse::<u16>().ok());
+    let port = match clean_opt(&req.port) {
+        None => None,
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                return Err(format!(
+                    "Invalid TCP port '{raw}': expected integer 1..=65535."
+                ));
+            }
+        },
+    };
     let instance_name = clean_opt(&req.instance_name);
     let username = clean_opt(&req.username);
     let password_env = clean_opt(&req.password_env);
@@ -4620,28 +4729,74 @@ fn resolve_db_connection_request(
     let encrypt_connection = req.encrypt_connection.unwrap_or(true);
     let trust_server_certificate =
         engine == DatabaseEngine::MsSql && req.trust_server_certificate.unwrap_or(false);
-    // Only allow reading a process env var when the target host/port/instance already matches a
-    // saved connection/database — preventing arbitrary env-var exfiltration to rogue hosts (#92).
-    let saved_conn = cfg.connections.iter().find(|c| {
-        c.engine == engine
-            && c.host.eq_ignore_ascii_case(&host)
-            && c.port == port
-            && c.instance_name.as_deref().map(str::to_ascii_lowercase)
-                == instance_name.as_deref().map(str::to_ascii_lowercase)
-    });
-    let saved_db = cfg.databases.iter().find(|d| {
-        d.engine == engine
-            && d.host.eq_ignore_ascii_case(&host)
-            && d.port == port
-            && d.instance_name.as_deref().map(str::to_ascii_lowercase)
-                == instance_name.as_deref().map(str::to_ascii_lowercase)
-    });
-    let matches_saved_endpoint = saved_conn.is_some() || saved_db.is_some();
-    if !windows_auth && once_pw.is_none() && password_env.is_some() && !matches_saved_endpoint {
+    // Only allow reusing a saved secret when endpoint, password_env ownership, AND TLS security
+    // level strictly match (no cross-secret lookup or TLS downgrade, #20, #92).
+    let matching_conns: Vec<_> = cfg
+        .connections
+        .iter()
+        .filter(|c| {
+            c.engine == engine
+                && c.host.eq_ignore_ascii_case(&host)
+                && c.port == port
+                && c.instance_name.as_deref().map(str::to_ascii_lowercase)
+                    == instance_name.as_deref().map(str::to_ascii_lowercase)
+        })
+        .collect();
+    let matching_dbs: Vec<_> = cfg
+        .databases
+        .iter()
+        .filter(|d| {
+            d.engine == engine
+                && d.host.eq_ignore_ascii_case(&host)
+                && d.port == port
+                && d.instance_name.as_deref().map(str::to_ascii_lowercase)
+                    == instance_name.as_deref().map(str::to_ascii_lowercase)
+        })
+        .collect();
+    let matches_saved_endpoint = !matching_conns.is_empty() || !matching_dbs.is_empty();
+    let reusing_saved_secret = !windows_auth && once_pw.is_none();
+    if reusing_saved_secret && password_env.is_some() && !matches_saved_endpoint {
         return Err(
             "Testing an unsaved database host requires a one-time password (or save the connection first) so daemon env secrets are never sent to arbitrary hosts (#92)."
                 .to_string(),
         );
+    }
+    if reusing_saved_secret && matches_saved_endpoint {
+        let req_env = password_env.as_deref().unwrap_or("DB2WORM_DB_PASSWORD");
+        let allowed_conn = matching_conns.iter().any(|c| {
+            let saved_env = c
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DB2WORM_DB_PASSWORD");
+            let env_ok = saved_env.eq_ignore_ascii_case(req_env);
+            let tls_ok = !(c.encrypt_connection && !encrypt_connection);
+            let trust_ok = !(engine == DatabaseEngine::MsSql
+                && !c.trust_server_certificate
+                && trust_server_certificate);
+            env_ok && tls_ok && trust_ok
+        });
+        let allowed_db = matching_dbs.iter().any(|d| {
+            let saved_env = d
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DB2WORM_DB_PASSWORD");
+            let env_ok = saved_env.eq_ignore_ascii_case(req_env);
+            let trust_ok = !(engine == DatabaseEngine::MsSql
+                && !d.trust_server_certificate
+                && trust_server_certificate);
+            // Legacy `[[databases]]` entries enforce TLS by default.
+            env_ok && encrypt_connection && trust_ok
+        });
+        if !allowed_conn && !allowed_db {
+            return Err(
+                "Refused reusing stored credentials: password_env, TLS encryption, or certificate trust must match the saved connection without downgrading security (#20)."
+                    .to_string(),
+            );
+        }
     }
     let pw = once_pw.or_else(|| {
         if matches_saved_endpoint {
@@ -4650,9 +4805,10 @@ fn resolve_db_connection_request(
             None
         }
     });
-    let ca_cert_path = saved_conn
-        .and_then(|c| c.ca_cert_path.clone())
-        .or_else(|| saved_db.and_then(|d| d.ca_cert_path.clone()));
+    let ca_cert_path = matching_conns
+        .iter()
+        .find_map(|c| c.ca_cert_path.clone())
+        .or_else(|| matching_dbs.iter().find_map(|d| d.ca_cert_path.clone()));
     Ok(ResolvedDbConn {
         engine,
         host,
@@ -7007,7 +7163,18 @@ async fn export_restore_tests_json(
 fn render_template<T: Template>(tmpl: T) -> Html<String> {
     match tmpl.render() {
         Ok(html) => Html(html),
-        Err(err) => Html(format!("<h1>Template render error</h1><pre>{err}</pre>")),
+        Err(err) => {
+            let escaped = err
+                .to_string()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;");
+            Html(format!(
+                "<h1>Template render error</h1><pre>{escaped}</pre>"
+            ))
+        }
     }
 }
 
@@ -7376,7 +7543,15 @@ fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTa
                 .count();
             let any_checkdb_failed = entries.iter().any(|e| e.last_checkdb_passed == Some(false));
             let all_checkdb_passed = total_entries > 0 && passed_count == total_entries;
-            let last_checkdb_time = entries.iter().filter_map(|e| e.last_checkdb_utc).min();
+            let last_checkdb_time = if any_checkdb_failed {
+                entries
+                    .iter()
+                    .filter(|e| e.last_checkdb_passed == Some(false))
+                    .filter_map(|e| e.last_checkdb_utc)
+                    .max()
+            } else {
+                entries.iter().filter_map(|e| e.last_checkdb_utc).min()
+            };
             let (last_checkdb_badge_class, last_checkdb_label) = if any_checkdb_failed {
                 (
                     "badge-err".to_string(),
@@ -7900,6 +8075,34 @@ async fn save_backup_job_handler(
     let mut candidate = current.clone();
     candidate.jobs.retain(|j| !j.id.eq_ignore_ascii_case(&id));
     candidate.jobs.push(job.clone());
+    if job.enabled {
+        for task in candidate.restore_tasks.iter().filter(|t| t.enabled) {
+            if let Some(target_conn) = candidate
+                .connections
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id) && c.enabled)
+                && let Some(reason) = hotspare_collides_with_backup_source(
+                    &candidate,
+                    target_conn,
+                    &task.source_database,
+                    task.target_database_name.as_deref(),
+                )
+            {
+                return render_backup_jobs_page_with_draft(
+                    &current,
+                    &state.csrf_token,
+                    ui_locale,
+                    ui_theme,
+                    Some(&id),
+                    false,
+                    Some(draft_for_retry(job)),
+                    format!("Rejected backup job: {reason} (op={op_id})"),
+                    true,
+                )
+                .into_response();
+            }
+        }
+    }
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
@@ -8038,9 +8241,10 @@ async fn run_backup_job_handler(
     };
     // Route through JobCoordinator so execution_lock, /jobs/{id}, /health running_jobs,
     // graceful shutdown drain, and OperationId stay unified (#88).
-    let op_id = state
-        .coordinator
-        .spawn_named_job(Arc::clone(&state), id.clone(), action);
+    let op_id =
+        state
+            .coordinator
+            .spawn_named_job(Arc::clone(&state), id.trim().to_string(), action);
     let msg = match ui_locale {
         Locale::De => format!(
             "Backup-Job '{id}' wurde im Hintergrund gestartet ({action:?}, op={op_id}). Status unter /jobs/{op_id} oder Verlauf."
@@ -8557,6 +8761,30 @@ async fn save_restore_task_handler(
         verify_checkdb: get_b("verify_checkdb"),
         checkdb_hour_utc,
     };
+    if task.enabled
+        && let Some(target_conn) = current
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id) && c.enabled)
+        && let Some(reason) = hotspare_collides_with_backup_source(
+            &current,
+            target_conn,
+            &task.source_database,
+            task.target_database_name.as_deref(),
+        )
+    {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Rejected restore task: {reason} (op={op_id})"),
+            true,
+        )
+        .await
+        .into_response();
+    }
     let mut candidate = current.clone();
     candidate
         .restore_tasks
@@ -8882,8 +9110,14 @@ async fn promote_restore_task_handler(
                 let should_disable = match StandbyStateStore::load_checked(&snap.data_dir) {
                     Ok(sb_state) => {
                         let task_entries = sb_state.entries_for_task(&task_id_bg);
+                        let is_wildcard = snap
+                            .restore_tasks
+                            .iter()
+                            .find(|t| t.id.eq_ignore_ascii_case(task_id_bg.trim()))
+                            .is_some_and(|t| t.source_database.trim() == "*");
                         target_db_bg.is_none()
-                            || (!task_entries.is_empty()
+                            || (!is_wildcard
+                                && !task_entries.is_empty()
                                 && task_entries.iter().all(|e| e.promoted_at_utc.is_some()))
                     }
                     Err(err) => {
@@ -9038,6 +9272,8 @@ async fn preview_restore_task_handler(
     }
     if manifests.is_empty() {
         let st_bg = Arc::clone(&state);
+        let target_id_filter = cfg.storage.target_id.clone();
+        let subdir_filter = subdir.clone();
         manifests = tokio::task::spawn_blocking(move || {
             st_bg
                 .catalog
@@ -9046,6 +9282,10 @@ async fn preview_restore_task_handler(
                     c.list_backups(None, usize::MAX)
                         .unwrap_or_default()
                         .into_iter()
+                        .filter(|r| {
+                            r.target_id.eq_ignore_ascii_case(&target_id_filter)
+                                && rel_path_within_subdir(&r.rel_path, &subdir_filter)
+                        })
                         .map(|r| r.manifest)
                         .collect()
                 })
@@ -9220,7 +9460,9 @@ fn collect_wizard_catalog_dbs(
     let Ok(cat) = catalog.lock() else {
         return Vec::new();
     };
-    let rows = cat.list_backups(None, 5000).unwrap_or_default();
+    let rows = cat
+        .list_recent_per_timeline(scope_target_id, scope_subdir, 24)
+        .unwrap_or_default();
     let mut grouped: std::collections::BTreeMap<
         (String, String),
         Vec<db2worm_catalog::CatalogBackupRow>,
@@ -9646,7 +9888,7 @@ async fn wizard_reconstruct_handler(
     let backend = match open_configured_storage(&scan_cfg, smb_pw.as_ref()).await {
         Ok(b) => b,
         Err(err) => {
-            let safe = redact_secret(&err.to_string(), pw_once.as_ref());
+            let safe = redact_secret(&err.to_string(), smb_pw.as_ref());
             return Json(WizardReconstructResponse {
                 ok: false,
                 summary: format!("Storage connection failed: {safe}"),
@@ -9668,30 +9910,42 @@ async fn wizard_reconstruct_handler(
             let root = normalize_rel_path(&subdir).unwrap_or_else(|_| subdir.clone());
             let target_id = scan_cfg.storage.target_id.clone();
             let st_bg = Arc::clone(&state);
-            let (count, dbs) = tokio::task::spawn_blocking(move || {
-                let mut items = Vec::new();
-                for tl in &diag.timelines {
-                    let fallback_db_dir =
-                        join_rel(&root, &sanitize_identifier(&tl.database_name));
-                    for m in &tl.manifests {
-                        let rel = if let Some(dir) = tl.manifest_dirs.get(&m.backup_id) {
-                            join_rel(dir, &m.archive_file_name)
-                        } else {
-                            let tier_dir = join_rel(&fallback_db_dir, m.backup_kind.as_str());
-                            join_rel(&tier_dir, &m.archive_file_name)
-                        };
-                        items.push((rel, m));
+            let persist_res: Result<(usize, Vec<WizardCatalogDb>), String> =
+                tokio::task::spawn_blocking(move || {
+                    let mut items = Vec::new();
+                    for tl in &diag.timelines {
+                        let fallback_db_dir =
+                            join_rel(&root, &sanitize_identifier(&tl.database_name));
+                        for m in &tl.manifests {
+                            let rel = if let Some(dir) = tl.manifest_dirs.get(&m.backup_id) {
+                                join_rel(dir, &m.archive_file_name)
+                            } else {
+                                let tier_dir = join_rel(&fallback_db_dir, m.backup_kind.as_str());
+                                join_rel(&tier_dir, &m.archive_file_name)
+                            };
+                            items.push((rel, m));
+                        }
                     }
-                }
-                let batch: Vec<(&str, &str, &db2worm_core::BackupManifest)> = items
-                    .iter()
-                    .map(|(rel, m)| (target_id.as_str(), rel.as_str(), *m))
-                    .collect();
-                let mut imported = batch.len();
-                if let Ok(cat) = st_bg.catalog.lock() {
-                    if let Ok(c) = cat.record_backups_batch(&batch) {
-                        imported = c;
-                    }
+                    let batch: Vec<(&str, &str, &db2worm_core::BackupManifest)> = items
+                        .iter()
+                        .map(|(rel, m)| (target_id.as_str(), rel.as_str(), *m))
+                        .collect();
+                    let cat = st_bg
+                        .catalog
+                        .lock()
+                        .map_err(|_| "catalog mutex poisoned".to_string())?;
+                    let imported = match cat.record_backups_batch(&batch) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = cat.record_audit_event(&AuditEvent::failure(
+                                op_id,
+                                "wizard.reconstruct",
+                                "E_CATALOG_WRITE",
+                                format!("Failed persisting reconstructed manifests: {err}"),
+                            ));
+                            return Err(format!("Failed persisting reconstructed manifests: {err}"));
+                        }
+                    };
                     let _ = cat.record_audit_event(&AuditEvent::success(
                         op_id,
                         "wizard.reconstruct",
@@ -9699,14 +9953,28 @@ async fn wizard_reconstruct_handler(
                             "Scanned {imported} manifest(s) from WORM storage ({corrupted} unreadable)"
                         ),
                     ));
+                    drop(cat);
+                    Ok((
+                        imported,
+                        collect_wizard_catalog_dbs(&st_bg.catalog, Some(&target_id), Some(&root)),
+                    ))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Catalog persistence task failed: {e}")));
+
+            let (count, dbs) = match persist_res {
+                Ok(pair) => pair,
+                Err(err_msg) => {
+                    return Json(WizardReconstructResponse {
+                        ok: false,
+                        summary: err_msg,
+                        reconstructed_count: 0,
+                        databases: Vec::new(),
+                        operation_id: op_id.to_string(),
+                    })
+                    .into_response();
                 }
-                (
-                    imported,
-                    collect_wizard_catalog_dbs(&st_bg.catalog, Some(&target_id), Some(&root)),
-                )
-            })
-            .await
-            .unwrap_or_default();
+            };
 
             let summary = if corrupted > 0 {
                 format!(
@@ -9729,7 +9997,7 @@ async fn wizard_reconstruct_handler(
             .into_response()
         }
         Err(err) => {
-            let safe = redact_secret(&err.to_string(), pw_once.as_ref());
+            let safe = redact_secret(&err.to_string(), smb_pw.as_ref());
             Json(WizardReconstructResponse {
                 ok: false,
                 summary: format!("Failed scanning WORM manifests: {safe}"),
@@ -9896,105 +10164,20 @@ fn apply_wizard_storage_and_notify(candidate: &mut DaemonConfig, input: WizardSt
     }
 }
 
-fn normalize_db_instance_key(
-    engine: DatabaseEngine,
-    host: &str,
-    port: Option<u16>,
-    instance_name: Option<&str>,
-) -> (DatabaseEngine, String, u16, String) {
-    let h = host.trim().to_ascii_lowercase();
-    let canon_host = match h.as_str() {
-        "localhost" | "127.0.0.1" | "::1" | "." | "(local)" => "localhost".to_string(),
-        _ => h,
-    };
-    let inst = instance_name
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let eff_port = match port {
-        Some(p) if p > 0 => p,
-        _ if engine == DatabaseEngine::PostgreSql => DEFAULT_POSTGRES_PORT,
-        _ if !inst.is_empty() => 0,
-        _ => 1433,
-    };
-    (engine, canon_host, eff_port, inst)
-}
-
 fn hotspare_collides_with_backup_source(
     cfg: &DaemonConfig,
     target_conn: &DbmsConnectionConfig,
     source_database: &str,
     target_database_name: Option<&str>,
 ) -> Option<String> {
-    let target_key = normalize_db_instance_key(
-        target_conn.engine,
-        &target_conn.host,
-        target_conn.port,
-        target_conn.instance_name.as_deref(),
-    );
-    let mut same_instance_all_non_system = false;
-    let mut active_source_dbs: Vec<String> = Vec::new();
-    for db in cfg.databases.iter().filter(|d| d.enabled) {
-        if normalize_db_instance_key(db.engine, &db.host, db.port, db.instance_name.as_deref())
-            == target_key
-        {
-            active_source_dbs.push(db.name.trim().to_string());
-        }
-    }
-    for job in cfg.jobs.iter().filter(|j| j.enabled) {
-        if let Some(src_conn) = cfg
-            .connections
-            .iter()
-            .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id) && c.enabled)
-            && normalize_db_instance_key(
-                src_conn.engine,
-                &src_conn.host,
-                src_conn.port,
-                src_conn.instance_name.as_deref(),
-            ) == target_key
-        {
-            match job.selection_mode {
-                DatabaseSelectionMode::AllNonSystem => {
-                    same_instance_all_non_system = true;
-                }
-                DatabaseSelectionMode::Selected => {
-                    for db_name in &job.selected_databases {
-                        if !db_name.trim().is_empty() {
-                            active_source_dbs.push(db_name.trim().to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !same_instance_all_non_system && active_source_dbs.is_empty() {
-        return None;
-    }
-    if same_instance_all_non_system {
-        return Some(
-            "Safety guard: Hotspare target points to a database instance with an active 'All Non-System Databases' backup job. Overwriting databases on that same instance risks dropping live production databases — point the Hotspare Wizard at a separate Server B or switch the backup job to Selected Databases with a distinct Target Database Name.".to_string(),
-        );
-    }
-    if source_database.trim() == "*" {
-        return Some(
-            "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring would overwrite live production databases — point the Hotspare Wizard at a separate Server B or choose a single source database with a distinct target database name (e.g. 'SalesDb_Standby').".to_string(),
-        );
-    }
-    let effective_target = target_database_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| source_database.trim());
-    if effective_target.eq_ignore_ascii_case(source_database.trim())
-        || active_source_dbs
-            .iter()
-            .any(|src| src.eq_ignore_ascii_case(effective_target))
-    {
-        return Some(format!(
-            "Safety guard: Hotspare target database '{effective_target}' collides with an active backup source on the same database instance. Enter a distinct Target Database Name (e.g. '{}_Standby') that is not backed up by this instance.",
-            source_database.trim()
-        ));
-    }
-    None
+    crate::jobs::check_hotspare_source_collision(
+        &cfg.databases,
+        &cfg.connections,
+        &cfg.jobs,
+        target_conn,
+        source_database,
+        target_database_name,
+    )
 }
 
 async fn wizard_apply_backup_handler(
