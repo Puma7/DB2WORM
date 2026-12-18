@@ -57,12 +57,16 @@ All screenshots below were captured directly from the live embedded `db2wormd` W
 
 Choose what a server should do and verify every credential, WORM share, and push alert live step by step — all three wizards write to the exact same `db2worm.toml` and AES-256-GCM Secret Vault:
 
-- **Backup Server Wizard (5 steps):** Auto-detects Windows/Linux, provides copy-paste Least-Privilege SQL, live-tests DBMS logins & discovers databases, live-tests NAS/S3 + auto-syncs Tailscale target IPs, configures schedules/encryption/Telegram push alerts, runs the 6-barrier `doctor`, and launches the first backup.
-- **Permanent Hotspare Server Wizard (5 steps):** Connects with Read-Only WORM credentials (zero SQLite from Server A), scans NAS manifests, live-tests the standby instance, enables `server.role = "hotspare"` (pausing backup schedules and switching `doctor` to Read-Only probes), and starts continuous `WITH STANDBY`/`NORECOVERY` sync + nightly `DBCC CHECKDB`.
-- **One-Time Disaster Recovery Wizard (4 steps):** Scans WORM manifests without any old catalog, verifies the exact `FULL`/`DIFF`/`LOG` `STOPAT` chain, and offers **both** guided **Live Restore (+ `DBCC CHECKDB` & measured RTO)** with safe `<db>_Recovered` defaults **and** copy-paste T-SQL / PostgreSQL scripts + `db2worm-restore` CLI commands.
+- **Backup Server Wizard (5 steps):** Auto-detects Windows/Linux **and locally running database servers** (MS SQL Server including named instances via SQL Browser, PostgreSQL, plus honest detection for MySQL/MariaDB, Oracle & MongoDB), lets you click *"Use this server →"*, sign in with a least-privilege account to auto-discover databases as checkboxes, live-test NAS/S3 + Tailscale IP auto-sync, configure schedules/encryption/Telegram push alerts, run the 6-barrier `doctor`, and launch the first backup (full manual/remote input always available).
+- **Permanent Hotspare Server Wizard (5 steps):** Connects with Read-Only WORM credentials (zero SQLite from Server A), scans NAS manifests, auto-detects local Hotspare database servers (or accepts manual/remote targets), enables `server.role = "hotspare"` (pausing backup schedules and switching `doctor` to Read-Only probes), and starts continuous `WITH STANDBY`/`NORECOVERY` sync + nightly `DBCC CHECKDB`.
+- **One-Time Disaster Recovery Wizard (4 steps):** Scans WORM manifests without any old catalog, verifies the exact `FULL`/`DIFF`/`LOG` `STOPAT` chain, auto-detects matching local recovery servers with 1-click inline sign-in & target saving, and offers **both** guided **Live Restore (+ `DBCC CHECKDB` & measured RTO)** with safe `<db>_Recovered` defaults **and** copy-paste T-SQL / PostgreSQL scripts + `db2worm-restore` CLI commands.
 
 <p align="center">
   <img src="docs/assets/ui-setup-wizards.png" alt="DB2WORM Guided 3-Wizard Setup Hub" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/ui-auto-discovery.png" alt="DB2WORM Automatic Local Database Server Discovery inside Backup Wizard" width="100%" />
 </p>
 
 ### 2. Overview Dashboard & Honest WORM Badges (`/`)
@@ -144,7 +148,7 @@ flowchart LR
 3. **Atomic WORM Upload, Circuit Breaker & Pending-LOG Replay:** Unique `ULID` filenames -> native verify -> compress -> upload `.7z.part` -> verify remote size -> atomic rename to `.7z` -> write `.manifest.json` last. Interrupted regular MS SQL `LOG` segments are preserved in a durable pending journal and replayed before the next `LOG` so no LSN gap occurs.
 4. **Hash-Verified 7-Zip & AES-256-GCM Secret Vault:** Verifies the SHA-256 hash of `7z.exe`/`7zz` before running, enforces safe resource caps (`-md<=64m`, `-mmt=1..=16|off`), stores secrets encrypted in `<data_dir>/secrets.enc.json` (`zeroize`, env vars always take precedence), and gates encrypted Production mode on `recovery_key_confirmed = true`.
 5. **Database, Disk & Retention Guards:** Dynamic per-tier `DiskGuard`, MS SQL readiness checks (`ONLINE`, `SIMPLE` on `LOG`, pseudo-simple detection), foreign backup detection, weekly-slice `msdb` cleanup, dual-check local staging cleanup, dependency- & WORM-aware retention, and storage exhaustion forecasting.
-6. **Independent Auditing & Push Alerting:** `db2worm-watch` checks archive SHA-256 with `(path, size, mtime)`-keyed bit-rot caching, counts hardware WORM locks, audits MS SQL LSN gaps directly on the NAS, and sends deduplicated alerts + `ALL CLEAR` recovery via **Webhooks**, **Dead-Man's-Switch (`PING_URL`)**, and optional **SMTP**; `db2wormd` additionally supports **native Telegram Bot push** alongside Webhooks, Dead-Man's-Switch, and SMTP.
+6. **Optional Independent Auditing & Push Alerting:** `db2wormd` runs fully standalone with **native Telegram Bot push**, **Webhooks**, **Dead-Man's-Switch (`PING_URL`)**, and optional **SMTP**. If you want extra out-of-band protection against a dead or compromised backup server, you can **optionally** run `db2worm-watch` on your NAS or a second host to validate archive SHA-256 hashes (bit-rot cache), count hardware WORM locks, audit MS SQL LSN gaps, and send deduplicated alerts + `ALL CLEAR` recovery via **Webhooks**, **Dead-Man's-Switch**, and optional **SMTP**.
 
 ### Lightweight Resource Footprint
 

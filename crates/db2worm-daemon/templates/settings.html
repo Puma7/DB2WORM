@@ -224,7 +224,7 @@
         <tr>
           <th>Name</th>
           <th>Engine</th>
-          <th>Host / Instanz</th>
+          <th>{% if is_de %}Host / Instanz{% else %}Host / Instance{% endif %}</th>
           <th>{% if is_de %}Auth &amp; TLS{% else %}Auth &amp; TLS{% endif %}</th>
           <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
         </tr>
@@ -277,7 +277,18 @@
   <div class="sub-panel">
     <div class="sub-panel-title">
       <span>{% if is_de %}Neue DBMS-Verbindung hinzufügen / bearbeiten{% else %}Add / Update DBMS Connection{% endif %}</span>
-      <span id="conn-editing-badge" class="badge badge-warn hidden"></span>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <button type="button" class="btn-secondary btn-sm" id="btn-settings-detect-local" onclick="settingsDetectLocalServers(true)">
+          {% if is_de %}Lokale DB-Server erkennen{% else %}Auto-Detect Local Servers{% endif %}
+        </button>
+        <span id="conn-editing-badge" class="badge badge-warn hidden"></span>
+      </div>
+    </div>
+    <div id="settings-local-detect-wrap" class="detect-panel hidden" style="margin-top:0; margin-bottom:12px;">
+      <div class="detect-head">
+        <strong class="small">{% if is_de %}Auf diesem Server erkannte Datenbankserver (1-Klick-Übernahme oder unten manuell eingeben){% else %}Detected local database servers (1-click pre-fill, or enter manually below){% endif %}</strong>
+      </div>
+      <div id="settings-local-detect-grid" class="detect-grid"></div>
     </div>
     <form id="conn-editor-form" method="post" action="/settings/connections/save" onreset="clearConnEditor(); setTimeout(toggleConnEngineFields, 0)">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
@@ -1004,7 +1015,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <tr>
           <th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th>
           <th>Engine</th>
-          <th>Host / Instanz</th>
+          <th>{% if is_de %}Host / Instanz{% else %}Host / Instance{% endif %}</th>
           <th>{% if is_de %}Anmeldung &amp; Secret{% else %}Auth &amp; Secret{% endif %}</th>
           <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
         </tr>
@@ -1608,6 +1619,93 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     if (badge) {
       badge.textContent = '';
       badge.classList.add('hidden');
+    }
+  }
+
+  async function settingsDetectLocalServers(forceRefresh) {
+    const wrap = document.getElementById('settings-local-detect-wrap');
+    const grid = document.getElementById('settings-local-detect-grid');
+    if (!wrap || !grid) return;
+    wrap.classList.remove('hidden');
+    grid.textContent = IS_DE ? 'Scanne lokale Ports & Dienste (127.0.0.1)…' : 'Scanning local ports & services (127.0.0.1)…';
+    try {
+      const resp = await fetch('/api/databases/local-servers' + (forceRefresh ? '?refresh=1' : ''));
+      const data = await parseJsonResponse(resp);
+      grid.textContent = '';
+      const servers = Array.isArray(data.servers) ? data.servers : [];
+      if (!servers.length) {
+        const p = document.createElement('p');
+        p.className = 'small muted';
+        p.style.margin = '0';
+        p.textContent = IS_DE
+          ? 'Keine lokalen Datenbankserver auf 127.0.0.1 erkannt — trage Host, Port & Zugangsdaten einfach unten manuell ein.'
+          : 'No local database servers detected on 127.0.0.1 — simply enter host, port, and credentials manually below.';
+        grid.appendChild(p);
+        return;
+      }
+      servers.forEach(function (srv) {
+        const card = document.createElement('div');
+        const supported = srv.support_level === 'official' && !!srv.engine_slug;
+        const verified = supported && srv.service_verified === true;
+        card.className = 'detect-card ' + (verified ? 'supported' : 'detected-only');
+        const top = document.createElement('div');
+        top.className = 'detect-card-top';
+        const title = document.createElement('strong');
+        title.className = 'small';
+        title.textContent = srv.display_name;
+        const badge = document.createElement('span');
+        badge.className = 'badge ' + (verified ? 'badge-ok' : 'badge-warn');
+        badge.textContent = verified
+          ? (IS_DE ? 'OS-Dienst · Unterstützt' : 'OS Service · Supported')
+          : supported
+            ? (srv.port
+                ? (IS_DE ? 'Nur Port · Ungeprüft' : 'Port Only · Unverified')
+                : (IS_DE ? 'Dienst · Port ungeprüft' : 'Service · Unverified Port'))
+            : (IS_DE ? 'Erkannt (noch nicht unterstützt)' : 'Detected (not yet supported)');
+        top.appendChild(title);
+        top.appendChild(badge);
+        card.appendChild(top);
+        const meta = document.createElement('div');
+        meta.className = 'small muted';
+        const bits = [];
+        if (srv.version_hint) bits.push(srv.version_hint);
+        if (srv.service_name) bits.push(srv.service_name);
+        if (supported && !verified) {
+          bits.push(IS_DE
+            ? 'Kein aktiver OS-Dienst — bitte manuell unten eintragen'
+            : 'No active OS service — enter manually below');
+        }
+        bits.push(srv.detection_source);
+        meta.textContent = bits.join(' · ');
+        card.appendChild(meta);
+        if (verified) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn-secondary btn-sm';
+          btn.textContent = IS_DE ? 'In Formular übernehmen →' : 'Pre-fill Form →';
+          btn.addEventListener('click', function () {
+            document.getElementById('conn-editor-form')?.reset();
+            clearConnEditor();
+            ['conn_user', 'conn_pw_env', 'conn_vault_pw', 'conn_pw_once'].forEach(function (fid) {
+              const el = document.getElementById(fid);
+              if (el) el.value = '';
+            });
+            document.getElementById('conn_name').value = srv.display_name;
+            document.getElementById('conn_engine').value = srv.engine_slug;
+            document.getElementById('conn_host').value = srv.host || '127.0.0.1';
+            document.getElementById('conn_port').value = srv.port ? String(srv.port) : '';
+            document.getElementById('conn_instance').value = srv.instance_name || '';
+            const winCb = document.getElementById('conn_win_auth');
+            if (winCb) winCb.checked = !!srv.suggested_windows_auth;
+            toggleConnEngineFields();
+            document.getElementById('conn_user')?.focus();
+          });
+          card.appendChild(btn);
+        }
+        grid.appendChild(card);
+      });
+    } catch (e) {
+      grid.textContent = String(e);
     }
   }
 
