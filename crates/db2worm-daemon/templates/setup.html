@@ -606,14 +606,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="field-grid-3" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="w2_engine">Engine</label>
-          <select id="w2_engine">
+          <select id="w2_engine" onchange="toggleW2EngineFields()">
             <option value="mssql">Microsoft SQL Server (2019+)</option>
             <option value="postgresql">PostgreSQL (14+)</option>
           </select>
         </div>
         <div class="field"><label class="field-label" for="w2_db_host">Host</label><input id="w2_db_host" type="text" value="127.0.0.1" /></div>
         <div class="field"><label class="field-label" for="w2_db_port">Port (optional)</label><input id="w2_db_port" type="number" min="1" max="65535" placeholder="1433 / 5432" /></div>
-        <div class="field"><label class="field-label" for="w2_db_instance">MS SQL Instance</label><input id="w2_db_instance" type="text" placeholder="HOTSPARE" /></div>
+        <div class="field" id="w2_instance_wrap"><label class="field-label" for="w2_db_instance">MS SQL Instance</label><input id="w2_db_instance" type="text" placeholder="HOTSPARE" /></div>
         <div class="field"><label class="field-label" for="w2_db_user">{% if is_de %}Restore-Login{% else %}Restore Login{% endif %}</label><input id="w2_db_user" type="text" placeholder="db2worm_restore" /></div>
         <div class="field">
           <label class="field-label" for="w2_db_pw_env">{% if is_de %}Tresor-Key{% else %}Vault Key{% endif %}</label>
@@ -626,9 +626,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <button type="button" class="btn-secondary btn-sm" onclick="wizardTestDb('w2')">{% if is_de %}Hotspare-Instanz testen{% else %}Test Hotspare Instance{% endif %}</button>
       </div>
       <div style="display:flex; gap:18px; flex-wrap:wrap; margin-top:10px;">
-        <label class="check-row"><input id="w2_win_auth" type="checkbox" /><span>Windows Auth (SSPI)</span></label>
+        <label class="check-row" id="w2_win_auth_wrap"><input id="w2_win_auth" type="checkbox" /><span>Windows Auth (SSPI)</span></label>
         <label class="check-row"><input id="w2_encrypt_conn" type="checkbox" checked /><span>TLS Encrypt</span></label>
-        <label class="check-row"><input id="w2_trust_cert" type="checkbox" checked /><span>Trust Server Certificate</span></label>
+        <label class="check-row" id="w2_trust_wrap"><input id="w2_trust_cert" type="checkbox" checked /><span>Trust Server Certificate</span></label>
       </div>
       <div id="w2-db-res" class="inline-result" role="status" aria-live="polite"></div>
     </div>
@@ -1038,6 +1038,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     document.getElementById('w1_trust_wrap')?.classList.toggle('hidden', eng !== 'mssql');
   }
 
+  function toggleW2EngineFields() {
+    const isMsSql = document.getElementById('w2_engine')?.value === 'mssql';
+    document.getElementById('w2_instance_wrap')?.classList.toggle('hidden', !isMsSql);
+    document.getElementById('w2_win_auth_wrap')?.classList.toggle('hidden', !isMsSql);
+    document.getElementById('w2_trust_wrap')?.classList.toggle('hidden', !isMsSql);
+  }
+
   function toggleW1SelMode() {
     const mode = document.querySelector('input[name="w1_sel_mode"]:checked')?.value || 'all_non_system';
     document.getElementById('w1-selected-wrap')?.classList.toggle('hidden', mode !== 'selected');
@@ -1355,6 +1362,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     if (tInput && (!tInput.value || tInput.value.endsWith('_Recovered'))) {
       tInput.value = db.name + '_Recovered';
     }
+    toggleW3OverwriteConfirm();
     const pts = db.points || [];
     pts.forEach(function (pt, idx) {
       const btn = document.createElement('button');
@@ -1748,6 +1756,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const pwVal = document.getElementById('w2_db_pw_val');
       if (pwVal) pwVal.value = '';
       document.getElementById('w2_engine').value = srv.engine_slug || 'mssql';
+      toggleW2EngineFields();
       document.getElementById('w2_db_host').value = srv.host || '127.0.0.1';
       document.getElementById('w2_db_port').value = srv.port ? String(srv.port) : '';
       document.getElementById('w2_db_instance').value = srv.instance_name || '';
@@ -1822,12 +1831,15 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     } catch (e) { showBox('w3-qc-res', false, String(e), []); }
   }
 
-  // Support deep links: /setup?wizard=backup|hotspare|disaster + initial local server auto-discovery
+  // Support deep links: /setup?wizard=backup|hotspare|disaster and #wizard-* hashes + initial local server auto-discovery
   (function () {
     loadLocalDbServers(false);
+    toggleW2EngineFields();
     const qWiz = new URLSearchParams(window.location.search).get('wizard');
-    if (qWiz === 'backup' || qWiz === 'hotspare' || qWiz === 'disaster') {
-      openWizard(qWiz);
+    const hWiz = (window.location.hash || '').replace(/^#wizard-/, '');
+    const targetWiz = qWiz || (window.location.hash.startsWith('#wizard-') ? hWiz : '');
+    if (targetWiz === 'backup' || targetWiz === 'hotspare' || targetWiz === 'disaster') {
+      openWizard(targetWiz);
     }
   })();
 </script>

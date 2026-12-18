@@ -55,7 +55,7 @@
           </td>
           <td class="cell-wrap">
             <div class="small">{{ j.schedule_label }}</div>
-            <div class="small muted">Next: {{ j.next_run_label }}</div>
+            <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
           </td>
           <td class="cell-wrap">
             <span class="badge badge-info">{{ j.compression_label }}</span>

@@ -445,6 +445,12 @@ impl DaemonConfig {
                 "storage.s3_endpoint is required when storage.s3_bucket is configured".to_string(),
             ));
         }
+        if let Some(env_name) = self.storage.s3_access_key_env.as_deref() {
+            validate_env_var_name("storage.s3_access_key_env", env_name)?;
+        }
+        if let Some(env_name) = self.storage.s3_secret_key_env.as_deref() {
+            validate_env_var_name("storage.s3_secret_key_env", env_name)?;
+        }
         let mut seen_names = std::collections::HashSet::new();
         for db in &self.databases {
             if db.name.trim().is_empty() || db.host.trim().is_empty() {
@@ -503,17 +509,7 @@ impl DaemonConfig {
         if let Some(ref tg) = self.notify.telegram {
             db2worm_notify::validate_telegram_chat_id(&tg.chat_id)
                 .map_err(ConfigError::Validation)?;
-            let env_name = tg.bot_token_env.trim();
-            if env_name.is_empty()
-                || !env_name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return Err(ConfigError::Validation(
-                    "notify.telegram.bot_token_env must be a valid environment variable name"
-                        .to_string(),
-                ));
-            }
+            validate_env_var_name("notify.telegram.bot_token_env", &tg.bot_token_env)?;
         }
         validate_multi_server_config(
             &self.server,
@@ -524,6 +520,20 @@ impl DaemonConfig {
         .map_err(ConfigError::Validation)?;
         Ok(())
     }
+}
+
+fn validate_env_var_name(field_name: &str, raw: &str) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(ConfigError::Validation(format!(
+            "{field_name} must be a valid environment variable name"
+        )));
+    }
+    Ok(())
 }
 
 /// Returns `true` ONLY when `bind_addr` listens strictly on a loopback address (`127.x.x.x`, `::1`, or `localhost`, #47).
@@ -815,5 +825,29 @@ mod tests {
         );
         st.s3_endpoint = Some("https://s3.eu-central-1.amazonaws.com".to_string());
         assert_eq!(extract_tailscale_ip_from_storage(&st), None);
+    }
+
+    #[test]
+    fn validates_s3_and_telegram_env_var_names() {
+        let mut cfg = DaemonConfig::default();
+        cfg.storage.s3_access_key_env = Some("AWS_ACCESS_KEY_ID".to_string());
+        cfg.storage.s3_secret_key_env = Some("AWS_SECRET_ACCESS_KEY".to_string());
+        assert!(cfg.validate().is_ok());
+
+        for bad in ["", "   ", "BAD-KEY", r"BAD\KEY", "BAD\nKEY"] {
+            let mut bad_ak = DaemonConfig::default();
+            bad_ak.storage.s3_access_key_env = Some(bad.to_string());
+            assert!(
+                bad_ak.validate().is_err(),
+                "expected invalid s3_access_key_env for {bad:?}"
+            );
+
+            let mut bad_sk = DaemonConfig::default();
+            bad_sk.storage.s3_secret_key_env = Some(bad.to_string());
+            assert!(
+                bad_sk.validate().is_err(),
+                "expected invalid s3_secret_key_env for {bad:?}"
+            );
+        }
     }
 }

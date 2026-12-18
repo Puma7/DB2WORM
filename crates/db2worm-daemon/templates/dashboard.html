@@ -64,7 +64,7 @@
   </div>
   <div class="meta-strip">
     <div class="meta-box">
-      <div class="meta-k">{% if is_de %}Letzte IP{% else %}Host IP{% endif %}</div>
+      <div class="meta-k">{% if is_de %}Host-IP{% else %}Host IP{% endif %}</div>
       <div class="meta-v mono">{{ host.local_ip }}</div>
     </div>
     <div class="meta-box">
@@ -217,7 +217,7 @@
           <td>
             <div class="small">{{ c.auth }}</div>
             <div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
-              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}✓ Auth OK{% else %}Env missing{% endif %}</span>
+              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}✓ Auth OK{% else %}{% if is_de %}Env fehlt{% else %}Env missing{% endif %}{% endif %}</span>
               {% if c.encrypt_connection %}<span class="badge badge-info">TLS</span>{% endif %}
               {% if c.trust_server_certificate %}<span class="badge badge-warn">TrustCert</span>{% endif %}
             </div>
@@ -279,7 +279,7 @@
           </td>
           <td class="cell-wrap">
             <div class="small">{{ j.schedule_label }}</div>
-            <div class="small muted">Next: {{ j.next_run_label }}</div>
+            <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
           </td>
           <td class="cell-wrap">
             <span class="badge badge-info">{{ j.compression_label }}</span>

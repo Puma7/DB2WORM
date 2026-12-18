@@ -18,8 +18,22 @@ cargo run -p db2worm-daemon -- init-config --output ./tmp-test.toml
 # In ./tmp-test.toml set:
 #   network_profile = "offline_lan"
 #   [storage] local_path = "./tmp-nas"  (and comment out smb_unc)
-#   [[databases]] name = "db2worm_test", engine = "postgresql", host = "127.0.0.1", port = 54320, username = "postgres", password_env = "DB2WORM_PG_PASSWORD"
-#   [[databases]] name = "master", engine = "mssql", host = "127.0.0.1", port = 14330, username = "sa", password_env = "DB2WORM_MSSQL_PASSWORD", trust_server_certificate = true
+#   [[databases]]
+#   name = "db2worm_test"
+#   engine = "postgresql"
+#   host = "127.0.0.1"
+#   port = 54320
+#   username = "postgres"
+#   password_env = "DB2WORM_PG_PASSWORD"
+#
+#   [[databases]]
+#   name = "master"
+#   engine = "mssql"
+#   host = "127.0.0.1"
+#   port = 14330
+#   username = "sa"
+#   password_env = "DB2WORM_MSSQL_PASSWORD"
+#   trust_server_certificate = true
 
 # 3. Verify atomic storage upload & SHA-256 read-back into _worm_probes/ (no DB needed)
 cargo run -p db2worm-daemon -- test-storage --config ./tmp-test.toml

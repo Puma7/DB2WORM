@@ -87,8 +87,8 @@ jobs:
             if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$|packaging/|installer/)' <<< "$changed_files"; then
               rust_changed=true
             fi
-            # Run full mutation suite when CI workflow, workspace manifest, or lockfile changes.
-            if grep -Eq '^(\.github/workflows/ci\.yml$|Cargo\.toml$|Cargo\.lock$)' <<< "$changed_files"; then
+            # Run full mutation suite when CI workflow, workspace or crate manifest, or lockfile changes.
+            if grep -Eq '^(\.github/workflows/ci\.yml$|Cargo\.toml$|crates/[^/]+/Cargo\.toml$|Cargo\.lock$)' <<< "$changed_files"; then
               full_mutations=true
             fi
           fi
@@ -152,7 +152,7 @@ jobs:
               "crate": "db2worm-daemon",
               "files": "--file crates/db2worm-daemon/src/scheduler.rs",
               "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
-              "watch_regex": "^crates/db2worm-daemon/src/(scheduler|main)\\.rs$"
+              "watch_regex": "^crates/db2worm-daemon/(src/(scheduler|main)\\.rs|tests/e2e_chaos\\.rs)$"
             },
             {
               "label": "db2worm-daemon (config)",

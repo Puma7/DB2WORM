@@ -47,6 +47,16 @@ HEALTH_ADDR="${BIND_ADDR/#0.0.0.0:/127.0.0.1:}"
 HEALTH_ADDR="${HEALTH_ADDR/#\[::\]:/127.0.0.1:}"
 HEALTH_URL="http://${HEALTH_ADDR}/health"
 
+# 0. Verify required health-check prerequisite before making any system changes (#43)
+if ! command -v curl >/dev/null 2>&1; then
+  if [[ "${FORCE_RESTART}" -eq 1 ]]; then
+    echo "WARNING: curl not installed and --force set; skipping active-backup drain and live /health checks." >&2
+  else
+    echo "ERROR: curl is required to drain active backups and verify live /health (install curl or pass --force)." >&2
+    exit 1
+  fi
+fi
+
 # 1. Ensure dedicated unprivileged service account exists (#23)
 if ! getent group "${SERVICE_GROUP}" >/dev/null 2>&1; then
   groupadd --system "${SERVICE_GROUP}"
@@ -138,31 +148,50 @@ if [[ -f "${UNIT_PATH}" ]]; then
   cp -f "${UNIT_PATH}" "${UNIT_PATH}.prev"
 fi
 UNIT_TMP="$(mktemp "${UNIT_PATH}.XXXXXX")"
+trap 'rm -f "${UNIT_TMP:-}"' EXIT
 "${BIN_DIR}/db2wormd" print-systemd \
   --binary "${BIN_DIR}/db2wormd" \
   --config "${ETC_DIR}/db2worm.toml" \
   --data-dir "${DATA_DIR}" \
   > "${UNIT_TMP}"
 if [[ ! -s "${UNIT_TMP}" ]]; then
-  rm -f "${UNIT_TMP}"
   echo "ERROR: print-systemd produced an empty unit file; aborting upgrade." >&2
   exit 1
 fi
 chmod 0644 "${UNIT_TMP}"
 mv -f "${UNIT_TMP}" "${UNIT_PATH}"
+UNIT_TMP=""
+
+rollback_unit() {
+  if [[ -f "${UNIT_PATH}.prev" ]]; then
+    echo "Rolling back systemd unit from ${UNIT_PATH}.prev..." >&2
+    cp -f "${UNIT_PATH}.prev" "${UNIT_PATH}"
+    systemctl daemon-reload || true
+    if [[ "${WAS_ACTIVE}" -eq 1 ]]; then
+      systemctl restart db2worm.service || true
+    fi
+  fi
+}
 
 systemctl daemon-reload
 systemctl enable db2worm.service
 if [[ "${WAS_ACTIVE}" -eq 1 ]]; then
-  systemctl restart db2worm.service
+  if ! systemctl restart db2worm.service; then
+    rollback_unit
+    exit 1
+  fi
 else
-  systemctl start db2worm.service
+  if ! systemctl start db2worm.service; then
+    rollback_unit
+    exit 1
+  fi
 fi
 
 # 6. Verify service is active and running version matches installed binary (#75, #100)
 if ! systemctl is-active --quiet db2worm.service; then
   echo "ERROR: db2worm.service failed to enter active state after start/restart!" >&2
   journalctl -u db2worm.service -n 20 --no-pager >&2 || true
+  rollback_unit
   exit 1
 fi
 INSTALLED_VER="$("${BIN_DIR}/db2wormd" --version | awk '{print $2}')"
@@ -178,12 +207,18 @@ if command -v curl >/dev/null 2>&1; then
   if [[ -z "${LIVE_HEALTH}" ]]; then
     echo "ERROR: db2worm.service is active but ${HEALTH_URL} did not respond within 10s!" >&2
     journalctl -u db2worm.service -n 20 --no-pager >&2 || true
+    rollback_unit
     exit 1
   fi
   if [[ "${LIVE_HEALTH}" != *"\"version\":\"${INSTALLED_VER}\""* ]]; then
     echo "ERROR: Version mismatch after upgrade! Installed=${INSTALLED_VER}, live /health=${LIVE_HEALTH}" >&2
+    rollback_unit
     exit 1
   fi
+elif [[ "${FORCE_RESTART}" -ne 1 ]]; then
+  echo "ERROR: curl is required to verify live /health version after start/restart (install curl or pass --force)." >&2
+  rollback_unit
+  exit 1
 fi
 
 echo "DB2WORM ${INSTALLED_VER} installed and running. Put local unit overrides in ${DROPIN_DIR}/override.conf."

@@ -24,7 +24,7 @@ These standards are binding for all contributors and AI agents working on **DB2W
 
 ## 3. Architecture, UX & Observability
 
-* **Stack:** Pure Rust workspace producing `db2wormd` (Windows Service / `systemd` + embedded `Askama + HTMX` local Web UI on `127.0.0.1`, zero Node.js build), `db2worm-watch` (optional NAS watcher), and `db2worm-restore` (portable disaster-recovery binary).
+* **Stack:** Pure Rust workspace producing `db2wormd` (Windows Service / `systemd` + embedded `Askama + vanilla JS` local Web UI on `127.0.0.1`, zero Node.js build), `db2worm-watch` (optional NAS watcher), and `db2worm-restore` (portable disaster-recovery binary).
 * **Single Source of Truth:** Business rules, validations, and data models live once in `db2worm-core`.
 * **Backward Compatibility:** Version manifest schemas (`schema_version`) and SQLite migrations; never break existing backups or restore paths.
 * **Simple, Clear Web UI (Phase 1+):**

@@ -210,6 +210,8 @@
       document.documentElement.setAttribute('data-theme', ev.newValue);
       const meta = document.querySelector('meta[name="color-scheme"]');
       if (meta) meta.setAttribute('content', ev.newValue);
+      const themeSelect = document.getElementById('theme');
+      if (themeSelect) themeSelect.value = ev.newValue;
       syncThemeControls(ev.newValue);
     }
   });
