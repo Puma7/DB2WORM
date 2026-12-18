@@ -368,9 +368,9 @@
       <summary>{% if is_de %}Empfehlung: Minimal berechtigten Backup-Benutzer anlegen (Least-Privilege SQL-Vorlagen — MS SQL 2019+ &amp; PostgreSQL 14+){% else %}Recommended: Create a Least-Privilege Backup Login (SQL Templates — MS SQL 2019+ &amp; PostgreSQL 14+){% endif %}</summary>
       <p class="small muted" style="margin-top:8px;">
         {% if is_de %}
-          <strong>Wichtig für MS SQL:</strong> Ein rein lesender Benutzer (<code>db_datareader</code>) reicht für <code>BACKUP DATABASE/LOG</code> <strong>nicht</strong> aus — aber <code>sysadmin</code> ist auch nicht nötig! Die Rolle <code>db_backupoperator</code> darf ausschließlich sichern, hat aber <strong>keinerlei SELECT/INSERT/UPDATE/DELETE-Rechte auf Tabellendaten</strong>. Offiziell getestet ab <strong>MS SQL Server 2019+</strong> und <strong>PostgreSQL 14+</strong> (ältere Versionen können funktionieren).
+          <strong>Wichtig für MS SQL:</strong> Ein rein lesender Benutzer (<code>db_datareader</code>) reicht für <code>BACKUP DATABASE/LOG</code> <strong>nicht</strong> aus — aber <code>sysadmin</code> ist auch nicht nötig! Die Rolle <code>db_backupoperator</code> darf sichern, hat aber <strong>keinerlei SELECT/INSERT/UPDATE/DELETE-Rechte auf Benutzertabellen</strong>; zusätzlich verlangt SQL Server für <code>RESTORE VERIFYONLY/HEADERONLY/FILELISTONLY</code> das Recht <code>CREATE DATABASE</code> in <code>master</code>. Offiziell getestet ab <strong>MS SQL Server 2019+</strong> und <strong>PostgreSQL 14+</strong> (ältere Versionen können funktionieren).
         {% else %}
-          <strong>MS SQL note:</strong> A read-only user (<code>db_datareader</code>) cannot run <code>BACKUP DATABASE/LOG</code>, yet <code>sysadmin</code> is unnecessary! The <code>db_backupoperator</code> role allows backups while granting <strong>zero SELECT/INSERT/UPDATE/DELETE rights on table data</strong>. Officially verified on <strong>MS SQL Server 2019+</strong> and <strong>PostgreSQL 14+</strong> (older versions may work).
+          <strong>MS SQL note:</strong> A read-only user (<code>db_datareader</code>) cannot run <code>BACKUP DATABASE/LOG</code>, yet <code>sysadmin</code> is unnecessary! The <code>db_backupoperator</code> role allows backups with <strong>zero SELECT/INSERT/UPDATE/DELETE rights on user tables</strong>; SQL Server also requires <code>CREATE DATABASE</code> in <code>master</code> specifically to run <code>RESTORE VERIFYONLY/HEADERONLY/FILELISTONLY</code>. Officially verified on <strong>MS SQL Server 2019+</strong> and <strong>PostgreSQL 14+</strong> (older versions may work).
         {% endif %}
       </p>
       <div class="sql-guide-head">
@@ -381,7 +381,18 @@
 GRANT VIEW SERVER STATE TO [db2worm_backup];
 GRANT VIEW ANY DATABASE TO [db2worm_backup];
 
--- Repeat for each database to back up:
+-- Required by SQL Server for RESTORE VERIFYONLY / HEADERONLY / FILELISTONLY:
+USE [master];
+CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
+GRANT CREATE DATABASE TO [db2worm_backup];
+
+-- Foreign backup detection (works even if guest is disabled in msdb):
+USE [msdb];
+CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
+GRANT SELECT ON dbo.backupset TO [db2worm_backup];
+GRANT SELECT ON dbo.backupmediafamily TO [db2worm_backup];
+
+-- Repeat for each database to back up (zero SELECT/INSERT/UPDATE/DELETE on user tables):
 USE [YourDatabase];
 CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
 ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];</pre>
@@ -837,7 +848,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         {% if telegram_secret_source == "vault" %}
           {% if is_de %}✓ Telegram-Token im Tresor{% else %}✓ Telegram Token in Vault{% endif %}
         {% else if telegram_secret_source == "env" %}
-          ✓ DB2WORM_TELEGRAM_BOT_TOKEN (Env)
+          ✓ {{ telegram_token_env }} (Env)
         {% else %}
           {% if is_de %}Telegram optional{% else %}Telegram optional{% endif %}
         {% endif %}
@@ -858,13 +869,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="field">
           <label class="field-label" for="vault_telegram_token">
-            {% if is_de %}Telegram Bot-Token im Tresor (<code>DB2WORM_TELEGRAM_BOT_TOKEN</code>){% else %}Telegram Bot Token in Vault (<code>DB2WORM_TELEGRAM_BOT_TOKEN</code>){% endif %}
+            {% if is_de %}Telegram Bot-Token im Tresor (<code>{{ telegram_token_env }}</code>){% else %}Telegram Bot Token in Vault (<code>{{ telegram_token_env }}</code>){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Erstelle in Telegram einen Bot via @BotFather und speichere das Token hier AES-256-GCM verschlüsselt im Tresor (niemals im Klartext in db2worm.toml).{% else %}Create a bot via @BotFather in Telegram and store the token here encrypted in the Secret Vault (never written to db2worm.toml).{% endif %}">?</span>
           </label>
           <div class="pw-input-row">
             <input id="vault_telegram_token" type="password" autocomplete="new-password" placeholder="{% if telegram_token_env_set %}{% if is_de %}Bereits hinterlegt — zum Überschreiben eingeben{% else %}Already configured — enter to rotate{% endif %}{% else %}123456789:AAH...{% endif %}" />
             <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_telegram_token" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
-            <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="DB2WORM_TELEGRAM_BOT_TOKEN" data-input-id="vault_telegram_token" data-result-id="telegram-vault-result" data-badge-id="badge-secret-telegram">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
+            <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="{{ telegram_token_env }}" data-input-id="vault_telegram_token" data-result-id="telegram-vault-result" data-badge-id="badge-secret-telegram">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
           </div>
         </div>
       </div>
@@ -1407,7 +1418,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <option value="DB2WORM_SMB_PASSWORD"></option>
           <option value="DB2WORM_7Z_PASSWORD"></option>
           <option value="DB2WORM_DB_PASSWORD"></option>
-          <option value="DB2WORM_TELEGRAM_BOT_TOKEN"></option>
+          <option value="{{ telegram_token_env }}"></option>
+          {% if telegram_token_env != "DB2WORM_TELEGRAM_BOT_TOKEN" %}<option value="DB2WORM_TELEGRAM_BOT_TOKEN"></option>{% endif %}
           <option value="DB2WORM_SMTP_PASSWORD"></option>
           <option value="DB2WORM_S3_ACCESS_KEY"></option>
           <option value="DB2WORM_S3_SECRET_KEY"></option>
@@ -1510,6 +1522,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   const IS_DE = {% if is_de %}true{% else %}false{% endif %};
   const S3_AK_ENV = "{{ s3_ak_env }}";
   const S3_SK_ENV = "{{ s3_sk_env }}";
+  const TELEGRAM_TOKEN_ENV = "{{ telegram_token_env }}";
   let S3_AK_SRC = "{{ s3_ak_source }}";
   let S3_SK_SRC = "{{ s3_sk_source }}";
   let SMB_SRC = "{{ smb_secret_source }}";
@@ -2264,7 +2277,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       updateSecretBadge('badge-secret-7z', source);
     } else if (key === 'DB2WORM_SMTP_PASSWORD') {
       updateSecretBadge('badge-secret-smtp', source);
-    } else if (key === 'DB2WORM_TELEGRAM_BOT_TOKEN') {
+    } else if (key === TELEGRAM_TOKEN_ENV.toUpperCase()) {
       updateSecretBadge('badge-secret-telegram', source);
     } else if (key === S3_AK_ENV.toUpperCase()) {
       S3_AK_SRC = source;

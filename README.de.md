@@ -140,14 +140,25 @@ DB2WORM ist **offiziell getestet und verifiziert ab Microsoft SQL Server 2019+ u
 
 Lege für DB2WORM immer einen **eigenen, minimal berechtigten Backup-Benutzer** statt `sa` / `sysadmin` / `postgres` an:
 
-- **Microsoft SQL Server 2019+ (Backup-Quelle — Server A):** Ein rein lesender Benutzer (`db_datareader`) darf **kein** `BACKUP DATABASE`/`BACKUP LOG` ausführen — `sysadmin` ist aber genauso unnötig! Die Rolle **`db_backupoperator`** erlaubt ausschließlich Sicherungen und gibt **keinerlei `SELECT`/`INSERT`/`UPDATE`/`DELETE`-Rechte auf Tabellendaten**:
+- **Microsoft SQL Server 2019+ (Backup-Quelle — Server A):** Ein rein lesender Benutzer (`db_datareader`) darf **kein** `BACKUP DATABASE`/`BACKUP LOG` ausführen — `sysadmin` ist aber genauso unnötig! Die Rolle **`db_backupoperator`** erlaubt Sicherungen bei **keinerlei `SELECT`/`INSERT`/`UPDATE`/`DELETE`-Rechten auf Benutzertabellen**; zusätzlich verlangt SQL Server für `RESTORE VERIFYONLY`, `RESTORE HEADERONLY` und `RESTORE FILELISTONLY` das Recht `CREATE DATABASE` in `master` sowie `SELECT` auf die `msdb`-Backuphistorie:
 
   ```sql
   CREATE LOGIN [db2worm_backup] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
   GRANT VIEW SERVER STATE TO [db2worm_backup];
   GRANT VIEW ANY DATABASE TO [db2worm_backup];
 
-  -- Für jede zu sichernde Datenbank wiederholen:
+  -- Von SQL Server zwingend für RESTORE VERIFYONLY / HEADERONLY / FILELISTONLY verlangt:
+  USE [master];
+  CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
+  GRANT CREATE DATABASE TO [db2worm_backup];
+
+  -- Fremdbackup-Erkennung (funktioniert auch wenn guest in msdb deaktiviert ist):
+  USE [msdb];
+  CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
+  GRANT SELECT ON dbo.backupset TO [db2worm_backup];
+  GRANT SELECT ON dbo.backupmediafamily TO [db2worm_backup];
+
+  -- Für jede zu sichernde Datenbank wiederholen (keinerlei SELECT/INSERT/UPDATE/DELETE auf Benutzertabellen):
   USE [YourDatabase];
   CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
   ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];

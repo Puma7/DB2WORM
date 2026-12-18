@@ -187,14 +187,25 @@ DB2WORM is **officially verified on Microsoft SQL Server 2019+ and PostgreSQL 14
 
 Always create a **dedicated least-privilege login** for DB2WORM instead of `sa` / `sysadmin` / `postgres`:
 
-- **Microsoft SQL Server 2019+ (Backup Source — Server A):** A read-only `db_datareader` user **cannot** execute `BACKUP DATABASE`/`BACKUP LOG`, yet `sysadmin` is unnecessary. Grant **`db_backupoperator`** per database — it permits backups while granting **zero `SELECT`/`INSERT`/`UPDATE`/`DELETE` rights on table data**:
+- **Microsoft SQL Server 2019+ (Backup Source — Server A):** A read-only `db_datareader` user **cannot** execute `BACKUP DATABASE`/`BACKUP LOG`, yet `sysadmin` is unnecessary. Grant **`db_backupoperator`** per database (zero `SELECT`/`INSERT`/`UPDATE`/`DELETE` rights on user tables), `CREATE DATABASE` in `master` (explicitly required by SQL Server to run `RESTORE VERIFYONLY`, `RESTORE HEADERONLY`, and `RESTORE FILELISTONLY`), and `SELECT` on `msdb` backup history tables:
 
   ```sql
   CREATE LOGIN [db2worm_backup] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
   GRANT VIEW SERVER STATE TO [db2worm_backup];
   GRANT VIEW ANY DATABASE TO [db2worm_backup];
 
-  -- Repeat for each database to back up:
+  -- Required by SQL Server for RESTORE VERIFYONLY / HEADERONLY / FILELISTONLY:
+  USE [master];
+  CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
+  GRANT CREATE DATABASE TO [db2worm_backup];
+
+  -- Foreign backup detection (works even if guest is disabled in msdb):
+  USE [msdb];
+  CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
+  GRANT SELECT ON dbo.backupset TO [db2worm_backup];
+  GRANT SELECT ON dbo.backupmediafamily TO [db2worm_backup];
+
+  -- Repeat for each database to back up (zero SELECT/INSERT/UPDATE/DELETE on user tables):
   USE [YourDatabase];
   CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
   ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];

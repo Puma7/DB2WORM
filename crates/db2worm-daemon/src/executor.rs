@@ -1439,10 +1439,11 @@ pub async fn execute_named_backup_job_with_options(
         && (job.notifications.notify_on_success || job.notifications.send_email_confirmation)
     {
         let mut notify_cfg = hydrated_notify_config(&effective_cfg);
-        if !job.notifications.notify_on_success && job.notifications.send_email_confirmation {
-            // Email-only confirmation requested without webhook noise
-            notify_cfg.webhook_urls.clear();
-        }
+        filter_notify_config_for_success_confirmation(
+            &mut notify_cfg,
+            job.notifications.notify_on_success,
+            job.notifications.send_email_confirmation,
+        );
         if let Ok(notifier) = Notifier::new(notify_cfg) {
             let _ = notifier
                 .dispatch_report(&NotificationMessage {
@@ -1463,6 +1464,20 @@ pub async fn execute_named_backup_job_with_options(
     }
 
     summary
+}
+
+/// Filters `NotifyConfig` for job success confirmations: when `send_email_confirmation = true`
+/// and `notify_on_success = false`, clears both webhooks and Telegram push channels so only SMTP
+/// email confirmations are sent.
+pub(crate) fn filter_notify_config_for_success_confirmation(
+    notify_cfg: &mut db2worm_notify::NotifyConfig,
+    notify_on_success: bool,
+    send_email_confirmation: bool,
+) {
+    if !notify_on_success && send_email_confirmation {
+        notify_cfg.webhook_urls.clear();
+        notify_cfg.telegram = None;
+    }
 }
 
 /// Resolves a live database verifier for automated restore tests (`RestoreTest`):
@@ -1914,4 +1929,53 @@ pub async fn promote_standby_mirror_task(
     }
 
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use db2worm_notify::{NotifyConfig, SmtpConfig, SmtpTlsMode, TelegramConfig};
+
+    use super::filter_notify_config_for_success_confirmation;
+
+    fn sample_notify_config() -> NotifyConfig {
+        NotifyConfig {
+            webhook_urls: vec!["https://hooks.example.com/alert".to_string()],
+            smtp: Some(SmtpConfig {
+                host: "mail.example.com".to_string(),
+                port: 587,
+                username: "ops@example.com".to_string(),
+                password: None,
+                from: "db2worm@example.com".to_string(),
+                to: vec!["admin@example.com".to_string()],
+                tls_mode: SmtpTlsMode::StartTls,
+            }),
+            telegram: Some(TelegramConfig {
+                chat_id: "-1001234567890".to_string(),
+                bot_token_env: "DB2WORM_TELEGRAM_BOT_TOKEN".to_string(),
+                bot_token: None,
+                api_base_url: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn email_only_success_confirmation_excludes_webhooks_and_telegram() {
+        let mut email_only = sample_notify_config();
+        filter_notify_config_for_success_confirmation(&mut email_only, false, true);
+        assert!(email_only.webhook_urls.is_empty());
+        assert!(email_only.telegram.is_none());
+        assert!(email_only.smtp.is_some());
+
+        let mut full_success = sample_notify_config();
+        filter_notify_config_for_success_confirmation(&mut full_success, true, true);
+        assert_eq!(full_success.webhook_urls.len(), 1);
+        assert!(full_success.telegram.is_some());
+        assert!(full_success.smtp.is_some());
+
+        let mut push_only = sample_notify_config();
+        filter_notify_config_for_success_confirmation(&mut push_only, true, false);
+        assert_eq!(push_only.webhook_urls.len(), 1);
+        assert!(push_only.telegram.is_some());
+    }
 }

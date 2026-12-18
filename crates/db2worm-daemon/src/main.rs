@@ -3287,7 +3287,7 @@ mod tests {
         cfg.notify.allow_insecure_local_urls = true;
         cfg.notify.telegram = Some(db2worm_notify::TelegramConfig {
             chat_id: "-1001234567890".to_string(),
-            bot_token_env: db2worm_notify::DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string(),
+            bot_token_env: "CUSTOM_TG_BOT_TOKEN".to_string(),
             bot_token: None,
             api_base_url: Some(format!("http://{mock_addr}")),
         });
@@ -3318,6 +3318,8 @@ mod tests {
         assert!(html_en.contains("<select id=\"server_timezone\""));
         assert!(html_en.contains("Europe/Berlin"));
         assert!(html_en.contains("db_backupoperator"));
+        assert!(html_en.contains("GRANT CREATE DATABASE TO [db2worm_backup]"));
+        assert!(html_en.contains("GRANT SELECT ON dbo.backupset TO [db2worm_backup]"));
         assert!(html_en.contains("pg_read_all_data"));
         assert!(html_en.contains("MS SQL Server 2019+"));
         assert!(html_en.contains("PostgreSQL 14+"));
@@ -3326,6 +3328,9 @@ mod tests {
         assert!(html_en.contains("name=\"encrypt_archives_present\""));
         assert!(html_en.contains("Generate &amp; Copy"));
         assert!(html_en.contains("id=\"telegram_chat_id\""));
+        assert!(html_en.contains("data-secret-key=\"CUSTOM_TG_BOT_TOKEN\""));
+        assert!(html_en.contains("const TELEGRAM_TOKEN_ENV = \"CUSTOM_TG_BOT_TOKEN\""));
+        assert!(html_en.contains("<code>CUSTOM_TG_BOT_TOKEN</code>"));
         assert!(html_en.contains("btn-test-telegram"));
         assert!(html_en.contains("btn-test-webhooks"));
         assert!(html_en.contains("Run Backup Now (COPY_ONLY FULL)"));
@@ -3343,14 +3348,14 @@ mod tests {
         assert!(html_de.contains("Generieren &amp; Kopieren"));
         assert!(html_de.contains("Telegram-Push testen"));
 
-        // 2) doctor reports missing DB2WORM_TELEGRAM_BOT_TOKEN as Fail before vault save,
-        //    then clears it once stored in Secret Vault.
+        // 2) doctor reports missing custom Telegram bot token as Fail before vault save,
+        //    then clears it once stored in Secret Vault under the configured key.
         let doc_before = run_doctor(&cfg, Locale::En).await;
         assert!(
             doc_before
                 .checks
                 .iter()
-                .any(|c| c.name == "secrets" && c.detail.contains("DB2WORM_TELEGRAM_BOT_TOKEN")),
+                .any(|c| c.name == "secrets" && c.detail.contains("CUSTOM_TG_BOT_TOKEN")),
             "doctor must flag missing Telegram bot token: {:?}",
             doc_before.checks
         );
@@ -3359,7 +3364,7 @@ mod tests {
             .post(format!("{base}/api/secrets/save"))
             .json(&serde_json::json!({
                 "csrf_token": csrf,
-                "key": "DB2WORM_TELEGRAM_BOT_TOKEN",
+                "key": "CUSTOM_TG_BOT_TOKEN",
                 "value": "998877:SuperVaultTokenABC"
             }))
             .send()
@@ -3374,7 +3379,7 @@ mod tests {
             !doc_after
                 .checks
                 .iter()
-                .any(|c| c.name == "secrets" && c.detail.contains("DB2WORM_TELEGRAM_BOT_TOKEN")),
+                .any(|c| c.name == "secrets" && c.detail.contains("CUSTOM_TG_BOT_TOKEN")),
             "doctor must clear Telegram secret check once stored in vault: {:?}",
             doc_after.checks
         );
