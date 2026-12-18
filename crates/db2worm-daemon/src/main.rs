@@ -3554,7 +3554,7 @@ mod tests {
         assert!(html_en.contains("Generate &amp; Copy"));
         assert!(html_en.contains("id=\"telegram_chat_id\""));
         assert!(html_en.contains("data-secret-key=\"CUSTOM_TG_BOT_TOKEN\""));
-        assert!(html_en.contains("const TELEGRAM_TOKEN_ENV = \"CUSTOM_TG_BOT_TOKEN\""));
+        assert!(html_en.contains("data-telegram-token-env=\"CUSTOM_TG_BOT_TOKEN\""));
         assert!(html_en.contains("<code>CUSTOM_TG_BOT_TOKEN</code>"));
         assert!(html_en.contains("btn-test-telegram"));
         assert!(html_en.contains("btn-test-webhooks"));
