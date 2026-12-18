@@ -83,7 +83,7 @@
   const isDe = currentLang === 'de';
   const SAFE_UI_PATHS = {
     '/': '/',
-    '/jobs': '/jobs',
+    '/backup-jobs': '/backup-jobs',
     '/restore': '/restore',
     '/history': '/history',
     '/settings': '/settings',

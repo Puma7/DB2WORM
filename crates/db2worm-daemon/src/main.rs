@@ -3172,6 +3172,7 @@ mod tests {
         let js_body = js_resp.text().await.unwrap();
         assert!(js_body.contains("buildSafeRelativeUrl"));
         assert!(js_body.contains("SAFE_UI_PATHS"));
+        assert!(js_body.contains("'/backup-jobs'"));
         assert!(!js_body.contains("link.href ="));
         let js_304 = client
             .get(format!("{base}/assets/app.js"))
