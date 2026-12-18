@@ -203,7 +203,7 @@
         <tr>
           <th>Name</th>
           <th>Engine</th>
-          <th>Host / Instanz</th>
+          <th>{% if is_de %}Host / Instanz{% else %}Host / Instance{% endif %}</th>
           <th>{% if is_de %}Anmeldung &amp; TLS{% else %}Auth &amp; TLS{% endif %}</th>
           <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
         </tr>
@@ -362,6 +362,9 @@
     </a>
   </div>
   <p>{{ nas_guidance }}</p>
+  <p class="small muted" style="margin-top:6px;">
+    {% if is_de %}<strong>Hinweis zum NAS-Wächter (<code>db2worm-watch</code>):</strong> Der unabhängige Auditor ist vollständig <strong>optional</strong> — <code>db2wormd</code> sichert, prüft und alarmiert bereits eigenständig. Installiere <code>db2worm-watch</code> nur dann zusätzlich auf deinem NAS oder einem Zweitgerät, wenn du eine unabhängige Ausfall- und Bit-Rot-Überwachung wünschst.{% else %}<strong>Note on the NAS Watcher (<code>db2worm-watch</code>):</strong> The independent auditor is completely <strong>optional</strong> — <code>db2wormd</code> backs up, verifies, and alerts fully standalone. Install <code>db2worm-watch</code> on your NAS or a second host only if you want independent out-of-band outage &amp; bit-rot auditing.{% endif %}
+  </p>
   {% if !next_runs_summary.is_empty() %}
   <div class="sub-panel">
     <div class="small"><strong>{% if is_de %}Geplante Läufe:{% else %}Planned Schedule:{% endif %}</strong> {{ next_runs_summary }}</div>

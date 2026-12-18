@@ -1,4 +1,5 @@
 pub mod config;
+pub mod discovery;
 pub mod doctor;
 pub mod executor;
 pub mod jobs;
@@ -32,6 +33,13 @@ pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig, OperatingMode,
     ScheduleConfig, StorageTargetConfig, Theme, UpdateChannel, UpdateConfig,
     extract_tailscale_ip_from_storage, is_loopback_bind,
+};
+pub use discovery::{
+    DetectedDbServer, DetectedEngineKind, LocalDiscoveryReport, SqlBrowserInstance, SupportLevel,
+    discover_local_db_servers, discover_local_db_servers_with_probes, from_sql_browser_instance,
+    make_detected, merge_detected_servers, mssql_major_version_label, parse_sql_browser_response,
+    parse_systemd_services, parse_windows_sc_services, probe_local_tcp_port,
+    probe_sql_browser_addr,
 };
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{

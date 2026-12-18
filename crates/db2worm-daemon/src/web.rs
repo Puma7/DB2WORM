@@ -41,6 +41,7 @@ use crate::config::{
     DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel,
     extract_tailscale_ip_from_storage, is_loopback_bind,
 };
+use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
 use crate::doctor::{DoctorCheck, run_doctor};
 use crate::executor::{
     ActionRunSummary, JobExecutionOptions, execute_named_backup_job_with_options,
@@ -218,6 +219,10 @@ pub struct AppState {
     summaries_cache: Mutex<Option<SummariesCacheSlot>>,
     /// Short-lived (60s) cache for `7z` binary discovery + version banner on `/setup`.
     seven_zip_cache: Mutex<Option<(Instant, (bool, String))>>,
+    /// Short-lived (15s) cache for loopback-only local database server auto-discovery.
+    local_discovery_cache: Mutex<Option<(Instant, LocalDiscoveryReport)>>,
+    /// Optional override used exclusively by `db2worm-lab` and unit tests to simulate detected local DB servers.
+    simulated_local_servers: Option<Vec<DetectedDbServer>>,
 }
 
 impl AppState {
@@ -249,7 +254,16 @@ impl AppState {
             host_health_cache: Mutex::new(None),
             summaries_cache: Mutex::new(None),
             seven_zip_cache: Mutex::new(None),
+            local_discovery_cache: Mutex::new(None),
+            simulated_local_servers: None,
         }
+    }
+
+    /// Configures deterministic local DB server detection results (used by `db2worm-lab` and tests).
+    #[must_use]
+    pub fn with_simulated_local_servers(mut self, servers: Vec<DetectedDbServer>) -> Self {
+        self.simulated_local_servers = Some(servers);
+        self
     }
 
     fn cached_database_summaries(&self, cat: &CatalogStore) -> Vec<DatabaseSummary> {
@@ -1790,6 +1804,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/smtp/test", post(test_smtp_handler))
         .route("/api/telegram/test", post(test_telegram_handler))
         .route("/api/webhooks/test", post(test_webhooks_handler))
+        .route(
+            "/api/databases/local-servers",
+            get(local_db_servers_handler),
+        )
+        .route(
+            "/api/connections/quick-save",
+            post(quick_save_connection_handler),
+        )
         .route(
             "/api/databases/test",
             post(test_database_connection_handler),
@@ -4969,6 +4991,316 @@ async fn discover_databases_handler(
             .into_response()
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LocalServersQuery {
+    refresh: Option<String>,
+}
+
+const LOCAL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15);
+
+/// Non-destructive loopback-only (`127.0.0.1`) auto-discovery of local database servers
+/// (SQL Server, PostgreSQL, and informational detection for MySQL/MariaDB, Oracle, MongoDB).
+async fn local_db_servers_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LocalServersQuery>,
+) -> Json<LocalDiscoveryReport> {
+    if let Some(ref sim) = state.simulated_local_servers {
+        return Json(LocalDiscoveryReport {
+            scanned_at_utc: Utc::now(),
+            host_os: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+            servers: sim.clone(),
+        });
+    }
+    let force_refresh = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !force_refresh
+        && let Ok(guard) = state.local_discovery_cache.lock()
+        && let Some((captured_at, cached)) = guard.as_ref()
+        && captured_at.elapsed() < LOCAL_DISCOVERY_CACHE_TTL
+    {
+        return Json(cached.clone());
+    }
+    let report = discover_local_db_servers().await;
+    if let Ok(mut guard) = state.local_discovery_cache.lock() {
+        *guard = Some((Instant::now(), report.clone()));
+    }
+    Json(report)
+}
+
+const fn default_req_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct QuickSaveConnectionRequest {
+    csrf_token: Option<String>,
+    name: Option<String>,
+    engine: String,
+    host: String,
+    port: Option<String>,
+    instance_name: Option<String>,
+    username: Option<String>,
+    password_env: Option<String>,
+    password_once: Option<String>,
+    #[serde(default)]
+    windows_auth: bool,
+    #[serde(default = "default_req_true")]
+    encrypt_connection: bool,
+    #[serde(default = "default_req_true")]
+    trust_server_certificate: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct QuickSaveConnectionResponse {
+    ok: bool,
+    operation_id: String,
+    connection_id: String,
+    connection_name: String,
+    engine: String,
+    endpoint: String,
+    summary: String,
+}
+
+/// Saves or updates a DBMS target connection atomically from inline recovery/setup wizards
+/// (optionally storing its password encrypted in the local Secret Vault without logging secrets).
+async fn quick_save_connection_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<QuickSaveConnectionRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let engine = match req.engine.trim().to_ascii_lowercase().as_str() {
+        "postgresql" | "postgres" => DatabaseEngine::PostgreSql,
+        "mssql" | "sqlserver" | "ms_sql" => DatabaseEngine::MsSql,
+        other => {
+            return Json(QuickSaveConnectionResponse {
+                ok: false,
+                operation_id: op_id.to_string(),
+                connection_id: String::new(),
+                connection_name: String::new(),
+                engine: String::new(),
+                endpoint: String::new(),
+                summary: format!(
+                    "Unsupported database engine '{other}' (supported: mssql, postgresql)"
+                ),
+            })
+            .into_response();
+        }
+    };
+    let host = req.host.trim().to_string();
+    if host.is_empty() {
+        return Json(QuickSaveConnectionResponse {
+            ok: false,
+            operation_id: op_id.to_string(),
+            connection_id: String::new(),
+            connection_name: String::new(),
+            engine: String::new(),
+            endpoint: String::new(),
+            summary: "Host must not be empty.".to_string(),
+        })
+        .into_response();
+    }
+    let port = match req.port.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                return Json(QuickSaveConnectionResponse {
+                    ok: false,
+                    operation_id: op_id.to_string(),
+                    connection_id: String::new(),
+                    connection_name: String::new(),
+                    engine: String::new(),
+                    endpoint: String::new(),
+                    summary: format!("Invalid port '{raw}' (expected 1..=65535)."),
+                })
+                .into_response();
+            }
+        },
+    };
+    let instance_name = req
+        .instance_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let windows_auth = engine == DatabaseEngine::MsSql && req.windows_auth;
+    let username = req
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let endpoint = match (&instance_name, port) {
+        (Some(inst), Some(p)) => format!(r"{host}\{inst}:{p}"),
+        (Some(inst), None) => format!(r"{host}\{inst}"),
+        (None, Some(p)) => format!("{host}:{p}"),
+        (None, None) => host.clone(),
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Recovery {:?} ({endpoint})", engine));
+    let id = slugify_id(&name);
+    let prev = current
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&id));
+    if let Some(existing) = prev
+        && (existing.engine != engine || !existing.host.eq_ignore_ascii_case(&host))
+    {
+        return Json(QuickSaveConnectionResponse {
+            ok: false,
+            operation_id: op_id.to_string(),
+            connection_id: String::new(),
+            connection_name: String::new(),
+            engine: String::new(),
+            endpoint: String::new(),
+            summary: format!(
+                "A saved connection with ID '{id}' already exists for a different host/engine. Choose a distinct name."
+            ),
+        })
+        .into_response();
+    }
+    let mut password_env = req
+        .password_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| prev.and_then(|p| p.password_env.clone()));
+    let raw_pw = req
+        .password_once
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    if !windows_auth && raw_pw.is_some() && password_env.is_none() {
+        password_env = Some(derive_db_secret_key(&id));
+    }
+    if let Some(ref key) = password_env
+        && let Err(e) = validate_db_password_env_name(key)
+    {
+        return Json(QuickSaveConnectionResponse {
+            ok: false,
+            operation_id: op_id.to_string(),
+            connection_id: String::new(),
+            connection_name: String::new(),
+            engine: String::new(),
+            endpoint: String::new(),
+            summary: format!("Rejected secret key name: {e}"),
+        })
+        .into_response();
+    }
+
+    let conn = DbmsConnectionConfig {
+        id: id.clone(),
+        name: name.clone(),
+        engine,
+        host,
+        port,
+        instance_name,
+        windows_auth,
+        username,
+        password_env: password_env.clone(),
+        encrypt_connection: req.encrypt_connection,
+        trust_server_certificate: engine == DatabaseEngine::MsSql && req.trust_server_certificate,
+        ca_cert_path: prev.and_then(|p| p.ca_cert_path.clone()),
+        sql_server_staging_dir: prev.and_then(|p| p.sql_server_staging_dir.clone()),
+        enabled: prev.is_none_or(|p| p.enabled),
+    };
+
+    let mut candidate = current.clone();
+    candidate
+        .connections
+        .retain(|c| !c.id.eq_ignore_ascii_case(&id));
+    candidate.connections.push(conn);
+
+    if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
+        return Json(QuickSaveConnectionResponse {
+            ok: false,
+            operation_id: op_id.to_string(),
+            connection_id: String::new(),
+            connection_name: String::new(),
+            engine: String::new(),
+            endpoint: String::new(),
+            summary: format!("Failed to save DBMS connection: {err}"),
+        })
+        .into_response();
+    }
+
+    {
+        let mut guard = state.config.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = candidate.clone();
+    }
+
+    let mut vault_note = String::new();
+    if !windows_auth && let (Some(key), Some(pw)) = (password_env, raw_pw) {
+        let dd = candidate.data_dir.clone();
+        match tokio::task::spawn_blocking(move || save_secret(&dd, &key, &pw)).await {
+            Ok(Ok(saved_key)) => {
+                vault_note = format!(" (password encrypted in Vault under {saved_key})");
+            }
+            Ok(Err(err)) => {
+                return Json(QuickSaveConnectionResponse {
+                    ok: false,
+                    operation_id: op_id.to_string(),
+                    connection_id: id,
+                    connection_name: name,
+                    engine: format!("{engine:?}"),
+                    endpoint,
+                    summary: format!(
+                        "Connection saved to config, but storing password in Vault failed: {err}"
+                    ),
+                })
+                .into_response();
+            }
+            Err(join_err) => {
+                return Json(QuickSaveConnectionResponse {
+                    ok: false,
+                    operation_id: op_id.to_string(),
+                    connection_id: id,
+                    connection_name: name,
+                    engine: format!("{engine:?}"),
+                    endpoint,
+                    summary: format!(
+                        "Connection saved to config, but vault worker failed: {join_err}"
+                    ),
+                })
+                .into_response();
+            }
+        }
+    }
+    {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "connections.quick_save",
+            format!("Saved DBMS connection '{id}' ({engine:?} @ {endpoint})"),
+        ));
+    }
+
+    Json(QuickSaveConnectionResponse {
+        ok: true,
+        operation_id: op_id.to_string(),
+        connection_id: id,
+        connection_name: name.clone(),
+        engine: format!("{engine:?}"),
+        endpoint,
+        summary: format!("Saved target connection '{name}'{vault_note}."),
+    })
+    .into_response()
 }
 
 async fn remove_database_handler(

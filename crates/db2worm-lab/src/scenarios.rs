@@ -14,9 +14,10 @@ use db2worm_core::{
 use db2worm_daemon::{
     AppState, ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions,
     DaemonConfig, DatabaseSelectionMode, DatabaseTargetConfig, DbmsConnectionConfig,
-    JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord, RestoreMirrorMode,
-    RestoreMirrorTaskConfig, ServerRole, StandbyDbState, StandbyStateStore, Theme, build_router,
-    save_admin_token_in_vault, save_observed_worm_level, save_secret,
+    DetectedEngineKind, JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord,
+    RestoreMirrorMode, RestoreMirrorTaskConfig, ServerRole, StandbyDbState, StandbyStateStore,
+    Theme, build_router, make_detected, save_admin_token_in_vault, save_observed_worm_level,
+    save_secret,
 };
 use db2worm_storage::NasVendorProfile;
 use serde::{Deserialize, Serialize};
@@ -660,12 +661,82 @@ impl LabSandbox {
         cfg.save(&cfg_path)
             .map_err(|e| format!("save lab db2worm.toml: {e}"))?;
 
-        let app_state = Arc::new(AppState::new_with_token(
-            cfg,
-            catalog,
-            cfg_path.clone(),
-            admin_token.clone(),
-        ));
+        let simulated_local = match scenario {
+            ScenarioId::HotspareStandby => vec![
+                make_detected(
+                    DetectedEngineKind::MsSql,
+                    Some(1433),
+                    Some("HOTSPARE".to_string()),
+                    Some("MSSQL$HOTSPARE".to_string()),
+                    Some("SQL Server 2022 (16.0.4125.3)".to_string()),
+                    "sql_browser+windows_service",
+                    true,
+                ),
+                make_detected(
+                    DetectedEngineKind::PostgreSql,
+                    Some(5432),
+                    None,
+                    Some("postgresql-x64-17".to_string()),
+                    Some("PostgreSQL 17".to_string()),
+                    "tcp_probe+windows_service",
+                    false,
+                ),
+            ],
+            ScenarioId::DisasterRecovery => vec![
+                make_detected(
+                    DetectedEngineKind::MsSql,
+                    Some(1433),
+                    None,
+                    Some("MSSQLSERVER".to_string()),
+                    Some("SQL Server 2025 (17.0.1000.1)".to_string()),
+                    "sql_browser+tcp_probe",
+                    true,
+                ),
+                make_detected(
+                    DetectedEngineKind::PostgreSql,
+                    Some(5432),
+                    None,
+                    Some("postgresql@17-main.service".to_string()),
+                    Some("PostgreSQL 17".to_string()),
+                    "tcp_probe+systemd_service",
+                    false,
+                ),
+            ],
+            _ => vec![
+                make_detected(
+                    DetectedEngineKind::MsSql,
+                    Some(1433),
+                    Some("WAWI".to_string()),
+                    Some("MSSQL$WAWI".to_string()),
+                    Some("SQL Server 2022 (16.0.4125.3)".to_string()),
+                    "sql_browser+windows_service",
+                    true,
+                ),
+                make_detected(
+                    DetectedEngineKind::PostgreSql,
+                    Some(5432),
+                    None,
+                    Some("postgresql-x64-17".to_string()),
+                    Some("PostgreSQL 17".to_string()),
+                    "tcp_probe+windows_service",
+                    false,
+                ),
+                make_detected(
+                    DetectedEngineKind::MySqlMariaDb,
+                    Some(3306),
+                    None,
+                    Some("mariadb.service".to_string()),
+                    Some("MariaDB 11.4".to_string()),
+                    "tcp_probe",
+                    false,
+                ),
+            ],
+        };
+
+        let app_state = Arc::new(
+            AppState::new_with_token(cfg, catalog, cfg_path.clone(), admin_token.clone())
+                .with_simulated_local_servers(simulated_local),
+        );
         let ui_router = build_router(app_state.clone());
 
         Ok(Self {

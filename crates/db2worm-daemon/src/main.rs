@@ -5079,4 +5079,199 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn local_db_auto_discovery_and_quick_save_connection_work_in_wizards_and_settings() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let cfg = DaemonConfig::for_config_path(&cfg_path, Some(dir.path().join("data")));
+        cfg.save(&cfg_path).unwrap();
+        let catalog = CatalogStore::open(&cfg.data_dir.join("catalog.db")).unwrap();
+
+        let sim = vec![
+            db2worm_daemon::make_detected(
+                db2worm_daemon::DetectedEngineKind::MsSql,
+                Some(1433),
+                Some("WAWI".to_string()),
+                Some("MSSQL$WAWI".to_string()),
+                Some("SQL Server 2022 (16.0.4125.3)".to_string()),
+                "sql_browser+windows_service",
+                true,
+            ),
+            db2worm_daemon::make_detected(
+                db2worm_daemon::DetectedEngineKind::MySqlMariaDb,
+                Some(3306),
+                None,
+                Some("mariadb.service".to_string()),
+                Some("MariaDB".to_string()),
+                "tcp_probe",
+                false,
+            ),
+        ];
+        let state = Arc::new(
+            AppState::new(cfg.clone(), catalog, cfg_path.clone()).with_simulated_local_servers(sim),
+        );
+        let csrf = state.csrf_token.clone();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1) GET /api/databases/local-servers returns official + informational detected servers.
+        let det: serde_json::Value = client
+            .get(format!("{base}/api/databases/local-servers?refresh=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let srvs = det["servers"].as_array().unwrap();
+        assert_eq!(srvs.len(), 2);
+        assert_eq!(srvs[0]["engine_slug"], "mssql");
+        assert_eq!(srvs[0]["support_level"], "official");
+        assert_eq!(srvs[0]["instance_name"], "WAWI");
+        assert_eq!(srvs[1]["support_level"], "detected_only");
+
+        // 2) POST /api/connections/quick-save enforces CSRF, validates input & encrypts password in Vault.
+        let no_csrf = client
+            .post(format!("{base}/api/connections/quick-save"))
+            .json(&serde_json::json!({ "engine": "mssql", "host": "127.0.0.1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let bad_eng: serde_json::Value = client
+            .post(format!("{base}/api/connections/quick-save"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "engine": "mariadb",
+                "host": "127.0.0.1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_eng["ok"], false);
+
+        let bad_key: serde_json::Value = client
+            .post(format!("{base}/api/connections/quick-save"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "password_env": "DB2WORM_ADMIN_TOKEN",
+                "password_once": "nope"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_key["ok"], false);
+
+        let rec_pw = "QuickRecoverySecret!99";
+        let ok_save: serde_json::Value = client
+            .post(format!("{base}/api/connections/quick-save"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "name": "Local Recovery SQL (WAWI)",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1433",
+                "instance_name": "WAWI",
+                "username": "db2worm_restore",
+                "password_once": rec_pw,
+                "windows_auth": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_save["ok"], true);
+        assert!(!ok_save.to_string().contains(rec_pw));
+        let saved_cfg = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved_cfg.connections.len(), 1);
+        assert_eq!(
+            saved_cfg.connections[0].instance_name.as_deref(),
+            Some("WAWI")
+        );
+        let env_key = saved_cfg.connections[0].password_env.as_deref().unwrap();
+        let resolved_pw = db2worm_daemon::resolve_secret(&cfg.data_dir, env_key).unwrap();
+        assert_eq!(resolved_pw.expose(), rec_pw);
+
+        // Saving a conflicting engine/host under the same connection name must be rejected
+        // so inline quick-save can never silently overwrite an unrelated connection.
+        let conflict: serde_json::Value = client
+            .post(format!("{base}/api/connections/quick-save"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "name": "Local Recovery SQL (WAWI)",
+                "engine": "postgresql",
+                "host": "10.0.0.5"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(conflict["ok"], false);
+        assert!(
+            conflict["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("already exists")
+        );
+
+        // 3) Verify EN Dashboard & Settings use "Host / Instance" (never German "Host / Instanz")
+        //    and optional watcher & local discovery markers are present in /setup.
+        let dash_en = client
+            .get(format!("{base}/?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(dash_en.contains("Host / Instance"));
+        assert!(!dash_en.contains("Host / Instanz"));
+        assert!(dash_en.contains("optional"));
+
+        let settings_en = client
+            .get(format!("{base}/settings?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(settings_en.contains("Auto-Detect Local Servers"));
+        assert!(!settings_en.contains("Host / Instanz"));
+
+        let setup_en = client
+            .get(format!("{base}/setup?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(setup_en.contains("w1-detected-servers"));
+        assert!(setup_en.contains("w2-detected-servers"));
+        assert!(setup_en.contains("w3-detected-servers"));
+        assert!(setup_en.contains("Optional NAS Watcher"));
+
+        server.abort();
+    }
 }

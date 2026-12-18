@@ -988,7 +988,18 @@ details.card-details[open] summary::after { transform: rotate(90deg); }
   gap: 12px;
   margin-top: 8px;
 }
+button.wiz-choice-card,
 .wiz-choice-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+  color: var(--text);
+  font-weight: 500;
   border: 1.5px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 13px 15px;
@@ -997,9 +1008,71 @@ details.card-details[open] summary::after { transform: rotate(90deg); }
   transition: border-color 0.14s ease, background 0.14s ease;
   text-align: left;
 }
+button.wiz-choice-card:hover,
+.wiz-choice-card:hover {
+  background: var(--surface);
+  border-color: var(--accent);
+}
+button.wiz-choice-card.selected,
 .wiz-choice-card.selected {
   border-color: var(--accent);
   background: var(--accent-soft);
+  color: var(--text);
+}
+.detect-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  background: var(--surface-subtle);
+  margin-top: 12px;
+}
+.detect-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.detect-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 10px;
+}
+.detect-card {
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 11px 13px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+.detect-card.supported {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+}
+.detect-card.match {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.detect-card.detected-only {
+  opacity: 0.82;
+  border-style: dashed;
+}
+.detect-card-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.detect-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 .wiz-timeline {
   display: flex;

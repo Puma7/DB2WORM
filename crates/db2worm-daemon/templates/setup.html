@@ -43,10 +43,10 @@
             {% if is_de %}Sichert lokale MS SQL (2019+) oder PostgreSQL (14+) Datenbanken vollautomatisch &amp; verschlüsselt auf deinen WORM-Speicher.{% else %}Automatically backs up MS SQL (2019+) or PostgreSQL (14+) databases encrypted to your WORM storage.{% endif %}
           </p>
           <ul class="small muted" style="margin:10px 0 0 18px; padding:0;">
-            <li>{% if is_de %}Automatische OS-Erkennung + Least-Privilege-SQL-Skript{% else %}Auto OS detection + copy-paste Least-Privilege SQL{% endif %}</li>
-            <li>{% if is_de %}Live-Test für DB-Login, Rechte &amp; Datenbank-Checkliste{% else %}Live DB login, privilege test &amp; database checklist{% endif %}</li>
+            <li>{% if is_de %}Erkennt lokale DB-Server automatisch + Least-Privilege-SQL{% else %}Auto-detects local DB servers + copy-paste Least-Privilege SQL{% endif %}</li>
+            <li>{% if is_de %}Anmelden → Datenbanken automatisch erkennen &amp; abhaken{% else %}Sign in → auto-discover databases &amp; pick via checklist{% endif %}</li>
             <li>{% if is_de %}Live-Test für NAS/S3, Tailscale-Auto-IP &amp; Secret Vault{% else %}Live NAS/S3 test, Tailscale IP auto-sync &amp; Secret Vault{% endif %}</li>
-            <li>{% if is_de %}Telegram/Webhook-Testalarm + 6-Barrieren-Doctor{% else %}Telegram/Webhook test push + 6-barrier doctor{% endif %}</li>
+            <li>{% if is_de %}Telegram/Webhook-Testalarm + 6-Barrieren-Doctor (Watcher optional){% else %}Telegram/Webhook test push + 6-barrier doctor (Watcher optional){% endif %}</li>
           </ul>
         </div>
         <div class="wiz-card-foot">
@@ -143,8 +143,22 @@
 
     <!-- W1 STEP 1 -->
     <div class="w1-step" data-step="1" style="margin-top:16px;">
-      <h3>1. {% if is_de %}System, Servername &amp; Datenbank-Engine{% else %}System, Server Name &amp; Database Engine{% endif %}</h3>
-      <p class="small muted">{% if is_de %}Betriebssystem wurde automatisch erkannt ({{ detected_os }}). Wähle deine Datenbank-Engine — darunter findest du direkt das passende Least-Privilege-SQL-Skript.{% else %}Host OS auto-detected ({{ detected_os }}). Choose your database engine below to view the matching Least-Privilege SQL setup script.{% endif %}</p>
+      <h3>1. {% if is_de %}System, erkannte Datenbankserver &amp; Engine{% else %}System, Auto-Detected Database Servers &amp; Engine{% endif %}</h3>
+      <p class="small muted">{% if is_de %}Betriebssystem wurde automatisch erkannt ({{ detected_os }}). Wir prüfen direkt, welche Datenbankserver lokal laufen — einfach anklicken oder unten manuell wählen.{% else %}Host OS auto-detected ({{ detected_os }}). We automatically scan for locally running database servers — click one to pre-fill, or choose manually below.{% endif %}</p>
+
+      <div class="detect-panel" id="w1-detect-panel">
+        <div class="detect-head">
+          <div>
+            <strong class="small">🔍 {% if is_de %}Auf diesem System gefundene Datenbankserver{% else %}Database Servers Detected on This Machine{% endif %}</strong>
+            <div class="small muted">{% if is_de %}Ist dein Datenbankserver dabei? Klicke auf „Diesen Server nutzen“ — wir füllen Host, Port &amp; Instanz automatisch aus.{% else %}Is your database server listed? Click "Use this server" — we pre-fill host, port, and instance automatically.{% endif %}</div>
+          </div>
+          <button type="button" class="btn-secondary btn-sm" onclick="loadLocalDbServers(true)">{% if is_de %}Neu scannen{% else %}Rescan{% endif %}</button>
+        </div>
+        <div id="w1-detected-servers" class="detect-grid">
+          <div class="small muted">{% if is_de %}Suche lokale Datenbankserver (127.0.0.1)…{% else %}Scanning local database servers (127.0.0.1)…{% endif %}</div>
+        </div>
+      </div>
+
       <div class="field-grid-2" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="w1_server_name">
@@ -222,7 +236,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
     <!-- W1 STEP 2 -->
     <div class="w1-step hidden" data-step="2" style="margin-top:16px;">
-      <h3>2. {% if is_de %}Datenbankserver verbinden, live testen &amp; Datenbanken wählen{% else %}Connect Database Server, Test Live &amp; Select Databases{% endif %}</h3>
+      <h3>2. {% if is_de %}Anmelden &amp; Datenbanken automatisch erkennen{% else %}Sign In &amp; Auto-Discover Databases{% endif %}</h3>
+      <p class="small muted">{% if is_de %}Logge dich mit einem passenden Backup-Benutzer ein (oder passe Host/Port manuell an). Nach erfolgreichem Test laden wir alle Datenbanken direkt als Checkliste.{% else %}Sign in with a suitable backup user (or adjust host/port manually). Once login succeeds, we automatically list every database ready for backup.{% endif %}</p>
+      <div id="w1-prefill-notice" class="inline-result" role="status" aria-live="polite"></div>
       <div class="field-grid-3" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="w1_db_host">Host</label>
@@ -268,8 +284,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
       <div id="w1-db-vault-res" class="inline-result" role="status" aria-live="polite"></div>
       <div class="btn-row">
-        <button type="button" class="btn-secondary" id="w1-btn-test-db" onclick="wizardTestDb('w1')">{% if is_de %}Verbindung &amp; Rechte live testen{% else %}Test Connection &amp; Privileges Live{% endif %}</button>
-        <button type="button" class="btn-secondary" id="w1-btn-discover-db" onclick="wizardDiscoverDbs()">{% if is_de %}Datenbanken vom Server laden{% else %}Discover Databases from Server{% endif %}</button>
+        <button type="button" id="w1-btn-test-db" onclick="wizardTestDb('w1')">{% if is_de %}Anmelden, Rechte prüfen &amp; Datenbanken laden{% else %}Sign In, Test Privileges &amp; Load Databases{% endif %}</button>
+        <button type="button" class="btn-secondary" id="w1-btn-discover-db" onclick="wizardDiscoverDbs()">{% if is_de %}Datenbankliste neu laden{% else %}Refresh Database List{% endif %}</button>
       </div>
       <div id="w1-db-test-res" class="inline-result" role="status" aria-live="polite"></div>
 
@@ -476,6 +492,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div id="w1-doctor-res" class="inline-result" role="status" aria-live="polite"></div>
         </div>
       </div>
+      <div class="sub-panel" style="margin-top:12px;">
+        <div class="small muted">
+          <strong>{% if is_de %}Optionaler NAS-Wächter (<code>db2worm-watch</code>):{% else %}Optional NAS Watcher (<code>db2worm-watch</code>):{% endif %}</strong>
+          {% if is_de %}Du musst den separaten Auditor <strong>nicht</strong> installieren — <code>db2wormd</code> läuft vollständig eigenständig. Wenn du zusätzlich eine unabhängige Überwachung auf dem NAS wünschst, findest du den Einzeiler jederzeit in der Dokumentation.{% else %}Installing the separate NAS auditor is completely <strong>optional</strong> — <code>db2wormd</code> runs fully standalone. You can optionally add <code>db2worm-watch</code> on your NAS or a second host anytime later.{% endif %}
+        </div>
+      </div>
       <div id="w1-apply-res" class="inline-result" role="status" aria-live="polite"></div>
     </div>
 
@@ -570,7 +592,17 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
     <!-- W2 STEP 2 -->
     <div class="w2-step hidden" data-step="2" style="margin-top:16px;">
-      <h3>2. {% if is_de %}Ziel-Hotspare-Datenbankserver (Server B) verbinden{% else %}Connect Target Hotspare Database Server (Server B){% endif %}</h3>
+      <h3>2. {% if is_de %}Ziel-Hotspare-Datenbankserver (Server B) auswählen oder verbinden{% else %}Pick Detected or Connect Target Hotspare Server (Server B){% endif %}</h3>
+      <div class="detect-panel" id="w2-detect-panel">
+        <div class="detect-head">
+          <div>
+            <strong class="small">🔍 {% if is_de %}Lokale Datenbankserver auf diesem Hotspare-Rechner{% else %}Local Database Servers Detected on This Hotspare Host{% endif %}</strong>
+            <div class="small muted">{% if is_de %}Auf einen gefundenen Server klicken, um Host, Port &amp; Instanz direkt zu übernehmen — oder unten manuell eingeben.{% else %}Click a detected server to pre-fill host, port, and instance — or enter manually below.{% endif %}</div>
+          </div>
+          <button type="button" class="btn-secondary btn-sm" onclick="loadLocalDbServers(true)">{% if is_de %}Neu scannen{% else %}Rescan{% endif %}</button>
+        </div>
+        <div id="w2-detected-servers" class="detect-grid"></div>
+      </div>
       <div class="field-grid-3" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="w2_engine">Engine</label>
@@ -775,12 +807,68 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <input type="hidden" id="w3_method" value="live" />
 
       <div id="w3-live-panel" class="sub-panel">
+        <div class="detect-panel" id="w3-detect-panel" style="margin-top:0; margin-bottom:14px;">
+          <div class="detect-head">
+            <div>
+              <strong class="small">🔍 {% if is_de %}Lokale Datenbankserver auf diesem Wiederherstellungs-System{% else %}Local Database Servers Detected on This Recovery Host{% endif %}</strong>
+              <div class="small muted">{% if is_de %}Soll die Sicherung direkt auf einen dieser erkannten Server eingespielt werden? Klicke zum Übernehmen — oder nutze eine bereits gespeicherte Verbindung bzw. manuelle Eingabe.{% else %}Restore onto one of these detected local servers? Click to pre-fill login — or pick an existing saved connection / enter manually below.{% endif %}</div>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn-secondary btn-sm" onclick="loadLocalDbServers(true)">{% if is_de %}Neu scannen{% else %}Rescan{% endif %}</button>
+              <button type="button" class="btn-secondary btn-sm" onclick="toggleW3QuickConn(true)">{% if is_de %}+ Manuell verbinden{% else %}+ Manual Server{% endif %}</button>
+            </div>
+          </div>
+          <div id="w3-detected-servers" class="detect-grid"></div>
+        </div>
+
+        <div id="w3-quick-conn-box" class="sub-panel hidden" style="margin-top:0; margin-bottom:14px;">
+          <div class="sub-panel-title">
+            <span>{% if is_de %}Ziel-Server direkt hier anmelden &amp; speichern{% else %}Sign In &amp; Save Target Recovery Server Inline{% endif %}</span>
+            <button type="button" class="btn-secondary btn-sm" onclick="toggleW3QuickConn(false)">✕</button>
+          </div>
+          <div class="field-grid-3">
+            <div class="field">
+              <label class="field-label" for="w3_qc_name">{% if is_de %}Name{% else %}Name{% endif %}</label>
+              <input id="w3_qc_name" type="text" placeholder="Local Recovery SQL Server" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="w3_qc_engine">Engine</label>
+              <select id="w3_qc_engine">
+                <option value="mssql">Microsoft SQL Server (2019+)</option>
+                <option value="postgresql">PostgreSQL (14+)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="w3_qc_host">Host</label>
+              <input id="w3_qc_host" type="text" value="127.0.0.1" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="w3_qc_port">Port (optional)</label>
+              <input id="w3_qc_port" type="number" min="1" max="65535" placeholder="1433 / 5432" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="w3_qc_instance">MS SQL Instance</label>
+              <input id="w3_qc_instance" type="text" placeholder="SQLEXPRESS" />
+            </div>
+            <div class="field">
+              <label class="field-label" for="w3_qc_user">{% if is_de %}Restore-Benutzer{% else %}Restore User{% endif %}</label>
+              <input id="w3_qc_user" type="text" placeholder="sa / postgres" />
+            </div>
+          </div>
+          <div class="pw-input-row" style="margin-top:10px;">
+            <input id="w3_qc_pw" type="password" autocomplete="new-password" placeholder="{% if is_de %}Passwort (wird verschlüsselt im Tresor gespeichert){% else %}Password (encrypted in local Vault){% endif %}" />
+            <label class="check-row" style="margin:0 6px;"><input id="w3_qc_win_auth" type="checkbox" /><span>Windows Auth</span></label>
+            <button type="button" class="btn-success btn-sm" id="w3-qc-save-btn" onclick="saveW3QuickConnection()">{% if is_de %}Ziel-Server speichern &amp; wählen ✓{% else %}Save &amp; Select Target ✓{% endif %}</button>
+          </div>
+          <div id="w3-qc-res" class="inline-result" role="status" aria-live="polite"></div>
+        </div>
+
         <div class="field-grid-2">
           <div class="field">
-            <label class="field-label" for="w3_target_conn">{% if is_de %}Gespeicherte Ziel-DBMS-Verbindung{% else %}Saved Target DBMS Connection{% endif %}</label>
+            <label class="field-label" for="w3_target_conn">{% if is_de %}Ziel-DBMS-Verbindung für Live-Restore{% else %}Target DBMS Connection for Live Restore{% endif %}</label>
             <select id="w3_target_conn">
               {% if connections.is_empty() %}
-              <option value="">{% if is_de %}Keine Verbindung gespeichert — erst unter Einstellungen anlegen{% else %}No saved connections — create one under Settings first{% endif %}</option>
+              <option value="">{% if is_de %}Oben erkannten Server wählen oder "+ Manuell verbinden" klicken{% else %}Pick a detected server above or click "+ Manual Server"{% endif %}</option>
               {% else %}
               {% for c in connections %}
               <option value="{{ c.id }}">{{ c.name }} ({{ c.engine }} · {{ c.endpoint }})</option>
@@ -931,6 +1019,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     W3_STEP = Math.max(1, Math.min(4, n));
     renderStepBar('w3', W3_STEP, 4);
     if (W3_STEP === 2 || W3_STEP === 3) computeW3Plan();
+    if (W3_STEP === 3) renderDetectedServersInto('w3-detected-servers', 'w3');
   }
   function stepW3(d) { if (W3_STEP + d < 1) { showHub(); return; } setW3Step(W3_STEP + d); }
 
@@ -1033,11 +1122,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         trust_server_certificate: !!document.getElementById(prefix + '_trust_cert')?.checked
       });
       showBox(resId, !!d.ok, d.summary || 'Done', (d.details || []).concat(['op=' + d.operation_id]));
+      if (prefix === 'w1' && d.ok) {
+        await wizardDiscoverDbs(true);
+      }
     } catch (e) { showBox(resId, false, String(e), []); }
   }
 
-  async function wizardDiscoverDbs() {
-    showBox('w1-db-test-res', null, IS_DE ? 'Lade Datenbankliste vom Server…' : 'Discovering databases from server…', []);
+  async function wizardDiscoverDbs(autoMode) {
+    if (!autoMode) {
+      showBox('w1-db-test-res', null, IS_DE ? 'Lade Datenbankliste vom Server…' : 'Discovering databases from server…', []);
+    }
     try {
       const d = await apiPost('/api/databases/discover', {
         engine: document.getElementById('w1_engine').value,
@@ -1051,11 +1145,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         encrypt_connection: !!document.getElementById('w1_encrypt_conn')?.checked,
         trust_server_certificate: !!document.getElementById('w1_trust_cert')?.checked
       });
-      showBox('w1-db-test-res', !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
+      if (!autoMode || !d.ok) {
+        showBox('w1-db-test-res', !!d.ok, d.summary || (d.ok ? (IS_DE ? 'Datenbanken geladen' : 'Databases discovered') : (d.error || 'Error')), ['op=' + d.operation_id]);
+      }
       if (d.ok && Array.isArray(d.databases)) {
         const list = document.getElementById('w1-discovered-list');
         list.textContent = '';
-        d.databases.filter(function (db) { return !db.is_system; }).forEach(function (db) {
+        const userDbs = d.databases.filter(function (db) { return !db.is_system; });
+        userDbs.forEach(function (db) {
           const lbl = document.createElement('label');
           lbl.className = 'check-row';
           const cb = document.createElement('input');
@@ -1070,6 +1167,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           list.appendChild(lbl);
         });
         syncW1CsvFromChecks();
+        if (userDbs.length) {
+          const selRadio = document.querySelector('input[name="w1_sel_mode"][value="selected"]');
+          if (selRadio && !autoMode) { selRadio.checked = true; toggleW1SelMode(); }
+          if (autoMode) {
+            showBox('w1-db-test-res', true, (IS_DE ? 'Verbindung erfolgreich — ' : 'Connected — ') + userDbs.length + (IS_DE ? ' Benutzer-Datenbank(en) automatisch erkannt!' : ' user database(s) auto-discovered!'), userDbs.slice(0, 8).map(function (x) { return '• ' + x.name; }));
+          }
+        }
       }
     } catch (e) { showBox('w1-db-test-res', false, String(e), []); }
   }
@@ -1227,6 +1331,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
   function onW3DbChanged() {
     invalidateW3Plan();
+    renderDetectedServersInto('w3-detected-servers', 'w3');
     const db = selectedW3Db();
     const tl = document.getElementById('w3-timeline');
     if (!tl) return;
@@ -1480,8 +1585,179 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }).catch(function () {});
   });
 
-  // Support deep links: /setup?wizard=backup|hotspare|disaster
+  let LOCAL_SERVERS = [];
+
+  async function loadLocalDbServers(forceRefresh) {
+    try {
+      const resp = await fetch('/api/databases/local-servers' + (forceRefresh ? '?refresh=1' : ''));
+      if (!resp.ok) return;
+      const data = await resp.json();
+      LOCAL_SERVERS = Array.isArray(data.servers) ? data.servers : [];
+    } catch (_) {
+      LOCAL_SERVERS = [];
+    }
+    renderDetectedServersInto('w1-detected-servers', 'w1');
+    renderDetectedServersInto('w2-detected-servers', 'w2');
+    renderDetectedServersInto('w3-detected-servers', 'w3');
+  }
+
+  function renderDetectedServersInto(containerId, targetWizard) {
+    const grid = document.getElementById(containerId);
+    if (!grid) return;
+    grid.textContent = '';
+    if (!LOCAL_SERVERS.length) {
+      const p = document.createElement('p');
+      p.className = 'small muted';
+      p.style.margin = '0';
+      p.textContent = IS_DE
+        ? 'Kein lokaler Datenbankserver auf 127.0.0.1 gefunden — nutze einfach die manuelle Eingabe (auch für Remote-Server).'
+        : 'No local database server detected on 127.0.0.1 — use the manual fields below (including for remote servers).';
+      grid.appendChild(p);
+      return;
+    }
+    const wantedW3Engine = (targetWizard === 'w3' && typeof selectedW3Db === 'function' && selectedW3Db())
+      ? String(selectedW3Db().engine || '').toLowerCase()
+      : '';
+    LOCAL_SERVERS.forEach(function (srv) {
+      const supported = srv.support_level === 'official' && !!srv.engine_slug;
+      const engineMatchesW3 = supported && wantedW3Engine && (
+        (wantedW3Engine.includes('sql') && srv.engine_slug === 'mssql') ||
+        (wantedW3Engine.includes('postgre') && srv.engine_slug === 'postgresql')
+      );
+      const card = document.createElement('div');
+      card.className = 'detect-card ' + (supported ? (engineMatchesW3 ? 'supported match' : 'supported') : 'detected-only');
+
+      const top = document.createElement('div');
+      top.className = 'detect-card-top';
+      const title = document.createElement('strong');
+      title.className = 'small';
+      title.textContent = srv.display_name;
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + (supported ? 'badge-ok' : 'badge-warn');
+      badge.textContent = engineMatchesW3
+        ? (IS_DE ? '✓ Passende Engine' : '✓ Matching Engine')
+        : supported
+          ? (IS_DE ? 'Läuft · Unterstützt' : 'Running · Supported')
+          : (IS_DE ? 'Erkannt · Noch nicht unterstützt' : 'Detected · Not yet supported');
+      top.appendChild(title);
+      top.appendChild(badge);
+      card.appendChild(top);
+
+      const meta = document.createElement('div');
+      meta.className = 'small muted';
+      const bits = [];
+      if (srv.version_hint) bits.push(srv.version_hint);
+      if (srv.service_name) bits.push(srv.service_name);
+      if (!supported) {
+        bits.push(IS_DE ? 'Offiziell aktuell: MS SQL 2019+ & PostgreSQL 14+' : 'Official today: MS SQL 2019+ & PostgreSQL 14+');
+      }
+      meta.textContent = bits.join(' · ') || srv.detection_source;
+      card.appendChild(meta);
+
+      if (supported) {
+        const foot = document.createElement('div');
+        foot.className = 'detect-card-foot';
+        const srcTag = document.createElement('span');
+        srcTag.className = 'small mono muted';
+        srcTag.textContent = srv.detection_source;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = targetWizard === 'w2' ? 'btn-success btn-sm' : 'btn-sm';
+        btn.textContent = targetWizard === 'w1'
+          ? (IS_DE ? 'Diesen Server nutzen →' : 'Use this server →')
+          : targetWizard === 'w2'
+            ? (IS_DE ? 'Als Hotspare nutzen →' : 'Use as Hotspare →')
+            : (IS_DE ? 'Hier wiederherstellen →' : 'Restore here →');
+        btn.addEventListener('click', function () { applyDetectedServer(targetWizard, srv); });
+        foot.appendChild(srcTag);
+        foot.appendChild(btn);
+        card.appendChild(foot);
+      }
+      grid.appendChild(card);
+    });
+  }
+
+  function applyDetectedServer(which, srv) {
+    if (which === 'w1') {
+      selectW1Engine(srv.engine_slug || 'mssql');
+      document.getElementById('w1_db_host').value = srv.host || '127.0.0.1';
+      document.getElementById('w1_db_port').value = srv.port ? String(srv.port) : '';
+      document.getElementById('w1_db_instance').value = srv.instance_name || '';
+      const winCb = document.getElementById('w1_win_auth');
+      if (winCb) winCb.checked = !!srv.suggested_windows_auth;
+      setW1Step(2);
+      showBox(
+        'w1-prefill-notice',
+        true,
+        (IS_DE ? 'Erkannter Server übernommen: ' : 'Pre-filled detected server: ') + srv.display_name,
+        [IS_DE ? 'Bitte melde dich mit einem passenden Backup-Nutzer an und klicke auf „Anmelden, Rechte prüfen & Datenbanken laden“.' : 'Please sign in with a suitable backup user and click "Sign In, Test Privileges & Load Databases".']
+      );
+      document.getElementById('w1_db_user')?.focus();
+    } else if (which === 'w2') {
+      document.getElementById('w2_engine').value = srv.engine_slug || 'mssql';
+      document.getElementById('w2_db_host').value = srv.host || '127.0.0.1';
+      document.getElementById('w2_db_port').value = srv.port ? String(srv.port) : '';
+      document.getElementById('w2_db_instance').value = srv.instance_name || '';
+      const winCb = document.getElementById('w2_win_auth');
+      if (winCb) winCb.checked = !!srv.suggested_windows_auth;
+      showBox('w2-db-res', true, (IS_DE ? 'Hotspare-Server übernommen: ' : 'Hotspare target pre-filled: ') + srv.display_name, []);
+      document.getElementById('w2_db_user')?.focus();
+    } else if (which === 'w3') {
+      toggleW3QuickConn(true);
+      document.getElementById('w3_qc_name').value = srv.display_name;
+      document.getElementById('w3_qc_engine').value = srv.engine_slug || 'mssql';
+      document.getElementById('w3_qc_host').value = srv.host || '127.0.0.1';
+      document.getElementById('w3_qc_port').value = srv.port ? String(srv.port) : '';
+      document.getElementById('w3_qc_instance').value = srv.instance_name || '';
+      const winCb = document.getElementById('w3_qc_win_auth');
+      if (winCb) winCb.checked = !!srv.suggested_windows_auth;
+      document.getElementById('w3_qc_user')?.focus();
+    }
+  }
+
+  function toggleW3QuickConn(show) {
+    document.getElementById('w3-quick-conn-box')?.classList.toggle('hidden', !show);
+  }
+
+  async function saveW3QuickConnection() {
+    showBox('w3-qc-res', null, IS_DE ? 'Speichere Ziel-Server sicher in Konfiguration & Tresor…' : 'Saving target server securely to config & Vault…', []);
+    try {
+      const d = await apiPost('/api/connections/quick-save', {
+        name: document.getElementById('w3_qc_name').value,
+        engine: document.getElementById('w3_qc_engine').value,
+        host: document.getElementById('w3_qc_host').value,
+        port: document.getElementById('w3_qc_port').value,
+        instance_name: document.getElementById('w3_qc_instance').value,
+        username: document.getElementById('w3_qc_user').value,
+        password_once: document.getElementById('w3_qc_pw').value || null,
+        windows_auth: !!document.getElementById('w3_qc_win_auth')?.checked,
+        encrypt_connection: true,
+        trust_server_certificate: true
+      });
+      showBox('w3-qc-res', !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
+      if (d.ok && d.connection_id) {
+        const sel = document.getElementById('w3_target_conn');
+        if (sel) {
+          if (sel.options.length === 1 && !sel.options[0].value) sel.remove(0);
+          let opt = Array.from(sel.options).find(function (o) { return o.value === d.connection_id; });
+          if (!opt) {
+            opt = document.createElement('option');
+            sel.appendChild(opt);
+          }
+          opt.value = d.connection_id;
+          opt.textContent = d.connection_name + ' (' + d.engine + ' · ' + d.endpoint + ')';
+          sel.value = d.connection_id;
+          computeW3Plan();
+        }
+        document.getElementById('w3_qc_pw').value = '';
+        setTimeout(function () { toggleW3QuickConn(false); }, 700);
+      }
+    } catch (e) { showBox('w3-qc-res', false, String(e), []); }
+  }
+
+  // Support deep links: /setup?wizard=backup|hotspare|disaster + initial local server auto-discovery
   (function () {
+    loadLocalDbServers(false);
     const qWiz = new URLSearchParams(window.location.search).get('wizard');
     if (qWiz === 'backup' || qWiz === 'hotspare' || qWiz === 'disaster') {
       openWizard(qWiz);
