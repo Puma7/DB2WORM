@@ -55,7 +55,10 @@ pub fn required_staging_bytes(
 ) -> u64 {
     match backup_kind {
         BackupKind::Full => {
-            let scaled = db_data_bytes.saturating_mul(config.staging_multiplier_percent) / 100;
+            let scaled = (u128::from(db_data_bytes)
+                .saturating_mul(u128::from(config.staging_multiplier_percent))
+                / 100)
+                .min(u128::from(u64::MAX)) as u64;
             scaled.saturating_add(config.full_reserve_bytes)
         }
         BackupKind::Diff => {
@@ -78,7 +81,24 @@ pub fn check_available_space(
         .list()
         .iter()
         .filter(|disk| path_is_on_mount(&canonical, disk.mount_point()))
-        .max_by_key(|disk| disk.mount_point().as_os_str().len());
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                // `canonicalize` expands mapped drives (`Z:\staging`) to `\\?\UNC\server\share\...`,
+                // which `sysinfo::Disks` omits. Match the logical drive path as a safe fallback (#34).
+                let logical = std::path::absolute(target_path).ok()?;
+                disks
+                    .list()
+                    .iter()
+                    .filter(|disk| path_is_on_mount(&logical, disk.mount_point()))
+                    .max_by_key(|disk| disk.mount_point().as_os_str().len())
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        });
 
     let Some(disk) = best_match else {
         return Err(CoreError::DiskVolumeNotFound(
