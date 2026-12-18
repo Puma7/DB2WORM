@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" role="img" aria-label="DB2WORM — Immutable Database Backups on Your Own Hardware">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="55%" stop-color="#111c33"/>
+      <stop offset="100%" stop-color="#0d2629"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="24%" cy="48%" r="34%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="85%" cy="18%" r="32%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shieldBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#cbd5e1"/>
+      <stop offset="50%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="shieldFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="420" rx="18" fill="url(#bg)"/>
+  <rect width="1280" height="420" rx="18" fill="url(#grid)"/>
+  <rect width="1280" height="420" rx="18" fill="url(#glowLeft)"/>
+  <rect width="1280" height="420" rx="18" fill="url(#glowRight)"/>
+
+  <!-- Shield + Database + Padlock Emblem -->
+  <g transform="translate(150, 58)">
+    <path d="M 108 10 L 198 44 V 134 C 198 196 158 238 108 260 C 58 238 18 196 18 134 V 44 Z"
+          fill="url(#shieldFill)" stroke="url(#shieldBorder)" stroke-width="7" stroke-linejoin="round"/>
+    <path d="M 108 28 L 182 56 V 132 C 182 184 148 219 108 238 C 68 219 34 184 34 132 V 56 Z"
+          fill="none" stroke="#10b981" stroke-opacity="0.45" stroke-width="2"/>
+    <!-- Database stack -->
+    <ellipse cx="108" cy="86" rx="46" ry="15" fill="#334155" stroke="#94a3b8" stroke-width="3"/>
+    <path d="M 62 86 V 126 C 62 135 83 142 108 142 C 133 142 154 135 154 126 V 86"
+          fill="#1e293b" stroke="#94a3b8" stroke-width="3"/>
+    <path d="M 62 126 V 166 C 62 175 83 182 108 182 C 133 182 154 175 154 166 V 126"
+          fill="#0f172a" stroke="#94a3b8" stroke-width="3"/>
+    <path d="M 62 106 C 62 115 83 122 108 122 C 133 122 154 115 154 106"
+          fill="none" stroke="#10b981" stroke-width="2.5"/>
+    <!-- Padlock overlay -->
+    <path d="M 92 140 V 126 C 92 116 100 109 108 109 C 116 109 124 116 124 126 V 140"
+          fill="none" stroke="#e2e8f0" stroke-width="6" stroke-linecap="round"/>
+    <rect x="82" y="138" width="52" height="44" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="3.5"/>
+    <circle cx="108" cy="156" r="5" fill="#10b981"/>
+    <rect x="105.5" y="159" width="5" height="12" rx="2.5" fill="#10b981"/>
+  </g>
+
+  <!-- Brand Title & Subtitle -->
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+    <text x="415" y="168" font-size="82" font-weight="800" letter-spacing="-1.5">
+      <tspan fill="#f8fafc">DB2</tspan><tspan fill="#10b981">WORM</tspan>
+    </text>
+    <text x="418" y="218" font-size="28" font-weight="500" fill="#cbd5e1">
+      Immutable Database Backups on Your Own Hardware
+    </text>
+    <text x="418" y="252" font-size="17" font-weight="400" fill="#94a3b8">
+      Zero Cloud Lock-In · Zero OS Mounts · Continuous Warm-Standby &amp; Nightly DBCC CHECKDB
+    </text>
+  </g>
+
+  <!-- Feature Pills -->
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="600">
+    <g transform="translate(88, 344)">
+      <rect width="166" height="36" rx="18" fill="#1e293b" stroke="#ea580c" stroke-opacity="0.7" stroke-width="1.5"/>
+      <circle cx="20" cy="18" r="4.5" fill="#f97316"/>
+      <text x="34" y="23" fill="#f1f5f9">100% Safe Rust</text>
+    </g>
+    <g transform="translate(270, 344)">
+      <rect width="248" height="36" rx="18" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/>
+      <circle cx="20" cy="18" r="4.5" fill="#38bdf8"/>
+      <text x="34" y="23" fill="#f1f5f9">MS SQL 2019+ &amp; PostgreSQL 14+</text>
+    </g>
+    <g transform="translate(534, 344)">
+      <rect width="194" height="36" rx="18" fill="#1e293b" stroke="#10b981" stroke-opacity="0.6" stroke-width="1.5"/>
+      <circle cx="20" cy="18" r="4.5" fill="#10b981"/>
+      <text x="34" y="23" fill="#f1f5f9">WORM NAS &amp; S3 Lock</text>
+    </g>
+    <g transform="translate(744, 344)">
+      <rect width="214" height="36" rx="18" fill="#1e293b" stroke="#10b981" stroke-opacity="0.6" stroke-width="1.5"/>
+      <circle cx="20" cy="18" r="4.5" fill="#10b981"/>
+      <text x="34" y="23" fill="#f1f5f9">Tailscale / Offline LAN</text>
+    </g>
+    <g transform="translate(974, 344)">
+      <rect width="218" height="36" rx="18" fill="#1e293b" stroke="#a78bfa" stroke-opacity="0.65" stroke-width="1.5"/>
+      <circle cx="20" cy="18" r="4.5" fill="#a78bfa"/>
+      <text x="34" y="23" fill="#f1f5f9">Warm-Standby + CHECKDB</text>
+    </g>
+  </g>
+</svg>
