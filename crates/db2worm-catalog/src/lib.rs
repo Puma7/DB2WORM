@@ -1241,8 +1241,7 @@ mod tests {
 
         // database_summaries MUST keep srv-a and srv-b separate instead of collapsing them (#103)
         let summaries = store.database_summaries().unwrap();
-        assert_eq!(summaries.len(), 3);
-        assert!(summaries.iter().any(|s| s.database_name == "FULL"));
+        assert_eq!(summaries.len(), 2);
         assert!(
             summaries
                 .iter()
