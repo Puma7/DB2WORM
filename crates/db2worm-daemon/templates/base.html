@@ -70,9 +70,24 @@
       const tip = document.getElementById('floating-tip');
       if (!tip) return;
       let activeEl = null;
+      let hideTimer = null;
+      let tipHovered = false;
+      function cancelHide() {
+        if (hideTimer) {
+          clearTimeout(hideTimer);
+          hideTimer = null;
+        }
+      }
+      function scheduleHide() {
+        cancelHide();
+        hideTimer = setTimeout(function () {
+          if (!tipHovered) hideTip();
+        }, 140);
+      }
       function showTip(el) {
         const text = el.getAttribute('data-tip');
         if (!text) return;
+        cancelHide();
         activeEl = el;
         tip.textContent = text;
         tip.classList.add('visible');
@@ -86,23 +101,48 @@
         tip.style.top = top + 'px';
       }
       function hideTip() {
+        cancelHide();
         activeEl = null;
         tip.classList.remove('visible');
       }
+      tip.addEventListener('mouseenter', function () {
+        tipHovered = true;
+        cancelHide();
+      });
+      tip.addEventListener('mouseleave', function () {
+        tipHovered = false;
+        scheduleHide();
+      });
       document.addEventListener('mouseover', function (e) {
         const target = e.target.closest('[data-tip]');
         if (target) showTip(target);
       });
       document.addEventListener('mouseout', function (e) {
         const target = e.target.closest('[data-tip]');
-        if (target && target === activeEl) hideTip();
+        if (target && target === activeEl) scheduleHide();
+      });
+      document.addEventListener('click', function (e) {
+        const help = e.target.closest('.help-tip[data-tip]');
+        if (help) {
+          e.preventDefault();
+          if (activeEl === help && tip.classList.contains('visible')) {
+            hideTip();
+          } else {
+            showTip(help);
+          }
+        } else if (activeEl && !e.target.closest('#floating-tip')) {
+          hideTip();
+        }
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && tip.classList.contains('visible')) hideTip();
       });
       document.addEventListener('focusin', function (e) {
         const target = e.target.closest('[data-tip]');
         if (target) showTip(target);
       });
       document.addEventListener('focusout', function (e) {
-        if (e.target === activeEl) hideTip();
+        if (e.target === activeEl) scheduleHide();
       });
       window.addEventListener('scroll', hideTip, true);
       const isDe = {{ is_de }};

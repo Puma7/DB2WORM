@@ -3242,4 +3242,306 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn web_ui_settings_ux_telegram_tailscale_and_optional_encryption_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("db2worm.toml");
+        let data_dir = tmp.path().join("data");
+        let worm_dir = tmp.path().join("worm");
+        std::fs::create_dir_all(&worm_dir).unwrap();
+
+        // Start a mock HTTP server handling both Telegram sendMessage and Webhook POSTs.
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mock_calls_bg = Arc::clone(&mock_calls);
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let is_unauth = req_text.contains("FAIL_401_TOKEN");
+                mock_calls_bg.lock().unwrap().push(req_text);
+                let resp = if is_unauth {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: db2worm_core::NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir.clone());
+        cfg.storage.smb_unc = None;
+        cfg.notify.allow_insecure_local_urls = true;
+        cfg.notify.telegram = Some(db2worm_notify::TelegramConfig {
+            chat_id: "-1001234567890".to_string(),
+            bot_token_env: db2worm_notify::DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string(),
+            bot_token: None,
+            api_base_url: Some(format!("http://{mock_addr}")),
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new(cfg.clone(), catalog, cfg_path.clone()));
+        let csrf = state.csrf_token.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1) GET /settings?lang=en and ?lang=de render Timezone <select>, Least-Privilege SQL,
+        //    live schedule preview, optional encryption, Telegram controls, and Restore Test safety badge.
+        let html_en = client
+            .get(format!("{base}/settings?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html_en.contains("<select id=\"server_timezone\""));
+        assert!(html_en.contains("Europe/Berlin"));
+        assert!(html_en.contains("db_backupoperator"));
+        assert!(html_en.contains("pg_read_all_data"));
+        assert!(html_en.contains("MS SQL Server 2019+"));
+        assert!(html_en.contains("PostgreSQL 14+"));
+        assert!(html_en.contains("id=\"live-schedule-preview\""));
+        assert!(html_en.contains("Never touches production databases"));
+        assert!(html_en.contains("name=\"encrypt_archives_present\""));
+        assert!(html_en.contains("Generate &amp; Copy"));
+        assert!(html_en.contains("id=\"telegram_chat_id\""));
+        assert!(html_en.contains("btn-test-telegram"));
+        assert!(html_en.contains("btn-test-webhooks"));
+        assert!(html_en.contains("Run Backup Now (COPY_ONLY FULL)"));
+
+        let html_de = client
+            .get(format!("{base}/settings?lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html_de.contains("Berührt niemals Produktivdatenbanken"));
+        assert!(html_de.contains("Backup jetzt starten (COPY_ONLY FULL)"));
+        assert!(html_de.contains("Generieren &amp; Kopieren"));
+        assert!(html_de.contains("Telegram-Push testen"));
+
+        // 2) doctor reports missing DB2WORM_TELEGRAM_BOT_TOKEN as Fail before vault save,
+        //    then clears it once stored in Secret Vault.
+        let doc_before = run_doctor(&cfg, Locale::En).await;
+        assert!(
+            doc_before
+                .checks
+                .iter()
+                .any(|c| c.name == "secrets" && c.detail.contains("DB2WORM_TELEGRAM_BOT_TOKEN")),
+            "doctor must flag missing Telegram bot token: {:?}",
+            doc_before.checks
+        );
+
+        let vault_save: serde_json::Value = client
+            .post(format!("{base}/api/secrets/save"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "key": "DB2WORM_TELEGRAM_BOT_TOKEN",
+                "value": "998877:SuperVaultTokenABC"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(vault_save["ok"], true);
+        let doc_after = run_doctor(&cfg, Locale::En).await;
+        assert!(
+            !doc_after
+                .checks
+                .iter()
+                .any(|c| c.name == "secrets" && c.detail.contains("DB2WORM_TELEGRAM_BOT_TOKEN")),
+            "doctor must clear Telegram secret check once stored in vault: {:?}",
+            doc_after.checks
+        );
+
+        // 3) POST /api/telegram/test: invalid chat_id rejected; valid vault token succeeds;
+        //    HTTP 401 redacts one-time token from response and audit log.
+        let tg_bad_chat: serde_json::Value = client
+            .post(format!("{base}/api/telegram/test"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "chat_id": "invalid chat id!"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tg_bad_chat["ok"], false);
+
+        let tg_ok: serde_json::Value = client
+            .post(format!("{base}/api/telegram/test"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "chat_id": "-1001234567890"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tg_ok["ok"], true, "telegram test failed: {tg_ok}");
+
+        let fail_secret = "111:FAIL_401_TOKEN_DO_NOT_LEAK";
+        let tg_401: serde_json::Value = client
+            .post(format!("{base}/api/telegram/test"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "chat_id": "-1001234567890",
+                "bot_token_once": fail_secret
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tg_401["ok"], false);
+        let summary_401 = tg_401["summary"].as_str().unwrap_or("");
+        assert!(summary_401.contains("401"));
+        assert!(
+            !summary_401.contains(fail_secret),
+            "Telegram error must never leak bot token: {summary_401}"
+        );
+
+        // 4) POST /api/webhooks/test: empty rejected; valid mock webhook succeeds.
+        let wh_empty: serde_json::Value = client
+            .post(format!("{base}/api/webhooks/test"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "webhook_urls": "   \n  "
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wh_empty["ok"], false);
+
+        let wh_ok: serde_json::Value = client
+            .post(format!("{base}/api/webhooks/test"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "webhook_urls": format!("http://{mock_addr}/hook")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wh_ok["ok"], true, "webhook test failed: {wh_ok}");
+
+        // 5) POST /settings/save:
+        //    - encrypt_archives_present=1 with unchecked encrypt_archives sets encrypt_archives=false
+        //    - blank tailscale_target_ip under tailscale_strict auto-derives from smb_unc!
+        //    - telegram_chat_id persists & preserves existing api_base_url, then clears cleanly when blank
+        let save_resp = client
+            .post(format!("{base}/settings/save"))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("locale", "en"),
+                ("theme", "light"),
+                ("mode", "test"),
+                ("quota_gb", "4096"),
+                ("retention_days", "35"),
+                ("worm_lock_days", "30"),
+                ("full_hour_utc", "1"),
+                ("full_minute_utc", "5"),
+                ("log_interval_minutes", "10"),
+                ("storage_type", "smb"),
+                ("network_profile", "tailscale_strict"),
+                ("tailscale_target_ip", ""),
+                ("smb_unc", r"\\100.64.55.12\sqlbackup"),
+                ("smb_username", "backupuser"),
+                ("subdir", "DB2WORM"),
+                ("encrypt_archives_present", "1"),
+                ("telegram_chat_id", "-100999888777"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), reqwest::StatusCode::OK);
+        let saved1 = DaemonConfig::load(&cfg_path).unwrap();
+        assert!(!saved1.encrypt_archives);
+        assert_eq!(saved1.tailscale_target_ip.as_deref(), Some("100.64.55.12"));
+        let saved_tg = saved1.notify.telegram.as_ref().expect("telegram saved");
+        assert_eq!(saved_tg.chat_id, "-100999888777");
+        assert_eq!(
+            saved_tg.api_base_url.as_deref(),
+            Some(format!("http://{mock_addr}").as_str())
+        );
+
+        // Re-enable encryption & clear telegram_chat_id -> disables Telegram cleanly
+        let save_resp2 = client
+            .post(format!("{base}/settings/save"))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("locale", "en"),
+                ("theme", "light"),
+                ("mode", "test"),
+                ("quota_gb", "4096"),
+                ("retention_days", "35"),
+                ("worm_lock_days", "30"),
+                ("full_hour_utc", "1"),
+                ("full_minute_utc", "5"),
+                ("log_interval_minutes", "10"),
+                ("encrypt_archives_present", "1"),
+                ("encrypt_archives", "true"),
+                ("telegram_chat_id", ""),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_resp2.status(), reqwest::StatusCode::OK);
+        let saved2 = DaemonConfig::load(&cfg_path).unwrap();
+        assert!(saved2.encrypt_archives);
+        assert!(saved2.notify.telegram.is_none());
+
+        // Verify mock server received expected Telegram + Webhook requests
+        {
+            let calls = mock_calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .any(|r| r.contains("/bot998877:SuperVaultTokenABC/sendMessage")),
+                "expected vault-token Telegram request"
+            );
+            assert!(
+                calls.iter().any(|r| r.contains("POST /hook ")),
+                "expected webhook POST request"
+            );
+        }
+
+        mock_server.abort();
+        server.abort();
+    }
 }

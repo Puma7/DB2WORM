@@ -493,6 +493,21 @@ impl DaemonConfig {
                 ));
             }
         }
+        if let Some(ref tg) = self.notify.telegram {
+            db2worm_notify::validate_telegram_chat_id(&tg.chat_id)
+                .map_err(ConfigError::Validation)?;
+            let env_name = tg.bot_token_env.trim();
+            if env_name.is_empty()
+                || !env_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(ConfigError::Validation(
+                    "notify.telegram.bot_token_env must be a valid environment variable name"
+                        .to_string(),
+                ));
+            }
+        }
         validate_multi_server_config(
             &self.server,
             &self.connections,
@@ -526,6 +541,45 @@ pub fn is_loopback_bind(bind_addr: &str) -> bool {
 #[must_use]
 pub fn non_empty_parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+fn parse_tailscale_ip(raw_host: &str) -> Option<String> {
+    let trimmed = raw_host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| raw_host.trim());
+    let ip: std::net::IpAddr = trimmed.parse().ok()?;
+    db2worm_tailscale::is_tailscale_ip(ip).then(|| ip.to_string())
+}
+
+/// Extracts a Tailscale CGNAT/ULA IP from the active `storage` target (`s3_endpoint` or `smb_unc`)
+/// so operators do not need to enter the NAS Tailscale IP twice in Settings.
+#[must_use]
+pub fn extract_tailscale_ip_from_storage(storage: &StorageTargetConfig) -> Option<String> {
+    if storage
+        .local_path
+        .as_ref()
+        .is_some_and(|p| !p.as_os_str().is_empty())
+    {
+        return None;
+    }
+    if let Some(raw_s3) = storage.s3_endpoint.as_deref()
+        && !raw_s3.trim().is_empty()
+    {
+        return reqwest::Url::parse(raw_s3.trim())
+            .ok()
+            .and_then(|parsed| parsed.host_str().and_then(parse_tailscale_ip));
+    }
+    if let Some(raw_unc) = storage.smb_unc.as_deref() {
+        let trimmed = raw_unc.trim();
+        let rest = trimmed
+            .strip_prefix("\\\\")
+            .or_else(|| trimmed.strip_prefix("//"))?;
+        let host = rest.split(['\\', '/']).next().unwrap_or("");
+        return parse_tailscale_ip(host);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -684,5 +738,72 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.storage.subdir = "DB2WORM/Prod".to_string();
         assert!(cfg.validate().is_ok());
+
+        // Telegram notification validation + Tailscale IP auto-derivation from SMB/S3.
+        cfg.notify.telegram = Some(db2worm_notify::TelegramConfig {
+            chat_id: "   ".to_string(),
+            bot_token_env: "DB2WORM_TELEGRAM_BOT_TOKEN".to_string(),
+            bot_token: None,
+            api_base_url: None,
+        });
+        assert!(cfg.validate().is_err());
+        cfg.notify.telegram = Some(db2worm_notify::TelegramConfig {
+            chat_id: "-1001234567890".to_string(),
+            bot_token_env: "   ".to_string(),
+            bot_token: None,
+            api_base_url: None,
+        });
+        assert!(cfg.validate().is_err());
+        cfg.notify.telegram = Some(db2worm_notify::TelegramConfig {
+            chat_id: "-1001234567890".to_string(),
+            bot_token_env: "BAD-ENV!".to_string(),
+            bot_token: None,
+            api_base_url: None,
+        });
+        assert!(cfg.validate().is_err());
+        cfg.notify.telegram = Some(db2worm_notify::TelegramConfig {
+            chat_id: "-1001234567890".to_string(),
+            bot_token_env: "DB2WORM_TELEGRAM_BOT_TOKEN".to_string(),
+            bot_token: None,
+            api_base_url: None,
+        });
+        assert!(cfg.validate().is_ok());
+
+        let mut st = StorageTargetConfig {
+            local_path: Some(PathBuf::from("")),
+            smb_unc: Some(r"\\100.64.12.34\sqlbackup".to_string()),
+            s3_endpoint: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_tailscale_ip_from_storage(&st).as_deref(),
+            Some("100.64.12.34")
+        );
+        st.local_path = Some(PathBuf::from("/mnt/local-usb"));
+        assert_eq!(extract_tailscale_ip_from_storage(&st), None);
+        st.local_path = None;
+        st.s3_endpoint = None;
+        st.smb_unc = Some("//100.100.1.2/share".to_string());
+        assert_eq!(
+            extract_tailscale_ip_from_storage(&st).as_deref(),
+            Some("100.100.1.2")
+        );
+        st.smb_unc = Some(r"\\192.168.1.10\sqlbackup".to_string());
+        assert_eq!(extract_tailscale_ip_from_storage(&st), None);
+        st.smb_unc = Some(r"100.64.12.34\sqlbackup".to_string());
+        assert_eq!(extract_tailscale_ip_from_storage(&st), None);
+        st.smb_unc = Some(r"\\100.64.12.34\sqlbackup".to_string());
+        st.s3_endpoint = Some("https://100.77.8.9:9000".to_string());
+        assert_eq!(
+            extract_tailscale_ip_from_storage(&st).as_deref(),
+            Some("100.77.8.9")
+        );
+        st.s3_endpoint = Some("https://[fd7a:115c:a1e0::1]:9000".to_string());
+        assert_eq!(
+            extract_tailscale_ip_from_storage(&st).as_deref(),
+            Some("fd7a:115c:a1e0::1")
+        );
+        st.s3_endpoint = Some("https://s3.eu-central-1.amazonaws.com".to_string());
+        assert_eq!(extract_tailscale_ip_from_storage(&st), None);
     }
 }

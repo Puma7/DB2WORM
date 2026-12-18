@@ -365,6 +365,7 @@ async fn main() -> ExitCode {
 
     let notify_cfg = NotifyConfig {
         smtp,
+        telegram: None,
         webhook_urls: cli.webhook_url.into_iter().collect(),
         dead_man_switch_url: cli.ping_url,
         reminder_hours: cfg.reminder_hours,

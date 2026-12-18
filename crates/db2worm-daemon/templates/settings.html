@@ -14,9 +14,9 @@
   <div>
     <strong>{% if is_de %}So funktioniert DB2WORM:{% else %}How DB2WORM works:{% endif %}</strong>
     {% if is_de %}
-      DB2WORM löst nach deinem Zeitplan <strong>selbstständig</strong> native Sicherungen direkt auf Microsoft SQL Server (<code>BACKUP DATABASE</code> / <code>BACKUP LOG</code>) bzw. PostgreSQL (<code>pg_dump</code> / <code>pg_dumpall</code>) aus, prüft und verschlüsselt sie mit 7-Zip und überträgt sie atomar auf deinen WORM-Speicher. Es ist kein externes Backup-Tool erforderlich.
+      DB2WORM löst nach deinem Zeitplan <strong>selbstständig</strong> native Sicherungen direkt auf <strong>Microsoft SQL Server (2019+)</strong> bzw. <strong>PostgreSQL (14+)</strong> aus (ältere Versionen können funktionieren, offiziell getestet ab 2019+ / 14+), prüft und verschlüsselt sie optional mit 7-Zip/ZIP und überträgt sie atomar auf deinen WORM-Speicher. Es ist kein externes Backup-Tool erforderlich.
     {% else %}
-      DB2WORM <strong>actively triggers</strong> native backups directly on Microsoft SQL Server (<code>BACKUP DATABASE</code> / <code>BACKUP LOG</code>) or PostgreSQL (<code>pg_dump</code> / <code>pg_dumpall</code>) on your schedule, verifies and encrypts them with 7-Zip, and uploads them atomically to your WORM storage. No external backup tool is needed.
+      DB2WORM <strong>actively triggers</strong> native backups directly on <strong>Microsoft SQL Server (2019+)</strong> or <strong>PostgreSQL (14+)</strong> on your schedule (older versions may work; officially verified from 2019+ / 14+ onward), optionally verifies and encrypts them with 7-Zip/ZIP, and uploads them atomically to your WORM storage. No external backup tool is needed.
     {% endif %}
   </div>
 </div>
@@ -58,40 +58,90 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
     <div class="field-grid-3">
       <div class="field">
-        <label class="field-label" for="server_name">{% if is_de %}Servername{% else %}Server Name{% endif %}</label>
+        <label class="field-label" for="server_name">
+          {% if is_de %}Servername{% else %}Server Name{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Frei wählbarer Anzeigename dieses Servers (erscheint im Dashboard, in Alarmen und in Backup-Manifesten).{% else %}Display name for this server shown in the Dashboard, alerts, and backup manifests.{% endif %}">?</span>
+        </label>
         <input id="server_name" type="text" name="server_name" value="{{ cfg_server_name }}" required />
       </div>
       <div class="field">
-        <label class="field-label" for="server_timezone">{% if is_de %}Zeitzone{% else %}Timezone{% endif %}</label>
-        <input id="server_timezone" type="text" name="timezone" value="{{ cfg_timezone }}" placeholder="Europe/Berlin / UTC" />
+        <label class="field-label" for="server_timezone">
+          {% if is_de %}Zeitzone (IANA){% else %}Timezone (IANA){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zeitzone für die Server-Anzeige und Berichte. Geplante Backup-Zeiten in Abschnitt 2 werden immer eindeutig in UTC gespeichert (keine Sommerzeit-Sprünge).{% else %}Server timezone for overview and diagnostics. Scheduled backup times in Section 2 are always evaluated in UTC (immune to DST shifts).{% endif %}">?</span>
+        </label>
+        <select id="server_timezone" name="timezone">
+          {% if !cfg_timezone_is_preset && !cfg_timezone.is_empty() %}
+          <option value="{{ cfg_timezone }}" selected>{{ cfg_timezone }} ({% if is_de %}Benutzerdefiniert{% else %}Custom{% endif %})</option>
+          {% endif %}
+          <option value="Europe/Berlin"{% if cfg_timezone == "Europe/Berlin" %} selected{% endif %}>Europe/Berlin (CET/CEST)</option>
+          <option value="Europe/Vienna"{% if cfg_timezone == "Europe/Vienna" %} selected{% endif %}>Europe/Vienna (CET/CEST)</option>
+          <option value="Europe/Zurich"{% if cfg_timezone == "Europe/Zurich" %} selected{% endif %}>Europe/Zurich (CET/CEST)</option>
+          <option value="UTC"{% if cfg_timezone == "UTC" || cfg_timezone.is_empty() %} selected{% endif %}>UTC (Universal Coordinated Time)</option>
+          <option value="Europe/London"{% if cfg_timezone == "Europe/London" %} selected{% endif %}>Europe/London (GMT/BST)</option>
+          <option value="Europe/Paris"{% if cfg_timezone == "Europe/Paris" %} selected{% endif %}>Europe/Paris (CET/CEST)</option>
+          <option value="Europe/Amsterdam"{% if cfg_timezone == "Europe/Amsterdam" %} selected{% endif %}>Europe/Amsterdam (CET/CEST)</option>
+          <option value="Europe/Warsaw"{% if cfg_timezone == "Europe/Warsaw" %} selected{% endif %}>Europe/Warsaw (CET/CEST)</option>
+          <option value="Europe/Madrid"{% if cfg_timezone == "Europe/Madrid" %} selected{% endif %}>Europe/Madrid (CET/CEST)</option>
+          <option value="Europe/Rome"{% if cfg_timezone == "Europe/Rome" %} selected{% endif %}>Europe/Rome (CET/CEST)</option>
+          <option value="America/New_York"{% if cfg_timezone == "America/New_York" %} selected{% endif %}>America/New_York (EST/EDT)</option>
+          <option value="America/Chicago"{% if cfg_timezone == "America/Chicago" %} selected{% endif %}>America/Chicago (CST/CDT)</option>
+          <option value="America/Denver"{% if cfg_timezone == "America/Denver" %} selected{% endif %}>America/Denver (MST/MDT)</option>
+          <option value="America/Los_Angeles"{% if cfg_timezone == "America/Los_Angeles" %} selected{% endif %}>America/Los_Angeles (PST/PDT)</option>
+          <option value="Asia/Tokyo"{% if cfg_timezone == "Asia/Tokyo" %} selected{% endif %}>Asia/Tokyo (JST)</option>
+          <option value="Asia/Singapore"{% if cfg_timezone == "Asia/Singapore" %} selected{% endif %}>Asia/Singapore (SGT)</option>
+          <option value="Australia/Sydney"{% if cfg_timezone == "Australia/Sydney" %} selected{% endif %}>Australia/Sydney (AEST/AEDT)</option>
+        </select>
       </div>
       <div class="field">
         <label class="field-label" for="min_free_disk_gb">
           {% if is_de %}Health-Check: Min. freier Speicher (GB){% else %}Health Check: Min Free Local Drive (GB){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Warnt auf der Server-Übersicht und im Health-Check, wenn der freie Speicher auf dem lokalen Laufwerk unter diesen Wert fällt.{% else %}Flags a warning on Server Overview &amp; Health Checks when free space on the local data drive drops below this threshold.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Warnt auf der Server-Übersicht und im Health-Check, wenn der freie Speicher auf dem lokalen Daten-Laufwerk unter diesen Wert fällt.{% else %}Flags a warning on Server Overview &amp; Health Checks when free space on the local data drive drops below this threshold.{% endif %}">?</span>
         </label>
         <input id="min_free_disk_gb" type="number" name="min_free_disk_gb" min="0" value="{{ cfg_min_free_disk_gb }}" />
       </div>
     </div>
     <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
-      <label class="check-row"><input type="checkbox" name="health_check_enabled" value="true"{% if cfg_health_check_enabled %} checked{% endif %} /> <span>{% if is_de %}Server-Health-Check aktiv (Laufwerk &amp; Parameter){% else %}Server Health Check Enabled (Local Drive &amp; DB Params){% endif %}</span></label>
-      <label class="check-row"><input type="checkbox" name="alert_on_server_down" value="true"{% if cfg_alert_on_server_down %} checked{% endif %} /> <span>{% if is_de %}Alarm bei Server-Ausfall{% else %}Alert if Server is Down{% endif %}</span></label>
-      <label class="check-row"><input type="checkbox" name="alert_on_db_health_error" value="true"{% if cfg_alert_on_db_health_error %} checked{% endif %} /> <span>{% if is_de %}Alarm bei Datenbank-Health-Fehler{% else %}Alert on Database Health Error{% endif %}</span></label>
+      <label class="check-row">
+        <input type="checkbox" name="health_check_enabled" value="true"{% if cfg_health_check_enabled %} checked{% endif %} />
+        <span>{% if is_de %}Server-Health-Check aktiv (Laufwerk &amp; Parameter){% else %}Server Health Check Enabled (Local Drive &amp; DB Params){% endif %}</span>
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Überwacht fortlaufend freien lokalen Festplattenspeicher und grundlegende Server-/Datenbankparameter.{% else %}Continuously checks free local disk space and basic host/database health metrics.{% endif %}">?</span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="alert_on_server_down" value="true"{% if cfg_alert_on_server_down %} checked{% endif %} />
+        <span>{% if is_de %}Alarm bei Server-Ausfall{% else %}Alert if Server is Down{% endif %}</span>
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Löst einen Alarm aus, wenn eine konfigurierte Datenbankverbindung nicht mehr erreichbar ist (ergänzend zum externen Dead-Man's-Switch).{% else %}Triggers an alert when a configured database server becomes unreachable (pairs with the external Dead-Man's-Switch).{% endif %}">?</span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="alert_on_db_health_error" value="true"{% if cfg_alert_on_db_health_error %} checked{% endif %} />
+        <span>{% if is_de %}Alarm bei Datenbank-Health-Fehler{% else %}Alert on Database Health Error{% endif %}</span>
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Sendet sofort eine Warnung bei offline/fehlerhaften Datenbanken oder defekten LSN-/Integritätsprüfungen.{% else %}Sends an alert if a database goes offline or fails health/integrity checks.{% endif %}">?</span>
+      </label>
     </div>
 
     <div class="sub-panel">
-      <div class="sub-panel-title"><span>{% if is_de %}E-Mail-Benachrichtigungen (SMTP, optional — Passwort via DB2WORM_SMTP_PASSWORD){% else %}Email Notifications (SMTP, optional — password via DB2WORM_SMTP_PASSWORD){% endif %}</span></div>
+      <div class="sub-panel-title">
+        <span>{% if is_de %}E-Mail-Benachrichtigungen (SMTP, optional — für Push-Alarme siehe Telegram &amp; Webhooks in Abschn. 3){% else %}Email Notifications (SMTP, optional — for instant push alerts see Telegram &amp; Webhooks in Sec. 3){% endif %}</span>
+      </div>
       <div class="field-grid-3">
         <div class="field">
-          <label class="field-label" for="smtp_host">SMTP Host</label>
-          <input id="smtp_host" type="text" name="smtp_host" value="{{ cfg_smtp_host }}" placeholder="smtp.example.com" />
+          <label class="field-label" for="smtp_host">
+            SMTP Host
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Hostname deines Mailservers (z. B. smtp.office365.com oder mail.firma.de). Leer lassen, wenn du nur Telegram/Webhooks nutzt.{% else %}Hostname of your mail relay (e.g. smtp.office365.com). Leave blank if using Telegram/Webhooks only.{% endif %}">?</span>
+          </label>
+          <input id="smtp_host" type="text" name="smtp_host" value="{{ cfg_smtp_host }}" placeholder="smtp.example.com" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
-          <label class="field-label" for="smtp_port">SMTP Port</label>
+          <label class="field-label" for="smtp_port">
+            SMTP Port
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Standard-Ports: 587 (STARTTLS, empfohlen), 465 (Implicit TLS/SMTPS) oder 25 (nur internes LAN-Relay ohne Passwort).{% else %}Standard ports: 587 (STARTTLS, recommended), 465 (Implicit TLS/SMTPS), or 25 (internal unauthenticated LAN relay).{% endif %}">?</span>
+          </label>
           <input id="smtp_port" type="number" name="smtp_port" min="1" max="65535" value="{{ cfg_smtp_port }}" />
         </div>
         <div class="field">
-          <label class="field-label" for="smtp_tls_mode">TLS</label>
+          <label class="field-label" for="smtp_tls_mode">
+            TLS
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Verschlüsselungsmodus für SMTP: Auto wählt Implicit TLS bei Port 465, sonst STARTTLS. 'None' erlaubt aus Sicherheitsgründen keine SMTP-Anmeldung mit Passwort.{% else %}SMTP transport encryption: Auto picks Implicit TLS on port 465 and STARTTLS otherwise. 'None' blocks password auth to prevent cleartext credentials.{% endif %}">?</span>
+          </label>
           <select id="smtp_tls_mode" name="smtp_tls_mode">
             <option value="auto"{% if cfg_smtp_tls_mode == "auto" %} selected{% endif %}>Auto (465 Implicit / STARTTLS)</option>
             <option value="start_tls"{% if cfg_smtp_tls_mode == "start_tls" %} selected{% endif %}>STARTTLS</option>
@@ -100,21 +150,31 @@
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="smtp_username">{% if is_de %}SMTP-Benutzername{% else %}SMTP Username{% endif %}</label>
-          <input id="smtp_username" type="text" name="smtp_username" value="{{ cfg_smtp_username }}" placeholder="alerts@example.com" />
+          <label class="field-label" for="smtp_username">
+            {% if is_de %}SMTP-Benutzername{% else %}SMTP Username{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anmeldename beim SMTP-Server (meist die E-Mail-Adresse). Leer lassen bei anonymem internem Relay.{% else %}SMTP login username (typically your email address). Leave empty for unauthenticated internal relays.{% endif %}">?</span>
+          </label>
+          <input id="smtp_username" type="text" name="smtp_username" value="{{ cfg_smtp_username }}" placeholder="alerts@example.com" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
-          <label class="field-label" for="smtp_from">{% if is_de %}Absender (From){% else %}From Address{% endif %}</label>
-          <input id="smtp_from" type="text" name="smtp_from" value="{{ cfg_smtp_from }}" placeholder="db2worm@example.com" />
+          <label class="field-label" for="smtp_from">
+            {% if is_de %}Absender (From){% else %}From Address{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Absenderadresse der DB2WORM-E-Mails (muss vom SMTP-Provider für diesen Account freigegeben sein).{% else %}Sender email address used in the From header (must be permitted by your SMTP server).{% endif %}">?</span>
+          </label>
+          <input id="smtp_from" type="text" name="smtp_from" value="{{ cfg_smtp_from }}" placeholder="db2worm@example.com" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
-          <label class="field-label" for="smtp_to">{% if is_de %}Empfänger (kommagetrennt){% else %}Recipients (comma-separated){% endif %}</label>
-          <input id="smtp_to" type="text" name="smtp_to" value="{{ cfg_smtp_to }}" placeholder="admin@example.com, ops@example.com" />
+          <label class="field-label" for="smtp_to">
+            {% if is_de %}Empfänger (kommagetrennt){% else %}Recipients (comma-separated){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Eine oder mehrere Ziel-E-Mail-Adressen für Alarme und optionale Job-Bestätigungen, durch Komma getrennt.{% else %}One or more recipient email addresses for alerts and optional job confirmations, separated by commas.{% endif %}">?</span>
+          </label>
+          <input id="smtp_to" type="text" name="smtp_to" value="{{ cfg_smtp_to }}" placeholder="admin@example.com, ops@example.com" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
       </div>
       <div class="vault-inline-box">
         <label class="field-label" for="vault_smtp_pw">
           {% if is_de %}SMTP-Passwort sicher im verschlüsselten Tresor hinterlegen (<code>DB2WORM_SMTP_PASSWORD</code>){% else %}Store SMTP Password in Encrypted Vault (<code>DB2WORM_SMTP_PASSWORD</code>){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wird AES-256-GCM verschlüsselt in secrets.enc.json gespeichert (niemals im Klartext in db2worm.toml). Nur nötig, wenn dein SMTP-Server eine Anmeldung verlangt.{% else %}Stored encrypted via AES-256-GCM in secrets.enc.json (never plaintext in db2worm.toml). Only needed if your SMTP relay requires authentication.{% endif %}">?</span>
         </label>
         <div class="pw-input-row">
           <input id="vault_smtp_pw" type="password" autocomplete="new-password" placeholder="{% if is_de %}Neues SMTP-Passwort eingeben…{% else %}Enter SMTP password to store encrypted…{% endif %}" />
@@ -213,35 +273,56 @@
       <input type="hidden" id="conn_editing_id" name="editing_id" value="" />
       <div class="field-grid-3">
         <div class="field">
-          <label class="field-label" for="conn_name">{% if is_de %}Verbindungsname{% else %}Connection Name{% endif %}</label>
+          <label class="field-label" for="conn_name">
+            {% if is_de %}Verbindungsname{% else %}Connection Name{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Eindeutiger Name dieser Server-Verbindung (z. B. 'Lokaler SQL Server' oder 'Hotspare Server B') zur Auswahl in Backup-Jobs und Restore-Tasks.{% else %}Friendly name for this DBMS server (e.g. 'Local SQL Server' or 'Standby Server B') used in Backup Jobs and Restore Tasks.{% endif %}">?</span>
+          </label>
           <input id="conn_name" type="text" name="name" required placeholder="Local SQL Server (JTLWAWI)" />
         </div>
         <div class="field">
-          <label class="field-label" for="conn_engine">Engine</label>
+          <label class="field-label" for="conn_engine">
+            Engine
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Offiziell getestet mit Microsoft SQL Server 2019+ und PostgreSQL 14+ (ältere Versionen können funktionieren, sind aber nicht separat nachgewiesen).{% else %}Officially verified with Microsoft SQL Server 2019+ and PostgreSQL 14+ (older versions may work, verified from 2019+ / 14+ onward).{% endif %}">?</span>
+          </label>
           <select id="conn_engine" name="engine" onchange="toggleConnEngineFields()">
-            <option value="mssql">Microsoft SQL Server</option>
-            <option value="postgresql">PostgreSQL</option>
+            <option value="mssql">Microsoft SQL Server (2019+)</option>
+            <option value="postgresql">PostgreSQL (14+)</option>
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="conn_host">{% if is_de %}Servername / Host{% else %}Server Name / Host{% endif %}</label>
-          <input id="conn_host" type="text" name="host" value="127.0.0.1" required placeholder="localhost" />
+          <label class="field-label" for="conn_host">
+            {% if is_de %}Servername / Host{% else %}Server Name / Host{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}IP-Adresse oder Hostname des Datenbankservers. Für den lokalen Server meist 127.0.0.1 oder localhost.{% else %}IP address or hostname of the database server (usually 127.0.0.1 or localhost when running locally).{% endif %}">?</span>
+          </label>
+          <input id="conn_host" type="text" name="host" value="127.0.0.1" required placeholder="localhost" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
-          <label class="field-label" for="conn_port">{% if is_de %}Port (optional){% else %}Port (optional){% endif %}</label>
+          <label class="field-label" for="conn_port">
+            {% if is_de %}Port (optional){% else %}Port (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Standard: 1433 für MS SQL (bei benannter Instanz leer lassen, dann ermittelt SQL Browser den Port automatisch), 5432 für PostgreSQL.{% else %}Defaults to 1433 for MS SQL (leave empty for named instances resolved via SQL Browser) and 5432 for PostgreSQL.{% endif %}">?</span>
+          </label>
           <input id="conn_port" type="number" name="port" min="1" max="65535" placeholder="1433 / 5432" />
         </div>
         <div class="field" id="field-conn-instance">
-          <label class="field-label" for="conn_instance">{% if is_de %}MS SQL Instanz (optional){% else %}MS SQL Instance (optional){% endif %}</label>
-          <input id="conn_instance" type="text" name="instance_name" placeholder="JTLWAWI" />
+          <label class="field-label" for="conn_instance">
+            {% if is_de %}MS SQL Instanz (optional){% else %}MS SQL Instance (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nur für benannte SQL-Server-Instanzen (z. B. JTLWAWI oder SQLEXPRESS). Bei Standardinstanz MSSQLSERVER leer lassen.{% else %}Only for named MS SQL instances (e.g. JTLWAWI or SQLEXPRESS). Leave empty for the default instance.{% endif %}">?</span>
+          </label>
+          <input id="conn_instance" type="text" name="instance_name" placeholder="JTLWAWI" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
-          <label class="field-label" for="conn_user">{% if is_de %}Benutzername{% else %}Username{% endif %}</label>
-          <input id="conn_user" type="text" name="username" placeholder="sa / postgres" />
+          <label class="field-label" for="conn_user">
+            {% if is_de %}Benutzername{% else %}Username{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Dedizierter Least-Privilege-Backup-Benutzer (z. B. db2worm_backup mit db_backupoperator in MS SQL bzw. pg_read_all_data in PostgreSQL — siehe SQL-Vorlage unten). Bei Windows Auth leer lassen.{% else %}Dedicated least-privilege backup login (e.g. db2worm_backup with db_backupoperator on MS SQL or pg_read_all_data on PostgreSQL — see SQL template below). Leave blank for Windows Auth.{% endif %}">?</span>
+          </label>
+          <input id="conn_user" type="text" name="username" placeholder="db2worm_backup" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
-          <label class="field-label" for="conn_pw_env">{% if is_de %}Passwort-Name (Tresor / Env){% else %}Password Key (Vault / Env){% endif %}</label>
-          <input id="conn_pw_env" type="text" name="password_env" placeholder="DB2WORM_DB_PASSWORD" />
+          <label class="field-label" for="conn_pw_env">
+            {% if is_de %}Passwort-Name (Tresor / Env){% else %}Password Key (Vault / Env){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Schlüsselname im verschlüsselten Tresor oder als Umgebungsvariable (z. B. DB2WORM_DB_PASSWORD). Bei mehreren Servern pro Verbindung einen eigenen Namen vergeben (z. B. DB2WORM_PG_PASS).{% else %}Key name looked up in the Secret Vault or environment (e.g. DB2WORM_DB_PASSWORD). Use distinct key names when connecting multiple servers.{% endif %}">?</span>
+          </label>
+          <input id="conn_pw_env" type="text" name="password_env" placeholder="DB2WORM_DB_PASSWORD" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="conn_vault_pw">
@@ -251,22 +332,66 @@
           <input id="conn_vault_pw" type="password" name="vault_password" autocomplete="new-password" placeholder="{% if is_de %}Optional, verschlüsselt im Tresor{% else %}Optional, encrypted in vault{% endif %}" />
         </div>
         <div class="field">
-          <label class="field-label" for="conn_pw_once">{% if is_de %}Einmal-Passwort für Test (RAM){% else %}One-Time Test Password (RAM){% endif %}</label>
+          <label class="field-label" for="conn_pw_once">
+            {% if is_de %}Einmal-Passwort für Test (RAM){% else %}One-Time Test Password (RAM){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nur zum sofortigen Verbindungstest im Arbeitsspeicher — wird nicht auf die Festplatte geschrieben.{% else %}Used in memory only for clicking 'Test Connection' — never persisted to disk.{% endif %}">?</span>
+          </label>
           <input id="conn_pw_once" type="password" autocomplete="off" placeholder="{% if is_de %}Optional, nie gespeichert{% else %}Optional, never saved{% endif %}" />
         </div>
       </div>
       <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
-        <label class="check-row" id="wrap-conn-win-auth"><input id="conn_win_auth" type="checkbox" name="windows_auth" value="true" checked /> <span>Windows Integrated Auth (MS SQL SSPI)</span></label>
-        <label class="check-row"><input id="conn_encrypt" type="checkbox" name="encrypt_connection" value="true" checked /> <span>{% if is_de %}Verschlüsselte Verbindung (TLS Encryption){% else %}Encrypt Connection (TLS){% endif %}</span></label>
-        <label class="check-row" id="wrap-conn-trust"><input id="conn_trust" type="checkbox" name="trust_server_certificate" value="true" /> <span>Trust Server Certificate</span></label>
+        <label class="check-row" id="wrap-conn-win-auth">
+          <input id="conn_win_auth" type="checkbox" name="windows_auth" value="true" checked />
+          <span>Windows Integrated Auth (MS SQL SSPI)</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Meldet sich mit dem Windows-Dienstkonto am lokalen SQL Server an (kein SQL-Passwort nötig). Für SQL-Login (z. B. db2worm_backup) abwählen.{% else %}Authenticates via the Windows service account (no SQL password needed). Uncheck when using a dedicated SQL login like db2worm_backup.{% endif %}">?</span>
+        </label>
+        <label class="check-row">
+          <input id="conn_encrypt" type="checkbox" name="encrypt_connection" value="true" checked />
+          <span>{% if is_de %}Verschlüsselte Verbindung (TLS Encryption){% else %}Encrypt Connection (TLS){% endif %}</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Erzwingt TLS-Verschlüsselung für die Datenbankverbindung (empfohlen, auch im internen Netz).{% else %}Enforces TLS encryption for the database connection (recommended even on local/private networks).{% endif %}">?</span>
+        </label>
+        <label class="check-row" id="wrap-conn-trust">
+          <input id="conn_trust" type="checkbox" name="trust_server_certificate" value="true" />
+          <span>Trust Server Certificate</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aktivieren, wenn SQL Server ein selbstsigniertes Standard-TLS-Zertifikat ohne eigene CA verwendet.{% else %}Enable if SQL Server uses its default self-signed TLS certificate without a trusted internal CA.{% endif %}">?</span>
+        </label>
       </div>
       <div class="btn-row">
         <button type="button" class="btn-secondary" onclick="testDraftConnectionEditor(this)">{% if is_de %}Verbindung testen{% else %}Test Connection{% endif %}</button>
         <button type="submit" class="btn-success">{% if is_de %}Speichern &amp; Schließen{% else %}Save &amp; Close{% endif %}</button>
         <button type="reset" class="btn-secondary">{% if is_de %}Zurücksetzen{% else %}Cancel / Reset{% endif %}</button>
       </div>
-      <div id="conn-editor-test-result" class="inline-result" role="status"></div>
+      <div id="conn-editor-test-result" class="inline-result" role="status" aria-live="polite"></div>
     </form>
+
+    <details class="sql-guide-box" id="least-privilege-sql-guide">
+      <summary>{% if is_de %}Empfehlung: Minimal berechtigten Backup-Benutzer anlegen (Least-Privilege SQL-Vorlagen — MS SQL 2019+ &amp; PostgreSQL 14+){% else %}Recommended: Create a Least-Privilege Backup Login (SQL Templates — MS SQL 2019+ &amp; PostgreSQL 14+){% endif %}</summary>
+      <p class="small muted" style="margin-top:8px;">
+        {% if is_de %}
+          <strong>Wichtig für MS SQL:</strong> Ein rein lesender Benutzer (<code>db_datareader</code>) reicht für <code>BACKUP DATABASE/LOG</code> <strong>nicht</strong> aus — aber <code>sysadmin</code> ist auch nicht nötig! Die Rolle <code>db_backupoperator</code> darf ausschließlich sichern, hat aber <strong>keinerlei SELECT/INSERT/UPDATE/DELETE-Rechte auf Tabellendaten</strong>. Offiziell getestet ab <strong>MS SQL Server 2019+</strong> und <strong>PostgreSQL 14+</strong> (ältere Versionen können funktionieren).
+        {% else %}
+          <strong>MS SQL note:</strong> A read-only user (<code>db_datareader</code>) cannot run <code>BACKUP DATABASE/LOG</code>, yet <code>sysadmin</code> is unnecessary! The <code>db_backupoperator</code> role allows backups while granting <strong>zero SELECT/INSERT/UPDATE/DELETE rights on table data</strong>. Officially verified on <strong>MS SQL Server 2019+</strong> and <strong>PostgreSQL 14+</strong> (older versions may work).
+        {% endif %}
+      </p>
+      <div class="sql-guide-head">
+        <strong class="small">Microsoft SQL Server (2019+) — {% if is_de %}Backup-Quelle (Server A){% else %}Backup Source (Server A){% endif %}</strong>
+        <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="sql-lp-mssql">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
+      </div>
+      <pre id="sql-lp-mssql">CREATE LOGIN [db2worm_backup] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
+GRANT VIEW SERVER STATE TO [db2worm_backup];
+GRANT VIEW ANY DATABASE TO [db2worm_backup];
+
+-- Repeat for each database to back up:
+USE [YourDatabase];
+CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
+ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];</pre>
+      <div class="sql-guide-head">
+        <strong class="small">PostgreSQL (14+) — {% if is_de %}Streng lesender Backup-Benutzer{% else %}Read-Only Backup Role{% endif %}</strong>
+        <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="sql-lp-pg">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
+      </div>
+      <pre id="sql-lp-pg">CREATE ROLE db2worm_backup LOGIN PASSWORD 'CHANGE_ME_STRONG_PASSWORD';
+GRANT pg_read_all_data TO db2worm_backup;</pre>
+    </details>
   </div>
 </div>
 
@@ -350,10 +475,11 @@
 
       <div class="field">
         <label class="field-label" for="tailscale_target_ip">
-          {% if is_de %}Tailscale Ziel-IP{% else %}Tailscale Target IP{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Tailscale-IP (100.x.y.z) deines NAS. Muss bei 'Tailscale Strict' mit dem Host in SMB UNC / S3 Endpoint übereinstimmen.{% else %}Tailscale IP (100.x.y.z) of your NAS. Under 'Tailscale Strict' this must match the host in SMB UNC / S3 Endpoint.{% endif %}">?</span>
+          {% if is_de %}Tailscale Ziel-IP (auto aus SMB/S3){% else %}Tailscale Target IP (auto from SMB/S3){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Tailscale-IP (100.x.y.z) deines NAS. Wird automatisch aus dem SMB UNC Share bzw. S3 Endpoint übernommen, sobald dort eine 100.x.y.z-IP steht — du musst sie nicht doppelt tippen.{% else %}Tailscale IP (100.x.y.z) of your NAS. Automatically synced from SMB UNC Share or S3 Endpoint whenever it contains a 100.x.y.z IP — no need to type twice.{% endif %}">?</span>
         </label>
-        <input id="tailscale_target_ip" type="text" name="tailscale_target_ip" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.0.10" />
+        <input id="tailscale_target_ip" type="text" name="tailscale_target_ip" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.0.10" autocorrect="off" autocapitalize="none" spellcheck="false" />
+        <div class="field-hint">{% if is_de %}Wird bei einer <code>100.x.y.z</code>-Adresse im SMB/S3-Feld automatisch ausgefüllt.{% else %}Auto-filled when SMB UNC / S3 Endpoint uses a <code>100.x.y.z</code> Tailscale IP.{% endif %}</div>
       </div>
     </div>
 
@@ -377,7 +503,7 @@
             SMB UNC Share
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Netzwerkpfad der Freigabe im Format \\IP-oder-Host\Freigabe (z. B. \\100.64.0.10\sqlbackup).{% else %}UNC path to your SMB3 share in format \\host-or-ip\share (e.g. \\100.64.0.10\sqlbackup).{% endif %}">?</span>
           </label>
-          <input id="smb_unc" type="text" name="smb_unc" value="{{ cfg_smb_unc }}" placeholder="\\100.64.0.10\sqlbackup" />
+          <input id="smb_unc" type="text" name="smb_unc" value="{{ cfg_smb_unc }}" placeholder="\\100.64.0.10\sqlbackup" autocorrect="off" autocapitalize="none" spellcheck="false" oninput="autoSyncTailscaleIpFromStorage()" />
         </div>
         <div class="field">
           <label class="field-label" for="smb_username">
@@ -420,7 +546,7 @@
             S3 Endpoint URL
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}HTTPS-URL deines S3-Endpunkts (AWS, MinIO, Wasabi, Backblaze B2, Cloudflare R2).{% else %}HTTPS endpoint URL of your S3 Object Lock provider (AWS, MinIO, Wasabi, B2, etc.).{% endif %}">?</span>
           </label>
-          <input id="s3_endpoint" type="text" name="s3_endpoint" value="{{ cfg_s3_endpoint }}" placeholder="https://s3.eu-central-1.amazonaws.com" />
+          <input id="s3_endpoint" type="text" name="s3_endpoint" value="{{ cfg_s3_endpoint }}" placeholder="https://s3.eu-central-1.amazonaws.com" autocorrect="off" autocapitalize="none" spellcheck="false" oninput="autoSyncTailscaleIpFromStorage()" />
         </div>
         <div class="field">
           <label class="field-label" for="s3_region">
@@ -501,17 +627,33 @@
       </span>
     </div>
 
-    <div class="alert alert-info" style="margin-bottom:16px;">
-      <div class="small"><strong>{{ next_runs_summary }}</strong></div>
+    <div class="alert alert-info" style="margin-bottom:12px;">
+      <div class="small">
+        <strong>{{ next_runs_summary }}</strong>
+        <div style="margin-top:4px;">
+          {% if is_de %}
+            <strong>NAS vs. DB2WORM:</strong> Bei Synology WriteOnce / UniFi ENAS erzwingt <strong>das NAS</strong> die WORM-Sperre — trage unten dieselben <em>WORM-Sperrtage</em> ein, damit DB2WORM nichts vorher zu löschen versucht (nur bei S3 Object Lock setzt DB2WORM den Lock selbst). Nach Ablauf der Sperre löscht das NAS nichts von selbst: <em>Aufbewahrung (Tage)</em> bestimmt, wann DB2WORM entsperrte, abgelaufene Ketten aufräumt. <em>NAS-Kontingent</em> dient rein der Speicherprognose.
+          {% else %}
+            <strong>NAS vs. DB2WORM:</strong> On Synology WriteOnce / UniFi ENAS, <strong>the NAS enforces</strong> the WORM lock — enter the matching <em>WORM Lock Days</em> below so DB2WORM never tries to delete before expiry (only S3 Object Lock receives the lock duration via API). After expiry the NAS only unlocks files: <em>Retention Days</em> tells DB2WORM when to prune expired chains. <em>NAS Quota</em> is used purely for capacity forecasting.
+          {% endif %}
+        </div>
+      </div>
     </div>
 
-    <div class="field-grid-4">
+    <div id="live-schedule-preview" class="schedule-preview-grid" aria-live="polite">
+      <div class="schedule-preview-item"><strong>FULL</strong><span id="prev-full">—</span></div>
+      <div class="schedule-preview-item"><strong>LOG ({% if is_de %}Produktion{% else %}Production{% endif %})</strong><span id="prev-log">—</span></div>
+      <div class="schedule-preview-item"><strong>DIFF ({% if is_de %}Produktion{% else %}Production{% endif %})</strong><span id="prev-diff">—</span></div>
+      <div class="schedule-preview-item"><strong>{% if is_de %}Restore-Test (Isoliert){% else %}Restore Test (Isolated){% endif %}</strong><span id="prev-rt">—</span></div>
+    </div>
+
+    <div class="field-grid-4" style="margin-top:14px;">
       <div class="field">
         <label class="field-label" for="mode">
           {% if is_de %}Betriebsmodus{% else %}Operating Mode{% endif %}
           <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Test-Modus macht nur tägliche COPY_ONLY-Vollsicherungen und stört keine bestehende Backup-Lösung (z. B. SqlBak). Produktion aktiviert FULL + DIFF + LOG. Wechsel erfolgt über Schritt 6 (Umstellung).{% else %}Test mode runs COPY_ONLY FULL backups only so it never interferes with an existing tool. Production runs full FULL + DIFF + LOG chains. Switch via Guided Cutover below.{% endif %}">?</span>
         </label>
-        <select id="mode" name="mode">
+        <select id="mode" name="mode" onchange="updateLiveSchedulePreview()">
           <option value="test"{% if cfg_mode == "test" %} selected{% endif %}>Test (COPY_ONLY FULL)</option>
           <option value="production"{% if cfg_mode == "production" %} selected{% endif %}>Production (FULL + DIFF + LOG)</option>
         </select>
@@ -519,21 +661,21 @@
       <div class="field">
         <label class="field-label" for="quota_gb">
           {% if is_de %}NAS-Kontingent (GB){% else %}NAS Quota (GB){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Maximal eingeplanter Speicherplatz auf dem NAS in GB für die Speicher-Prognose und Frühwarnung.{% else %}Planned storage capacity on the NAS in GB, used for capacity forecasting and early alerts.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Reine Planungsgröße in GB für die Speicher-Prognose ('noch X Tage frei') und Frühwarnung — verändert nichts am NAS selbst.{% else %}Planning capacity in GB used purely for storage forecasting ('X days remaining') and early warnings — does not alter your NAS.{% endif %}">?</span>
         </label>
         <input id="quota_gb" type="number" name="quota_gb" min="1" value="{{ cfg_quota_gb }}" />
       </div>
       <div class="field">
         <label class="field-label" for="retention_days">
           {% if is_de %}Aufbewahrung (Tage){% else %}Retention (Days){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wie viele Tage intakte Backup-Ketten vorgehalten werden, bevor ältere abgelaufene Archive bereinigt werden. Muss >= WORM-Sperrdauer sein.{% else %}Days to retain intact backup chains before pruning expired archives. Must be >= WORM lock days.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nach Ablauf der WORM-Sperre entsperrt das NAS alte Dateien nur. Nach dieser Frist löscht DB2WORM abgelaufene Ketten automatisch (niemals ohne neueres gültiges FULL). Muss >= WORM-Sperrdauer sein.{% else %}After the WORM lock expires, the NAS unlocks files without deleting them. DB2WORM prunes expired chains after this many days (never without a newer intact FULL). Must be >= WORM lock days.{% endif %}">?</span>
         </label>
         <input id="retention_days" type="number" name="retention_days" min="1" value="{{ cfg_retention_days }}" />
       </div>
       <div class="field">
         <label class="field-label" for="worm_lock_days">
           {% if is_de %}WORM-Sperrdauer (Tage){% else %}WORM Lock (Days){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Dauer der Unveränderlichkeitssperre auf dem NAS bzw. S3 Object Lock. Gesperrte Dateien können vorher nicht gelöscht werden.{% else %}Immutability lock duration configured on your WORM NAS or S3 Object Lock bucket.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Bei Synology WriteOnce / UniFi ENAS vom NAS erzwungen — hier denselben Wert wie auf dem NAS eintragen. Bei S3 Object Lock übermittelt DB2WORM diese Sperrfrist aktiv an den Bucket.{% else %}Enforced by your NAS on Synology WriteOnce / UniFi ENAS — enter the matching NAS value here. For S3 Object Lock, DB2WORM actively sends this retention period via API.{% endif %}">?</span>
         </label>
         <input id="worm_lock_days" type="number" name="worm_lock_days" min="0" value="{{ cfg_worm_lock_days }}" />
       </div>
@@ -547,28 +689,28 @@
             {% if is_de %}FULL Stunde (UTC){% else %}FULL Hour (UTC){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Stunde (0–23 UTC), zu der die tägliche Vollsicherung startet (z. B. 1 = 01:xx UTC).{% else %}Hour (0–23 UTC) when the daily FULL backup starts (e.g. 1 = 01:xx UTC).{% endif %}">?</span>
           </label>
-          <input id="full_hour_utc" type="number" name="full_hour_utc" min="0" max="23" value="{{ cfg_full_hour_utc }}" />
+          <input id="full_hour_utc" type="number" name="full_hour_utc" min="0" max="23" value="{{ cfg_full_hour_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="full_minute_utc">
             {% if is_de %}FULL Minute (UTC){% else %}FULL Minute (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Minute (0–59) der täglichen Vollsicherung (z. B. 5 = :05).{% else %}Minute (0–59) when the daily FULL backup starts (e.g. 5 = :05).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Minute (0–59) der täglichen Vollsicherung (z. B. 5 → täglich um 01:05 UTC).{% else %}Minute (0–59) when the daily FULL backup starts (e.g. 5 → daily at 01:05 UTC).{% endif %}">?</span>
           </label>
-          <input id="full_minute_utc" type="number" name="full_minute_utc" min="0" max="59" value="{{ cfg_full_minute_utc }}" />
+          <input id="full_minute_utc" type="number" name="full_minute_utc" min="0" max="59" value="{{ cfg_full_minute_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="log_interval_minutes">
             {% if is_de %}LOG Intervall (Min.){% else %}LOG Interval (min){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Abstand zwischen Transaktionsprotokoll-Sicherungen im Produktionsmodus (z. B. 10 = alle 10 Minuten).{% else %}Interval in minutes between MS SQL transaction log backups in Production mode (e.g. 10).{% endif %}">?</span>
           </label>
-          <input id="log_interval_minutes" type="number" name="log_interval_minutes" min="1" max="1440" value="{{ cfg_log_interval_minutes }}" />
+          <input id="log_interval_minutes" type="number" name="log_interval_minutes" min="1" max="1440" value="{{ cfg_log_interval_minutes }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="log_offset_minute">
-            {% if is_de %}LOG Versatz (Min.){% else %}LOG Offset (min){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Minutenversatz innerhalb der Stunde (z. B. 5 bei 10-Min-Intervall -> :05, :15, :25 …).{% else %}Minute offset for LOG runs (e.g. 5 with 10-min interval -> :05, :15, :25 …).{% endif %}">?</span>
+            {% if is_de %}LOG Versatz / Offset (Min.){% else %}LOG Minute Offset (min){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Verschiebt die Startminuten von der vollen Stunde weg, damit keine Kollisionen zur vollen Stunde (:00) entstehen. Beispiel bei 10-Min.-Intervall + 5 Offset: :05, :15, :25, :35, :45, :55.{% else %}Shifts LOG start minutes away from top-of-hour (:00) to avoid collisions with other hourly jobs. Example with 10-min interval + 5 offset: :05, :15, :25, :35, :45, :55.{% endif %}">?</span>
           </label>
-          <input id="log_offset_minute" type="number" name="log_offset_minute" min="0" max="59" value="{{ cfg_log_offset_minute }}" />
+          <input id="log_offset_minute" type="number" name="log_offset_minute" min="0" max="59" value="{{ cfg_log_offset_minute }}" oninput="updateLiveSchedulePreview()" />
         </div>
       </div>
     </div>
@@ -581,28 +723,28 @@
             {% if is_de %}DIFF Start-Stunde (UTC){% else %}DIFF Start Hour (UTC){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Beginn des DIFF-Zeitfensters (0–23 UTC). Übernacht-Fenster (z. B. 22 bis 4) werden unterstützt.{% else %}Start hour (0–23 UTC) of the DIFF window. Overnight windows (e.g. 22 to 4) are supported.{% endif %}">?</span>
           </label>
-          <input id="diff_start_hour_utc" type="number" name="diff_start_hour_utc" min="0" max="23" value="{{ cfg_diff_start_hour_utc }}" />
+          <input id="diff_start_hour_utc" type="number" name="diff_start_hour_utc" min="0" max="23" value="{{ cfg_diff_start_hour_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="diff_end_hour_utc">
             {% if is_de %}DIFF End-Stunde (UTC){% else %}DIFF End Hour (UTC){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ende des DIFF-Zeitfensters (0–23 UTC, inklusiv).{% else %}End hour (0–23 UTC, inclusive) of the DIFF window.{% endif %}">?</span>
           </label>
-          <input id="diff_end_hour_utc" type="number" name="diff_end_hour_utc" min="0" max="23" value="{{ cfg_diff_end_hour_utc }}" />
+          <input id="diff_end_hour_utc" type="number" name="diff_end_hour_utc" min="0" max="23" value="{{ cfg_diff_end_hour_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="diff_interval_hours">
             {% if is_de %}DIFF Intervall (Std.){% else %}DIFF Interval (hours){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Stundenabstand zwischen DIFF-Sicherungen innerhalb des Fensters (z. B. 4 Stunden).{% else %}Hours between DIFF backups inside the active window (e.g. 4 hours).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Stundenabstand zwischen DIFF-Sicherungen innerhalb des Fensters (z. B. Start 5, Ende 21, Intervall 4 → 05, 09, 13, 17, 21 Uhr).{% else %}Hours between DIFF backups inside the active window (e.g. Start 5, End 21, Interval 4 → 05, 09, 13, 17, 21 UTC).{% endif %}">?</span>
           </label>
-          <input id="diff_interval_hours" type="number" name="diff_interval_hours" min="1" max="24" value="{{ cfg_diff_interval_hours }}" />
+          <input id="diff_interval_hours" type="number" name="diff_interval_hours" min="1" max="24" value="{{ cfg_diff_interval_hours }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="diff_minute_utc">
             {% if is_de %}DIFF Minute (UTC){% else %}DIFF Minute (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) für jede DIFF-Sicherung.{% else %}Start minute (0–59) for each DIFF backup.{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) innerhalb jeder DIFF-Stunde (z. B. 5 → 05:05, 09:05, 13:05, 17:05, 21:05 UTC — vermeidet :00-Kollisionen).{% else %}Minute (0–59) within each DIFF hour (e.g. 5 → 05:05, 09:05, 13:05, 17:05, 21:05 UTC — avoids :00 collisions).{% endif %}">?</span>
           </label>
-          <input id="diff_minute_utc" type="number" name="diff_minute_utc" min="0" max="59" value="{{ cfg_diff_minute_utc }}" />
+          <input id="diff_minute_utc" type="number" name="diff_minute_utc" min="0" max="59" value="{{ cfg_diff_minute_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
       </div>
 
@@ -610,9 +752,9 @@
         <div class="field">
           <label class="field-label" for="restore_test_weekday">
             {% if is_de %}Restore-Test Wochentag{% else %}Restore Test Weekday{% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wochentag für die automatische wöchentliche Wiederherstellungsprüfung.{% else %}Day of the week for the automated weekly restore verification test.{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wochentag für die automatische wöchentliche Wiederherstellungsprüfung. Läuft komplett isoliert in einem Temp-Ordner (SHA-256 + Entschlüsselung + Kettenprüfung) — berührt NIEMALS deine Produktivdatenbank!{% else %}Weekday for the automated weekly restore check. Runs strictly in an isolated temp directory (SHA-256 + decryption + chain verify) — NEVER touches your production database!{% endif %}">?</span>
           </label>
-          <select id="restore_test_weekday" name="restore_test_weekday">
+          <select id="restore_test_weekday" name="restore_test_weekday" onchange="updateLiveSchedulePreview()">
             <option value="1"{% if cfg_restore_test_weekday == 1 %} selected{% endif %}>{% if is_de %}Montag{% else %}Monday{% endif %}</option>
             <option value="2"{% if cfg_restore_test_weekday == 2 %} selected{% endif %}>{% if is_de %}Dienstag{% else %}Tuesday{% endif %}</option>
             <option value="3"{% if cfg_restore_test_weekday == 3 %} selected{% endif %}>{% if is_de %}Mittwoch{% else %}Wednesday{% endif %}</option>
@@ -625,54 +767,114 @@
         <div class="field">
           <label class="field-label" for="restore_test_hour_utc">
             {% if is_de %}Restore-Test Stunde (UTC){% else %}Restore Test Hour (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startstunde (0–23 UTC) des wöchentlichen Restore-Tests.{% else %}Start hour (0–23 UTC) for the weekly restore test.{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startstunde (0–23 UTC) des wöchentlichen isolierten Restore-Tests.{% else %}Start hour (0–23 UTC) for the weekly isolated restore verification test.{% endif %}">?</span>
           </label>
-          <input id="restore_test_hour_utc" type="number" name="restore_test_hour_utc" min="0" max="23" value="{{ cfg_restore_test_hour_utc }}" />
+          <input id="restore_test_hour_utc" type="number" name="restore_test_hour_utc" min="0" max="23" value="{{ cfg_restore_test_hour_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="restore_test_minute_utc">
             {% if is_de %}Restore-Test Minute (UTC){% else %}Restore Test Minute (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) des wöchentlichen Restore-Tests.{% else %}Start minute (0–59) for the weekly restore test.{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) des wöchentlichen isolierten Restore-Tests.{% else %}Start minute (0–59) for the weekly isolated restore verification test.{% endif %}">?</span>
           </label>
-          <input id="restore_test_minute_utc" type="number" name="restore_test_minute_utc" min="0" max="59" value="{{ cfg_restore_test_minute_utc }}" />
+          <input id="restore_test_minute_utc" type="number" name="restore_test_minute_utc" min="0" max="59" value="{{ cfg_restore_test_minute_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
       </div>
-    </div>
-
-    <div class="vault-inline-box">
-      <label class="field-label" for="vault_7z_pw">
-        {% if is_de %}7-Zip-Archiv-Passwort (<code>DB2WORM_7Z_PASSWORD</code>) sicher im Tresor hinterlegen{% else %}Store 7-Zip Archive Encryption Password (<code>DB2WORM_7Z_PASSWORD</code>) in Vault{% endif %}
-        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Dieses Passwort schützt deine verschlüsselten 7-Zip-Backup-Archive auf dem WORM-NAS (AES-256 + Header-Verschlüsselung). Bewahre unbedingt eine Offline-Kopie im Passwortmanager/Tresor auf!{% else %}Protects your encrypted 7-Zip backup archives on the WORM NAS (AES-256 + header encryption). Always keep an off-server recovery copy!{% endif %}">?</span>
-      </label>
-      <div class="pw-input-row">
-        <input id="vault_7z_pw" type="password" autocomplete="new-password" placeholder="{% if seven_zip_password_env_set %}{% if is_de %}Bereits hinterlegt — neues Passwort zum Rotieren eingeben{% else %}Already configured — enter a new key to rotate{% endif %}{% else %}{% if is_de %}Starkes 7-Zip-Verschlüsselungspasswort eingeben…{% else %}Enter strong 7-Zip encryption password…{% endif %}{% endif %}" />
-        <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_7z_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
-        <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="DB2WORM_7Z_PASSWORD" data-input-id="vault_7z_pw" data-result-id="sz-vault-result" data-badge-id="badge-secret-7z">{% if is_de %}Sicher speichern{% else %}Save to Vault{% endif %}</button>
+      <div class="small muted" style="margin-top:8px;">
+        <span class="badge badge-ok" style="margin-right:6px;">✓ {% if is_de %}Berührt niemals Produktivdatenbanken{% else %}Never touches production databases{% endif %}</span>
+        {% if is_de %}Der Restore-Test lädt Archive vom NAS in einen isolierten Temp-Ordner, prüft SHA-256, Entschlüsselung &amp; Backup-Header und löscht den Temp-Ordner danach wieder. Echtes Einspielen + <code>DBCC CHECKDB</code> läuft ausschließlich auf separat eingerichteten Test-/Standby-Servern unter <em>Restore &amp; Mirror</em>.{% else %}Restore verification downloads archives into an isolated temp folder, verifies SHA-256, decryption &amp; backup headers, and cleans up immediately. Live restore + <code>DBCC CHECKDB</code> only runs on separate standby/test servers configured under <em>Restore &amp; Mirror</em>.{% endif %}
       </div>
-      <div id="sz-vault-result" class="inline-result" role="status" aria-live="polite"></div>
     </div>
 
-    <label class="check-row" style="margin-top:12px;">
-      <input type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
-      <span>
-        {% if is_de %}7-Zip-Wiederherstellungsschlüssel (<code>DB2WORM_7Z_PASSWORD</code>) sicher außerhalb des Servers hinterlegt &amp; geprüft (Pflicht für verschlüsselten Produktionsbetrieb){% else %}7-Zip Recovery Key (<code>DB2WORM_7Z_PASSWORD</code>) exported &amp; verified off-server (required for encrypted Production mode){% endif %}
-      </span>
-    </label>
+    <div class="sub-panel">
+      <div class="sub-panel-title">
+        <span>{% if is_de %}Archiv-Verschlüsselung (Optional, AES-256 empfohlen){% else %}Archive Encryption (Optional, AES-256 Recommended){% endif %}</span>
+      </div>
+      <input type="hidden" name="encrypt_archives_present" value="1" />
+      <label class="check-row">
+        <input id="encrypt_archives" type="checkbox" name="encrypt_archives" value="true"{% if cfg_encrypt_archives %} checked{% endif %} onchange="toggleEncryptControls()" />
+        <span>{% if is_de %}Backup-Archive mit AES-256 verschlüsseln (7-Zip / ZIP, empfohlen — optional abwählbar){% else %}Encrypt backup archives with AES-256 (7-Zip / ZIP, recommended — optional){% endif %}</span>
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aktiv (empfohlen): Verschlüsselt jedes 7-Zip- bzw. ZIP-Archiv (bei 7-Zip inkl. Header-Verschlüsselung -mhe=on) vor dem Upload auf das NAS. Abwählen erlaubt unverschlüsselte Archive ohne Archiv-Passwort.{% else %}Enabled (recommended): Encrypts every 7-Zip or ZIP archive (including 7-Zip header encryption -mhe=on) before uploading to NAS. Uncheck to store unencrypted archives without an archive password.{% endif %}">?</span>
+      </label>
+
+      <div id="encryption-controls-wrap" class="vault-inline-box{% if !cfg_encrypt_archives %} optional-dim{% endif %}">
+        <label class="field-label" for="vault_7z_pw">
+          {% if is_de %}Archiv-Verschlüsselungspasswort (7-Zip / ZIP — <code>DB2WORM_7Z_PASSWORD</code>) sicher im Tresor hinterlegen{% else %}Store Archive Encryption Password (7-Zip / ZIP — <code>DB2WORM_7Z_PASSWORD</code>) in Vault{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Du wählst dieses Passwort selbst (oder generierst es per Klick). Es schützt deine 7-Zip-/ZIP-Backups auf dem WORM-NAS. Wichtig: Bewahre unbedingt eine Kopie außerhalb dieses Servers (z. B. Passwortmanager) auf, damit du im Notfall auf einem neuen Server entschlüsseln kannst!{% else %}You choose (or generate) this password yourself. It protects your 7-Zip/ZIP archives on WORM storage. Always keep an off-server copy (e.g. password manager) so you can decrypt backups on a replacement server!{% endif %}">?</span>
+        </label>
+        <div class="pw-input-row">
+          <input id="vault_7z_pw" type="password" autocomplete="new-password" placeholder="{% if seven_zip_password_env_set %}{% if is_de %}Bereits hinterlegt — neues Passwort zum Rotieren eingeben{% else %}Already configured — enter a new key to rotate{% endif %}{% else %}{% if is_de %}Starkes Archiv-Passwort eingeben oder generieren…{% else %}Enter or generate a strong archive password…{% endif %}{% endif %}" />
+          <button type="button" class="btn-secondary btn-sm" onclick="generateStrongArchivePassword()" data-tip="{% if is_de %}Erzeugt ein kryptografisch starkes 32-Zeichen-Passwort im Browser und kopiert es direkt in die Zwischenablage für deinen Passwortmanager{% else %}Generates a cryptographically strong 32-character password in your browser and copies it to clipboard for your password manager{% endif %}">{% if is_de %}Generieren &amp; Kopieren{% else %}Generate &amp; Copy{% endif %}</button>
+          <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_7z_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+          <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="DB2WORM_7Z_PASSWORD" data-input-id="vault_7z_pw" data-result-id="sz-vault-result" data-badge-id="badge-secret-7z">{% if is_de %}Sicher speichern{% else %}Save to Vault{% endif %}</button>
+        </div>
+        <div id="sz-vault-result" class="inline-result" role="status" aria-live="polite"></div>
+
+        <label class="check-row" style="margin-top:10px;">
+          <input type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
+          <span>
+            {% if is_de %}Bestätigt: Ich habe mein oben gewähltes Archiv-Passwort (<code>DB2WORM_7Z_PASSWORD</code>) sicher außerhalb dieses Servers notiert/gespeichert (z. B. Passwortmanager / Tresor) — Pflicht für verschlüsselten Produktivbetrieb{% else %}Confirmed: I have saved my chosen archive password (<code>DB2WORM_7Z_PASSWORD</code>) safely off-server (e.g. password manager / safe) — required for encrypted Production mode{% endif %}
+          </span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}DB2WORM erzeugt keinen separaten Recovery-Key: Gemeint ist exakt dein selbst gewähltes Archiv-Passwort (DB2WORM_7Z_PASSWORD). Ohne eine externe Kopie sind verschlüsselte WORM-Backups nach einem Totalverlust des Servers nicht mehr entschlüsselbar!{% else %}DB2WORM does not issue a separate key file — this refers to your own archive password (DB2WORM_7Z_PASSWORD) above. Without an off-server copy, encrypted WORM archives cannot be decrypted if this server is lost!{% endif %}">?</span>
+        </label>
+      </div>
+    </div>
 
     <div class="btn-row">
       <button type="submit">{{ btn_save }}</button>
     </div>
   </div>
 
-  <!-- SECTION 3: ALERTS & APPEARANCE -->
+  <!-- SECTION 3: ALERTS (PUSH: TELEGRAM & WEBHOOKS) & APPEARANCE -->
   <div class="card" id="section-alerts">
     <div class="card-header">
       <div>
-        <h2>3. {% if is_de %}Alarme &amp; Darstellung{% else %}Alerts &amp; Appearance{% endif %}</h2>
+        <h2>3. {% if is_de %}Alarme (Push: Telegram &amp; Webhooks) &amp; Darstellung{% else %}Alerts (Push: Telegram &amp; Webhooks) &amp; Appearance{% endif %}</h2>
         <div class="card-subtitle">
-          {% if is_de %}Sprache, Farbschema und externe Benachrichtigungen (Webhooks &amp; Dead-Man's-Switch).{% else %}Language, color theme, and external alerting channels (webhooks &amp; dead-man's switch).{% endif %}
+          {% if is_de %}Sofortige Push-Benachrichtigungen per Telegram Bot oder Webhooks (z. B. ntfy, Discord, Teams, Slack), externer Dead-Man's-Switch sowie Sprache &amp; Farbschema.{% else %}Instant push notifications via native Telegram Bot or Webhooks (ntfy, Discord, Teams, Slack), external Dead-Man's-Switch heartbeat, plus language &amp; theme.{% endif %}
         </div>
       </div>
+      <span id="badge-secret-telegram" class="badge {% if telegram_token_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+        {% if telegram_secret_source == "vault" %}
+          {% if is_de %}✓ Telegram-Token im Tresor{% else %}✓ Telegram Token in Vault{% endif %}
+        {% else if telegram_secret_source == "env" %}
+          ✓ DB2WORM_TELEGRAM_BOT_TOKEN (Env)
+        {% else %}
+          {% if is_de %}Telegram optional{% else %}Telegram optional{% endif %}
+        {% endif %}
+      </span>
+    </div>
+
+    <div class="sub-panel" style="margin-top:0; margin-bottom:14px;">
+      <div class="sub-panel-title">
+        <span>{% if is_de %}Telegram Push-Benachrichtigungen (optional, empfohlen für Smartphone-Push){% else %}Telegram Push Alerts (optional, recommended for instant mobile push){% endif %}</span>
+      </div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label" for="telegram_chat_id">
+            {% if is_de %}Telegram Chat-ID{% else %}Telegram Chat ID{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Numerische Chat-ID deines Benutzers oder deiner Admin-Gruppe (z. B. 123456789 oder -1001234567890) bzw. @Kanalname. Leer lassen, um Telegram zu deaktivieren.{% else %}Numeric Telegram user or admin group chat ID (e.g. 123456789 or -1001234567890) or @channel_name. Leave blank to disable Telegram alerts.{% endif %}">?</span>
+          </label>
+          <input id="telegram_chat_id" type="text" name="telegram_chat_id" value="{{ cfg_telegram_chat_id }}" placeholder="-1001234567890" autocorrect="off" autocapitalize="none" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="vault_telegram_token">
+            {% if is_de %}Telegram Bot-Token im Tresor (<code>DB2WORM_TELEGRAM_BOT_TOKEN</code>){% else %}Telegram Bot Token in Vault (<code>DB2WORM_TELEGRAM_BOT_TOKEN</code>){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Erstelle in Telegram einen Bot via @BotFather und speichere das Token hier AES-256-GCM verschlüsselt im Tresor (niemals im Klartext in db2worm.toml).{% else %}Create a bot via @BotFather in Telegram and store the token here encrypted in the Secret Vault (never written to db2worm.toml).{% endif %}">?</span>
+          </label>
+          <div class="pw-input-row">
+            <input id="vault_telegram_token" type="password" autocomplete="new-password" placeholder="{% if telegram_token_env_set %}{% if is_de %}Bereits hinterlegt — zum Überschreiben eingeben{% else %}Already configured — enter to rotate{% endif %}{% else %}123456789:AAH...{% endif %}" />
+            <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_telegram_token" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+            <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="DB2WORM_TELEGRAM_BOT_TOKEN" data-input-id="vault_telegram_token" data-result-id="telegram-vault-result" data-badge-id="badge-secret-telegram">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
+          </div>
+        </div>
+      </div>
+      <div id="telegram-vault-result" class="inline-result" role="status" aria-live="polite"></div>
+      <div class="btn-row" style="margin-top:10px;">
+        <button type="button" class="btn-secondary btn-sm" id="btn-test-telegram" onclick="testTelegramDelivery()" data-tip="{% if is_de %}Sendet sofort eine Test-Push-Nachricht an die oben eingetragene Chat-ID über https://api.telegram.org{% else %}Sends a live test push message to the Chat ID above via https://api.telegram.org{% endif %}">
+          {% if is_de %}Telegram-Push testen{% else %}Test Telegram Push{% endif %}
+        </button>
+      </div>
+      <div id="telegram-test-result" class="inline-result" role="status" aria-live="polite"></div>
     </div>
 
     <div class="field-grid-2">
@@ -689,7 +891,7 @@
       <div class="field">
         <label class="field-label" for="theme">
           {% if is_de %}Standard-Design{% else %}Default Theme{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Helles (Standard) oder dunkles Farbschema. Bleibt beim Speichern erhalten.{% else %}Light (default) or Dark color theme. Preserved across saves.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Helles (Standard) oder dunkles Farbschema. Bleibt beim Speichern und über Browser-Tabs hinweg erhalten.{% else %}Light (default) or Dark color theme. Preserved across saves and browser tabs.{% endif %}">?</span>
         </label>
         <select id="theme" name="theme">
           <option value="light"{% if theme == "light" %} selected{% endif %}>{% if is_de %}Hell (Light){% else %}Light{% endif %}</option>
@@ -698,17 +900,23 @@
       </div>
       <div class="field">
         <label class="field-label" for="webhook_urls">
-          {% if is_de %}Alarm-Webhook-URLs (eine pro Zeile, optional){% else %}Alert Webhook URLs (one per line, optional){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}HTTPS-Endpunkte (z. B. Slack, Teams, ntfy, Discord, Uptime Kuma) für Fehler- und Entwarnungsmeldungen.{% else %}HTTPS webhook endpoints (Slack, Teams, ntfy, Discord, etc.) for failure and recovery alerts.{% endif %}">?</span>
+          {% if is_de %}Alarm-Webhook-URLs (mehrere möglich, eine pro Zeile){% else %}Alert Webhook URLs (multiple supported, one per line){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Beliebig viele HTTPS-Endpunkte (z. B. ntfy.sh, Slack, Microsoft Teams, Discord, Gotify, Uptime Kuma) für Fehler- und Entwarnungs-Pushs. Eine URL pro Zeile.{% else %}One or more HTTPS webhook endpoints (ntfy.sh, Slack, Microsoft Teams, Discord, Gotify, etc.) for failure and recovery pushes. One URL per line.{% endif %}">?</span>
         </label>
-        <textarea id="webhook_urls" name="webhook_urls" rows="2" placeholder="https://hooks.example.com/...">{{ cfg_webhook_urls }}</textarea>
+        <textarea id="webhook_urls" name="webhook_urls" rows="2" placeholder="https://ntfy.sh/dein-thema&#10;https://hooks.example.com/..." autocorrect="off" autocapitalize="none" spellcheck="false">{{ cfg_webhook_urls }}</textarea>
+        <div class="btn-row" style="margin-top:6px;">
+          <button type="button" class="btn-secondary btn-sm" id="btn-test-webhooks" onclick="testWebhooksDelivery()" data-tip="{% if is_de %}Sendet eine Test-Benachrichtigung an alle oben eingetragenen Webhook-URLs{% else %}Sends a live test notification to every webhook URL listed above{% endif %}">
+            {% if is_de %}Webhooks testen{% else %}Test Webhooks{% endif %}
+          </button>
+        </div>
+        <div id="webhooks-test-result" class="inline-result" role="status" aria-live="polite"></div>
       </div>
       <div class="field">
         <label class="field-label" for="dead_man_switch_url">
-          {% if is_de %}Dead-Man's-Switch Ping-URL (optional){% else %}Dead-Man's-Switch Ping URL (optional){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Externer Heartbeat (z. B. Healthchecks.io oder Uptime Kuma Push). Schlägt Alarm, falls der gesamte Server ausfällt.{% else %}External heartbeat URL (e.g. Healthchecks.io or Uptime Kuma Push) that alerts if this entire server goes offline.{% endif %}">?</span>
+          {% if is_de %}Dead-Man's-Switch Ping-URL (1 Heartbeat-URL, optional){% else %}Dead-Man's-Switch Ping URL (1 heartbeat URL, optional){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Genau eine externe Heartbeat-URL (z. B. Healthchecks.io oder Uptime Kuma Push). DB2WORM pingt diese NUR nach erfolgreichen Läufen — fällt der ganze Server aus, schlägt der externe Dienst Alarm!{% else %}Single external heartbeat URL (e.g. Healthchecks.io or Uptime Kuma Push). DB2WORM pings it ONLY on healthy runs — if this entire server goes offline, the external monitor alerts you!{% endif %}">?</span>
         </label>
-        <input id="dead_man_switch_url" type="text" name="dead_man_switch_url" value="{{ cfg_dead_man_switch_url }}" placeholder="https://hc-ping.com/..." />
+        <input id="dead_man_switch_url" type="text" name="dead_man_switch_url" value="{{ cfg_dead_man_switch_url }}" placeholder="https://hc-ping.com/..." autocorrect="off" autocapitalize="none" spellcheck="false" />
       </div>
     </div>
 
@@ -819,17 +1027,43 @@
   <div class="sub-panel">
     <div class="sub-panel-title">
       <span>{% if is_de %}Server verbinden, testen &amp; Datenbanken laden{% else %}Connect Server, Test &amp; Discover Databases{% endif %}</span>
+      <a class="small" href="#least-privilege-sql-guide">{% if is_de %}Least-Privilege SQL-Vorlage ↑{% else %}Least-Privilege SQL Guide ↑{% endif %}</a>
     </div>
+
+    {% if !connections.is_empty() %}
+    <div class="field" style="margin-bottom:12px;">
+      <label class="field-label" for="db_from_conn">
+        {% if is_de %}Zugangsdaten aus gespeicherter DBMS-Verbindung übernehmen{% else %}Pre-fill from Saved DBMS Connection{% endif %}
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle eine oben gespeicherte Server-Verbindung, um Engine, Host, Port, Instanz, Benutzer und Passwort-Schlüssel mit einem Klick zu übernehmen (kein doppeltes Tippen).{% else %}Pick a saved DBMS Connection from above to fill engine, host, port, instance, username, and password key in one click.{% endif %}">?</span>
+      </label>
+      <select id="db_from_conn" onchange="applySavedConnToDbForm(this)">
+        <option value="">{% if is_de %}— Manuell eingeben oder gespeicherte Verbindung wählen —{% else %}— Enter manually or pick a saved connection —{% endif %}</option>
+        {% for c in connections %}
+        <option value="{{ c.id }}"
+          data-engine="{{ c.engine_slug }}"
+          data-host="{{ c.host }}"
+          data-port="{{ c.port_input }}"
+          data-instance="{{ c.instance_name }}"
+          data-user="{{ c.username }}"
+          data-pw-env="{{ c.password_env }}"
+          data-win-auth="{% if c.windows_auth %}1{% else %}0{% endif %}"
+          data-trust="{% if c.trust_server_certificate %}1{% else %}0{% endif %}">
+          {{ c.name }} ({{ c.engine }} · {{ c.endpoint }})
+        </option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endif %}
 
     <div class="field-grid-3">
       <div class="field">
         <label class="field-label" for="db_engine">
           {% if is_de %}Datenbank-Typ (Engine){% else %}Database Engine{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle Microsoft SQL Server oder PostgreSQL.{% else %}Select Microsoft SQL Server or PostgreSQL.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Offiziell unterstützt ab Microsoft SQL Server 2019+ und PostgreSQL 14+ (ältere Versionen können funktionieren).{% else %}Officially verified from Microsoft SQL Server 2019+ and PostgreSQL 14+ onward (older versions may work).{% endif %}">?</span>
         </label>
         <select id="db_engine" onchange="toggleDbEngineFields()">
-          <option value="mssql">Microsoft SQL Server</option>
-          <option value="postgresql">PostgreSQL</option>
+          <option value="mssql">Microsoft SQL Server (2019+)</option>
+          <option value="postgresql">PostgreSQL (14+)</option>
         </select>
       </div>
       <div class="field">
@@ -981,35 +1215,36 @@
 
   <div class="field-grid-3">
     <div class="sub-panel" style="margin-top:0;">
-      <h4>{{ btn_backup_now }}</h4>
+      <h4>{{ btn_backup_now }} <span class="badge badge-info">{{ backup_now_tier_label }}</span></h4>
       <p class="small muted" style="margin-bottom:12px;">
-        {% if is_de %}Startet sofort eine native Datenbanksicherung (Test: COPY_ONLY FULL, Produktion: FULL) für alle aktivierten Datenbanken.{% else %}Immediately runs a native backup (Test: COPY_ONLY FULL, Production: FULL) for all enabled databases.{% endif %}
+        {% if is_de %}Startet sofort eine native <strong>{{ backup_now_tier_label }}</strong>-Vollsicherung für alle aktivierten Datenbanken/Jobs (Test: <code>COPY_ONLY FULL</code> ohne LOG-Ketten-Eingriff; Produktion: reguläres <code>FULL</code>).{% else %}Immediately runs a native <strong>{{ backup_now_tier_label }}</strong> backup for all enabled databases/jobs (Test: <code>COPY_ONLY FULL</code> without affecting foreign log chains; Production: regular <code>FULL</code>).{% endif %}
       </p>
       <form method="post" action="/actions/backup-now">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-        <button type="submit" data-tip="{% if is_de %}Startet jetzt einen vollständigen Backup-Durchlauf im Hintergrund (inkl. 7-Zip-Verschlüsselung, SHA-256 &amp; WORM-Upload){% else %}Triggers an immediate background backup job (native backup, 7-Zip encryption, SHA-256 verification &amp; WORM upload){% endif %}">{{ btn_backup_now }}</button>
+        <button type="submit" data-tip="{% if is_de %}Startet jetzt sofort einen {{ backup_now_tier_label }}-Durchlauf im Hintergrund (inkl. optionaler AES-256-Verschlüsselung, SHA-256 &amp; WORM-Upload){% else %}Triggers an immediate background {{ backup_now_tier_label }} run (native backup, optional AES-256 encryption, SHA-256 verification &amp; WORM upload){% endif %}">{{ btn_backup_now }} ({{ backup_now_tier_label }})</button>
       </form>
     </div>
 
     <div class="sub-panel" style="margin-top:0;">
       <h4>{{ btn_restore_test }}</h4>
+      <div style="margin:6px 0;"><span class="badge badge-ok">✓ {% if is_de %}Berührt niemals Produktivdatenbanken{% else %}Never touches production DBs{% endif %}</span></div>
       <p class="small muted" style="margin-bottom:12px;">
-        {% if is_de %}Lädt die neueste Backup-Kette vom NAS, prüft SHA-256 &amp; 7-Zip-Entschlüsselung und verifiziert die Wiederherstellbarkeit.{% else %}Downloads the newest backup chain from NAS, verifies SHA-256 &amp; 7-Zip decryption, and validates recoverability.{% endif %}
+        {% if is_de %}Lädt die neueste Backup-Kette vom NAS in einen <strong>isolierten Temp-Ordner</strong>, prüft SHA-256, Entschlüsselung &amp; Backup-Header und räumt danach auf. Kein ungewolltes Überschreiben laufender Datenbanken!{% else %}Downloads the newest backup chain from NAS into an <strong>isolated temp folder</strong>, verifies SHA-256, decryption &amp; backup headers, and cleans up. Never touches live production databases!{% endif %}
       </p>
       <form method="post" action="/actions/restore-test">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Lädt echte Archive vom Zielspeicher herunter, entpackt sie isoliert und protokolliert das Prüfergebnis im Verlauf{% else %}Downloads real archives from target storage, extracts them in isolation, and records the verification result in History{% endif %}">{{ btn_restore_test }}</button>
+        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Lädt echte Archive vom Zielspeicher herunter, entpackt &amp; prüft sie isoliert im Temp-Ordner (niemals auf Produktiv-DBs!) und protokolliert das Ergebnis im Verlauf{% else %}Downloads real archives from storage, extracts &amp; validates them in an isolated temp folder (never touching production DBs!) and records the result in History{% endif %}">{{ btn_restore_test }}</button>
       </form>
     </div>
 
     <div class="sub-panel" style="margin-top:0;">
       <h4>{{ btn_reconstruct }}</h4>
       <p class="small muted" style="margin-bottom:12px;">
-        {% if is_de %}Scannt alle <code>.manifest.json</code>-Dateien auf dem NAS und baut den lokalen SQLite-Katalog komplett neu auf (z. B. nach Serverwechsel).{% else %}Scans all <code>.manifest.json</code> files on the NAS and rebuilds the local SQLite catalog from scratch (e.g., on a replacement server).{% endif %}
+        {% if is_de %}Scannt alle <code>.manifest.json</code>-Dateien auf dem NAS und baut den lokalen SQLite-Katalog komplett neu auf (z. B. nach Serverwechsel / Totalverlust).{% else %}Scans all <code>.manifest.json</code> files on the NAS and rebuilds the local SQLite catalog from scratch (e.g., on a replacement server after total loss).{% endif %}
       </p>
       <form method="post" action="/actions/reconstruct">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Liest alle Backup-Manifeste vom NAS ein, ohne bestehende Daten zu verändern{% else %}Scans and indexes all backup manifests from the NAS without modifying remote archives{% endif %}">{{ btn_reconstruct }}</button>
+        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Liest alle Backup-Manifeste vom NAS ein, ohne bestehende Dateien zu verändern{% else %}Scans and indexes all backup manifests from the NAS without modifying remote archives{% endif %}">{{ btn_reconstruct }}</button>
       </form>
     </div>
   </div>
@@ -1038,11 +1273,11 @@
       </div>
       <div class="checklist-item">
         <span class="badge {% if !cfg_encrypt_archives || seven_zip_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">{% if !cfg_encrypt_archives || seven_zip_password_env_set %}✓{% else %}!{% endif %}</span>
-        <span>{% if is_de %}7-Zip-Schlüssel hinterlegt{% else %}7-Zip encryption key set{% endif %}</span>
+        <span>{% if is_de %}Archiv-Passwort gesetzt (oder Verschl. aus){% else %}Archive password set (or encryption off){% endif %}</span>
       </div>
       <div class="checklist-item">
         <span class="badge {% if !cfg_encrypt_archives || cfg_recovery_key_confirmed %}badge-ok{% else %}badge-warn{% endif %}">{% if !cfg_encrypt_archives || cfg_recovery_key_confirmed %}✓{% else %}!{% endif %}</span>
-        <span>{% if is_de %}Recovery-Key in Abschn. 2 bestätigt{% else %}Recovery key confirmed in Sec. 2{% endif %}</span>
+        <span>{% if is_de %}Offline-Passwort-Kopie in Abschn. 2 bestätigt{% else %}Off-server password copy confirmed in Sec. 2{% endif %}</span>
       </div>
     </div>
 
@@ -1072,6 +1307,7 @@
           <label class="check-row">
             <input type="checkbox" name="fresh_server_confirmed" value="true" required />
             <span>{% if is_de %}Bestätigt: Kein konkurrierendes Backup-Tool läuft auf diesem Server{% else %}Confirmed: No competing backup tool is active on this server{% endif %}</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zwei parallele LOG-Backup-Tools auf demselben SQL Server zerreißen die Transaktionsprotokoll-Kette (LSN). Deshalb nur aktivieren, wenn kein anderes Tool LOGs sichert.{% else %}Two concurrent LOG backup tools on the same SQL Server split the transaction log chain (LSN). Only confirm if no other tool takes LOG backups here.{% endif %}">?</span>
           </label>
           <div class="btn-row">
             <button type="submit" class="btn-success">
@@ -1091,10 +1327,12 @@
           <label class="check-row">
             <input type="checkbox" name="nas_restore_verified" value="true" />
             <span>{% if is_de %}Wiederherstellungstest vom NAS wurde erfolgreich durchgeführt{% else %}NAS restore test verified{% endif %}</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Bestätigt, dass mindestens ein isolierter Restore-Test vom NAS erfolgreich durchgelaufen ist, bevor das alte Tool abgelöst wird.{% else %}Confirms at least one isolated NAS restore verification succeeded before replacing the old backup tool.{% endif %}">?</span>
           </label>
           <label class="check-row">
             <input type="checkbox" name="foreign_tool_disabled" value="true" />
             <span>{% if is_de %}Konkurrierendes Backup-Tool (z. B. SqlBak) wurde deaktiviert{% else %}Competing backup tool (e.g., SqlBak) disabled{% endif %}</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Das bisherige Backup-Tool (insbesondere dessen LOG-Backup-Jobs) muss gestoppt sein, damit DB2WORM die einzige lückenlose LSN-Kette führt.{% else %}Disable the previous tool's backup jobs (especially LOG backups) so DB2WORM owns one uninterrupted LSN chain.{% endif %}">?</span>
           </label>
           <div class="field" style="max-width:260px; margin-top:8px;">
             <label class="field-label" for="minutes_since_foreign">
@@ -1160,19 +1398,26 @@
     <div class="sub-panel-title"><span>{% if is_de %}Passwort / Schlüssel hinzufügen oder rotieren{% else %}Add or Rotate Any Secret Key{% endif %}</span></div>
     <div class="field-grid-2">
       <div class="field">
-        <label class="field-label" for="vault_custom_key">{% if is_de %}Schlüsselname{% else %}Secret Key Name{% endif %}</label>
+        <label class="field-label" for="vault_custom_key">
+          {% if is_de %}Schlüsselname{% else %}Secret Key Name{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Name des Geheimnisses (z. B. DB2WORM_SMB_PASSWORD, DB2WORM_7Z_PASSWORD, DB2WORM_TELEGRAM_BOT_TOKEN oder ein eigener Name wie DB2WORM_PG_PASS).{% else %}Secret key identifier (e.g. DB2WORM_SMB_PASSWORD, DB2WORM_7Z_PASSWORD, DB2WORM_TELEGRAM_BOT_TOKEN, or any custom key such as DB2WORM_PG_PASS).{% endif %}">?</span>
+        </label>
         <input id="vault_custom_key" type="text" list="vault-known-keys" placeholder="DB2WORM_SMB_PASSWORD" autocorrect="off" autocapitalize="none" spellcheck="false" />
         <datalist id="vault-known-keys">
           <option value="DB2WORM_SMB_PASSWORD"></option>
           <option value="DB2WORM_7Z_PASSWORD"></option>
           <option value="DB2WORM_DB_PASSWORD"></option>
+          <option value="DB2WORM_TELEGRAM_BOT_TOKEN"></option>
           <option value="DB2WORM_SMTP_PASSWORD"></option>
           <option value="DB2WORM_S3_ACCESS_KEY"></option>
           <option value="DB2WORM_S3_SECRET_KEY"></option>
         </datalist>
       </div>
       <div class="field">
-        <label class="field-label" for="vault_custom_value">{% if is_de %}Passwort / Wert{% else %}Secret Value{% endif %}</label>
+        <label class="field-label" for="vault_custom_value">
+          {% if is_de %}Passwort / Wert{% else %}Secret Value{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wird sofort AES-256-GCM verschlüsselt in secrets.enc.json abgelegt und danach nie wieder im Klartext angezeigt.{% else %}Immediately encrypted with AES-256-GCM into secrets.enc.json and never displayed in plaintext again.{% endif %}">?</span>
+        </label>
         <div class="pw-input-row">
           <input id="vault_custom_value" type="password" autocomplete="new-password" placeholder="{% if is_de %}Geheimnis eingeben…{% else %}Enter secret value…{% endif %}" />
           <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_custom_value" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
@@ -1221,8 +1466,8 @@
       </div>
     </fieldset>
     <div class="btn-row">
-      <button type="submit" class="btn-secondary">{% if is_de %}Kanal speichern{% else %}Save Channel{% endif %}</button>
-      <button type="button" id="btn-check-updates">{% if is_de %}Nach Updates suchen{% else %}Check for Updates{% endif %}</button>
+      <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Speichert den gewählten Update-Kanal dauerhaft in db2worm.toml{% else %}Persists the selected release channel in db2worm.toml{% endif %}">{% if is_de %}Kanal speichern{% else %}Save Channel{% endif %}</button>
+      <button type="button" id="btn-check-updates" data-tip="{% if is_de %}Fragt GitHub Releases einmalig für den gewählten Kanal ab und zeigt Changelog sowie SHA256SUMS-Status an (ohne sofort zu installieren){% else %}Checks GitHub Releases once for the selected channel and displays changelog &amp; SHA256SUMS status (does not install automatically){% endif %}">{% if is_de %}Nach Updates suchen{% else %}Check for Updates{% endif %}</button>
     </div>
   </form>
 
@@ -1694,7 +1939,7 @@
   // Pressing Enter inside a vault password input saves that secret to the encrypted vault
   // instead of accidentally submitting an enclosing settings <form>.
   document.addEventListener('keydown', function (ev) {
-    if (ev.key !== 'Enter') return;
+    if (ev.key !== 'Enter' || ev.isComposing) return;
     const row = ev.target && ev.target.closest ? ev.target.closest('.pw-input-row') : null;
     if (!row) return;
     const saveBtn = row.querySelector('.js-save-vault-secret, #btn-save-custom-vault');
@@ -1703,6 +1948,216 @@
       saveBtn.click();
     }
   });
+
+  // Copy least-privilege SQL templates cleanly
+  document.addEventListener('click', function (ev) {
+    const copyBtn = ev.target.closest('.js-copy-pre');
+    if (!copyBtn) return;
+    const pre = document.getElementById(copyBtn.getAttribute('data-copy-target') || '');
+    if (!pre || !navigator.clipboard) return;
+    navigator.clipboard.writeText(pre.textContent || '').then(function () {
+      const orig = copyBtn.textContent;
+      copyBtn.textContent = IS_DE ? '✓ Kopiert!' : '✓ Copied!';
+      setTimeout(function () { copyBtn.textContent = orig; }, 1600);
+    }).catch(function () {});
+  });
+
+  // Auto-sync Tailscale Target IP (100.64.0.0/10) from SMB UNC or S3 Endpoint so users never type it twice.
+  let lastAutoTailscaleIp = '';
+  function isTailscaleIpv4(host) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec((host || '').trim());
+    if (!m) return false;
+    const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]), d = Number(m[4]);
+    return a === 100 && b >= 64 && b <= 127 && c <= 255 && d <= 255;
+  }
+  function extractTailscaleIpFromInputs() {
+    const active = document.getElementById('storage_type_input')?.value || 'smb';
+    if (active === 'smb') {
+      const unc = (document.getElementById('smb_unc')?.value || '').trim();
+      const m = /^(?:\\\\|\/\/)([^\\/]+)/.exec(unc);
+      if (m && isTailscaleIpv4(m[1])) return m[1];
+    } else if (active === 's3') {
+      const raw = (document.getElementById('s3_endpoint')?.value || '').trim();
+      try {
+        const u = new URL(raw);
+        if (isTailscaleIpv4(u.hostname)) return u.hostname;
+      } catch (_) {}
+    }
+    return '';
+  }
+  function autoSyncTailscaleIpFromStorage() {
+    const tsInput = document.getElementById('tailscale_target_ip');
+    if (!tsInput) return;
+    const derived = extractTailscaleIpFromInputs();
+    if (!derived) return;
+    const cur = tsInput.value.trim();
+    if (!cur || cur === '100.64.0.10' || cur === lastAutoTailscaleIp) {
+      tsInput.value = derived;
+      lastAutoTailscaleIp = derived;
+    }
+  }
+
+  // Live clock-time preview for FULL, LOG (with offset), DIFF (window + minute), and Restore Test.
+  function pad2(n) { return String(Math.max(0, Math.floor(n))).padStart(2, '0'); }
+  function updateLiveSchedulePreview() {
+    const mode = document.getElementById('mode')?.value || 'test';
+    const fh = Number(document.getElementById('full_hour_utc')?.value || 1);
+    const fm = Number(document.getElementById('full_minute_utc')?.value || 5);
+    const li = Math.max(1, Number(document.getElementById('log_interval_minutes')?.value || 10));
+    const lo = Math.max(0, Math.min(59, Number(document.getElementById('log_offset_minute')?.value || 5)));
+    const ds = Number(document.getElementById('diff_start_hour_utc')?.value || 5);
+    const de = Number(document.getElementById('diff_end_hour_utc')?.value || 21);
+    const di = Math.max(1, Number(document.getElementById('diff_interval_hours')?.value || 4));
+    const dm = Math.max(0, Math.min(59, Number(document.getElementById('diff_minute_utc')?.value || 5)));
+    const rw = Number(document.getElementById('restore_test_weekday')?.value || 7);
+    const rh = Number(document.getElementById('restore_test_hour_utc')?.value || 4);
+    const rm = Number(document.getElementById('restore_test_minute_utc')?.value || 0);
+
+    const prevFull = document.getElementById('prev-full');
+    if (prevFull) {
+      const kind = mode === 'production' ? 'FULL' : 'COPY_ONLY FULL';
+      prevFull.textContent = (IS_DE ? 'Täglich ' : 'Daily ') + pad2(fh) + ':' + pad2(fm) + ' UTC (' + kind + ')';
+    }
+    const prevLog = document.getElementById('prev-log');
+    if (prevLog) {
+      if (mode !== 'production') {
+        prevLog.textContent = IS_DE ? 'Pausiert im TEST-Modus' : 'Paused in TEST mode';
+      } else if (li <= 60 && (60 % li === 0)) {
+        const mins = [];
+        for (let m = lo % li; m < 60 && mins.length < 6; m += li) mins.push(':' + pad2(m));
+        prevLog.textContent = (IS_DE ? 'Alle ' : 'Every ') + li + 'm → ' + mins.join(', ') + (mins.length >= 6 ? ' …' : '');
+      } else {
+        const slots = [];
+        for (let mod = lo % li; mod < 1440 && slots.length < 5; mod += li) {
+          slots.push(pad2(Math.floor(mod / 60)) + ':' + pad2(mod % 60));
+        }
+        prevLog.textContent = (IS_DE ? 'Alle ' : 'Every ') + li + 'm → ' + slots.join(', ') + ' … UTC';
+      }
+    }
+    const prevDiff = document.getElementById('prev-diff');
+    if (prevDiff) {
+      if (mode !== 'production') {
+        prevDiff.textContent = IS_DE ? 'Pausiert im TEST-Modus' : 'Paused in TEST mode';
+      } else {
+        const hours = [];
+        const span = ds <= de ? (de - ds) : (24 - ds + de);
+        for (let step = 0; step <= span && hours.length < 8; step += di) {
+          hours.push(pad2((ds + step) % 24) + ':' + pad2(dm));
+        }
+        prevDiff.textContent = hours.join(', ') + ' UTC';
+      }
+    }
+    const prevRt = document.getElementById('prev-rt');
+    if (prevRt) {
+      const daysDe = ['', 'Montags', 'Dienstags', 'Mittwochs', 'Donnerstags', 'Freitags', 'Samstags', 'Sonntags'];
+      const daysEn = ['', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
+      const dayLabel = (IS_DE ? daysDe[rw] : daysEn[rw]) || '';
+      prevRt.textContent = dayLabel + ' ' + pad2(rh) + ':' + pad2(rm) + ' UTC (' + (IS_DE ? 'isoliert, nie Produktiv-DB' : 'isolated, never prod DB') + ')';
+    }
+  }
+
+  function toggleEncryptControls() {
+    const enabled = !!document.getElementById('encrypt_archives')?.checked;
+    document.getElementById('encryption-controls-wrap')?.classList.toggle('optional-dim', !enabled);
+  }
+
+  function generateStrongArchivePassword() {
+    // 64 unambiguous characters (256 % 64 === 0 => zero modulo bias)
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#%^*_-';
+    const bytes = new Uint8Array(32);
+    window.crypto.getRandomValues(bytes);
+    let pw = '';
+    for (let i = 0; i < bytes.length; i++) {
+      pw += alphabet[bytes[i] & 63];
+    }
+    const inp = document.getElementById('vault_7z_pw');
+    if (inp) {
+      inp.value = pw;
+      inp.type = 'text';
+      const toggleBtn = inp.closest('.pw-input-row')?.querySelector('.js-toggle-pw');
+      if (toggleBtn) {
+        toggleBtn.textContent = IS_DE ? 'Verbergen' : 'Hide';
+        toggleBtn.setAttribute('aria-pressed', 'true');
+      }
+    }
+    const copiedMsg = IS_DE
+      ? 'Starkes 32-Zeichen-Passwort generiert & kopiert! Jetzt im externen Passwortmanager sichern und auf "Sicher speichern" klicken.'
+      : 'Strong 32-char password generated & copied! Save it in your external password manager now, then click "Save to Vault".';
+    const fallbackMsg = IS_DE
+      ? 'Starkes 32-Zeichen-Passwort generiert! Bitte jetzt kopieren, extern sichern und auf "Sicher speichern" klicken.'
+      : 'Strong 32-char password generated! Copy it into your external password manager now, then click "Save to Vault".';
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(pw).then(function () {
+        showInlineResult('sz-vault-result', true, copiedMsg, []);
+      }).catch(function () {
+        showInlineResult('sz-vault-result', true, fallbackMsg, []);
+      });
+    } else {
+      showInlineResult('sz-vault-result', true, fallbackMsg, []);
+    }
+  }
+
+  function applySavedConnToDbForm(sel) {
+    const opt = sel && sel.selectedOptions ? sel.selectedOptions[0] : null;
+    if (!opt || !opt.value) return;
+    document.getElementById('db_engine').value = opt.dataset.engine || 'mssql';
+    document.getElementById('db_host').value = opt.dataset.host || '127.0.0.1';
+    document.getElementById('db_port').value = opt.dataset.port || '';
+    document.getElementById('db_instance').value = opt.dataset.instance || '';
+    document.getElementById('db_username').value = opt.dataset.user || '';
+    document.getElementById('db_password_env').value = opt.dataset.pwEnv || '';
+    document.getElementById('db_windows_auth').checked = opt.dataset.winAuth === '1';
+    document.getElementById('db_trust_cert').checked = opt.dataset.trust === '1';
+    toggleDbEngineFields();
+  }
+
+  async function testTelegramDelivery() {
+    const btn = document.getElementById('btn-test-telegram');
+    btn.disabled = true;
+    showInlineResult('telegram-test-result', null, IS_DE ? 'Sende Telegram-Testnachricht…' : 'Sending Telegram test message…', []);
+    try {
+      const resp = await fetch('/api/telegram/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          chat_id: document.getElementById('telegram_chat_id')?.value || '',
+          bot_token_once: document.getElementById('vault_telegram_token')?.value || null
+        })
+      });
+      const data = await parseJsonResponse(resp);
+      showInlineResult('telegram-test-result', !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+    } catch (e) {
+      showInlineResult('telegram-test-result', false, (IS_DE ? 'Telegram-Test fehlgeschlagen: ' : 'Telegram test failed: ') + e, []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function testWebhooksDelivery() {
+    const btn = document.getElementById('btn-test-webhooks');
+    btn.disabled = true;
+    showInlineResult('webhooks-test-result', null, IS_DE ? 'Teste Webhook-URLs…' : 'Testing webhook URLs…', []);
+    try {
+      const resp = await fetch('/api/webhooks/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          webhook_urls: document.getElementById('webhook_urls')?.value || ''
+        })
+      });
+      const data = await parseJsonResponse(resp);
+      showInlineResult('webhooks-test-result', !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+    } catch (e) {
+      showInlineResult('webhooks-test-result', false, (IS_DE ? 'Webhook-Test fehlgeschlagen: ' : 'Webhook test failed: ') + e, []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  updateLiveSchedulePreview();
+  toggleEncryptControls();
 
   function refreshVaultKeysTable(keys) {
     const badge = document.getElementById('vault-count-badge');
@@ -1809,6 +2264,8 @@
       updateSecretBadge('badge-secret-7z', source);
     } else if (key === 'DB2WORM_SMTP_PASSWORD') {
       updateSecretBadge('badge-secret-smtp', source);
+    } else if (key === 'DB2WORM_TELEGRAM_BOT_TOKEN') {
+      updateSecretBadge('badge-secret-telegram', source);
     } else if (key === S3_AK_ENV.toUpperCase()) {
       S3_AK_SRC = source;
       updateS3CompositeBadge();

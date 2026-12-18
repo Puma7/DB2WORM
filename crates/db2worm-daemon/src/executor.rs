@@ -843,6 +843,17 @@ fn hydrated_notify_config(cfg: &DaemonConfig) -> db2worm_notify::NotifyConfig {
     {
         smtp.password = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMTP_PASSWORD");
     }
+    if let Some(ref mut tg) = notify_cfg.telegram
+        && tg.bot_token.is_none()
+    {
+        let key = tg.bot_token_env.trim();
+        let env_name = if key.is_empty() {
+            db2worm_notify::DEFAULT_TELEGRAM_BOT_TOKEN_ENV
+        } else {
+            key
+        };
+        tg.bot_token = crate::secrets::resolve_secret(&cfg.data_dir, env_name);
+    }
     notify_cfg
 }
 

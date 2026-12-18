@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/rust-100%25%20safe%20(%23!%5Bforbid(unsafe__code)%5D)-ea580c.svg" alt="100% Safe Rust" />
   <img src="https://img.shields.io/badge/coverage-%E2%89%A595%25%20core%20%26%20logic-059669.svg" alt="Coverage >= 95%" />
   <img src="https://img.shields.io/badge/mutation%20tests-7%20crates%20%C2%B7%200%20missed-0284c7.svg" alt="Mutation Testing" />
-  <img src="https://img.shields.io/badge/databases-MS%20SQL%20%26%20PostgreSQL-2563eb.svg" alt="MS SQL & PostgreSQL" />
+  <img src="https://img.shields.io/badge/databases-MS%20SQL%202019%2B%20%26%20PostgreSQL%2014%2B-2563eb.svg" alt="MS SQL 2019+ & PostgreSQL 14+" />
   <img src="https://img.shields.io/badge/platforms-Windows%20%26%20Linux-475569.svg" alt="Windows & Linux" />
 </p>
 
@@ -30,7 +30,7 @@
 > ### Core Promise
 > **Always know — with automated proof — the exact point in time your databases can actually be restored to, stored immutably on your own hardware without cloud lock-in.**
 
-**DB2WORM** is a lightweight, hardened, **source-available** backup client written in **100 % safe Rust** for **Microsoft SQL Server** and **PostgreSQL**, designed to archive verified database backups onto **WORM-capable NAS and S3 storage** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi ENAS, TrueNAS, Generic SMB3, or Local/USB) over **Tailscale** or an air-gapped **Offline LAN**.
+**DB2WORM** is a lightweight, hardened, **source-available** backup client written in **100 % safe Rust** for **Microsoft SQL Server (2019+)** and **PostgreSQL (14+)** *(older versions may work as standard SQL / `pg_dump` interfaces are used, while official verification starts from SQL Server 2019+ and PostgreSQL 14+)*, designed to archive verified database backups onto **WORM-capable NAS and S3 storage** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi ENAS, TrueNAS, Generic SMB3, or Local/USB) over **Tailscale** or an air-gapped **Offline LAN**.
 
 No cloud lock-in. No exposed OS network drive mounts. No proprietary backup container format. Just a small, fast background service you install once and trust in an emergency.
 
@@ -43,7 +43,7 @@ No cloud lock-in. No exposed OS network drive mounts. No proprietary backup cont
 | Mapped Windows drives (`net use`) / `mount.cifs` exposed to ransomware | **Zero OS Mounts** — Pure-Rust SMB3 (`smb`) & AWS SigV4 S3 Object Lock clients |
 | Silent LSN gaps, half-written files locked by WORM, or broken chains | **Atomic `.7z.part` protocol**, stuck-`.part` circuit breaker (`>= 3`), & $O(N \log N)$ LSN/WAL chain validation |
 | Proprietary formats requiring the vendor's server to recover | **Open Recovery Format** — untouched native `.bak`/`.trn`/`.dump` inside AES-256 `.7z` (`-mhe=on`) + `.manifest.json` |
-| Self-monitoring on the same machine that dies during an outage | **Independent NAS Watcher (`db2worm-watch`)** + Dead-Man's-Switch (`PING_URL`) + SMTP/Webhooks |
+| Self-monitoring on the same machine that dies during an outage | **Independent NAS Watcher (`db2worm-watch`)** + Dead-Man's-Switch (`PING_URL`) + **Telegram Push**, Webhooks & optional SMTP |
 | Local database lost = backups become unreadable | **SQLite is never a SPOF** — rebuild the full catalog directly from NAS/S3 manifests (`db2worm-restore`) |
 | Unverified backups until disaster strikes | **Automated Warm-Standby Mirror & Nightly `DBCC CHECKDB` (`DATA_PURITY`)** — incremental `FULL`/`DIFF`/`LOG` hotspare + isolated `*_DB2WORM_Check` corruption detection, measured RTO & 1-click Emergency Failover (`WITH RECOVERY`) |
 
@@ -101,7 +101,7 @@ flowchart LR
 - **Overview Dashboard:** Latest *"Recoverable Until"* timestamp, protected database matrix, honest WORM protection badges, storage exhaustion forecast, and last automated restore test RTO.
 - **Point-in-Time Restore, Automated Warm-Standby & Nightly `DBCC CHECKDB` (`/restore`):** Select any MS SQL or PostgreSQL database + UTC `STOPAT` timestamp to verify chains, OR run an autonomous **Warm-Standby Hotspare** (`NORECOVERY`/`STANDBY` from Read-Only WORM storage with zero SQLite from Server A) plus automatic isolated `*_DB2WORM_Check` + `DBCC CHECKDB (DATA_PURITY)` verification, immediate corruption alerting, and confirmation-gated **Emergency Failover (`WITH RECOVERY`)**. Also available via CLI: `db2wormd run-standby --config db2worm.toml --task <id> [--verify-now]`.
 - **Searchable Audit History & Data Sovereignty Exports (`/history`):** Filter by `operation_id` (`ULID`), action, or detail, plus 1-click export of backups (`CSV`), restore test proofs (`JSON`), and sanitized config (`TOML`).
-- **Focused Settings & Guided Cutover (`/settings`):** Configure databases, network profile, NAS/S3 targets, schedules, webhooks/Dead-Man's-Switch, WORM probe, catalog reconstruction, and the 3-step `Test -> Production` cutover guard — never storing plaintext passwords in TOML.
+- **Focused Settings & Guided Cutover (`/settings`):** Configure databases (with built-in **Least-Privilege SQL templates**), network profile (with automatic **Tailscale IP sync** from SMB UNC / S3 Endpoint), NAS/S3 targets, schedules with **live computed clock-time preview**, optional AES-256 archive encryption with password generator, **native Telegram push alerts**, Webhooks, Dead-Man's-Switch, optional SMTP, WORM probe, catalog reconstruction, and the 3-step `Test -> Production` cutover guard — never storing plaintext passwords in TOML.
 
 ---
 
@@ -172,10 +172,64 @@ DB2WORM never exaggerates immutability. Every storage target is clamped to the h
 1. Download **`db2worm-*-windows-x64.zip`** (or the Linux `.tar.gz`) from [GitHub Releases](https://github.com/Puma7/DB2WORM/releases).
 2. Extract and double-click **`Start-DB2WORM.cmd`** (on Linux: run `./db2wormd init-config --output ./db2worm.toml && ./db2wormd serve --config ./db2worm.toml`).
 3. Once `/health` is ready, your browser opens **`http://127.0.0.1:8742/settings`**. Configure:
-   - **Network Profile:** Select **`Air-Gapped Offline LAN`** if testing without Tailscale, **or** keep **`Tailscale Strict`** and set **Tailscale Target IP** to your NAS's Tailscale IP (`100.x.y.z`).
-   - **Storage Target & Secret Vault:** Enter your SMB UNC (`\\<nas-ip>\<share>`), SMB username, and backup subdir — or S3 Object Lock endpoint/bucket — then click **Save to Vault** to store your SMB/S3/7-Zip/DB/SMTP passwords encrypted with AES-256-GCM inside `<data_dir>/secrets.enc.json` (never plaintext in `db2worm.toml`; environment variables still take precedence), and click **Save Settings**.
+   - **Network Profile:** Select **`Air-Gapped Offline LAN`** if testing without Tailscale, **or** keep **`Tailscale Strict`** — whenever your SMB UNC (`\\100.x.y.z\...`) or S3 Endpoint contains a Tailscale IP, **Tailscale Target IP** syncs automatically.
+   - **Storage Target & Secret Vault:** Enter your SMB UNC (`\\<nas-ip>\<share>`), SMB username, and backup subdir — or S3 Object Lock endpoint/bucket — then click **Save to Vault** to store your SMB/S3/7-Zip/Telegram/DB/SMTP secrets encrypted with AES-256-GCM inside `<data_dir>/secrets.enc.json` (never plaintext in `db2worm.toml`; environment variables still take precedence), and click **Save Settings**.
 4. In the **Quick Storage & WORM Test** box, click **Send WORM Test File** to atomically upload a SHA-256-verified probe file into `<subdir>/_worm_probes/`, and then click **Run WORM Probe** to confirm immutability (or pass an optional one-time in-memory password without saving it).
 5. **Production Mode & Manual Updates:** Click the **`TEST`** badge in the top bar (or open **Section 6** in Settings) to switch to **`PRODUCTION`** via either **Fresh Server Direct Activation** or the **Guided 3-Step Migration Cutover**. In **Section 8 (Software Updates)**, choose the **`Stable`** or **`Release Candidate`** channel and manually check, SHA-256-verify (`SHA256SUMS.txt`), and install new releases.
+
+---
+
+## Operational Concepts & Best Practices
+
+### Supported Database Versions & Least-Privilege Accounts
+
+DB2WORM is **officially verified on Microsoft SQL Server 2019+ and PostgreSQL 14+** *(older versions may work, as standard native `BACKUP`/`RESTORE` and `pg_dump`/`pg_restore` interfaces are used, but official testing starts at 2019+ / 14+)*.
+
+Always create a **dedicated least-privilege login** for DB2WORM instead of `sa` / `sysadmin` / `postgres`:
+
+- **Microsoft SQL Server 2019+ (Backup Source — Server A):** A read-only `db_datareader` user **cannot** execute `BACKUP DATABASE`/`BACKUP LOG`, yet `sysadmin` is unnecessary. Grant **`db_backupoperator`** per database — it permits backups while granting **zero `SELECT`/`INSERT`/`UPDATE`/`DELETE` rights on table data**:
+
+  ```sql
+  CREATE LOGIN [db2worm_backup] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
+  GRANT VIEW SERVER STATE TO [db2worm_backup];
+  GRANT VIEW ANY DATABASE TO [db2worm_backup];
+
+  -- Repeat for each database to back up:
+  USE [YourDatabase];
+  CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
+  ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];
+  ```
+
+- **PostgreSQL 14+ (Read-Only Backup Role):**
+
+  ```sql
+  CREATE ROLE db2worm_backup LOGIN PASSWORD 'CHANGE_ME_STRONG_PASSWORD';
+  GRANT pg_read_all_data TO db2worm_backup;
+  ```
+
+### Schedule, Offset & DIFF Minute Explained
+
+All schedules run in **UTC** (the Web UI shows a live preview of the exact clock times as you edit):
+
+- **Daily `FULL` (`full_hour_utc = 1`, `full_minute_utc = 5`):** Runs daily at **`01:05 UTC`**.
+- **Transaction `LOG` (`log_interval_minutes = 10`, `log_offset_minute = 5`):** Runs every 10 minutes shifted by `+5` minutes → **`:05, :15, :25, :35, :45, :55`** of every hour. The offset avoids `:00` top-of-the-hour load spikes and cleanly staggers away from other cron/SQL jobs.
+- **Differential `DIFF` (`diff_start_hour_utc = 5`, `diff_end_hour_utc = 21`, `diff_interval_hours = 4`, `diff_minute_utc = 5`):** Runs every 4 hours between 05:00 and 21:00 at minute `:05` → **`05:05, 09:05, 13:05, 17:05, 21:05 UTC`**.
+
+### WORM Lock (NAS) vs. Retention Days vs. NAS Quota
+
+- **`worm_lock_days` (Informational mirror of your NAS/S3 policy):** Your **NAS (e.g., Synology WriteOnce) or S3 Object Lock** physically enforces immutability — DB2WORM can never shorten or delete a locked file early. Setting `worm_lock_days` to match your NAS policy stops DB2WORM from attempting premature deletes and feeds accurate WORM checks.
+- **`retention_days` (`>= worm_lock_days`):** Defines when DB2WORM cleans up **unlocked, expired** backup chains after the WORM lock expires (and **only** once a newer complete chain exists).
+- **`quota_gb`:** Purely a local monitoring budget used to calculate the **days-remaining storage exhaustion forecast** and send early capacity alerts.
+
+### Restore Test Safety Guarantee (*Never Touches Production DBs*)
+
+- **Scheduled / Manual `Run Restore Test`:** Downloads real archives from WORM storage into an **isolated temporary directory**, verifies SHA-256 hashes, decrypts `.7z`/`.zip`, validates backup headers (`RESTORE VERIFYONLY` / `pg_restore --list`), records the proof in History, and deletes the temporary folder immediately. **It never writes to or modifies your production database.**
+- **Automated Live `DBCC CHECKDB (DATA_PURITY)`:** Runs **only** on a **separate** standby/test SQL Server explicitly configured under **Restore & Mirror**, inside a dedicated temporary `*_DB2WORM_Check` database that is dropped right after verification.
+
+### Optional Archive Encryption & Push Alerts (Telegram, Webhooks, SMTP)
+
+- **Archive Encryption (`encrypt_archives = true` by default, optional):** Encrypts 7-Zip (`-mhe=on`) and ZIP (`-mem=AES256`) archives using your self-chosen password (`DB2WORM_7Z_PASSWORD`, stored encrypted in the Secret Vault or env var — generate & copy a 32-char key directly in Settings). There is no separate recovery key file: **the archive password itself is your recovery key** — keep an off-server copy (e.g., password manager) for disaster recovery. Uncheck `encrypt_archives` if you explicitly prefer unencrypted archives.
+- **Native Telegram Push Alerts:** Configure `[notify.telegram]` (`chat_id`) in Settings and store your BotFather token encrypted in the Secret Vault under **`DB2WORM_TELEGRAM_BOT_TOKEN`** (never written to `db2worm.toml` or logs). Verify delivery immediately with **Test Telegram** and **Test Webhooks** alongside Dead-Man's-Switch (`PING_URL`) and optional SMTP email.
 
 Or test a small non-sensitive file from the terminal *(note: `--file` uploads unencrypted plaintext, max 16 MiB, subject to WORM lock retention)*:
 

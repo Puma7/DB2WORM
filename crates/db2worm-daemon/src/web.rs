@@ -21,7 +21,8 @@ use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version, discover_postgres_databases,
 };
 use db2worm_notify::{
-    NotificationMessage, Notifier, NotifyConfig, SmtpConfig, SmtpTlsMode, redact_url_for_log,
+    DEFAULT_TELEGRAM_BOT_TOKEN_ENV, NotificationMessage, Notifier, NotifyConfig, SmtpConfig,
+    SmtpTlsMode, TelegramConfig, redact_url_for_log, validate_telegram_chat_id,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
@@ -33,7 +34,10 @@ use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_p
 use serde::{Deserialize, Serialize};
 
 use crate::JobCoordinator;
-use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel};
+use crate::config::{
+    DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel,
+    extract_tailscale_ip_from_storage,
+};
 use crate::executor::{
     ActionRunSummary, JobExecutionOptions, execute_named_backup_job_with_options,
     execute_scheduled_action_with_job_options, promote_standby_mirror_task,
@@ -848,6 +852,8 @@ pub struct SettingsForm {
     pub restore_test_weekday: Option<String>,
     pub restore_test_hour_utc: Option<String>,
     pub restore_test_minute_utc: Option<String>,
+    pub encrypt_archives_present: Option<String>,
+    pub encrypt_archives: Option<String>,
     pub recovery_key_confirmed: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
@@ -862,6 +868,7 @@ pub struct SettingsForm {
     pub subdir: Option<String>,
     pub webhook_url: Option<String>,
     pub webhook_urls: Option<String>,
+    pub telegram_chat_id: Option<String>,
     pub dead_man_switch_url: Option<String>,
     pub update_channel: Option<String>,
 }
@@ -1475,6 +1482,8 @@ struct SettingsTemplate {
     seven_zip_secret_source: String,
     smtp_password_env_set: bool,
     smtp_secret_source: String,
+    telegram_token_env_set: bool,
+    telegram_secret_source: String,
     vault_keys: Vec<String>,
     vault_file_display: String,
     current_version: String,
@@ -1487,6 +1496,8 @@ struct SettingsTemplate {
     next_runs_summary: String,
     cfg_server_name: String,
     cfg_timezone: String,
+    cfg_timezone_is_preset: bool,
+    backup_now_tier_label: String,
     cfg_health_check_enabled: bool,
     cfg_min_free_disk_gb: u64,
     cfg_alert_on_server_down: bool,
@@ -1524,6 +1535,7 @@ struct SettingsTemplate {
     cfg_s3_bucket: String,
     cfg_subdir: String,
     cfg_webhook_urls: String,
+    cfg_telegram_chat_id: String,
     cfg_dead_man_switch_url: String,
     csrf_token: String,
     config_toml: String,
@@ -1574,6 +1586,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/updates/apply", post(apply_update_handler))
         .route("/api/storage/test", post(test_storage_connection_handler))
         .route("/api/smtp/test", post(test_smtp_handler))
+        .route("/api/telegram/test", post(test_telegram_handler))
+        .route("/api/webhooks/test", post(test_webhooks_handler))
         .route(
             "/api/databases/test",
             post(test_database_connection_handler),
@@ -2523,6 +2537,12 @@ async fn save_settings_handler(
         )
         .into_response();
     }
+    if form.encrypt_archives_present.as_deref() == Some("1") {
+        candidate.encrypt_archives = form
+            .encrypt_archives
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    }
     candidate.recovery_key_confirmed = form
         .recovery_key_confirmed
         .as_deref()
@@ -2587,6 +2607,12 @@ async fn save_settings_handler(
     if let Some(sub) = clean_opt(form.subdir) {
         candidate.storage.subdir = sub;
     }
+    // Auto-derive Tailscale Target IP from SMB UNC / S3 Endpoint when left blank under Tailscale Strict.
+    if candidate.network_profile == NetworkProfile::TailscaleStrict
+        && candidate.tailscale_target_ip.is_none()
+    {
+        candidate.tailscale_target_ip = extract_tailscale_ip_from_storage(&candidate.storage);
+    }
     // Preserve multi-webhook configurations (#32): full multiline list overrides explicitly,
     // while legacy single `webhook_url` updates only index 0 without truncating entries 2..N.
     if let Some(raw_list) = form.webhook_urls {
@@ -2605,6 +2631,22 @@ async fn save_settings_handler(
             updated.extend(candidate.notify.webhook_urls.iter().skip(1).cloned());
         }
         candidate.notify.webhook_urls = updated;
+    }
+    if form.telegram_chat_id.is_some() {
+        if let Some(chat_id) = clean_opt(form.telegram_chat_id) {
+            let existing = candidate.notify.telegram.as_ref();
+            candidate.notify.telegram = Some(TelegramConfig {
+                chat_id,
+                bot_token_env: existing
+                    .map(|t| t.bot_token_env.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string()),
+                bot_token: None,
+                api_base_url: existing.and_then(|t| t.api_base_url.clone()),
+            });
+        } else {
+            candidate.notify.telegram = None;
+        }
     }
     if form.dead_man_switch_url.is_some() {
         candidate.notify.dead_man_switch_url = clean_opt(form.dead_man_switch_url);
@@ -3482,6 +3524,11 @@ async fn test_storage_connection_handler(
             _ => {}
         }
     }
+    if test_cfg.network_profile == NetworkProfile::TailscaleStrict
+        && test_cfg.tailscale_target_ip.is_none()
+    {
+        test_cfg.tailscale_target_ip = extract_tailscale_ip_from_storage(&test_cfg.storage);
+    }
 
     let same_smb_target = test_cfg
         .storage
@@ -3760,6 +3807,7 @@ async fn test_smtp_handler(
             to: to.clone(),
             tls_mode,
         }),
+        telegram: None,
         webhook_urls: Vec::new(),
         dead_man_switch_url: None,
         reminder_hours: cfg.notify.reminder_hours,
@@ -3838,6 +3886,264 @@ async fn test_smtp_handler(
             })
             .into_response()
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TelegramTestRequest {
+    csrf_token: Option<String>,
+    chat_id: Option<String>,
+    bot_token_once: Option<String>,
+}
+
+async fn test_telegram_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TelegramTestRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let raw_chat = req.chat_id.as_deref().unwrap_or("").trim().to_string();
+    let chat_id = match validate_telegram_chat_id(&raw_chat) {
+        Ok(id) => id,
+        Err(err) => {
+            return Json(SmtpTestResponse {
+                ok: false,
+                summary: err,
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+    let bot_token_env = cfg
+        .notify
+        .telegram
+        .as_ref()
+        .map(|t| t.bot_token_env.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string());
+    let tok_once = req
+        .bot_token_once
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new);
+    let bot_token = tok_once.or_else(|| resolve_secret(&cfg.data_dir, &bot_token_env));
+    let Some(token_secret) = bot_token else {
+        let msg = match ui_locale {
+            Locale::De => format!(
+                "Telegram-Bot-Token fehlt: Bitte zuerst '{bot_token_env}' sicher im Tresor speichern oder einmalig im Feld eingeben."
+            ),
+            Locale::En => format!(
+                "Telegram bot token missing: save '{bot_token_env}' to the Secret Vault or enter it once in the field."
+            ),
+        };
+        return Json(SmtpTestResponse {
+            ok: false,
+            summary: msg,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    };
+    let notify_cfg = NotifyConfig {
+        telegram: Some(TelegramConfig {
+            chat_id: chat_id.clone(),
+            bot_token_env,
+            bot_token: Some(token_secret.clone()),
+            api_base_url: cfg
+                .notify
+                .telegram
+                .as_ref()
+                .and_then(|t| t.api_base_url.clone()),
+        }),
+        allow_insecure_local_urls: cfg.notify.allow_insecure_local_urls,
+        ..Default::default()
+    };
+    let send_res: Result<String, String> = async {
+        let notifier = Notifier::new(notify_cfg).map_err(|e| e.to_string())?;
+        let report = notifier
+            .dispatch_report(&NotificationMessage {
+                operation_id: op_id,
+                severity: "INFO".to_string(),
+                title: format!("DB2WORM Telegram Test ({})", cfg.server.server_name),
+                body: format!(
+                    "Push notification test from DB2WORM on '{}' succeeded.",
+                    cfg.server.server_name
+                ),
+            })
+            .await;
+        if report.all_succeeded() {
+            Ok(match ui_locale {
+                Locale::De => {
+                    format!("Telegram-Testnachricht erfolgreich an Chat '{chat_id}' gesendet.")
+                }
+                Locale::En => format!("Telegram test message delivered to chat '{chat_id}'."),
+            })
+        } else {
+            Err(report
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "))
+        }
+    }
+    .await;
+
+    match send_res {
+        Ok(summary) => {
+            let safe = redact_secret(&summary, Some(&token_secret));
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "notify.telegram_test",
+                    safe.clone(),
+                ));
+            }
+            Json(SmtpTestResponse {
+                ok: true,
+                summary: safe,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Err(raw_err) => {
+            let safe = redact_secret(&raw_err, Some(&token_secret));
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "notify.telegram_test",
+                    "E_TELEGRAM_TEST",
+                    safe.clone(),
+                ));
+            }
+            Json(SmtpTestResponse {
+                ok: false,
+                summary: safe,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhooksTestRequest {
+    csrf_token: Option<String>,
+    webhook_urls: Option<String>,
+}
+
+async fn test_webhooks_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WebhooksTestRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let urls: Vec<String> = req
+        .webhook_urls
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if urls.is_empty() {
+        let msg = match ui_locale {
+            Locale::De => "Bitte mindestens eine Webhook-URL (eine pro Zeile) eingeben.",
+            Locale::En => "Please enter at least one webhook URL (one per line).",
+        };
+        return Json(SmtpTestResponse {
+            ok: false,
+            summary: msg.to_string(),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    let notify_cfg = NotifyConfig {
+        webhook_urls: urls.clone(),
+        allow_insecure_local_urls: cfg.notify.allow_insecure_local_urls,
+        ..Default::default()
+    };
+    let notifier = match Notifier::new(notify_cfg) {
+        Ok(n) => n,
+        Err(err) => {
+            return Json(SmtpTestResponse {
+                ok: false,
+                summary: err.to_string(),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+    let report = notifier
+        .dispatch_report(&NotificationMessage {
+            operation_id: op_id,
+            severity: "INFO".to_string(),
+            title: format!("DB2WORM Webhook Test ({})", cfg.server.server_name),
+            body: format!(
+                "Webhook push test from DB2WORM on '{}' succeeded.",
+                cfg.server.server_name
+            ),
+        })
+        .await;
+    if report.all_succeeded() {
+        let summary = match ui_locale {
+            Locale::De => format!(
+                "{} Webhook(s) erfolgreich zugestellt.",
+                report.delivered_count
+            ),
+            Locale::En => format!(
+                "Delivered test notification to {} webhook(s).",
+                report.delivered_count
+            ),
+        };
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "notify.webhooks_test",
+                summary.clone(),
+            ));
+        }
+        Json(SmtpTestResponse {
+            ok: true,
+            summary,
+            operation_id: op_id.to_string(),
+        })
+        .into_response()
+    } else {
+        let detail = report
+            .errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "notify.webhooks_test",
+                "E_WEBHOOK_TEST",
+                detail.clone(),
+            ));
+        }
+        Json(SmtpTestResponse {
+            ok: false,
+            summary: detail,
+            operation_id: op_id.to_string(),
+        })
+        .into_response()
     }
 }
 
@@ -5517,6 +5823,10 @@ fn redact_config_for_preview(cfg: &DaemonConfig) -> String {
     if let Some(ref mut smtp) = redacted.notify.smtp {
         smtp.password = None;
     }
+    if let Some(ref mut tg) = redacted.notify.telegram {
+        tg.bot_token = None;
+        tg.api_base_url = tg.api_base_url.as_deref().map(redact_url_for_log);
+    }
     for job in &mut redacted.jobs {
         job.notifications.dead_man_switch_url = job
             .notifications
@@ -5735,6 +6045,48 @@ fn render_settings_page(
     let smtp_src = vault_snap.source_for("DB2WORM_SMTP_PASSWORD");
     let smtp_password_env_set = smtp_src.is_configured();
     let smtp = cfg.notify.smtp.as_ref();
+    let tg_env_name = cfg
+        .notify
+        .telegram
+        .as_ref()
+        .map(|t| t.bot_token_env.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_TELEGRAM_BOT_TOKEN_ENV);
+    let tg_src = vault_snap.source_for(tg_env_name);
+    let telegram_token_env_set = tg_src.is_configured();
+    let cfg_telegram_chat_id = cfg
+        .notify
+        .telegram
+        .as_ref()
+        .map(|t| t.chat_id.clone())
+        .unwrap_or_default();
+    const PRESET_TIMEZONES: &[&str] = &[
+        "UTC",
+        "Europe/Berlin",
+        "Europe/Vienna",
+        "Europe/Zurich",
+        "Europe/London",
+        "Europe/Paris",
+        "Europe/Amsterdam",
+        "Europe/Warsaw",
+        "Europe/Madrid",
+        "Europe/Rome",
+        "America/New_York",
+        "America/Chicago",
+        "America/Denver",
+        "America/Los_Angeles",
+        "Asia/Tokyo",
+        "Asia/Singapore",
+        "Australia/Sydney",
+    ];
+    let cfg_timezone_is_preset = PRESET_TIMEZONES
+        .iter()
+        .any(|z| z.eq_ignore_ascii_case(cfg.server.timezone.trim()));
+    let backup_now_tier_label = match cfg.mode {
+        OperatingMode::Test => "COPY_ONLY FULL",
+        OperatingMode::Production => "FULL",
+    }
+    .to_string();
     let cfg_smtp_tls_mode = match smtp.map(|s| s.tls_mode).unwrap_or_default() {
         SmtpTlsMode::Auto => "auto",
         SmtpTlsMode::StartTls => "start_tls",
@@ -5794,6 +6146,8 @@ fn render_settings_page(
         seven_zip_secret_source: seven_zip_src.as_str().to_string(),
         smtp_password_env_set,
         smtp_secret_source: smtp_src.as_str().to_string(),
+        telegram_token_env_set,
+        telegram_secret_source: tg_src.as_str().to_string(),
         vault_keys,
         vault_file_display,
         current_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -5806,6 +6160,8 @@ fn render_settings_page(
         next_runs_summary,
         cfg_server_name: cfg.server.server_name.clone(),
         cfg_timezone: cfg.server.timezone.clone(),
+        cfg_timezone_is_preset,
+        backup_now_tier_label,
         cfg_health_check_enabled: cfg.server.health_check_enabled,
         cfg_min_free_disk_gb: cfg.server.min_free_disk_gb,
         cfg_alert_on_server_down: cfg.server.alert_on_server_down,
@@ -5852,6 +6208,7 @@ fn render_settings_page(
         cfg_s3_bucket: cfg.storage.s3_bucket.clone().unwrap_or_default(),
         cfg_subdir: cfg.storage.subdir.clone(),
         cfg_webhook_urls: cfg.notify.webhook_urls.join("\n"),
+        cfg_telegram_chat_id,
         cfg_dead_man_switch_url: cfg.notify.dead_man_switch_url.clone().unwrap_or_default(),
         csrf_token: csrf_token.to_string(),
         config_toml,

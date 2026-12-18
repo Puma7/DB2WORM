@@ -29,7 +29,8 @@ use tracing::{info, warn};
 
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig, OperatingMode,
-    ScheduleConfig, StorageTargetConfig, Theme, UpdateChannel, UpdateConfig, is_loopback_bind,
+    ScheduleConfig, StorageTargetConfig, Theme, UpdateChannel, UpdateConfig,
+    extract_tailscale_ip_from_storage, is_loopback_bind,
 };
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{

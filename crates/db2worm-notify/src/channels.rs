@@ -38,6 +38,59 @@ pub struct SmtpConfig {
     pub tls_mode: SmtpTlsMode,
 }
 
+pub const DEFAULT_TELEGRAM_BOT_TOKEN_ENV: &str = "DB2WORM_TELEGRAM_BOT_TOKEN";
+pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+
+fn default_telegram_bot_token_env() -> String {
+    DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string()
+}
+
+/// Optional Telegram Bot push notification target (`bot_token` is never serialized to TOML).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    pub chat_id: String,
+    #[serde(default = "default_telegram_bot_token_env")]
+    pub bot_token_env: String,
+    #[serde(skip)]
+    pub bot_token: Option<SecretString>,
+    /// Optional custom Telegram API base URL for local testing (defaults to `https://api.telegram.org`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+}
+
+/// Validates a Telegram chat ID (numeric user/group/supergroup ID like `-1001234567890` or `@channel_name`).
+pub fn validate_telegram_chat_id(chat_id: &str) -> Result<String, String> {
+    let trimmed = chat_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(
+            "notify.telegram.chat_id must be a non-empty numeric ID (e.g. 123456789 or -100...) or @channel_name"
+                .to_string(),
+        );
+    }
+    if let Some(handle) = trimmed.strip_prefix('@') {
+        if handle.len() >= 5
+            && handle
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Ok(trimmed.to_string());
+        }
+        return Err(
+            "notify.telegram.chat_id '@channel' handle must be >=5 ASCII alphanumeric/underscore chars"
+                .to_string(),
+        );
+    }
+    let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(trimmed.to_string());
+    }
+    Err(
+        "notify.telegram.chat_id must be a numeric Telegram chat ID (e.g. 123456789 or -1001234567890) or @channel_name"
+            .to_string(),
+    )
+}
+
 fn default_reminder_hours() -> i64 {
     DEFAULT_REMINDER_HOURS
 }
@@ -46,6 +99,7 @@ fn default_reminder_hours() -> i64 {
 #[serde(default, deny_unknown_fields)]
 pub struct NotifyConfig {
     pub smtp: Option<SmtpConfig>,
+    pub telegram: Option<TelegramConfig>,
     pub webhook_urls: Vec<String>,
     /// Dead-Man's-Switch URL (e.g., Healthchecks.io / Uptime Kuma) pinged ONLY on healthy runs.
     pub dead_man_switch_url: Option<String>,
@@ -60,6 +114,7 @@ impl Default for NotifyConfig {
     fn default() -> Self {
         Self {
             smtp: None,
+            telegram: None,
             webhook_urls: Vec::new(),
             dead_man_switch_url: None,
             reminder_hours: DEFAULT_REMINDER_HOURS,
@@ -335,7 +390,12 @@ impl Notifier {
         let has_smtp = self.config.smtp.as_ref().is_some_and(|s| {
             !s.host.trim().is_empty() && s.to.iter().any(|r| !r.trim().is_empty())
         });
-        has_webhook || has_smtp
+        let has_telegram = self
+            .config
+            .telegram
+            .as_ref()
+            .is_some_and(|t| !t.chat_id.trim().is_empty());
+        has_webhook || has_smtp || has_telegram
     }
 
     /// Sends a notification to all configured webhooks and SMTP recipients, returning
@@ -394,6 +454,13 @@ impl Notifier {
                 send_smtp(smtp, self.config.allow_insecure_local_urls, msg).await;
             report.delivered_count += sent;
             report.errors.extend(smtp_errs);
+        }
+
+        if let Some(tg) = &self.config.telegram {
+            let (sent, tg_errs) =
+                send_telegram(tg, self.config.allow_insecure_local_urls, msg).await;
+            report.delivered_count += sent;
+            report.errors.extend(tg_errs);
         }
 
         report
@@ -542,4 +609,118 @@ async fn send_smtp(
         }
     }
     (sent, errors)
+}
+
+async fn send_telegram(
+    cfg: &TelegramConfig,
+    allow_insecure_local: bool,
+    msg: &NotificationMessage,
+) -> (usize, Vec<NotifyError>) {
+    let chat_id = match validate_telegram_chat_id(&cfg.chat_id) {
+        Ok(id) => id,
+        Err(err) => return (0, vec![NotifyError::Telegram(err)]),
+    };
+    let Some(token) = cfg
+        .bot_token
+        .as_ref()
+        .map(|s| s.expose().trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            0,
+            vec![NotifyError::Telegram(format!(
+                "Telegram bot token missing (store '{}' in Secret Vault or environment)",
+                cfg.bot_token_env
+            ))],
+        );
+    };
+    if token.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '@' | '%')
+    }) {
+        return (
+            0,
+            vec![NotifyError::Telegram(
+                "Telegram bot token contains invalid URL/control characters".to_string(),
+            )],
+        );
+    }
+
+    let raw_base = cfg
+        .api_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TELEGRAM_API_BASE)
+        .trim_end_matches('/');
+    let safe_host = redact_url_for_log(raw_base);
+    let validated_base = match validate_notification_url(raw_base, allow_insecure_local) {
+        Ok(u) => u,
+        Err(err) => return (0, vec![NotifyError::Telegram(err.to_string())]),
+    };
+    if validated_base.query().is_some() || validated_base.fragment().is_some() {
+        return (
+            0,
+            vec![NotifyError::Telegram(format!(
+                "Telegram API base URL ({safe_host}) must not contain query or fragment components"
+            ))],
+        );
+    }
+    let send_url_str = format!(
+        "{}/bot{token}/sendMessage",
+        validated_base.as_str().trim_end_matches('/')
+    );
+    let send_url = match reqwest::Url::parse(&send_url_str) {
+        Ok(u) => u,
+        Err(_) => {
+            return (
+                0,
+                vec![NotifyError::Telegram(format!(
+                    "Failed to construct Telegram API URL for {safe_host}"
+                ))],
+            );
+        }
+    };
+    let http = match shared_http_client(allow_insecure_local) {
+        Ok(c) => c,
+        Err(err) => return (0, vec![NotifyError::Telegram(err.to_string())]),
+    };
+
+    const TELEGRAM_MAX_TEXT_CHARS: usize = 3900;
+    let raw_text = format!(
+        "[DB2WORM {}] {}\n{}\n\nop={}",
+        msg.severity, msg.title, msg.body, msg.operation_id
+    );
+    let text = if raw_text.chars().count() > TELEGRAM_MAX_TEXT_CHARS {
+        let mut truncated: String = raw_text.chars().take(TELEGRAM_MAX_TEXT_CHARS).collect();
+        truncated.push_str("\n… [truncated]");
+        truncated
+    } else {
+        raw_text
+    };
+    let payload = serde_json::json!({
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": true,
+    });
+    match http.post(send_url).json(&payload).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            info!(operation_id = %msg.operation_id, host = %safe_host, "Telegram alert delivered");
+            (1, Vec::new())
+        }
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            warn!(operation_id = %msg.operation_id, host = %safe_host, status, "Telegram API returned non-2xx status");
+            (
+                0,
+                vec![NotifyError::Telegram(format!(
+                    "Telegram API ({safe_host}) returned HTTP {status}"
+                ))],
+            )
+        }
+        Err(err) => {
+            // Never leak bot token via reqwest error URL formatting.
+            let classified = classify_reqwest_error(safe_host, err);
+            (0, vec![NotifyError::Telegram(classified.to_string())])
+        }
+    }
 }

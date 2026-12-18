@@ -810,6 +810,7 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
         "DB2WORM_S3_ACCESS_KEY",
         "DB2WORM_S3_SECRET_KEY",
         "DB2WORM_SMTP_PASSWORD",
+        "DB2WORM_TELEGRAM_BOT_TOKEN",
         "DB2WORM_ADMIN_TOKEN",
         "DB2WORM_SCRIPTS_DIR",
     ];

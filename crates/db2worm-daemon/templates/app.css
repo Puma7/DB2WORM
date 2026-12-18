@@ -582,7 +582,7 @@ pre code { background: transparent; border: none; padding: 0; }
 #floating-tip {
   position: fixed;
   z-index: 9999;
-  max-width: 320px;
+  max-width: 340px;
   padding: 9px 12px;
   border-radius: var(--radius-sm);
   background: var(--tip-bg);
@@ -597,7 +597,10 @@ pre code { background: transparent; border: none; padding: 0; }
   white-space: normal;
   overflow-wrap: break-word;
 }
-#floating-tip.visible { opacity: 1; }
+#floating-tip.visible {
+  opacity: 1;
+  pointer-events: auto;
+}
 
 /* Section Jump Nav & Sub-Panels */
 .section-nav {
@@ -867,4 +870,49 @@ details.card-details[open] summary::after { transform: rotate(90deg); }
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   font-size: 0.82rem;
+}
+.schedule-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--accent-border);
+  font-size: 0.82rem;
+}
+.schedule-preview-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.schedule-preview-item strong {
+  display: block;
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+.optional-dim {
+  opacity: 0.58;
+}
+.sql-guide-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.sql-guide-box summary {
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: var(--text);
+}
+.sql-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
 }
