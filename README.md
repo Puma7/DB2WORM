@@ -57,9 +57,9 @@ All screenshots below were captured directly from the live embedded `db2wormd` W
 
 Choose what a server should do and verify every credential, WORM share, and push alert live step by step — all three wizards write to the exact same `db2worm.toml` and AES-256-GCM Secret Vault:
 
-- **Backup Server Wizard (5 steps):** Auto-detects Windows/Linux **and locally running database servers** (MS SQL Server including named instances via SQL Browser, PostgreSQL, plus honest detection for MySQL/MariaDB, Oracle & MongoDB), lets you click *"Use this server →"*, sign in with a least-privilege account to auto-discover databases as checkboxes, live-test NAS/S3 + Tailscale IP auto-sync, configure schedules/encryption/Telegram push alerts, run the 6-barrier `doctor`, and launch the first backup (full manual/remote input always available).
-- **Permanent Hotspare Server Wizard (5 steps):** Connects with Read-Only WORM credentials (zero SQLite from Server A), scans NAS manifests, auto-detects local Hotspare database servers (or accepts manual/remote targets), enables `server.role = "hotspare"` (pausing backup schedules and switching `doctor` to Read-Only probes), and starts continuous `WITH STANDBY`/`NORECOVERY` sync + nightly `DBCC CHECKDB`.
-- **One-Time Disaster Recovery Wizard (4 steps):** Scans WORM manifests without any old catalog, verifies the exact `FULL`/`DIFF`/`LOG` `STOPAT` chain, auto-detects matching local recovery servers with 1-click inline sign-in & target saving, and offers **both** guided **Live Restore (+ `DBCC CHECKDB` & measured RTO)** with safe `<db>_Recovered` defaults **and** copy-paste T-SQL / PostgreSQL scripts + `db2worm-restore` CLI commands.
+- **Backup Server Wizard (5 steps):** Auto-detects Windows/Linux **and locally running database servers** using loopback wire-protocol handshakes (MS-TDS `PRELOGIN` / PostgreSQL `SSLRequest`) plus OS-PID socket ownership verification (`sc.exe queryex` + `netstat` on Windows; `systemctl show` + `ss` on Linux; honest `Port Only · Unverified` badge for non-OS-service listeners and informational detection for MySQL/MariaDB, Oracle & MongoDB), lets you click *"Use this server →"* on OS-verified servers, sign in with a least-privilege account to auto-discover databases as checkboxes, live-test NAS/S3 + Tailscale IP auto-sync, configure schedules/encryption/Telegram push alerts, run the pre-flight `doctor`, and launch the first backup (full manual/remote input always available).
+- **Permanent Hotspare Server Wizard (5 steps):** Connects with Read-Only WORM credentials (zero SQLite from Server A), scans NAS manifests, auto-detects OS-verified local Hotspare database servers (or accepts manual/remote targets), enables `server.role = "hotspare"` (pausing backup schedules and switching `doctor` to Read-Only probes), and starts continuous `WITH STANDBY`/`NORECOVERY` sync + nightly `DBCC CHECKDB`.
+- **One-Time Disaster Recovery Wizard (4 steps):** Scans WORM manifests without any old catalog, verifies the exact `FULL`/`DIFF`/`LOG` `STOPAT` chain, auto-detects matching OS-verified local recovery servers with 1-click inline sign-in & target saving (TLS certificate verification enabled by default), and offers **both** guided **Live Restore (+ `DBCC CHECKDB` & measured RTO)** with safe `<db>_Recovered` defaults **and** copy-paste T-SQL / PostgreSQL scripts + `db2worm-restore` CLI commands.
 
 <p align="center">
   <img src="docs/assets/ui-setup-wizards.png" alt="DB2WORM Guided 3-Wizard Setup Hub" width="100%" />
@@ -155,7 +155,7 @@ flowchart LR
 Designed to run 24/7 on busy production database servers without competing with SQL Server or PostgreSQL:
 
 - **Bounded Concurrency:** `db2wormd` caps its Tokio runtime to `2..=4` worker threads; `db2worm-watch` and `db2worm-restore` use `current_thread`; synchronous CLI commands (`status`, `auth`, `init-config`, `print-systemd`, `print-windows-service`) start **no Tokio runtime at all**.
-- **Linear-Memory Planners & Streaming I/O:** `O(L)` MS SQL chain evaluation, `O(N)` retention planning, `256 KiB` buffered streaming downloads, head/tail `4 KiB` PostgreSQL manifest checks, and `64 KiB` global HTTP request body limits (`4 KiB` on `/login`/`/logout`).
+- **Linear-Memory Planners, Zero-Copy Reads & Streaming I/O:** `O(L)` MS SQL chain evaluation, `O(N)` retention planning, zero-copy `Arc<DaemonConfig>` Web UI config reads, `256 KiB` buffered streaming downloads, head/tail `4 KiB` PostgreSQL manifest checks, and `64 KiB` global HTTP request body limits (`4 KiB` on `/login`/`/logout`).
 - **Compact SQLite WAL v4:** `journal_size_limit = 8 MiB`, `cache_size = -2000`, `auto_vacuum = INCREMENTAL`, covering indexes, compact JSON manifests, and daily pruning + `incremental_vacuum` + `wal_checkpoint(TRUNCATE)`.
 - **Bounded Archiver & Release Profile:** 7-Zip dictionary RAM capped at `<= 64 MiB` and threads capped at `1..=16` (`off` supported); release binaries compiled with `opt-level = "s"`, fat LTO, and stripped symbols while keeping `ring` / `sha2` crypto at `opt-level = 3`.
 
@@ -189,8 +189,8 @@ printf '%s\n' "$TOKEN" | db2wormd auth set --config /etc/db2worm/db2worm.toml --
 db2wormd auth status --config /etc/db2worm/db2worm.toml   # shows source: env / vault / none
 db2wormd auth clear  --config /etc/db2worm/db2worm.toml   # removes Vault token
 
-# Restart db2wormd after changing/clearing the admin token so the daemon loads it:
-sudo systemctl restart db2wormd
+# Restart db2worm after changing/clearing the admin token so the daemon loads it:
+sudo systemctl restart db2worm
 ```
 
 **Three Safe Ways to Open the Linux Web UI Remotely:**
@@ -199,7 +199,7 @@ sudo systemctl restart db2wormd
 2. **Tailscale Serve (automatic Tailnet HTTPS + Vault login):** keep `bind_addr = "127.0.0.1:8742"`, set a Vault admin token via `db2wormd auth set --generate` + restart, then run `tailscale serve --bg 8742` (`db2wormd` enforces login even on loopback when a token is configured and automatically adds `; Secure` to session cookies via `X-Forwarded-Proto: https`).
 3. **Direct Tailscale IP Bind:** set `bind_addr = "100.x.y.z:8742"` together with `db2wormd auth set` (non-loopback binds refuse startup without an admin token, and `tailscale_strict` blocks `0.0.0.0` / LAN binds).
 
-> **Fail-Closed Auth Guarantee:** `DB2WORM_ADMIN_TOKEN` (env var) takes precedence over the encrypted Vault. If an existing `secrets.enc.json` vault is unreadable or corrupt, `db2wormd` refuses to start instead of silently disabling login. `/api/secrets/*` can never read, edit, or delete `DB2WORM_ADMIN_TOKEN`. Both `/login` and API `Authorization: Bearer` headers enforce sliding-window brute-force rate limiting (`429`) with audit logging.
+> **Fail-Closed Auth & Brute-Force Protection:** `DB2WORM_ADMIN_TOKEN` (env var) takes precedence over the encrypted Vault. If an existing `secrets.enc.json` vault is unreadable or corrupt, `db2wormd` refuses to start instead of silently disabling login. `/api/secrets/*` can never read, edit, or delete `DB2WORM_ADMIN_TOKEN`. Both `/login` and API `Authorization: Bearer` headers enforce sliding-window brute-force rate limiting (`429`), audit logging, and throttled `CRITICAL` security alerts (Webhook / Telegram / SMTP). `db2wormd doctor` also verifies the Web UI bind guard (`web_ui_bind_guard`) and remote admin token readiness.
 
 ---
 

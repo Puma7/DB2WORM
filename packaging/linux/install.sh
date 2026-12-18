@@ -187,4 +187,8 @@ if command -v curl >/dev/null 2>&1; then
 fi
 
 echo "DB2WORM ${INSTALLED_VER} installed and running. Put local unit overrides in ${DROPIN_DIR}/override.conf."
-echo "Open http://${HEALTH_ADDR} (or check: systemctl status db2worm)"
+echo "Next steps (headless Linux):"
+echo "  Status : sudo -u ${SERVICE_USER} db2wormd status --config ${CONFIG_PATH}"
+echo "  Doctor : sudo -u ${SERVICE_USER} db2wormd doctor --config ${CONFIG_PATH}"
+echo "  Auth   : sudo -u ${SERVICE_USER} db2wormd auth set --config ${CONFIG_PATH} --generate && sudo systemctl restart db2worm"
+echo "  Web UI : http://${HEALTH_ADDR} (or remotely: ssh -L 8742:127.0.0.1:8742 <user>@<host>)"
