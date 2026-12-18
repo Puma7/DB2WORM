@@ -51,7 +51,7 @@ Er läuft als leichtgewichtiger Windows-Dienst oder Linux-`systemd`-Service mit 
 
 ## Produkt-Rundgang (Echte Web-UI-Screenshots)
 
-Alle folgenden Screenshots stammen direkt aus der echten, eingebetteten `db2wormd`-Weboberfläche (`Askama + HTMX`, ohne Node.js-Runtime, Englisch & Deutsch, Hell- & Dunkelmodus).
+Alle folgenden Screenshots stammen direkt aus der echten, eingebetteten `db2wormd`-Weboberfläche (`Askama + vanilla JS`, ohne Node.js-Runtime, Englisch & Deutsch, Hell- & Dunkelmodus).
 
 ### 1. Geführter 3-Assistenten-Hub (`/setup`)
 
@@ -111,7 +111,7 @@ Wähle per Klick jeden realen Wiederherstellungspunkt (`FULL`, `DIFF`, `LOG` ode
 ```mermaid
 flowchart LR
     subgraph SRVA["Server A — Produktiver Datenbankserver (role = backup)"]
-        UI["Eingebettete Web-UI\n(Askama + HTMX · en/de · Hell/Dunkel)"]
+        UI["Eingebettete Web-UI\n(Askama + vanilla JS · en/de · Hell/Dunkel)"]
         DAEMON["db2wormd\n(Scheduler, Tresor, DiskGuard, ULID)"]
         DB["MS SQL 2019+ / PostgreSQL 14+\n(Natives BACKUP / pg_dump + globals)"]
         SEVENZ["Hash-verifiziertes 7-Zip 26.06\n(AES-256 -mhe=on, -md<=64m, -mmt<=16)"]
@@ -281,9 +281,9 @@ cargo run -p db2worm-lab -- --scenario healthy-backup --lang de
 
 | Binary / Crate | Aufgabe | Im Release enthalten? |
 |---|---|---|
-| **`db2wormd`** (`crates/db2worm-daemon`) | Hintergrunddienst für Backups & Warm-Standby, eingebettete Web-UI (`Askama + HTMX`), verschlüsselter Geheimnistresor, manueller SHA-256-Updater, `doctor`, `status`, `auth`, `test-storage`, `run-once`, `run-standby` | **Ja** |
+| **`db2wormd`** (`crates/db2worm-daemon`) | Hintergrunddienst für Backups & Warm-Standby, eingebettete Web-UI (`Askama + vanilla JS`), verschlüsselter Geheimnistresor, manueller SHA-256-Updater, `doctor`, `status`, `auth`, `test-storage`, `run-once`, `run-standby` | **Ja** |
 | **`db2worm-watch`** (`crates/db2worm-watch`) | Unabhängiger NAS-/Container-Wächter (SHA-256-Bit-Rot-Cache, Hardware-WORM-Sperrprüfung, MS-SQL-LSN-Audit, deduplizierte Alarme & Dead-Man's-Switch) | **Ja** |
-| **`db2worm-restore`** (`crates/db2worm-restore`) | Portables Zero-SQLite-Notfall-CLI (`scan`, `verify`, `prepare`) direkt gegen Lokal/USB, SMB3 oder S3 Object Lock | **Ja** |
+| **`db2worm-restore`** (`crates/db2worm-restore`) | Portables Zero-SQLite-Notfall-CLI (`scan`, `prepare`) direkt gegen Lokal/USB, SMB3 oder S3 Object Lock | **Ja** |
 | **`db2worm-lab`** (`crates/db2worm-lab`) | Interaktives lokales Dev- & QA-Labor (7 Presets, Live-Injektoren, Notification-Sink) | Nein (nur Dev/QA) |
 | **8 Kern-Bibliotheken** | `db2worm-core`, `db2worm-archiver`, `db2worm-tailscale`, `db2worm-storage`, `db2worm-db-mssql`, `db2worm-db-postgres`, `db2worm-catalog`, `db2worm-notify` | In Produktions-Binaries gelinkt |
 
@@ -303,7 +303,7 @@ db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --outp
 # Siehe docker/README.md und docker/docker-compose.test.yml
 ```
 
-- **Automatisierte CI-Qualitätsmatrix (`.github/workflows/ci.yml`):** Pfad-/Crate-Erkennung, Cross-Platform-Builds & Tests (`ubuntu-latest` + `windows-latest`), **`>= 95 %` Zeilen-Testabdeckung** (`cargo-llvm-cov`), **CodeQL**-Sicherheitsanalyse und **8 parallele `cargo-mutants`-Suites** über alle kritischen Crates mit **0 überlebenden Mutanten**.
+- **Automatisierte CI-Qualitätsmatrix (`.github/workflows/ci.yml`):** Pfad-/Crate-Erkennung, Cross-Platform-Builds & Tests (`ubuntu-latest` + `windows-latest`), **`>= 95 %` Zeilen-Testabdeckung** (`cargo-llvm-cov`) und **8 parallele `cargo-mutants`-Suites** über alle kritischen Crates mit **0 überlebenden Mutanten**. Die **CodeQL**-Sicherheitsanalyse läuft über das GitHub-Standard-Setup.
 - **Automatisierte Releases (`.github/workflows/release.yml`):** Ein Tag `v1.0.0-rc.x` veröffentlicht automatisch ein **Pre-release**; `v1.0.0` veröffentlicht **Latest** mit Windows-MSI + Portable-ZIP, Linux-TAR.GZ (jeweils mit hash-verifiziertem 7-Zip `26.06`) sowie `SHA256SUMS.txt`.
 
 ---

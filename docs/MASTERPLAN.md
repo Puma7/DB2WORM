@@ -14,7 +14,7 @@
    * Native database engines handle backup & verification (MS SQL: `BACKUP DATABASE/LOG`, `CHECKSUM`, `RESTORE VERIFYONLY`, `DBCC CHECKDB`; PostgreSQL: `pg_dump` / `pg_basebackup` + WAL).
    * Official, **SHA-256 hash-verified `7zz`/`7z.exe`** handles LZMA2 compression and AES-256 encryption including encrypted headers (`-mhe=on`).
 2. **Single binary, dead-simple operation:**
-   * Background service (`Windows Service` / `systemd`) with a tiny embedded local Web UI (`Askama + HTMX`, zero Node.js build pipeline) for a handful of clear settings, live status, and guided restore. No bloated API/MCP framework required (optional read-only health/status hooks only if genuinely needed later).
+   * Background service (`Windows Service` / `systemd`) with a tiny embedded local Web UI (`Askama + vanilla JS`, zero Node.js build pipeline) for a handful of clear settings, live status, and guided restore. No bloated API/MCP framework required (optional read-only health/status hooks only if genuinely needed later).
 3. **Open, tool-independent recovery format (Data Sovereignty):**
    * Standard `.7z` archives containing untouched native `.bak`/`.trn` (or PostgreSQL dumps) alongside human-readable `.manifest.json` files. Emergency restore works with any standard 7-Zip + SQL Server / PostgreSQL even if `DB2WORM` is gone.
 4. **SQLite is never a Single Point of Failure:**
@@ -29,7 +29,7 @@
 ```mermaid
 flowchart TB
     subgraph SRV["Database Server (Windows Service / Linux systemd)"]
-        UI["Embedded Local Web UI (Askama + HTMX, en/de, Light default + Dark)"]
+        UI["Embedded Local Web UI (Askama + vanilla JS, en/de, Light default + Dark)"]
         DAEMON["db2wormd (Rust Core, Scheduler, Disk-Guard, Forecast, OperationId)"]
         CAT["Local Catalog (SQLite WAL - reconstructible from NAS)"]
         DBMOD["Database Adapters (V1: MS SQL / V2: PostgreSQL)"]
@@ -122,7 +122,7 @@ flowchart TB
 ## 6. Phased Roadmap
 
 * **Phase 0 (Done — `0.1.0-poc`):** 6-crate Rust workspace (`core`, `archiver`, `tailscale`, `storage`, `db-mssql`, `cli`), PoC CLI, CI with coverage & mutation gates.
-* **Phase 1 (Done — `1.0.0-rc.1`):** `db2wormd` (Windows Service SCM + Linux `systemd`), SQLite WAL catalog + NAS manifest reconstruction (`db2worm-catalog`), compact embedded Web UI (Askama + HTMX, `en`/`de`, Light default + Dark mode, Overview, Restore, searchable History, Settings with DB/Storage/Network/Alerting forms, CSV/JSON/TOML exports).
+* **Phase 1 (Done — `1.0.0-rc.1`):** `db2wormd` (Windows Service SCM + Linux `systemd`), SQLite WAL catalog + NAS manifest reconstruction (`db2worm-catalog`), compact embedded Web UI (Askama + vanilla JS, `en`/`de`, Light default + Dark mode, Overview, Restore, searchable History, Settings with DB/Storage/Network/Alerting forms, CSV/JSON/TOML exports).
 * **Phase 2 (Done — `1.0.0-rc.1`):** MS SQL (SQL Login + Windows Auth + `SqlBrowser`) `FULL`/`DIFF`/`LOG` + `VERIFYONLY` + readiness guard + weekly-slice `msdb` cleanup + hash-verified 7-Zip + Pure-Rust SMB3 + active WORM probe + Tailscale gate + deterministic UTC scheduler & 3-step `CutoverStateMachine` with automatic rollback + `db2wormd doctor` 6-barrier CLI.
 * **Phase 3 (Done — `1.0.0-rc.1`):** Independent NAS container `db2worm-watch` (`Dockerfile`, one-shot or continuous `--interval-secs`, `watcher_status.json`, SMTP/Webhook/Dead-Man's-Switch alerts), `(path, size, mtime)`-validated SHA-256 & LSN gap auditing, storage capacity forecast, WORM- & chain-aware retention, smart alerting (`db2worm-notify`) with dedup, recovery & Dead-Man's-Switch.
 * **Phase 4 (Done — `1.0.0-rc.1`):** Graphical PITR restore assistant (`STOPAT` for MS SQL & PostgreSQL), portable zero-SQLite `db2worm-restore` (Local, SMB3 & S3 Object Lock), automated restore tests (`execute_automated_restore_test` for MS SQL & PostgreSQL + JSON report export), offline E2E & chaos test suite (`e2e_chaos.rs`), multi-system Docker test harness (`docker/docker-compose.test.yml`), and automated cross-platform Windows WiX v4 MSI + Linux `.tar.gz` release pipeline bundling SHA-256-verified official 7-Zip (upgraded to `26.06`).
