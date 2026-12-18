@@ -487,7 +487,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="sub-panel" style="margin-top:0;">
           <div class="sub-panel-title"><span>{% if is_de %}6-Barrieren-Vorprüfung (Doctor){% else %}6-Barrier Pre-Flight Doctor{% endif %}</span></div>
-          <p class="small muted">{% if is_de %}Prüft aktive Konfiguration, 7-Zip-SHA-256, Netzwerk-Gate, Speicher &amp; Tresor-Schlüssel (nicht-destruktiv).{% else %}Audits config, 7-Zip SHA-256, network gate, storage &amp; required vault secrets (non-destructive).{% endif %}</p>
+          <p class="small muted">{% if is_de %}Prüft aktive Konfiguration, 7-Zip-Version &amp; Digest, Netzwerk-Gate, Speicher &amp; Tresor-Schlüssel (nicht-destruktiv).{% else %}Audits config, 7-Zip version &amp; digest, network gate, storage &amp; required vault secrets (non-destructive).{% endif %}</p>
           <button type="button" class="btn-secondary btn-sm" style="margin-top:8px;" onclick="wizardRunDoctor('w1-doctor-res')">{% if is_de %}Doctor jetzt prüfen{% else %}Run Doctor Now{% endif %}</button>
           <div id="w1-doctor-res" class="inline-result" role="status" aria-live="polite"></div>
         </div>

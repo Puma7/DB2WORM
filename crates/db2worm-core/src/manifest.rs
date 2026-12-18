@@ -160,17 +160,32 @@ impl BackupManifest {
                     "MSSQL backup header reports is_damaged = true".to_string(),
                 ));
             }
-            for (field, raw) in [
+            let mut parsed_lsns = [0u128; 4];
+            for (idx, (field, raw)) in [
                 ("first_lsn", lsn.first_lsn.as_str()),
                 ("last_lsn", lsn.last_lsn.as_str()),
                 ("checkpoint_lsn", lsn.checkpoint_lsn.as_str()),
                 ("database_backup_lsn", lsn.database_backup_lsn.as_str()),
-            ] {
-                if raw.parse::<u128>().is_err() {
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(CoreError::InvalidManifest(format!(
-                        "mssql_lsn.{field} must be a valid unsigned integer (got '{raw}')"
+                        "mssql_lsn.{field} must contain only ASCII digits (got '{raw}')"
                     )));
                 }
+                parsed_lsns[idx] = raw.parse::<u128>().map_err(|_| {
+                    CoreError::InvalidManifest(format!(
+                        "mssql_lsn.{field} must be a valid unsigned integer (got '{raw}')"
+                    ))
+                })?;
+            }
+            if parsed_lsns[0] > parsed_lsns[1] {
+                return Err(CoreError::InvalidManifest(format!(
+                    "mssql_lsn.first_lsn ({}) must not exceed last_lsn ({})",
+                    parsed_lsns[0], parsed_lsns[1]
+                )));
             }
             if lsn.backup_set_guid.trim().is_empty() || lsn.recovery_fork_id.trim().is_empty() {
                 return Err(CoreError::InvalidManifest(
