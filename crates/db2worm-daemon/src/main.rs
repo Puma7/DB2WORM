@@ -4221,7 +4221,33 @@ mod tests {
             plan_res["cli_command"]
                 .as_str()
                 .unwrap_or("")
-                .contains("--target-db \"SalesDb_Recovered\"")
+                .contains("--target-db 'SalesDb_Recovered'")
+        );
+
+        // Literal single-quote escaping preserves `$` without Bash variable expansion!
+        let dollar_plan: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "SalesDb",
+                "stop_at_utc": newest_ts,
+                "target_database": "Sales$Archive_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dollar_plan["ok"], true);
+        assert!(
+            dollar_plan["cli_command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--target-db 'Sales$Archive_Recovered'"),
+            "expected literal single-quoted $ target: {}",
+            dollar_plan["cli_command"]
         );
 
         // PostgreSQL default `<db>_Recovered` target with overwrite=false MUST produce valid script (ok: true)!
@@ -4345,13 +4371,13 @@ mod tests {
             .unwrap();
         assert_eq!(pg_legacy_only["ok"], true);
         assert_eq!(pg_legacy_only["covered_until_utc"], "2026-03-29T00:30:00Z");
-        // Exported CLI command preserves explicit legacy `--source-id ""` so `db2worm-restore` matches!
+        // Exported CLI command preserves explicit legacy `--source-id ''` so `db2worm-restore` matches!
         assert!(
             pg_legacy_only["cli_command"]
                 .as_str()
                 .unwrap_or("")
-                .contains("--source-id \"\""),
-            "expected explicit legacy --source-id \"\" in CLI command: {}",
+                .contains("--source-id ''"),
+            "expected explicit legacy --source-id '' in CLI command: {}",
             pg_legacy_only["cli_command"]
         );
 
@@ -4449,13 +4475,13 @@ mod tests {
             alt_plan["cli_command"]
                 .as_str()
                 .unwrap_or("")
-                .contains("--subdir \"ALT_WORM\"")
+                .contains("--subdir 'ALT_WORM'")
         );
         assert!(
             alt_plan["cli_command"]
                 .as_str()
                 .unwrap_or("")
-                .contains("--stop-at \"2026-03-28T00:30:00.500Z\""),
+                .contains("--stop-at '2026-03-28T00:30:00.500Z'"),
             "fractional seconds must be preserved in --stop-at: {}",
             alt_plan["cli_command"]
         );

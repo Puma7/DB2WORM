@@ -10323,9 +10323,14 @@ async fn wizard_disaster_plan_handler(
         clean_opt(req.target_database).unwrap_or_else(|| format!("{db_name}_Recovered"));
     let allow_overwrite = req.allow_overwrite.unwrap_or(false);
 
-    let cli_quote = |raw: &str| raw.replace('\\', "\\\\").replace('"', "\\\"");
+    // Literal POSIX single-quoting prevents `$VAR`, `$(...)`, backtick, and backslash expansion
+    // (matching `db2worm-restore/src/engine.rs` shell quoting and stripping any control chars).
+    let cli_quote = |raw: &str| {
+        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+        format!("'{}'", clean.replace('\'', "'\"'\"'"))
+    };
     let storage_cli_flag = if let Some(ref p) = cfg.storage.local_path {
-        format!("--local-dir \"{}\"", cli_quote(&p.display().to_string()))
+        format!("--local-dir {}", cli_quote(&p.display().to_string()))
     } else if let Some(ref ep) = cfg.storage.s3_endpoint {
         let region = cfg
             .storage
@@ -10334,21 +10339,21 @@ async fn wizard_disaster_plan_handler(
             .filter(|r| !r.trim().is_empty())
             .unwrap_or("us-east-1");
         format!(
-            "--s3-endpoint \"{}\" --s3-region \"{}\" --s3-bucket \"{}\"",
+            "--s3-endpoint {} --s3-region {} --s3-bucket {}",
             cli_quote(ep),
             cli_quote(region),
             cli_quote(cfg.storage.s3_bucket.as_deref().unwrap_or_default())
         )
     } else {
         format!(
-            "--smb-unc \"{}\" --smb-user \"{}\"",
+            "--smb-unc {} --smb-user {}",
             cli_quote(cfg.storage.smb_unc.as_deref().unwrap_or_default()),
             cli_quote(cfg.storage.smb_username.as_deref().unwrap_or_default())
         )
     };
     let source_flag = match raw_source_id_for_cli.as_deref() {
-        Some("") => " --source-id \"\"".to_string(),
-        Some(s) => format!(" --source-id \"{}\"", cli_quote(s)),
+        Some("") => " --source-id ''".to_string(),
+        Some(s) => format!(" --source-id {}", cli_quote(s)),
         None => String::new(),
     };
     let overwrite_flag = if allow_overwrite {
@@ -10359,13 +10364,13 @@ async fn wizard_disaster_plan_handler(
     let stop_flag = target_utc
         .map(|ts| {
             format!(
-                " --stop-at \"{}\"",
-                ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+                " --stop-at {}",
+                cli_quote(&ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
             )
         })
         .unwrap_or_default();
     let cli_command = format!(
-        "db2worm-restore {storage_cli_flag} --subdir \"{}\" prepare --database \"{}\"{source_flag} --target-db \"{}\"{overwrite_flag}{stop_flag} --output-dir ./restore-kit",
+        "db2worm-restore {storage_cli_flag} --subdir {} prepare --database {}{source_flag} --target-db {}{overwrite_flag}{stop_flag} --output-dir ./restore-kit",
         cli_quote(&plan_subdir),
         cli_quote(&db_name),
         cli_quote(&target_db),
