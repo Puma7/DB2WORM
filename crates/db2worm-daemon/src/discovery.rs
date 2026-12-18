@@ -209,16 +209,30 @@ pub fn parse_sc_resume_index(stdout: &str) -> Option<u32> {
     for line in stdout.lines().rev() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("failed") && !lower.contains("resume index") {
+            continue;
+        }
         let is_more_data = lower.contains("enumservicesstatus")
             || lower.contains("more_data")
             || lower.contains("resume index")
             || lower.contains("weitere daten");
-        if is_more_data
-            && let Some(last) = trimmed.split([' ', '=', ':']).rfind(|t| !t.is_empty())
-            && let Ok(idx) = last.parse::<u32>()
-            && idx > 0
-        {
-            return Some(idx);
+        if is_more_data {
+            // Match only an explicit `resume index ... <N>` or `<key> =/: <N>` tail, never `FAILED 234` (#38).
+            let candidate = if let Some(pos) = lower.find("resume index") {
+                trimmed[pos + "resume index".len()..]
+                    .split([' ', '=', ':'])
+                    .find(|t| !t.is_empty())
+            } else if let Some((_, after)) = trimmed.rsplit_once(['=', ':']) {
+                after.split_whitespace().next()
+            } else {
+                None
+            };
+            if let Some(tok) = candidate
+                && let Ok(idx) = tok.parse::<u32>()
+                && idx > 0
+            {
+                return Some(idx);
+            }
         }
     }
     None
@@ -916,7 +930,8 @@ async fn query_local_os_services() -> OsDiscoverySnapshot {
                 }
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
                 let Ok(Ok(out)) = timeout(SERVICE_CMD_TIMEOUT, cmd.output()).await else {
                     break;
                 };
@@ -945,10 +960,13 @@ async fn query_local_os_services() -> OsDiscoverySnapshot {
         };
         let netstat_fut = async {
             let mut cmd = tokio::process::Command::new("netstat.exe");
-            cmd.args(["-ano", "-p", "TCP"])
+            // Omit `-p TCP` so dual-stack/IPv6 `[::]` listeners are included (`parse_netstat_listening_pids`
+            // already filters strictly to `TCP` rows, #38).
+            cmd.args(["-ano"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
             if let Ok(Ok(out)) = timeout(SERVICE_CMD_TIMEOUT, cmd.output()).await
                 && out.status.success()
             {
@@ -1010,7 +1028,8 @@ async fn query_local_os_services() -> OsDiscoverySnapshot {
             }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
             if let Ok(Ok(out)) = timeout(SERVICE_CMD_TIMEOUT, cmd.output()).await
                 && out.status.success()
             {
@@ -1572,6 +1591,19 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"rogue\",pid=9999,fd=3))
                 .servers
                 .iter()
                 .any(|s| s.instance_name.as_deref() == Some("WAWI"))
+        );
+        // `FAILED 234` must never be parsed as an `sc.exe` resume index (#38).
+        assert_eq!(
+            parse_sc_resume_index("[SC] EnumServicesStatusEx FAILED 234:\nMore data"),
+            None
+        );
+        assert_eq!(
+            parse_sc_resume_index("More data is available; resume index = 42"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_sc_resume_index("More data is available; resume index 17"),
+            Some(17)
         );
         assert!(
             custom_rep
