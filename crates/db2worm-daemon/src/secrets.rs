@@ -612,7 +612,7 @@ fn acquire_vault_file_lock(data_dir: &Path) -> Result<std::fs::File, VaultError>
 }
 
 #[cfg(windows)]
-fn restrict_windows_file_acl(path: &Path) {
+pub(crate) fn restrict_windows_file_acl(path: &Path) {
     use std::sync::OnceLock;
     static CURRENT_USER_SID: OnceLock<Option<String>> = OnceLock::new();
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
