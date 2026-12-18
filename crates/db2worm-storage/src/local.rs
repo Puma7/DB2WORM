@@ -449,7 +449,7 @@ impl StorageBackend for LocalStorageBackend {
 fn is_hardlink_unsupported(err: &std::io::Error) -> bool {
     if matches!(
         err.kind(),
-        ErrorKind::Unsupported | ErrorKind::CrossesDevices | ErrorKind::PermissionDenied
+        ErrorKind::Unsupported | ErrorKind::CrossesDevices
     ) {
         return true;
     }
@@ -552,6 +552,9 @@ mod local_tests {
         assert_eq!(sha.len(), 64);
         assert!(is_hardlink_unsupported(&std::io::Error::from(
             ErrorKind::Unsupported
+        )));
+        assert!(!is_hardlink_unsupported(&std::io::Error::from(
+            ErrorKind::PermissionDenied
         )));
         assert!(!is_hardlink_unsupported(&std::io::Error::from(
             ErrorKind::NotFound

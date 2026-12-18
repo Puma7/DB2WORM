@@ -50,7 +50,7 @@ fn shared_s3_http_client() -> Result<reqwest::Client, StorageError> {
         .pool_max_idle_per_host(4)
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
-        .map_err(|e| StorageError::Smb(format!("S3 HTTP client init failed: {e}")))?;
+        .map_err(|e| StorageError::S3(format!("S3 HTTP client init failed: {e}")))?;
     Ok(SHARED_S3_HTTP_CLIENT.get_or_init(|| built).clone())
 }
 const MAX_S3_PART_BYTES: u64 = 5 * db2worm_core::GIB;
@@ -305,7 +305,7 @@ impl S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 HEAD failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 HEAD failed: {e}")))?;
 
         check_s3_status("S3 HEAD", rel_path, resp.status())?;
 
@@ -361,7 +361,7 @@ impl S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 HEAD failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 HEAD failed: {e}")))?;
         check_s3_status("S3 HEAD", key, resp.status())?;
         Ok(resp
             .headers()
@@ -372,7 +372,7 @@ impl S3ObjectLockBackend {
     }
 
     /// Lists all object versions and delete markers for the exact key on versioned S3 buckets (#28),
-    /// paginating cleanly across `KeyMarker` / `VersionIdMarker` and skipping `"null"` version IDs (#120).
+    /// paginating cleanly across `KeyMarker` / `VersionIdMarker` (preserving `"null"` markers, #31).
     pub async fn list_object_versions(
         &self,
         rel_path: &str,
@@ -427,7 +427,7 @@ impl S3ObjectLockBackend {
                 .headers(headers)
                 .send()
                 .await
-                .map_err(|e| StorageError::Smb(format!("S3 ListObjectVersions failed: {e}")))?;
+                .map_err(|e| StorageError::S3(format!("S3 ListObjectVersions failed: {e}")))?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(Vec::new());
             }
@@ -435,7 +435,7 @@ impl S3ObjectLockBackend {
             let xml = resp
                 .text()
                 .await
-                .map_err(|e| StorageError::Smb(format!("S3 versions body read failed: {e}")))?;
+                .map_err(|e| StorageError::S3(format!("S3 versions body read failed: {e}")))?;
             let page = parse_list_object_versions_page_xml(&xml, &key)?;
             all_versions.extend(page.versions);
             if let Some(next_km) = page.next_key_marker {
@@ -447,7 +447,7 @@ impl S3ObjectLockBackend {
             }
         }
         if exhausted {
-            return Err(StorageError::Smb(format!(
+            return Err(StorageError::S3(format!(
                 "S3 ListObjectVersions remained truncated after {MAX_LIST_PAGES} pages"
             )));
         }
@@ -484,7 +484,7 @@ impl S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 DELETE failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 DELETE failed: {e}")))?;
         if resp.status() == reqwest::StatusCode::FORBIDDEN {
             return Err(StorageError::AccessDenied {
                 path: rel_path.to_string(),
@@ -495,7 +495,7 @@ impl S3ObjectLockBackend {
             return Err(StorageError::NotFound(rel_path.to_string()));
         }
         if !resp.status().is_success() {
-            return Err(StorageError::Smb(format!(
+            return Err(StorageError::S3(format!(
                 "S3 DELETE returned HTTP {}",
                 resp.status()
             )));
@@ -558,7 +558,7 @@ impl S3ObjectLockBackend {
             .body(data)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 PUT failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 PUT failed: {e}")))?;
 
         map_put_status(rel_dest, resp.status())
     }
@@ -599,14 +599,14 @@ impl S3ObjectLockBackend {
             .headers(init_headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 InitiateMultipartUpload failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 InitiateMultipartUpload failed: {e}")))?;
         check_s3_status("S3 InitiateMultipartUpload", rel_dest, init_resp.status())?;
         let init_xml = init_resp.text().await.map_err(|e| {
-            StorageError::Smb(format!("S3 InitiateMultipartUpload body read failed: {e}"))
+            StorageError::S3(format!("S3 InitiateMultipartUpload body read failed: {e}"))
         })?;
         check_s3_xml_error("S3 InitiateMultipartUpload", rel_dest, &init_xml)?;
         let upload_id = parse_single_xml_text(&init_xml, "UploadId")?.ok_or_else(|| {
-            StorageError::Smb("S3 InitiateMultipartUpload response missing <UploadId>".to_string())
+            StorageError::S3("S3 InitiateMultipartUpload response missing <UploadId>".to_string())
         })?;
 
         // Step 2: Stream file in bounded `effective_part_size` chunks, computing full SHA-256 and
@@ -635,7 +635,7 @@ impl S3ObjectLockBackend {
                 part_bytes.truncate(filled);
                 part_number += 1;
                 if (part_number as u64) > MAX_S3_MULTIPART_PARTS {
-                    return Err(StorageError::Smb(format!(
+                    return Err(StorageError::S3(format!(
                         "S3 multipart upload exceeded {MAX_S3_MULTIPART_PARTS} parts for '{rel_dest}'"
                     )));
                 }
@@ -675,7 +675,7 @@ impl S3ObjectLockBackend {
                     .send()
                     .await
                     .map_err(|e| {
-                        StorageError::Smb(format!("S3 UploadPart {part_number} failed: {e}"))
+                        StorageError::S3(format!("S3 UploadPart {part_number} failed: {e}"))
                     })?;
                 map_put_status(rel_dest, part_resp.status())?;
                 let etag = part_resp
@@ -685,7 +685,7 @@ impl S3ObjectLockBackend {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        StorageError::Smb(format!(
+                        StorageError::S3(format!(
                             "S3 UploadPart {part_number} returned missing or empty ETag for '{rel_dest}'"
                         ))
                     })?
@@ -738,13 +738,39 @@ impl S3ObjectLockBackend {
                 .body(body_bytes.clone())
                 .send()
                 .await
-                .map_err(|e| StorageError::Smb(format!("S3 CompleteMultipartUpload failed: {e}")))?;
+                .map_err(|e| StorageError::S3(format!("S3 CompleteMultipartUpload failed: {e}")))?;
             // Older S3-compatible servers (older MinIO/Ceph/B2) may reject `If-None-Match: *` on
-            // CompleteMultipartUpload with 400/501; verify key absence via HEAD and retry once (#105).
+            // CompleteMultipartUpload with 501 or 400 InvalidArgument/NotImplemented/InvalidRequest.
+            // Parse the XML error body first so real errors (InvalidPart, EntityTooSmall, BadDigest,
+            // AccessDenied, PreconditionFailed) are NEVER masked by a fallback retry (#31, #105).
             let final_resp = if matches!(
                 complete_resp.status(),
                 reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_IMPLEMENTED
             ) {
+                let err_status = complete_resp.status();
+                let err_body = complete_resp.text().await.map_err(|e| {
+                    StorageError::S3(format!(
+                        "S3 CompleteMultipartUpload error body read failed: {e}"
+                    ))
+                })?;
+                let err_code = extract_s3_xml_error_code(&err_body);
+                let conditional_unsupported = err_status == reqwest::StatusCode::NOT_IMPLEMENTED
+                    || matches!(
+                        err_code.as_deref(),
+                        Some(
+                            "NotImplemented"
+                                | "XNotImplemented"
+                                | "InvalidArgument"
+                                | "InvalidRequest"
+                        )
+                    );
+                if !conditional_unsupported {
+                    check_s3_xml_error("S3 CompleteMultipartUpload", rel_dest, &err_body)?;
+                    check_s3_status("S3 CompleteMultipartUpload", rel_dest, err_status)?;
+                    return Err(StorageError::S3(format!(
+                        "S3 CompleteMultipartUpload returned HTTP {err_status}"
+                    )));
+                }
                 if self.file_size(rel_dest).await?.is_some() {
                     return Err(StorageError::AlreadyExists(rel_dest.to_string()));
                 }
@@ -767,7 +793,7 @@ impl S3ObjectLockBackend {
                     .send()
                     .await
                     .map_err(|e| {
-                        StorageError::Smb(format!(
+                        StorageError::S3(format!(
                             "S3 CompleteMultipartUpload fallback retry failed: {e}"
                         ))
                     })?
@@ -777,7 +803,7 @@ impl S3ObjectLockBackend {
             map_put_status(rel_dest, final_resp.status())?;
             // S3 may return HTTP 200 OK with an XML `<Error>` payload on CompleteMultipartUpload (#120)!
             let complete_xml = final_resp.text().await.map_err(|e| {
-                StorageError::Smb(format!("S3 CompleteMultipartUpload body read failed: {e}"))
+                StorageError::S3(format!("S3 CompleteMultipartUpload body read failed: {e}"))
             })?;
             verify_s3_success_result(
                 "S3 CompleteMultipartUpload",
@@ -830,7 +856,7 @@ fn check_s3_status(op: &str, path: &str, status: reqwest::StatusCode) -> Result<
         return Err(StorageError::NotFound(path.to_string()));
     }
     if !status.is_success() {
-        return Err(StorageError::Smb(format!("{op} returned HTTP {status}")));
+        return Err(StorageError::S3(format!("{op} returned HTTP {status}")));
     }
     Ok(())
 }
@@ -842,7 +868,7 @@ pub fn compute_effective_part_size(
     configured_part_size: usize,
 ) -> Result<usize, StorageError> {
     if file_len > MAX_S3_OBJECT_BYTES {
-        return Err(StorageError::Smb(format!(
+        return Err(StorageError::S3(format!(
             "file size ({file_len} B) exceeds S3 5 TiB object limit"
         )));
     }
@@ -850,12 +876,12 @@ pub fn compute_effective_part_size(
     let min_for_limit = file_len.div_ceil(MAX_S3_MULTIPART_PARTS);
     let chosen = base.max(min_for_limit);
     if chosen > MAX_S3_PART_BYTES {
-        return Err(StorageError::Smb(format!(
+        return Err(StorageError::S3(format!(
             "required S3 part size ({chosen} B) exceeds 5 GiB S3 part limit"
         )));
     }
     usize::try_from(chosen).map_err(|_| {
-        StorageError::Smb(format!(
+        StorageError::S3(format!(
             "required S3 part size ({chosen} B) exceeds addressable memory"
         ))
     })
@@ -873,7 +899,7 @@ fn map_put_status(rel_dest: &str, status: reqwest::StatusCode) -> Result<(), Sto
         return Err(StorageError::AlreadyExists(rel_dest.to_string()));
     }
     if !status.is_success() {
-        return Err(StorageError::Smb(format!("S3 PUT returned HTTP {status}")));
+        return Err(StorageError::S3(format!("S3 PUT returned HTTP {status}")));
     }
     Ok(())
 }
@@ -942,7 +968,7 @@ impl StorageBackend for S3ObjectLockBackend {
                 .headers(headers)
                 .send()
                 .await
-                .map_err(|e| StorageError::Smb(format!("S3 ListObjectsV2 failed: {e}")))?;
+                .map_err(|e| StorageError::S3(format!("S3 ListObjectsV2 failed: {e}")))?;
 
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Err(StorageError::NotFound(format!(
@@ -955,7 +981,7 @@ impl StorageBackend for S3ObjectLockBackend {
             let xml = resp
                 .text()
                 .await
-                .map_err(|e| StorageError::Smb(format!("S3 list body read failed: {e}")))?;
+                .map_err(|e| StorageError::S3(format!("S3 list body read failed: {e}")))?;
             let page = parse_list_objects_v2_xml(&xml, &prefix)?;
             all_entries.extend(page.entries);
 
@@ -969,7 +995,7 @@ impl StorageBackend for S3ObjectLockBackend {
         }
 
         if exhausted_without_completion {
-            return Err(StorageError::Smb(format!(
+            return Err(StorageError::S3(format!(
                 "S3 ListObjectsV2 response remained truncated after {MAX_LIST_PAGES} pages"
             )));
         }
@@ -1035,12 +1061,12 @@ impl StorageBackend for S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 GET failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 GET failed: {e}")))?;
         check_s3_status("S3 GET", rel_path, resp.status())?;
         resp.bytes()
             .await
             .map(Vec::from)
-            .map_err(|e| StorageError::Smb(format!("S3 body read failed: {e}")))
+            .map_err(|e| StorageError::S3(format!("S3 body read failed: {e}")))
     }
 
     async fn read_bytes_capped(
@@ -1069,7 +1095,7 @@ impl StorageBackend for S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 GET failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 GET failed: {e}")))?;
         check_s3_status("S3 GET", rel_path, resp.status())?;
         if let Some(cl) = resp
             .headers()
@@ -1089,7 +1115,7 @@ impl StorageBackend for S3ObjectLockBackend {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 stream read failed: {e}")))?
+            .map_err(|e| StorageError::S3(format!("S3 stream read failed: {e}")))?
         {
             if out.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(StorageError::RemoteManifestInvalid {
@@ -1128,7 +1154,7 @@ impl StorageBackend for S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 GET failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 GET failed: {e}")))?;
         check_s3_status("S3 GET", rel_path, resp.status())?;
         if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
@@ -1145,7 +1171,7 @@ impl StorageBackend for S3ObjectLockBackend {
             while let Some(chunk) = resp
                 .chunk()
                 .await
-                .map_err(|e| StorageError::Smb(format!("S3 stream read failed: {e}")))?
+                .map_err(|e| StorageError::S3(format!("S3 stream read failed: {e}")))?
             {
                 writer.write_all(&chunk).await?;
                 total = total.saturating_add(chunk.len() as u64);
@@ -1186,14 +1212,14 @@ impl StorageBackend for S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 GET failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 GET failed: {e}")))?;
         check_s3_status("S3 GET", rel_path, resp.status())?;
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 stream read failed: {e}")))?
+            .map_err(|e| StorageError::S3(format!("S3 stream read failed: {e}")))?
         {
             hasher.update(&chunk);
             total = total.saturating_add(chunk.len() as u64);
@@ -1223,7 +1249,7 @@ impl StorageBackend for S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 HEAD failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 HEAD failed: {e}")))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -1234,7 +1260,7 @@ impl StorageBackend for S3ObjectLockBackend {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(|| {
-                StorageError::Smb(format!(
+                StorageError::S3(format!(
                     "S3 HEAD returned 200 OK without valid Content-Length header for '{rel_path}'"
                 ))
             })?;
@@ -1248,7 +1274,7 @@ impl StorageBackend for S3ObjectLockBackend {
             return Err(StorageError::NotFound(from_rel.to_string()));
         };
         if src_size > MAX_S3_COPY_OBJECT_BYTES {
-            return Err(StorageError::Smb(format!(
+            return Err(StorageError::S3(format!(
                 "S3 CopyObject source '{from_rel}' ({src_size} B) exceeds 5 GiB single-copy limit"
             )));
         }
@@ -1288,14 +1314,14 @@ impl StorageBackend for S3ObjectLockBackend {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 CopyObject failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 CopyObject failed: {e}")))?;
         map_put_status(to_rel, resp.status())?;
         // MUST verify HTTP 200 XML contains `<CopyObjectResult><ETag>...</ETag>` and NO `<Error>`
         // BEFORE deleting source versions (#120)!
         let copy_xml = resp
             .text()
             .await
-            .map_err(|e| StorageError::Smb(format!("S3 CopyObject body read failed: {e}")))?;
+            .map_err(|e| StorageError::S3(format!("S3 CopyObject body read failed: {e}")))?;
         verify_s3_success_result("S3 CopyObject", to_rel, &copy_xml, "CopyObjectResult")?;
         if let Err(err) = self.delete_all_versions(from_rel).await {
             warn!(path = %from_rel, error = %err, "Failed to purge source versions after S3 copy");
@@ -1305,13 +1331,20 @@ impl StorageBackend for S3ObjectLockBackend {
 
     async fn overwrite_existing(&self, rel_path: &str, data: &[u8]) -> Result<(), StorageError> {
         // Propagate NotFound and transport errors so active WORM probes never silently create new
-        // WORM-locked objects when testing missing paths (#120).
+        // WORM-locked objects when testing missing paths (#120). Refuse BOTH COMPLIANCE and active
+        // GOVERNANCE locks so probing GOVERNANCE never creates a second locked version v2 (#31).
         let lock = self.verify_object_lock(rel_path).await?;
-        if lock.level == WormProtectionLevel::Verified {
+        if lock.level != WormProtectionLevel::Standard {
+            let mode_label = match lock.mode {
+                Some(S3ObjectLockMode::Compliance) => "COMPLIANCE",
+                Some(S3ObjectLockMode::Governance) => "GOVERNANCE",
+                None => "Object Lock",
+            };
             return Err(StorageError::AccessDenied {
                 path: rel_path.to_string(),
-                detail: "S3 Object Lock COMPLIANCE protects existing version from overwrite"
-                    .to_string(),
+                detail: format!(
+                    "S3 Object Lock {mode_label} protects existing version from overwrite"
+                ),
             });
         }
         self.put_object_with_mode(rel_path, data.to_vec(), false, None)
@@ -1331,7 +1364,9 @@ impl StorageBackend for S3ObjectLockBackend {
         match self.list_object_versions(rel_path).await {
             Ok(versions) if !versions.is_empty() => {
                 let mut removed = 0;
-                for v in versions {
+                // Delete oldest-first (`ListObjectVersions` returns newest-first) so a WORM-locked
+                // older version returns 403 before any newer unlocked version is deleted (#31).
+                for v in versions.into_iter().rev() {
                     self.delete_key_version(rel_path, &key, Some(&v.version_id))
                         .await?;
                     removed += 1;
@@ -1457,7 +1492,7 @@ pub fn build_sigv4_headers(
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, StorageError> {
     let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|e| StorageError::Smb(format!("HMAC error: {e}")))?;
+        .map_err(|e| StorageError::S3(format!("HMAC error: {e}")))?;
     mac.update(msg);
     Ok(mac.finalize().into_bytes().to_vec())
 }
@@ -1499,6 +1534,41 @@ fn xml_escape_text(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn extract_s3_xml_error_code(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut saw_root = false;
+    let mut in_error = false;
+    let mut in_code = false;
+    let mut text_buf = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name();
+                if !saw_root {
+                    saw_root = true;
+                    in_error = local.as_ref() == b"Error";
+                    if !in_error {
+                        return None;
+                    }
+                } else if in_error && local.as_ref() == b"Code" {
+                    in_code = true;
+                    text_buf.clear();
+                }
+            }
+            Ok(Event::Text(e)) if in_code => {
+                text_buf.push_str(&e.unescape().ok()?);
+            }
+            Ok(Event::End(e)) if in_code && e.local_name().as_ref() == b"Code" => {
+                let code = text_buf.trim().to_string();
+                return (!code.is_empty()).then_some(code);
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
 /// Checks whether an S3 XML payload is an `<Error>` response (which S3 can emit even on HTTP 200 OK
 /// during `CompleteMultipartUpload` or `CopyObject`, #120).
 pub fn check_s3_xml_error(op: &str, path: &str, xml: &str) -> Result<(), StorageError> {
@@ -1529,7 +1599,7 @@ pub fn check_s3_xml_error(op: &str, path: &str, xml: &str) -> Result<(), Storage
             Ok(Event::Text(e)) if is_error_root && current_tag.is_some() => {
                 let decoded = e
                     .unescape()
-                    .map_err(|err| StorageError::Smb(format!("{op} XML unescape failed: {err}")))?;
+                    .map_err(|err| StorageError::S3(format!("{op} XML unescape failed: {err}")))?;
                 text_buf.push_str(&decoded);
             }
             Ok(Event::End(e)) if is_error_root => {
@@ -1544,7 +1614,7 @@ pub fn check_s3_xml_error(op: &str, path: &str, xml: &str) -> Result<(), Storage
             }
             Ok(Event::Eof) => break,
             Err(err) => {
-                return Err(StorageError::Smb(format!(
+                return Err(StorageError::S3(format!(
                     "{op} returned malformed XML: {err}"
                 )));
             }
@@ -1565,7 +1635,7 @@ pub fn check_s3_xml_error(op: &str, path: &str, xml: &str) -> Result<(), Storage
             }),
             "PreconditionFailed" => Err(StorageError::AlreadyExists(path.to_string())),
             "NoSuchKey" | "NoSuchBucket" => Err(StorageError::NotFound(path.to_string())),
-            _ => Err(StorageError::Smb(detail)),
+            _ => Err(StorageError::S3(detail)),
         };
     }
     Ok(())
@@ -1601,7 +1671,7 @@ fn verify_s3_success_result(
             Ok(Event::Text(e)) if in_etag => {
                 let decoded = e
                     .unescape()
-                    .map_err(|err| StorageError::Smb(format!("{op} XML unescape failed: {err}")))?;
+                    .map_err(|err| StorageError::S3(format!("{op} XML unescape failed: {err}")))?;
                 etag.push_str(&decoded);
             }
             Ok(Event::End(e)) => {
@@ -1611,7 +1681,7 @@ fn verify_s3_success_result(
             }
             Ok(Event::Eof) => break,
             Err(err) => {
-                return Err(StorageError::Smb(format!(
+                return Err(StorageError::S3(format!(
                     "{op} returned malformed XML: {err}"
                 )));
             }
@@ -1619,7 +1689,7 @@ fn verify_s3_success_result(
         }
     }
     if !root_matched || etag.trim().is_empty() {
-        return Err(StorageError::Smb(format!(
+        return Err(StorageError::S3(format!(
             "{op} response for '{path}' missing expected <{expected_root}> with <ETag>"
         )));
     }
@@ -1673,7 +1743,7 @@ pub fn parse_list_objects_v2_xml(
             }
             Ok(Event::Text(e)) => {
                 let decoded = e.unescape().map_err(|err| {
-                    StorageError::Smb(format!("S3 ListObjectsV2 XML unescape failed: {err}"))
+                    StorageError::S3(format!("S3 ListObjectsV2 XML unescape failed: {err}"))
                 })?;
                 text_buf.push_str(&decoded);
             }
@@ -1742,7 +1812,7 @@ pub fn parse_list_objects_v2_xml(
             }
             Ok(Event::Eof) => break,
             Err(err) => {
-                return Err(StorageError::Smb(format!(
+                return Err(StorageError::S3(format!(
                     "S3 ListObjectsV2 XML parse failed: {err}"
                 )));
             }
@@ -1751,13 +1821,13 @@ pub fn parse_list_objects_v2_xml(
     }
 
     if !saw_root || open_depth != 0 {
-        return Err(StorageError::Smb(
+        return Err(StorageError::S3(
             "S3 ListObjectsV2 returned incomplete or truncated XML".to_string(),
         ));
     }
 
     if is_truncated && next_token.is_none() {
-        return Err(StorageError::Smb(
+        return Err(StorageError::S3(
             "S3 ListObjectsV2 returned IsTruncated=true without NextContinuationToken".to_string(),
         ));
     }
@@ -1768,13 +1838,13 @@ pub fn parse_list_objects_v2_xml(
     })
 }
 
-struct ObjectVersionsPage {
-    versions: Vec<ObjectVersionEntry>,
-    next_key_marker: Option<String>,
-    next_version_id_marker: Option<String>,
+pub(crate) struct ObjectVersionsPage {
+    pub(crate) versions: Vec<ObjectVersionEntry>,
+    pub(crate) next_key_marker: Option<String>,
+    pub(crate) next_version_id_marker: Option<String>,
 }
 
-fn parse_list_object_versions_page_xml(
+pub(crate) fn parse_list_object_versions_page_xml(
     xml: &str,
     expected_key: &str,
 ) -> Result<ObjectVersionsPage, StorageError> {
@@ -1818,7 +1888,7 @@ fn parse_list_object_versions_page_xml(
             }
             Ok(Event::Text(e)) => {
                 let decoded = e.unescape().map_err(|err| {
-                    StorageError::Smb(format!("S3 ListObjectVersions XML unescape failed: {err}"))
+                    StorageError::S3(format!("S3 ListObjectVersions XML unescape failed: {err}"))
                 })?;
                 text_buf.push_str(&decoded);
             }
@@ -1855,10 +1925,8 @@ fn parse_list_object_versions_page_xml(
                             next_key_marker = Some(std::mem::take(&mut text_buf));
                         }
                         b"NextVersionIdMarker" if !text_buf.trim().is_empty() => {
-                            let v = text_buf.trim().to_string();
-                            if v != "null" {
-                                next_version_id_marker = Some(v);
-                            }
+                            // Preserve `"null"` verbatim so suspended/pre-versioning pagination advances (#31).
+                            next_version_id_marker = Some(text_buf.trim().to_string());
                         }
                         _ => {}
                     }
@@ -1867,7 +1935,7 @@ fn parse_list_object_versions_page_xml(
             }
             Ok(Event::Eof) => break,
             Err(err) => {
-                return Err(StorageError::Smb(format!(
+                return Err(StorageError::S3(format!(
                     "S3 ListObjectVersions XML parse failed: {err}"
                 )));
             }
@@ -1876,13 +1944,13 @@ fn parse_list_object_versions_page_xml(
     }
 
     if !saw_root || open_depth != 0 {
-        return Err(StorageError::Smb(
+        return Err(StorageError::S3(
             "S3 ListObjectVersions returned incomplete or truncated XML".to_string(),
         ));
     }
 
     if is_truncated && next_key_marker.is_none() {
-        return Err(StorageError::Smb(
+        return Err(StorageError::S3(
             "S3 ListObjectVersions returned IsTruncated=true without NextKeyMarker".to_string(),
         ));
     }
@@ -1922,7 +1990,7 @@ fn parse_single_xml_text(xml: &str, target_local: &str) -> Result<Option<String>
             }
             Ok(Event::Text(e)) if capturing => {
                 let decoded = e.unescape().map_err(|err| {
-                    StorageError::Smb(format!(
+                    StorageError::S3(format!(
                         "S3 XML unescape failed for <{target_local}>: {err}"
                     ))
                 })?;
@@ -1935,7 +2003,7 @@ fn parse_single_xml_text(xml: &str, target_local: &str) -> Result<Option<String>
             }
             Ok(Event::Eof) => return Ok(None),
             Err(err) => {
-                return Err(StorageError::Smb(format!(
+                return Err(StorageError::S3(format!(
                     "S3 XML parse failed for <{target_local}>: {err}"
                 )));
             }
