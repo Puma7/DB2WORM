@@ -4,7 +4,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use db2worm_core::{
-    CoreError, SecretString, atomic_replace_file, sha256_file, validate_single_filename,
+    CoreError, OperationId, SecretString, atomic_replace_file, sha256_file,
+    validate_single_filename,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -469,17 +470,13 @@ impl SevenZipArchiver {
             original_size_bytes = original_size_bytes.saturating_add(em.len());
         }
 
-        // Write to a sibling temp archive first so a failed run never deletes an existing live archive (#34).
+        // Write to a short, unique sibling temp archive so long output stems near the 255-byte
+        // component limit never fail and failed runs never delete an existing live archive (#34).
         let ext = match self.config.format {
             ArchiveFormatKind::SevenZip => "7z",
             ArchiveFormatKind::Zip => "zip",
         };
-        let parent = output_archive.parent().unwrap_or_else(|| Path::new("."));
-        let stem = output_archive
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("archive");
-        let tmp_archive = parent.join(format!(".{stem}.db2worm_tmp.{}.{ext}", std::process::id()));
+        let tmp_archive = build_temp_archive_path(output_archive, ext);
         let _ = tokio::fs::remove_file(&tmp_archive).await;
 
         let mut cmd = self.build_base_command();
@@ -850,6 +847,11 @@ impl SevenZipArchiver {
             .map_err(|_| ArchiverError::Timeout(timeout_secs))?
             .map_err(ArchiverError::ProcessIo)
     }
+}
+
+fn build_temp_archive_path(output_archive: &Path, ext: &str) -> PathBuf {
+    let parent = output_archive.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".db2worm_tmp_{}.{ext}", OperationId::new()))
 }
 
 /// Reads a subprocess output pipe up to `max_bytes`, failing with `InvalidData` instead of
@@ -1544,6 +1546,13 @@ Attributes = D
             .await
             .unwrap();
 
+        // Long backup filename stem near the 255-byte component limit produces a short temp name
+        // independent of stem length (never exceeding OS filename limits, #34).
+        let long_archive = dir.path().join(format!("{}.7z", "a".repeat(236)));
+        let short_tmp = build_temp_archive_path(&long_archive, "7z");
+        assert_eq!(short_tmp.parent(), long_archive.parent());
+        assert!(short_tmp.file_name().unwrap().len() <= 48);
+
         // Standard ZIP + AES-256 + extra switches roundtrip:
         // WinZip AES-256 only accepts ASCII passphrases, so non-ASCII fails clearly while ASCII roundtrips cleanly.
         let mut zip_cfg = archiver.config().clone();
@@ -1676,12 +1685,17 @@ Attributes = D
         // Inline `-m0=` parameter caps (#18)
         assert!(validate_extra_7z_switch("-m0=lzma2").is_ok());
         assert!(validate_extra_7z_switch("-m0=lzma2:d=64m:mt=4").is_ok());
+        assert!(validate_extra_7z_switch("-m0=lzma2:d64m:mt4").is_ok());
+        assert!(validate_extra_7z_switch("-m0=ppmd:mem=32m").is_ok());
+        assert!(validate_extra_7z_switch("-m0=ppmd:mem32m").is_ok());
         assert!(validate_extra_7z_switch("-m0=lzma2:d=1g").is_err());
         assert!(validate_extra_7z_switch("-m0=lzma2:d1024m").is_err());
         assert!(validate_extra_7z_switch("-m0=lzma:d=27").is_err());
         assert!(validate_extra_7z_switch("-m0=ppmd:mem=2g").is_err());
         assert!(validate_extra_7z_switch("-m0=ppmd:mem2g").is_err());
         assert!(validate_extra_7z_switch("-m0=lzma2:mt=32").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mt=on").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mt32").is_err());
         assert!(validate_extra_7z_switch("-m0=lzma2:mton").is_err());
         assert!(validate_extra_7z_switch("-m0=:d=16m").is_err());
         assert!(validate_extra_7z_switch("-m0=lzma2:mt=off").is_ok());
@@ -1726,6 +1740,28 @@ Attributes = D
         let win_dir_listing = "----------\nPath = subdir\nSize = 0\nAttributes = RD\n";
         let win_members = parse_slt_members_strict(win_dir_listing).unwrap();
         assert!(win_members[0].is_dir);
+        for special_attr in ["srwxrwxrwx", "brw-------", "crw-------"] {
+            let listing =
+                format!("----------\nPath = dev.bak\nSize = 0\nAttributes = {special_attr}\n");
+            assert!(matches!(
+                parse_slt_members_strict(&listing),
+                Err(ArchiverError::UnsafeArchiveMember(_))
+            ));
+        }
+        let unix_dir = parse_slt_members_strict(
+            "----------\nPath = udir\nSize = 0\nAttributes = drwxr-xr-x\n",
+        )
+        .unwrap();
+        assert!(unix_dir[0].is_dir);
+        let unix_link = parse_slt_members_strict(
+            "----------\nPath = ulink\nSize = 0\nAttributes = lrwxrwxrwx\n",
+        )
+        .unwrap();
+        assert!(unix_link[0].is_symlink);
+        let win_link =
+            parse_slt_members_strict("----------\nPath = wlink\nSize = 0\nAttributes = RL\n")
+                .unwrap();
+        assert!(win_link[0].is_symlink);
     }
 
     #[tokio::test]
@@ -1735,5 +1771,11 @@ Attributes = D
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         let ok = read_stream_capped(Some(&big[..64]), 64).await.unwrap();
         assert_eq!(ok.len(), 64);
+        assert!(
+            read_stream_capped::<&[u8]>(None, 64)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
