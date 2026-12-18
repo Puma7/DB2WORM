@@ -656,30 +656,48 @@ impl CatalogStore {
         database_name: &str,
         source_id: Option<&str>,
     ) -> Result<Option<u64>, CatalogError> {
-        // Fast indexed query on exact `database_name` first; fall back to case-insensitive scan only
-        // if no matching active FULL exists under the exact casing.
-        for sql in [
-            "SELECT manifest_json FROM backups
+        self.latest_full_original_size_for_engine(database_name, source_id, None)
+    }
+
+    /// Engine-aware variant of `latest_full_original_size`: skips other engines, preserves
+    /// PostgreSQL case sensitivity, and prefers an exact `source_id` match across casing fallback
+    /// queries before ever falling back to a legacy untagged row (#36, #98, #121).
+    pub fn latest_full_original_size_for_engine(
+        &self,
+        database_name: &str,
+        source_id: Option<&str>,
+        engine: Option<DatabaseEngine>,
+    ) -> Result<Option<u64>, CatalogError> {
+        const EXACT_SQL: &str = "SELECT manifest_json FROM backups
              WHERE database_name = ?1
                AND lifecycle_state = 'active'
                AND backup_kind = 'FULL'
-             ORDER BY created_at_epoch DESC",
-            "SELECT manifest_json FROM backups
+             ORDER BY created_at_epoch DESC";
+        const LOWER_SQL: &str = "SELECT manifest_json FROM backups
              WHERE LOWER(database_name) = LOWER(?1)
                AND lifecycle_state = 'active'
                AND backup_kind = 'FULL'
-             ORDER BY created_at_epoch DESC",
-        ] {
+             ORDER BY created_at_epoch DESC";
+
+        let queries: &[&str] = if engine == Some(DatabaseEngine::PostgreSql) {
+            &[EXACT_SQL]
+        } else {
+            &[EXACT_SQL, LOWER_SQL]
+        };
+        let mut legacy_untagged: Option<u64> = None;
+        for sql in queries {
             let mut stmt = self.conn.prepare(sql)?;
             let rows = stmt.query_map(params![database_name], |r| r.get::<_, String>(0))?;
-            let mut legacy_untagged: Option<u64> = None;
-            let mut saw_any = false;
             for json_res in rows {
                 let json = json_res?;
                 let Ok(m) = serde_json::from_str::<BackupManifest>(&json) else {
                     continue;
                 };
-                saw_any = true;
+                if let Some(expected_eng) = engine
+                    && m.engine != expected_eng
+                {
+                    continue;
+                }
                 if let Some(wanted) = source_id {
                     match m
                         .source_id
@@ -699,35 +717,52 @@ impl CatalogStore {
                     return Ok(Some(m.original_size_bytes));
                 }
             }
-            if legacy_untagged.is_some() {
-                return Ok(legacy_untagged);
-            }
-            if saw_any && source_id.is_none() {
-                return Ok(None);
-            }
         }
-        Ok(None)
+        Ok(legacy_untagged)
     }
 
     /// Computes per-database dashboard summaries ("Recoverable up to HH:MM", WORM level, totals).
-    /// Groups strictly by `(engine, source_id || database_name)` so multi-server same-name DBs never collide (#103),
-    /// reads all active backups without truncation (#30), and computes honest chain/anchor recovery (#9).
+    /// Streams active backups row-by-row without keeping full manifests or `logical_files` in RAM (#36),
+    /// groups strictly by `(engine, catalog_identity_key)` (#36, #103), and computes honest chain recovery (#9).
     pub fn database_summaries(&self) -> Result<Vec<DatabaseSummary>, CatalogError> {
-        let rows = self.list_backups(None, usize::MAX)?;
-        type SummaryBucket = (DatabaseSummary, Vec<(BackupManifest, WormProtectionLevel)>);
+        let mut stmt = self.conn.prepare(
+            "SELECT verified_worm_level, manifest_json
+             FROM backups
+             WHERE lifecycle_state = 'active'
+             ORDER BY created_at_epoch DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let worm_str: String = row.get(0)?;
+            let manifest_str: String = row.get(1)?;
+            let worm: WormProtectionLevel = serde_json::from_str(&worm_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let manifest = BackupManifest::from_json(&manifest_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok((worm, manifest))
+        })?;
+
+        type SummaryBucket = (DatabaseSummary, Vec<SummaryChainItem>);
         let mut grouped: std::collections::BTreeMap<(String, String), SummaryBucket> =
             std::collections::BTreeMap::new();
 
-        for row in rows {
-            let m = &row.manifest;
+        for item in rows {
+            let (verified_worm_level, m) = item?;
             let engine_key = format!("{:?}", m.engine);
-            let identity_key = m
-                .source_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&m.database_name)
-                .to_ascii_lowercase();
+            let identity_key = crate::retention::catalog_identity_key(
+                m.engine,
+                m.source_id.as_deref(),
+                &m.database_name,
+            );
             let (entry, items) = grouped
                 .entry((engine_key, identity_key))
                 .or_insert_with(|| {
@@ -743,7 +778,7 @@ impl CatalogStore {
                             recoverable_until_utc: None,
                             backup_count: 0,
                             total_archive_bytes: 0,
-                            worm_level: row.verified_worm_level,
+                            worm_level: verified_worm_level,
                         },
                         Vec::new(),
                     )
@@ -766,8 +801,50 @@ impl CatalogStore {
                 }
             }
             update_max_time(&mut entry.latest_uploaded_utc, m.created_at_utc);
-            entry.worm_level = weakest_worm_level(entry.worm_level, row.verified_worm_level);
-            items.push((row.manifest, row.verified_worm_level));
+            entry.worm_level = weakest_worm_level(entry.worm_level, verified_worm_level);
+
+            let has_raw_lsn = m.mssql_lsn.is_some();
+            let header = match m.engine {
+                DatabaseEngine::MsSql => m.mssql_lsn.and_then(|lsn| {
+                    let (Ok(first), Ok(last), Ok(cp), Ok(db_lsn)) = (
+                        lsn.first_lsn.parse::<u128>(),
+                        lsn.last_lsn.parse::<u128>(),
+                        lsn.checkpoint_lsn.parse::<u128>(),
+                        lsn.database_backup_lsn.parse::<u128>(),
+                    ) else {
+                        return None;
+                    };
+                    Some(BackupHeaderInfo {
+                        file_path: m.archive_file_name.clone(),
+                        database_name: m.database_name,
+                        backup_kind: m.backup_kind,
+                        is_copy_only: m.is_copy_only,
+                        is_damaged: lsn.is_damaged,
+                        first_lsn: first,
+                        last_lsn: last,
+                        checkpoint_lsn: cp,
+                        database_backup_lsn: db_lsn,
+                        backup_set_guid: lsn.backup_set_guid,
+                        differential_base_guid: lsn.differential_base_guid,
+                        recovery_fork_id: lsn.recovery_fork_id,
+                        backup_start_utc: lsn.backup_start_utc.unwrap_or(m.created_at_utc),
+                        backup_finish_utc: lsn.backup_finish_utc.unwrap_or(m.created_at_utc),
+                        server_utc_offset_minutes: lsn.server_utc_offset_minutes,
+                        // Chain resolution never reads `logical_files`; avoid retaining/cloning them (#36).
+                        logical_files: Vec::new(),
+                        has_backup_checksums: lsn.has_backup_checksums,
+                    })
+                }),
+                DatabaseEngine::PostgreSql => None,
+            };
+            items.push(SummaryChainItem {
+                backup_kind: m.backup_kind,
+                created_at_utc: m.created_at_utc,
+                archive_file_name: m.archive_file_name,
+                verified_worm_level,
+                mssql_header: header,
+                has_raw_mssql_lsn: has_raw_lsn,
+            });
         }
 
         let mut summaries = Vec::with_capacity(grouped.len());
@@ -946,70 +1023,14 @@ impl CatalogStore {
                 continue;
             }
             let db_rel = join_rel(&root, &db_entry.name);
+            // Inspect both flat `<root>/FULL|DIFF|LOG` and nested `<root>/<db>/FULL|DIFF|LOG`
+            // layouts so databases literally named `FULL`, `DIFF`, or `LOG` are never skipped (#36).
+            if matches!(db_entry.name.as_str(), "FULL" | "DIFF" | "LOG") {
+                collect_tier_manifests(backend, &db_rel, &mut collected).await;
+            }
             for kind_dir in ["FULL", "DIFF", "LOG"] {
                 let tier_rel = join_rel(&db_rel, kind_dir);
-                let entries = match backend.list_dir(&tier_rel).await {
-                    Ok(e) => e,
-                    Err(err) => {
-                        warn!(path = %tier_rel, error = %err, "Skipping unreadable tier directory during catalog reconstruction");
-                        continue;
-                    }
-                };
-                // Index non-empty sibling files first so orphaned `.manifest.json` files whose
-                // archives were already deleted (`pending_delete` / pruned) are never resurrected (#121).
-                let existing_archives: std::collections::HashSet<&str> = entries
-                    .iter()
-                    .filter(|e| !e.is_dir && e.size_bytes > 0)
-                    .map(|e| e.name.as_str())
-                    .collect();
-                for file in &entries {
-                    if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
-                        continue;
-                    }
-                    if file.size_bytes > MAX_MANIFEST_BYTES as u64 {
-                        warn!(path = %file.name, bytes = file.size_bytes, "Skipping oversized manifest during catalog reconstruction (#105)");
-                        continue;
-                    }
-                    let manifest_rel = join_rel(&tier_rel, &file.name);
-                    let raw = match backend
-                        .read_bytes_capped(&manifest_rel, MAX_MANIFEST_BYTES)
-                        .await
-                    {
-                        Ok(b) if b.len() <= MAX_MANIFEST_BYTES => b,
-                        Ok(b) => {
-                            warn!(path = %manifest_rel, bytes = b.len(), "Skipping oversized manifest payload during catalog reconstruction (#105)");
-                            continue;
-                        }
-                        Err(err) => {
-                            warn!(path = %manifest_rel, error = %err, "Skipping unreadable manifest during catalog reconstruction");
-                            continue;
-                        }
-                    };
-                    let text = match String::from_utf8(raw) {
-                        Ok(t) => t,
-                        Err(err) => {
-                            warn!(path = %manifest_rel, error = %err, "Skipping non-UTF-8 manifest during catalog reconstruction");
-                            continue;
-                        }
-                    };
-                    let manifest = match BackupManifest::from_json(&text) {
-                        Ok(m) => m,
-                        Err(err) => {
-                            warn!(path = %manifest_rel, error = %err, "Skipping malformed manifest during catalog reconstruction");
-                            continue;
-                        }
-                    };
-                    if !existing_archives.contains(manifest.archive_file_name.as_str()) {
-                        warn!(
-                            path = %manifest_rel,
-                            archive = %manifest.archive_file_name,
-                            "Skipping orphaned manifest with missing or empty archive during catalog reconstruction (#121)"
-                        );
-                        continue;
-                    }
-                    let archive_rel = join_rel(&tier_rel, &manifest.archive_file_name);
-                    collected.push((archive_rel, manifest));
-                }
+                collect_tier_manifests(backend, &tier_rel, &mut collected).await;
             }
         }
 
@@ -1083,6 +1104,84 @@ fn update_max_time(slot: &mut Option<DateTime<Utc>>, candidate: DateTime<Utc>) {
     }
 }
 
+struct SummaryChainItem {
+    backup_kind: BackupKind,
+    created_at_utc: DateTime<Utc>,
+    archive_file_name: String,
+    verified_worm_level: WormProtectionLevel,
+    mssql_header: Option<BackupHeaderInfo>,
+    has_raw_mssql_lsn: bool,
+}
+
+async fn collect_tier_manifests(
+    backend: &dyn StorageBackend,
+    tier_rel: &str,
+    collected: &mut Vec<(String, BackupManifest)>,
+) {
+    let entries = match backend.list_dir(tier_rel).await {
+        Ok(e) => e,
+        Err(err) => {
+            warn!(path = %tier_rel, error = %err, "Skipping unreadable tier directory during catalog reconstruction");
+            return;
+        }
+    };
+    // Index non-empty sibling files first so orphaned `.manifest.json` files whose
+    // archives were already deleted (`pending_delete` / pruned) are never resurrected (#121).
+    let existing_archives: std::collections::HashSet<&str> = entries
+        .iter()
+        .filter(|e| !e.is_dir && e.size_bytes > 0)
+        .map(|e| e.name.as_str())
+        .collect();
+    for file in &entries {
+        if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
+            continue;
+        }
+        if file.size_bytes > MAX_MANIFEST_BYTES as u64 {
+            warn!(path = %file.name, bytes = file.size_bytes, "Skipping oversized manifest during catalog reconstruction (#105)");
+            continue;
+        }
+        let manifest_rel = join_rel(tier_rel, &file.name);
+        let raw = match backend
+            .read_bytes_capped(&manifest_rel, MAX_MANIFEST_BYTES)
+            .await
+        {
+            Ok(b) if b.len() <= MAX_MANIFEST_BYTES => b,
+            Ok(b) => {
+                warn!(path = %manifest_rel, bytes = b.len(), "Skipping oversized manifest payload during catalog reconstruction (#105)");
+                continue;
+            }
+            Err(err) => {
+                warn!(path = %manifest_rel, error = %err, "Skipping unreadable manifest during catalog reconstruction");
+                continue;
+            }
+        };
+        let text = match String::from_utf8(raw) {
+            Ok(t) => t,
+            Err(err) => {
+                warn!(path = %manifest_rel, error = %err, "Skipping non-UTF-8 manifest during catalog reconstruction");
+                continue;
+            }
+        };
+        let manifest = match BackupManifest::from_json(&text) {
+            Ok(m) => m,
+            Err(err) => {
+                warn!(path = %manifest_rel, error = %err, "Skipping malformed manifest during catalog reconstruction");
+                continue;
+            }
+        };
+        if !existing_archives.contains(manifest.archive_file_name.as_str()) {
+            warn!(
+                path = %manifest_rel,
+                archive = %manifest.archive_file_name,
+                "Skipping orphaned manifest with missing or empty archive during catalog reconstruction (#121)"
+            );
+            continue;
+        }
+        let archive_rel = join_rel(tier_rel, &manifest.archive_file_name);
+        collected.push((archive_rel, manifest));
+    }
+}
+
 /// Computes an honest `(recoverable_until_utc, chain_weakest_worm)` using real chain/FULL-anchor rules (#9, #29):
 /// - MS SQL with LSN metadata: resolves the best reachable intact FULL[+DIFF+LOG] chain and reports the
 ///   weakest WORM protection level among the members of that active recovery chain.
@@ -1090,16 +1189,16 @@ fn update_max_time(slot: &mut Option<DateTime<Utc>>, candidate: DateTime<Utc>) {
 /// - PostgreSQL: latest FULL dump snapshot timestamp and its WORM level.
 fn compute_honest_recoverable_until(
     summary: &DatabaseSummary,
-    items: &[(BackupManifest, WormProtectionLevel)],
+    items: &[SummaryChainItem],
 ) -> (Option<DateTime<Utc>>, Option<WormProtectionLevel>) {
     match summary.engine {
         DatabaseEngine::PostgreSql => {
             let latest = items
                 .iter()
-                .filter(|(m, _)| m.backup_kind == BackupKind::Full)
-                .max_by_key(|(m, _)| m.created_at_utc);
+                .filter(|item| item.backup_kind == BackupKind::Full)
+                .max_by_key(|item| item.created_at_utc);
             match latest {
-                Some((m, worm)) => (Some(m.created_at_utc), Some(*worm)),
+                Some(item) => (Some(item.created_at_utc), Some(item.verified_worm_level)),
                 None => (None, None),
             }
         }
@@ -1108,39 +1207,20 @@ fn compute_honest_recoverable_until(
             let mut has_any_lsn = false;
             let mut worm_by_archive: std::collections::HashMap<&str, WormProtectionLevel> =
                 std::collections::HashMap::new();
-            for (m, worm) in items {
+            for item in items {
                 worm_by_archive
-                    .entry(m.archive_file_name.as_str())
-                    .and_modify(|existing| *existing = weakest_worm_level(*existing, *worm))
-                    .or_insert(*worm);
-                if let Some(lsn) = &m.mssql_lsn {
+                    .entry(item.archive_file_name.as_str())
+                    .and_modify(|existing| {
+                        *existing = weakest_worm_level(*existing, item.verified_worm_level);
+                    })
+                    .or_insert(item.verified_worm_level);
+                if let Some(hdr) = &item.mssql_header {
                     has_any_lsn = true;
-                    if let (Ok(first), Ok(last), Ok(cp), Ok(db_lsn)) = (
-                        lsn.first_lsn.parse::<u128>(),
-                        lsn.last_lsn.parse::<u128>(),
-                        lsn.checkpoint_lsn.parse::<u128>(),
-                        lsn.database_backup_lsn.parse::<u128>(),
-                    ) {
-                        headers.push(BackupHeaderInfo {
-                            file_path: m.archive_file_name.clone(),
-                            database_name: m.database_name.clone(),
-                            backup_kind: m.backup_kind,
-                            is_copy_only: m.is_copy_only,
-                            is_damaged: lsn.is_damaged,
-                            first_lsn: first,
-                            last_lsn: last,
-                            checkpoint_lsn: cp,
-                            database_backup_lsn: db_lsn,
-                            backup_set_guid: lsn.backup_set_guid.clone(),
-                            differential_base_guid: lsn.differential_base_guid.clone(),
-                            recovery_fork_id: lsn.recovery_fork_id.clone(),
-                            backup_start_utc: lsn.backup_start_utc.unwrap_or(m.created_at_utc),
-                            backup_finish_utc: lsn.backup_finish_utc.unwrap_or(m.created_at_utc),
-                            server_utc_offset_minutes: lsn.server_utc_offset_minutes,
-                            logical_files: lsn.logical_files.clone(),
-                            has_backup_checksums: lsn.has_backup_checksums,
-                        });
-                    }
+                    headers.push(hdr.clone());
+                } else if item.has_raw_mssql_lsn {
+                    // Fail closed if `mssql_lsn` is present but unparseable so it never masquerades
+                    // as a legacy LSN-less FULL backup anchor.
+                    has_any_lsn = true;
                 }
             }
             if has_any_lsn {

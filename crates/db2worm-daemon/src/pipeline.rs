@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use db2worm_archiver::SevenZipArchiver;
+use db2worm_archiver::{ArchiveFormatKind, SevenZipArchiver};
 use db2worm_catalog::{
     CatalogStore, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, RestoreTestRecord,
     RetentionPolicy, plan_retention,
@@ -607,6 +607,55 @@ pub async fn replay_pending_uploads_for_source(
             Some(pair) => pair,
             None => {
                 if !rec.local_native_path.is_file() {
+                    // If a prior run crashed after remote WORM verification + staging deletion but
+                    // before deleting the pending `.json` journal, verify remote archive+manifest
+                    // and finalize cleanly instead of wedging the LOG chain permanently (#24).
+                    if let Some(m) = rec.manifest.clone() {
+                        let clean_base = db2worm_storage::normalize_rel_path(&cfg.storage.subdir)?;
+                        let target_dir = if rec.subfolder_per_database {
+                            db2worm_storage::join_rel(
+                                &db2worm_storage::join_rel(
+                                    &clean_base,
+                                    &sanitize_identifier(&m.database_name),
+                                ),
+                                m.backup_kind.as_str(),
+                            )
+                        } else {
+                            db2worm_storage::join_rel(&clean_base, m.backup_kind.as_str())
+                        };
+                        let archive_rel =
+                            db2worm_storage::join_rel(&target_dir, &m.archive_file_name);
+                        let manifest_rel =
+                            db2worm_storage::join_rel(&target_dir, &m.manifest_file_name());
+                        if backend.file_size(&archive_rel).await? == Some(m.archive_size_bytes)
+                            && backend.file_size(&manifest_rel).await?.unwrap_or(0) > 0
+                        {
+                            let (remote_sha, _) =
+                                backend.compute_remote_sha256(&archive_rel).await?;
+                            if remote_sha.eq_ignore_ascii_case(&m.archive_sha256) {
+                                if let Ok(cat) = catalog.lock() {
+                                    cat.record_backup(&cfg.storage.target_id, &archive_rel, &m)?;
+                                    let _ = cat.record_audit_event(&AuditEvent::success(
+                                        op_id,
+                                        "backup.pending_replayed",
+                                        format!(
+                                            "Finalized already-published {} segment '{}' ({})",
+                                            m.backup_kind.as_str(),
+                                            m.database_name,
+                                            m.archive_file_name
+                                        ),
+                                    ));
+                                }
+                                let _ = std::fs::remove_file(pending_record_path(
+                                    &cfg.data_dir,
+                                    rec.backup_id,
+                                ));
+                                let _ = std::fs::remove_dir_all(&rec.staging_dir);
+                                replayed += 1;
+                                continue;
+                            }
+                        }
+                    }
                     return Err(PipelineError::Producer(format!(
                         "Pending {} segment '{}' is missing its native file '{}' on disk — manual investigation required before continuing log chain",
                         rec.backup_kind.as_str(),
@@ -672,14 +721,32 @@ pub async fn replay_pending_uploads_for_source(
                                     .to_string(),
                             )
                         })?;
-                        let ext = match rec.archive_format {
-                            ArchiveFormat::Zip => "zip",
-                            ArchiveFormat::SevenZip | ArchiveFormat::None => "7z",
+                        let desired_kind = match rec.archive_format {
+                            ArchiveFormat::Zip => ArchiveFormatKind::Zip,
+                            ArchiveFormat::SevenZip | ArchiveFormat::None => {
+                                ArchiveFormatKind::SevenZip
+                            }
+                        };
+                        let ext = match desired_kind {
+                            ArchiveFormatKind::Zip => "zip",
+                            ArchiveFormatKind::SevenZip => "7z",
+                        };
+                        // Build a replay archiver matching `rec.archive_format` so changing a job
+                        // between `7z` and `zip` never writes a container mismatched with its extension (#24).
+                        let owned_replay_archiver;
+                        let replay_arch = if arch.config().format == desired_kind {
+                            arch
+                        } else {
+                            let mut replay_cfg = arch.config().clone();
+                            replay_cfg.format = desired_kind;
+                            replay_cfg.extra_switches.clear();
+                            owned_replay_archiver = SevenZipArchiver::new(replay_cfg)?;
+                            &owned_replay_archiver
                         };
                         let fname = format!("{base_stem}.{ext}");
                         let out_path = rec.staging_dir.join(&fname);
                         let _ = std::fs::remove_file(&out_path);
-                        let packed = arch
+                        let packed = replay_arch
                             .compress_files(
                                 &rec.local_native_path,
                                 &rec.sidecar_files,
@@ -832,8 +899,10 @@ pub async fn replay_pending_uploads_for_source(
             ));
         }
 
-        let _ = std::fs::remove_dir_all(&rec.staging_dir);
+        // Remove pending journal BEFORE staging directory so a crash between calls leaves only
+        // a harmless staging folder rather than permanently wedging the LOG chain (#24).
         let _ = std::fs::remove_file(pending_record_path(&cfg.data_dir, rec.backup_id));
+        let _ = std::fs::remove_dir_all(&rec.staging_dir);
         info!(
             operation_id = %op_id,
             db = %manifest.database_name,
@@ -1357,10 +1426,11 @@ pub async fn execute_backup_pipeline_with_options(
         ));
     }
     staging_guard.disarm();
-    let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
+    // Remove pending journal BEFORE staging directory so a crash between calls cannot wedge the LOG chain (#24).
     if pending_rec.is_some() {
         let _ = std::fs::remove_file(pending_record_path(&cfg.data_dir, backup_id));
     }
+    let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
 
     // 6b. Per-artifact immutability verification (e.g., S3 Object Lock HEAD check, #29)
     let verified_worm = match backend
@@ -3276,5 +3346,121 @@ mod tests {
             guard.committed_flag().store(true, Ordering::Release);
         }
         assert!(trn.is_file());
+    }
+
+    #[tokio::test]
+    async fn pending_log_finalizes_cleanly_when_local_files_removed_after_remote_publish() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let nas_dir = dir.path().join("nas");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&nas_dir).unwrap();
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(nas_dir.clone());
+        cfg.storage.subdir = "DB2WORM".to_string();
+
+        let backend = LocalStorageBackend::new(&nas_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+
+        let backup_id = BackupId::new();
+        let created = Utc::now();
+        let base =
+            BackupManifest::build_base_name("erp_crash", BackupKind::Log, created, backup_id);
+        let archive_name = format!("{base}.trn");
+        let tmp_local = dir.path().join(&archive_name);
+        std::fs::write(&tmp_local, b"committed-log-bytes").unwrap();
+        let (sha, sz) = sha256_file(&tmp_local).unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id,
+            engine: DatabaseEngine::MsSql,
+            database_name: "erp_crash".to_string(),
+            backup_kind: BackupKind::Log,
+            is_copy_only: false,
+            created_at_utc: created,
+            created_at_epoch: created.timestamp(),
+            archive_file_name: archive_name.clone(),
+            archive_size_bytes: sz,
+            archive_sha256: sha,
+            original_file_name: "erp_crash.trn".to_string(),
+            original_size_bytes: sz,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 100 * 1024 * 1024,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            source_id: Some("mssql:srv:1433:-:erp_crash".to_string()),
+            pg_globals_status: None,
+        };
+        let upload_opts = UploadOptions {
+            subfolder_per_database: true,
+            ..Default::default()
+        };
+        let _ = upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &tmp_local,
+            &manifest,
+            &upload_opts,
+        )
+        .await
+        .unwrap();
+
+        // Simulate crash between staging removal and pending `.json` removal (#24).
+        let missing_staging = data_dir.join("staging").join("gone");
+        let rec = PendingUploadRecord {
+            backup_id,
+            database_name: "erp_crash".to_string(),
+            engine: DatabaseEngine::MsSql,
+            backup_kind: BackupKind::Log,
+            is_copy_only: false,
+            staging_dir: missing_staging.clone(),
+            local_native_path: missing_staging.join("erp_crash.trn"),
+            original_file_name: "erp_crash.trn".to_string(),
+            original_size_bytes: sz,
+            sidecar_files: Vec::new(),
+            mssql_lsn: None,
+            source_id: Some("mssql:srv:1433:-:erp_crash".to_string()),
+            pg_globals_status: None,
+            archive_format: ArchiveFormat::None,
+            subfolder_per_database: true,
+            local_archive_path: None,
+            manifest: Some(manifest),
+            server_free_bytes: 100 * 1024 * 1024,
+            created_at_utc: created,
+        };
+        save_pending_record(&data_dir, &rec).unwrap();
+        assert!(pending_record_path(&data_dir, backup_id).is_file());
+
+        let replayed = replay_pending_uploads_for_source(
+            &cfg,
+            None,
+            &backend,
+            &catalog,
+            Some("erp_crash"),
+            Some("mssql:srv:1433:-:erp_crash"),
+            None,
+            WormProtectionLevel::Configured,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, 1);
+        assert!(!pending_record_path(&data_dir, backup_id).exists());
+        assert_eq!(
+            catalog
+                .lock()
+                .unwrap()
+                .list_backups(Some("erp_crash"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

@@ -103,12 +103,39 @@ pub fn naive_server_local_to_utc(naive: NaiveDateTime, utc_offset_minutes: i32) 
     naive.and_utc()
 }
 
+/// Converts a SQL Server backup `(BackupStartDate, BackupFinishDate)` naive local pair into UTC
+/// using offsets captured before and after `BACKUP` so DST transitions cannot shift the window
+/// by ±1h (#23). Handles spring-forward boundary overlap and guarantees `start_utc <= finish_utc`.
+#[must_use]
+pub fn convert_backup_window_to_utc(
+    start_local: NaiveDateTime,
+    finish_local: NaiveDateTime,
+    start_offset_minutes: i32,
+    finish_offset_minutes: i32,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let finish_utc = naive_server_local_to_utc(finish_local, finish_offset_minutes);
+    let mut start_utc = naive_server_local_to_utc(start_local, start_offset_minutes);
+    // If `start_offset` was sampled just before a spring-forward jump (`+60` -> `+120`) while
+    // SQL Server recorded `BackupStartDate` just after it, retry with `finish_offset`.
+    if start_utc > finish_utc && start_offset_minutes < finish_offset_minutes {
+        start_utc = naive_server_local_to_utc(start_local, finish_offset_minutes);
+    }
+    if start_utc > finish_utc {
+        start_utc = finish_utc;
+    }
+    (start_utc, finish_utc)
+}
+
 /// Escapes `%`, `_`, `[`, and `!` and appends the directory separator so a staging root prefix
 /// cannot falsely match sibling directories like `C:\staging_other` (`LIKE ... ESCAPE '!'`, #35, #103).
 #[must_use]
 pub fn build_sql_like_prefix_pattern(own_staging_root: &str) -> String {
+    let sep = if own_staging_root.contains('/') && !own_staging_root.contains('\\') {
+        '/'
+    } else {
+        '\\'
+    };
     let trimmed = own_staging_root.trim_end_matches(['\\', '/']);
-    let sep = if trimmed.starts_with('/') { '/' } else { '\\' };
     let mut escaped = String::with_capacity(trimmed.len() + 5);
     for ch in trimmed.chars() {
         if matches!(ch, '!' | '%' | '_' | '[') {
@@ -116,7 +143,7 @@ pub fn build_sql_like_prefix_pattern(own_staging_root: &str) -> String {
         }
         escaped.push(ch);
     }
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty() || own_staging_root.starts_with('/') {
         escaped.push(sep);
     }
     escaped.push('%');
@@ -200,6 +227,13 @@ pub struct CheckDbReport {
     pub summary: String,
 }
 
+/// Returns true when a `DBCC CHECKDB ... WITH TABLERESULTS` row represents real physical or
+/// logical corruption (shared single source of truth between streaming collection and evaluation, #36).
+#[must_use]
+pub fn is_checkdb_corruption_row(level: i32, repair_level: Option<&str>) -> bool {
+    level >= 11 || repair_level.is_some_and(|rep| !rep.trim().is_empty())
+}
+
 /// Evaluates structured `DBCC CHECKDB ... WITH TABLERESULTS` rows.
 /// Only rows with `level >= 11` or a non-empty `repair_level` indicate corruption; informational
 /// Level <= 10 messages (even with a non-zero SQL message number like 8989) do not cause false alarms (#122).
@@ -207,12 +241,7 @@ pub struct CheckDbReport {
 pub fn evaluate_checkdb_rows(database_name: &str, rows: Vec<CheckDbIssue>) -> CheckDbReport {
     let errors: Vec<CheckDbIssue> = rows
         .into_iter()
-        .filter(|r| {
-            r.level >= 11
-                || r.repair_level
-                    .as_deref()
-                    .is_some_and(|rep| !rep.trim().is_empty())
-        })
+        .filter(|r| is_checkdb_corruption_row(r.level, r.repair_level.as_deref()))
         .collect();
     if errors.is_empty() {
         CheckDbReport {
@@ -280,7 +309,11 @@ pub fn build_relocate_dest_path(
     let is_container_dir =
         lf.file_type.eq_ignore_ascii_case("S") || lf.file_type.eq_ignore_ascii_case("F");
     let dir = if is_log { log_dir } else { data_dir };
-    let sep = if dir.starts_with('/') { '/' } else { '\\' };
+    let sep = if dir.contains('/') && !dir.contains('\\') {
+        '/'
+    } else {
+        '\\'
+    };
     let clean_dir = dir.trim_end_matches(['\\', '/']);
     let stem = build_relocate_file_stem(target_db);
     if is_container_dir {

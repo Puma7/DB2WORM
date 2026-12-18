@@ -8,7 +8,10 @@ pub use forecast::{
     FORECAST_WINDOW_DAYS, StorageForecast, compute_storage_forecast,
     compute_storage_forecast_from_samples,
 };
-pub use retention::{DEFAULT_FRESH_FULL_MAX_HOURS, RetentionPlan, RetentionPolicy, plan_retention};
+pub use retention::{
+    DEFAULT_FRESH_FULL_MAX_HOURS, RetentionPlan, RetentionPolicy, catalog_identity_key,
+    plan_retention,
+};
 pub use store::{
     CatalogBackupRow, CatalogStore, CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE,
     LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES, RestoreTestRecord,
@@ -1369,6 +1372,108 @@ mod tests {
         assert!(
             store.list_restore_tests(10).unwrap().is_empty(),
             "restore_tests older than 365 days must be pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn flat_layout_reconstruct_pg_casing_and_engine_size_lookup_work() {
+        let dir = tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path()).unwrap();
+        let now = Utc::now();
+
+        // Flat layout: <root>/FULL/<archive> + .manifest.json (#36).
+        let flat_dir = dir.path().join("flat");
+        let full_tier = flat_dir.join("FULL");
+        std::fs::create_dir_all(&full_tier).unwrap();
+        let mut pg_upper = mk_manifest_at("AppDB", BackupKind::Full, now, 10 * GIB, false);
+        pg_upper.engine = DatabaseEngine::PostgreSql;
+        pg_upper.original_size_bytes = 20 * GIB;
+        let flat_arch = full_tier.join(&pg_upper.archive_file_name);
+        std::fs::write(&flat_arch, b"pg-dump-content").unwrap();
+        std::fs::write(
+            full_tier.join(pg_upper.manifest_file_name()),
+            pg_upper.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        // Also test a nested database literally named `FULL` under `<root>/FULL/FULL/` (#36).
+        let named_full_dir = full_tier.join("FULL");
+        std::fs::create_dir_all(&named_full_dir).unwrap();
+        let db_named_full = mk_manifest_at("FULL", BackupKind::Full, now, 8 * GIB, false);
+        std::fs::write(
+            named_full_dir.join(&db_named_full.archive_file_name),
+            b"mssql-full-db-content",
+        )
+        .unwrap();
+        std::fs::write(
+            named_full_dir.join(db_named_full.manifest_file_name()),
+            db_named_full.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        let store = CatalogStore::open_in_memory().unwrap();
+        let imported = store
+            .reconstruct_from_storage("local-flat", &backend, "flat")
+            .await
+            .unwrap();
+        assert_eq!(imported, 2);
+
+        // PostgreSQL preserves case in `database_summaries` and `plan_retention` (#36).
+        let mut pg_lower = mk_manifest_at("appdb", BackupKind::Full, now, 12 * GIB, false);
+        pg_lower.engine = DatabaseEngine::PostgreSql;
+        pg_lower.original_size_bytes = 24 * GIB;
+        store
+            .record_backup("local-flat", "flat/FULL/lower.dump", &pg_lower)
+            .unwrap();
+        let summaries = store.database_summaries().unwrap();
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().any(|s| s.database_name == "FULL"));
+        let ret = plan_retention(
+            &[pg_upper.clone(), pg_lower.clone()],
+            &RetentionPolicy::default(),
+            now,
+        );
+        assert!(!ret.aborted_no_fresh_full);
+        assert_eq!(ret.deletable.len(), 0);
+        assert_eq!(
+            store
+                .latest_full_original_size_for_engine(
+                    "appdb",
+                    None,
+                    Some(DatabaseEngine::PostgreSql)
+                )
+                .unwrap(),
+            Some(24 * GIB)
+        );
+        assert_eq!(
+            store
+                .latest_full_original_size_for_engine("AppDB", None, Some(DatabaseEngine::MsSql))
+                .unwrap(),
+            None
+        );
+
+        // Exact `source_id` match on `LOWER(database_name)` beats an earlier untagged legacy row (#36).
+        let mut legacy_exact = mk_manifest_at("Sales", BackupKind::Full, now, GIB, false);
+        legacy_exact.source_id = None;
+        legacy_exact.original_size_bytes = 2 * GIB;
+        let mut tagged_lower = mk_manifest_at("sales", BackupKind::Full, now, 5 * GIB, false);
+        tagged_lower.source_id = Some("mssql:srv1:1433:-:sales".to_string());
+        tagged_lower.original_size_bytes = 10 * GIB;
+        store
+            .record_backup("t", "Sales/FULL/legacy.7z", &legacy_exact)
+            .unwrap();
+        store
+            .record_backup("t", "sales/FULL/tagged.7z", &tagged_lower)
+            .unwrap();
+        assert_eq!(
+            store
+                .latest_full_original_size_for_engine(
+                    "Sales",
+                    Some("mssql:srv1:1433:-:sales"),
+                    Some(DatabaseEngine::MsSql),
+                )
+                .unwrap(),
+            Some(10 * GIB)
         );
     }
 
