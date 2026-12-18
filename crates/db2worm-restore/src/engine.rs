@@ -890,7 +890,29 @@ pub fn generate_postgres_restore_powershell_script(
     dump_path: &str,
     globals_path: Option<&str>,
 ) -> Result<String, RestoreError> {
-    validate_pg_target_db(target_db_name, allow_overwrite, false)?;
+    generate_postgres_restore_powershell_script_with_options(
+        target_db_name,
+        allow_overwrite,
+        false,
+        dump_path,
+        globals_path,
+    )
+}
+
+/// Extended PowerShell PostgreSQL restore script generator allowing non-`_RestoreTest` renamed targets
+/// (such as `<db>_Recovered`) without emitting `dropdb.exe` when `allow_overwrite = false`.
+pub fn generate_postgres_restore_powershell_script_with_options(
+    target_db_name: &str,
+    allow_overwrite: bool,
+    skip_restore_test_suffix_guard: bool,
+    dump_path: &str,
+    globals_path: Option<&str>,
+) -> Result<String, RestoreError> {
+    validate_pg_target_db(
+        target_db_name,
+        allow_overwrite,
+        skip_restore_test_suffix_guard,
+    )?;
     let q_db = ps_quote_safe(target_db_name)?;
     let q_dump = ps_quote_safe(dump_path)?;
 

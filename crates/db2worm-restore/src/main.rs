@@ -11,10 +11,10 @@ use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError,
     build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
     estimate_required_extract_bytes, generate_mssql_restore_script_with_options,
-    generate_postgres_restore_powershell_script, generate_postgres_restore_script,
-    is_raw_unarchived_manifest, reconstruct_all_timelines_with_diagnostics,
-    select_latest_postgres_manifest, stage_and_decrypt_chain_with_options,
-    stage_and_decrypt_postgres_dump_with_options,
+    generate_postgres_restore_powershell_script_with_options,
+    generate_postgres_restore_script_with_options, is_raw_unarchived_manifest,
+    reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
+    stage_and_decrypt_chain_with_options, stage_and_decrypt_postgres_dump_with_options,
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
@@ -268,6 +268,14 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
 
             let pw = load_secret(archive_password_file.as_ref(), "DB2WORM_7Z_PASSWORD")?;
             let dest_db = target_db.unwrap_or_else(|| format!("{}_RestoreTest", tl.database_name));
+            let is_system_dest = matches!(
+                dest_db.to_ascii_lowercase().as_str(),
+                "master" | "model" | "msdb" | "tempdb" | "postgres" | "template0" | "template1"
+            );
+            // Allow renamed non-system targets (such as `<db>_Recovered`) without requiring
+            // destructive `--allow-overwrite`, while still blocking unrenamed overwrites and system DBs.
+            let renamed_safe_target =
+                !dest_db.eq_ignore_ascii_case(&tl.database_name) && !is_system_dest;
 
             if tl.engine == DatabaseEngine::PostgreSql {
                 let manifest = select_latest_postgres_manifest(&tl.manifests, stop_utc)?;
@@ -289,15 +297,17 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     &output_dir,
                 )
                 .await?;
-                let sh_script = generate_postgres_restore_script(
+                let sh_script = generate_postgres_restore_script_with_options(
                     &dest_db,
                     allow_overwrite,
+                    renamed_safe_target,
                     &dump_path,
                     globals_path.as_deref(),
                 )?;
-                let ps_script = generate_postgres_restore_powershell_script(
+                let ps_script = generate_postgres_restore_powershell_script_with_options(
                     &dest_db,
                     allow_overwrite,
+                    renamed_safe_target,
                     &dump_path,
                     globals_path.as_deref(),
                 )?;
@@ -391,7 +401,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         relocate_data_dir: relocate_data_dir.as_deref(),
                         recovery_clause: MsSqlRecoveryClause::Recovery,
                         use_checksum,
-                        ..Default::default()
+                        skip_restore_test_suffix_guard: renamed_safe_target,
                     },
                 )?;
                 let script_path = output_dir.join("restore.sql");
@@ -413,7 +423,8 @@ mod tests {
         MsSqlLogicalFile, MsSqlLsnMetadata, PgGlobalsStatus, WormProtectionLevel,
     };
     use db2worm_restore::{
-        generate_mssql_restore_script, reconstruct_all_timelines, stage_and_decrypt_chain,
+        generate_mssql_restore_script, generate_postgres_restore_powershell_script,
+        generate_postgres_restore_script, reconstruct_all_timelines, stage_and_decrypt_chain,
         stage_and_decrypt_postgres_dump,
     };
     use db2worm_storage::{LocalStorageBackend, upload_backup_atomic};
@@ -596,6 +607,17 @@ mod tests {
         assert!(ps.contains("pg_restore.exe --file NUL --"));
         assert!(ps.contains("createdb.exe -- 'shopdb_RestoreTest'"));
         assert!(ps.contains("pg_restore.exe --exit-on-error"));
+
+        let ps_rec = generate_postgres_restore_powershell_script_with_options(
+            "shopdb_Recovered",
+            false,
+            true,
+            r"C:\Restore\shop.dump",
+            None,
+        )
+        .unwrap();
+        assert!(ps_rec.contains("createdb.exe -- 'shopdb_Recovered'"));
+        assert!(!ps_rec.contains("dropdb.exe"));
     }
 
     #[tokio::test]

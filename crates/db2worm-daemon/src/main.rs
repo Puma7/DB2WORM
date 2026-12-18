@@ -4095,7 +4095,7 @@ mod tests {
                 backup_finish_utc: Some(log_finish),
                 server_utc_offset_minutes: Some(120), // DST transition (+120 vs FULL's +60)!
                 logical_files: Vec::new(),
-                has_backup_checksums: Some(true),
+                has_backup_checksums: Some(false), // mixed checksum chain (FULL=true, LOG=false) -> script must omit CHECKSUM!
             }),
             pg_globals_status: None,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -4204,6 +4204,10 @@ mod tests {
         assert_eq!(plan_res["steps"].as_array().unwrap().len(), 2);
         let mssql_script = plan_res["restore_script"].as_str().unwrap_or("");
         assert!(mssql_script.contains("RESTORE DATABASE [SalesDb_Recovered]"));
+        assert!(
+            !mssql_script.contains("CHECKSUM"),
+            "mixed-checksum chain (FULL=true, LOG=false) must omit CHECKSUM in exported script:\n{mssql_script}"
+        );
         assert!(
             mssql_script.contains("STOPAT = '2026-03-29T03:15:00'"),
             "expected DST +120 offset from final LOG, got:\n{mssql_script}"

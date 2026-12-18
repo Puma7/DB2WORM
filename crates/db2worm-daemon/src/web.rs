@@ -10282,6 +10282,12 @@ async fn wizard_disaster_plan_handler(
         cli_quote(&target_db),
     );
 
+    let is_system_target = matches!(
+        target_db.to_ascii_lowercase().as_str(),
+        "master" | "model" | "msdb" | "tempdb" | "postgres" | "template0" | "template1"
+    );
+    let renamed_safe_target = !target_db.eq_ignore_ascii_case(&db_name) && !is_system_target;
+
     if is_pg {
         match select_latest_postgres_manifest(&manifests, target_utc) {
             Ok(m) => {
@@ -10294,7 +10300,7 @@ async fn wizard_disaster_plan_handler(
                 let script = match generate_postgres_restore_script_with_options(
                     &target_db,
                     allow_overwrite,
-                    !target_db.eq_ignore_ascii_case(&db_name),
+                    renamed_safe_target,
                     &m.original_file_name,
                     has_globals.then_some(globals.as_str()),
                 ) {
@@ -10390,6 +10396,21 @@ async fn wizard_disaster_plan_handler(
                     .last()
                     .and_then(|s| s.server_utc_offset_minutes)
                     .or(first.server_utc_offset_minutes);
+                // Merge unique logical files across steps and require checksum support across ALL steps
+                // (matching `db2worm-restore` so a checksum-less DIFF/LOG never fails with Msg 3187).
+                let mut logical_files = Vec::new();
+                let mut seen_logical = std::collections::HashSet::new();
+                for step in &plan.steps {
+                    for lf in &step.logical_files {
+                        if seen_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+                            logical_files.push(lf.clone());
+                        }
+                    }
+                }
+                let use_checksum = plan
+                    .steps
+                    .iter()
+                    .all(|s| s.has_backup_checksums.unwrap_or(true));
                 let script = match generate_mssql_restore_script_with_options(
                     &target_db,
                     &script_steps,
@@ -10397,9 +10418,9 @@ async fn wizard_disaster_plan_handler(
                         allow_overwrite,
                         stop_at_utc: target_utc,
                         server_utc_offset_minutes: stopat_tz_offset,
-                        logical_files: &first.logical_files,
-                        use_checksum: first.has_backup_checksums.unwrap_or(true),
-                        skip_restore_test_suffix_guard: !target_db.eq_ignore_ascii_case(&db_name),
+                        logical_files: &logical_files,
+                        use_checksum,
+                        skip_restore_test_suffix_guard: renamed_safe_target,
                         ..Default::default()
                     },
                 ) {
