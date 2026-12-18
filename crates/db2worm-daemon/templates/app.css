@@ -10,6 +10,8 @@
   --border-strong: #cbd5e1;
   --accent: #1d4ed8;
   --accent-hover: #1e40af;
+  --btn-bg: #1d4ed8;
+  --btn-bg-hover: #1e40af;
   --accent-soft: #eff6ff;
   --accent-border: #bfdbfe;
   --ok: #15803d;
@@ -43,6 +45,8 @@ html[data-theme="dark"],
   --border-strong: #364760;
   --accent: #3b82f6;
   --accent-hover: #60a5fa;
+  --btn-bg: #2563eb;
+  --btn-bg-hover: #1d4ed8;
   --accent-soft: rgba(59, 130, 246, 0.14);
   --accent-border: rgba(59, 130, 246, 0.35);
   --ok: #4ade80;
@@ -405,7 +409,7 @@ input[type="checkbox"] {
   padding: 8px 15px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
-  background: var(--accent);
+  background: var(--btn-bg);
   color: #ffffff;
   cursor: pointer;
   text-decoration: none;
@@ -413,7 +417,7 @@ input[type="checkbox"] {
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
   white-space: nowrap;
 }
-.btn:hover, button:hover { background: var(--accent-hover); }
+.btn:hover, button:hover { background: var(--btn-bg-hover); }
 .btn:active, button:active { transform: translateY(1px); }
 .btn:disabled, button:disabled { opacity: 0.6; cursor: not-allowed; }
 .btn-secondary {
@@ -665,6 +669,14 @@ pre code { background: transparent; border: none; padding: 0; }
   border-color: var(--accent);
   color: var(--accent);
 }
+.type-tab:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.type-tab.active:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 
 /* Collapsible Details Cards */
 details.card-details {
@@ -721,8 +733,8 @@ details.card-details[open] summary::after { transform: rotate(90deg); }
 }
 .tl-node:hover { border-color: var(--accent); transform: translateY(-1px); }
 .tl-node.selected {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--btn-bg);
+  border-color: var(--btn-bg);
   color: #ffffff;
 }
 .tl-dot {
@@ -977,6 +989,18 @@ details.card-details[open] summary::after { transform: rotate(90deg); }
   background: var(--accent-soft);
   color: var(--accent);
 }
+.wiz-step-chip:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.wiz-step-chip.active:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.wiz-step-chip.done:hover {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
 .wiz-step-chip.done {
   border-color: var(--ok-border);
   background: var(--ok-bg);
@@ -1090,11 +1114,26 @@ button.wiz-choice-card.selected,
   color: var(--text);
   cursor: pointer;
   text-align: left;
+  flex-direction: column;
+  align-items: flex-start;
+  white-space: normal;
   flex-shrink: 0;
 }
-.wiz-timeline-node.selected {
+.wiz-timeline-node:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.wiz-timeline-node.selected,
+.wiz-timeline-node.selected:hover {
   border-color: var(--accent);
   background: var(--accent-soft);
+  color: var(--text);
+}
+@media (max-width: 680px) {
+  .wiz-hub-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .wiz-footer {
   display: flex;

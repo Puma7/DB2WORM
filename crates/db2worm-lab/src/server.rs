@@ -681,13 +681,13 @@ fn render_lab_panel_html(
 ) -> String {
     let is_de = locale == Locale::De;
     let is_dark = theme == Theme::Dark;
-    let (bg, card, text, muted, border, accent) = if is_dark {
+    let (bg, card, text, muted, border, accent, btn_bg) = if is_dark {
         (
-            "#0f172a", "#1e293b", "#f1f5f9", "#94a3b8", "#334155", "#38bdf8",
+            "#0f172a", "#1e293b", "#f1f5f9", "#94a3b8", "#334155", "#38bdf8", "#1d4ed8",
         )
     } else {
         (
-            "#f8fafc", "#ffffff", "#0f172a", "#475569", "#e2e8f0", "#0284c7",
+            "#f8fafc", "#ffffff", "#0f172a", "#475569", "#e2e8f0", "#0284c7", "#0369a1",
         )
     };
     let ui_base = html_escape(&snap.ui_base_url);
@@ -782,20 +782,21 @@ fn render_lab_panel_html(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DB2WORM Lab — Interactive Dev &amp; QA Harness</title>
 <style>
-:root{{--bg:{bg};--card:{card};--text:{text};--muted:{muted};--border:{border};--accent:{accent};}}
+:root{{--bg:{bg};--card:{card};--text:{text};--muted:{muted};--border:{border};--accent:{accent};--btn-bg:{btn_bg};}}
 *{{box-sizing:border-box;}}
 body{{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45;}}
 header{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:16px 24px;border-bottom:1px solid var(--border);background:var(--card);}}
 main{{max-width:1280px;margin:0 auto;padding:20px 24px 48px;display:grid;gap:20px;}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px;}}
 .two-col{{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px;}}
+@media (max-width:680px){{.grid,.two-col{{grid-template-columns:1fr;}}}}
 .card{{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;}}
 .card.active{{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 25%,transparent);}}
 .row{{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;}}
 .nav-links{{display:flex;flex-wrap:wrap;gap:8px;}}
-.btn,a.btn-link{{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:7px;border:1px solid var(--border);background:var(--accent);color:#fff;font-weight:600;font-size:13px;text-decoration:none;cursor:pointer;}}
+.btn,a.btn-link{{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:7px;border:1px solid var(--border);background:var(--btn-bg);color:#fff;font-weight:600;font-size:13px;text-decoration:none;cursor:pointer;}}
 .btn.sec,a.btn-link.sec{{background:transparent;color:var(--text);}}
-.btn.warn{{background:#d97706;}}
+.btn.warn{{background:#b45309;}}
 .btn.danger{{background:#dc2626;}}
 .pill{{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent);}}
 .pill.ok{{background:#05966922;color:#059669;}}
