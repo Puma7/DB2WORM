@@ -669,7 +669,7 @@ impl LabSandbox {
                     Some("HOTSPARE".to_string()),
                     Some("MSSQL$HOTSPARE".to_string()),
                     Some("SQL Server 2022 (16.0.4125.3)".to_string()),
-                    "sql_browser+windows_service",
+                    "sql_browser+windows_service+pid_verified",
                     true,
                 ),
                 make_detected(
@@ -678,7 +678,7 @@ impl LabSandbox {
                     None,
                     Some("postgresql-x64-17".to_string()),
                     Some("PostgreSQL 17".to_string()),
-                    "tcp_probe+windows_service",
+                    "tcp_probe+windows_service+pid_verified",
                     false,
                 ),
             ],
@@ -689,7 +689,7 @@ impl LabSandbox {
                     None,
                     Some("MSSQLSERVER".to_string()),
                     Some("SQL Server 2025 (17.0.1000.1)".to_string()),
-                    "sql_browser+windows_service",
+                    "sql_browser+windows_service+pid_verified",
                     true,
                 ),
                 make_detected(
@@ -698,7 +698,7 @@ impl LabSandbox {
                     None,
                     Some("postgresql@17-main.service".to_string()),
                     Some("PostgreSQL 17".to_string()),
-                    "tcp_probe+systemd_service",
+                    "tcp_probe+systemd_service+pid_verified",
                     false,
                 ),
             ],
@@ -709,7 +709,7 @@ impl LabSandbox {
                     Some("WAWI".to_string()),
                     Some("MSSQL$WAWI".to_string()),
                     Some("SQL Server 2022 (16.0.4125.3)".to_string()),
-                    "sql_browser+windows_service",
+                    "sql_browser+windows_service+pid_verified",
                     true,
                 ),
                 make_detected(
@@ -718,7 +718,7 @@ impl LabSandbox {
                     None,
                     Some("postgresql-x64-17".to_string()),
                     Some("PostgreSQL 17".to_string()),
-                    "tcp_probe+windows_service",
+                    "tcp_probe+windows_service+pid_verified",
                     false,
                 ),
                 make_detected(

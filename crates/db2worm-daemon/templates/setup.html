@@ -1662,7 +1662,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         : verified
           ? (IS_DE ? 'OS-Dienst · Unterstützt' : 'OS Service · Supported')
           : supported
-            ? (IS_DE ? 'Nur Port · Ungeprüft' : 'Port Only · Unverified')
+            ? (srv.port
+                ? (IS_DE ? 'Nur Port · Ungeprüft' : 'Port Only · Unverified')
+                : (IS_DE ? 'Dienst · Port ungeprüft' : 'Service · Unverified Port'))
             : (IS_DE ? 'Erkannt · Noch nicht unterstützt' : 'Detected · Not yet supported');
       top.appendChild(title);
       top.appendChild(badge);

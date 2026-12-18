@@ -5095,7 +5095,7 @@ mod tests {
                 Some("WAWI".to_string()),
                 Some("MSSQL$WAWI".to_string()),
                 Some("SQL Server 2022 (16.0.4125.3)".to_string()),
-                "sql_browser+windows_service",
+                "sql_browser+windows_service+pid_verified",
                 true,
             ),
             db2worm_daemon::make_detected(
