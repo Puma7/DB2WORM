@@ -992,7 +992,8 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
                 .map_err(PipelineError::Producer)?;
         }
 
-        let use_checksum = script_sql.contains("CHECKSUM");
+        let use_checksum =
+            script_sql.contains(", CHECKSUM") || script_sql.contains("WITH CHECKSUM");
         let inner = async {
             for (idx, (kind, local_path)) in steps.iter().enumerate() {
                 let is_first = idx == 0;

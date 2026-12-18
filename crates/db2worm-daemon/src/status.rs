@@ -96,7 +96,11 @@ where
     let standby_synced_count = sb_state
         .entries
         .values()
-        .filter(|e| e.last_sync_utc.is_some() && e.last_error.is_none())
+        .filter(|e| {
+            e.last_sync_utc.is_some()
+                && e.last_error.is_none()
+                && e.last_checkdb_passed != Some(false)
+        })
         .count();
     let standby_error_count = sb_state
         .entries
@@ -119,7 +123,15 @@ where
     let admin_auth_source = match resolve_admin_token_with(&cfg.data_dir, env_lookup) {
         Ok(Some((_, SecretSource::Env))) => "env",
         Ok(Some((_, SecretSource::Vault))) => "vault",
-        Ok(_) => "none",
+        Ok(_) => {
+            if bind_policy_error.is_none() && !is_loopback_bind(&cfg.bind_addr) {
+                bind_policy_error = Some(format!(
+                    "Non-loopback bind_addr '{}' requires an admin token (`db2wormd auth set` or DB2WORM_ADMIN_TOKEN)",
+                    cfg.bind_addr
+                ));
+            }
+            "none"
+        }
         Err(err) => {
             if bind_policy_error.is_none() {
                 bind_policy_error = Some(format!(
@@ -232,7 +244,7 @@ where
         storage_quota_bytes,
         storage_usage_percent,
         active_backup_count: active_backup_count as u64,
-        configured_connections: cfg.connections.len(),
+        configured_connections: cfg.connections.iter().filter(|c| c.enabled).count(),
         configured_jobs: cfg.jobs.iter().filter(|j| j.enabled).count(),
         enabled_standby_tasks: cfg.restore_tasks.iter().filter(|t| t.enabled).count(),
         pending_uploads,
@@ -649,6 +661,37 @@ mod tests {
             tm_rep.next_runs
         );
 
+        // Verify failed CHECKDB does not double-count into standby_synced_count (#39).
+        let mut sb = StandbyStateStore::default();
+        sb.upsert(StandbyDbState {
+            task_id: "t-chk".to_string(),
+            source_key: "erp".to_string(),
+            source_database: "erp".to_string(),
+            target_database: "erp_standby".to_string(),
+            engine: DatabaseEngine::MsSql,
+            applied_full_guid: None,
+            applied_recovery_fork_id: None,
+            applied_last_lsn: None,
+            applied_backup_id: None,
+            covered_until_utc: None,
+            last_sync_utc: Some(now),
+            last_checkdb_utc: Some(now),
+            last_checkdb_passed: Some(false),
+            last_checkdb_summary: None,
+            verified_full_guid: None,
+            last_applied_steps: 1,
+            last_error: None,
+            promoted_at_utc: None,
+            last_attempted_checkdb_full_guid: None,
+            last_attempted_checkdb_utc: None,
+            applied_restore_mode: None,
+        });
+        sb.save(&test_mode_cfg.data_dir).unwrap();
+        let sb_rep =
+            collect_daemon_status_with_env(&test_mode_cfg, sun_02, Locale::En, |_| None).unwrap();
+        assert_eq!(sb_rep.standby_synced_count, 0);
+        assert_eq!(sb_rep.standby_error_count, 1);
+
         // Corrupt vault surfaces vault_error + blocked bind policy in status output.
         std::fs::create_dir_all(&test_mode_cfg.data_dir).unwrap();
         std::fs::write(test_mode_cfg.data_dir.join("secrets.enc.json"), "{corrupt").unwrap();
@@ -667,7 +710,17 @@ mod tests {
         bad_cfg.storage.s3_endpoint = None;
         bad_cfg.storage.smb_unc = Some(r"\\100.64.0.10\backup".to_string());
         bad_cfg.storage.quota_gb = 0;
-        let ts_rep = collect_daemon_status(&bad_cfg, now, Locale::De).unwrap();
+        let ts_rep_no_auth =
+            collect_daemon_status_with_env(&bad_cfg, now, Locale::De, |_| None).unwrap();
+        assert_eq!(ts_rep_no_auth.bind_scope, "tailscale");
+        assert!(
+            !ts_rep_no_auth.bind_policy_ok,
+            "non-loopback Tailscale bind without admin token must fail bind_policy_ok (#39)"
+        );
+        let ts_rep = collect_daemon_status_with_env(&bad_cfg, now, Locale::De, |k| {
+            (k == "DB2WORM_ADMIN_TOKEN").then(|| "test-admin-token-1234567890".to_string())
+        })
+        .unwrap();
         assert_eq!(ts_rep.bind_scope, "tailscale");
         assert!(ts_rep.bind_policy_ok);
         assert!(ts_rep.storage_target.starts_with("smb:"));

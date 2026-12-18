@@ -314,7 +314,8 @@ fn run_auth_status_cmd(cfg_path: PathBuf, json: bool) -> Result<(), Box<dyn std:
     };
     let active = source != "none";
     let bind_policy_ok =
-        db2worm_daemon::validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile).is_ok();
+        db2worm_daemon::validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile).is_ok()
+            && (db2worm_daemon::is_loopback_bind(&cfg.bind_addr) || active);
     if json {
         println!(
             "{}",
