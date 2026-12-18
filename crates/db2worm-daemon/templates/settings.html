@@ -490,7 +490,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="field">
         <label class="field-label" for="subdir">
           {% if is_de %}Backup-Unterordner{% else %}Backup Subdirectory{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Relativer Ordnername innerhalb der Freigabe/des Buckets (z. B. DB2WORM). Trennt DB2WORM sauber von anderen Tools.{% else %}Relative folder inside the share or bucket (e.g. DB2WORM) to keep DB2WORM archives cleanly isolated.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Relativer Ordnername innerhalb der Freigabe/des Buckets (z. B. DB2WORM). Leer lassen für das Freigabe-Wurzelverzeichnis. Trennt DB2WORM sauber von anderen Tools.{% else %}Relative folder inside the share or bucket (e.g. DB2WORM). Leave blank for the share root. Keeps DB2WORM archives cleanly isolated.{% endif %}">?</span>
         </label>
         <input id="subdir" type="text" name="subdir" value="{{ cfg_subdir }}" placeholder="DB2WORM" />
       </div>
@@ -534,7 +534,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field">
           <label class="field-label" for="smb_unc">
             SMB UNC Share
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Netzwerkpfad der Freigabe im Format \\IP-oder-Host\Freigabe (z. B. \\100.64.0.10\sqlbackup).{% else %}UNC path to your SMB3 share in format \\host-or-ip\share (e.g. \\100.64.0.10\sqlbackup).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Netzwerkpfad der Freigabe nur im Format \\IP-oder-Host\Freigabe (z. B. \\100.64.0.10\sqlbackup). Unterordner gehören in Backup-Unterordner.{% else %}UNC path to your SMB3 share in format \\host-or-ip\share only (e.g. \\100.64.0.10\sqlbackup). Put subfolders in Backup Subdirectory.{% endif %}">?</span>
           </label>
           <input id="smb_unc" type="text" name="smb_unc" value="{{ cfg_smb_unc }}" placeholder="\\100.64.0.10\sqlbackup" autocorrect="off" autocapitalize="none" spellcheck="false" oninput="autoSyncTailscaleIpFromStorage()" />
         </div>
