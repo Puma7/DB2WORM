@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-archiver"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "db2worm-core",
  "tempfile",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-catalog"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-core"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "hex",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-daemon"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "askama",
  "async-trait",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-db-mssql"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-db-postgres"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-lab"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "axum",
  "chrono",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-notify"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-restore"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "clap",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-storage"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-tailscale"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-watch"
-version = "1.0.0-rc.7"
+version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "clap",

@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.9] - 2026-12-18
+
+### Documentation, Packaging & Release Readiness
+- **Systemd Unit Name & Headless Linux Install Parity (`README.md`, `README.de.md`, `SECURITY.md`, `packaging/linux/install.sh`):** Fixed `systemctl restart db2worm` unit name in EN/DE READMEs & `SECURITY.md` to match `install.sh` (`db2worm.service`), expanded `install.sh` post-install summary with ready-to-run `status`/`doctor`/`auth set`/SSH-tunnel commands, documented PID-verified local DB auto-discovery, brute-force `CRITICAL` alerts, `doctor` `web_ui_bind_guard`, and zero-copy `Arc<DaemonConfig>`, updated `docs/MASTERPLAN.md` through Phase 8 (`1.0.0-rc.9`), and aligned workspace version to `1.0.0-rc.9`.
+
 ### Security, Alerting & Zero-Copy Hardening
 - **Closed CodeQL High Alert (`js/xss-through-dom`) in embedded Web UI (`app.js`):** Replaced raw DOM `href` URL rewriting with a strict allowlist-backed same-origin relative path builder (`buildSafeRelativeUrl`) so language/theme toggles and form actions never reflect arbitrary DOM URLs or schemes.
 - **Brute-Force Login Alerting (`web.rs`):** Repeated failed Web UI `/login` or API Bearer token attempts now dispatch a throttled (1 per 5-minute window) `CRITICAL` security alert via configured Webhook / Telegram / SMTP channels and log an `auth.brute_force_alert` audit event without leaking tokens.
