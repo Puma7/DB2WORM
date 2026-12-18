@@ -538,19 +538,57 @@ pub fn parse_ss_listening_pids(stdout: &str) -> BTreeMap<u32, Vec<u16>> {
         let Some(port) = parse_loopback_or_wildcard_port(cols[3]) else {
             continue;
         };
-        let mut rest = line;
-        while let Some(pos) = rest.find("pid=") {
-            let after = &rest[pos + 4..];
-            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-            if let Ok(pid) = digits.parse::<u32>()
-                && pid > 0
-            {
-                let entry = map.entry(pid).or_default();
-                if !entry.contains(&port) {
-                    entry.push(port);
+        let Some(users_idx) = line.find("users:(") else {
+            continue;
+        };
+        let bytes = &line.as_bytes()[users_idx + 7..];
+        let mut i = 0usize;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = true;
+                i += 1;
+                continue;
+            }
+            // Match `pid=<digits>` strictly outside quoted process names (`comm`) and preceded by
+            // a field delimiter so a rogue executable named `pid=1842` can never spoof a PID (#16).
+            if bytes[i..].starts_with(b"pid=") {
+                let prev_ok = i == 0 || matches!(bytes[i - 1], b',' | b'(' | b' ' | b'\t');
+                if prev_ok {
+                    let mut j = i + 4;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let next_ok =
+                        j > i + 4 && (j == bytes.len() || matches!(bytes[j], b',' | b')' | b' '));
+                    if next_ok
+                        && let Ok(digits) = std::str::from_utf8(&bytes[i + 4..j])
+                        && let Ok(pid) = digits.parse::<u32>()
+                        && pid > 0
+                    {
+                        let entry = map.entry(pid).or_default();
+                        if !entry.contains(&port) {
+                            entry.push(port);
+                        }
+                    }
+                    i = j;
+                    continue;
                 }
             }
-            rest = after;
+            i += 1;
         }
     }
     for ports in map.values_mut() {
@@ -1589,5 +1627,20 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"rogue\",pid=9999,fd=3))
         // Full local discovery completes quickly without panicking on any host.
         let report = discover_local_db_servers().await;
         assert!(!report.host_os.is_empty());
+    }
+
+    #[test]
+    fn parse_ss_listening_pids_ignores_spoofed_comm_strings() {
+        let ss_output = "\
+LISTEN 0 128 127.0.0.1:1025 0.0.0.0:* users:((\"pid=1842\",pid=9999,fd=3))
+LISTEN 0 128 127.0.0.1:1026 0.0.0.0:* users:((\"a,pid=1842,fd=1\",pid=8888,fd=3))
+LISTEN 0 128 127.0.0.1:1027 0.0.0.0:* users:((\"a\\\",pid=1842,fd=1\",pid=7777,fd=3))
+LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
+";
+        let map = parse_ss_listening_pids(ss_output);
+        assert_eq!(map.get(&1842).map(Vec::as_slice), Some(&[5432][..]));
+        assert_eq!(map.get(&9999).map(Vec::as_slice), Some(&[1025][..]));
+        assert_eq!(map.get(&8888).map(Vec::as_slice), Some(&[1026][..]));
+        assert_eq!(map.get(&7777).map(Vec::as_slice), Some(&[1027][..]));
     }
 }
