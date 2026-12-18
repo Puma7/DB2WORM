@@ -77,6 +77,7 @@ pub struct RestoreTestRecord {
 /// Never a Single Point of Failure: `reconstruct_from_storage` rebuilds all backup records from NAS manifests.
 pub struct CatalogStore {
     conn: Connection,
+    worm_revision: std::sync::atomic::AtomicU64,
 }
 
 impl CatalogStore {
@@ -90,14 +91,20 @@ impl CatalogStore {
             })?;
         }
         let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            worm_revision: std::sync::atomic::AtomicU64::new(0),
+        };
         store.configure_and_migrate()?;
         Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, CatalogError> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            worm_revision: std::sync::atomic::AtomicU64::new(0),
+        };
         store.configure_and_migrate()?;
         Ok(store)
     }
@@ -404,31 +411,21 @@ impl CatalogStore {
         Ok(out)
     }
 
-    /// Fast covering-index stamp `(active_count, max_created_epoch, total_active_bytes)` for
-    /// invalidating cached `database_summaries()` without touching `manifest_json` pages.
-    /// Includes a deterministic sum of `verified_worm_level` ranks so WORM probe upgrades
-    /// invalidate `summaries_cache` immediately (#40).
+    /// Fast covering-index stamp `(active_count, max_created_epoch, total_active_bytes, worm_rev)`
+    /// for invalidating cached `database_summaries()` without touching `manifest_json` pages.
+    /// Keeps `idx_backups_lifecycle_time_size` as a covering index while combining SQLite
+    /// `PRAGMA data_version` (cross-process writes) with the local `worm_revision` counter (#40).
     pub fn active_catalog_stamp_with_worm(&self) -> Result<(u64, i64, u64, u64), CatalogError> {
-        let (cnt, max_ep, bytes, worm_sum): (i64, i64, i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(MAX(created_at_epoch), 0),
-                    COALESCE(SUM(archive_size_bytes), 0),
-                    COALESCE(SUM(CASE verified_worm_level
-                        WHEN '\"verified\"' THEN 3
-                        WHEN '\"configured\"' THEN 2
-                        WHEN '\"snapshot_protected\"' THEN 1
-                        ELSE 0 END), 0)
-             FROM backups
-             WHERE lifecycle_state = 'active'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        Ok((
-            cnt.max(0).cast_unsigned(),
-            max_ep,
-            bytes.max(0).cast_unsigned(),
-            worm_sum.max(0).cast_unsigned(),
-        ))
+        let (cnt, max_ep, bytes) = self.active_catalog_stamp()?;
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        let local_rev = self
+            .worm_revision
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let combined_rev = (data_version.max(0).cast_unsigned() << 32) ^ (local_rev & 0xffff_ffff);
+        Ok((cnt, max_ep, bytes, combined_rev))
     }
 
     pub fn active_catalog_stamp(&self) -> Result<(u64, i64, u64), CatalogError> {
@@ -626,6 +623,10 @@ impl CatalogStore {
             "UPDATE backups SET verified_worm_level = ?1 WHERE backup_id = ?2 AND target_id = ?3",
             params![worm_json, backup_id.to_string(), target_id],
         )?;
+        if updated > 0 {
+            self.worm_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(updated)
     }
 
@@ -681,7 +682,7 @@ impl CatalogStore {
                  FROM (
                      SELECT target_id, rel_path, verified_worm_level, manifest_json, created_at_epoch,
                             ROW_NUMBER() OVER (
-                                PARTITION BY target_id, database_name, backup_kind
+                                PARTITION BY target_id, database_name, engine, COALESCE(json_extract(manifest_json, '$.source_id'), ''), backup_kind
                                 ORDER BY created_at_epoch DESC
                             ) AS rn
                      FROM backups
@@ -701,7 +702,7 @@ impl CatalogStore {
                  FROM (
                      SELECT target_id, rel_path, verified_worm_level, manifest_json, created_at_epoch,
                             ROW_NUMBER() OVER (
-                                PARTITION BY target_id, database_name, backup_kind
+                                PARTITION BY target_id, database_name, engine, COALESCE(json_extract(manifest_json, '$.source_id'), ''), backup_kind
                                 ORDER BY created_at_epoch DESC
                             ) AS rn
                      FROM backups

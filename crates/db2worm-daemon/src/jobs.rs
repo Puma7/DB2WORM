@@ -964,10 +964,9 @@ pub fn check_hotspare_source_collision(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| source_database.trim());
-    if effective_target.eq_ignore_ascii_case(source_database.trim())
-        || active_source_dbs
-            .iter()
-            .any(|src| src.eq_ignore_ascii_case(effective_target))
+    if active_source_dbs
+        .iter()
+        .any(|src| src.eq_ignore_ascii_case(effective_target))
     {
         return Some(format!(
             "Safety guard: Hotspare target database '{effective_target}' collides with an active backup source on the same database instance. Enter a distinct Target Database Name (e.g. '{}_Standby') that is not backed up by this instance.",
@@ -1944,6 +1943,20 @@ mod tests {
                 &[colliding_rt],
             )
             .is_err()
+        );
+        // Distinct source database restored under its own name on a server backing up only `erp` MUST pass.
+        let mut non_colliding_rt = rt.clone();
+        non_colliding_rt.enabled = true;
+        non_colliding_rt.source_database = "sales".to_string();
+        non_colliding_rt.target_database_name = None;
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&enabled_job),
+                &[non_colliding_rt],
+            )
+            .is_ok()
         );
         // PGPASSWORD is forbidden in database password_env (#20).
         assert!(validate_db_password_env_name("PGPASSWORD").is_err());

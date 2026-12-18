@@ -1403,11 +1403,42 @@ mod tests {
             .record_backup("nas-b", "other_db/FULL/o.7z", &other_target)
             .unwrap();
 
+        // Two servers sharing a DB name on the same target must retain separate quotas (#28).
+        let mut src_a = mk_manifest_at(
+            "shared_db",
+            BackupKind::Full,
+            now - Duration::days(10),
+            GIB,
+            false,
+        );
+        src_a.source_id = Some("mssql:srv-a:1433:-:shared_db".to_string());
+        store
+            .record_backup("nas-a", "shared_db/FULL/a.7z", &src_a)
+            .unwrap();
+        for i in 0..6 {
+            let mut src_b = mk_manifest_at(
+                "shared_db",
+                BackupKind::Full,
+                now - Duration::minutes(i),
+                GIB,
+                false,
+            );
+            src_b.source_id = Some("mssql:srv-b:1433:-:shared_db".to_string());
+            store
+                .record_backup("nas-a", &format!("shared_db/FULL/b_{i}.7z"), &src_b)
+                .unwrap();
+        }
+
         let scoped = store.list_recent_per_timeline(Some("nas-a"), 5).unwrap();
         assert_eq!(
             scoped.len(),
-            6,
-            "5 newest logs + 1 older daily FULL must both appear (#28)"
+            12,
+            "5 noisy logs + 1 older daily FULL + 1 srv-a + 5 srv-b must all appear (#28)"
+        );
+        assert!(
+            scoped
+                .iter()
+                .any(|r| r.manifest.source_id.as_deref() == Some("mssql:srv-a:1433:-:shared_db"))
         );
         assert!(
             scoped
@@ -1441,10 +1472,9 @@ mod tests {
             .update_worm_level(old_daily.backup_id, "nas-a", WormProtectionLevel::Verified)
             .unwrap();
         let s4 = store.active_catalog_stamp_with_worm().unwrap();
-        assert_eq!(s1.3, 84);
-        assert_eq!(s2.3, s1.3 - 1);
-        assert_eq!(s3.3, s1.3);
-        assert_eq!(s4.3, s1.3 + 1);
+        assert_ne!(s1.3, s2.3);
+        assert_ne!(s2.3, s3.3);
+        assert_ne!(s3.3, s4.3);
         assert_ne!(
             s1.3, s4.3,
             "WORM level upgrade must invalidate summaries_cache stamp (#40)"

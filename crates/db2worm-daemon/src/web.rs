@@ -1091,6 +1091,7 @@ pub struct UiParams {
     pub theme: Option<String>,
     pub q: Option<String>,
     pub db: Option<String>,
+    pub engine: Option<String>,
     pub stop_at: Option<String>,
     pub edit: Option<String>,
     pub new: Option<String>,
@@ -1651,6 +1652,7 @@ struct RestoreTemplate {
     btn_calculate: String,
     heading_chain: String,
     selected_db_url: String,
+    selected_engine: String,
     stop_at: String,
     has_custom_stop_at: bool,
     default_worm_subdir: String,
@@ -2372,23 +2374,45 @@ fn render_restore_page(
     }
 
     let mut selected_db = params.db.clone().unwrap_or_default().trim().to_string();
+    let requested_engine = params
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     // Auto-select the first database with real backups when visiting /restore without ?db=...
+    let mut selected_engine = requested_engine.map(str::to_string);
     if selected_db.is_empty() {
         if let Some(first_with_backups) = db_map.values().find(|d| d.backup_count > 0) {
             selected_db = first_with_backups.name.clone();
+            if selected_engine.is_none() {
+                selected_engine = Some(first_with_backups.engine.clone());
+            }
         } else if let Some(first_any) = db_map.values().next() {
             selected_db = first_any.name.clone();
+            if selected_engine.is_none() {
+                selected_engine = Some(first_any.engine.clone());
+            }
         }
     }
-    let selected_engine = db_map
-        .values()
-        .find(|d| d.name.eq_ignore_ascii_case(&selected_db))
-        .map(|d| d.engine.clone());
+    if selected_engine.is_none() {
+        // When `?db=` omits engine, prefer a colliding entry that actually has backups over an empty one.
+        selected_engine = db_map
+            .values()
+            .find(|d| d.name.eq_ignore_ascii_case(&selected_db) && d.backup_count > 0)
+            .or_else(|| {
+                db_map
+                    .values()
+                    .find(|d| d.name.eq_ignore_ascii_case(&selected_db))
+            })
+            .map(|d| d.engine.clone());
+    }
     let available_databases: Vec<RestoreDbOption> = db_map
         .into_values()
         .map(|mut opt| {
             opt.selected = opt.name.eq_ignore_ascii_case(&selected_db)
-                && selected_engine.as_deref().is_none_or(|e| e == opt.engine);
+                && selected_engine
+                    .as_deref()
+                    .is_none_or(|e| e.eq_ignore_ascii_case(&opt.engine));
             opt
         })
         .collect();
@@ -2416,7 +2440,7 @@ fn render_restore_page(
             })
             .unwrap_or_default();
         if let Some(ref eng) = selected_engine {
-            rows.retain(|r| format!("{:?}", r.manifest.engine) == *eng);
+            rows.retain(|r| format!("{:?}", r.manifest.engine).eq_ignore_ascii_case(eng));
         }
         has_backups = !rows.is_empty();
         is_postgres = rows
@@ -2630,6 +2654,7 @@ fn render_restore_page(
         btn_calculate: btn_calculate.to_string(),
         heading_chain: heading_chain.to_string(),
         selected_db_url: percent_encode_query_value(&selected_db),
+        selected_engine: selected_engine.unwrap_or_default(),
         stop_at,
         has_custom_stop_at,
         default_worm_subdir: cfg.storage.subdir.clone(),
@@ -9217,10 +9242,13 @@ async fn preview_restore_task_handler(
                 .catalog
                 .lock()
                 .map(|c| {
-                    c.list_recent_per_timeline(Some(&target_id_filter), 64)
+                    c.list_backups(None, usize::MAX)
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|r| rel_path_within_subdir(&r.rel_path, &subdir_filter))
+                        .filter(|r| {
+                            r.target_id.eq_ignore_ascii_case(&target_id_filter)
+                                && rel_path_within_subdir(&r.rel_path, &subdir_filter)
+                        })
                         .map(|r| r.manifest)
                         .collect()
                 })
