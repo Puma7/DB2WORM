@@ -97,6 +97,15 @@ fn load_secret(
     env_name: &str,
 ) -> Result<Option<SecretString>, Box<dyn std::error::Error>> {
     if let Some(path) = file_path {
+        const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_SECRET_FILE_BYTES {
+            return Err(format!(
+                "Secret file '{}' exceeds {MAX_SECRET_FILE_BYTES}-byte safety limit",
+                path.display()
+            )
+            .into());
+        }
         let raw = std::fs::read_to_string(path)?;
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() {
