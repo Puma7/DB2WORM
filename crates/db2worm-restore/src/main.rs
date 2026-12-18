@@ -436,7 +436,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         operation_id = %op_id,
                         stop_at = ?effective_stop,
                         offset_minutes = ?tz_offset,
-                        "Target STOPAT sits between backup steps spanning a DST fall-back transition; verify local STOPAT with --server-tz-offset"
+                        "Target STOPAT sits between backup steps spanning a DST transition; verify local STOPAT with --server-tz-offset"
                     );
                 }
                 let use_checksum = plan
@@ -462,7 +462,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 if dst_ambiguous {
                     script.insert_str(
                         0,
-                        "-- WARNING: target timestamp falls between backup steps spanning a DST fall-back change; verify local STOPAT or re-run with --server-tz-offset.\n",
+                        "-- WARNING: target timestamp falls between backup steps spanning a DST transition; verify local STOPAT or re-run with --server-tz-offset.\n",
                     );
                 }
                 let script_path = output_dir.join("restore.sql");
@@ -487,7 +487,7 @@ fn parse_engine_filter(raw: &str) -> Result<DatabaseEngine, Box<dyn std::error::
 }
 
 /// Selects the SQL Server UTC offset for `STOPAT` from the backup step bracketing `stop_at_utc`
-/// instead of blindly using `last_step`, flagging ambiguous transitions spanning a DST fall-back (#23).
+/// instead of blindly using `last_step`, flagging ambiguous transitions spanning any DST change (#23).
 fn select_stopat_offset_minutes(
     steps: &[db2worm_db_mssql::BackupHeaderInfo],
     stop_at_utc: Option<DateTime<Utc>>,
@@ -515,7 +515,7 @@ fn select_stopat_offset_minutes(
         if let (Some(b), Some(a)) = (before, after)
             && let (Some(b_off), Some(a_off)) =
                 (b.server_utc_offset_minutes, a.server_utc_offset_minutes)
-            && b_off > a_off
+            && b_off != a_off
         {
             return (Some(b_off), true);
         }
@@ -1457,6 +1457,37 @@ mod tests {
                 None
             ),
             (Some(120), true)
+        );
+        // Gap spanning spring-forward (+60 -> +120) must also flag DST ambiguity.
+        let spring_steps = vec![
+            db2worm_db_mssql::BackupHeaderInfo {
+                backup_start_utc: Utc.with_ymd_and_hms(2026, 3, 29, 0, 40, 0).unwrap(),
+                backup_finish_utc: Utc.with_ymd_and_hms(2026, 3, 29, 0, 50, 0).unwrap(),
+                server_utc_offset_minutes: Some(60),
+                ..steps[0].clone()
+            },
+            db2worm_db_mssql::BackupHeaderInfo {
+                backup_start_utc: Utc.with_ymd_and_hms(2026, 3, 29, 1, 20, 0).unwrap(),
+                backup_finish_utc: Utc.with_ymd_and_hms(2026, 3, 29, 1, 30, 0).unwrap(),
+                server_utc_offset_minutes: Some(120),
+                ..steps[1].clone()
+            },
+        ];
+        assert_eq!(
+            select_stopat_offset_minutes(
+                &spring_steps,
+                Some(Utc.with_ymd_and_hms(2026, 3, 29, 1, 10, 0).unwrap()),
+                None
+            ),
+            (Some(60), true)
+        );
+        assert_eq!(
+            select_stopat_offset_minutes(
+                &spring_steps,
+                Some(Utc.with_ymd_and_hms(2026, 3, 29, 1, 10, 0).unwrap()),
+                Some(120)
+            ),
+            (Some(120), false)
         );
         // No STOPAT falls back to last step.
         assert_eq!(

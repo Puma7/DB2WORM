@@ -532,9 +532,10 @@ fn parse_pg_major_version(version_line: &str) -> Option<u32> {
     None
 }
 
-/// Returns true ONLY for the exact PostgreSQL 13-17 `pg_verifybackup` failure mode where tar-format
-/// base backup archives (`base.tar`, `pg_wal.tar`, etc.) are reported as present on disk but absent
-/// from `backup_manifest`. PostgreSQL 18+ supports tar verification natively, so all errors fail (#22).
+/// Returns true ONLY for the real PostgreSQL 13-17 `pg_verifybackup` failure mode where tar-format
+/// base backup archives (`base.tar`, `pg_wal.tar`, etc.) are reported as present on disk but not in
+/// `backup_manifest`, alongside manifest entries residing inside those archives. PostgreSQL 18+
+/// supports tar verification natively, so all errors fail (#22).
 fn should_ignore_pg_verifybackup_tar_error(stderr: &str, pg_major: Option<u32>) -> bool {
     if pg_major.is_some_and(|v| v >= 18) {
         return false;
@@ -555,20 +556,27 @@ fn should_ignore_pg_verifybackup_tar_error(stderr: &str, pg_major: Option<u32>) 
     if error_lines.is_empty() {
         return false;
     }
-    error_lines.iter().all(|line| {
-        if !line.contains("is present on disk, but not in the manifest") {
-            return false;
-        }
+    let mut saw_tar_on_disk = false;
+    for line in &error_lines {
         if line.contains("checksum")
             || line.contains("could not open")
+            || line.contains("could not parse")
             || line.contains("size mismatch")
             || line.contains("corrupt")
             || line.contains("does not match")
             || line.contains("invalid")
+            || line.contains("permission denied")
+            || line.contains("unrecognized")
         {
             return false;
         }
-        line.contains(".tar\"")
+        let is_on_disk_not_in_manifest = line
+            .contains("is present on disk but not in the manifest")
+            || line.contains("is present on disk, but not in the manifest");
+        let is_in_manifest_not_on_disk = line
+            .contains("is present in the manifest but not on disk")
+            || line.contains("is present in the manifest, but not on disk");
+        let is_tar_entry = line.contains(".tar\"")
             || line.contains(".tar.gz\"")
             || line.contains(".tar.zst\"")
             || line.contains(".tar.lz4\"")
@@ -577,8 +585,16 @@ fn should_ignore_pg_verifybackup_tar_error(stderr: &str, pg_major: Option<u32>) 
             || line.contains(".tar.zst'")
             || line.contains(".tar.lz4'")
             || line.contains("base.tar")
-            || line.contains("pg_wal.tar")
-    })
+            || line.contains("pg_wal.tar");
+        if is_on_disk_not_in_manifest && is_tar_entry {
+            saw_tar_on_disk = true;
+        } else if is_in_manifest_not_on_disk {
+            // Expected for archived files inside `base.tar` when `base.tar` is also reported.
+        } else {
+            return false;
+        }
+    }
+    saw_tar_on_disk
 }
 
 fn is_missing_drop_force_syntax_error(err: &PgError) -> bool {
@@ -816,6 +832,24 @@ mod client_tests {
         assert!(should_ignore_pg_verifybackup_tar_error(
             pg16_tar_err,
             Some(16)
+        ));
+        // Real upstream PostgreSQL 17 output (no comma, plus manifest entries archived inside base.tar).
+        let pg17_real_err = "pg_verifybackup: error: \"base.tar\" is present on disk but not in the manifest\n\
+             pg_verifybackup: error: \"pg_wal.tar\" is present on disk but not in the manifest\n\
+             pg_verifybackup: error: \"global/pg_control\" is present in the manifest but not on disk\n\
+             pg_verifybackup: error: \"base/1/1259\" is present in the manifest but not on disk";
+        assert!(should_ignore_pg_verifybackup_tar_error(
+            pg17_real_err,
+            Some(17)
+        ));
+        assert!(!should_ignore_pg_verifybackup_tar_error(
+            pg17_real_err,
+            Some(18)
+        ));
+        // Missing manifest files WITHOUT any tar archive present must still fail loudly.
+        assert!(!should_ignore_pg_verifybackup_tar_error(
+            "pg_verifybackup: error: \"global/pg_control\" is present in the manifest but not on disk",
+            Some(17)
         ));
         assert!(should_ignore_pg_verifybackup_tar_error(pg16_tar_err, None));
         assert!(!should_ignore_pg_verifybackup_tar_error(

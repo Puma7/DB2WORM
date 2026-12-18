@@ -1023,10 +1023,10 @@ impl CatalogStore {
                 continue;
             }
             let db_rel = join_rel(&root, &db_entry.name);
-            // Support flat `<root>/FULL|DIFF|LOG` layout as well as `<root>/<db>/FULL|DIFF|LOG` (#36).
+            // Inspect both flat `<root>/FULL|DIFF|LOG` and nested `<root>/<db>/FULL|DIFF|LOG`
+            // layouts so databases literally named `FULL`, `DIFF`, or `LOG` are never skipped (#36).
             if matches!(db_entry.name.as_str(), "FULL" | "DIFF" | "LOG") {
                 collect_tier_manifests(backend, &db_rel, &mut collected).await;
-                continue;
             }
             for kind_dir in ["FULL", "DIFF", "LOG"] {
                 let tier_rel = join_rel(&db_rel, kind_dir);

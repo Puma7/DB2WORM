@@ -1241,7 +1241,8 @@ mod tests {
 
         // database_summaries MUST keep srv-a and srv-b separate instead of collapsing them (#103)
         let summaries = store.database_summaries().unwrap();
-        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().any(|s| s.database_name == "FULL"));
         assert!(
             summaries
                 .iter()
@@ -1396,12 +1397,27 @@ mod tests {
         )
         .unwrap();
 
+        // Also test a nested database literally named `FULL` under `<root>/FULL/FULL/` (#36).
+        let named_full_dir = full_tier.join("FULL");
+        std::fs::create_dir_all(&named_full_dir).unwrap();
+        let db_named_full = mk_manifest_at("FULL", BackupKind::Full, now, 8 * GIB, false);
+        std::fs::write(
+            named_full_dir.join(&db_named_full.archive_file_name),
+            b"mssql-full-db-content",
+        )
+        .unwrap();
+        std::fs::write(
+            named_full_dir.join(db_named_full.manifest_file_name()),
+            db_named_full.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
         let store = CatalogStore::open_in_memory().unwrap();
         let imported = store
             .reconstruct_from_storage("local-flat", &backend, "flat")
             .await
             .unwrap();
-        assert_eq!(imported, 1);
+        assert_eq!(imported, 2);
 
         // PostgreSQL preserves case in `database_summaries` and `plan_retention` (#36).
         let mut pg_lower = mk_manifest_at("appdb", BackupKind::Full, now, 12 * GIB, false);
@@ -1411,7 +1427,8 @@ mod tests {
             .record_backup("local-flat", "flat/FULL/lower.dump", &pg_lower)
             .unwrap();
         let summaries = store.database_summaries().unwrap();
-        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().any(|s| s.database_name == "FULL"));
         let ret = plan_retention(
             &[pg_upper.clone(), pg_lower.clone()],
             &RetentionPolicy::default(),
