@@ -118,7 +118,15 @@
       <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis der nächtlichen physischen &amp; logischen Integritätsprüfung (DATA_PURITY) in isolierter *_DB2WORM_Check-Datenbank.{% else %}Outcome of the isolated nightly physical &amp; logical integrity verification (DATA_PURITY) via *_DB2WORM_Check.{% endif %}">?</span>
     </div>
     <div class="kpi-value">{{ hotspare_last_checkdb }}</div>
-    <div class="kpi-sub"><span class="badge {% if hotspare_checkdb_ok %}badge-ok{% else %}badge-err{% endif %}">{% if hotspare_checkdb_ok %}DATA_PURITY OK{% else %}{% if is_de %}Prüfung fehlgeschlagen{% else %}Check Failed{% endif %}{% endif %}</span></div>
+    <div class="kpi-sub">
+      {% if hotspare_checkdb_state == "ok" %}
+        <span class="badge badge-ok">DATA_PURITY OK</span>
+      {% else if hotspare_checkdb_state == "failed" %}
+        <span class="badge badge-err">{% if is_de %}Prüfung fehlgeschlagen{% else %}Check Failed{% endif %}</span>
+      {% else %}
+        <span class="badge badge-warn">{% if is_de %}Noch nicht geprüft{% else %}Not yet verified{% endif %}</span>
+      {% endif %}
+    </div>
   </div>
   <div class="kpi-card">
     <div class="kpi-label">

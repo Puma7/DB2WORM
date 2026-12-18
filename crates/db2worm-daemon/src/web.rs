@@ -27,8 +27,9 @@ use db2worm_notify::{
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_best_reachable_from_manifests,
     build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
-    generate_postgres_restore_script, reconstruct_all_timelines,
-    reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
+    generate_postgres_restore_script, generate_postgres_restore_script_with_options,
+    reconstruct_all_timelines, reconstruct_all_timelines_with_diagnostics,
+    select_latest_postgres_manifest,
 };
 use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
 use serde::{Deserialize, Serialize};
@@ -1306,7 +1307,7 @@ struct DashboardTemplate {
     hotspare_synced_count: usize,
     hotspare_last_sync: String,
     hotspare_last_checkdb: String,
-    hotspare_checkdb_ok: bool,
+    hotspare_checkdb_state: String,
     csrf_token: String,
 }
 
@@ -1885,15 +1886,16 @@ async fn dashboard_handler(
         .values()
         .filter(|e| e.last_checkdb_utc.is_some())
         .max_by_key(|e| e.last_checkdb_utc);
-    let (hotspare_last_checkdb, hotspare_checkdb_ok) = match latest_checkdb_entry {
-        Some(e) if e.last_checkdb_passed == Some(true) => {
-            (format!("OK ({})", fmt_opt_time(e.last_checkdb_utc)), true)
-        }
+    let (hotspare_last_checkdb, hotspare_checkdb_state) = match latest_checkdb_entry {
+        Some(e) if e.last_checkdb_passed == Some(true) => (
+            format!("OK ({})", fmt_opt_time(e.last_checkdb_utc)),
+            "ok".to_string(),
+        ),
         Some(e) if e.last_checkdb_passed == Some(false) => (
             format!("FAILED ({})", fmt_opt_time(e.last_checkdb_utc)),
-            false,
+            "failed".to_string(),
         ),
-        _ => ("—".to_string(), true),
+        _ => ("—".to_string(), "unknown".to_string()),
     };
 
     let zero_db_warning = if is_hotspare {
@@ -2008,7 +2010,7 @@ async fn dashboard_handler(
         hotspare_synced_count,
         hotspare_last_sync,
         hotspare_last_checkdb,
-        hotspare_checkdb_ok,
+        hotspare_checkdb_state,
         csrf_token: state.csrf_token.clone(),
     };
 
@@ -8562,6 +8564,23 @@ struct SetupTemplate {
     catalog_dbs_json: String,
 }
 
+fn manifest_recoverable_boundary_utc(m: &db2worm_core::BackupManifest) -> DateTime<Utc> {
+    if m.engine == DatabaseEngine::MsSql
+        && let Some(ref lsn) = m.mssql_lsn
+    {
+        return match m.backup_kind {
+            BackupKind::Log => lsn
+                .backup_start_utc
+                .or(lsn.backup_finish_utc)
+                .unwrap_or(m.created_at_utc),
+            BackupKind::Full | BackupKind::Diff => {
+                lsn.backup_finish_utc.unwrap_or(m.created_at_utc)
+            }
+        };
+    }
+    m.created_at_utc
+}
+
 fn collect_wizard_catalog_dbs(catalog: &Mutex<CatalogStore>) -> Vec<WizardCatalogDb> {
     let Ok(cat) = catalog.lock() else {
         return Vec::new();
@@ -8581,7 +8600,7 @@ fn collect_wizard_catalog_dbs(catalog: &Mutex<CatalogStore>) -> Vec<WizardCatalo
     }
     let mut out = Vec::with_capacity(grouped.len());
     for (_key, mut group) in grouped {
-        group.sort_by_key(|r| r.manifest.created_at_utc);
+        group.sort_by_key(|r| manifest_recoverable_boundary_utc(&r.manifest));
         let Some(last) = group.last() else {
             continue;
         };
@@ -8592,16 +8611,14 @@ fn collect_wizard_catalog_dbs(catalog: &Mutex<CatalogStore>) -> Vec<WizardCatalo
         }
         .to_string();
         let source_id = last.manifest.source_id.clone().unwrap_or_default();
-        let latest_utc = last
-            .manifest
-            .created_at_utc
+        let latest_utc = manifest_recoverable_boundary_utc(&last.manifest)
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let backup_count = group.len();
         let start = group.len().saturating_sub(24);
         let points = group[start..]
             .iter()
             .map(|r| {
-                let ts = r.manifest.created_at_utc;
+                let ts = manifest_recoverable_boundary_utc(&r.manifest);
                 WizardRecoveryPoint {
                     timestamp_rfc3339: ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
                     short_label: ts.format("%m-%d %H:%M UTC").to_string(),
@@ -9117,6 +9134,7 @@ struct WizardBackupApplyRequest {
     telegram_chat_id: Option<String>,
     webhook_urls: Option<String>,
     mode: Option<String>,
+    confirm_no_competing_backup_tool: Option<bool>,
     start_first_backup: Option<bool>,
 }
 
@@ -9382,12 +9400,40 @@ async fn wizard_apply_backup_handler(
     if let Some(conf) = req.recovery_key_confirmed {
         candidate.recovery_key_confirmed = conf;
     }
+    let mut direct_fresh_cutover_approved = false;
     if let Some(mode_raw) = clean_opt(req.mode) {
-        candidate.mode = if mode_raw.eq_ignore_ascii_case("production") {
+        let requested_mode = if mode_raw.eq_ignore_ascii_case("production") {
             OperatingMode::Production
         } else {
             OperatingMode::Test
         };
+        if current.mode == OperatingMode::Test && requested_mode == OperatingMode::Production {
+            let existing_targets = !current.databases.is_empty() || !current.jobs.is_empty();
+            if existing_targets {
+                return Json(WizardApplyResponse {
+                    ok: false,
+                    summary: "Cutover safeguard: an existing TEST installation cannot switch directly to PRODUCTION from the wizard. Use Settings -> Guided Test-to-Production Cutover so competing backup tools (e.g. SqlBak) cannot lose their differential/log chain.".to_string(),
+                    operation_id: op_id.to_string(),
+                    job_ids: Vec::new(),
+                    server_role: candidate.server.role.as_str().to_string(),
+                    mode: "test".to_string(),
+                })
+                .into_response();
+            }
+            if !req.confirm_no_competing_backup_tool.unwrap_or(false) {
+                return Json(WizardApplyResponse {
+                    ok: false,
+                    summary: "Cutover safeguard: direct PRODUCTION activation on a fresh server requires explicit confirmation that no competing backup tool (e.g. SqlBak, Veeam, SQL Agent backup jobs) is active on this server.".to_string(),
+                    operation_id: op_id.to_string(),
+                    job_ids: Vec::new(),
+                    server_role: candidate.server.role.as_str().to_string(),
+                    mode: "test".to_string(),
+                })
+                .into_response();
+            }
+            direct_fresh_cutover_approved = true;
+        }
+        candidate.mode = requested_mode;
     }
 
     let preset = clean_opt(req.schedule_preset).unwrap_or_else(|| "standard".to_string());
@@ -9514,6 +9560,13 @@ async fn wizard_apply_backup_handler(
     }
     {
         let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        if direct_fresh_cutover_approved {
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "cutover.direct_activated",
+                "Production mode activated via Backup Server Wizard on fresh server (no competing backup tool confirmed)",
+            ));
+        }
         let _ = cat.record_audit_event(&AuditEvent::success(
             op_id,
             "wizard.backup.apply",
@@ -10009,13 +10062,32 @@ async fn wizard_disaster_plan_handler(
                     m.pg_globals_status,
                     Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords)
                 );
-                let script = generate_postgres_restore_script(
+                let script = match generate_postgres_restore_script_with_options(
                     &target_db,
                     allow_overwrite,
+                    !target_db.eq_ignore_ascii_case(&db_name),
                     &m.original_file_name,
                     has_globals.then_some(globals.as_str()),
-                )
-                .unwrap_or_else(|e| format!("-- Script generation error: {e}"));
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Json(WizardDisasterPlanResponse {
+                            ok: false,
+                            engine: "postgresql".to_string(),
+                            covered_until_utc: m
+                                .created_at_utc
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            steps: Vec::new(),
+                            total_archive_bytes: m.archive_size_bytes,
+                            limitation: None,
+                            restore_script: String::new(),
+                            cli_command,
+                            error: Some(format!("Restore script generation failed: {e}")),
+                            operation_id: op_id.to_string(),
+                        })
+                        .into_response();
+                    }
+                };
                 let steps = vec![WizardDisasterPlanStep {
                     kind: m.backup_kind.as_str().to_string(),
                     finished_utc: m.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
@@ -10084,20 +10156,43 @@ async fn wizard_disaster_plan_handler(
                     script_steps.push((h.backup_kind, format!(r"C:\RestoreKit\{native_name}")));
                 }
                 let first = &plan.steps[0];
-                let script = generate_mssql_restore_script_with_options(
+                let stopat_tz_offset = plan
+                    .steps
+                    .last()
+                    .and_then(|s| s.server_utc_offset_minutes)
+                    .or(first.server_utc_offset_minutes);
+                let script = match generate_mssql_restore_script_with_options(
                     &target_db,
                     &script_steps,
                     &MsSqlRestoreScriptOptions {
                         allow_overwrite,
                         stop_at_utc: target_utc,
-                        server_utc_offset_minutes: first.server_utc_offset_minutes,
+                        server_utc_offset_minutes: stopat_tz_offset,
                         logical_files: &first.logical_files,
                         use_checksum: first.has_backup_checksums.unwrap_or(true),
                         skip_restore_test_suffix_guard: !target_db.eq_ignore_ascii_case(&db_name),
                         ..Default::default()
                     },
-                )
-                .unwrap_or_else(|e| format!("-- Script generation error: {e}"));
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Json(WizardDisasterPlanResponse {
+                            ok: false,
+                            engine: "mssql".to_string(),
+                            covered_until_utc: plan
+                                .covered_until_utc
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            steps,
+                            total_archive_bytes: total_bytes,
+                            limitation: None,
+                            restore_script: String::new(),
+                            cli_command,
+                            error: Some(format!("Restore script generation failed: {e}")),
+                            operation_id: op_id.to_string(),
+                        })
+                        .into_response();
+                    }
+                };
                 Json(WizardDisasterPlanResponse {
                     ok: true,
                     engine: "mssql".to_string(),

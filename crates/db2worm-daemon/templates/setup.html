@@ -451,13 +451,19 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="sub-panel" style="margin-top:0;">
           <div class="sub-panel-title"><span>{% if is_de %}Startmodus{% else %}Operating Mode{% endif %}</span></div>
           <label class="check-row">
-            <input type="radio" name="w1_mode" value="test"{% if cfg_mode != "production" %} checked{% endif %} />
+            <input type="radio" name="w1_mode" value="test"{% if cfg_mode != "production" %} checked{% endif %} onchange="toggleW1CutoverConfirm()" />
             <span><strong>TEST</strong> — {% if is_de %}Sicherer Parallelbetrieb (nur COPY_ONLY FULL){% else %}Safe parallel mode (COPY_ONLY FULL only){% endif %}</span>
           </label>
           <label class="check-row" style="margin-top:8px;">
-            <input type="radio" name="w1_mode" value="production"{% if cfg_mode == "production" %} checked{% endif %} />
+            <input type="radio" name="w1_mode" value="production"{% if cfg_mode == "production" %} checked{% endif %} onchange="toggleW1CutoverConfirm()" />
             <span><strong>PRODUCTION</strong> — {% if is_de %}Voller Betrieb (FULL + DIFF + LOG){% else %}Full chains (FULL + DIFF + LOG){% endif %}</span>
           </label>
+          <div id="w1-cutover-confirm-wrap" class="alert alert-warn hidden" style="margin-top:10px; margin-bottom:0;">
+            <label class="check-row">
+              <input id="w1_confirm_no_competing" type="checkbox" />
+              <span>{% if is_de %}Ich bestätige, dass auf diesem frischen Server <strong>kein konkurrierendes Backup-Tool</strong> (z. B. SqlBak, Veeam, SQL-Agent-Backup-Jobs) läuft. Bestehende TEST-Installationen wechseln über <em>Einstellungen → Cutover</em>.{% else %}I confirm <strong>no competing backup tool</strong> (e.g., SqlBak, Veeam, SQL Agent backup jobs) is running on this fresh server. Existing TEST installations switch via <em>Settings → Guided Cutover</em>.{% endif %}</span>
+            </label>
+          </div>
           <label class="check-row" style="margin-top:10px;">
             <input id="w1_start_now" type="checkbox" checked />
             <span>{% if is_de %}Erstes Backup direkt nach dem Speichern im Hintergrund starten{% else %}Start first backup in background right after saving{% endif %}</span>
@@ -1065,7 +1071,15 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   function syncW1CsvFromChecks() {
     const names = [];
     document.querySelectorAll('#w1-discovered-list input[type="checkbox"]:checked').forEach(function (cb) { names.push(cb.value); });
-    if (names.length) document.getElementById('w1_selected_csv').value = names.join(', ');
+    const csvEl = document.getElementById('w1_selected_csv');
+    if (csvEl) csvEl.value = names.join(', ');
+  }
+
+  function toggleW1CutoverConfirm() {
+    const alreadyProd = {% if cfg_mode == "production" %}true{% else %}false{% endif %};
+    const mode = document.querySelector('input[name="w1_mode"]:checked')?.value || 'test';
+    const wrap = document.getElementById('w1-cutover-confirm-wrap');
+    if (wrap) wrap.classList.toggle('hidden', alreadyProd || mode !== 'production');
   }
 
   async function wizardTestStorage(prefix) {
@@ -1334,6 +1348,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         telegram_chat_id: document.getElementById('w1_tg_chat').value,
         webhook_urls: document.getElementById('w1_webhooks').value,
         mode: document.querySelector('input[name="w1_mode"]:checked')?.value || 'test',
+        confirm_no_competing_backup_tool: !!document.getElementById('w1_confirm_no_competing')?.checked,
         start_first_backup: !!document.getElementById('w1_start_now')?.checked
       });
       showBox('w1-apply-res', !!d.ok, d.summary || 'Done', ['server_role=' + d.server_role, 'op=' + d.operation_id]);

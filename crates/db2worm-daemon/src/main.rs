@@ -3623,7 +3623,43 @@ mod tests {
         assert!(setup_de.contains("Permanenten Hotspare-Server einrichten"));
         assert!(setup_de.contains("Einmalige Disaster-Recovery-Wiederherstellung"));
 
-        // 3) Wizard 1: Backup Server Apply (and encrypted Production gate check)
+        // 3) Wizard 1: Backup Server Apply (cutover safeguard & encrypted Production gate checks)
+        // Fresh server requesting PRODUCTION without confirming no competing backup tool MUST be blocked!
+        let w1_no_cutover_confirm: serde_json::Value = client
+            .post(format!("{base}/api/wizard/backup/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-PROD-01",
+                "timezone": "Europe/Berlin",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "username": "db2worm_backup",
+                "selection_mode": "selected",
+                "selected_databases": ["SalesDb"],
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "encrypt_archives": false,
+                "mode": "production",
+                "confirm_no_competing_backup_tool": false,
+                "start_first_backup": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w1_no_cutover_confirm["ok"], false);
+        assert!(
+            w1_no_cutover_confirm["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Cutover safeguard")
+        );
+
+        // Fresh server with cutover confirmed still enforces recovery_key_confirmed when encrypted!
         let w1_bad_prod: serde_json::Value = client
             .post(format!("{base}/api/wizard/backup/apply"))
             .json(&serde_json::json!({
@@ -3642,6 +3678,7 @@ mod tests {
                 "encrypt_archives": true,
                 "recovery_key_confirmed": false,
                 "mode": "production",
+                "confirm_no_competing_backup_tool": true,
                 "start_first_backup": false
             }))
             .send()
@@ -3681,6 +3718,39 @@ mod tests {
             .unwrap();
         assert_eq!(w1_ok["ok"], true, "backup wizard failed: {w1_ok}");
         assert_eq!(w1_ok["server_role"], "backup");
+
+        // Existing TEST installation (now has 1 job!) CANNOT bypass Guided Cutover even with checkbox true!
+        let w1_bypass_cutover: serde_json::Value = client
+            .post(format!("{base}/api/wizard/backup/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-PROD-01",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "selection_mode": "selected",
+                "selected_databases": ["SalesDb"],
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "encrypt_archives": false,
+                "mode": "production",
+                "confirm_no_competing_backup_tool": true,
+                "start_first_backup": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w1_bypass_cutover["ok"], false);
+        assert!(
+            w1_bypass_cutover["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Guided Test-to-Production Cutover")
+        );
         let after_w1 = DaemonConfig::load(&cfg_path).unwrap();
         assert_eq!(after_w1.server.role, db2worm_daemon::ServerRole::Backup);
         assert_eq!(after_w1.schedule.log_interval_minutes, 5);
@@ -3739,6 +3809,9 @@ mod tests {
         assert!(dash_hs.contains("hotspare-kpi-grid"));
         assert!(dash_hs.contains("Role: Hotspare Server"));
         assert!(!dash_hs.contains("Zero enabled databases configured"));
+        // Fresh Hotspare with zero recorded CHECKDB runs MUST NOT show false-positive "DATA_PURITY OK"!
+        assert!(dash_hs.contains("Not yet verified"));
+        assert!(!dash_hs.contains("DATA_PURITY OK"));
 
         // Wizard doctor in Hotspare mode runs Read-Only storage check & pauses backup schedule cleanly
         let doc_json: serde_json::Value = client
@@ -3764,14 +3837,22 @@ mod tests {
                     .contains("Read-only WORM source verified")
         }));
 
-        // 5) Wizard 3: Seed a real manifest in WORM dir -> Reconstruct -> Plan -> Live Execute guards
+        // 5) Wizard 3: Seed MS SQL FULL (+60 offset, created_at_utc > backup_finish_utc!) + LOG (+120 DST offset)
+        // AND a PostgreSQL FULL dump -> verify native boundary timestamps, DST STOPAT offset, and PG renamed target script!
         let full_dir = worm_dir.join("DB2WORM").join("SalesDb").join("FULL");
+        let log_dir = worm_dir.join("DB2WORM").join("SalesDb").join("LOG");
+        let pg_dir = worm_dir.join("DB2WORM").join("ShopPg").join("FULL");
         std::fs::create_dir_all(&full_dir).unwrap();
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::create_dir_all(&pg_dir).unwrap();
+
         let bak_bytes = b"simulated-native-mssql-full";
         let bak_path = full_dir.join("SalesDb_FULL_01.bak");
         std::fs::write(&bak_path, bak_bytes).unwrap();
         let (bak_sha, bak_len) = db2worm_core::sha256_file(&bak_path).unwrap();
-        let now_utc = chrono::Utc::now();
+        let full_finish =
+            chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 3, 29, 0, 30, 0).unwrap();
+        let full_created = full_finish + chrono::Duration::seconds(120); // Realistic post-upload lag!
         let manifest = db2worm_core::BackupManifest {
             schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
             backup_id: db2worm_core::BackupId::new(),
@@ -3779,8 +3860,8 @@ mod tests {
             engine: db2worm_core::DatabaseEngine::MsSql,
             backup_kind: db2worm_core::BackupKind::Full,
             is_copy_only: false,
-            created_at_utc: now_utc,
-            created_at_epoch: now_utc.timestamp(),
+            created_at_utc: full_created,
+            created_at_epoch: full_created.timestamp(),
             original_file_name: "SalesDb_FULL_01.bak".to_string(),
             original_size_bytes: bak_len,
             archive_file_name: "SalesDb_FULL_01.bak".to_string(),
@@ -3800,8 +3881,8 @@ mod tests {
                 differential_base_guid: None,
                 recovery_fork_id: "fork-001".to_string(),
                 is_damaged: false,
-                backup_start_utc: Some(now_utc),
-                backup_finish_utc: Some(now_utc),
+                backup_start_utc: Some(full_finish - chrono::Duration::minutes(5)),
+                backup_finish_utc: Some(full_finish),
                 server_utc_offset_minutes: Some(60),
                 logical_files: vec![db2worm_core::MsSqlLogicalFile {
                     logical_name: "SalesDb".to_string(),
@@ -3817,6 +3898,90 @@ mod tests {
         std::fs::write(
             full_dir.join("SalesDb_FULL_01.bak.manifest.json"),
             serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let trn_path = log_dir.join("SalesDb_LOG_01.trn");
+        std::fs::write(&trn_path, b"simulated-native-mssql-log").unwrap();
+        let (trn_sha, trn_len) = db2worm_core::sha256_file(&trn_path).unwrap();
+        let log_start =
+            chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 3, 29, 1, 15, 0).unwrap();
+        let log_finish = log_start + chrono::Duration::seconds(30);
+        let log_created = log_finish + chrono::Duration::seconds(90);
+        let log_manifest = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: db2worm_core::BackupId::new(),
+            database_name: "SalesDb".to_string(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            backup_kind: db2worm_core::BackupKind::Log,
+            is_copy_only: false,
+            created_at_utc: log_created,
+            created_at_epoch: log_created.timestamp(),
+            original_file_name: "SalesDb_LOG_01.trn".to_string(),
+            original_size_bytes: trn_len,
+            archive_file_name: "SalesDb_LOG_01.trn".to_string(),
+            archive_size_bytes: trn_len,
+            archive_sha256: trn_sha,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 50_000_000_000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Standard,
+            mssql_lsn: Some(db2worm_core::MsSqlLsnMetadata {
+                backup_set_guid: "22222222-2222-3333-4444-555555555555".to_string(),
+                first_lsn: "200".to_string(),
+                last_lsn: "300".to_string(),
+                checkpoint_lsn: "250".to_string(),
+                database_backup_lsn: "100".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-001".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(log_start),
+                backup_finish_utc: Some(log_finish),
+                server_utc_offset_minutes: Some(120), // DST transition (+120 vs FULL's +60)!
+                logical_files: Vec::new(),
+                has_backup_checksums: Some(true),
+            }),
+            pg_globals_status: None,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            source_id: None,
+        };
+        std::fs::write(
+            log_dir.join("SalesDb_LOG_01.trn.manifest.json"),
+            serde_json::to_string_pretty(&log_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let pg_dump_path = pg_dir.join("ShopPg_FULL_01.dump");
+        std::fs::write(&pg_dump_path, b"PGDMP-TEST-DATA").unwrap();
+        let (pg_sha, pg_len) = db2worm_core::sha256_file(&pg_dump_path).unwrap();
+        let pg_manifest = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: db2worm_core::BackupId::new(),
+            database_name: "ShopPg".to_string(),
+            engine: db2worm_core::DatabaseEngine::PostgreSql,
+            backup_kind: db2worm_core::BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: full_finish,
+            created_at_epoch: full_finish.timestamp(),
+            original_file_name: "ShopPg_FULL_01.dump".to_string(),
+            original_size_bytes: pg_len,
+            archive_file_name: "ShopPg_FULL_01.dump".to_string(),
+            archive_size_bytes: pg_len,
+            archive_sha256: pg_sha,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 50_000_000_000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            pg_globals_status: Some(db2worm_core::PgGlobalsStatus::Included),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            source_id: None,
+        };
+        std::fs::write(
+            pg_dir.join("ShopPg_FULL_01.dump.manifest.json"),
+            serde_json::to_string_pretty(&pg_manifest).unwrap(),
         )
         .unwrap();
 
@@ -3850,13 +4015,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recon_res["ok"], true, "reconstruct failed: {recon_res}");
-        assert!(recon_res["reconstructed_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(recon_res["reconstructed_count"].as_u64().unwrap_or(0) >= 3);
 
+        // Verify native MS SQL recovery boundaries (backup_finish_utc for FULL, backup_start_utc for LOG, NOT created_at_utc)!
+        let sales_entry = recon_res["databases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == "SalesDb")
+            .unwrap();
+        let sales_pts = sales_entry["points"].as_array().unwrap();
+        assert_eq!(sales_pts.len(), 2);
+        let newest_ts = sales_pts[1]["timestamp_rfc3339"].as_str().unwrap();
+        assert_eq!(newest_ts, "2026-03-29T01:15:00Z");
+
+        // Submitting that newest timeline timestamp MUST succeed (no TargetTimeNotCovered) AND use final LOG's +120 DST offset!
         let plan_res: serde_json::Value = client
             .post(format!("{base}/api/wizard/disaster/plan"))
             .json(&serde_json::json!({
                 "csrf_token": csrf,
                 "database": "SalesDb",
+                "stop_at_utc": newest_ts,
                 "target_database": "SalesDb_Recovered",
                 "allow_overwrite": false
             }))
@@ -3867,12 +4046,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plan_res["ok"], true, "disaster plan failed: {plan_res}");
-        assert_eq!(plan_res["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(plan_res["steps"].as_array().unwrap().len(), 2);
+        let mssql_script = plan_res["restore_script"].as_str().unwrap_or("");
+        assert!(mssql_script.contains("RESTORE DATABASE [SalesDb_Recovered]"));
         assert!(
-            plan_res["restore_script"]
-                .as_str()
-                .unwrap_or("")
-                .contains("RESTORE DATABASE [SalesDb_Recovered]")
+            mssql_script.contains("STOPAT = '2026-03-29T03:15:00'"),
+            "expected DST +120 offset from final LOG, got:\n{mssql_script}"
         );
         assert!(
             plan_res["cli_command"]
@@ -3880,6 +4059,47 @@ mod tests {
                 .unwrap_or("")
                 .contains("--target-db \"SalesDb_Recovered\"")
         );
+
+        // PostgreSQL default `<db>_Recovered` target with overwrite=false MUST produce valid script (ok: true)!
+        let pg_plan: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "ShopPg",
+                "target_database": "ShopPg_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pg_plan["ok"], true, "PG disaster plan failed: {pg_plan}");
+        let pg_script = pg_plan["restore_script"].as_str().unwrap_or("");
+        assert!(
+            pg_script.contains("createdb -- 'ShopPg_Recovered'"),
+            "{pg_script}"
+        );
+        assert!(pg_script.contains("pg_restore"), "{pg_script}");
+        assert!(!pg_script.contains("dropdb"));
+
+        // Invalid PG target (same name without allow_overwrite) MUST propagate ok: false (never ok: true with error text!)
+        let pg_plan_err: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "ShopPg",
+                "target_database": "ShopPg",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pg_plan_err["ok"], false);
 
         // Live Disaster Execute guards: unknown connection (#92), system DB, traversal subdir & unconfirmed overwrite blocked!
         let dr_bad_conn: serde_json::Value = client
