@@ -1777,5 +1777,49 @@ Attributes = D
                 .unwrap()
                 .is_empty()
         );
+
+        // Additional branch coverage for switch/parser/config error paths
+        assert!(validate_extra_7z_switch(" -md=16m").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2/evil").is_err());
+        assert!(parse_slt_members_strict("----------\nBad!Key = 1\n").is_err());
+        assert!(parse_slt_members_strict("----------\nPath = a.bak\nSize = abc\n").is_err());
+        assert!(parse_slt_members_strict("Path = a.bak\nSize = 1\n").is_err());
+        let dir_symlink = parse_slt_members_strict(
+            "----------\nPath = d\nFolder = +\n\nPath = s\nSymbolic Link = /etc/passwd\n",
+        )
+        .unwrap();
+        assert!(dir_symlink[0].is_dir);
+        assert!(dir_symlink[1].is_symlink);
+
+        let dir = tempdir().unwrap();
+        let fake_bin = dir.path().join("fake7z");
+        std::fs::write(&fake_bin, b"bin").unwrap();
+        let mut cfg = SevenZipConfig {
+            binary_path: fake_bin,
+            expected_sha256: None,
+            expected_dll_sha256: None,
+            format: ArchiveFormatKind::SevenZip,
+            compression_level: 10,
+            max_threads: Some(2),
+            encrypt_headers: true,
+            low_priority: false,
+            split_volume_mb: None,
+            extra_switches: Vec::new(),
+            max_extract_bytes: None,
+            command_timeout: Duration::from_secs(60),
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(ArchiverError::InvalidCompressionLevel(10))
+        ));
+        cfg.compression_level = 3;
+        cfg.split_volume_mb = Some(100);
+        assert!(matches!(
+            cfg.validate(),
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
+        cfg.split_volume_mb = None;
+        cfg.binary_path = dir.path().join("missing_7z");
+        assert!(matches!(cfg.validate(), Err(ArchiverError::BinaryNotFound)));
     }
 }
