@@ -5158,21 +5158,28 @@ async fn quick_save_connection_handler(
         .connections
         .iter()
         .find(|c| c.id.eq_ignore_ascii_case(&id));
-    if let Some(existing) = prev
-        && (existing.engine != engine || !existing.host.eq_ignore_ascii_case(&host))
-    {
-        return Json(QuickSaveConnectionResponse {
-            ok: false,
-            operation_id: op_id.to_string(),
-            connection_id: String::new(),
-            connection_name: String::new(),
-            engine: String::new(),
-            endpoint: String::new(),
-            summary: format!(
-                "A saved connection with ID '{id}' already exists for a different host/engine. Choose a distinct name."
-            ),
-        })
-        .into_response();
+    if let Some(existing) = prev {
+        let same_host = existing.host.eq_ignore_ascii_case(&host);
+        let same_port = existing.port == port;
+        let same_instance = existing
+            .instance_name
+            .as_deref()
+            .unwrap_or("")
+            .eq_ignore_ascii_case(instance_name.as_deref().unwrap_or(""));
+        if existing.engine != engine || !same_host || !same_port || !same_instance {
+            return Json(QuickSaveConnectionResponse {
+                ok: false,
+                operation_id: op_id.to_string(),
+                connection_id: String::new(),
+                connection_name: String::new(),
+                engine: String::new(),
+                endpoint: String::new(),
+                summary: format!(
+                    "A saved connection with ID '{id}' already exists for a different endpoint (engine/host/port/instance). Choose a distinct name."
+                ),
+            })
+            .into_response();
+        }
     }
     let mut password_env = req
         .password_env

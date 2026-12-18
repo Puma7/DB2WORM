@@ -1150,6 +1150,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       }
       if (d.ok && Array.isArray(d.databases)) {
         const list = document.getElementById('w1-discovered-list');
+        const csvEl = document.getElementById('w1_selected_csv');
+        const existingCsvItems = (csvEl ? csvEl.value : '')
+          .split(',')
+          .map(function (s) { return s.trim(); })
+          .filter(Boolean);
+        const hadExistingSelection = existingCsvItems.length > 0;
+        const existingSelected = new Set(existingCsvItems.map(function (s) { return s.toLowerCase(); }));
+
         list.textContent = '';
         const userDbs = d.databases.filter(function (db) { return !db.is_system; });
         userDbs.forEach(function (db) {
@@ -1158,7 +1166,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           const cb = document.createElement('input');
           cb.type = 'checkbox';
           cb.value = db.name;
-          cb.checked = true;
+          cb.checked = hadExistingSelection ? existingSelected.has(db.name.toLowerCase()) : true;
           cb.addEventListener('change', syncW1CsvFromChecks);
           const sp = document.createElement('span');
           sp.textContent = db.name + (db.recovery_model ? ' (' + db.recovery_model + ')' : '');
@@ -1166,7 +1174,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           lbl.appendChild(sp);
           list.appendChild(lbl);
         });
-        syncW1CsvFromChecks();
+        if (!hadExistingSelection) {
+          syncW1CsvFromChecks();
+        }
         if (userDbs.length) {
           const selRadio = document.querySelector('input[name="w1_sel_mode"][value="selected"]');
           if (selRadio && !autoMode) { selRadio.checked = true; toggleW1SelMode(); }
@@ -1601,6 +1611,17 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     renderDetectedServersInto('w3-detected-servers', 'w3');
   }
 
+  function canonicalEngineSlug(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    if (v === 'mssql' || v === 'ms_sql' || v === 'sqlserver' || v === 'sql_server' || v === 'microsoft sql server') {
+      return 'mssql';
+    }
+    if (v === 'postgresql' || v === 'postgres' || v === 'pg') {
+      return 'postgresql';
+    }
+    return '';
+  }
+
   function renderDetectedServersInto(containerId, targetWizard) {
     const grid = document.getElementById(containerId);
     if (!grid) return;
@@ -1616,14 +1637,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       return;
     }
     const wantedW3Engine = (targetWizard === 'w3' && typeof selectedW3Db === 'function' && selectedW3Db())
-      ? String(selectedW3Db().engine || '').toLowerCase()
+      ? canonicalEngineSlug(selectedW3Db().engine)
       : '';
     LOCAL_SERVERS.forEach(function (srv) {
       const supported = srv.support_level === 'official' && !!srv.engine_slug;
-      const engineMatchesW3 = supported && wantedW3Engine && (
-        (wantedW3Engine.includes('sql') && srv.engine_slug === 'mssql') ||
-        (wantedW3Engine.includes('postgre') && srv.engine_slug === 'postgresql')
-      );
+      const engineMatchesW3 = supported && !!wantedW3Engine && srv.engine_slug === wantedW3Engine;
       const card = document.createElement('div');
       card.className = 'detect-card ' + (supported ? (engineMatchesW3 ? 'supported match' : 'supported') : 'detected-only');
 
@@ -1679,6 +1697,26 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
   function applyDetectedServer(which, srv) {
     if (which === 'w1') {
+      const prevSig = [
+        document.getElementById('w1_engine')?.value || '',
+        document.getElementById('w1_db_host')?.value || '',
+        document.getElementById('w1_db_port')?.value || '',
+        document.getElementById('w1_db_instance')?.value || ''
+      ].join('|');
+      const nextSig = [
+        srv.engine_slug || 'mssql',
+        srv.host || '127.0.0.1',
+        srv.port ? String(srv.port) : '',
+        srv.instance_name || ''
+      ].join('|');
+      if (prevSig !== nextSig) {
+        const pwVal = document.getElementById('w1_db_pw_val');
+        if (pwVal) pwVal.value = '';
+        const csvEl = document.getElementById('w1_selected_csv');
+        if (csvEl) csvEl.value = '';
+        const listEl = document.getElementById('w1-discovered-list');
+        if (listEl) listEl.textContent = '';
+      }
       selectW1Engine(srv.engine_slug || 'mssql');
       document.getElementById('w1_db_host').value = srv.host || '127.0.0.1';
       document.getElementById('w1_db_port').value = srv.port ? String(srv.port) : '';
@@ -1694,6 +1732,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       );
       document.getElementById('w1_db_user')?.focus();
     } else if (which === 'w2') {
+      const pwVal = document.getElementById('w2_db_pw_val');
+      if (pwVal) pwVal.value = '';
       document.getElementById('w2_engine').value = srv.engine_slug || 'mssql';
       document.getElementById('w2_db_host').value = srv.host || '127.0.0.1';
       document.getElementById('w2_db_port').value = srv.port ? String(srv.port) : '';
@@ -1704,6 +1744,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       document.getElementById('w2_db_user')?.focus();
     } else if (which === 'w3') {
       toggleW3QuickConn(true);
+      const uEl = document.getElementById('w3_qc_user');
+      if (uEl) uEl.value = '';
+      const pwEl = document.getElementById('w3_qc_pw');
+      if (pwEl) pwEl.value = '';
       document.getElementById('w3_qc_name').value = srv.display_name;
       document.getElementById('w3_qc_engine').value = srv.engine_slug || 'mssql';
       document.getElementById('w3_qc_host').value = srv.host || '127.0.0.1';

@@ -5210,29 +5210,49 @@ mod tests {
         let resolved_pw = db2worm_daemon::resolve_secret(&cfg.data_dir, env_key).unwrap();
         assert_eq!(resolved_pw.expose(), rec_pw);
 
-        // Saving a conflicting engine/host under the same connection name must be rejected
-        // so inline quick-save can never silently overwrite an unrelated connection.
-        let conflict: serde_json::Value = client
-            .post(format!("{base}/api/connections/quick-save"))
-            .json(&serde_json::json!({
+        // Saving a conflicting engine, host, port, OR named instance under the same connection name
+        // must be rejected so inline quick-save can never silently overwrite an unrelated connection.
+        for bad_payload in [
+            serde_json::json!({
                 "csrf_token": csrf,
                 "name": "Local Recovery SQL (WAWI)",
                 "engine": "postgresql",
                 "host": "10.0.0.5"
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(conflict["ok"], false);
-        assert!(
-            conflict["summary"]
-                .as_str()
-                .unwrap_or("")
-                .contains("already exists")
-        );
+            }),
+            serde_json::json!({
+                "csrf_token": csrf,
+                "name": "Local Recovery SQL (WAWI)",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "51433",
+                "instance_name": "WAWI"
+            }),
+            serde_json::json!({
+                "csrf_token": csrf,
+                "name": "Local Recovery SQL (WAWI)",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1433",
+                "instance_name": "SQLEXPRESS"
+            }),
+        ] {
+            let conflict: serde_json::Value = client
+                .post(format!("{base}/api/connections/quick-save"))
+                .json(&bad_payload)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(conflict["ok"], false);
+            assert!(
+                conflict["summary"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("already exists")
+            );
+        }
 
         // 3) Verify EN Dashboard & Settings use "Host / Instance" (never German "Host / Instanz")
         //    and optional watcher & local discovery markers are present in /setup.

@@ -1674,7 +1674,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           btn.className = 'btn-secondary btn-sm';
           btn.textContent = IS_DE ? 'In Formular übernehmen →' : 'Pre-fill Form →';
           btn.addEventListener('click', function () {
+            document.getElementById('conn-editor-form')?.reset();
             clearConnEditor();
+            ['conn_user', 'conn_pw_env', 'conn_vault_pw', 'conn_pw_once'].forEach(function (fid) {
+              const el = document.getElementById(fid);
+              if (el) el.value = '';
+            });
             document.getElementById('conn_name').value = srv.display_name;
             document.getElementById('conn_engine').value = srv.engine_slug;
             document.getElementById('conn_host').value = srv.host || '127.0.0.1';
