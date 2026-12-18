@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       full_mutations:
-        description: "Run full mutation matrix across all crates (ignore diff filter)"
+        description: "Run full mutation matrix across all crates (ignore path filter)"
         type: boolean
         default: true
 
@@ -34,7 +34,6 @@ jobs:
       full_mutations: ${{ steps.filter.outputs.full_mutations }}
       has_mutations: ${{ steps.filter.outputs.has_mutations }}
       mutation_matrix: ${{ steps.filter.outputs.mutation_matrix }}
-      diff_base: ${{ steps.filter.outputs.diff_base }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -88,13 +87,15 @@ jobs:
             if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$|packaging/|installer/)' <<< "$changed_files"; then
               rust_changed=true
             fi
-            # Run full mutation suite when CI workflow or dependency lockfile changes.
-            if grep -Eq '^(\.github/workflows/ci\.yml$|Cargo\.lock$)' <<< "$changed_files"; then
+            # Run full mutation suite when CI workflow, workspace manifest, or lockfile changes.
+            if grep -Eq '^(\.github/workflows/ci\.yml$|Cargo\.toml$|Cargo\.lock$)' <<< "$changed_files"; then
               full_mutations=true
             fi
           fi
 
           # Define all 8 critical mutation targets (db2worm-daemon split into scheduler & config for parallel speed).
+          # Each watch_regex covers BOTH the mutated production files AND every test file that exercises them so
+          # weakened test assertions always trigger that crate's full mutation suite (AGENTS.md zero-surviving-mutants).
           read -r -d '' ALL_TARGETS <<'JSON' || true
           [
             {
@@ -103,7 +104,7 @@ jobs:
               "crate": "db2worm-core",
               "files": "--file crates/db2worm-core/src/manifest.rs --file crates/db2worm-core/src/hash.rs --file crates/db2worm-core/src/i18n.rs --file crates/db2worm-core/src/observability.rs",
               "extra_mutants_args": "",
-              "watch_regex": "^crates/db2worm-core/src/(manifest|hash|i18n|observability)\\.rs$"
+              "watch_regex": "^crates/db2worm-core/(src|tests)/"
             },
             {
               "label": "db2worm-storage",
@@ -111,7 +112,7 @@ jobs:
               "crate": "db2worm-storage",
               "files": "--file crates/db2worm-storage/src/protocol.rs --file crates/db2worm-storage/src/backend.rs --file crates/db2worm-storage/src/profiles.rs",
               "extra_mutants_args": "",
-              "watch_regex": "^crates/db2worm-storage/src/(protocol|backend|profiles)\\.rs$"
+              "watch_regex": "^crates/db2worm-storage/(src|tests)/"
             },
             {
               "label": "db2worm-db-mssql",
@@ -119,7 +120,7 @@ jobs:
               "crate": "db2worm-db-mssql",
               "files": "--file crates/db2worm-db-mssql/src/chain.rs --file crates/db2worm-db-mssql/src/maintenance.rs",
               "extra_mutants_args": "",
-              "watch_regex": "^crates/db2worm-db-mssql/src/(chain|maintenance)\\.rs$"
+              "watch_regex": "^crates/db2worm-db-mssql/(src|tests)/"
             },
             {
               "label": "db2worm-db-postgres",
@@ -127,7 +128,7 @@ jobs:
               "crate": "db2worm-db-postgres",
               "files": "--file crates/db2worm-db-postgres/src/chain.rs",
               "extra_mutants_args": "",
-              "watch_regex": "^crates/db2worm-db-postgres/src/chain\\.rs$"
+              "watch_regex": "^crates/db2worm-db-postgres/(src|tests)/"
             },
             {
               "label": "db2worm-catalog",
@@ -135,7 +136,7 @@ jobs:
               "crate": "db2worm-catalog",
               "files": "--file crates/db2worm-catalog/src/forecast.rs --file crates/db2worm-catalog/src/retention.rs",
               "extra_mutants_args": "",
-              "watch_regex": "^crates/db2worm-catalog/src/(forecast|retention)\\.rs$"
+              "watch_regex": "^crates/db2worm-catalog/(src|tests)/"
             },
             {
               "label": "db2worm-notify",
@@ -143,15 +144,15 @@ jobs:
               "crate": "db2worm-notify",
               "files": "--file crates/db2worm-notify/src/dedup.rs",
               "extra_mutants_args": "",
-              "watch_regex": "^crates/db2worm-notify/src/dedup\\.rs$"
+              "watch_regex": "^crates/db2worm-notify/(src|tests)/"
             },
             {
               "label": "db2worm-daemon (scheduler)",
               "cache_key": "daemon-scheduler",
               "crate": "db2worm-daemon",
               "files": "--file crates/db2worm-daemon/src/scheduler.rs",
-              "extra_mutants_args": "--cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
-              "watch_regex": "^crates/db2worm-daemon/src/scheduler\\.rs$"
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
+              "watch_regex": "^crates/db2worm-daemon/src/(scheduler|main)\\.rs$"
             },
             {
               "label": "db2worm-daemon (config)",
@@ -159,7 +160,7 @@ jobs:
               "crate": "db2worm-daemon",
               "files": "--file crates/db2worm-daemon/src/config.rs",
               "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
-              "watch_regex": "^crates/db2worm-daemon/src/config\\.rs$"
+              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
             }
           ]
           JSON
@@ -187,7 +188,6 @@ jobs:
             echo "full_mutations=${full_mutations}"
             echo "has_mutations=${has_mutations}"
             echo "mutation_matrix=${selected_matrix}"
-            echo "diff_base=${diff_base}"
           } >> "$GITHUB_OUTPUT"
 
           echo "rust_changed=${rust_changed} full_mutations=${full_mutations} has_mutations=${has_mutations} selected_targets=${selected_count}"
@@ -295,8 +295,6 @@ jobs:
         include: ${{ fromJson(needs.detect-changes.outputs.mutation_matrix) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -320,8 +318,6 @@ jobs:
           MUT_CRATE: ${{ matrix.crate }}
           MUT_FILES: ${{ matrix.files }}
           MUT_EXTRA_ARGS: ${{ matrix.extra_mutants_args }}
-          FULL_MUTATIONS: ${{ needs.detect-changes.outputs.full_mutations }}
-          DIFF_BASE: ${{ needs.detect-changes.outputs.diff_base }}
         run: |
           set -euo pipefail
 
@@ -332,21 +328,7 @@ jobs:
             read -r -a extra_args <<< "$MUT_EXTRA_ARGS"
           fi
 
-          diff_args=()
-          if [[ "$FULL_MUTATIONS" != "true" ]] && [[ -n "$DIFF_BASE" ]] && git cat-file -e "${DIFF_BASE}^{commit}" 2>/dev/null; then
-            git diff --unified=3 "${DIFF_BASE}..HEAD" > /tmp/pr.diff
-            diff_args+=(--in-diff /tmp/pr.diff)
-          fi
-
-          # If a PR only touched comments/tests in a watched file, --in-diff yields 0 viable mutants.
-          mutant_count="$(cargo mutants --list -p "$MUT_CRATE" "${file_args[@]}" "${diff_args[@]}" | wc -l)"
-          echo "Selected mutants for ${MUT_CRATE}: ${mutant_count} (full_mutations=${FULL_MUTATIONS})"
-          if [[ "$mutant_count" -eq 0 ]]; then
-            echo "No viable mutants in changed lines — skipping execution cleanly."
-            exit 0
-          fi
-
-          cmd=(cargo mutants --in-place --test-tool=nextest -p "$MUT_CRATE" "${file_args[@]}" "${diff_args[@]}" --timeout 60)
+          cmd=(cargo mutants --in-place --test-tool=nextest -p "$MUT_CRATE" "${file_args[@]}" --timeout 60)
           if [[ "${#extra_args[@]}" -gt 0 ]]; then
             cmd+=("${extra_args[@]}")
           fi
