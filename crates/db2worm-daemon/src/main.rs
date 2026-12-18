@@ -3823,6 +3823,101 @@ mod tests {
                 .contains("Target Database Name")
         );
 
+        // Cross-database collision on same instance: mirroring SalesArchive -> SalesDb (active backup source!) MUST be rejected!
+        let w2_collide_other_src: serde_json::Value = client
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-COMBINED-01",
+                "combined_mode": true,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "username": "db2worm_restore",
+                "source_database": "SalesArchive",
+                "target_database_name": "SalesDb",
+                "start_initial_sync": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w2_collide_other_src["ok"], false);
+        assert!(
+            w2_collide_other_src["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("collides with an active backup source")
+        );
+
+        // Preserve advanced connection fields (`ca_cert_path`, `sql_server_staging_dir`) on wizard reapply!
+        {
+            let tuned = DaemonConfig::load(&cfg_path).unwrap();
+            let cid = tuned.connections[0].id.clone();
+            let save_conn_resp = client
+                .post(format!("{base}/settings/connections/save"))
+                .form(&[
+                    ("csrf_token", csrf.as_str()),
+                    ("id", cid.as_str()),
+                    ("name", "MS SQL (127.0.0.1)"),
+                    ("engine", "mssql"),
+                    ("host", "127.0.0.1"),
+                    ("username", "db2worm_backup"),
+                    ("password_env", "DB2WORM_DB_PASSWORD"),
+                    ("encrypt_connection", "1"),
+                    ("trust_server_certificate", "1"),
+                    ("ca_cert_path", "/etc/ssl/pg-ca.crt"),
+                    ("sql_server_staging_dir", r"\\sql01\shared_staging"),
+                ])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(save_conn_resp.status(), reqwest::StatusCode::OK);
+            let w1_reapply: serde_json::Value = client
+                .post(format!("{base}/api/wizard/backup/apply"))
+                .json(&serde_json::json!({
+                    "csrf_token": csrf,
+                    "connection_id": cid,
+                    "server_name": "SQL-PROD-01",
+                    "timezone": "Europe/Berlin",
+                    "engine": "mssql",
+                    "host": "127.0.0.1",
+                    "username": "db2worm_backup",
+                    "selection_mode": "selected",
+                    "selected_databases": ["SalesDb"],
+                    "storage_type": "local",
+                    "network_profile": "offline_lan",
+                    "local_path": worm_dir.display().to_string(),
+                    "subdir": "DB2WORM",
+                    "encrypt_archives": false,
+                    "schedule_preset": "tight",
+                    "telegram_chat_id": "-100987654321",
+                    "mode": "test",
+                    "start_first_backup": false
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(w1_reapply["ok"], true, "reapply failed: {w1_reapply}");
+            let preserved = DaemonConfig::load(&cfg_path).unwrap();
+            assert_eq!(
+                preserved.connections[0].ca_cert_path,
+                Some(std::path::PathBuf::from("/etc/ssl/pg-ca.crt"))
+            );
+            assert_eq!(
+                preserved.connections[0].sql_server_staging_dir,
+                Some(std::path::PathBuf::from(r"\\sql01\shared_staging"))
+            );
+        }
+
         // Separate instance (HOTSPARE) -> succeeds cleanly & role=hotspare hides bogus 0-DB warning on Dashboard!
         let w2_ok: serde_json::Value = client
             .post(format!("{base}/api/wizard/hotspare/apply"))
@@ -4160,6 +4255,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pg_plan_err["ok"], false);
+
+        // Multi-source ambiguity in /api/wizard/disaster/plan: seed a second ShopPg with source_id ->
+        // omitted source_id rejects, explicit "" selects legacy, explicit source_id selects srv2!
+        let pg_dump2 = pg_dir.join("ShopPg_SRV2_FULL.dump");
+        std::fs::write(&pg_dump2, b"PGDMP-SRV2-DATA").unwrap();
+        let (pg2_sha, pg2_len) = db2worm_core::sha256_file(&pg_dump2).unwrap();
+        let pg2_time = full_finish + chrono::Duration::hours(1);
+        let pg_manifest2 = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: db2worm_core::BackupId::new(),
+            database_name: "ShopPg".to_string(),
+            engine: db2worm_core::DatabaseEngine::PostgreSql,
+            backup_kind: db2worm_core::BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: pg2_time,
+            created_at_epoch: pg2_time.timestamp(),
+            original_file_name: "ShopPg_SRV2_FULL.dump".to_string(),
+            original_size_bytes: pg2_len,
+            archive_file_name: "ShopPg_SRV2_FULL.dump".to_string(),
+            archive_size_bytes: pg2_len,
+            archive_sha256: pg2_sha,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 50_000_000_000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            pg_globals_status: Some(db2worm_core::PgGlobalsStatus::Included),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            source_id: Some("pg:srv2:5432::ShopPg".to_string()),
+        };
+        std::fs::write(
+            pg_dir.join("ShopPg_SRV2_FULL.dump.manifest.json"),
+            serde_json::to_string_pretty(&pg_manifest2).unwrap(),
+        )
+        .unwrap();
+        let recon2: serde_json::Value = client
+            .post(format!("{base}/api/wizard/reconstruct"))
+            .json(&serde_json::json!({ "csrf_token": csrf, "subdir": "DB2WORM" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recon2["ok"], true);
+
+        let pg_amb: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "ShopPg",
+                "target_database": "ShopPg_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pg_amb["ok"], false);
+        assert!(pg_amb["error"].as_str().unwrap_or("").contains("Ambiguous"));
+
+        let pg_legacy_only: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "ShopPg",
+                "source_id": "",
+                "target_database": "ShopPg_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pg_legacy_only["ok"], true);
+        assert_eq!(pg_legacy_only["covered_until_utc"], "2026-03-29T00:30:00Z");
+
+        let pg_srv2_only: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "ShopPg",
+                "source_id": "pg:srv2:5432::ShopPg",
+                "target_database": "ShopPg_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pg_srv2_only["ok"], true);
+        assert_eq!(pg_srv2_only["covered_until_utc"], "2026-03-29T01:30:00Z");
 
         // Live Disaster Execute guards: unknown connection (#92), system DB, traversal subdir & unconfirmed overwrite blocked!
         let dr_bad_conn: serde_json::Value = client

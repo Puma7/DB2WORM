@@ -749,7 +749,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="field">
           <label class="field-label" for="w3_stop_at">STOPAT (UTC RFC3339)</label>
-          <input id="w3_stop_at" type="text" placeholder="2026-12-18T09:35:00Z" onchange="computeW3Plan()" />
+          <input id="w3_stop_at" type="text" placeholder="2026-12-18T09:35:00Z" oninput="invalidateW3Plan()" onchange="computeW3Plan()" />
         </div>
       </div>
       <div style="margin-top:12px;">
@@ -790,7 +790,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           </div>
           <div class="field">
             <label class="field-label" for="w3_target_db">{% if is_de %}Ziel-Datenbankname (sicherer Standard *_Recovered){% else %}Target Database Name (safe default *_Recovered){% endif %}</label>
-            <input id="w3_target_db" type="text" placeholder="eazybusiness_Recovered" oninput="toggleW3OverwriteConfirm()" onchange="computeW3Plan()" />
+            <input id="w3_target_db" type="text" placeholder="eazybusiness_Recovered" oninput="toggleW3OverwriteConfirm(); invalidateW3Plan()" onchange="computeW3Plan()" />
           </div>
         </div>
         <div style="display:flex; flex-direction:column; gap:8px; margin-top:10px;">
@@ -799,7 +799,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <span>{% if is_de %}Direkt nach dem Restore DBCC CHECKDB (DATA_PURITY) ausführen{% else %}Run DBCC CHECKDB (DATA_PURITY) immediately after restore{% endif %}</span>
           </label>
           <label class="check-row">
-            <input id="w3_allow_overwrite" type="checkbox" onchange="toggleW3OverwriteConfirm()" />
+            <input id="w3_allow_overwrite" type="checkbox" onchange="toggleW3OverwriteConfirm(); invalidateW3Plan(); computeW3Plan()" />
             <span>{% if is_de %}Bestehende Datenbank gleichen Namens überschreiben erlauben (WITH REPLACE){% else %}Allow overwriting an existing database of the same name (WITH REPLACE){% endif %}</span>
           </label>
           <label class="check-row hidden" id="w3-confirm-overwrite-wrap">
@@ -1208,12 +1208,25 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
+  let w3PlanValid = false;
+  let w3PlanSeq = 0;
+
+  function invalidateW3Plan() {
+    w3PlanValid = false;
+    const sp = document.getElementById('w3-script-pre');
+    const cp = document.getElementById('w3-cli-pre');
+    if (sp) sp.textContent = '';
+    if (cp) cp.textContent = '';
+    document.querySelectorAll('#w3-script-panel .js-copy-pre').forEach(function (b) { b.disabled = true; });
+  }
+
   function selectedW3Db() {
     const idx = Number(document.getElementById('w3_db_select')?.value);
     return Number.isInteger(idx) && CATALOG_DBS[idx] ? CATALOG_DBS[idx] : null;
   }
 
   function onW3DbChanged() {
+    invalidateW3Plan();
     const db = selectedW3Db();
     const tl = document.getElementById('w3-timeline');
     if (!tl) return;
@@ -1251,16 +1264,20 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
   async function computeW3Plan() {
     const db = selectedW3Db();
+    invalidateW3Plan();
     if (!db) return;
+    const seq = ++w3PlanSeq;
     try {
       const d = await apiPost('/api/wizard/disaster/plan', {
         database: db.name,
-        source_id: db.source_id || null,
+        source_id: typeof db.source_id === 'string' ? db.source_id : null,
         stop_at_utc: document.getElementById('w3_stop_at').value || null,
         target_database: document.getElementById('w3_target_db').value || (db.name + '_Recovered'),
         allow_overwrite: !!document.getElementById('w3_allow_overwrite')?.checked
       });
+      if (seq !== w3PlanSeq) return;
       if (d.ok) {
+        w3PlanValid = true;
         const mb = (d.total_archive_bytes / (1024 * 1024)).toFixed(1);
         const lines = (d.steps || []).map(function (s, i) { return (i + 1) + '. [' + s.kind + '] ' + s.finished_utc + ' · ' + s.archive_file_name; });
         if (d.limitation) lines.push('⚠ ' + d.limitation);
@@ -1269,10 +1286,19 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         const cp = document.getElementById('w3-cli-pre');
         if (sp) sp.textContent = d.restore_script || '';
         if (cp) cp.textContent = d.cli_command || '';
+        document.querySelectorAll('#w3-script-panel .js-copy-pre').forEach(function (b) { b.disabled = false; });
       } else {
-        showBox('w3-plan-res', false, d.error || 'Chain resolution failed', ['op=' + d.operation_id]);
+        invalidateW3Plan();
+        const extra = [];
+        if (d.limitation) extra.push('⚠ ' + d.limitation);
+        extra.push('op=' + d.operation_id);
+        showBox('w3-plan-res', false, d.error || 'Chain resolution failed', extra);
       }
-    } catch (e) { showBox('w3-plan-res', false, String(e), []); }
+    } catch (e) {
+      if (seq !== w3PlanSeq) return;
+      invalidateW3Plan();
+      showBox('w3-plan-res', false, String(e), []);
+    }
   }
 
   function selectW3Method(m) {
@@ -1407,6 +1433,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   async function executeDisasterWizard() {
     const method = document.getElementById('w3_method').value;
     if (method !== 'live') {
+      if (!w3PlanValid) {
+        showBox('w3-exec-res', false, IS_DE ? 'Kein gültiger Wiederherstellungsplan aktiv — bitte Datenbank, Zeitpunkt und Ziel in Schritt 2 prüfen.' : 'No valid restore plan is active — please resolve the database, recovery point, and target in Step 2 first.', []);
+        return;
+      }
       showBox('w3-exec-res', true, IS_DE ? 'Restore-Skript & db2worm-restore CLI-Befehl stehen in Schritt 3 kopierbereit!' : 'Restore script & db2worm-restore CLI command are ready to copy in Step 3!', []);
       return;
     }
@@ -1420,7 +1450,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const d = await apiPost('/api/wizard/disaster/execute', {
         target_connection_id: document.getElementById('w3_target_conn').value,
         source_database: db.name,
-        source_id: db.source_id || null,
+        source_id: typeof db.source_id === 'string' ? db.source_id : null,
         source_worm_subdir: document.getElementById('w3_subdir').value || null,
         target_database: document.getElementById('w3_target_db').value,
         stop_at_utc: document.getElementById('w3_stop_at').value || null,

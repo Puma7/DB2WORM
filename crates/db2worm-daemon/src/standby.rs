@@ -2684,25 +2684,56 @@ pub async fn execute_one_time_disaster_restore_with_executor(
             ));
         }
     };
-    let req_source_id = req
-        .source_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(timeline) = timelines.into_iter().find(|t| {
-        t.engine == target_conn.engine
-            && t.database_name.eq_ignore_ascii_case(source_db)
-            && req_source_id.is_none_or(|sid| {
-                t.source_id
+    let matching_timelines: Vec<_> = timelines
+        .into_iter()
+        .filter(|t| {
+            if t.engine != target_conn.engine || !t.database_name.eq_ignore_ascii_case(source_db) {
+                return false;
+            }
+            match req.source_id.as_deref().map(str::trim) {
+                Some("") => t
+                    .source_id
                     .as_deref()
-                    .is_some_and(|tsid| tsid.eq_ignore_ascii_case(sid))
-            })
-    }) else {
+                    .map(str::trim)
+                    .is_none_or(str::is_empty),
+                Some(sid) => t
+                    .source_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|tsid| tsid.eq_ignore_ascii_case(sid)),
+                None => true,
+            }
+        })
+        .collect();
+    if matching_timelines.is_empty() {
         return fail(format!(
             "No {:?} backups found in WORM folder '{clean_subdir}' matching database '{source_db}'.",
             target_conn.engine
         ));
-    };
+    }
+    if matching_timelines.len() > 1 {
+        let sources: Vec<String> = matching_timelines
+            .iter()
+            .map(|t| {
+                t.source_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("[legacy/untagged]")
+                    .to_string()
+            })
+            .collect();
+        return fail(format!(
+            "Ambiguous disaster restore: found {} {:?} timelines for '{source_db}' across multiple sources ({}). Select a specific source_id explicitly.",
+            matching_timelines.len(),
+            target_conn.engine,
+            sources.join(", ")
+        ));
+    }
+    let timeline = matching_timelines
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| unreachable!("matching_timelines verified non-empty above"));
 
     // When target SQL Server uses a shared `sql_server_staging_dir`, stage extracted files inside
     // `<data_dir>/staging/_disaster_*` so the remote mount exposes them to SQL Server (#114).
@@ -2806,6 +2837,15 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                 return fail(err);
             }
 
+            // Per Microsoft RESTORE LOG specification, apply the same STOPAT cutoff (using the
+            // final step's timezone offset across DST transitions) to EVERY RESTORE LOG step so
+            // an earlier log spanning the cutoff cannot replay past the target recovery point.
+            let stopat_tz_offset = plan
+                .steps
+                .last()
+                .and_then(|s| s.server_utc_offset_minutes)
+                .or(full_step.server_utc_offset_minutes);
+
             for (idx, (kind, local_path)) in files.iter().enumerate() {
                 let is_first = idx == 0;
                 let is_last = idx + 1 == files.len();
@@ -2839,15 +2879,10 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                         return fail(format!("Failed building RESTORE SQL: {err}"));
                     }
                 };
-                if is_last
-                    && *kind == BackupKind::Log
+                if *kind == BackupKind::Log
                     && let Some(stop_utc) = req.stop_at_utc
                 {
-                    sql = attach_mssql_stopat_clause(
-                        &sql,
-                        stop_utc,
-                        step_meta.server_utc_offset_minutes,
-                    );
+                    sql = attach_mssql_stopat_clause(&sql, stop_utc, stopat_tz_offset);
                 }
                 if let Err(err) = executor.execute_mssql_sql(&sql).await {
                     let _ = std::fs::remove_dir_all(&work_dir);
@@ -5263,6 +5298,33 @@ mod tests {
                 is_damaged: false,
                 backup_start_utc: Some(t_log_start),
                 backup_finish_utc: Some(t_log_finish),
+                server_utc_offset_minutes: Some(60),
+                logical_files: Vec::new(),
+                has_backup_checksums: Some(true),
+            }),
+        );
+        let t_log2_start = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 3, 29, 1, 25, 0).unwrap();
+        let t_log2_finish =
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 3, 29, 1, 26, 0).unwrap();
+        write_raw_manifest(
+            "erp",
+            "LOG",
+            "erp_log2.trn",
+            b"RAW-LOG2",
+            DatabaseEngine::MsSql,
+            BackupKind::Log,
+            t_log2_finish + chrono::Duration::minutes(2),
+            Some(MsSqlLsnMetadata {
+                first_lsn: "300".to_string(),
+                last_lsn: "400".to_string(),
+                checkpoint_lsn: "350".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "log2-guid-dr".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-dr".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(t_log2_start),
+                backup_finish_utc: Some(t_log2_finish),
                 server_utc_offset_minutes: Some(120),
                 logical_files: Vec::new(),
                 has_backup_checksums: Some(true),
@@ -5314,7 +5376,7 @@ mod tests {
                 source_id: None,
                 source_worm_subdir: "DB2WORM".to_string(),
                 target_database: "erp_ow".to_string(),
-                stop_at_utc: Some(t_log_start),
+                stop_at_utc: Some(t_log2_start),
                 allow_overwrite: true,
                 run_checkdb: false,
             },
@@ -5329,7 +5391,7 @@ mod tests {
         )
         .await;
         assert!(ow_ok.passed, "overwrite PITR failed: {}", ow_ok.summary);
-        assert_eq!(ow_ok.files_restored, 2);
+        assert_eq!(ow_ok.files_restored, 3);
         assert_eq!(ow_ok.checkdb_passed, None);
         assert_eq!(
             catalog
@@ -5348,14 +5410,18 @@ mod tests {
                 .unwrap()
                 .contains(&"erp_ow".to_string())
         );
-        assert!(
-            executor
-                .executed_sql
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|s| s.contains("STOPAT = '2026-03-29T03:15:00'")),
-            "expected DST +120 STOPAT literal, got: {:?}",
+        // BOTH RESTORE LOG statements (non-final LOG1 AND final LOG2) MUST carry STOPAT = '2026-03-29T03:25:00'!
+        let stopat_log_count = executor
+            .executed_sql
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.contains("RESTORE LOG") && s.contains("STOPAT = '2026-03-29T03:25:00'"))
+            .count();
+        assert_eq!(
+            stopat_log_count,
+            2,
+            "expected STOPAT on EVERY RESTORE LOG step, got: {:?}",
             executor.executed_sql.lock().unwrap()
         );
         assert!(
@@ -5537,5 +5603,117 @@ mod tests {
         .await;
         assert!(!pg_err.passed);
         *executor.inject_pg_err.lock().unwrap() = false;
+
+        // 3d) Ambiguous multi-source timelines: second `shopdb` with distinct source_id ->
+        // omitted `source_id: None` MUST be rejected, while `Some("")` selects legacy & `Some(id)` selects srv2!
+        let pg_folder = worm_root.join("DB2WORM").join("shopdb").join("FULL");
+        let srv2_dump = pg_folder.join("shopdb_srv2_full.dump");
+        std::fs::write(&srv2_dump, b"PGDMP-SRV2-DATA").unwrap();
+        let (s2_sha, s2_len) = db2worm_core::sha256_file(&srv2_dump).unwrap();
+        let s2_time = pg_t1 + chrono::Duration::minutes(30);
+        let s2_manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "shopdb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: s2_time,
+            created_at_epoch: s2_time.timestamp(),
+            archive_file_name: "shopdb_srv2_full.dump".to_string(),
+            archive_size_bytes: s2_len,
+            archive_sha256: s2_sha,
+            original_file_name: "shopdb_srv2_full.dump".to_string(),
+            original_size_bytes: s2_len,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 50_000_000_000,
+            worm_level_at_upload: WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            tool_version: "1.0.0-test".to_string(),
+            source_id: Some("pg:srv2:5432::shopdb".to_string()),
+            pg_globals_status: None,
+        };
+        std::fs::write(
+            pg_folder.join("shopdb_srv2_full.dump.manifest.json"),
+            serde_json::to_string_pretty(&s2_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let amb = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "shopdb".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "shopdb_amb".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: true,
+            },
+            &pg_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert!(!amb.passed);
+        assert!(amb.summary.contains("Ambiguous"), "{}", amb.summary);
+
+        let legacy_explicit = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "shopdb".to_string(),
+                source_id: Some(String::new()),
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "shopdb_legacy".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: true,
+            },
+            &pg_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert!(legacy_explicit.passed, "{}", legacy_explicit.summary);
+        assert_eq!(
+            legacy_explicit.covered_until_utc.as_deref(),
+            Some(pg_t1.to_rfc3339().as_str())
+        );
+
+        let srv2_explicit = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "shopdb".to_string(),
+                source_id: Some("pg:srv2:5432::shopdb".to_string()),
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "shopdb_srv2".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: true,
+            },
+            &pg_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert!(srv2_explicit.passed, "{}", srv2_explicit.summary);
+        assert_eq!(
+            srv2_explicit.covered_until_utc.as_deref(),
+            Some(s2_time.to_rfc3339().as_str())
+        );
     }
 }

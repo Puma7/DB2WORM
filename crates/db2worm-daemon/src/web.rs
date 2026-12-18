@@ -9288,47 +9288,65 @@ fn hotspare_collides_with_backup_source(
         target_conn.port,
         target_conn.instance_name.as_deref(),
     );
-    let mut same_instance_backup = false;
+    let mut same_instance_all_non_system = false;
+    let mut active_source_dbs: Vec<String> = Vec::new();
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         if normalize_db_instance_key(db.engine, &db.host, db.port, db.instance_name.as_deref())
             == target_key
         {
-            same_instance_backup = true;
-            break;
+            active_source_dbs.push(db.name.trim().to_string());
         }
     }
-    if !same_instance_backup {
-        for job in cfg.jobs.iter().filter(|j| j.enabled) {
-            if let Some(src_conn) = cfg
-                .connections
-                .iter()
-                .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id) && c.enabled)
-                && normalize_db_instance_key(
-                    src_conn.engine,
-                    &src_conn.host,
-                    src_conn.port,
-                    src_conn.instance_name.as_deref(),
-                ) == target_key
-            {
-                same_instance_backup = true;
-                break;
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        if let Some(src_conn) = cfg
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id) && c.enabled)
+            && normalize_db_instance_key(
+                src_conn.engine,
+                &src_conn.host,
+                src_conn.port,
+                src_conn.instance_name.as_deref(),
+            ) == target_key
+        {
+            match job.selection_mode {
+                DatabaseSelectionMode::AllNonSystem => {
+                    same_instance_all_non_system = true;
+                }
+                DatabaseSelectionMode::Selected => {
+                    for db_name in &job.selected_databases {
+                        if !db_name.trim().is_empty() {
+                            active_source_dbs.push(db_name.trim().to_string());
+                        }
+                    }
+                }
             }
         }
     }
-    if !same_instance_backup {
+    if !same_instance_all_non_system && active_source_dbs.is_empty() {
         return None;
+    }
+    if same_instance_all_non_system {
+        return Some(
+            "Safety guard: Hotspare target points to a database instance with an active 'All Non-System Databases' backup job. Overwriting databases on that same instance risks dropping live production databases — point the Hotspare Wizard at a separate Server B or switch the backup job to Selected Databases with a distinct Target Database Name.".to_string(),
+        );
     }
     if source_database.trim() == "*" {
         return Some(
             "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring would overwrite live production databases — point the Hotspare Wizard at a separate Server B or choose a single source database with a distinct target database name (e.g. 'SalesDb_Standby').".to_string(),
         );
     }
-    let renamed = target_database_name
+    let effective_target = target_database_name
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if renamed.is_none_or(|t| t.eq_ignore_ascii_case(source_database.trim())) {
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| source_database.trim());
+    if effective_target.eq_ignore_ascii_case(source_database.trim())
+        || active_source_dbs
+            .iter()
+            .any(|src| src.eq_ignore_ascii_case(effective_target))
+    {
         return Some(format!(
-            "Safety guard: Hotspare target points to the same database instance as an active backup source. Enter a distinct Target Database Name (e.g. '{}_Standby') so the live source database is never overwritten.",
+            "Safety guard: Hotspare target database '{effective_target}' collides with an active backup source on the same database instance. Enter a distinct Target Database Name (e.g. '{}_Standby') that is not backed up by this instance.",
             source_database.trim()
         ));
     }
@@ -9427,6 +9445,16 @@ async fn wizard_apply_backup_handler(
                 slug
             }
         });
+    let existing_conn = candidate
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&conn_id));
+    let preserved_ca_cert = existing_conn.and_then(|c| c.ca_cert_path.clone());
+    let preserved_staging_dir = if engine == DatabaseEngine::MsSql {
+        existing_conn.and_then(|c| c.sql_server_staging_dir.clone())
+    } else {
+        None
+    };
     let new_conn = DbmsConnectionConfig {
         id: conn_id.clone(),
         name: conn_name.clone(),
@@ -9444,8 +9472,8 @@ async fn wizard_apply_backup_handler(
         encrypt_connection: req.encrypt_connection.unwrap_or(true),
         trust_server_certificate: engine == DatabaseEngine::MsSql
             && req.trust_server_certificate.unwrap_or(true),
-        ca_cert_path: None,
-        sql_server_staging_dir: None,
+        ca_cert_path: preserved_ca_cert,
+        sql_server_staging_dir: preserved_staging_dir,
         enabled: true,
     };
     if let Some(slot) = candidate
@@ -9838,6 +9866,16 @@ async fn wizard_apply_hotspare_handler(
                 slug
             }
         });
+    let existing_conn = candidate
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&conn_id));
+    let preserved_ca_cert = existing_conn.and_then(|c| c.ca_cert_path.clone());
+    let preserved_staging_dir = if engine == DatabaseEngine::MsSql {
+        existing_conn.and_then(|c| c.sql_server_staging_dir.clone())
+    } else {
+        None
+    };
     let new_conn = DbmsConnectionConfig {
         id: conn_id.clone(),
         name: conn_name,
@@ -9855,8 +9893,8 @@ async fn wizard_apply_hotspare_handler(
         encrypt_connection: req.encrypt_connection.unwrap_or(true),
         trust_server_certificate: engine == DatabaseEngine::MsSql
             && req.trust_server_certificate.unwrap_or(true),
-        ca_cert_path: None,
-        sql_server_staging_dir: None,
+        ca_cert_path: preserved_ca_cert,
+        sql_server_staging_dir: preserved_staging_dir,
         enabled: true,
     };
     if let Some(slot) = candidate
@@ -10089,9 +10127,13 @@ async fn wizard_disaster_plan_handler(
 
     let st_bg = Arc::clone(&state);
     let db_for_q = db_name.clone();
-    let sid_filter = clean_opt(req.source_id);
-    let sid_for_cli = sid_filter.clone();
-    let rows = tokio::task::spawn_blocking(move || {
+    // Preserve explicit `Some("")` for legacy untagged manifests vs `None` (omitted -> require unique source).
+    let raw_source_id = req.source_id.map(|s| s.trim().to_string());
+    let sid_for_cli = raw_source_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (rows, ambiguity_err) = tokio::task::spawn_blocking(move || {
         let mut all = st_bg
             .catalog
             .lock()
@@ -10100,18 +10142,74 @@ async fn wizard_disaster_plan_handler(
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        if let Some(ref sid) = sid_filter {
-            all.retain(|r| {
-                r.manifest
-                    .source_id
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(sid))
-            });
+        match raw_source_id.as_deref() {
+            Some("") => {
+                all.retain(|r| {
+                    r.manifest
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                });
+                (all, None)
+            }
+            Some(sid) => {
+                all.retain(|r| {
+                    r.manifest
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(sid))
+                });
+                (all, None)
+            }
+            None => {
+                let mut distinct_sources: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                for r in &all {
+                    let key = r
+                        .manifest
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_else(|| "[legacy/untagged]".to_string());
+                    distinct_sources.insert(key);
+                }
+                if distinct_sources.len() > 1 {
+                    let list: Vec<String> = distinct_sources.into_iter().collect();
+                    return (
+                        Vec::new(),
+                        Some(format!(
+                            "Ambiguous restore plan: '{db_for_q}' exists across {} sources ({}). Select a specific source_id explicitly.",
+                            list.len(),
+                            list.join(", ")
+                        )),
+                    );
+                }
+                (all, None)
+            }
         }
-        all
     })
     .await
     .unwrap_or_default();
+
+    if let Some(amb_err) = ambiguity_err {
+        return Json(WizardDisasterPlanResponse {
+            ok: false,
+            engine: String::new(),
+            covered_until_utc: String::new(),
+            steps: Vec::new(),
+            total_archive_bytes: 0,
+            limitation: None,
+            restore_script: String::new(),
+            cli_command: String::new(),
+            error: Some(amb_err),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
 
     if rows.is_empty() {
         return Json(WizardDisasterPlanResponse {
@@ -10506,7 +10604,8 @@ async fn wizard_disaster_execute_handler(
     };
     let dr_req = DisasterRestoreRequest {
         source_database: source_db.clone(),
-        source_id: clean_opt(req.source_id),
+        // Preserve `Some("")` for explicit legacy untagged timelines vs `None` (requires unique source).
+        source_id: req.source_id.map(|s| s.trim().to_string()),
         source_worm_subdir: subdir,
         target_database: target_db.clone(),
         stop_at_utc,
