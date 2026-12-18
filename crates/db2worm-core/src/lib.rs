@@ -58,8 +58,11 @@ pub fn normalize_db_instance_key(
 
 /// Shared Single Source of Truth safety guard refusing any Hotspare / standby restore task that
 /// would overwrite an active backup source database on the same DBMS instance (#27).
+/// Compares PostgreSQL identifiers case-sensitively and MS SQL identifiers case-insensitively,
+/// and evaluates wildcard `*` custom targets as `{prefix}_` prefixes matching `disambiguate_standby_targets`.
 #[must_use]
 pub fn evaluate_hotspare_source_collision(
+    engine: DatabaseEngine,
     same_instance_all_non_system: bool,
     active_source_dbs: &[&str],
     source_database: &str,
@@ -73,19 +76,32 @@ pub fn evaluate_hotspare_source_collision(
             "Safety guard: Hotspare target points to a database instance with an active 'All Non-System Databases' backup job. Overwriting databases on that same instance risks dropping live production databases — point the Hotspare task at a separate Server B or switch the backup job to Selected Databases with a distinct Target Database Name.".to_string(),
         );
     }
-    if source_database.trim() == "*" {
-        return Some(
-            "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring would overwrite live production databases — point the Hotspare task at a separate Server B or choose a single source database with a distinct target database name (e.g. 'SalesDb_Standby').".to_string(),
-        );
-    }
-    let effective_target = target_database_name
+    let trimmed_target = target_database_name
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| source_database.trim());
-    if active_source_dbs
-        .iter()
-        .any(|src| src.eq_ignore_ascii_case(effective_target))
-    {
+        .filter(|s| !s.is_empty());
+    if source_database.trim() == "*" {
+        let Some(prefix) = trimmed_target else {
+            return Some(
+                "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring without a target prefix would overwrite live production databases — point the Hotspare task at a separate Server B or set a distinct Target Database Prefix (e.g. 'Mirror').".to_string(),
+            );
+        };
+        let full_prefix = format!("{prefix}_");
+        let full_prefix_lower = full_prefix.to_ascii_lowercase();
+        if let Some(colliding_src) = active_source_dbs.iter().find(|src| match engine {
+            DatabaseEngine::MsSql => src.to_ascii_lowercase().starts_with(&full_prefix_lower),
+            DatabaseEngine::PostgreSql => src.starts_with(&full_prefix),
+        }) {
+            return Some(format!(
+                "Safety guard: Wildcard '*' Hotspare prefix '{prefix}_' can collide with active backup source '{colliding_src}' on the same database instance. Choose a prefix that does not match any backed-up database name."
+            ));
+        }
+        return None;
+    }
+    let effective_target = trimmed_target.unwrap_or_else(|| source_database.trim());
+    if active_source_dbs.iter().any(|src| match engine {
+        DatabaseEngine::MsSql => src.eq_ignore_ascii_case(effective_target),
+        DatabaseEngine::PostgreSql => *src == effective_target,
+    }) {
         return Some(format!(
             "Safety guard: Hotspare target database '{effective_target}' collides with an active backup source on the same database instance. Enter a distinct Target Database Name (e.g. '{}_Standby') that is not backed up by this instance.",
             source_database.trim()
@@ -534,14 +550,97 @@ mod tests {
             0
         );
 
-        assert!(evaluate_hotspare_source_collision(false, &[], "Sales", None).is_none());
-        assert!(evaluate_hotspare_source_collision(true, &[], "Sales", Some("Sales_SB")).is_some());
-        assert!(evaluate_hotspare_source_collision(false, &["ERP"], "*", None).is_some());
-        assert!(evaluate_hotspare_source_collision(false, &["ERP"], "erp", None).is_some());
-        assert!(evaluate_hotspare_source_collision(false, &["ERP"], "Sales", None).is_none());
         assert!(
-            evaluate_hotspare_source_collision(false, &["ERP"], "ERP", Some("ERP_Standby"))
+            evaluate_hotspare_source_collision(DatabaseEngine::MsSql, false, &[], "Sales", None)
                 .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                true,
+                &[],
+                "Sales",
+                Some("Sales_SB")
+            )
+            .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(DatabaseEngine::MsSql, false, &["ERP"], "*", None)
+                .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["Sales"],
+                "*",
+                Some("Mirror")
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["mirror_sales"],
+                "*",
+                Some("Mirror")
+            )
+            .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::PostgreSql,
+                false,
+                &["mirror_sales"],
+                "*",
+                Some("Mirror")
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(DatabaseEngine::MsSql, false, &["ERP"], "erp", None)
+                .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::PostgreSql,
+                false,
+                &["Sales"],
+                "sales",
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::PostgreSql,
+                false,
+                &["Sales"],
+                "Sales",
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["ERP"],
+                "Sales",
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["ERP"],
+                "ERP",
+                Some("ERP_Standby")
+            )
+            .is_none()
         );
     }
 }

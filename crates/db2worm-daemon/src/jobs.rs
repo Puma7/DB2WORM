@@ -922,6 +922,7 @@ pub fn check_hotspare_source_collision(
         }
     }
     db2worm_core::evaluate_hotspare_source_collision(
+        target_conn.engine,
         same_instance_all_non_system,
         &active_source_dbs,
         source_database,
