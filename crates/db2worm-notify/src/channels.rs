@@ -529,7 +529,7 @@ impl Notifier {
     }
 }
 
-fn truncate_utf16_units(raw: &str, max_units: usize, suffix: &str) -> String {
+pub(crate) fn truncate_utf16_units(raw: &str, max_units: usize, suffix: &str) -> String {
     let total_units: usize = raw.chars().map(char::len_utf16).sum();
     if total_units <= max_units {
         return raw.to_string();
@@ -583,8 +583,6 @@ async fn send_smtp(
                 return (0, errors);
             }
         };
-    let pinned_addr = resolved_addrs[0];
-    let pinned_ip_str = pinned_addr.ip().to_string();
     let tls_domain = cfg
         .host
         .trim()
@@ -602,8 +600,8 @@ async fn send_smtp(
         return (0, errors);
     }
 
-    // Connect directly to the validated pinned IP (zero second DNS lookup / rebinding TOCTOU)
-    // while keeping TLS SNI & certificate hostname verification bound to `tls_domain` (#19).
+    // Build transports pinned strictly to each validated IP (zero second DNS lookup / rebinding
+    // TOCTOU) while preserving TLS SNI/certificate hostname verification and multi-address fallback (#19).
     let tls_cfg = match effective_mode {
         SmtpTlsMode::ImplicitTls => match TlsParameters::new(tls_domain) {
             Ok(p) => Tls::Wrapper(p),
@@ -621,19 +619,28 @@ async fn send_smtp(
         },
         SmtpTlsMode::None => Tls::None,
     };
-    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(pinned_ip_str)
-        .port(pinned_addr.port())
-        .tls(tls_cfg)
-        .timeout(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)));
-
-    if has_auth && let Some(pw) = &cfg.password {
-        builder = builder.credentials(Credentials::new(
+    let creds = if has_auth && let Some(pw) = &cfg.password {
+        Some(Credentials::new(
             username.to_string(),
             pw.expose().to_string(),
-        ));
-    }
-
-    let mailer = builder.build();
+        ))
+    } else {
+        None
+    };
+    let mailers: Vec<AsyncSmtpTransport<Tokio1Executor>> = resolved_addrs
+        .into_iter()
+        .map(|addr| {
+            let mut builder =
+                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(addr.ip().to_string())
+                    .port(addr.port())
+                    .tls(tls_cfg.clone())
+                    .timeout(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)));
+            if let Some(ref c) = creds {
+                builder = builder.credentials(c.clone());
+            }
+            builder.build()
+        })
+        .collect();
     let from_mbox: lettre::message::Mailbox = match cfg.from.trim().parse() {
         Ok(m) => m,
         Err(e) => {
@@ -667,9 +674,22 @@ async fn send_smtp(
             }
         };
 
-        match mailer.send(email).await {
-            Ok(_) => sent += 1,
-            Err(e) => errors.push(NotifyError::Smtp(format!("recipient '{recipient}': {e}"))),
+        let mut delivered = false;
+        let mut last_err: Option<String> = None;
+        for mailer in &mailers {
+            match mailer.send(email.clone()).await {
+                Ok(_) => {
+                    sent += 1;
+                    delivered = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                }
+            }
+        }
+        if !delivered && let Some(e) = last_err {
+            errors.push(NotifyError::Smtp(format!("recipient '{recipient}': {e}")));
         }
     }
     (sent, errors)

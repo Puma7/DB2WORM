@@ -1683,6 +1683,8 @@ Attributes = D
         assert!(validate_extra_7z_switch("-m0=ppmd:mem2g").is_err());
         assert!(validate_extra_7z_switch("-m0=lzma2:mt=32").is_err());
         assert!(validate_extra_7z_switch("-m0=lzma2:mton").is_err());
+        assert!(validate_extra_7z_switch("-m0=:d=16m").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mt=off").is_ok());
 
         // `SevenZipConfig::validate()` enforces `max_threads` 1..=16 (#18).
         let mut cfg = SevenZipConfig::discover().unwrap_or_else(|_| SevenZipConfig {

@@ -610,5 +610,42 @@ mod tests {
         assert!(
             validate_notification_url("http://[2002:a9fe:a9fe::]/latest/meta-data", true).is_err()
         );
+
+        // 4) UTF-16 truncation respects surrogate pairs (non-BMP emoji = 2 UTF-16 units, #35).
+        let emoji_msg = "🔥".repeat(2500);
+        let truncated = channels::truncate_utf16_units(&emoji_msg, 3900, "\n… [truncated]");
+        let units: usize = truncated.chars().map(char::len_utf16).sum();
+        assert!(units <= 3900 + "\n… [truncated]".encode_utf16().count());
+        assert!(truncated.ends_with("\n… [truncated]"));
+        assert_eq!(channels::truncate_utf16_units("short", 100, "..."), "short");
+    }
+
+    #[tokio::test]
+    async fn dead_man_switch_returns_http_status_error_on_non_2xx() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let notifier = Notifier::new(NotifyConfig {
+            dead_man_switch_url: Some(format!("http://{addr}/ping")),
+            allow_insecure_local_urls: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = notifier
+            .ping_dead_man_switch(db2worm_core::OperationId::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NotifyError::HttpStatus { status: 503, .. }));
+        srv.await.unwrap();
     }
 }
