@@ -202,7 +202,29 @@ pub fn has_active_sql_browser_service(stdout: &str) -> bool {
     })
 }
 
-/// Parses `sc.exe queryex type= service state= active` output for active local database services
+/// Extracts the continuation resume index from an `sc.exe queryex` `MORE_DATA` (exit 234) notice
+/// across English and localized Windows outputs (e.g. `... resume index 17`, `... Index 17`, `Resume Index = 42`).
+#[must_use]
+pub fn parse_sc_resume_index(stdout: &str) -> Option<u32> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_more_data = lower.contains("enumservicesstatus")
+            || lower.contains("more_data")
+            || lower.contains("resume index")
+            || lower.contains("weitere daten");
+        if is_more_data
+            && let Some(last) = trimmed.split([' ', '=', ':']).rfind(|t| !t.is_empty())
+            && let Ok(idx) = last.parse::<u32>()
+            && idx > 0
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Parses `sc.exe queryex type= service` output for active local database services
 /// together with their OS process IDs (`PID`).
 ///
 /// Never guesses a default port or sets `service_verified = true` on its own — socket ownership
@@ -467,15 +489,25 @@ pub fn parse_netstat_listening_pids(stdout: &str) -> BTreeMap<u32, Vec<u16>> {
     map
 }
 
-/// Parses `systemctl show --property=Id,MainPID <units...>` output into `unit_name -> MainPID`.
+/// Parses `systemctl show --property=Id,MainPID <units...>` output into `unit_name -> MainPID`,
+/// independent of the order in which systemd emits `Id` and `MainPID` within each record.
 #[must_use]
 pub fn parse_systemctl_show_pids(stdout: &str) -> BTreeMap<String, u32> {
     let mut map = BTreeMap::new();
     let mut cur_id: Option<String> = None;
+    let mut cur_pid: Option<u32> = None;
+    let flush =
+        |id: &mut Option<String>, pid: &mut Option<u32>, out: &mut BTreeMap<String, u32>| {
+            if let (Some(u), Some(p)) = (id.take(), pid.take())
+                && p > 0
+            {
+                out.insert(u, p);
+            }
+        };
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            cur_id = None;
+            flush(&mut cur_id, &mut cur_pid, &mut map);
             continue;
         }
         if let Some(id) = trimmed.strip_prefix("Id=") {
@@ -484,11 +516,11 @@ pub fn parse_systemctl_show_pids(stdout: &str) -> BTreeMap<String, u32> {
         } else if let Some(pid_str) = trimmed.strip_prefix("MainPID=")
             && let Ok(pid) = pid_str.trim().parse::<u32>()
             && pid > 0
-            && let Some(ref id) = cur_id
         {
-            map.insert(id.clone(), pid);
+            cur_pid = Some(pid);
         }
     }
+    flush(&mut cur_id, &mut cur_pid, &mut map);
     map
 }
 
@@ -870,18 +902,43 @@ async fn query_local_os_services() -> OsDiscoverySnapshot {
     #[cfg(windows)]
     {
         let sc_fut = async {
-            let mut cmd = tokio::process::Command::new("sc.exe");
-            cmd.args(["queryex", "type=", "service", "state=", "active"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            if let Ok(Ok(out)) = timeout(SERVICE_CMD_TIMEOUT, cmd.output()).await
-                && out.status.success()
-            {
-                let text = String::from_utf8_lossy(&out.stdout);
+            // `sc.exe queryex type= service` lists active services by default (`state= active` is invalid
+            // in Windows sc.exe and returns exit 87!). Use the max 256 KiB Win32 EnumServicesStatusEx buffer
+            // and continue via `ri=` if Windows still returns ERROR_MORE_DATA (234).
+            const ERROR_MORE_DATA: i32 = 234;
+            let mut full_text = String::new();
+            let mut resume_index: u32 = 0;
+            for _ in 0..16 {
+                let mut cmd = tokio::process::Command::new("sc.exe");
+                cmd.args(["queryex", "type=", "service", "bufsize=", "262144"]);
+                if resume_index > 0 {
+                    cmd.args(["ri=", &resume_index.to_string()]);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let Ok(Ok(out)) = timeout(SERVICE_CMD_TIMEOUT, cmd.output()).await else {
+                    break;
+                };
+                let code = out.status.code();
+                if !out.status.success() && code != Some(ERROR_MORE_DATA) {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&out.stdout);
+                full_text.push_str(&chunk);
+                full_text.push('\n');
+                if out.status.success() {
+                    break;
+                }
+                match parse_sc_resume_index(&chunk) {
+                    Some(next) if next > resume_index => resume_index = next,
+                    _ => break,
+                }
+            }
+            if !full_text.is_empty() {
                 return (
-                    parse_windows_sc_queryex(&text),
-                    has_active_sql_browser_service(&text),
+                    parse_windows_sc_queryex(&full_text),
+                    has_active_sql_browser_service(&full_text),
                 );
             }
             (Vec::new(), false)
@@ -1197,6 +1254,19 @@ SERVICE_NAME:
 ";
         assert!(has_active_sql_browser_service(sc_out));
         assert!(!has_active_sql_browser_service("SERVICE_NAME: Spooler\n"));
+        assert_eq!(
+            parse_sc_resume_index(
+                "[SC] EnumServicesStatus: MORE_DATA, need 25258 bytes resume index 17\n"
+            ),
+            Some(17)
+        );
+        assert_eq!(
+            parse_sc_resume_index(
+                "[SC] EnumServicesStatus: weitere Daten, benötigt 25258 Bytes fortsetzen bei Index 42\n"
+            ),
+            Some(42)
+        );
+        assert_eq!(parse_sc_resume_index("SERVICE_NAME: MSSQLSERVER\n"), None);
         let win_with_pids = parse_windows_sc_queryex(sc_out);
         assert_eq!(win_with_pids.len(), 7);
         // Raw OS service records NEVER claim `service_verified` or guess default ports before PID socket binding!
@@ -1277,15 +1347,19 @@ oracle-xe.service loaded active running Oracle XE
         );
         assert!(lin.iter().any(|s| s.engine == DetectedEngineKind::MsSql));
 
+        // Exercise BOTH property orderings (`MainPID` before `Id` AND `Id` before `MainPID`, plus MainPID=0)
         let show_out = "\
-Id=postgresql@16-main.service
 MainPID=1842
+Id=postgresql@16-main.service
+
+Id=postgresql.service
+MainPID=0
 
 Id=mssql-server.service
-MainPID=2310
-";
+MainPID=2310";
         let unit_pids = parse_systemctl_show_pids(show_out);
         assert_eq!(unit_pids.get("postgresql@16-main.service"), Some(&1842));
+        assert_eq!(unit_pids.get("postgresql.service"), None);
         assert_eq!(unit_pids.get("mssql-server.service"), Some(&2310));
 
         let ss_out = "\
