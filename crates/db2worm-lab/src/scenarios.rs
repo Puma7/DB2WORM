@@ -14,9 +14,9 @@ use db2worm_core::{
 use db2worm_daemon::{
     AppState, ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions,
     DaemonConfig, DatabaseSelectionMode, DatabaseTargetConfig, DbmsConnectionConfig,
-    JobOptionsConfig, JobScheduleConfig, OperatingMode, RestoreMirrorMode, RestoreMirrorTaskConfig,
-    ServerRole, StandbyDbState, StandbyStateStore, Theme, build_router, save_admin_token_in_vault,
-    save_observed_worm_level, save_secret,
+    JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord, RestoreMirrorMode,
+    RestoreMirrorTaskConfig, ServerRole, StandbyDbState, StandbyStateStore, Theme, build_router,
+    save_admin_token_in_vault, save_observed_worm_level, save_secret,
 };
 use db2worm_storage::NasVendorProfile;
 use serde::{Deserialize, Serialize};
@@ -547,21 +547,21 @@ impl LabSandbox {
                 cfg.connections.push(make_mssql_conn(
                     "mssql-erp",
                     "SQL Server 2022 — ERP",
-                    "10.0.10.21",
+                    "203.0.113.21",
                     Some(1433),
                     Some("WAWI"),
                 ));
                 cfg.connections.push(make_mssql_conn(
                     "mssql-crm",
                     "SQL Server 2025 — CRM",
-                    "10.0.10.22",
+                    "203.0.113.22",
                     Some(1433),
                     None,
                 ));
                 cfg.connections.push(make_pg_conn(
                     "pg-shop",
                     "PostgreSQL 17 — Online Shop",
-                    "10.0.10.30",
+                    "203.0.113.30",
                     Some(5432),
                 ));
                 cfg.jobs.push(BackupJobConfig {
@@ -630,7 +630,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "eazybusiness",
-                    "mssql:10.0.10.21:1433:WAWI:eazybusiness",
+                    "mssql:203.0.113.21:1433:WAWI:eazybusiness",
                     now,
                     false,
                 )?;
@@ -639,7 +639,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "CentauroCRM",
-                    "mssql:10.0.10.22:1433:-:CentauroCRM",
+                    "mssql:203.0.113.22:1433:-:CentauroCRM",
                     now,
                     false,
                 )?;
@@ -648,7 +648,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "shop_pg",
-                    "postgresql:10.0.10.30:5432:-:shop_pg",
+                    "postgresql:203.0.113.30:5432:-:shop_pg",
                     now - Duration::hours(1),
                     PgGlobalsStatus::Included,
                 )?;
@@ -698,52 +698,91 @@ impl LabSandbox {
         let existing = cat
             .list_backups(Some(&db_name), 256)
             .map_err(|e| format!("query catalog: {e}"))?;
+        // `list_backups` sorts by integer `created_at_epoch DESC`; advance `ts` by at least 1 whole
+        // second beyond the newest existing epoch AND locate the highest-LSN backup explicitly so
+        // rapid back-to-back injections always extend the chain monotonically.
+        let latest_row = existing.iter().max_by_key(|r| {
+            let lsn = r
+                .manifest
+                .mssql_lsn
+                .as_ref()
+                .and_then(|m| m.last_lsn.parse::<u128>().ok())
+                .unwrap_or(0);
+            (r.manifest.created_at_epoch, lsn)
+        });
+        let ts = latest_row
+            .map(|r| r.manifest.created_at_utc)
+            .map_or(now, |latest| {
+                if now.timestamp() <= latest.timestamp() {
+                    latest + Duration::seconds(1)
+                } else {
+                    now
+                }
+            });
 
-        let is_pg = existing
-            .first()
-            .is_some_and(|r| r.manifest.engine == DatabaseEngine::PostgreSql);
+        let is_pg = latest_row.is_some_and(|r| r.manifest.engine == DatabaseEngine::PostgreSql);
         let manifest = if is_pg {
             write_postgres_artifact(
                 &self.worm_dir,
                 &cfg.storage.subdir,
                 &db_name,
-                existing
-                    .first()
+                latest_row
                     .and_then(|r| r.manifest.source_id.as_deref())
                     .unwrap_or("postgresql:127.0.0.1:5432:-:shop_pg"),
-                now,
+                ts,
                 PgGlobalsStatus::Included,
             )?
         } else {
-            let (full_guid, fork_id, prev_last_lsn, full_lsn) = existing
+            // Derive continuation LSN from the newest/highest-LSN backup, and differential base from the newest regular FULL.
+            let latest_lsn_meta = latest_row.and_then(|r| r.manifest.mssql_lsn.as_ref());
+            let latest_full_meta = existing
                 .iter()
-                .rev()
-                .find_map(|r| r.manifest.mssql_lsn.as_ref())
-                .map(|m| {
-                    let next_base = m.last_lsn.parse::<u128>().unwrap_or(20_000_000_000_100_001);
-                    (
-                        m.differential_base_guid
-                            .clone()
-                            .unwrap_or_else(|| m.backup_set_guid.clone()),
-                        m.recovery_fork_id.clone(),
-                        next_base,
-                        m.database_backup_lsn.clone(),
-                    )
+                .filter(|r| r.manifest.backup_kind == BackupKind::Full && !r.manifest.is_copy_only)
+                .max_by_key(|r| {
+                    let lsn = r
+                        .manifest
+                        .mssql_lsn
+                        .as_ref()
+                        .and_then(|m| m.last_lsn.parse::<u128>().ok())
+                        .unwrap_or(0);
+                    (r.manifest.created_at_epoch, lsn)
+                })
+                .and_then(|r| r.manifest.mssql_lsn.as_ref());
+            let (full_guid, full_lsn) = latest_full_meta
+                .map(|m| (m.backup_set_guid.clone(), m.database_backup_lsn.clone()))
+                .or_else(|| {
+                    latest_lsn_meta.map(|m| {
+                        (
+                            m.differential_base_guid
+                                .clone()
+                                .unwrap_or_else(|| m.backup_set_guid.clone()),
+                            m.database_backup_lsn.clone(),
+                        )
+                    })
                 })
                 .unwrap_or_else(|| {
                     (
                         "33333333-3333-3333-3333-333333333333".to_string(),
-                        "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC".to_string(),
-                        20_000_000_000_100_001,
                         "20000000001000001".to_string(),
                     )
                 });
+            let (fork_id, prev_last_lsn) = latest_lsn_meta
+                .map(|m| {
+                    (
+                        m.recovery_fork_id.clone(),
+                        m.last_lsn.parse::<u128>().unwrap_or(20_000_000_000_100_001),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC".to_string(),
+                        20_000_000_000_100_001,
+                    )
+                });
+            let suffix = ts.timestamp_micros().unsigned_abs() % 1_000_000_000_000;
             let (first_lsn, last_lsn, db_lsn, diff_base, guid) = match kind {
                 BackupKind::Full => {
-                    let g = format!(
-                        "44444444-4444-4444-4444-{:012}",
-                        now.timestamp().unsigned_abs() % 1_000_000_000_000
-                    );
+                    let g = format!("44444444-4444-4444-4444-{suffix:012}");
                     let f = prev_last_lsn + 100_000;
                     (f, f + 50_000, f.to_string(), None, g)
                 }
@@ -754,10 +793,7 @@ impl LabSandbox {
                         f + 50_000,
                         full_lsn,
                         Some(full_guid),
-                        format!(
-                            "55555555-5555-5555-5555-{:012}",
-                            now.timestamp().unsigned_abs() % 1_000_000_000_000
-                        ),
+                        format!("55555555-5555-5555-5555-{suffix:012}"),
                     )
                 }
                 BackupKind::Log => (
@@ -765,10 +801,7 @@ impl LabSandbox {
                     prev_last_lsn + 25_000,
                     full_lsn,
                     None,
-                    format!(
-                        "66666666-6666-6666-6666-{:012}",
-                        now.timestamp().unsigned_abs() % 1_000_000_000_000
-                    ),
+                    format!("66666666-6666-6666-6666-{suffix:012}"),
                 ),
             };
             write_mssql_artifact(
@@ -780,7 +813,7 @@ impl LabSandbox {
                     .and_then(|r| r.manifest.source_id.as_deref())
                     .unwrap_or("mssql:127.0.0.1:1433:WAWI:injected"),
                 kind,
-                now,
+                ts,
                 MsSqlLsnMetadata {
                     first_lsn: first_lsn.to_string(),
                     last_lsn: last_lsn.to_string(),
@@ -790,8 +823,8 @@ impl LabSandbox {
                     differential_base_guid: diff_base,
                     recovery_fork_id: fork_id,
                     is_damaged: false,
-                    backup_start_utc: Some(now - Duration::seconds(20)),
-                    backup_finish_utc: Some(now),
+                    backup_start_utc: Some(ts - Duration::seconds(20)),
+                    backup_finish_utc: Some(ts),
                     server_utc_offset_minutes: Some(60),
                     logical_files: default_mssql_logical_files(&db_name),
                     has_backup_checksums: Some(true),
@@ -839,7 +872,6 @@ impl LabSandbox {
             .map_err(|e| format!("query catalog: {e}"))?;
         let (fork_id, db_lsn, source_id) = existing
             .iter()
-            .rev()
             .find_map(|r| {
                 r.manifest.mssql_lsn.as_ref().map(|m| {
                     (
@@ -953,18 +985,48 @@ impl LabSandbox {
     }
 
     /// Updates `standby_state.json` to simulate a healthy warm-standby sync or `CHECKDB` corruption.
+    ///
+    /// Associates the entry with the matching configured `[[restore_tasks]]` entry (if present) so the
+    /// live `/restore` page reflects the injected status immediately.
     pub fn inject_standby_state(&self, raw_db: &str, healthy: bool) -> Result<(), String> {
         let db_name = validate_lab_db_name(raw_db)?;
         let now = Utc::now();
+        let cfg = self
+            .app_state
+            .config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (task_id, target_db, restore_mode) = cfg
+            .restore_tasks
+            .iter()
+            .find(|t| t.source_database.eq_ignore_ascii_case(&db_name) || t.source_database == "*")
+            .or_else(|| cfg.restore_tasks.first())
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.target_database_name
+                        .clone()
+                        .unwrap_or_else(|| db_name.clone()),
+                    t.restore_mode,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "lab-standby".to_string(),
+                    format!("{db_name}_Standby"),
+                    RestoreMirrorMode::Standby,
+                )
+            });
         let mut store = StandbyStateStore::load(&self.data_dir);
-        let key = format!("lab-standby::{db_name}");
+        let key = format!("{task_id}::{db_name}");
         store.entries.insert(
             key,
             StandbyDbState {
-                task_id: "lab-standby".to_string(),
+                task_id,
                 source_key: db_name.clone(),
                 source_database: db_name.clone(),
-                target_database: format!("{db_name}_Standby"),
+                target_database: target_db,
                 engine: DatabaseEngine::MsSql,
                 applied_full_guid: Some("11111111-1111-1111-1111-111111111111".to_string()),
                 applied_recovery_fork_id: Some("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".to_string()),
@@ -988,7 +1050,7 @@ impl LabSandbox {
                     "11111111-1111-1111-1111-111111111111".to_string(),
                 ),
                 last_attempted_checkdb_utc: Some(now),
-                applied_restore_mode: Some(RestoreMirrorMode::Standby),
+                applied_restore_mode: Some(restore_mode),
             },
         );
         store
@@ -1447,22 +1509,38 @@ fn write_worm_part_file(
 
 fn write_pending_upload_stub(data_dir: &Path, db_name: &str) -> Result<(), String> {
     let dir = data_dir.join("pending_uploads");
+    let staging_dir = data_dir.join("staging").join("lab-pending");
     fs::create_dir_all(&dir).map_err(|e| format!("create pending_uploads: {e}"))?;
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("create pending staging: {e}"))?;
+    let native_path = staging_dir.join("pending.trn");
+    fs::write(&native_path, b"DB2WORM-LAB-PENDING-TRN")
+        .map_err(|e| format!("write pending trn: {e}"))?;
     let id = BackupId::new();
-    let payload = serde_json::json!({
-        "backup_id": id,
-        "database_name": db_name,
-        "engine": "mssql",
-        "backup_kind": "LOG",
-        "is_copy_only": false,
-        "staging_dir": data_dir.join("staging").join("lab-pending"),
-        "local_native_path": data_dir.join("staging").join("lab-pending").join("pending.trn"),
-        "original_file_name": "pending.trn",
-        "original_size_bytes": 65536,
-        "server_free_bytes": 280 * GIB,
-    });
+    let rec = PendingUploadRecord {
+        backup_id: id,
+        database_name: db_name.to_string(),
+        engine: DatabaseEngine::MsSql,
+        backup_kind: BackupKind::Log,
+        is_copy_only: false,
+        staging_dir,
+        local_native_path: native_path,
+        original_file_name: "pending.trn".to_string(),
+        original_size_bytes: 23,
+        sidecar_files: Vec::new(),
+        mssql_lsn: None,
+        source_id: Some(format!("mssql:127.0.0.1:1433:WAWI:{db_name}")),
+        pg_globals_status: None,
+        archive_format: ArchiveFormat::SevenZip,
+        subfolder_per_database: true,
+        local_archive_path: None,
+        manifest: None,
+        server_free_bytes: 280 * GIB,
+        created_at_utc: Utc::now(),
+    };
+    let payload =
+        serde_json::to_string_pretty(&rec).map_err(|e| format!("serialize pending record: {e}"))?;
     let file = dir.join(format!("{id}.json"));
-    fs::write(&file, payload.to_string()).map_err(|e| format!("write pending stub: {e}"))?;
+    fs::write(&file, payload).map_err(|e| format!("write pending stub: {e}"))?;
     Ok(())
 }
 

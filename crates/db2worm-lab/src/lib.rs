@@ -50,11 +50,14 @@ pub struct RunningLab {
 }
 
 impl RunningLab {
-    /// Gracefully shuts down both loopback servers and cleans up the ephemeral sandbox.
+    /// Gracefully shuts down both loopback servers, drains running sandbox jobs, and cleans up temp data.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.ui_task.await;
         let _ = self.lab_task.await;
+        self.controller
+            .drain_all_sandboxes(std::time::Duration::from_secs(5))
+            .await;
     }
 }
 
@@ -312,6 +315,35 @@ mod tests {
             .unwrap();
         assert_eq!(inj_log.status(), reqwest::StatusCode::OK);
 
+        // Second consecutive LOG must continue monotonically from the first injected LOG (newest-first!).
+        let inj_log_2 = client
+            .post(format!("{ctl}/api/lab/inject/backup"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "kind": "LOG" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_log_2.status(), reqwest::StatusCode::OK);
+        {
+            let sb = lab.controller.active_sandbox();
+            let rows = sb
+                .app_state
+                .catalog
+                .lock()
+                .unwrap()
+                .list_backups(Some("eazybusiness"), 10)
+                .unwrap();
+            let newest = rows[0].manifest.mssql_lsn.as_ref().unwrap();
+            let prev = rows[1].manifest.mssql_lsn.as_ref().unwrap();
+            assert_eq!(
+                newest.first_lsn, prev.last_lsn,
+                "consecutive injected LOG must link directly to the newest backup's last_lsn"
+            );
+            assert!(
+                newest.last_lsn.parse::<u128>().unwrap() > 20_000_000_000_040_001,
+                "injected LOG chain must advance beyond seeded backups"
+            );
+        }
+
         let inj_pg = client
             .post(format!("{ctl}/api/lab/inject/backup"))
             .json(&serde_json::json!({ "database": "shop_pg", "kind": "FULL" }))
@@ -547,6 +579,49 @@ mod tests {
             let snap: serde_json::Value = sw.json().await.unwrap();
             assert_eq!(snap["scenario"], sc);
 
+            if sc == "broken-chain-alert" {
+                let sb = lab.controller.active_sandbox();
+                assert_eq!(
+                    db2worm_daemon::list_pending_uploads(&sb.data_dir, None).len(),
+                    1,
+                    "broken-chain-alert must seed a real deserializable PendingUploadRecord"
+                );
+            }
+            if sc == "hotspare-standby" {
+                let inj_hs = client
+                    .post(format!("{ctl}/api/lab/inject/standby"))
+                    .json(&serde_json::json!({ "database": "ERP_Finance", "healthy": true }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(inj_hs.status(), reqwest::StatusCode::OK);
+                let sb = lab.controller.active_sandbox();
+                let st = db2worm_daemon::StandbyStateStore::load(&sb.data_dir);
+                let entries = st.entries_for_task("nightly-hotspare");
+                let erp = entries
+                    .iter()
+                    .find(|e| e.source_database == "ERP_Finance")
+                    .expect("nightly-hotspare ERP_Finance entry");
+                assert_eq!(erp.last_checkdb_passed, Some(true));
+                assert!(erp.last_error.is_none());
+            }
+            if sc == "multi-server-enterprise" {
+                // Hold a lease across a switch so retired sandbox retention & pruning are exercised!
+                let lease = lab.controller.active_sandbox();
+                let cfg_text = std::fs::read_to_string(&lease.cfg_path).unwrap();
+                assert!(cfg_text.contains("203.0.113.21"));
+                assert!(!cfg_text.contains("10.0.10."));
+                let _ = lab
+                    .controller
+                    .switch_scenario(ScenarioId::HealthyBackup)
+                    .unwrap();
+                assert!(
+                    lease.cfg_path.is_file(),
+                    "leased sandbox TempDir must remain intact until lease drops"
+                );
+                drop(lease);
+                lab.controller.prune_idle_retired_sandboxes();
+            }
             if sc == "remote-auth-login" {
                 // Auth scenario protects /export/config.toml with 401 and renders demo token banner in panel!
                 let unauth = client

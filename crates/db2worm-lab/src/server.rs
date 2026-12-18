@@ -50,7 +50,8 @@ pub struct LabStateSnapshot {
 }
 
 pub struct LabController {
-    pub sandbox: RwLock<LabSandbox>,
+    pub sandbox: RwLock<Arc<LabSandbox>>,
+    retired_sandboxes: Mutex<Vec<Arc<LabSandbox>>>,
     pub sink_events: Mutex<VecDeque<CapturedSinkEvent>>,
     sink_seq: AtomicU64,
     pub lab_base_url: String,
@@ -77,7 +78,8 @@ impl LabController {
             default_theme,
         )?;
         Ok(Self {
-            sandbox: RwLock::new(sandbox),
+            sandbox: RwLock::new(Arc::new(sandbox)),
+            retired_sandboxes: Mutex::new(Vec::new()),
             sink_events: Mutex::new(VecDeque::with_capacity(MAX_SINK_EVENTS)),
             sink_seq: AtomicU64::new(1),
             lab_base_url,
@@ -88,18 +90,63 @@ impl LabController {
         })
     }
 
+    /// Returns a cloned owning handle to the active sandbox so in-flight requests retain its `TempDir`.
+    #[must_use]
+    pub fn active_sandbox(&self) -> Arc<LabSandbox> {
+        self.sandbox
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Drops retired sandboxes once all in-flight UI requests and background coordinator jobs finish.
+    pub fn prune_idle_retired_sandboxes(&self) {
+        let mut retired = self
+            .retired_sandboxes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        retired.retain(|sb| {
+            sb.app_state.coordinator.running_jobs_count() > 0 || Arc::strong_count(sb) > 1
+        });
+    }
+
+    /// Waits for background jobs across the active and any retired sandboxes to finish before drop.
+    pub async fn drain_all_sandboxes(&self, max_wait: std::time::Duration) {
+        let active = self.active_sandbox();
+        active.app_state.coordinator.drain(max_wait).await;
+        let retired: Vec<Arc<LabSandbox>> = {
+            let mut guard = self
+                .retired_sandboxes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for sb in retired {
+            sb.app_state.coordinator.drain(max_wait).await;
+        }
+    }
+
     pub fn switch_scenario(&self, scenario: ScenarioId) -> Result<LabStateSnapshot, String> {
-        let fresh = LabSandbox::seed(
+        let fresh = Arc::new(LabSandbox::seed(
             scenario,
             &self.lab_base_url,
             &self.ui_bind_addr,
             self.default_locale,
             self.default_theme,
-        )?;
-        {
+        )?);
+        let previous = {
             let mut guard = self.sandbox.write().unwrap_or_else(|p| p.into_inner());
-            *guard = fresh;
+            std::mem::replace(&mut *guard, fresh)
+        };
+        if previous.app_state.coordinator.running_jobs_count() > 0
+            || Arc::strong_count(&previous) > 1
+        {
+            self.retired_sandboxes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(previous);
         }
+        self.prune_idle_retired_sandboxes();
         Ok(self.snapshot())
     }
 
@@ -188,18 +235,21 @@ async fn forward_to_active_ui(
     State(controller): State<Arc<LabController>>,
     req: Request,
 ) -> Response {
-    let router = {
-        let sb = controller.sandbox.read().unwrap_or_else(|p| p.into_inner());
-        sb.ui_router.clone()
-    };
-    match router.oneshot(req).await {
+    // Retain an owning `Arc<LabSandbox>` lease across the full request lifecycle so a concurrent
+    // scenario switch never deletes the `TempDir` backing an in-flight UI request.
+    let sandbox_lease = controller.active_sandbox();
+    let router = sandbox_lease.ui_router.clone();
+    let resp = match router.oneshot(req).await {
         Ok(resp) => resp,
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Lab UI dispatch error: {err}"),
         )
             .into_response(),
-    }
+    };
+    drop(sandbox_lease);
+    controller.prune_idle_retired_sandboxes();
+    resp
 }
 
 /// Builds the Lab Control Panel + live Notification Sink router (loopback-only).
