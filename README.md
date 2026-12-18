@@ -232,10 +232,12 @@ All schedules run in **UTC** (the Web UI shows a live preview of the exact clock
 - **`retention_days` (`>= worm_lock_days`):** Defines when DB2WORM cleans up **unlocked, expired** backup chains after the WORM lock expires (and **only** once a newer complete chain exists).
 - **`quota_gb`:** Purely a local monitoring budget used to calculate the **days-remaining storage exhaustion forecast** and send early capacity alerts.
 
-### Restore Test Safety Guarantee (*Never Touches Production DBs*)
+### Restore Test Safety Guarantee (*Never Overwrites Production DBs*)
 
-- **Scheduled / Manual `Run Restore Test`:** Downloads real archives from WORM storage into an **isolated temporary directory**, verifies SHA-256 hashes, decrypts `.7z`/`.zip`, validates backup headers (`RESTORE VERIFYONLY` / `pg_restore --list`), records the proof in History, and deletes the temporary folder immediately. **It never writes to or modifies your production database.**
-- **Automated Live `DBCC CHECKDB (DATA_PURITY)`:** Runs **only** on a **separate** standby/test SQL Server explicitly configured under **Restore & Mirror**, inside a dedicated temporary `*_DB2WORM_Check` database that is dropped right after verification.
+- **Scheduled / Manual `Run Restore Test`:** Downloads real archives from WORM storage into an isolated temporary directory, verifies SHA-256 hashes, decrypts `.7z`/`.zip`, validates headers, and then performs an **isolated live restore + integrity check** (`DBCC CHECKDB (DATA_PURITY)` on MS SQL / `pg_restore` + `pg_class` on PostgreSQL) into a dedicated temporary **`<db>_RestoreTest`** database followed by an immediate `DROP DATABASE` and temp-dir cleanup. **Your production database itself is never overwritten or modified.**
+- **Standby Offload vs. Same-Server `_RestoreTest` Fallback:**
+  - When a dedicated Warm-Standby / Test server is configured under **Restore & Mirror**, live restore verification runs **offloaded on that separate server** (zero load on production; scheduled Warm-Standby verification also uses isolated `*_DB2WORM_Check` databases).
+  - **When no dedicated standby target is configured**, `Run Restore Test` / scheduled `RestoreTest` **falls back to restoring side-by-side into `<db>_RestoreTest` on the source database instance itself** — ensure temporary free disk space and schedule the weekly test during a low-traffic window to account for `CHECKDB` I/O/CPU load.
 
 ### Optional Archive Encryption & Push Alerts (Telegram, Webhooks, SMTP)
 

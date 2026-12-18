@@ -763,7 +763,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field">
           <label class="field-label" for="restore_test_weekday">
             {% if is_de %}Restore-Test Wochentag{% else %}Restore Test Weekday{% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wochentag für die automatische wöchentliche Wiederherstellungsprüfung. Läuft komplett isoliert in einem Temp-Ordner (SHA-256 + Entschlüsselung + Kettenprüfung) — berührt NIEMALS deine Produktivdatenbank!{% else %}Weekday for the automated weekly restore check. Runs strictly in an isolated temp directory (SHA-256 + decryption + chain verify) — NEVER touches your production database!{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wochentag für die automatische wöchentliche Wiederherstellungsprüfung: lädt Archive in einen Temp-Ordner (SHA-256 + Entschlüsselung) und spielt isoliert als temporäre &lt;db&gt;_RestoreTest-DB + Konsistenzprüfung ein (bevorzugt auf separatem Standby-/Test-Server, sonst per Fallback auf derselben Instanz — überschreibt NIEMALS die Produktivdatenbank!).{% else %}Weekday for the automated weekly restore check: downloads archives into a temp dir (SHA-256 + decryption) and runs an isolated live restore + integrity check into a temporary &lt;db&gt;_RestoreTest DB (prefers a separate standby/test server, falls back to the same instance if none is configured — NEVER overwrites your production database!).{% endif %}">?</span>
           </label>
           <select id="restore_test_weekday" name="restore_test_weekday" onchange="updateLiveSchedulePreview()">
             <option value="1"{% if cfg_restore_test_weekday == 1 %} selected{% endif %}>{% if is_de %}Montag{% else %}Monday{% endif %}</option>
@@ -791,8 +791,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
       </div>
       <div class="small muted" style="margin-top:8px;">
-        <span class="badge badge-ok" style="margin-right:6px;">✓ {% if is_de %}Berührt niemals Produktivdatenbanken{% else %}Never touches production databases{% endif %}</span>
-        {% if is_de %}Der Restore-Test lädt Archive vom NAS in einen isolierten Temp-Ordner, prüft SHA-256, Entschlüsselung &amp; Backup-Header und löscht den Temp-Ordner danach wieder. Echtes Einspielen + <code>DBCC CHECKDB</code> läuft ausschließlich auf separat eingerichteten Test-/Standby-Servern unter <em>Restore &amp; Mirror</em>.{% else %}Restore verification downloads archives into an isolated temp folder, verifies SHA-256, decryption &amp; backup headers, and cleans up immediately. Live restore + <code>DBCC CHECKDB</code> only runs on separate standby/test servers configured under <em>Restore &amp; Mirror</em>.{% endif %}
+        <span class="badge badge-ok" style="margin-right:6px;">✓ {% if is_de %}Überschreibt niemals Produktivdatenbanken{% else %}Never overwrites production databases{% endif %}</span>
+        {% if is_de %}Der Restore-Test lädt die neueste Kette vom NAS in einen Temp-Ordner (SHA-256 &amp; Entschlüsselung) und führt danach eine isolierte Live-Wiederherstellung + <code>DBCC CHECKDB</code> / <code>pg_restore</code> in eine temporäre <code>&lt;db&gt;_RestoreTest</code>-Datenbank mit sofortigem <code>DROP DATABASE</code> aus. Ist ein separater Standby-/Test-Server unter <em>Restore &amp; Mirror</em> eingerichtet, läuft dies komplett ausgelagert dort; <strong>ohne Standby-Ziel</strong> erfolgt der isolierte <code>_RestoreTest</code>-Fallback auf derselben Server-Instanz (benötigt dort temporär Plattenplatz &amp; CPU/I/O, überschreibt die Produktiv-DB aber niemals).{% else %}Restore verification downloads the latest chain into a temp folder (SHA-256 &amp; decryption) and then executes an isolated live restore + <code>DBCC CHECKDB</code> / <code>pg_restore</code> into a temporary <code>&lt;db&gt;_RestoreTest</code> database followed by immediate <code>DROP DATABASE</code>. When a dedicated standby/test server is configured under <em>Restore &amp; Mirror</em>, it runs offloaded there; <strong>without a standby target</strong>, it falls back to side-by-side <code>&lt;db&gt;_RestoreTest</code> on the same DB instance (incurring temporary disk &amp; CHECKDB load there, while never overwriting the production DB).{% endif %}
       </div>
     </div>
 
@@ -1238,13 +1238,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
     <div class="sub-panel" style="margin-top:0;">
       <h4>{{ btn_restore_test }}</h4>
-      <div style="margin:6px 0;"><span class="badge badge-ok">✓ {% if is_de %}Berührt niemals Produktivdatenbanken{% else %}Never touches production DBs{% endif %}</span></div>
+      <div style="margin:6px 0;"><span class="badge badge-ok">✓ {% if is_de %}Überschreibt niemals Produktiv-DBs{% else %}Never overwrites production DBs{% endif %}</span></div>
       <p class="small muted" style="margin-bottom:12px;">
-        {% if is_de %}Lädt die neueste Backup-Kette vom NAS in einen <strong>isolierten Temp-Ordner</strong>, prüft SHA-256, Entschlüsselung &amp; Backup-Header und räumt danach auf. Kein ungewolltes Überschreiben laufender Datenbanken!{% else %}Downloads the newest backup chain from NAS into an <strong>isolated temp folder</strong>, verifies SHA-256, decryption &amp; backup headers, and cleans up. Never touches live production databases!{% endif %}
+        {% if is_de %}Lädt die neueste Backup-Kette vom NAS in einen Temp-Ordner (SHA-256 &amp; Entschlüsselung) und spielt sie isoliert als temporäre <code>&lt;db&gt;_RestoreTest</code>-DB + <code>CHECKDB</code> ein (mit sofortigem <code>DROP</code>). Bevorzugt einen separaten Standby-Server; ohne Standby-Ziel läuft der <code>_RestoreTest</code>-Fallback auf derselben Instanz (temporäre Platten-/CPU-Last, überschreibt die Produktiv-DB niemals).{% else %}Downloads the newest backup chain from NAS into a temp folder (SHA-256 &amp; decryption) and performs an isolated restore + <code>CHECKDB</code> into a temporary <code>&lt;db&gt;_RestoreTest</code> DB (dropped immediately). Prefers a separate standby server; without one, falls back to <code>_RestoreTest</code> on the same instance (temporary disk/CPU load, never overwrites the live production DB).{% endif %}
       </p>
       <form method="post" action="/actions/restore-test">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Lädt echte Archive vom Zielspeicher herunter, entpackt &amp; prüft sie isoliert im Temp-Ordner (niemals auf Produktiv-DBs!) und protokolliert das Ergebnis im Verlauf{% else %}Downloads real archives from storage, extracts &amp; validates them in an isolated temp folder (never touching production DBs!) and records the result in History{% endif %}">{{ btn_restore_test }}</button>
+        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Lädt echte Archive herunter, prüft SHA-256 &amp; Entschlüsselung und führt einen isolierten _RestoreTest (+ CHECKDB, danach DROP) aus — bevorzugt auf Standby-Server, sonst Fallback auf derselben Instanz, überschreibt niemals Produktiv-DBs{% else %}Downloads real archives, verifies SHA-256 &amp; decryption, and runs an isolated _RestoreTest (+ CHECKDB, then DROP) — prefers standby server, falls back to same instance, never overwrites production DBs{% endif %}">{{ btn_restore_test }}</button>
       </form>
     </div>
 
@@ -2065,7 +2065,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const daysDe = ['', 'Montags', 'Dienstags', 'Mittwochs', 'Donnerstags', 'Freitags', 'Samstags', 'Sonntags'];
       const daysEn = ['', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
       const dayLabel = (IS_DE ? daysDe[rw] : daysEn[rw]) || '';
-      prevRt.textContent = dayLabel + ' ' + pad2(rh) + ':' + pad2(rm) + ' UTC (' + (IS_DE ? 'isoliert, nie Produktiv-DB' : 'isolated, never prod DB') + ')';
+      prevRt.textContent = dayLabel + ' ' + pad2(rh) + ':' + pad2(rm) + ' UTC (' + (IS_DE ? 'isoliert als _RestoreTest, überschreibt nie Prod-DB' : 'isolated _RestoreTest, never overwrites prod DB') + ')';
     }
   }
 

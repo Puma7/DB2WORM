@@ -185,10 +185,12 @@ Alle Zeitpläne laufen in **UTC** (die Weboberfläche zeigt dir beim Tippen live
 - **`retention_days` (`>= worm_lock_days`):** Legt fest, wann DB2WORM **entsperrte, abgelaufene** Sicherungsketten aufräumt — und das **erst**, nachdem bereits eine neuere vollständige Kette sicher vorliegt.
 - **`quota_gb`:** Reines lokales Überwachungsbudget für die **Resttage-Speicherprognose** und rechtzeitige Kapazitätswarnungen.
 
-### Restore-Test-Sicherheitsgarantie (*Berührt niemals Produktivdatenbanken*)
+### Restore-Test-Sicherheitsgarantie (*Überschreibt niemals Produktivdatenbanken*)
 
-- **Geplanter / manueller `Restore-Test starten`:** Lädt echte Archive vom WORM-Speicher in einen **isolierten temporären Ordner**, prüft SHA-256-Prüfsummen, entschlüsselt `.7z`/`.zip`, validiert die Backup-Header (`RESTORE VERIFYONLY` / `pg_restore --list`), protokolliert den Nachweis im Verlauf und löscht den Temp-Ordner sofort wieder. **Deine Produktivdatenbank wird dabei niemals beschrieben oder angefasst.**
-- **Automatisches Live-`DBCC CHECKDB (DATA_PURITY)`:** Läuft **ausschließlich** auf einem **separat** unter *Wiederherstellung & Mirror* hinterlegten Test-/Standby-Server in einer temporären `*_DB2WORM_Check`-Datenbank, die unmittelbar danach wieder entfernt wird.
+- **Geplanter / manueller `Restore-Test starten`:** Lädt echte Archive vom WORM-Speicher in einen isolierten temporären Ordner, prüft SHA-256-Prüfsummen, entschlüsselt `.7z`/`.zip`, validiert Backup-Header und führt anschließend eine **isolierte Live-Wiederherstellung + Konsistenzprüfung** (`DBCC CHECKDB (DATA_PURITY)` bei MS SQL / `pg_restore` + `pg_class` bei PostgreSQL) in eine temporäre Datenbank **`<db>_RestoreTest`** mit sofortigem `DROP DATABASE` und Temp-Ordner-Bereinigung aus. **Deine Produktivdatenbank selbst wird dabei niemals überschrieben oder verändert.**
+- **Auslagerung auf Standby-Server vs. Same-Server-`_RestoreTest`-Fallback:**
+  - Ist ein separater Warm-Standby-/Test-Server unter **Wiederherstellung & Mirror** eingerichtet, läuft der Live-Restore-Test **komplett ausgelagert auf diesem zweiten Server** (keine Last auf der Produktion; Warm-Standby-Prüfungen nutzen dort zudem isolierte `*_DB2WORM_Check`-Datenbanken).
+  - **Ohne eingerichtetes Standby-Ziel** nutzt der geplante/manuelle `RestoreTest` als Fallback eine isolierte Side-by-Side-Wiederherstellung in **`<db>_RestoreTest` auf derselben Datenbank-Instanz** — plane dafür temporär freien Plattenplatz und ein lastarmes Zeitfenster (für `CHECKDB`-CPU/I/O) ein.
 
 ### Optionale Archiv-Verschlüsselung & Push-Alarme (Telegram, Webhooks, SMTP)
 

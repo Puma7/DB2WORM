@@ -3324,7 +3324,8 @@ mod tests {
         assert!(html_en.contains("MS SQL Server 2019+"));
         assert!(html_en.contains("PostgreSQL 14+"));
         assert!(html_en.contains("id=\"live-schedule-preview\""));
-        assert!(html_en.contains("Never touches production databases"));
+        assert!(html_en.contains("Never overwrites production databases"));
+        assert!(html_en.contains("_RestoreTest"));
         assert!(html_en.contains("name=\"encrypt_archives_present\""));
         assert!(html_en.contains("Generate &amp; Copy"));
         assert!(html_en.contains("id=\"telegram_chat_id\""));
@@ -3343,7 +3344,8 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(html_de.contains("Berührt niemals Produktivdatenbanken"));
+        assert!(html_de.contains("Überschreibt niemals Produktivdatenbanken"));
+        assert!(html_de.contains("_RestoreTest"));
         assert!(html_de.contains("Backup jetzt starten (COPY_ONLY FULL)"));
         assert!(html_de.contains("Generieren &amp; Kopieren"));
         assert!(html_de.contains("Telegram-Push testen"));
