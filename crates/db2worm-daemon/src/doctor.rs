@@ -913,8 +913,12 @@ async fn check_database_target_with_opts(
         }
         DatabaseEngine::PostgreSql => {
             let port = db.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-            let password = match db.password_env.as_deref().map(str::trim) {
-                Some("") => None,
+            let password = match db
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(env_name) => match vault.resolve(env_name) {
                     Some(secret) => Some(secret),
                     None => {
@@ -1117,8 +1121,12 @@ async fn check_connection_target(conn: &DbmsConnectionConfig, vault: &SecretVaul
         }
         DatabaseEngine::PostgreSql => {
             let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-            let password = match conn.password_env.as_deref().map(str::trim) {
-                Some("") => None,
+            let password = match conn
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(env_name) => match vault.resolve(env_name) {
                     Some(secret) => Some(secret),
                     None => {
