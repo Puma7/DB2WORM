@@ -13,11 +13,12 @@ workspace = true
 default = []
 # Live TDS network client (`tiberius-ng`). Only `db2worm-daemon` enables this so
 # `db2worm-watch`, `db2worm-restore`, and `db2worm-catalog` stay lightweight (#104).
-client = ["dep:tiberius", "dep:tokio", "dep:tokio-util", "dep:tracing", "dep:uuid"]
+client = ["dep:futures-util", "dep:tiberius", "dep:tokio", "dep:tokio-util", "dep:tracing", "dep:uuid"]
 
 [dependencies]
 chrono.workspace = true
 db2worm-core.workspace = true
+futures-util = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 tiberius = { workspace = true, optional = true }

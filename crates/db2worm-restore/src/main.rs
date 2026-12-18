@@ -59,6 +59,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Scans the NAS and prints all reconstructed databases, recoverable timestamps, and diagnostics.
     Scan,
@@ -66,6 +67,9 @@ enum Commands {
     Prepare {
         #[arg(long)]
         database: String,
+        /// Optional database engine filter (`mssql` or `postgres`) to disambiguate same-name legacy manifests (#36).
+        #[arg(long)]
+        engine: Option<String>,
         /// Optional source server/connection identifier to disambiguate duplicate database names across servers (#103).
         #[arg(long)]
         source_id: Option<String>,
@@ -232,6 +236,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
         }
         Commands::Prepare {
             database,
+            engine,
             source_id,
             target_db,
             allow_overwrite,
@@ -242,11 +247,24 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             output_dir,
             archive_password_file,
         } => {
+            let engine_filter = match engine.as_deref() {
+                Some(raw) => Some(parse_engine_filter(raw)?),
+                None => None,
+            };
             let matching: Vec<_> = report
                 .timelines
                 .iter()
                 .filter(|t| {
-                    if !t.database_name.eq_ignore_ascii_case(&database) {
+                    if let Some(eng) = engine_filter
+                        && t.engine != eng
+                    {
+                        return false;
+                    }
+                    let db_matches = match t.engine {
+                        DatabaseEngine::MsSql => t.database_name.eq_ignore_ascii_case(&database),
+                        DatabaseEngine::PostgreSql => t.database_name == database,
+                    };
+                    if !db_matches {
                         return false;
                     }
                     match source_id.as_deref().map(str::trim) {
@@ -256,11 +274,18 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                             .as_deref()
                             .map(str::trim)
                             .is_none_or(str::is_empty),
-                        Some(sid) => t
-                            .source_id
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|ts| ts.eq_ignore_ascii_case(sid)),
+                        Some(sid) => match t.engine {
+                            DatabaseEngine::MsSql => t
+                                .source_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|ts| ts.eq_ignore_ascii_case(sid)),
+                            DatabaseEngine::PostgreSql => t
+                                .source_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|ts| ts == sid),
+                        },
                     }
                 })
                 .collect();
@@ -270,11 +295,17 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 many => {
                     let choices = many
                         .iter()
-                        .map(|t| t.source_id.as_deref().unwrap_or("<none>"))
+                        .map(|t| {
+                            format!(
+                                "{:?}:{}",
+                                t.engine,
+                                t.source_id.as_deref().unwrap_or("<none>")
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     return Err(format!(
-                        "Multiple timelines matched database '{database}' (sources: {choices}). Pass --source-id <id> to disambiguate."
+                        "Multiple timelines matched database '{database}' (matches: {choices}). Pass --engine <mssql|postgres> and/or --source-id <id> to disambiguate."
                     )
                     .into());
                 }
@@ -389,7 +420,6 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 .await?;
 
                 let first_full = plan.steps.first();
-                let last_step = plan.steps.last();
                 // Preserve per-step file membership so files introduced after FULL emit MOVE on
                 // their introducing DIFF/LOG step instead of failing on the FULL statement.
                 let per_step_logical_files: Vec<Vec<_>> =
@@ -397,16 +427,24 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 let first_logical_files = first_full
                     .map(|s| s.logical_files.as_slice())
                     .unwrap_or(&[]);
-                // Use last step's TZ offset so `STOPAT` is accurate across DST transitions (#122).
-                let tz_offset = server_tz_offset
-                    .or_else(|| last_step.and_then(|s| s.server_utc_offset_minutes))
-                    .or_else(|| first_full.and_then(|s| s.server_utc_offset_minutes));
+                // Pick the UTC offset from the backup step bracketing `effective_stop` so DST
+                // transitions never shift `STOPAT` by ±1h (#23).
+                let (tz_offset, dst_ambiguous) =
+                    select_stopat_offset_minutes(&plan.steps, effective_stop, server_tz_offset);
+                if dst_ambiguous {
+                    warn!(
+                        operation_id = %op_id,
+                        stop_at = ?effective_stop,
+                        offset_minutes = ?tz_offset,
+                        "Target STOPAT sits between backup steps spanning a DST transition; verify local STOPAT with --server-tz-offset"
+                    );
+                }
                 let use_checksum = plan
                     .steps
                     .iter()
                     .all(|s| s.has_backup_checksums.unwrap_or(true));
 
-                let script = generate_mssql_restore_script_with_options(
+                let mut script = generate_mssql_restore_script_with_options(
                     &dest_db,
                     &extracted,
                     &MsSqlRestoreScriptOptions {
@@ -421,6 +459,12 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         skip_restore_test_suffix_guard: renamed_safe_target,
                     },
                 )?;
+                if dst_ambiguous {
+                    script.insert_str(
+                        0,
+                        "-- WARNING: target timestamp falls between backup steps spanning a DST transition; verify local STOPAT or re-run with --server-tz-offset.\n",
+                    );
+                }
                 let script_path = output_dir.join("restore.sql");
                 std::fs::write(&script_path, &script)?;
                 info!(operation_id = %op_id, script = %script_path.display(), "Restore kit prepared");
@@ -429,6 +473,64 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             Ok(())
         }
     }
+}
+
+fn parse_engine_filter(raw: &str) -> Result<DatabaseEngine, Box<dyn std::error::Error>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mssql" | "sqlserver" | "sql-server" => Ok(DatabaseEngine::MsSql),
+        "postgres" | "postgresql" | "pg" => Ok(DatabaseEngine::PostgreSql),
+        other => Err(format!(
+            "Unsupported --engine value '{other}' (expected 'mssql' or 'postgres')"
+        )
+        .into()),
+    }
+}
+
+/// Selects the SQL Server UTC offset for `STOPAT` from the backup step bracketing `stop_at_utc`
+/// instead of blindly using `last_step`, flagging ambiguous transitions spanning any DST change (#23).
+fn select_stopat_offset_minutes(
+    steps: &[db2worm_db_mssql::BackupHeaderInfo],
+    stop_at_utc: Option<DateTime<Utc>>,
+    cli_override: Option<i32>,
+) -> (Option<i32>, bool) {
+    if let Some(override_mins) = cli_override {
+        return (Some(override_mins), false);
+    }
+    if let Some(target) = stop_at_utc {
+        if let Some(bracketing) = steps.iter().find(|s| {
+            s.server_utc_offset_minutes.is_some()
+                && s.backup_start_utc <= target
+                && target <= s.backup_finish_utc
+        }) {
+            return (bracketing.server_utc_offset_minutes, false);
+        }
+        let before = steps
+            .iter()
+            .filter(|s| s.server_utc_offset_minutes.is_some() && s.backup_finish_utc <= target)
+            .max_by_key(|s| s.backup_finish_utc);
+        let after = steps
+            .iter()
+            .filter(|s| s.server_utc_offset_minutes.is_some() && s.backup_start_utc >= target)
+            .min_by_key(|s| s.backup_start_utc);
+        if let (Some(b), Some(a)) = (before, after)
+            && let (Some(b_off), Some(a_off)) =
+                (b.server_utc_offset_minutes, a.server_utc_offset_minutes)
+            && b_off != a_off
+        {
+            return (Some(b_off), true);
+        }
+        if let Some(b) = before {
+            return (b.server_utc_offset_minutes, false);
+        }
+        if let Some(a) = after {
+            return (a.server_utc_offset_minutes, false);
+        }
+    }
+    let fallback = steps
+        .last()
+        .and_then(|s| s.server_utc_offset_minutes)
+        .or_else(|| steps.first().and_then(|s| s.server_utc_offset_minutes));
+    (fallback, false)
 }
 
 #[cfg(test)]
@@ -1294,5 +1396,138 @@ mod tests {
             existing_step.is_file(),
             "failed retry must not delete pre-existing verified step directory"
         );
+    }
+
+    #[test]
+    fn stopat_dst_bracketing_engine_filter_and_relocate_root_work() {
+        assert_eq!(parse_engine_filter("mssql").unwrap(), DatabaseEngine::MsSql);
+        assert_eq!(
+            parse_engine_filter("PostgreSQL").unwrap(),
+            DatabaseEngine::PostgreSql
+        );
+        assert!(parse_engine_filter("oracle").is_err());
+
+        let mk_hdr = |start_h: u32, start_m: u32, fin_h: u32, fin_m: u32, off: i32| {
+            db2worm_db_mssql::BackupHeaderInfo {
+                file_path: format!("s_{start_h}_{start_m}.trn"),
+                database_name: "db".to_string(),
+                backup_kind: BackupKind::Log,
+                is_copy_only: false,
+                is_damaged: false,
+                first_lsn: 1,
+                last_lsn: 2,
+                checkpoint_lsn: 1,
+                database_backup_lsn: 1,
+                backup_set_guid: "g".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "f".to_string(),
+                backup_start_utc: Utc
+                    .with_ymd_and_hms(2026, 10, 25, start_h, start_m, 0)
+                    .unwrap(),
+                backup_finish_utc: Utc.with_ymd_and_hms(2026, 10, 25, fin_h, fin_m, 0).unwrap(),
+                server_utc_offset_minutes: Some(off),
+                logical_files: Vec::new(),
+                has_backup_checksums: Some(true),
+            }
+        };
+        let steps = vec![mk_hdr(0, 40, 0, 50, 120), mk_hdr(1, 10, 1, 20, 60)];
+        // CLI override wins unconditionally.
+        assert_eq!(
+            select_stopat_offset_minutes(
+                &steps,
+                Some(Utc.with_ymd_and_hms(2026, 10, 25, 1, 0, 0).unwrap()),
+                Some(180)
+            ),
+            (Some(180), false)
+        );
+        // Exact bracketing step selects its offset without ambiguity.
+        assert_eq!(
+            select_stopat_offset_minutes(
+                &steps,
+                Some(Utc.with_ymd_and_hms(2026, 10, 25, 0, 45, 0).unwrap()),
+                None
+            ),
+            (Some(120), false)
+        );
+        // Gap spanning fall-back (+120 -> +60) flags DST ambiguity while returning pre-transition offset.
+        assert_eq!(
+            select_stopat_offset_minutes(
+                &steps,
+                Some(Utc.with_ymd_and_hms(2026, 10, 25, 1, 0, 0).unwrap()),
+                None
+            ),
+            (Some(120), true)
+        );
+        // Gap spanning spring-forward (+60 -> +120) must also flag DST ambiguity.
+        let spring_steps = vec![
+            db2worm_db_mssql::BackupHeaderInfo {
+                backup_start_utc: Utc.with_ymd_and_hms(2026, 3, 29, 0, 40, 0).unwrap(),
+                backup_finish_utc: Utc.with_ymd_and_hms(2026, 3, 29, 0, 50, 0).unwrap(),
+                server_utc_offset_minutes: Some(60),
+                ..steps[0].clone()
+            },
+            db2worm_db_mssql::BackupHeaderInfo {
+                backup_start_utc: Utc.with_ymd_and_hms(2026, 3, 29, 1, 20, 0).unwrap(),
+                backup_finish_utc: Utc.with_ymd_and_hms(2026, 3, 29, 1, 30, 0).unwrap(),
+                server_utc_offset_minutes: Some(120),
+                ..steps[1].clone()
+            },
+        ];
+        assert_eq!(
+            select_stopat_offset_minutes(
+                &spring_steps,
+                Some(Utc.with_ymd_and_hms(2026, 3, 29, 1, 10, 0).unwrap()),
+                None
+            ),
+            (Some(60), true)
+        );
+        assert_eq!(
+            select_stopat_offset_minutes(
+                &spring_steps,
+                Some(Utc.with_ymd_and_hms(2026, 3, 29, 1, 10, 0).unwrap()),
+                Some(120)
+            ),
+            (Some(120), false)
+        );
+        // No STOPAT falls back to last step.
+        assert_eq!(
+            select_stopat_offset_minutes(&steps, None, None),
+            (Some(60), false)
+        );
+
+        let lf = vec![MsSqlLogicalFile {
+            logical_name: "db".to_string(),
+            physical_name: "/var/opt/mssql/data/db.mdf".to_string(),
+            file_type: "D".to_string(),
+        }];
+        let root_sql = generate_mssql_restore_script_with_options(
+            "db_RestoreTest",
+            &[(BackupKind::Full, "/backups/full.bak".to_string())],
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: false,
+                relocate_data_dir: Some("/"),
+                logical_files: &lf,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(root_sql.contains("TO N'/db_RestoreTest_0.mdf'"));
+        assert!(!root_sql.contains("\\db_RestoreTest_0.mdf"));
+
+        // In-place overwrite without explicit relocate_data_dir must NOT force C:\SQLRestore WITH MOVE (#36).
+        let inplace_sql = generate_mssql_restore_script_with_options(
+            "db",
+            &[(BackupKind::Full, r"C:\backups\full.bak".to_string())],
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: true,
+                relocate_data_dir: None,
+                logical_files: &lf,
+                skip_restore_test_suffix_guard: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!inplace_sql.contains(r"C:\SQLRestore"));
+        assert!(!inplace_sql.contains("MOVE N'"));
     }
 }

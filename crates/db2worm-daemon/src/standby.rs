@@ -1310,6 +1310,76 @@ fn validate_mssql_disaster_relocated_moves(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn discover_added_step_files(
+    target_db: &str,
+    files: &[(BackupKind, String)],
+    steps: &[db2worm_db_mssql::BackupHeaderInfo],
+    mut all_logical_files: Vec<MsSqlLogicalFile>,
+    start_idx: usize,
+    data_dir: &str,
+    log_dir: &str,
+    work_dir: &Path,
+    executor: &dyn StandbyTargetExecutor,
+) -> Result<(Vec<MsSqlLogicalFile>, Vec<String>, Vec<Vec<usize>>), String> {
+    let mut known_logical: std::collections::HashSet<String> = all_logical_files
+        .iter()
+        .map(|lf| lf.logical_name.to_ascii_lowercase())
+        .collect();
+    let mut per_step_new_indices: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
+    for idx in start_idx..files.len() {
+        let step_meta = &steps[idx];
+        let step_files = if !step_meta.logical_files.is_empty() {
+            step_meta.logical_files.clone()
+        } else {
+            let sp = executor.translate_mssql_backup_path(Path::new(&files[idx].1), work_dir);
+            executor.read_mssql_filelist(&sp).await.map_err(|err| {
+                format!(
+                    "Failed reading RESTORE FILELISTONLY for step {}/{}: {err}",
+                    idx + 1,
+                    files.len()
+                )
+            })?
+        };
+        for lf in step_files {
+            if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+                let new_idx = all_logical_files.len();
+                all_logical_files.push(lf);
+                per_step_new_indices[idx].push(new_idx);
+            }
+        }
+    }
+    let mut saw_primary_data = false;
+    let relocated_dests: Vec<String> = all_logical_files
+        .iter()
+        .enumerate()
+        .map(|(i, lf)| {
+            build_relocate_dest_path(target_db, i, lf, data_dir, log_dir, &mut saw_primary_data)
+        })
+        .collect();
+    Ok((all_logical_files, relocated_dests, per_step_new_indices))
+}
+
+fn append_mssql_move_clauses(
+    sql: &str,
+    new_indices: &[usize],
+    all_logical_files: &[MsSqlLogicalFile],
+    relocated_dests: &[String],
+) -> Result<String, String> {
+    let mut move_parts = Vec::with_capacity(new_indices.len());
+    for &file_idx in new_indices {
+        let lf = &all_logical_files[file_idx];
+        let q_log = quote_literal(&lf.logical_name)
+            .map_err(|e| format!("Invalid logical file name: {e}"))?;
+        let q_dest = quote_literal(&relocated_dests[file_idx])
+            .map_err(|e| format!("Invalid relocated path: {e}"))?;
+        move_parts.push(format!("MOVE {q_log} TO {q_dest}"));
+    }
+    let trimmed = sql.trim_end();
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed);
+    Ok(format!("{body}, {};", move_parts.join(", ")))
+}
+
 /// Validates that MS SQL relocation directories and `RESTORE FILELISTONLY` metadata are non-empty
 /// and that NO relocated destination file path collides with a source production physical path (#114).
 pub(crate) fn validate_mssql_relocated_moves(
@@ -1725,6 +1795,16 @@ async fn execute_single_mssql_standby_db(
         }
         StandbySyncDecision::ApplyIncremental { steps } => {
             sync_action = "incremental".to_string();
+            let prefix_len = plan.steps.len().saturating_sub(steps.len());
+            let mut seeded_files: Vec<MsSqlLogicalFile> = Vec::new();
+            let mut seen_seed = std::collections::HashSet::new();
+            for prev_step in &plan.steps[..prefix_len] {
+                for lf in &prev_step.logical_files {
+                    if seen_seed.insert(lf.logical_name.to_ascii_lowercase()) {
+                        seeded_files.push(lf.clone());
+                    }
+                }
+            }
             let sub_plan = RestorePlan {
                 database_name: plan.database_name.clone(),
                 steps,
@@ -1749,68 +1829,123 @@ async fn execute_single_mssql_standby_db(
                 Ok(files) => match resolve_mssql_relocate_dirs(task, executor).await {
                     Err(e) => Err(e),
                     Ok((data_d, log_d)) => {
-                        cached_dirs = Some((data_d.clone(), log_d));
-                        let mut step_err: Option<String> = None;
-                        if matches!(db_state, TargetDbState::Online | TargetDbState::Standby)
-                            && let Err(e) = executor.disconnect_mssql_sessions(target_db).await
-                        {
-                            step_err = Some(e);
-                        }
-                        if step_err.is_none() {
-                            for (idx, (kind, local_path)) in files.iter().enumerate() {
-                                let is_last = idx + 1 == files.len();
-                                let recovery = step_recovery_for_mode(
-                                    task.restore_mode,
-                                    is_last,
-                                    &data_d,
-                                    target_db,
-                                );
-                                let server_path = executor
-                                    .translate_mssql_backup_path(Path::new(local_path), work_dir);
-                                let step_meta = &sub_plan.steps[idx];
-                                let use_checksum = step_meta.has_backup_checksums.unwrap_or(true);
-                                let sql = match build_mssql_restore_step_sql_with_checksum(
-                                    target_db,
-                                    *kind,
-                                    &server_path,
-                                    &recovery,
-                                    false,
-                                    use_checksum,
-                                    &[],
-                                    None,
-                                    None,
-                                ) {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        step_err = Some(e.to_string());
-                                        break;
-                                    }
-                                };
-                                if let Err(e) = executor.execute_mssql_sql(&sql).await {
-                                    step_err = Some(e);
-                                    break;
+                        cached_dirs = Some((data_d.clone(), log_d.clone()));
+                        let step_moves = if seeded_files.is_empty() {
+                            Ok(None)
+                        } else {
+                            discover_added_step_files(
+                                target_db,
+                                &files,
+                                &sub_plan.steps,
+                                seeded_files,
+                                0,
+                                &data_d,
+                                &log_d,
+                                work_dir,
+                                executor,
+                            )
+                            .await
+                            .and_then(|(all_lf, dests, per_step)| {
+                                if per_step.iter().any(|v| !v.is_empty()) {
+                                    validate_mssql_relocated_moves(
+                                        target_db, &all_lf, &data_d, &log_d,
+                                    )?;
                                 }
-                                // Persist per-step LSN immediately so mid-chain failure never wedges in Msg 4326 (#113)!
-                                applied_steps += 1;
-                                cur_state.applied_full_guid =
-                                    Some(full_step.backup_set_guid.clone());
-                                cur_state.applied_recovery_fork_id =
-                                    Some(full_step.recovery_fork_id.clone());
-                                cur_state.applied_last_lsn = Some(step_meta.last_lsn.to_string());
-                                cur_state.covered_until_utc = Some(step_meta.backup_finish_utc);
-                                cur_state.applied_restore_mode = Some(if is_last {
-                                    task.restore_mode
-                                } else {
-                                    RestoreMirrorMode::NoRecovery
-                                });
-                                cur_state.last_applied_steps = applied_steps;
-                                state_store.upsert(cur_state.clone());
-                                save_standby_state_logged(state_store, data_dir);
+                                Ok(Some((all_lf, dests, per_step)))
+                            })
+                        };
+                        match step_moves {
+                            Err(e) => Err(e),
+                            Ok(moves_opt) => {
+                                let mut step_err: Option<String> = None;
+                                if matches!(
+                                    db_state,
+                                    TargetDbState::Online | TargetDbState::Standby
+                                ) && let Err(e) =
+                                    executor.disconnect_mssql_sessions(target_db).await
+                                {
+                                    step_err = Some(e);
+                                }
+                                if step_err.is_none() {
+                                    for (idx, (kind, local_path)) in files.iter().enumerate() {
+                                        let is_last = idx + 1 == files.len();
+                                        let recovery = step_recovery_for_mode(
+                                            task.restore_mode,
+                                            is_last,
+                                            &data_d,
+                                            target_db,
+                                        );
+                                        let server_path = executor.translate_mssql_backup_path(
+                                            Path::new(local_path),
+                                            work_dir,
+                                        );
+                                        let step_meta = &sub_plan.steps[idx];
+                                        let use_checksum =
+                                            step_meta.has_backup_checksums.unwrap_or(true);
+                                        let mut sql =
+                                            match build_mssql_restore_step_sql_with_checksum(
+                                                target_db,
+                                                *kind,
+                                                &server_path,
+                                                &recovery,
+                                                false,
+                                                use_checksum,
+                                                &[],
+                                                None,
+                                                None,
+                                            ) {
+                                                Ok(s) => s,
+                                                Err(e) => {
+                                                    step_err = Some(e.to_string());
+                                                    break;
+                                                }
+                                            };
+                                        if let Some((ref all_lf, ref dests, ref per_step)) =
+                                            moves_opt
+                                            && !per_step[idx].is_empty()
+                                        {
+                                            match append_mssql_move_clauses(
+                                                &sql,
+                                                &per_step[idx],
+                                                all_lf,
+                                                dests,
+                                            ) {
+                                                Ok(updated) => sql = updated,
+                                                Err(e) => {
+                                                    step_err = Some(e);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if let Err(e) = executor.execute_mssql_sql(&sql).await {
+                                            step_err = Some(e);
+                                            break;
+                                        }
+                                        // Persist per-step LSN immediately so mid-chain failure never wedges in Msg 4326 (#113)!
+                                        applied_steps += 1;
+                                        cur_state.applied_full_guid =
+                                            Some(full_step.backup_set_guid.clone());
+                                        cur_state.applied_recovery_fork_id =
+                                            Some(full_step.recovery_fork_id.clone());
+                                        cur_state.applied_last_lsn =
+                                            Some(step_meta.last_lsn.to_string());
+                                        cur_state.covered_until_utc =
+                                            Some(step_meta.backup_finish_utc);
+                                        cur_state.applied_restore_mode = Some(if is_last {
+                                            task.restore_mode
+                                        } else {
+                                            RestoreMirrorMode::NoRecovery
+                                        });
+                                        cur_state.last_applied_steps = applied_steps;
+                                        state_store.upsert(cur_state.clone());
+                                        save_standby_state_logged(state_store, data_dir);
+                                    }
+                                }
+                                match step_err {
+                                    Some(e) => Err(e),
+                                    None => Ok(()),
+                                }
                             }
-                        }
-                        match step_err {
-                            Some(e) => Err(e),
-                            None => Ok(()),
                         }
                     }
                 },
@@ -1854,83 +1989,132 @@ async fn execute_single_mssql_standby_db(
                                 Err(e) => Err(e),
                                 Ok(logical_files) => {
                                     cached_logical_files = Some(logical_files.clone());
-                                    let mut step_err: Option<String> = None;
-                                    if matches!(
-                                        db_state,
-                                        TargetDbState::Online | TargetDbState::Standby
-                                    ) && let Err(e) =
-                                        executor.disconnect_mssql_sessions(target_db).await
-                                    {
-                                        step_err = Some(e);
-                                    }
-                                    if step_err.is_none() {
-                                        for (idx, (kind, local_path)) in files.iter().enumerate() {
-                                            let is_first = idx == 0;
-                                            let is_last = idx + 1 == files.len();
-                                            let recovery = step_recovery_for_mode(
-                                                task.restore_mode,
-                                                is_last,
-                                                &data_d,
-                                                target_db,
-                                            );
-                                            let server_path = executor.translate_mssql_backup_path(
-                                                Path::new(local_path),
-                                                work_dir,
-                                            );
-                                            let step_meta = &plan.steps[idx];
-                                            let use_checksum =
-                                                step_meta.has_backup_checksums.unwrap_or(true);
-                                            let sql =
-                                                match build_mssql_restore_step_sql_with_checksum(
-                                                    target_db,
-                                                    *kind,
-                                                    &server_path,
-                                                    &recovery,
-                                                    is_first && task.overwrite_existing,
-                                                    use_checksum,
-                                                    if is_first {
-                                                        logical_files.as_slice()
-                                                    } else {
-                                                        &[]
-                                                    },
-                                                    Some(&data_d),
-                                                    Some(&log_d),
-                                                ) {
-                                                    Ok(s) => s,
-                                                    Err(e) => {
-                                                        step_err = Some(e.to_string());
+                                    let reseed_moves = discover_added_step_files(
+                                        target_db,
+                                        &files,
+                                        &plan.steps,
+                                        logical_files.clone(),
+                                        1,
+                                        &data_d,
+                                        &log_d,
+                                        work_dir,
+                                        executor,
+                                    )
+                                    .await
+                                    .and_then(|(all_lf, dests, per_step)| {
+                                        if per_step.iter().any(|v| !v.is_empty()) {
+                                            validate_mssql_relocated_moves(
+                                                target_db, &all_lf, &data_d, &log_d,
+                                            )?;
+                                        }
+                                        Ok((all_lf, dests, per_step))
+                                    });
+                                    match reseed_moves {
+                                        Err(e) => Err(e),
+                                        Ok((all_lf, dests, per_step)) => {
+                                            let mut step_err: Option<String> = None;
+                                            if matches!(
+                                                db_state,
+                                                TargetDbState::Online | TargetDbState::Standby
+                                            ) && let Err(e) =
+                                                executor.disconnect_mssql_sessions(target_db).await
+                                            {
+                                                step_err = Some(e);
+                                            }
+                                            if step_err.is_none() {
+                                                for (idx, (kind, local_path)) in
+                                                    files.iter().enumerate()
+                                                {
+                                                    let is_first = idx == 0;
+                                                    let is_last = idx + 1 == files.len();
+                                                    let recovery = step_recovery_for_mode(
+                                                        task.restore_mode,
+                                                        is_last,
+                                                        &data_d,
+                                                        target_db,
+                                                    );
+                                                    let server_path = executor
+                                                        .translate_mssql_backup_path(
+                                                            Path::new(local_path),
+                                                            work_dir,
+                                                        );
+                                                    let step_meta = &plan.steps[idx];
+                                                    let use_checksum = step_meta
+                                                        .has_backup_checksums
+                                                        .unwrap_or(true);
+                                                    let mut sql =
+                                                        match build_mssql_restore_step_sql_with_checksum(
+                                                            target_db,
+                                                            *kind,
+                                                            &server_path,
+                                                            &recovery,
+                                                            is_first && task.overwrite_existing,
+                                                            use_checksum,
+                                                            if is_first {
+                                                                logical_files.as_slice()
+                                                            } else {
+                                                                &[]
+                                                            },
+                                                            Some(&data_d),
+                                                            Some(&log_d),
+                                                        ) {
+                                                            Ok(s) => s,
+                                                            Err(e) => {
+                                                                step_err = Some(e.to_string());
+                                                                break;
+                                                            }
+                                                        };
+                                                    if !is_first && !per_step[idx].is_empty() {
+                                                        match append_mssql_move_clauses(
+                                                            &sql,
+                                                            &per_step[idx],
+                                                            &all_lf,
+                                                            &dests,
+                                                        ) {
+                                                            Ok(updated) => sql = updated,
+                                                            Err(e) => {
+                                                                step_err = Some(e);
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Err(e) =
+                                                        executor.execute_mssql_sql(&sql).await
+                                                    {
+                                                        step_err = Some(e);
                                                         break;
                                                     }
-                                                };
-                                            if let Err(e) = executor.execute_mssql_sql(&sql).await {
-                                                step_err = Some(e);
-                                                break;
+                                                    // Persist per-step LSN immediately (#113)!
+                                                    applied_steps += 1;
+                                                    cur_state.applied_full_guid =
+                                                        Some(full_step.backup_set_guid.clone());
+                                                    cur_state.applied_recovery_fork_id =
+                                                        Some(full_step.recovery_fork_id.clone());
+                                                    cur_state.applied_last_lsn =
+                                                        Some(step_meta.last_lsn.to_string());
+                                                    cur_state.covered_until_utc =
+                                                        Some(step_meta.backup_finish_utc);
+                                                    cur_state.applied_restore_mode =
+                                                        Some(if is_last {
+                                                            task.restore_mode
+                                                        } else {
+                                                            RestoreMirrorMode::NoRecovery
+                                                        });
+                                                    cur_state.last_applied_steps = applied_steps;
+                                                    state_store.upsert(cur_state.clone());
+                                                    save_standby_state_logged(
+                                                        state_store,
+                                                        data_dir,
+                                                    );
+                                                }
                                             }
-                                            // Persist per-step LSN immediately (#113)!
-                                            applied_steps += 1;
-                                            cur_state.applied_full_guid =
-                                                Some(full_step.backup_set_guid.clone());
-                                            cur_state.applied_recovery_fork_id =
-                                                Some(full_step.recovery_fork_id.clone());
-                                            cur_state.applied_last_lsn =
-                                                Some(step_meta.last_lsn.to_string());
-                                            cur_state.covered_until_utc =
-                                                Some(step_meta.backup_finish_utc);
-                                            cur_state.applied_restore_mode = Some(if is_last {
-                                                task.restore_mode
-                                            } else {
-                                                RestoreMirrorMode::NoRecovery
-                                            });
-                                            cur_state.last_applied_steps = applied_steps;
-                                            state_store.upsert(cur_state.clone());
-                                            save_standby_state_logged(state_store, data_dir);
-                                        }
-                                    }
-                                    match step_err {
-                                        Some(e) => Err(e),
-                                        None => {
-                                            reusable_full_chain = Some(files);
-                                            Ok(())
+                                            match step_err {
+                                                Some(e) => Err(e),
+                                                None => {
+                                                    reusable_full_chain = Some(files);
+                                                    Ok(())
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2017,7 +2201,19 @@ async fn execute_single_mssql_standby_db(
                 None if !full_step.logical_files.is_empty() => full_step.logical_files.clone(),
                 None => executor.read_mssql_filelist(&first_server_path).await?,
             };
-            validate_mssql_relocated_moves(&check_db, &logical_files, &data_d, &log_d)?;
+            let (check_all_lf, check_dests, check_per_step) = discover_added_step_files(
+                &check_db,
+                &files,
+                &plan.steps,
+                logical_files.clone(),
+                1,
+                &data_d,
+                &log_d,
+                work_dir,
+                executor,
+            )
+            .await?;
+            validate_mssql_relocated_moves(&check_db, &check_all_lf, &data_d, &log_d)?;
 
             // Clean any leftover check DB from a prior hard crash before restoring (propagating errors, #114).
             if executor.query_mssql_db_state(&check_db).await? != TargetDbState::NotFound {
@@ -2036,7 +2232,7 @@ async fn execute_single_mssql_standby_db(
                     let server_path =
                         executor.translate_mssql_backup_path(Path::new(local_path), work_dir);
                     let use_checksum = plan.steps[idx].has_backup_checksums.unwrap_or(true);
-                    let sql = build_mssql_restore_step_sql_with_checksum(
+                    let mut sql = build_mssql_restore_step_sql_with_checksum(
                         &check_db,
                         *kind,
                         &server_path,
@@ -2052,6 +2248,14 @@ async fn execute_single_mssql_standby_db(
                         Some(&log_d),
                     )
                     .map_err(|e| e.to_string())?;
+                    if !is_first && !check_per_step[idx].is_empty() {
+                        sql = append_mssql_move_clauses(
+                            &sql,
+                            &check_per_step[idx],
+                            &check_all_lf,
+                            &check_dests,
+                        )?;
+                    }
                     executor.execute_mssql_sql(&sql).await?;
                 }
                 executor.run_mssql_checkdb(&check_db).await
@@ -6080,6 +6284,282 @@ mod tests {
             clean_repl_res.passed,
             "clean replacement server matching historical source path must succeed: {}",
             clean_repl_res.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_reseed_incremental_and_checkdb_emit_move_for_new_diff_ndf() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let storage_root = dir.path().join("nas");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&storage_root).unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&storage_root).unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        let executor = MockStandbyExecutor::new();
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+
+        let base_files = vec![
+            MsSqlLogicalFile {
+                logical_name: "erp_data".to_string(),
+                physical_name: r"D:\SQL\erp.mdf".to_string(),
+                file_type: "D".to_string(),
+            },
+            MsSqlLogicalFile {
+                logical_name: "erp_log".to_string(),
+                physical_name: r"E:\SQL\erp.ldf".to_string(),
+                file_type: "L".to_string(),
+            },
+        ];
+        let mut diff_files = base_files.clone();
+        diff_files.push(MsSqlLogicalFile {
+            logical_name: "erp_ndf2".to_string(),
+            physical_name: r"F:\SQL\erp_2.ndf".to_string(),
+            file_type: "D".to_string(),
+        });
+
+        let full_id = BackupId::new();
+        let diff_id = BackupId::new();
+        let make_m = |id: BackupId,
+                      kind: BackupKind,
+                      created: chrono::DateTime<Utc>,
+                      first: &str,
+                      last: &str,
+                      guid: &str,
+                      diff_base: Option<&str>,
+                      lfs: Vec<MsSqlLogicalFile>| {
+            let ext = kind.native_mssql_extension();
+            let base = BackupManifest::build_base_name("erp_ndf", kind, created, id);
+            let archive_name = format!("{base}.{ext}");
+            let payload = format!("payload-{kind:?}-{id}");
+            let tmp_f = dir.path().join(&archive_name);
+            std::fs::write(&tmp_f, payload.as_bytes()).unwrap();
+            let (sha, sz) = db2worm_core::sha256_file(&tmp_f).unwrap();
+            let m = BackupManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                backup_id: id,
+                engine: DatabaseEngine::MsSql,
+                database_name: "erp_ndf".to_string(),
+                backup_kind: kind,
+                is_copy_only: false,
+                created_at_utc: created,
+                created_at_epoch: created.timestamp(),
+                archive_file_name: archive_name,
+                archive_size_bytes: sz,
+                archive_sha256: sha,
+                original_file_name: format!("erp_ndf.{ext}"),
+                original_size_bytes: sz,
+                encrypted: false,
+                header_encrypted: false,
+                compression_level: 0,
+                server_free_bytes: 100 * GIB,
+                worm_level_at_upload: WormProtectionLevel::Configured,
+                mssql_lsn: Some(MsSqlLsnMetadata {
+                    first_lsn: first.to_string(),
+                    last_lsn: last.to_string(),
+                    checkpoint_lsn: first.to_string(),
+                    database_backup_lsn: if kind == BackupKind::Full {
+                        "0".to_string()
+                    } else {
+                        "100".to_string()
+                    },
+                    backup_set_guid: guid.to_string(),
+                    differential_base_guid: diff_base.map(str::to_string),
+                    recovery_fork_id: "fork-ndf".to_string(),
+                    is_damaged: false,
+                    backup_start_utc: Some(created - chrono::Duration::minutes(1)),
+                    backup_finish_utc: Some(created),
+                    server_utc_offset_minutes: Some(0),
+                    logical_files: lfs,
+                    has_backup_checksums: Some(true),
+                }),
+                tool_version: "1.0.0".to_string(),
+                source_id: None,
+                pg_globals_status: None,
+            };
+            (m, tmp_f)
+        };
+        let (full_m, full_f) = make_m(
+            full_id,
+            BackupKind::Full,
+            t0,
+            "100",
+            "200",
+            "guid-full-ndf",
+            None,
+            base_files.clone(),
+        );
+        let (diff_m, diff_f) = make_m(
+            diff_id,
+            BackupKind::Diff,
+            t0 + chrono::Duration::minutes(15),
+            "200",
+            "300",
+            "guid-diff-ndf",
+            Some("guid-full-ndf"),
+            diff_files,
+        );
+        let upload_opts = db2worm_storage::UploadOptions {
+            subfolder_per_database: true,
+            ..Default::default()
+        };
+        db2worm_storage::upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &full_f,
+            &full_m,
+            &upload_opts,
+        )
+        .await
+        .unwrap();
+        db2worm_storage::upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &diff_f,
+            &diff_m,
+            &upload_opts,
+        )
+        .await
+        .unwrap();
+
+        let task = RestoreMirrorTaskConfig {
+            id: "standby-ndf".to_string(),
+            name: "Standby NDF test".to_string(),
+            enabled: true,
+            source_database: "erp_ndf".to_string(),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_connection_id: "local-mssql".to_string(),
+            target_database_name: Some("erp_ndf_Standby".to_string()),
+            restore_mode: RestoreMirrorMode::NoRecovery,
+            overwrite_existing: true,
+            relocate_data_dir: Some(PathBuf::from(r"D:\SQLDefault\Data")),
+            verify_checkdb: true,
+            checkdb_hour_utc: None,
+            ..Default::default()
+        };
+        let mut state_store = StandbyStateStore::default();
+        let manifests = vec![full_m.clone(), diff_m.clone()];
+        let manifest_dirs = std::collections::HashMap::from([
+            (full_id, "DB2WORM/erp_ndf/FULL".to_string()),
+            (diff_id, "DB2WORM/erp_ndf/DIFF".to_string()),
+        ]);
+        let work_dir = data_dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // 1) FullReseed + Spur 2 CHECKDB must both emit MOVE for `erp_ndf2` at index _2.ndf (#25).
+        let res_reseed = execute_single_mssql_standby_db(
+            &task,
+            &manifests,
+            &manifest_dirs,
+            "erp_ndf",
+            "erp_ndf",
+            "erp_ndf_Standby",
+            None,
+            &mut state_store,
+            &data_dir,
+            &work_dir,
+            &backend,
+            None,
+            &catalog,
+            None,
+            &executor,
+            true,
+            Utc::now(),
+            OperationId::new(),
+        )
+        .await;
+        assert!(res_reseed.error.is_none(), "{:?}", res_reseed.error);
+        let sqls = executor.executed_sql.lock().unwrap().clone();
+        assert!(
+            sqls.iter().any(|s| s
+                .contains("MOVE N'erp_ndf2' TO N'D:\\SQLDefault\\Data\\erp_ndf_Standby_2.ndf'")),
+            "FullReseed missing MOVE for new DIFF .ndf: {sqls:?}"
+        );
+        assert!(
+            sqls.iter().any(|s| s.contains(
+                "MOVE N'erp_ndf2' TO N'D:\\SQLDefault\\Data\\erp_ndf_DB2WORM_Check_2.ndf'"
+            ) || s.contains("MOVE N'erp_ndf2'")),
+            "CHECKDB missing MOVE for new DIFF .ndf: {sqls:?}"
+        );
+        assert!(
+            sqls.iter()
+                .filter(|s| s.contains("MOVE N'erp_ndf2'"))
+                .count()
+                >= 2,
+            "Expected MOVE N'erp_ndf2' in BOTH FullReseed and CHECKDB: {sqls:?}"
+        );
+
+        // 2) ApplyIncremental with a newly added `.ndf` in a LOG step must emit MOVE too (#25).
+        executor.executed_sql.lock().unwrap().clear();
+        let prev_after_reseed = state_store.get("standby-ndf", "erp_ndf").cloned();
+        let log_id = BackupId::new();
+        let mut log_files = base_files;
+        log_files.push(MsSqlLogicalFile {
+            logical_name: "erp_ndf2".to_string(),
+            physical_name: r"F:\SQL\erp_2.ndf".to_string(),
+            file_type: "D".to_string(),
+        });
+        log_files.push(MsSqlLogicalFile {
+            logical_name: "erp_ndf3".to_string(),
+            physical_name: r"F:\SQL\erp_3.ndf".to_string(),
+            file_type: "D".to_string(),
+        });
+        let (log_m, log_f) = make_m(
+            log_id,
+            BackupKind::Log,
+            t0 + chrono::Duration::minutes(30),
+            "300",
+            "400",
+            "guid-log-ndf",
+            None,
+            log_files,
+        );
+        db2worm_storage::upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &log_f,
+            &log_m,
+            &upload_opts,
+        )
+        .await
+        .unwrap();
+        executor
+            .db_states
+            .lock()
+            .unwrap()
+            .insert("erp_ndf_standby".to_string(), TargetDbState::Restoring);
+        let mut m2 = manifests;
+        m2.push(log_m);
+        let mut md2 = manifest_dirs;
+        md2.insert(log_id, "DB2WORM/erp_ndf/LOG".to_string());
+        let res_inc = execute_single_mssql_standby_db(
+            &task,
+            &m2,
+            &md2,
+            "erp_ndf",
+            "erp_ndf",
+            "erp_ndf_Standby",
+            prev_after_reseed,
+            &mut state_store,
+            &data_dir,
+            &work_dir,
+            &backend,
+            None,
+            &catalog,
+            None,
+            &executor,
+            false,
+            Utc::now(),
+            OperationId::new(),
+        )
+        .await;
+        assert!(res_inc.error.is_none(), "{:?}", res_inc.error);
+        assert_eq!(res_inc.sync_action, "incremental");
+        let inc_sqls = executor.executed_sql.lock().unwrap().clone();
+        assert!(
+            inc_sqls.iter().any(|s| s
+                .contains("MOVE N'erp_ndf3' TO N'D:\\SQLDefault\\Data\\erp_ndf_Standby_3.ndf'")),
+            "ApplyIncremental missing MOVE for new LOG .ndf: {inc_sqls:?}"
         );
     }
 }
