@@ -191,13 +191,14 @@ pub fn detect_platform_install_mode(config_path: &Path) -> TargetPlatform {
     {
         let exe_in_prog_files = std::env::current_exe().ok().is_some_and(|p| {
             let s = p.to_string_lossy().to_ascii_lowercase();
-            s.contains("\\program files\\db2worm")
+            s.contains("\\program files\\db2worm\\")
+                || s.contains("\\program files (x86)\\db2worm\\")
+                || s.ends_with("\\program files\\db2worm")
         });
-        let cfg_in_prog_data = config_path
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("\\programdata\\db2worm");
-        if exe_in_prog_files || cfg_in_prog_data {
+        let cfg_in_prog_data = config_path.to_string_lossy().to_ascii_lowercase();
+        let cfg_is_msi = cfg_in_prog_data.contains("\\programdata\\db2worm\\")
+            || cfg_in_prog_data.ends_with("\\programdata\\db2worm");
+        if exe_in_prog_files || cfg_is_msi {
             TargetPlatform::WindowsMsi
         } else {
             TargetPlatform::WindowsPortable
@@ -404,21 +405,28 @@ pub fn select_latest_release(
 }
 
 fn pick_platform_asset(assets: &[GitHubAsset], platform: TargetPlatform) -> Option<&GitHubAsset> {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "x64",
+    };
     let by_suffix = |suffix: &str| {
         assets
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with(suffix))
     };
     match platform {
-        TargetPlatform::WindowsMsi => by_suffix("-windows-x64.msi")
+        TargetPlatform::WindowsMsi => by_suffix(&format!("-windows-{arch}.msi"))
+            .or_else(|| by_suffix("-windows-x64.msi"))
             .or_else(|| by_suffix(".msi"))
+            .or_else(|| by_suffix(&format!("-windows-{arch}.zip")))
             .or_else(|| by_suffix("-windows-x64.zip")),
-        TargetPlatform::WindowsPortable => {
-            by_suffix("-windows-x64.zip").or_else(|| by_suffix("-windows-x64.msi"))
-        }
-        TargetPlatform::LinuxTarGz => {
-            by_suffix("-linux-x64.tar.gz").or_else(|| by_suffix(".tar.gz"))
-        }
+        TargetPlatform::WindowsPortable => by_suffix(&format!("-windows-{arch}.zip"))
+            .or_else(|| by_suffix("-windows-x64.zip"))
+            .or_else(|| by_suffix(&format!("-windows-{arch}.msi")))
+            .or_else(|| by_suffix("-windows-x64.msi")),
+        TargetPlatform::LinuxTarGz => by_suffix(&format!("-linux-{arch}.tar.gz"))
+            .or_else(|| by_suffix("-linux-x64.tar.gz"))
+            .or_else(|| by_suffix(".tar.gz")),
     }
 }
 
@@ -752,7 +760,13 @@ fn restrict_update_path_permissions(path: &Path) {
     }
     #[cfg(windows)]
     {
-        crate::secrets::restrict_windows_file_acl(path);
+        if let Err(err) = crate::secrets::restrict_windows_file_acl(path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed to restrict Windows ACL on updater staging path"
+            );
+        }
     }
 }
 

@@ -5097,10 +5097,15 @@ async fn local_db_servers_handler(
         .refresh
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if !force_refresh
-        && let Ok(guard) = state.local_discovery_cache.lock()
+    const LOCAL_DISCOVERY_MIN_REFRESH: Duration = Duration::from_secs(2);
+    if let Ok(guard) = state.local_discovery_cache.lock()
         && let Some((captured_at, cached)) = guard.as_ref()
-        && captured_at.elapsed() < LOCAL_DISCOVERY_CACHE_TTL
+        && captured_at.elapsed()
+            < if force_refresh {
+                LOCAL_DISCOVERY_MIN_REFRESH
+            } else {
+                LOCAL_DISCOVERY_CACHE_TTL
+            }
     {
         return Json(cached.clone());
     }
