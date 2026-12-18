@@ -197,10 +197,16 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         });
     }
 
-    // 2. Hash-verified official 7-Zip binary + CVE version check offloaded from Tokio runtime (#73, #102)
+    // 2. Official 7-Zip binary hash readout, optional pin verification & CVE check offloaded from Tokio runtime (#29, #73, #102)
     match SevenZipConfig::discover().and_then(SevenZipArchiver::new) {
         Ok(archiver) => {
             let bin = archiver.config().binary_path.clone();
+            let pin_configured = archiver.config().expected_sha256.is_some();
+            let pin_label = if pin_configured {
+                "pin=verified"
+            } else {
+                "pin=not configured"
+            };
             let verify_archiver = archiver.clone();
             let verify_res =
                 tokio::task::spawn_blocking(move || verify_archiver.verify_binary()).await;
@@ -214,7 +220,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                             name: "seven_zip".to_string(),
                             status: CheckStatus::Warn,
                             detail: format!(
-                                "{} v{maj}.{min:02} (sha256={}) is older than {}.{:02} (affected by 7-Zip CVEs; upgrade recommended)",
+                                "{} v{maj}.{min:02} (sha256={}, {pin_label}) is older than {}.{:02} (affected by 7-Zip CVEs; upgrade recommended)",
                                 bin.display(),
                                 &sha[..16],
                                 MIN_SAFE_SEVEN_ZIP_VERSION.0,
@@ -230,7 +236,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                             name: "seven_zip".to_string(),
                             status: CheckStatus::Ok,
                             detail: format!(
-                                "{} ({ver_label}, sha256={})",
+                                "{} ({ver_label}, sha256={}, {pin_label})",
                                 bin.display(),
                                 &sha[..16]
                             ),

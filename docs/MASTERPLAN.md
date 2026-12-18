@@ -12,7 +12,7 @@
 
 1. **No custom backup engine, no homegrown crypto:**
    * Native database engines handle backup & verification (MS SQL: `BACKUP DATABASE/LOG`, `CHECKSUM`, `RESTORE VERIFYONLY`, `DBCC CHECKDB`; PostgreSQL: `pg_dump` / `pg_basebackup` + WAL).
-   * Official, **SHA-256 hash-verified `7zz`/`7z.exe`** handles LZMA2 compression and AES-256 encryption including encrypted headers (`-mhe=on`).
+   * Official **`7zz`/`7z.exe`** (build-time SHA-256 verified in release packages; optional runtime SHA-256 pinning via `SevenZipConfig`) handles LZMA2 compression and AES-256 encryption including encrypted headers (`-mhe=on`).
 2. **Single binary, dead-simple operation:**
    * Background service (`Windows Service` / `systemd`) with a tiny embedded local Web UI (`Askama + HTMX`, zero Node.js build pipeline) for a handful of clear settings, live status, and guided restore. No bloated API/MCP framework required (optional read-only health/status hooks only if genuinely needed later).
 3. **Open, tool-independent recovery format (Data Sovereignty):**
@@ -87,7 +87,7 @@ flowchart TB
    * **`Standard`**: Mutable storage with visible risk banner.
    * **Atomic Protocol:** Unique `ULID` filenames, pack only after `VERIFY`, upload `.7z.part`, verify remote size, atomic rename to `.7z`, write `.manifest.json` last. **Circuit breaker** halts uploads when `>= 3` WORM-locked `.part` files accumulate.
 4. **7-Zip AES-256 (`-mhe=on`) & Credential Hardening:**
-   * Hash-verified official `7zz`/`7z.exe`, `-mmt` thread cap, low process priority, mandatory Recovery Key confirmation before activating jobs, OS-native secret store (Windows DPAPI service account / Linux `systemd-creds`) + `zeroize`.
+   * Official `7zz`/`7z.exe` (build-time SHA-256 verified in release bundles; optional runtime pin), `-mmt` thread cap, low process priority, mandatory Recovery Key confirmation before activating jobs, encrypted local Secret Vault (`zeroize`).
 5. **Database, Disk & Retention Guards:**
    * Dynamic `DiskGuard` for `FULL`, `DIFF`, and `LOG`.
    * Completeness check against `sys.databases`, `FULL` recovery model guard, pseudo-simple detection for new DBs, foreign backup detection (`DIFF` & `LOG`), 3-step guided cutover with rollback, weekly-slice `msdb` history cleanup, dual-check local cleanup, dependency-aware NAS retention, and storage exhaustion forecasting.
