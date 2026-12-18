@@ -299,8 +299,13 @@ pub fn validate_github_repo(raw: &str) -> Result<String, UpdateError> {
     Ok(format!("{owner}/{name}"))
 }
 
-/// Enforces HTTPS and strict GitHub host allowlist on release/asset URLs.
-pub fn validate_download_url(url: &str, allow_loopback_http: bool) -> Result<(), UpdateError> {
+/// Enforces HTTPS, strict GitHub host allowlist, and (when `expected_repo` is supplied) exact
+/// owner/repo path binding on `github.com` / `api.github.com` release URLs (#17).
+pub fn validate_download_url_for_repo(
+    url: &str,
+    expected_repo: Option<&str>,
+    allow_loopback_http: bool,
+) -> Result<(), UpdateError> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| UpdateError::UntrustedUrl(format!("malformed URL: {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -331,7 +336,33 @@ pub fn validate_download_url(url: &str, allow_loopback_http: bool) -> Result<(),
             "host '{host}' is not in the GitHub release allowlist"
         )));
     }
+    if let Some(repo) = expected_repo {
+        let path_lower = parsed.path().to_ascii_lowercase();
+        let repo_lower = repo.trim().trim_matches('/').to_ascii_lowercase();
+        if host.eq_ignore_ascii_case("github.com") {
+            let prefix = format!("/{repo_lower}/releases/download/");
+            if !path_lower.starts_with(&prefix) {
+                return Err(UpdateError::UntrustedUrl(format!(
+                    "download URL path '{}' does not belong to configured repository '{repo}'",
+                    parsed.path()
+                )));
+            }
+        } else if host.eq_ignore_ascii_case("api.github.com") {
+            let prefix = format!("/repos/{repo_lower}/");
+            if !path_lower.starts_with(&prefix) {
+                return Err(UpdateError::UntrustedUrl(format!(
+                    "API URL path '{}' does not belong to configured repository '{repo}'",
+                    parsed.path()
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Enforces HTTPS and strict GitHub host allowlist on release/asset URLs.
+pub fn validate_download_url(url: &str, allow_loopback_http: bool) -> Result<(), UpdateError> {
+    validate_download_url_for_repo(url, None, allow_loopback_http)
 }
 
 /// Selects the highest-version non-draft release matching `channel` and picks platform assets.
@@ -641,8 +672,16 @@ async fn apply_verified_update_with_options(
         return Err(UpdateError::AssetTooLarge(asset.size));
     }
 
-    validate_download_url(&sums_asset.browser_download_url, allow_loopback_http)?;
-    validate_download_url(&asset.browser_download_url, allow_loopback_http)?;
+    validate_download_url_for_repo(
+        &sums_asset.browser_download_url,
+        Some(&repo),
+        allow_loopback_http,
+    )?;
+    validate_download_url_for_repo(
+        &asset.browser_download_url,
+        Some(&repo),
+        allow_loopback_http,
+    )?;
 
     let safe_tag = sanitize_identifier(&sel.release.tag_name);
     let safe_asset_name = validate_asset_name(&asset.name)?;
@@ -666,6 +705,7 @@ async fn apply_verified_update_with_options(
 
     let update_dir = cfg.data_dir.join("updates").join(&safe_tag);
     tokio::fs::create_dir_all(&update_dir).await?;
+    restrict_update_path_permissions(&update_dir);
     let dest_path = update_dir.join(safe_asset_name);
     let tmp_path = update_dir.join(format!(".{safe_asset_name}.{}.part", OperationId::new()));
     let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
@@ -687,6 +727,7 @@ async fn apply_verified_update_with_options(
     verify_sha256sums_entry(&sums_txt, safe_asset_name, &actual_sha256)?;
     atomic_replace_file(&tmp_path, &dest_path)?;
     tmp_guard.disarm();
+    restrict_update_path_permissions(&dest_path);
 
     let (installer_launched, next_step) =
         launch_or_describe_install(platform, &dest_path, &update_dir, !allow_loopback_http)?;
@@ -700,6 +741,19 @@ async fn apply_verified_update_with_options(
         installer_launched,
         next_step,
     })
+}
+
+fn restrict_update_path_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(windows)]
+    {
+        crate::secrets::restrict_windows_file_acl(path);
+    }
 }
 
 struct TempPathGuard(Option<PathBuf>);
@@ -1092,6 +1146,30 @@ mod tests {
         assert!(
             validate_download_url("https://api.github.com/repos/Puma7/DB2WORM/releases", false)
                 .is_ok()
+        );
+        assert!(
+            validate_download_url_for_repo(
+                "https://github.com/Puma7/DB2WORM/releases/download/v1.0.0/file.msi",
+                Some("Puma7/DB2WORM"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url_for_repo(
+                "https://github.com/evil/other/releases/download/v1.0.0/file.msi",
+                Some("Puma7/DB2WORM"),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_download_url_for_repo(
+                "https://api.github.com/repos/evil/other/releases",
+                Some("Puma7/DB2WORM"),
+                false
+            )
+            .is_err()
         );
         assert!(
             validate_download_url("https://objects.githubusercontent.com/file.msi", false).is_ok()
