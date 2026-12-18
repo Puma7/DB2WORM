@@ -12,6 +12,7 @@ members = [
     "crates/db2worm-watch",
     "crates/db2worm-restore",
     "crates/db2worm-daemon",
+    "crates/db2worm-lab",
 ]
 
 [workspace.package]
@@ -72,6 +73,7 @@ db2worm-catalog = { path = "crates/db2worm-catalog" }
 db2worm-notify = { path = "crates/db2worm-notify" }
 db2worm-watch = { path = "crates/db2worm-watch" }
 db2worm-restore = { path = "crates/db2worm-restore" }
+db2worm-daemon = { path = "crates/db2worm-daemon" }
 
 # Lightweight production release binaries (I/O-bound daemon & CLIs; keep crypto hot paths at opt-level 3)
 [profile.release]

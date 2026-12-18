@@ -1,0 +1,1499 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::Router;
+use chrono::{DateTime, Duration, Utc};
+use db2worm_catalog::{CatalogStore, RestoreTestRecord};
+use db2worm_core::{
+    AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, GIB, Locale,
+    MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION, MsSqlLogicalFile, MsSqlLsnMetadata,
+    NetworkProfile, OperationId, PART_FILE_SUFFIX, PgGlobalsStatus, WormProtectionLevel,
+    sanitize_identifier, sha256_file,
+};
+use db2worm_daemon::{
+    AppState, ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions,
+    DaemonConfig, DatabaseSelectionMode, DatabaseTargetConfig, DbmsConnectionConfig,
+    JobOptionsConfig, JobScheduleConfig, OperatingMode, RestoreMirrorMode, RestoreMirrorTaskConfig,
+    ServerRole, StandbyDbState, StandbyStateStore, Theme, build_router, save_admin_token_in_vault,
+    save_observed_worm_level, save_secret,
+};
+use db2worm_storage::NasVendorProfile;
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+
+/// Demo-only admin token used exclusively in the ephemeral local `remote-auth-login` lab scenario.
+pub const LAB_DEMO_ADMIN_TOKEN: &str = "db2worm-lab-demo-token-2026";
+
+/// Prebuilt interactive test scenarios for exercising every DB2WORM UI state and edge case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScenarioId {
+    FreshInstall,
+    HealthyBackup,
+    BrokenChainAlert,
+    HotspareStandby,
+    DisasterRecovery,
+    RemoteAuthLogin,
+    MultiServerEnterprise,
+}
+
+impl ScenarioId {
+    pub const ALL: &'static [Self] = &[
+        Self::FreshInstall,
+        Self::HealthyBackup,
+        Self::BrokenChainAlert,
+        Self::HotspareStandby,
+        Self::DisasterRecovery,
+        Self::RemoteAuthLogin,
+        Self::MultiServerEnterprise,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FreshInstall => "fresh-install",
+            Self::HealthyBackup => "healthy-backup",
+            Self::BrokenChainAlert => "broken-chain-alert",
+            Self::HotspareStandby => "hotspare-standby",
+            Self::DisasterRecovery => "disaster-recovery",
+            Self::RemoteAuthLogin => "remote-auth-login",
+            Self::MultiServerEnterprise => "multi-server-enterprise",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fresh-install" | "fresh" => Ok(Self::FreshInstall),
+            "healthy-backup" | "healthy" => Ok(Self::HealthyBackup),
+            "broken-chain-alert" | "broken" => Ok(Self::BrokenChainAlert),
+            "hotspare-standby" | "hotspare" => Ok(Self::HotspareStandby),
+            "disaster-recovery" | "disaster" => Ok(Self::DisasterRecovery),
+            "remote-auth-login" | "auth" => Ok(Self::RemoteAuthLogin),
+            "multi-server-enterprise" | "enterprise" => Ok(Self::MultiServerEnterprise),
+            other => Err(format!(
+                "Unknown scenario '{other}'. Valid values: fresh-install, healthy-backup, broken-chain-alert, hotspare-standby, disaster-recovery, remote-auth-login, multi-server-enterprise"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn meta(self) -> ScenarioMeta {
+        match self {
+            Self::FreshInstall => ScenarioMeta {
+                id: self,
+                title_en: "Fresh Install (First-Run Setup)",
+                title_de: "Frische Installation (Ersteinrichtung)",
+                summary_en: "Empty Test Mode daemon showing the 3-Wizard Setup banner and clean Settings/Vault.",
+                summary_de: "Leerer Dienst im Testmodus mit 3-Assistenten-Banner und frischer Konfiguration.",
+                recommended_path: "/setup",
+            },
+            Self::HealthyBackup => ScenarioMeta {
+                id: self,
+                title_en: "Healthy Production Backup",
+                title_de: "Gesunder Produktiv-Backup-Server",
+                summary_en: "MS SQL + PostgreSQL FULL/DIFF/LOG chains, verified WORM Synology share, PASS CHECKDB & forecast.",
+                summary_de: "MS SQL + PostgreSQL FULL/DIFF/LOG-Ketten, verifizierter WORM-Speicher, PASS CHECKDB & Prognose.",
+                recommended_path: "/",
+            },
+            Self::BrokenChainAlert => ScenarioMeta {
+                id: self,
+                title_en: "Broken LSN Chain & WORM Warnings",
+                title_de: "Defekte LSN-Kette & WORM-Warnungen",
+                summary_en: "Injects an LSN gap on ERP_Finance, 2 locked .part files, 1 pending LOG & a FAILED CHECKDB.",
+                summary_de: "Simuliert eine LSN-Lücke, 2 gesperrte .part-Dateien, 1 ausstehenden LOG-Upload & fehlgeschlagenen CHECKDB.",
+                recommended_path: "/restore?db=ERP_Finance",
+            },
+            Self::HotspareStandby => ScenarioMeta {
+                id: self,
+                title_en: "Dedicated Hotspare & CHECKDB",
+                title_de: "Dedizierter Hotspare & CHECKDB",
+                summary_en: "ServerRole=hotspare synced from Read-Only WORM with nightly DBCC CHECKDB pass + corruption alert.",
+                summary_de: "ServerRole=hotspare mit Read-Only-WORM-Sync, nächtlichem DBCC CHECKDB (OK + Korruptions-Alarm).",
+                recommended_path: "/restore",
+            },
+            Self::DisasterRecovery => ScenarioMeta {
+                id: self,
+                title_en: "Zero-Catalog Disaster Recovery",
+                title_de: "Disaster Recovery ohne Katalog",
+                summary_en: "Empty local SQLite catalog pointed at a populated WORM share — test NAS reconstruction & DR Wizard.",
+                summary_de: "Leerer lokaler SQLite-Katalog auf befülltem WORM-Speicher — ideal für Rekonstruktion & Notfall-Assistent.",
+                recommended_path: "/setup#wizard-disaster",
+            },
+            Self::RemoteAuthLogin => ScenarioMeta {
+                id: self,
+                title_en: "Headless Linux + Vault Admin Auth",
+                title_de: "Headless-Linux + Tresor-Login",
+                summary_en: "Enforces Vault-stored admin token login, session cookies, CSRF & brute-force rate limiting.",
+                summary_de: "Erzwingt Anmeldung per Tresor-Admin-Token inkl. Session-Cookies, CSRF & Brute-Force-Schutz.",
+                recommended_path: "/login",
+            },
+            Self::MultiServerEnterprise => ScenarioMeta {
+                id: self,
+                title_en: "Multi-Server Enterprise Hub",
+                title_de: "Multi-Server Enterprise-Hub",
+                summary_en: "Combined Backup + Hotspare role with 3 DBMS connections, 3 named Jobs & mixed MS SQL/PG chains.",
+                summary_de: "Kombinierte Rolle mit 3 DBMS-Verbindungen, 3 benannten Jobs & gemischten MS SQL/PG-Ketten.",
+                recommended_path: "/backup-jobs",
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ScenarioMeta {
+    pub id: ScenarioId,
+    pub title_en: &'static str,
+    pub title_de: &'static str,
+    pub summary_en: &'static str,
+    pub summary_de: &'static str,
+    pub recommended_path: &'static str,
+}
+
+/// Live sandbox backing the real `db2wormd` Web UI router and WORM/SQLite state.
+pub struct LabSandbox {
+    _root: TempDir,
+    pub scenario: ScenarioId,
+    pub cfg_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub worm_dir: PathBuf,
+    pub admin_token: Option<String>,
+    pub app_state: Arc<AppState>,
+    pub ui_router: Router,
+}
+
+impl Drop for LabSandbox {
+    fn drop(&mut self) {
+        clear_readonly_recursive(&self.worm_dir);
+    }
+}
+
+fn clear_readonly_recursive(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            clear_readonly_recursive(&path);
+        } else if let Ok(meta) = fs::metadata(&path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&path, perms);
+            }
+        }
+    }
+}
+
+impl LabSandbox {
+    /// Seeds a complete ephemeral sandbox and wires it to the REAL `db2worm_daemon::build_router`.
+    pub fn seed(
+        scenario: ScenarioId,
+        lab_base_url: &str,
+        ui_bind_addr: &str,
+        locale: Locale,
+        theme: Theme,
+    ) -> Result<Self, String> {
+        let root = TempDir::new().map_err(|e| format!("create lab tempdir: {e}"))?;
+        let data_dir = root.path().join("data");
+        let worm_dir = root.path().join("worm-nas");
+        fs::create_dir_all(&data_dir).map_err(|e| format!("create data_dir: {e}"))?;
+        fs::create_dir_all(&worm_dir).map_err(|e| format!("create worm_dir: {e}"))?;
+        let cfg_path = root.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig::for_config_path(&cfg_path, Some(data_dir.clone()));
+        cfg.bind_addr = ui_bind_addr.to_string();
+        cfg.locale = locale;
+        cfg.theme = theme;
+        cfg.network_profile = NetworkProfile::OfflineLan;
+        cfg.storage.target_id = "lab-worm-nas".to_string();
+        cfg.storage.vendor_profile = NasVendorProfile::SynologyWriteOnce;
+        cfg.storage.smb_unc = None;
+        cfg.storage.smb_username = None;
+        cfg.storage.local_path = Some(worm_dir.clone());
+        cfg.storage.subdir = "DB2WORM".to_string();
+        cfg.storage.quota_gb = 200;
+        cfg.storage.retention_days = 35;
+        cfg.storage.worm_lock_days = 30;
+        cfg.notify.allow_insecure_local_urls = true;
+        cfg.notify.webhook_urls = vec![format!("{lab_base_url}/sink/webhook")];
+        cfg.notify.dead_man_switch_url = Some(format!("{lab_base_url}/sink/dms"));
+
+        let catalog_path = data_dir.join("catalog.db");
+        let catalog = CatalogStore::open(&catalog_path)
+            .map_err(|e| format!("open lab catalog sqlite: {e}"))?;
+        let now = Utc::now();
+        let mut admin_token: Option<String> = None;
+
+        match scenario {
+            ScenarioId::FreshInstall => {
+                cfg.server.server_name = "LAB-NEW-SERVER".to_string();
+                cfg.server.role = ServerRole::Backup;
+                cfg.mode = OperatingMode::Test;
+                let _ = catalog.record_audit_event(&AuditEvent::success(
+                    OperationId::new(),
+                    "daemon.startup",
+                    "Lab fresh-install sandbox initialized in TEST mode",
+                ));
+            }
+            ScenarioId::HealthyBackup => {
+                cfg.server.server_name = "SQL-PROD-01".to_string();
+                cfg.server.role = ServerRole::Backup;
+                cfg.mode = OperatingMode::Production;
+                cfg.recovery_key_confirmed = true;
+                seed_demo_vault(&data_dir)?;
+                seed_standard_connections_and_jobs(&mut cfg);
+                save_observed_worm_level(
+                    &data_dir,
+                    &cfg.storage.target_id,
+                    WormProtectionLevel::Verified,
+                );
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "eazybusiness",
+                    "mssql:127.0.0.1:1433:WAWI:eazybusiness",
+                    now,
+                    false,
+                )?;
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "ERP_Finance",
+                    "mssql:127.0.0.1:1433:WAWI:ERP_Finance",
+                    now,
+                    false,
+                )?;
+                seed_postgres_backup(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "shop_pg",
+                    "postgresql:127.0.0.1:5432:-:shop_pg",
+                    now - Duration::hours(3),
+                    PgGlobalsStatus::Included,
+                )?;
+                seed_restore_test(&catalog, "eazybusiness", now - Duration::hours(2), true, 14)?;
+                seed_restore_test(&catalog, "shop_pg", now - Duration::hours(5), true, 9)?;
+                let _ = catalog.record_audit_event(&AuditEvent::success(
+                    OperationId::new(),
+                    "backup.pipeline",
+                    "Completed scheduled LOG backup for eazybusiness & ERP_Finance (SHA-256 verified)",
+                ));
+            }
+            ScenarioId::BrokenChainAlert => {
+                cfg.server.server_name = "SQL-PROD-01".to_string();
+                cfg.server.role = ServerRole::Backup;
+                cfg.mode = OperatingMode::Production;
+                cfg.recovery_key_confirmed = true;
+                seed_demo_vault(&data_dir)?;
+                seed_standard_connections_and_jobs(&mut cfg);
+                save_observed_worm_level(
+                    &data_dir,
+                    &cfg.storage.target_id,
+                    WormProtectionLevel::Verified,
+                );
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "eazybusiness",
+                    "mssql:127.0.0.1:1433:WAWI:eazybusiness",
+                    now,
+                    false,
+                )?;
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "ERP_Finance",
+                    "mssql:127.0.0.1:1433:WAWI:ERP_Finance",
+                    now,
+                    true,
+                )?;
+                write_worm_part_file(&worm_dir, &cfg.storage.subdir, "ERP_Finance", "LOG")?;
+                write_worm_part_file(&worm_dir, &cfg.storage.subdir, "ERP_Finance", "LOG")?;
+                write_pending_upload_stub(&data_dir, "ERP_Finance")?;
+                seed_restore_test(
+                    &catalog,
+                    "ERP_Finance",
+                    now - Duration::minutes(40),
+                    false,
+                    22,
+                )?;
+                let _ = catalog.record_audit_event(&AuditEvent::failure(
+                    OperationId::new(),
+                    "chain.lsn_gap",
+                    "E_LSN_GAP",
+                    "Detected missing LOG segment in ERP_Finance chain; best reachable recovery point offered",
+                ));
+            }
+            ScenarioId::HotspareStandby => {
+                cfg.server.server_name = "SQL-HOTSPARE-02".to_string();
+                cfg.server.role = ServerRole::Hotspare;
+                cfg.mode = OperatingMode::Production;
+                cfg.recovery_key_confirmed = true;
+                seed_demo_vault(&data_dir)?;
+                cfg.connections.push(make_mssql_conn(
+                    "hotspare-sql",
+                    "Local Hotspare SQL 2022",
+                    "127.0.0.1",
+                    Some(1433),
+                    Some("HOTSPARE"),
+                ));
+                cfg.restore_tasks.push(RestoreMirrorTaskConfig {
+                    id: "nightly-hotspare".to_string(),
+                    name: "Primary ERP Warm-Standby + CHECKDB".to_string(),
+                    enabled: true,
+                    source_job_id: None,
+                    source_database: "*".to_string(),
+                    source_worm_subdir: "DB2WORM".to_string(),
+                    target_connection_id: "hotspare-sql".to_string(),
+                    target_database_name: None,
+                    restore_mode: RestoreMirrorMode::Standby,
+                    relocate_data_dir: None,
+                    overwrite_existing: true,
+                    run_after_backup: false,
+                    poll_interval_minutes: 10,
+                    verify_checkdb: true,
+                    checkdb_hour_utc: Some(3),
+                });
+                save_observed_worm_level(
+                    &data_dir,
+                    &cfg.storage.target_id,
+                    WormProtectionLevel::Verified,
+                );
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "eazybusiness",
+                    "mssql:sql-prod-01:1433:WAWI:eazybusiness",
+                    now,
+                    false,
+                )?;
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "ERP_Finance",
+                    "mssql:sql-prod-01:1433:WAWI:ERP_Finance",
+                    now,
+                    false,
+                )?;
+                let mut sb = StandbyStateStore::default();
+                sb.entries.insert(
+                    "nightly-hotspare::eazybusiness".to_string(),
+                    StandbyDbState {
+                        task_id: "nightly-hotspare".to_string(),
+                        source_key: "eazybusiness".to_string(),
+                        source_database: "eazybusiness".to_string(),
+                        target_database: "eazybusiness".to_string(),
+                        engine: DatabaseEngine::MsSql,
+                        applied_full_guid: Some("11111111-1111-1111-1111-111111111111".to_string()),
+                        applied_recovery_fork_id: Some(
+                            "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".to_string(),
+                        ),
+                        applied_last_lsn: Some("20000000004000001".to_string()),
+                        applied_backup_id: Some(BackupId::new().to_string()),
+                        covered_until_utc: Some(now - Duration::minutes(4)),
+                        last_sync_utc: Some(now - Duration::minutes(3)),
+                        last_checkdb_utc: Some(now - Duration::hours(2)),
+                        last_checkdb_passed: Some(true),
+                        last_checkdb_summary: Some(
+                            "CHECKDB found 0 allocation errors and 0 consistency errors in eazybusiness_DB2WORM_Check."
+                                .to_string(),
+                        ),
+                        verified_full_guid: Some("11111111-1111-1111-1111-111111111111".to_string()),
+                        last_applied_steps: 4,
+                        last_error: None,
+                        promoted_at_utc: None,
+                        last_attempted_checkdb_full_guid: Some(
+                            "11111111-1111-1111-1111-111111111111".to_string(),
+                        ),
+                        last_attempted_checkdb_utc: Some(now - Duration::hours(2)),
+                        applied_restore_mode: Some(RestoreMirrorMode::Standby),
+                    },
+                );
+                sb.entries.insert(
+                    "nightly-hotspare::ERP_Finance".to_string(),
+                    StandbyDbState {
+                        task_id: "nightly-hotspare".to_string(),
+                        source_key: "ERP_Finance".to_string(),
+                        source_database: "ERP_Finance".to_string(),
+                        target_database: "ERP_Finance".to_string(),
+                        engine: DatabaseEngine::MsSql,
+                        applied_full_guid: Some("22222222-2222-2222-2222-222222222222".to_string()),
+                        applied_recovery_fork_id: Some(
+                            "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB".to_string(),
+                        ),
+                        applied_last_lsn: Some("20000000004000001".to_string()),
+                        applied_backup_id: Some(BackupId::new().to_string()),
+                        covered_until_utc: Some(now - Duration::minutes(12)),
+                        last_sync_utc: Some(now - Duration::minutes(10)),
+                        last_checkdb_utc: Some(now - Duration::minutes(9)),
+                        last_checkdb_passed: Some(false),
+                        last_checkdb_summary: Some(
+                            "Msg 8928: Page (1:4192) consistency error in ERP_Finance_DB2WORM_Check"
+                                .to_string(),
+                        ),
+                        verified_full_guid: None,
+                        last_applied_steps: 2,
+                        last_error: Some(
+                            "DBCC CHECKDB reported 1 consistency error on ERP_Finance_DB2WORM_Check"
+                                .to_string(),
+                        ),
+                        promoted_at_utc: None,
+                        last_attempted_checkdb_full_guid: Some(
+                            "22222222-2222-2222-2222-222222222222".to_string(),
+                        ),
+                        last_attempted_checkdb_utc: Some(now - Duration::minutes(9)),
+                        applied_restore_mode: Some(RestoreMirrorMode::Standby),
+                    },
+                );
+                sb.save(&data_dir)
+                    .map_err(|e| format!("save standby state: {e}"))?;
+                seed_restore_test(&catalog, "eazybusiness", now - Duration::hours(2), true, 16)?;
+                seed_restore_test(
+                    &catalog,
+                    "ERP_Finance",
+                    now - Duration::minutes(9),
+                    false,
+                    19,
+                )?;
+            }
+            ScenarioId::DisasterRecovery => {
+                cfg.server.server_name = "SQL-RECOVERY-03".to_string();
+                cfg.server.role = ServerRole::Hotspare;
+                cfg.mode = OperatingMode::Test;
+                seed_demo_vault(&data_dir)?;
+                cfg.connections.push(make_mssql_conn(
+                    "recovery-sql",
+                    "Replacement SQL Server 2025",
+                    "127.0.0.1",
+                    Some(1433),
+                    None,
+                ));
+                save_observed_worm_level(
+                    &data_dir,
+                    &cfg.storage.target_id,
+                    WormProtectionLevel::Verified,
+                );
+                // Populate WORM share WITHOUT inserting into SQLite so zero-catalog reconstruction is live!
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    None,
+                    "eazybusiness",
+                    "mssql:lost-server-01:1433:WAWI:eazybusiness",
+                    now,
+                    false,
+                )?;
+                seed_postgres_backup(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    None,
+                    "shop_pg",
+                    "postgresql:lost-pg-01:5432:-:shop_pg",
+                    now - Duration::hours(2),
+                    PgGlobalsStatus::Included,
+                )?;
+                let _ = catalog.record_audit_event(&AuditEvent::success(
+                    OperationId::new(),
+                    "disaster.ready",
+                    "Clean recovery host connected to populated WORM share (0 local catalog rows)",
+                ));
+            }
+            ScenarioId::RemoteAuthLogin => {
+                cfg.server.server_name = "DB-LINUX-01".to_string();
+                cfg.server.role = ServerRole::Backup;
+                cfg.mode = OperatingMode::Production;
+                cfg.recovery_key_confirmed = true;
+                seed_demo_vault(&data_dir)?;
+                save_admin_token_in_vault(&data_dir, LAB_DEMO_ADMIN_TOKEN)
+                    .map_err(|e| format!("save lab admin token: {e}"))?;
+                admin_token = Some(LAB_DEMO_ADMIN_TOKEN.to_string());
+                seed_standard_connections_and_jobs(&mut cfg);
+                save_observed_worm_level(
+                    &data_dir,
+                    &cfg.storage.target_id,
+                    WormProtectionLevel::Verified,
+                );
+                seed_postgres_backup(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "shop_pg",
+                    "postgresql:127.0.0.1:5432:-:shop_pg",
+                    now - Duration::hours(1),
+                    PgGlobalsStatus::Included,
+                )?;
+                let _ = catalog.record_audit_event(&AuditEvent::success(
+                    OperationId::new(),
+                    "auth.configured",
+                    "Vault-backed admin authentication enabled for remote Web UI lab testing",
+                ));
+            }
+            ScenarioId::MultiServerEnterprise => {
+                cfg.server.server_name = "DB2WORM-ENTERPRISE-HUB".to_string();
+                cfg.server.role = ServerRole::Combined;
+                cfg.mode = OperatingMode::Production;
+                cfg.recovery_key_confirmed = true;
+                seed_demo_vault(&data_dir)?;
+                cfg.connections.push(make_mssql_conn(
+                    "mssql-erp",
+                    "SQL Server 2022 — ERP",
+                    "10.0.10.21",
+                    Some(1433),
+                    Some("WAWI"),
+                ));
+                cfg.connections.push(make_mssql_conn(
+                    "mssql-crm",
+                    "SQL Server 2025 — CRM",
+                    "10.0.10.22",
+                    Some(1433),
+                    None,
+                ));
+                cfg.connections.push(make_pg_conn(
+                    "pg-shop",
+                    "PostgreSQL 17 — Online Shop",
+                    "10.0.10.30",
+                    Some(5432),
+                ));
+                cfg.jobs.push(BackupJobConfig {
+                    id: "job-erp-worm".to_string(),
+                    name: "ERP Production (FULL + 4h DIFF + 10m LOG)".to_string(),
+                    enabled: true,
+                    connection_id: "mssql-erp".to_string(),
+                    selection_mode: DatabaseSelectionMode::Selected,
+                    selected_databases: vec!["eazybusiness".to_string(), "ERP_Finance".to_string()],
+                    destination_label: "Synology RS1221+ WriteOnce".to_string(),
+                    schedule: JobScheduleConfig::default(),
+                    compression: CompressionOptions {
+                        format: ArchiveFormat::SevenZip,
+                        level: 5,
+                        encrypt: true,
+                        ..Default::default()
+                    },
+                    options: JobOptionsConfig {
+                        broken_chain_behavior: BrokenChainBehavior::MakeFullBackup,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                cfg.jobs.push(BackupJobConfig {
+                    id: "job-crm-worm".to_string(),
+                    name: "CRM Core (All Non-System DBs)".to_string(),
+                    enabled: true,
+                    connection_id: "mssql-crm".to_string(),
+                    selection_mode: DatabaseSelectionMode::AllNonSystem,
+                    selected_databases: vec!["CentauroCRM".to_string()],
+                    destination_label: "Synology RS1221+ WriteOnce".to_string(),
+                    ..Default::default()
+                });
+                cfg.jobs.push(BackupJobConfig {
+                    id: "job-pg-shop".to_string(),
+                    name: "PostgreSQL Shop Daily + Globals".to_string(),
+                    enabled: true,
+                    connection_id: "pg-shop".to_string(),
+                    selection_mode: DatabaseSelectionMode::Selected,
+                    selected_databases: vec!["shop_pg".to_string()],
+                    destination_label: "Synology RS1221+ WriteOnce".to_string(),
+                    ..Default::default()
+                });
+                cfg.restore_tasks.push(RestoreMirrorTaskConfig {
+                    id: "mirror-crm".to_string(),
+                    name: "CRM Warm-Standby Mirror".to_string(),
+                    enabled: true,
+                    source_job_id: Some("job-crm-worm".to_string()),
+                    source_database: "CentauroCRM".to_string(),
+                    source_worm_subdir: "DB2WORM".to_string(),
+                    target_connection_id: "mssql-crm".to_string(),
+                    target_database_name: Some("CentauroCRM_Standby".to_string()),
+                    restore_mode: RestoreMirrorMode::Standby,
+                    poll_interval_minutes: 15,
+                    verify_checkdb: true,
+                    checkdb_hour_utc: Some(2),
+                    ..Default::default()
+                });
+                save_observed_worm_level(
+                    &data_dir,
+                    &cfg.storage.target_id,
+                    WormProtectionLevel::Verified,
+                );
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "eazybusiness",
+                    "mssql:10.0.10.21:1433:WAWI:eazybusiness",
+                    now,
+                    false,
+                )?;
+                seed_mssql_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "CentauroCRM",
+                    "mssql:10.0.10.22:1433:-:CentauroCRM",
+                    now,
+                    false,
+                )?;
+                seed_postgres_backup(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "shop_pg",
+                    "postgresql:10.0.10.30:5432:-:shop_pg",
+                    now - Duration::hours(1),
+                    PgGlobalsStatus::Included,
+                )?;
+                seed_restore_test(&catalog, "eazybusiness", now - Duration::hours(1), true, 12)?;
+                seed_restore_test(&catalog, "CentauroCRM", now - Duration::hours(3), true, 8)?;
+            }
+        }
+
+        cfg.save(&cfg_path)
+            .map_err(|e| format!("save lab db2worm.toml: {e}"))?;
+
+        let app_state = Arc::new(AppState::new_with_token(
+            cfg,
+            catalog,
+            cfg_path.clone(),
+            admin_token.clone(),
+        ));
+        let ui_router = build_router(app_state.clone());
+
+        Ok(Self {
+            _root: root,
+            scenario,
+            cfg_path,
+            data_dir,
+            worm_dir,
+            admin_token,
+            app_state,
+            ui_router,
+        })
+    }
+
+    /// Injects a real archive + `.manifest.json` into the simulated WORM share and SQLite catalog.
+    pub fn inject_backup(&self, raw_db: &str, kind: BackupKind) -> Result<String, String> {
+        let db_name = validate_lab_db_name(raw_db)?;
+        let cfg = self
+            .app_state
+            .config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let now = Utc::now();
+        let cat = self
+            .app_state
+            .catalog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let existing = cat
+            .list_backups(Some(&db_name), 256)
+            .map_err(|e| format!("query catalog: {e}"))?;
+
+        let is_pg = existing
+            .first()
+            .is_some_and(|r| r.manifest.engine == DatabaseEngine::PostgreSql);
+        let manifest = if is_pg {
+            write_postgres_artifact(
+                &self.worm_dir,
+                &cfg.storage.subdir,
+                &db_name,
+                existing
+                    .first()
+                    .and_then(|r| r.manifest.source_id.as_deref())
+                    .unwrap_or("postgresql:127.0.0.1:5432:-:shop_pg"),
+                now,
+                PgGlobalsStatus::Included,
+            )?
+        } else {
+            let (full_guid, fork_id, prev_last_lsn, full_lsn) = existing
+                .iter()
+                .rev()
+                .find_map(|r| r.manifest.mssql_lsn.as_ref())
+                .map(|m| {
+                    let next_base = m.last_lsn.parse::<u128>().unwrap_or(20_000_000_000_100_001);
+                    (
+                        m.differential_base_guid
+                            .clone()
+                            .unwrap_or_else(|| m.backup_set_guid.clone()),
+                        m.recovery_fork_id.clone(),
+                        next_base,
+                        m.database_backup_lsn.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        "33333333-3333-3333-3333-333333333333".to_string(),
+                        "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC".to_string(),
+                        20_000_000_000_100_001,
+                        "20000000001000001".to_string(),
+                    )
+                });
+            let (first_lsn, last_lsn, db_lsn, diff_base, guid) = match kind {
+                BackupKind::Full => {
+                    let g = format!(
+                        "44444444-4444-4444-4444-{:012}",
+                        now.timestamp().unsigned_abs() % 1_000_000_000_000
+                    );
+                    let f = prev_last_lsn + 100_000;
+                    (f, f + 50_000, f.to_string(), None, g)
+                }
+                BackupKind::Diff => {
+                    let f = prev_last_lsn + 10_000;
+                    (
+                        f,
+                        f + 50_000,
+                        full_lsn,
+                        Some(full_guid),
+                        format!(
+                            "55555555-5555-5555-5555-{:012}",
+                            now.timestamp().unsigned_abs() % 1_000_000_000_000
+                        ),
+                    )
+                }
+                BackupKind::Log => (
+                    prev_last_lsn,
+                    prev_last_lsn + 25_000,
+                    full_lsn,
+                    None,
+                    format!(
+                        "66666666-6666-6666-6666-{:012}",
+                        now.timestamp().unsigned_abs() % 1_000_000_000_000
+                    ),
+                ),
+            };
+            write_mssql_artifact(
+                &self.worm_dir,
+                &cfg.storage.subdir,
+                &db_name,
+                existing
+                    .first()
+                    .and_then(|r| r.manifest.source_id.as_deref())
+                    .unwrap_or("mssql:127.0.0.1:1433:WAWI:injected"),
+                kind,
+                now,
+                MsSqlLsnMetadata {
+                    first_lsn: first_lsn.to_string(),
+                    last_lsn: last_lsn.to_string(),
+                    checkpoint_lsn: first_lsn.to_string(),
+                    database_backup_lsn: db_lsn,
+                    backup_set_guid: guid,
+                    differential_base_guid: diff_base,
+                    recovery_fork_id: fork_id,
+                    is_damaged: false,
+                    backup_start_utc: Some(now - Duration::seconds(20)),
+                    backup_finish_utc: Some(now),
+                    server_utc_offset_minutes: Some(60),
+                    logical_files: default_mssql_logical_files(&db_name),
+                    has_backup_checksums: Some(true),
+                },
+            )?
+        };
+
+        let rel_path = format!(
+            "{}/{}/{}/{}",
+            cfg.storage.subdir,
+            sanitize_identifier(&db_name),
+            manifest.backup_kind.as_str(),
+            manifest.archive_file_name
+        );
+        cat.record_backup(&cfg.storage.target_id, &rel_path, &manifest)
+            .map_err(|e| format!("record injected backup: {e}"))?;
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            OperationId::new(),
+            "lab.inject_backup",
+            format!(
+                "Injected {} archive for {db_name}",
+                manifest.backup_kind.as_str()
+            ),
+        ));
+        Ok(rel_path)
+    }
+
+    /// Injects a discontinuous LOG archive creating an immediate LSN gap for PITR fallback testing.
+    pub fn inject_lsn_gap(&self, raw_db: &str) -> Result<String, String> {
+        let db_name = validate_lab_db_name(raw_db)?;
+        let cfg = self
+            .app_state
+            .config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let now = Utc::now();
+        let cat = self
+            .app_state
+            .catalog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let existing = cat
+            .list_backups(Some(&db_name), 256)
+            .map_err(|e| format!("query catalog: {e}"))?;
+        let (fork_id, db_lsn, source_id) = existing
+            .iter()
+            .rev()
+            .find_map(|r| {
+                r.manifest.mssql_lsn.as_ref().map(|m| {
+                    (
+                        m.recovery_fork_id.clone(),
+                        m.database_backup_lsn.clone(),
+                        r.manifest.source_id.clone(),
+                    )
+                })
+            })
+            .unwrap_or_else(|| {
+                (
+                    "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".to_string(),
+                    "20000000001000001".to_string(),
+                    None,
+                )
+            });
+
+        let manifest = write_mssql_artifact(
+            &self.worm_dir,
+            &cfg.storage.subdir,
+            &db_name,
+            source_id
+                .as_deref()
+                .unwrap_or("mssql:127.0.0.1:1433:WAWI:gap"),
+            BackupKind::Log,
+            now,
+            MsSqlLsnMetadata {
+                first_lsn: "20000000999000001".to_string(),
+                last_lsn: "20000000999500001".to_string(),
+                checkpoint_lsn: "20000000999000001".to_string(),
+                database_backup_lsn: db_lsn,
+                backup_set_guid: format!(
+                    "99999999-9999-9999-9999-{:012}",
+                    now.timestamp().unsigned_abs() % 1_000_000_000_000
+                ),
+                differential_base_guid: None,
+                recovery_fork_id: fork_id,
+                is_damaged: false,
+                backup_start_utc: Some(now - Duration::seconds(5)),
+                backup_finish_utc: Some(now),
+                server_utc_offset_minutes: Some(60),
+                logical_files: default_mssql_logical_files(&db_name),
+                has_backup_checksums: Some(true),
+            },
+        )?;
+        let rel_path = format!(
+            "{}/{}/LOG/{}",
+            cfg.storage.subdir,
+            sanitize_identifier(&db_name),
+            manifest.archive_file_name
+        );
+        cat.record_backup(&cfg.storage.target_id, &rel_path, &manifest)
+            .map_err(|e| format!("record lsn gap backup: {e}"))?;
+        let _ = cat.record_audit_event(&AuditEvent::failure(
+            OperationId::new(),
+            "lab.inject_lsn_gap",
+            "E_LSN_GAP",
+            format!("Injected broken LOG segment (LSN jump) for {db_name}"),
+        ));
+        Ok(rel_path)
+    }
+
+    /// Writes a read-only WORM-locked `.7z.part` leftover file into the simulated WORM share.
+    pub fn inject_worm_part(&self, raw_db: &str, tier: &str) -> Result<String, String> {
+        let db_name = validate_lab_db_name(raw_db)?;
+        let clean_tier = match tier.trim().to_ascii_uppercase().as_str() {
+            "FULL" => "FULL",
+            "DIFF" => "DIFF",
+            "LOG" => "LOG",
+            other => {
+                return Err(format!(
+                    "Invalid tier '{other}' (expected FULL, DIFF, or LOG)"
+                ));
+            }
+        };
+        let subdir = self
+            .app_state
+            .config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .storage
+            .subdir
+            .clone();
+        let rel = write_worm_part_file(&self.worm_dir, &subdir, &db_name, clean_tier)?;
+        if let Ok(cat) = self.app_state.catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                OperationId::new(),
+                "lab.inject_worm_part",
+                "E_WORM_PART",
+                format!("Injected locked WORM .part file: {rel}"),
+            ));
+        }
+        Ok(rel)
+    }
+
+    /// Records a PASS or FAIL automated restore / `DBCC CHECKDB` verification event.
+    pub fn inject_restore_test(&self, raw_db: &str, passed: bool) -> Result<(), String> {
+        let db_name = validate_lab_db_name(raw_db)?;
+        let cat = self
+            .app_state
+            .catalog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        seed_restore_test(
+            &cat,
+            &db_name,
+            Utc::now(),
+            passed,
+            if passed { 11 } else { 19 },
+        )
+    }
+
+    /// Updates `standby_state.json` to simulate a healthy warm-standby sync or `CHECKDB` corruption.
+    pub fn inject_standby_state(&self, raw_db: &str, healthy: bool) -> Result<(), String> {
+        let db_name = validate_lab_db_name(raw_db)?;
+        let now = Utc::now();
+        let mut store = StandbyStateStore::load(&self.data_dir);
+        let key = format!("lab-standby::{db_name}");
+        store.entries.insert(
+            key,
+            StandbyDbState {
+                task_id: "lab-standby".to_string(),
+                source_key: db_name.clone(),
+                source_database: db_name.clone(),
+                target_database: format!("{db_name}_Standby"),
+                engine: DatabaseEngine::MsSql,
+                applied_full_guid: Some("11111111-1111-1111-1111-111111111111".to_string()),
+                applied_recovery_fork_id: Some("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".to_string()),
+                applied_last_lsn: Some("20000000004000001".to_string()),
+                applied_backup_id: Some(BackupId::new().to_string()),
+                covered_until_utc: Some(now - Duration::minutes(1)),
+                last_sync_utc: Some(now),
+                last_checkdb_utc: Some(now),
+                last_checkdb_passed: Some(healthy),
+                last_checkdb_summary: Some(if healthy {
+                    format!("CHECKDB found 0 allocation and 0 consistency errors in {db_name}_DB2WORM_Check.")
+                } else {
+                    format!("Msg 8928: Simulated page corruption detected in {db_name}_DB2WORM_Check!")
+                }),
+                verified_full_guid: healthy
+                    .then(|| "11111111-1111-1111-1111-111111111111".to_string()),
+                last_applied_steps: 3,
+                last_error: (!healthy).then(|| format!("DBCC CHECKDB failed on {db_name}_DB2WORM_Check")),
+                promoted_at_utc: None,
+                last_attempted_checkdb_full_guid: Some(
+                    "11111111-1111-1111-1111-111111111111".to_string(),
+                ),
+                last_attempted_checkdb_utc: Some(now),
+                applied_restore_mode: Some(RestoreMirrorMode::Standby),
+            },
+        );
+        store
+            .save(&self.data_dir)
+            .map_err(|e| format!("save standby_state.json: {e}"))?;
+        if let Ok(cat) = self.app_state.catalog.lock() {
+            let ev = if healthy {
+                AuditEvent::success(
+                    OperationId::new(),
+                    "standby.checkdb",
+                    format!("Simulated healthy warm-standby sync + CHECKDB PASS for {db_name}"),
+                )
+            } else {
+                AuditEvent::failure(
+                    OperationId::new(),
+                    "standby.checkdb",
+                    "E_CHECKDB_CORRUPTION",
+                    format!("Simulated DBCC CHECKDB corruption alert on {db_name}"),
+                )
+            };
+            let _ = cat.record_audit_event(&ev);
+        }
+        Ok(())
+    }
+
+    /// Counts `(total_files, part_files)` currently stored inside the simulated WORM share.
+    #[must_use]
+    pub fn count_worm_files(&self) -> (usize, usize) {
+        count_files_recursive(&self.worm_dir)
+    }
+}
+
+fn validate_lab_db_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err("Invalid database name (1..=64 chars, no path separators)".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn count_files_recursive(dir: &Path) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut parts = 0usize;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let (t, p) = count_files_recursive(&path);
+            total += t;
+            parts += p;
+        } else if path.is_file() {
+            total += 1;
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(PART_FILE_SUFFIX))
+            {
+                parts += 1;
+            }
+        }
+    }
+    (total, parts)
+}
+
+fn seed_demo_vault(data_dir: &Path) -> Result<(), String> {
+    save_secret(data_dir, "DB2WORM_7Z_PASSWORD", "LabDemo7zKey!2026-NotProd")
+        .map_err(|e| format!("seed vault 7z: {e}"))?;
+    save_secret(
+        data_dir,
+        "DB2WORM_DB_PASSWORD",
+        "LabDemoDbPass!2026-NotProd",
+    )
+    .map_err(|e| format!("seed vault db: {e}"))?;
+    Ok(())
+}
+
+fn make_mssql_conn(
+    id: &str,
+    name: &str,
+    host: &str,
+    port: Option<u16>,
+    instance_name: Option<&str>,
+) -> DbmsConnectionConfig {
+    DbmsConnectionConfig {
+        id: id.to_string(),
+        name: name.to_string(),
+        engine: DatabaseEngine::MsSql,
+        host: host.to_string(),
+        port,
+        instance_name: instance_name.map(str::to_string),
+        windows_auth: false,
+        username: Some("db2worm_backup".to_string()),
+        password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+        encrypt_connection: true,
+        trust_server_certificate: true,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    }
+}
+
+fn make_pg_conn(id: &str, name: &str, host: &str, port: Option<u16>) -> DbmsConnectionConfig {
+    DbmsConnectionConfig {
+        id: id.to_string(),
+        name: name.to_string(),
+        engine: DatabaseEngine::PostgreSql,
+        host: host.to_string(),
+        port,
+        instance_name: None,
+        windows_auth: false,
+        username: Some("db2worm_backup".to_string()),
+        password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+        encrypt_connection: true,
+        trust_server_certificate: true,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    }
+}
+
+fn seed_standard_connections_and_jobs(cfg: &mut DaemonConfig) {
+    cfg.connections.push(make_mssql_conn(
+        "primary-mssql",
+        "Primary MS SQL 2022 (WAWI)",
+        "127.0.0.1",
+        Some(1433),
+        Some("WAWI"),
+    ));
+    cfg.connections.push(make_pg_conn(
+        "primary-pg",
+        "PostgreSQL 17 (Shop)",
+        "127.0.0.1",
+        Some(5432),
+    ));
+    cfg.databases.push(DatabaseTargetConfig {
+        name: "eazybusiness".to_string(),
+        engine: DatabaseEngine::MsSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(1433),
+        instance_name: Some("WAWI".to_string()),
+        username: Some("db2worm_backup".to_string()),
+        password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+        windows_auth: false,
+        trust_server_certificate: true,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        msdb_cleanup_retention_days: Some(30),
+        require_pg_globals: false,
+        sql_compress: true,
+        enabled: true,
+    });
+    cfg.jobs.push(BackupJobConfig {
+        id: "erp-daily-worm".to_string(),
+        name: "ERP WORM Backup (FULL + DIFF + 10m LOG)".to_string(),
+        enabled: true,
+        connection_id: "primary-mssql".to_string(),
+        selection_mode: DatabaseSelectionMode::Selected,
+        selected_databases: vec!["eazybusiness".to_string(), "ERP_Finance".to_string()],
+        destination_label: "Synology WriteOnce (Lab)".to_string(),
+        ..Default::default()
+    });
+}
+
+fn default_mssql_logical_files(db_name: &str) -> Vec<MsSqlLogicalFile> {
+    vec![
+        MsSqlLogicalFile {
+            logical_name: db_name.to_string(),
+            physical_name: format!(r"D:\SQLData\{db_name}.mdf"),
+            file_type: "D".to_string(),
+        },
+        MsSqlLogicalFile {
+            logical_name: format!("{db_name}_log"),
+            physical_name: format!(r"E:\SQLLog\{db_name}_log.ldf"),
+            file_type: "L".to_string(),
+        },
+    ]
+}
+
+fn seed_mssql_chain(
+    worm_dir: &Path,
+    subdir: &str,
+    catalog: Option<&CatalogStore>,
+    db_name: &str,
+    source_id: &str,
+    now: DateTime<Utc>,
+    inject_gap: bool,
+) -> Result<(), String> {
+    let full_guid = format!("11111111-1111-1111-1111-{:012}", db_name.len() * 1000 + 1);
+    let fork_id = format!("AAAAAAAA-AAAA-AAAA-AAAA-{:012}", db_name.len() * 1000 + 2);
+    let steps = [
+        (
+            BackupKind::Full,
+            now - Duration::hours(8),
+            "20000000001000001",
+            "20000000001500001",
+            full_guid.clone(),
+            None,
+        ),
+        (
+            BackupKind::Diff,
+            now - Duration::hours(4),
+            "20000000002000001",
+            "20000000002500001",
+            format!("22222222-2222-2222-2222-{:012}", db_name.len() * 1000 + 3),
+            Some(full_guid.clone()),
+        ),
+        (
+            BackupKind::Log,
+            now - Duration::minutes(25),
+            "20000000002500001",
+            "20000000003000001",
+            format!("33333333-3333-3333-3333-{:012}", db_name.len() * 1000 + 4),
+            None,
+        ),
+        (
+            BackupKind::Log,
+            now - Duration::minutes(10),
+            if inject_gap {
+                "20000000009000001"
+            } else {
+                "20000000003000001"
+            },
+            if inject_gap {
+                "20000000009500001"
+            } else {
+                "20000000004000001"
+            },
+            format!("44444444-4444-4444-4444-{:012}", db_name.len() * 1000 + 5),
+            None,
+        ),
+    ];
+
+    for (kind, ts, first_lsn, last_lsn, guid, diff_base) in steps {
+        let manifest = write_mssql_artifact(
+            worm_dir,
+            subdir,
+            db_name,
+            source_id,
+            kind,
+            ts,
+            MsSqlLsnMetadata {
+                first_lsn: first_lsn.to_string(),
+                last_lsn: last_lsn.to_string(),
+                checkpoint_lsn: first_lsn.to_string(),
+                database_backup_lsn: "20000000001000001".to_string(),
+                backup_set_guid: guid,
+                differential_base_guid: diff_base,
+                recovery_fork_id: fork_id.clone(),
+                is_damaged: false,
+                backup_start_utc: Some(ts - Duration::seconds(18)),
+                backup_finish_utc: Some(ts),
+                server_utc_offset_minutes: Some(60),
+                logical_files: default_mssql_logical_files(db_name),
+                has_backup_checksums: Some(true),
+            },
+        )?;
+        if let Some(cat) = catalog {
+            let rel = format!(
+                "{subdir}/{}/{}/{}",
+                sanitize_identifier(db_name),
+                kind.as_str(),
+                manifest.archive_file_name
+            );
+            cat.record_backup("lab-worm-nas", &rel, &manifest)
+                .map_err(|e| format!("record seeded backup: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_mssql_artifact(
+    worm_dir: &Path,
+    subdir: &str,
+    db_name: &str,
+    source_id: &str,
+    kind: BackupKind,
+    ts: DateTime<Utc>,
+    lsn: MsSqlLsnMetadata,
+) -> Result<BackupManifest, String> {
+    let backup_id = BackupId::new();
+    let base = BackupManifest::build_base_name(db_name, kind, ts, backup_id);
+    let archive_name = format!("{base}.7z");
+    let tier_dir = worm_dir
+        .join(subdir)
+        .join(sanitize_identifier(db_name))
+        .join(kind.as_str());
+    fs::create_dir_all(&tier_dir).map_err(|e| format!("create tier dir: {e}"))?;
+    let archive_path = tier_dir.join(&archive_name);
+    let payload = format!(
+        "DB2WORM-LAB-SIMULATED-ARCHIVE|db={db_name}|kind={}|lsn={}-{}|ts={}\n",
+        kind.as_str(),
+        lsn.first_lsn,
+        lsn.last_lsn,
+        ts.to_rfc3339()
+    );
+    fs::write(&archive_path, payload.as_bytes()).map_err(|e| format!("write archive: {e}"))?;
+    let (sha256, actual_size) =
+        sha256_file(&archive_path).map_err(|e| format!("hash archive: {e}"))?;
+    let display_orig = match kind {
+        BackupKind::Full => 18 * GIB,
+        BackupKind::Diff => 2 * GIB,
+        BackupKind::Log => 128 * 1024 * 1024,
+    };
+    let manifest = BackupManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        backup_id,
+        engine: DatabaseEngine::MsSql,
+        database_name: db_name.to_string(),
+        backup_kind: kind,
+        is_copy_only: false,
+        created_at_utc: ts,
+        created_at_epoch: ts.timestamp(),
+        archive_file_name: archive_name.clone(),
+        archive_size_bytes: actual_size,
+        archive_sha256: sha256,
+        original_file_name: format!(
+            "{base}.{}",
+            if kind == BackupKind::Log {
+                "trn"
+            } else {
+                "bak"
+            }
+        ),
+        original_size_bytes: display_orig,
+        encrypted: true,
+        header_encrypted: true,
+        compression_level: 3,
+        server_free_bytes: 280 * GIB,
+        worm_level_at_upload: WormProtectionLevel::Verified,
+        mssql_lsn: Some(lsn),
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: Some(source_id.to_string()),
+        pg_globals_status: None,
+    };
+    let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
+    let json =
+        serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
+    fs::write(&manifest_path, json).map_err(|e| format!("write manifest: {e}"))?;
+    Ok(manifest)
+}
+
+fn seed_postgres_backup(
+    worm_dir: &Path,
+    subdir: &str,
+    catalog: Option<&CatalogStore>,
+    db_name: &str,
+    source_id: &str,
+    ts: DateTime<Utc>,
+    globals_status: PgGlobalsStatus,
+) -> Result<(), String> {
+    let manifest =
+        write_postgres_artifact(worm_dir, subdir, db_name, source_id, ts, globals_status)?;
+    if let Some(cat) = catalog {
+        let rel = format!(
+            "{subdir}/{}/FULL/{}",
+            sanitize_identifier(db_name),
+            manifest.archive_file_name
+        );
+        cat.record_backup("lab-worm-nas", &rel, &manifest)
+            .map_err(|e| format!("record pg backup: {e}"))?;
+    }
+    Ok(())
+}
+
+fn write_postgres_artifact(
+    worm_dir: &Path,
+    subdir: &str,
+    db_name: &str,
+    source_id: &str,
+    ts: DateTime<Utc>,
+    globals_status: PgGlobalsStatus,
+) -> Result<BackupManifest, String> {
+    let backup_id = BackupId::new();
+    let base = BackupManifest::build_base_name(db_name, BackupKind::Full, ts, backup_id);
+    let archive_name = format!("{base}.7z");
+    let tier_dir = worm_dir
+        .join(subdir)
+        .join(sanitize_identifier(db_name))
+        .join("FULL");
+    fs::create_dir_all(&tier_dir).map_err(|e| format!("create pg tier dir: {e}"))?;
+    let archive_path = tier_dir.join(&archive_name);
+    let payload = format!(
+        "DB2WORM-LAB-SIMULATED-PG-DUMP|db={db_name}|ts={}\n",
+        ts.to_rfc3339()
+    );
+    fs::write(&archive_path, payload.as_bytes()).map_err(|e| format!("write pg archive: {e}"))?;
+    let (sha256, actual_size) =
+        sha256_file(&archive_path).map_err(|e| format!("hash pg archive: {e}"))?;
+    let manifest = BackupManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        backup_id,
+        engine: DatabaseEngine::PostgreSql,
+        database_name: db_name.to_string(),
+        backup_kind: BackupKind::Full,
+        is_copy_only: false,
+        created_at_utc: ts,
+        created_at_epoch: ts.timestamp(),
+        archive_file_name: archive_name.clone(),
+        archive_size_bytes: actual_size,
+        archive_sha256: sha256,
+        original_file_name: format!("{base}.dump"),
+        original_size_bytes: 4 * GIB,
+        encrypted: true,
+        header_encrypted: true,
+        compression_level: 3,
+        server_free_bytes: 280 * GIB,
+        worm_level_at_upload: WormProtectionLevel::Verified,
+        mssql_lsn: None,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: Some(source_id.to_string()),
+        pg_globals_status: Some(globals_status),
+    };
+    let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
+    let json =
+        serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
+    fs::write(&manifest_path, json).map_err(|e| format!("write manifest: {e}"))?;
+    Ok(manifest)
+}
+
+fn write_worm_part_file(
+    worm_dir: &Path,
+    subdir: &str,
+    db_name: &str,
+    tier: &str,
+) -> Result<String, String> {
+    let dir = worm_dir
+        .join(subdir)
+        .join(sanitize_identifier(db_name))
+        .join(tier);
+    fs::create_dir_all(&dir).map_err(|e| format!("create part dir: {e}"))?;
+    let file_name = format!(
+        "{}_{}_{}.7z{PART_FILE_SUFFIX}",
+        sanitize_identifier(db_name),
+        tier,
+        OperationId::new()
+    );
+    let path = dir.join(&file_name);
+    fs::write(&path, b"interrupted upload fragment").map_err(|e| format!("write part: {e}"))?;
+    let mut perms = fs::metadata(&path)
+        .map_err(|e| format!("stat part: {e}"))?
+        .permissions();
+    perms.set_readonly(true);
+    let _ = fs::set_permissions(&path, perms);
+    Ok(format!(
+        "{subdir}/{}/{tier}/{file_name}",
+        sanitize_identifier(db_name)
+    ))
+}
+
+fn write_pending_upload_stub(data_dir: &Path, db_name: &str) -> Result<(), String> {
+    let dir = data_dir.join("pending_uploads");
+    fs::create_dir_all(&dir).map_err(|e| format!("create pending_uploads: {e}"))?;
+    let id = BackupId::new();
+    let payload = serde_json::json!({
+        "backup_id": id,
+        "database_name": db_name,
+        "engine": "mssql",
+        "backup_kind": "LOG",
+        "is_copy_only": false,
+        "staging_dir": data_dir.join("staging").join("lab-pending"),
+        "local_native_path": data_dir.join("staging").join("lab-pending").join("pending.trn"),
+        "original_file_name": "pending.trn",
+        "original_size_bytes": 65536,
+        "server_free_bytes": 280 * GIB,
+    });
+    let file = dir.join(format!("{id}.json"));
+    fs::write(&file, payload.to_string()).map_err(|e| format!("write pending stub: {e}"))?;
+    Ok(())
+}
+
+fn seed_restore_test(
+    catalog: &CatalogStore,
+    db_name: &str,
+    ts: DateTime<Utc>,
+    passed: bool,
+    duration_secs: u64,
+) -> Result<(), String> {
+    let summary = if passed {
+        format!(
+            "Isolated {db_name}_RestoreTest + DBCC CHECKDB (DATA_PURITY) passed in {duration_secs}s"
+        )
+    } else {
+        format!(
+            "DBCC CHECKDB reported page allocation/consistency failure in {db_name}_RestoreTest"
+        )
+    };
+    catalog
+        .record_restore_test(&RestoreTestRecord {
+            operation_id: OperationId::new(),
+            database_name: db_name.to_string(),
+            tested_at_utc: ts,
+            target_point_in_time_utc: ts - Duration::minutes(15),
+            duration_secs,
+            files_restored: 4,
+            checkdb_passed: passed,
+            passed,
+            summary,
+        })
+        .map_err(|e| format!("record restore test: {e}"))?;
+    Ok(())
+}

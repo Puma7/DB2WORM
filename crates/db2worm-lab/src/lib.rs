@@ -1,0 +1,614 @@
+pub mod scenarios;
+pub mod server;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use db2worm_core::Locale;
+use db2worm_daemon::Theme;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::info;
+
+pub use scenarios::{LAB_DEMO_ADMIN_TOKEN, LabSandbox, ScenarioId, ScenarioMeta};
+pub use server::{
+    CapturedSinkEvent, LabController, LabStateSnapshot, build_lab_control_router,
+    build_ui_proxy_router,
+};
+
+/// Startup parameters for the local interactive DB2WORM Lab harness.
+#[derive(Debug, Clone)]
+pub struct LabOptions {
+    pub scenario: ScenarioId,
+    pub ui_port: u16,
+    pub lab_port: u16,
+    pub locale: Locale,
+    pub theme: Theme,
+}
+
+impl Default for LabOptions {
+    fn default() -> Self {
+        Self {
+            scenario: ScenarioId::HealthyBackup,
+            ui_port: 8743,
+            lab_port: 8744,
+            locale: Locale::En,
+            theme: Theme::Light,
+        }
+    }
+}
+
+/// Running loopback servers (`db2wormd` real Web UI + Lab Control Panel & Sink).
+pub struct RunningLab {
+    pub ui_addr: SocketAddr,
+    pub lab_addr: SocketAddr,
+    pub controller: Arc<LabController>,
+    shutdown_tx: watch::Sender<bool>,
+    ui_task: JoinHandle<()>,
+    lab_task: JoinHandle<()>,
+}
+
+impl RunningLab {
+    /// Gracefully shuts down both loopback servers and cleans up the ephemeral sandbox.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.ui_task.await;
+        let _ = self.lab_task.await;
+    }
+}
+
+/// Starts both the REAL `db2wormd` Web UI router and the Lab Control Panel / Sink on `127.0.0.1`.
+pub async fn start_lab_servers(opts: LabOptions) -> Result<RunningLab, String> {
+    let ui_listener = TcpListener::bind(("127.0.0.1", opts.ui_port))
+        .await
+        .map_err(|e| format!("bind UI port 127.0.0.1:{}: {e}", opts.ui_port))?;
+    let lab_listener = TcpListener::bind(("127.0.0.1", opts.lab_port))
+        .await
+        .map_err(|e| format!("bind Lab port 127.0.0.1:{}: {e}", opts.lab_port))?;
+
+    let ui_addr = ui_listener
+        .local_addr()
+        .map_err(|e| format!("inspect UI addr: {e}"))?;
+    let lab_addr = lab_listener
+        .local_addr()
+        .map_err(|e| format!("inspect Lab addr: {e}"))?;
+
+    let ui_base_url = format!("http://{ui_addr}");
+    let lab_base_url = format!("http://{lab_addr}");
+    let controller = Arc::new(LabController::new(
+        opts.scenario,
+        lab_base_url.clone(),
+        ui_base_url.clone(),
+        ui_addr.to_string(),
+        opts.locale,
+        opts.theme,
+    )?);
+
+    let (shutdown_tx, mut ui_rx) = watch::channel(false);
+    let mut lab_rx = shutdown_tx.subscribe();
+
+    let ui_router = build_ui_proxy_router(controller.clone());
+    let lab_router = build_lab_control_router(controller.clone());
+
+    let ui_task = tokio::spawn(async move {
+        let _ = axum::serve(ui_listener, ui_router)
+            .with_graceful_shutdown(async move {
+                let _ = ui_rx.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    let lab_task = tokio::spawn(async move {
+        let _ = axum::serve(lab_listener, lab_router)
+            .with_graceful_shutdown(async move {
+                let _ = lab_rx.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    info!(
+        scenario = opts.scenario.as_str(),
+        ui = %ui_base_url,
+        lab = %lab_base_url,
+        "DB2WORM Lab started on loopback"
+    );
+
+    Ok(RunningLab {
+        ui_addr,
+        lab_addr,
+        controller,
+        shutdown_tx,
+        ui_task,
+        lab_task,
+    })
+}
+
+/// Runs the lab until `shutdown_rx` signals `true` (used by both `main.rs` and tests).
+pub async fn run_until_shutdown(
+    opts: LabOptions,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let lab = start_lab_servers(opts).await?;
+    println!("DB2WORM Interactive Lab is running (loopback-only):");
+    println!("  Lab Control Panel : http://{}/", lab.lab_addr);
+    println!("  Real DB2WORM UI   : http://{}/", lab.ui_addr);
+    println!(
+        "  Active Scenario   : {}",
+        lab.controller.snapshot().scenario.as_str()
+    );
+    println!("Press Ctrl+C to stop and remove temporary sandbox data.");
+    let _ = shutdown_rx.wait_for(|v| *v).await;
+    lab.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scenario_id_parsing_and_metadata_cover_all_presets() {
+        for &id in ScenarioId::ALL {
+            assert_eq!(ScenarioId::parse(id.as_str()).unwrap(), id);
+            let meta = id.meta();
+            assert_eq!(meta.id, id);
+            assert!(!meta.title_en.is_empty());
+            assert!(!meta.title_de.is_empty());
+            assert!(!meta.summary_en.is_empty());
+            assert!(!meta.summary_de.is_empty());
+            assert!(meta.recommended_path.starts_with('/'));
+        }
+        assert_eq!(
+            ScenarioId::parse("fresh").unwrap(),
+            ScenarioId::FreshInstall
+        );
+        assert_eq!(
+            ScenarioId::parse("healthy").unwrap(),
+            ScenarioId::HealthyBackup
+        );
+        assert_eq!(
+            ScenarioId::parse("broken").unwrap(),
+            ScenarioId::BrokenChainAlert
+        );
+        assert_eq!(
+            ScenarioId::parse("hotspare").unwrap(),
+            ScenarioId::HotspareStandby
+        );
+        assert_eq!(
+            ScenarioId::parse("disaster").unwrap(),
+            ScenarioId::DisasterRecovery
+        );
+        assert_eq!(
+            ScenarioId::parse("auth").unwrap(),
+            ScenarioId::RemoteAuthLogin
+        );
+        assert_eq!(
+            ScenarioId::parse("enterprise").unwrap(),
+            ScenarioId::MultiServerEnterprise
+        );
+        assert!(ScenarioId::parse("does-not-exist").is_err());
+
+        let defaults = LabOptions::default();
+        assert_eq!(defaults.scenario, ScenarioId::HealthyBackup);
+        assert_eq!(defaults.ui_port, 8743);
+        assert_eq!(defaults.lab_port, 8744);
+    }
+
+    #[tokio::test]
+    async fn lab_servers_exercise_all_scenarios_injectors_sink_and_real_ui_routes() {
+        let lab = start_lab_servers(LabOptions {
+            scenario: ScenarioId::HealthyBackup,
+            ui_port: 0,
+            lab_port: 0,
+            locale: Locale::En,
+            theme: Theme::Light,
+        })
+        .await
+        .unwrap();
+        let ui = format!("http://{}", lab.ui_addr);
+        let ctl = format!("http://{}", lab.lab_addr);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1) Control Panel renders in EN/Light & DE/Dark with security headers.
+        let panel_en = client.get(format!("{ctl}/")).send().await.unwrap();
+        assert_eq!(panel_en.status(), reqwest::StatusCode::OK);
+        assert_eq!(panel_en.headers().get("x-frame-options").unwrap(), "DENY");
+        let panel_en_html = panel_en.text().await.unwrap();
+        assert!(panel_en_html.contains("DB2WORM Lab"));
+        assert!(panel_en_html.contains("healthy-backup"));
+
+        let panel_de_dark = client
+            .get(format!("{ctl}/?lang=de&theme=dark"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(panel_de_dark.contains("Szenario-Presets"));
+        assert!(panel_de_dark.contains("#0f172a"));
+
+        // 2) Live CLI status preview works in EN and DE.
+        let cli_en = client
+            .get(format!("{ctl}/api/lab/status-cli?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(cli_en.contains("DB2WORM Status"));
+        assert!(cli_en.contains("eazybusiness"));
+
+        let cli_de = client
+            .get(format!("{ctl}/api/lab/status-cli?lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(cli_de.contains("Konfiguration:"));
+
+        // 3) Real DB2WORM Web UI pages render cleanly in healthy-backup!
+        for path in [
+            "/",
+            "/setup",
+            "/backup-jobs",
+            "/restore",
+            "/history",
+            "/settings",
+        ] {
+            let r = client.get(format!("{ui}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK, "UI path {path} failed");
+        }
+
+        // 4) Cross-origin mutation guard blocks foreign Origin & Sec-Fetch-Site.
+        let cross_site = client
+            .post(format!("{ctl}/api/lab/scenario"))
+            .header("sec-fetch-site", "cross-site")
+            .json(&serde_json::json!({ "scenario": "fresh-install" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let cross_origin = client
+            .post(format!("{ctl}/api/lab/scenario"))
+            .header("origin", "https://evil.example")
+            .json(&serde_json::json!({ "scenario": "fresh-install" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 5) Exercise all live event injectors (including invalid inputs + PostgreSQL + MS SQL).
+        let inj_full = client
+            .post(format!("{ctl}/api/lab/inject/backup"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "kind": "FULL" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_full.status(), reqwest::StatusCode::OK);
+
+        let inj_diff = client
+            .post(format!("{ctl}/api/lab/inject/backup"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "kind": "DIFF" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_diff.status(), reqwest::StatusCode::OK);
+
+        let inj_log = client
+            .post(format!("{ctl}/api/lab/inject/backup"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "kind": "LOG" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_log.status(), reqwest::StatusCode::OK);
+
+        let inj_pg = client
+            .post(format!("{ctl}/api/lab/inject/backup"))
+            .json(&serde_json::json!({ "database": "shop_pg", "kind": "FULL" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_pg.status(), reqwest::StatusCode::OK);
+
+        // Brand-new DB without prior catalog rows exercises default LSN/fork bootstrap.
+        let inj_fresh_db = client
+            .post(format!("{ctl}/api/lab/inject/backup"))
+            .header("sec-fetch-site", "same-origin")
+            .header("origin", &ctl)
+            .json(&serde_json::json!({ "database": "BrandNewDb", "kind": "FULL" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_fresh_db.status(), reqwest::StatusCode::OK);
+
+        let inj_gap_new = client
+            .post(format!("{ctl}/api/lab/inject/lsn-gap"))
+            .json(&serde_json::json!({ "database": "FreshGapDb" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_gap_new.status(), reqwest::StatusCode::OK);
+
+        for tier in ["FULL", "DIFF"] {
+            let r = client
+                .post(format!("{ctl}/api/lab/inject/worm-part"))
+                .json(&serde_json::json!({ "database": "BrandNewDb", "tier": tier }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
+        }
+        assert_eq!(
+            client
+                .post(format!("{ctl}/api/lab/inject/lsn-gap"))
+                .json(&serde_json::json!({ "database": "../bad" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{ctl}/api/lab/inject/restore-test"))
+                .json(&serde_json::json!({ "database": "../bad", "passed": true }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{ctl}/api/lab/inject/standby"))
+                .json(&serde_json::json!({ "database": "../bad", "healthy": true }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        // Ring-buffer cap (64 events max) never grows unbounded.
+        for _ in 0..66 {
+            lab.controller
+                .record_sink_event("dms", "GET", "/sink/dms", "ping");
+        }
+        assert_eq!(lab.controller.snapshot().sink_events.len(), 64);
+
+        let inj_bad_kind = client
+            .post(format!("{ctl}/api/lab/inject/backup"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "kind": "BOGUS" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_bad_kind.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let inj_bad_db = client
+            .post(format!("{ctl}/api/lab/inject/backup"))
+            .json(&serde_json::json!({ "database": "../escape", "kind": "LOG" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_bad_db.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let inj_gap = client
+            .post(format!("{ctl}/api/lab/inject/lsn-gap"))
+            .json(&serde_json::json!({ "database": "eazybusiness" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_gap.status(), reqwest::StatusCode::OK);
+
+        let inj_part = client
+            .post(format!("{ctl}/api/lab/inject/worm-part"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "tier": "LOG" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_part.status(), reqwest::StatusCode::OK);
+
+        let inj_bad_tier = client
+            .post(format!("{ctl}/api/lab/inject/worm-part"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "tier": "INVALID" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_bad_tier.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let inj_rt_ok = client
+            .post(format!("{ctl}/api/lab/inject/restore-test"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "passed": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_rt_ok.status(), reqwest::StatusCode::OK);
+
+        let inj_rt_fail = client
+            .post(format!("{ctl}/api/lab/inject/restore-test"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "passed": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_rt_fail.status(), reqwest::StatusCode::OK);
+
+        let inj_sb_ok = client
+            .post(format!("{ctl}/api/lab/inject/standby"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "healthy": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_sb_ok.status(), reqwest::StatusCode::OK);
+
+        let inj_sb_bad = client
+            .post(format!("{ctl}/api/lab/inject/standby"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "healthy": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inj_sb_bad.status(), reqwest::StatusCode::OK);
+
+        // 6) Real db2worm-notify alert + DMS + Telegram mock sink capture!
+        let alert_res: serde_json::Value = client
+            .post(format!("{ctl}/api/lab/inject/alert"))
+            .json(&serde_json::json!({
+                "severity": "CRITICAL",
+                "title": "Lab Test Alert",
+                "body": "Verifying real Notifier -> Lab Sink capture",
+                "ping_dms": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alert_res["ok"], true);
+        assert_eq!(alert_res["dms_pinged"], true);
+
+        let long_msg = format!(
+            r#"{{"chat_id":"123","text":"hello <script>'\"& {}"}}"#,
+            "ä".repeat(700)
+        );
+        let tg_res: serde_json::Value = client
+            .post(format!("{ctl}/sink/telegram/secret-bot-tok/sendMessage"))
+            .body(long_msg)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tg_res["ok"], true);
+
+        // Verify sink events are captured, redacted, and XSS-escaped in HTML.
+        let state_after: serde_json::Value = client
+            .get(format!("{ctl}/api/lab/state"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(state_after["sink_events"].as_array().unwrap().len() >= 3);
+        let state_str = state_after.to_string();
+        assert!(!state_str.contains("secret-bot-tok"));
+
+        let html_with_sink = client
+            .get(format!("{ctl}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html_with_sink.contains("&lt;script&gt;"));
+        assert!(!html_with_sink.contains("<script>\"}"));
+
+        // Clear sink works cleanly.
+        let clr = client
+            .post(format!("{ctl}/api/lab/sink/clear"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clr.status(), reqwest::StatusCode::OK);
+
+        // 7) Switch dynamically across ALL remaining scenarios & verify live UI reacts immediately!
+        for sc in [
+            "fresh-install",
+            "broken-chain-alert",
+            "hotspare-standby",
+            "disaster-recovery",
+            "remote-auth-login",
+            "multi-server-enterprise",
+        ] {
+            let sw = client
+                .post(format!("{ctl}/api/lab/scenario"))
+                .json(&serde_json::json!({ "scenario": sc }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                sw.status(),
+                reqwest::StatusCode::OK,
+                "switch to {sc} failed"
+            );
+            let snap: serde_json::Value = sw.json().await.unwrap();
+            assert_eq!(snap["scenario"], sc);
+
+            if sc == "remote-auth-login" {
+                // Auth scenario protects /export/config.toml with 401 and renders demo token banner in panel!
+                let unauth = client
+                    .get(format!("{ui}/export/config.toml"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+                let authed = client
+                    .get(format!("{ui}/export/config.toml"))
+                    .header(
+                        reqwest::header::AUTHORIZATION,
+                        format!("Bearer {LAB_DEMO_ADMIN_TOKEN}"),
+                    )
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(authed.status(), reqwest::StatusCode::OK);
+                let panel_auth = client
+                    .get(format!("{ctl}/"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert!(panel_auth.contains(LAB_DEMO_ADMIN_TOKEN));
+            } else {
+                let dash = client.get(format!("{ui}/")).send().await.unwrap();
+                assert_eq!(
+                    dash.status(),
+                    reqwest::StatusCode::OK,
+                    "UI / failed in {sc}"
+                );
+            }
+        }
+
+        // Unknown scenario rejected with 400.
+        let bad_sc = client
+            .post(format!("{ctl}/api/lab/scenario"))
+            .json(&serde_json::json!({ "scenario": "invalid-scenario" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sc.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        lab.shutdown().await;
+
+        // 8) Verify `run_until_shutdown` cleanly exits on signal.
+        let (tx, rx) = watch::channel(false);
+        let h = tokio::spawn(run_until_shutdown(
+            LabOptions {
+                scenario: ScenarioId::FreshInstall,
+                ui_port: 0,
+                lab_port: 0,
+                locale: Locale::En,
+                theme: Theme::Light,
+            },
+            rx,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = tx.send(true);
+        h.await.unwrap().unwrap();
+    }
+}

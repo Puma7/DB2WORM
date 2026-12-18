@@ -247,6 +247,10 @@ cargo run -p db2worm-daemon -- serve --config ./db2worm.toml
 # 5. Portables Notfall-Restore ohne SQLite (Lokal, SMB3 oder S3 Object Lock)
 db2worm-restore --local-dir /mnt/worm-nas scan
 db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --output-dir ./restore-kit
+
+# 6. Interaktives lokales Dev- & QA-Labor starten (nicht in Produktions-Releases enthalten)
+# Startet Lab-Steuerpult + Benachrichtigungs-Sink auf http://127.0.0.1:8744 & echte Web-UI auf http://127.0.0.1:8743
+cargo run -p db2worm-lab -- --scenario healthy-backup --lang de
 ```
 
 ---

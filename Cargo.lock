@@ -799,6 +799,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "db2worm-lab"
+version = "1.0.0-rc.7"
+dependencies = [
+ "axum",
+ "chrono",
+ "clap",
+ "db2worm-catalog",
+ "db2worm-core",
+ "db2worm-daemon",
+ "db2worm-notify",
+ "db2worm-storage",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "db2worm-notify"
 version = "1.0.0-rc.7"
 dependencies = [
