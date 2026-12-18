@@ -23,8 +23,8 @@ pub use sql::{
     build_mssql_drop_db_sql, build_mssql_kick_sessions_sql, build_mssql_promote_sql,
     build_mssql_restore_step_sql, build_mssql_restore_step_sql_with_checksum,
     build_relocate_dest_path, build_relocate_file_stem, build_sql_like_prefix_pattern,
-    decode_backup_type_code, evaluate_checkdb_rows, naive_server_local_to_utc, quote_ident,
-    quote_literal,
+    convert_backup_window_to_utc, decode_backup_type_code, evaluate_checkdb_rows,
+    is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident, quote_literal,
 };
 
 #[cfg(test)]
@@ -98,6 +98,52 @@ mod tests {
             .unwrap();
         let utc_dt = naive_server_local_to_utc(local_cest, 120);
         assert_eq!(utc_dt.to_rfc3339(), "2026-07-15T12:30:00+00:00");
+
+        // DST fall-back & spring-forward backup window conversion (#23)
+        let fb_start = NaiveDate::from_ymd_opt(2026, 10, 25)
+            .unwrap()
+            .and_hms_opt(2, 50, 0)
+            .unwrap();
+        let fb_finish = NaiveDate::from_ymd_opt(2026, 10, 25)
+            .unwrap()
+            .and_hms_opt(2, 10, 0)
+            .unwrap();
+        let (s_utc, f_utc) = convert_backup_window_to_utc(fb_start, fb_finish, 120, 60);
+        assert_eq!(s_utc.to_rfc3339(), "2026-10-25T00:50:00+00:00");
+        assert_eq!(f_utc.to_rfc3339(), "2026-10-25T01:10:00+00:00");
+        // Single-offset fall-back header clamps start <= finish.
+        let (cs, cf) = convert_backup_window_to_utc(fb_start, fb_finish, 60, 60);
+        assert_eq!(cs, cf);
+        // Spring-forward where pre-offset was sampled just before jump (+60) and start fell after (+120).
+        let sf_start = NaiveDate::from_ymd_opt(2026, 3, 29)
+            .unwrap()
+            .and_hms_opt(3, 1, 0)
+            .unwrap();
+        let sf_finish = NaiveDate::from_ymd_opt(2026, 3, 29)
+            .unwrap()
+            .and_hms_opt(3, 5, 0)
+            .unwrap();
+        let (sfs, sff) = convert_backup_window_to_utc(sf_start, sf_finish, 60, 120);
+        assert_eq!(sfs.to_rfc3339(), "2026-03-29T01:01:00+00:00");
+        assert_eq!(sff.to_rfc3339(), "2026-03-29T01:05:00+00:00");
+
+        // Shared CHECKDB corruption predicate ignores Level <= 10 informational rows (#36).
+        assert!(!is_checkdb_corruption_row(10, None));
+        assert!(!is_checkdb_corruption_row(10, Some("  ")));
+        assert!(is_checkdb_corruption_row(16, None));
+        assert!(is_checkdb_corruption_row(
+            10,
+            Some("repair_allow_data_loss")
+        ));
+
+        // LIKE prefix pattern handles POSIX root, forward-slash Windows paths, and backslash paths (#36).
+        assert_eq!(build_sql_like_prefix_pattern("/"), "/%");
+        assert_eq!(build_sql_like_prefix_pattern("C:/staging"), "C:/staging/%");
+        assert_eq!(
+            build_sql_like_prefix_pattern("C:\\staging"),
+            "C:\\staging\\%"
+        );
+        assert_eq!(build_sql_like_prefix_pattern(""), "%");
 
         // SQL LIKE prefix escaping with directory boundary separator (#35, #103)
         assert_eq!(
