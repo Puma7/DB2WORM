@@ -144,7 +144,7 @@ flowchart LR
 3. **Atomarer WORM-Upload, Circuit-Breaker & Pending-LOG-Replay:** Eindeutige `ULID`-Dateinamen -> native Prüfung -> Kompression -> `.7z.part`-Upload -> Remote-Größenabgleich -> atomares Umbenennen zu `.7z` -> `.manifest.json` zuletzt. Fehlgeschlagene reguläre MS-SQL-`LOG`-Segmente bleiben dauerhaft vorgemerkt und werden vor dem nächsten `LOG` erneut hochgeladen, damit niemals eine LSN-Lücke entsteht.
 4. **Hash-verifiziertes 7-Zip & AES-256-GCM-Geheimnistresor:** Prüft vor jedem Lauf die SHA-256-Prüfsumme von `7z.exe`/`7zz`, erzwingt sichere Ressourcen-Obergrenzen (`-md<=64m`, `-mmt=1..=16|off`), speichert Passwörter verschlüsselt in `<data_dir>/secrets.enc.json` (`zeroize`, Env-Variablen haben stets Vorrang) und sperrt den verschlüsselten Produktivbetrieb bis `recovery_key_confirmed = true`.
 5. **Datenbank-, Speicher- & Aufbewahrungs-Schutz:** Dynamischer `DiskGuard` pro Stufe, MS-SQL-Readiness-Prüfungen (`ONLINE`, `SIMPLE` bei `LOG`, Pseudo-Simple-Erkennung), Fremdbackup-Erkennung, wochenweise `msdb`-Bereinigung, doppelte Staging-Bereinigung, Ketten-/WORM-konforme Retention und Speicherprognose.
-6. **Unabhängiges Auditing & Push-Alarme:** `db2worm-watch` prüft Archiv-SHA-256 mit `(path, size, mtime)`-Bit-Rot-Cache, zählt Hardware-WORM-Sperren, prüft MS-SQL-LSN-Lücken direkt auf dem NAS und versendet deduplizierte Alarme inkl. `ALL CLEAR` über **natives Telegram-Push**, **Webhooks**, **Dead-Man's-Switch (`PING_URL`)** und optionales **SMTP**.
+6. **Unabhängiges Auditing & Push-Alarme:** `db2worm-watch` prüft Archiv-SHA-256 mit `(path, size, mtime)`-Bit-Rot-Cache, zählt Hardware-WORM-Sperren, prüft MS-SQL-LSN-Lücken direkt auf dem NAS und versendet deduplizierte Alarme inkl. `ALL CLEAR` über **Webhooks**, **Dead-Man's-Switch (`PING_URL`)** und optionales **SMTP**; `db2wormd` unterstützt darüber hinaus **natives Telegram-Bot-Push** neben Webhooks, Dead-Man's-Switch und SMTP.
 
 ### Schlanker Ressourcen-Footprint
 
@@ -169,7 +169,7 @@ Ausgelegt für den 24/7-Dauerbetrieb auf produktiven Datenbankservern ohne merkl
 
 ### Option B — Headless-Linux-Server (`systemd`, Terminal-`status` & sicherer Fernzugriff)
 
-Lade **`db2worm-*-linux-x86_64.tar.gz`** von [GitHub Releases](https://github.com/Puma7/DB2WORM/releases), führe `sudo ./packaging/linux/install.sh` aus und steuere alles sauber per SSH:
+Lade **`db2worm-*-linux-x64.tar.gz`** von [GitHub Releases](https://github.com/Puma7/DB2WORM/releases), entpacke das Archiv, führe im entpackten Ordner `sudo ./install.sh` aus und steuere alles sauber per SSH:
 
 ```bash
 # Kompakte Terminal-Übersicht ohne Runtime-Overhead (--lang de oder --json)

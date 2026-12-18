@@ -144,7 +144,7 @@ flowchart LR
 3. **Atomic WORM Upload, Circuit Breaker & Pending-LOG Replay:** Unique `ULID` filenames -> native verify -> compress -> upload `.7z.part` -> verify remote size -> atomic rename to `.7z` -> write `.manifest.json` last. Interrupted regular MS SQL `LOG` segments are preserved in a durable pending journal and replayed before the next `LOG` so no LSN gap occurs.
 4. **Hash-Verified 7-Zip & AES-256-GCM Secret Vault:** Verifies the SHA-256 hash of `7z.exe`/`7zz` before running, enforces safe resource caps (`-md<=64m`, `-mmt=1..=16|off`), stores secrets encrypted in `<data_dir>/secrets.enc.json` (`zeroize`, env vars always take precedence), and gates encrypted Production mode on `recovery_key_confirmed = true`.
 5. **Database, Disk & Retention Guards:** Dynamic per-tier `DiskGuard`, MS SQL readiness checks (`ONLINE`, `SIMPLE` on `LOG`, pseudo-simple detection), foreign backup detection, weekly-slice `msdb` cleanup, dual-check local staging cleanup, dependency- & WORM-aware retention, and storage exhaustion forecasting.
-6. **Independent Auditing & Push Alerting:** `db2worm-watch` checks archive SHA-256 with `(path, size, mtime)`-keyed bit-rot caching, counts hardware WORM locks, audits MS SQL LSN gaps directly on the NAS, and sends deduplicated alerts + `ALL CLEAR` recovery via **native Telegram Bot push**, **Webhooks**, **Dead-Man's-Switch (`PING_URL`)**, and optional **SMTP**.
+6. **Independent Auditing & Push Alerting:** `db2worm-watch` checks archive SHA-256 with `(path, size, mtime)`-keyed bit-rot caching, counts hardware WORM locks, audits MS SQL LSN gaps directly on the NAS, and sends deduplicated alerts + `ALL CLEAR` recovery via **Webhooks**, **Dead-Man's-Switch (`PING_URL`)**, and optional **SMTP**; `db2wormd` additionally supports **native Telegram Bot push** alongside Webhooks, Dead-Man's-Switch, and SMTP.
 
 ### Lightweight Resource Footprint
 
@@ -169,7 +169,7 @@ Designed to run 24/7 on busy production database servers without competing with 
 
 ### Option B — Headless Linux Server (`systemd`, Terminal `status` & Secure Remote Access)
 
-Download **`db2worm-*-linux-x86_64.tar.gz`** from [GitHub Releases](https://github.com/Puma7/DB2WORM/releases), run `sudo ./packaging/linux/install.sh`, and manage everything cleanly from SSH:
+Download **`db2worm-*-linux-x64.tar.gz`** from [GitHub Releases](https://github.com/Puma7/DB2WORM/releases), extract it, run `sudo ./install.sh` from the extracted directory, and manage everything cleanly from SSH:
 
 ```bash
 # Compact zero-runtime terminal dashboard (--lang de or --json for scripting)
