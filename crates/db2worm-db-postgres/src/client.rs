@@ -380,7 +380,7 @@ pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabas
         .env("PGSSLMODE", &cfg.ssl_mode)
         .env_remove("PGPASSWORD")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(ca) = &cfg.ca_cert_path {
@@ -617,8 +617,10 @@ async fn validate_pg_backup_manifest_head_tail(manifest_path: &Path) -> Result<(
         buf
     };
 
-    let head = std::str::from_utf8(&head_buf).unwrap_or("");
-    let tail = std::str::from_utf8(&tail_buf).unwrap_or("");
+    // Use lossy decoding so a multi-byte UTF-8 filename split across the 4 KiB window boundary
+    // only replaces the 1–3 boundary bytes instead of discarding the whole ASCII manifest window.
+    let head = String::from_utf8_lossy(&head_buf);
+    let tail = String::from_utf8_lossy(&tail_buf);
     if !(head.trim_start().starts_with('{')
         && tail.trim_end().ends_with('}')
         && head.contains("\"PostgreSQL-Backup-Manifest-Version\"")
@@ -684,4 +686,39 @@ async fn run_pg_command(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod client_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn head_tail_manifest_validator_handles_multibyte_utf8_across_4kib_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("backup_manifest");
+        // Place a 3-byte UTF-8 sequence (`€`) straddling byte 4096 and byte `len - 4096`.
+        let prefix = r#"{ "PostgreSQL-Backup-Manifest-Version": 1, "Files": [ "#;
+        let pad_len = 4095 - prefix.len();
+        let mut content = String::from(prefix);
+        content.push_str(&"a".repeat(pad_len));
+        content.push_str("€€€");
+        content.push_str(&"b".repeat(5000));
+        content.push_str("€€€");
+        content.push_str(&"c".repeat(4000));
+        content.push_str(r#" ], "Manifest-Checksum": "abcdef0123456789" }"#);
+        std::fs::write(&manifest_path, content.as_bytes()).unwrap();
+
+        validate_pg_backup_manifest_head_tail(&manifest_path)
+            .await
+            .unwrap();
+
+        let bad_path = dir.path().join("bad_manifest");
+        std::fs::write(&bad_path, b"not a json manifest").unwrap();
+        assert!(
+            validate_pg_backup_manifest_head_tail(&bad_path)
+                .await
+                .is_err()
+        );
+    }
 }

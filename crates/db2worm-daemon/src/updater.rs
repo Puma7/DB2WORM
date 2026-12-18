@@ -1904,6 +1904,21 @@ mod tests {
             Err(UpdateError::BackupInProgress(2))
         ));
 
+        // 11. Stale downloaded update directories <= current version are removed on startup sweep.
+        let updates_root = cfg.data_dir.join("updates");
+        let old_dir = updates_root.join("v0.1.0");
+        let future_dir = updates_root.join("v99.0.0");
+        let non_ver_file = updates_root.join("notes.txt");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&future_dir).unwrap();
+        std::fs::write(old_dir.join("db2worm.msi"), b"old").unwrap();
+        std::fs::write(future_dir.join("db2worm.msi"), b"new").unwrap();
+        std::fs::write(&non_ver_file, b"keep").unwrap();
+        cleanup_stale_update_downloads(&cfg.data_dir);
+        assert!(!old_dir.exists(), "stale older update tag must be removed");
+        assert!(future_dir.exists(), "newer update tag must be preserved");
+        assert!(non_ver_file.exists(), "non-semver file must not be touched");
+
         srv.abort();
     }
 }

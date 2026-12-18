@@ -156,8 +156,9 @@ pub fn plan_retention(
         if has_expired_regular {
             // Group retained LOG requirements per `(anchor_idx, fork_key)` so bridge-LOG evaluation
             // runs once per unique anchor instead of once per retained LOG (`O(N)`).
-            let mut log_bridge_windows: HashMap<(usize, Option<String>), (Option<u128>, bool)> =
-                HashMap::new();
+            type LogBridgeKey = (usize, Option<String>);
+            type LogBridgeWindow<'a> = (&'a BackupManifest, Option<u128>, bool);
+            let mut log_bridge_windows: HashMap<LogBridgeKey, LogBridgeWindow<'_>> = HashMap::new();
 
             for (idx, m) in db_manifests.iter().enumerate() {
                 if !retained_ids.contains(&m.backup_id)
@@ -208,13 +209,13 @@ pub fn plan_retention(
                         let target_first = parsed_lsns[idx].0;
                         let entry = log_bridge_windows
                             .entry((anchor_idx, fork_key))
-                            .or_insert((None, false));
+                            .or_insert((m, None, false));
                         match target_first {
                             Some(t_lsn) => {
-                                entry.0 = Some(entry.0.map_or(t_lsn, |cur| cur.max(t_lsn)));
+                                entry.1 = Some(entry.1.map_or(t_lsn, |cur| cur.max(t_lsn)));
                             }
                             None => {
-                                entry.1 = true;
+                                entry.2 = true;
                             }
                         }
                     }
@@ -222,37 +223,30 @@ pub fn plan_retention(
             }
 
             // Protect ALL expired bridge LOGs between each referenced anchor and its retained LOGs (#8).
-            for ((anchor_idx, fork_key), (max_target_first, any_missing_target_lsn)) in
+            for ((anchor_idx, _), (rep_manifest, max_target_first, any_missing_target_lsn)) in
                 log_bridge_windows
             {
                 let anchor = db_manifests[anchor_idx];
                 let anchor_last_lsn = parsed_lsns[anchor_idx].1;
                 for &cand_idx in &expired_regular_logs {
                     let cand = db_manifests[cand_idx];
-                    let fork_matches = match (&fork_key, &cand.mssql_lsn) {
-                        (Some(fk), Some(cl)) => cl.recovery_fork_id.eq_ignore_ascii_case(fk),
-                        _ => true,
-                    };
-                    if !fork_matches {
+                    if !same_fork(cand, rep_manifest) {
                         continue;
                     }
                     let (cand_first, cand_last) = parsed_lsns[cand_idx];
-                    let bridges_via_lsn = if let (Some(a_lsn), Some(t_lsn), Some(cf), Some(cl)) =
+                    let bridges_anchor = if any_missing_target_lsn {
+                        cand.created_at_utc >= anchor.created_at_utc
+                    } else if let (Some(a_lsn), Some(t_lsn), Some(cf), Some(cl)) =
                         (anchor_last_lsn, max_target_first, cand_first, cand_last)
                     {
                         cf <= t_lsn
                             && (cl > a_lsn
                                 || (cl == a_lsn && cand.created_at_utc >= anchor.created_at_utc))
                     } else {
-                        false
+                        cand.created_at_utc >= anchor.created_at_utc
                     };
-                    let bridges_via_time_fallback = (any_missing_target_lsn
-                        || anchor_last_lsn.is_none()
-                        || cand_first.is_none()
-                        || cand_last.is_none())
-                        && cand.created_at_utc >= anchor.created_at_utc;
 
-                    if bridges_via_lsn || bridges_via_time_fallback {
+                    if bridges_anchor {
                         chain_protected_ids.insert(cand.backup_id);
                     }
                 }

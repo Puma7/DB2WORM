@@ -943,6 +943,13 @@ mod tests {
         );
         assert!(list_vault_keys(data_dir).is_empty());
 
+        // Oversized secret values (>8 KiB) are rejected to keep the encrypted vault bounded.
+        let huge_val = "a".repeat(9 * 1024);
+        assert!(matches!(
+            save_secret(data_dir, "DB2WORM_TOO_BIG", &huge_val),
+            Err(VaultError::InvalidKey(_))
+        ));
+
         // TempFileGuard deletes orphaned temp file on Drop.
         let orphan = data_dir.join("orphan.tmp");
         std::fs::write(&orphan, b"tmp").expect("write orphan");

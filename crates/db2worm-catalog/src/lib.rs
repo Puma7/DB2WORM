@@ -413,6 +413,36 @@ mod tests {
         assert!(del_ids.contains(&m_other_fork_log.backup_id));
         assert_eq!(bridge_ret.protected_by_chain, 2);
 
+        // Unrelated expired DIFFs (before `full` even with matching base GUID, or in-range with
+        // wrong base GUID) must NOT be falsely protected as the retained LOG's DIFF anchor
+        // (kills both `&& -> ||` mutants in `plan_retention`).
+        let m_before_full_diff = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff - Duration::minutes(95),
+            "50",
+            "80",
+            "g-before-full-diff",
+            Some("g-f1"),
+            "fork-1",
+        );
+        let m_wrong_base_diff = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff - Duration::minutes(40),
+            "100",
+            "120",
+            "g-wrong-diff",
+            Some("g-old"),
+            "fork-1",
+        );
+        let mut diff_filter_set = bridge_set.clone();
+        diff_filter_set.push(m_before_full_diff.clone());
+        diff_filter_set.push(m_wrong_base_diff.clone());
+        let diff_ret = plan_retention(&diff_filter_set, &default_pol, now);
+        let diff_del_ids: std::collections::HashSet<_> =
+            diff_ret.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(diff_del_ids.contains(&m_before_full_diff.backup_id));
+        assert!(diff_del_ids.contains(&m_wrong_base_diff.backup_id));
+
         // Invariant (#8): every in-window point resolvable BEFORE pruning MUST stay resolvable AFTER pruning!
         let remaining_hdrs: Vec<_> = bridge_set
             .iter()

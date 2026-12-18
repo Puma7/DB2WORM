@@ -1225,5 +1225,50 @@ mod tests {
         .unwrap();
         assert!(pg_globals.is_none());
         assert_eq!(std::fs::read(&pg_staged).unwrap(), b"PGDMP_RAW_UNARCHIVED");
+
+        // Mid-chain checksum mismatch triggers RestoreCleanupGuard and removes temporary dirs.
+        let mut tampered_m = ms_tl.manifests[0].clone();
+        tampered_m.archive_sha256 = "0".repeat(64);
+        let fail_out = tmp.path().join("ms_fail_cleanup");
+        let err = stage_and_decrypt_chain_with_options(
+            &backend,
+            "DB2WORM",
+            &[tampered_m],
+            Some(&ms_tl.manifest_dirs),
+            &plan,
+            None,
+            None,
+            &fail_out,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            db2worm_restore::RestoreError::ChecksumMismatch(_)
+        ));
+        assert!(
+            !fail_out.join("_archives").exists(),
+            "RestoreCleanupGuard must remove _archives on mid-chain error"
+        );
+
+        let mut tampered_pg = pg_tl.manifests[0].clone();
+        tampered_pg.archive_sha256 = "0".repeat(64);
+        let pg_fail_out = tmp.path().join("pg_fail_cleanup");
+        let pg_err = stage_and_decrypt_postgres_dump_with_options(
+            &backend,
+            "DB2WORM",
+            &tampered_pg,
+            Some(&pg_tl.manifest_dirs),
+            None,
+            None,
+            &pg_fail_out,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            pg_err,
+            db2worm_restore::RestoreError::ChecksumMismatch(_)
+        ));
+        assert!(!pg_fail_out.join("_archives").exists());
     }
 }

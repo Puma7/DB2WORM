@@ -1272,5 +1272,41 @@ mod tests {
         assert_eq!(plan.steps[0].file_path, "day29_full.bak");
         assert_eq!(plan.steps[1].file_path, "day29_diff.bak");
         assert_eq!(plan.steps.len(), 51); // 1 FULL + 1 DIFF + 49 LOGs (48..=96)
+
+        // Verify multiple DIFFs on the same FULL select the strictly newest DIFF regardless of
+        // input order and keep the first entry on equal timestamps (kills `>` -> `==`/`<`/`>=` mutants).
+        let f = hdr("f.bak", BackupKind::Full, 100, 110, utc(1, 0), "g-f", None);
+        let d_old = hdr(
+            "d_old.bak",
+            BackupKind::Diff,
+            110,
+            130,
+            utc(2, 0),
+            "g-d1",
+            Some("g-f"),
+        );
+        let d_new = hdr(
+            "d_new.bak",
+            BackupKind::Diff,
+            110,
+            150,
+            utc(3, 0),
+            "g-d2",
+            Some("g-f"),
+        );
+        let d_tie = hdr(
+            "d_tie.bak",
+            BackupKind::Diff,
+            110,
+            150,
+            utc(3, 0),
+            "g-d3",
+            Some("g-f"),
+        );
+        let p_asc =
+            resolve_restore_chain(&[f.clone(), d_old.clone(), d_new.clone(), d_tie], None).unwrap();
+        assert_eq!(p_asc.steps[1].file_path, "d_new.bak");
+        let p_desc = resolve_restore_chain(&[f, d_new, d_old], None).unwrap();
+        assert_eq!(p_desc.steps[1].file_path, "d_new.bak");
     }
 }
