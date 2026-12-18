@@ -1088,5 +1088,133 @@ mod tests {
         let _ = run_nas_audit(&per_srv_cfg, Utc::now()).unwrap();
         let cache_preserved = std::fs::read_to_string(&cache_file).unwrap();
         assert!(cache_preserved.contains("\"immutable_checked\":true"));
+
+        // 5) Block 2 regressions (#21, #30, #33):
+        let b2_dir = tempdir().unwrap();
+        let b2_nas = b2_dir.path().join("nas");
+        let b2_state = b2_dir.path().join("state");
+        std::fs::create_dir_all(b2_nas.join("mssql").join("FULL")).unwrap();
+        std::fs::create_dir_all(b2_nas.join("pg").join("FULL")).unwrap();
+        let fresh_ts = Utc::now() - chrono::Duration::minutes(30);
+
+        let ms_arch = b2_nas.join("mssql").join("FULL").join("shared_ms.7z");
+        std::fs::write(&ms_arch, b"ms-data").unwrap();
+        let (ms_sha, ms_len) = sha256_file(&ms_arch).unwrap();
+        let ms_m = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "shared_db".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: fresh_ts,
+            created_at_epoch: fresh_ts.timestamp(),
+            archive_file_name: "shared_ms.7z".to_string(),
+            archive_size_bytes: ms_len,
+            archive_sha256: ms_sha,
+            original_file_name: "shared_ms.bak".to_string(),
+            original_size_bytes: ms_len,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 50 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.9".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+        std::fs::write(
+            b2_nas
+                .join("mssql")
+                .join("FULL")
+                .join(ms_m.manifest_file_name()),
+            ms_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        // Renamed manifest copy MUST be rejected as filename mismatch (#33).
+        std::fs::write(
+            b2_nas
+                .join("mssql")
+                .join("FULL")
+                .join("renamed_copy.manifest.json"),
+            ms_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        // Single non-UTF-8 manifest MUST be recorded as a problem without aborting the audit (#33).
+        std::fs::write(
+            b2_nas
+                .join("mssql")
+                .join("FULL")
+                .join("bad_utf8.manifest.json"),
+            [0xFFu8, 0xFE, 0xFD],
+        )
+        .unwrap();
+        // Missing-archive manifest MUST NOT satisfy bucket freshness checks (#33).
+        let ghost_m = BackupManifest {
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            archive_file_name: "missing_pg.7z".to_string(),
+            source_id: None,
+            ..ms_m.clone()
+        };
+        std::fs::write(
+            b2_nas
+                .join("pg")
+                .join("FULL")
+                .join(ghost_m.manifest_file_name()),
+            ghost_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        // Set chmod 444 on `shared_ms.7z` — on Linux/Unix this MUST NOT satisfy `require_worm_locked` (#21).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&ms_arch).unwrap().permissions();
+            perms.set_mode(0o444);
+            std::fs::set_permissions(&ms_arch, perms).unwrap();
+        }
+        let b2_cfg = WatchConfig {
+            backup_root: b2_nas,
+            state_dir: b2_state,
+            required_databases: vec![
+                "shared_db:mssql:full".to_string(),
+                "shared_db:postgres:full".to_string(),
+            ],
+            require_worm_locked: true,
+            worm_lock_grace_minutes: 0,
+            ..Default::default()
+        };
+        let b2_rep = run_nas_audit(&b2_cfg, Utc::now()).unwrap();
+        assert!(
+            b2_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("Invalid UTF-8 manifest"))
+        );
+        assert!(
+            b2_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("Manifest filename mismatch"))
+        );
+        // Missing PG archive must NOT silently match the healthy MS SQL bucket via engine_override (#30, #33)!
+        assert!(
+            b2_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("shared_db") && p.contains("no backup manifests found")),
+            "expected missing PG bucket alert, got: {:?}",
+            b2_rep.problems
+        );
+        #[cfg(unix)]
+        assert!(
+            b2_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("shared_ms.7z") && p.contains("NOT WORM-locked")),
+            "chmod 444 must NOT satisfy require_worm_locked on Unix, got: {:?}",
+            b2_rep.problems
+        );
     }
 }
