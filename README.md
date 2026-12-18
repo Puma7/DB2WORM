@@ -280,12 +280,17 @@ Or test a small non-sensitive file from the terminal *(note: `--file` uploads un
 DB2WORM_SMB_PASSWORD="..." db2wormd test-storage --config ./db2worm.toml --file ./sample.txt
 ```
 
-### 1. Build & Verify From Source
+### 1. Build, Verify & Explore in the Interactive Dev Lab
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Launch the standalone interactive Dev & QA Laboratory (dev-only; excluded from production releases)
+# Serves the Lab Control Panel + Notification Sink on http://127.0.0.1:8744
+# and the live DB2WORM embedded Web UI on http://127.0.0.1:8743
+cargo run -p db2worm-lab -- --scenario healthy-backup
 ```
 
 ### 2. Configure, Audit & Run `db2wormd`
