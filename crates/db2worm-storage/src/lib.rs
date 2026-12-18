@@ -1125,6 +1125,54 @@ mod tests {
             run_worm_probe(&unstat, "DB2Worm", Duration::ZERO).await,
             Err(StorageError::S3(_))
         ));
+
+        // Zero-byte probe file after wait MUST fail with NotFound (kills `n > 0` mutants in run_worm_probe).
+        struct ZeroSizeProbeMock(LocalStorageBackend);
+        #[async_trait::async_trait]
+        impl StorageBackend for ZeroSizeProbeMock {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.0.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.0.list_dir(d).await
+            }
+            async fn write_file_from_local(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+            ) -> Result<u64, StorageError> {
+                self.0.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.0.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.read_bytes(r).await
+            }
+            async fn file_size(&self, _r: &str) -> Result<Option<u64>, StorageError> {
+                Ok(Some(0))
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.0.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, _d: &[u8]) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "must not be reached".to_string(),
+                })
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "must not be reached".to_string(),
+                })
+            }
+        }
+        let zero_probe = ZeroSizeProbeMock(LocalStorageBackend::new(net_err_dir.path()).unwrap());
+        assert!(matches!(
+            run_worm_probe(&zero_probe, "DB2Worm", Duration::ZERO).await,
+            Err(StorageError::NotFound(_))
+        ));
     }
 
     #[test]

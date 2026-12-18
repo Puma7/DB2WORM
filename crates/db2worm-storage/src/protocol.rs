@@ -1288,4 +1288,59 @@ mod protocol_tests {
             Some(len)
         );
     }
+
+    #[tokio::test]
+    async fn verify_published_backup_respects_archive_already_verified_flag() {
+        let dir = tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path()).unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let archive = staging.join("check.7z");
+        std::fs::write(&archive, b"expected-archive-bytes").unwrap();
+        let (sha, len) = db2worm_core::sha256_file(&archive).unwrap();
+        let now = Utc::now();
+        let m = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "check.7z".to_string(),
+            archive_size_bytes: len,
+            archive_sha256: sha,
+            original_file_name: "check.bak".to_string(),
+            original_size_bytes: len,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 1_000_000,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.9".to_string(),
+            source_id: None,
+        };
+        let archive_rel = "DB2WORM/erp/FULL/check.7z";
+        let manifest_rel = "DB2WORM/erp/FULL/check.7z.manifest.json";
+        backend.ensure_dir("DB2WORM/erp/FULL").await.unwrap();
+        backend
+            .write_bytes(archive_rel, b"corrupted-same-len-xxy")
+            .await
+            .unwrap();
+        backend
+            .write_bytes(manifest_rel, m.to_pretty_json().unwrap().as_bytes())
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            verify_published_backup(&backend, archive_rel, manifest_rel, &m, false).await,
+            Err(StorageError::RemoteChecksumMismatch { .. })
+        ));
+        verify_published_backup(&backend, archive_rel, manifest_rel, &m, true)
+            .await
+            .unwrap();
+    }
 }
