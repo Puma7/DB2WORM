@@ -342,7 +342,8 @@ mod tests {
         // Uploader B runs in the same `Sales/FULL` directory, completes cleanly, then A resumes & finishes.
         struct PausingBackend {
             inner: LocalStorageBackend,
-            target_part_name: String,
+            target_part_prefix: String,
+            captured_part_rel: std::sync::Mutex<Option<String>>,
             entered_rename: Arc<Barrier>,
             allow_rename: Arc<Barrier>,
         }
@@ -376,7 +377,8 @@ mod tests {
                 from_rel: &str,
                 to_rel: &str,
             ) -> Result<(), StorageError> {
-                if from_rel.ends_with(&self.target_part_name) {
+                if from_rel.starts_with(&self.target_part_prefix) && from_rel.ends_with(".part") {
+                    *self.captured_part_rel.lock().unwrap() = Some(from_rel.to_string());
                     tokio::time::timeout(Duration::from_secs(3), self.entered_rename.wait())
                         .await
                         .expect("entered_rename barrier timed out");
@@ -409,7 +411,8 @@ mod tests {
         let allow_rename = Arc::new(Barrier::new(2));
         let backend = Arc::new(PausingBackend {
             inner: LocalStorageBackend::new(nas.path()).unwrap(),
-            target_part_name: "sales_a.7z.part".to_string(),
+            target_part_prefix: "DB2WORM/Sales/FULL/sales_a.7z.".to_string(),
+            captured_part_rel: std::sync::Mutex::new(None),
             entered_rename: Arc::clone(&entered_rename),
             allow_rename: Arc::clone(&allow_rename),
         });
@@ -425,10 +428,16 @@ mod tests {
                 async move { upload_backup_atomic(b_a.as_ref(), "DB2WORM", &p_a, &m_a).await },
             );
 
-        // Wait until A has written `sales_a.7z.part` and is paused right before rename.
+        // Wait until A has written its nonce-based `sales_a.7z.<nonce>.part` and is paused right before rename.
         tokio::time::timeout(Duration::from_secs(3), entered_rename.wait())
             .await
             .expect("uploader A never reached rename barrier");
+        let active_part_rel = backend
+            .captured_part_rel
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured active .part path");
 
         // Also test an unregistered fresh external `.part` file (< stale age) is untouched under default options!
         backend
@@ -463,10 +472,7 @@ mod tests {
         .unwrap();
         assert_eq!(out_c.cleaned_part_files, 1);
         assert_eq!(
-            backend
-                .file_size("DB2WORM/Sales/FULL/sales_a.7z.part")
-                .await
-                .unwrap(),
+            backend.file_size(&active_part_rel).await.unwrap(),
             Some(manifest_a.archive_size_bytes)
         );
 
@@ -488,9 +494,9 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt.len(), 3);
 
-        // Verify `ActivePartGuard::drop` unregistered `sales_a.7z.part`: a stale file with that name is now cleaned!
+        // Verify `ActivePartGuard::drop` unregistered A's `.part`: a stale file with that exact name is now cleaned!
         backend
-            .write_bytes("DB2WORM/Sales/FULL/sales_a.7z.part", b"stale-after-drop")
+            .write_bytes(&active_part_rel, b"stale-after-drop")
             .await
             .unwrap();
         let file_d = staging.path().join("d.7z");
