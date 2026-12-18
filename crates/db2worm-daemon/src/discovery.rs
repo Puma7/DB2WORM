@@ -209,7 +209,7 @@ pub fn parse_sc_resume_index(stdout: &str) -> Option<u32> {
     for line in stdout.lines().rev() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("failed") && !lower.contains("resume index") {
+        if lower.contains("failed") && !lower.contains("index") {
             continue;
         }
         let is_more_data = lower.contains("enumservicesstatus")
@@ -217,9 +217,9 @@ pub fn parse_sc_resume_index(stdout: &str) -> Option<u32> {
             || lower.contains("resume index")
             || lower.contains("weitere daten");
         if is_more_data {
-            // Match only an explicit `resume index ... <N>` or `<key> =/: <N>` tail, never `FAILED 234` (#38).
-            let candidate = if let Some(pos) = lower.find("resume index") {
-                trimmed[pos + "resume index".len()..]
+            // Match only an explicit `(resume )index ... <N>` or `<key> =/: <N>` tail, never `FAILED 234` (#38).
+            let candidate = if let Some(pos) = lower.find("index") {
+                trimmed[pos + "index".len()..]
                     .split([' ', '=', ':'])
                     .find(|t| !t.is_empty())
             } else if let Some((_, after)) = trimmed.rsplit_once(['=', ':']) {

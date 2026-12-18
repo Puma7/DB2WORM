@@ -679,7 +679,17 @@ mod tests {
         bad_cfg.storage.s3_endpoint = None;
         bad_cfg.storage.smb_unc = Some(r"\\100.64.0.10\backup".to_string());
         bad_cfg.storage.quota_gb = 0;
-        let ts_rep = collect_daemon_status(&bad_cfg, now, Locale::De).unwrap();
+        let ts_rep_no_auth =
+            collect_daemon_status_with_env(&bad_cfg, now, Locale::De, |_| None).unwrap();
+        assert_eq!(ts_rep_no_auth.bind_scope, "tailscale");
+        assert!(
+            !ts_rep_no_auth.bind_policy_ok,
+            "non-loopback Tailscale bind without admin token must fail bind_policy_ok (#39)"
+        );
+        let ts_rep = collect_daemon_status_with_env(&bad_cfg, now, Locale::De, |k| {
+            (k == "DB2WORM_ADMIN_TOKEN").then(|| "test-admin-token-1234567890".to_string())
+        })
+        .unwrap();
         assert_eq!(ts_rep.bind_scope, "tailscale");
         assert!(ts_rep.bind_policy_ok);
         assert!(ts_rep.storage_target.starts_with("smb:"));
