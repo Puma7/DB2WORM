@@ -970,7 +970,10 @@ pub fn cleanup_stale_update_downloads(data_dir: &Path) {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let should_remove = match (&current, parse_semver(&name_str)) {
+        // `download_release_asset` names directories via `sanitize_identifier(&tag)` (dots -> `_`),
+        // e.g. `v1.0.0-rc.7` -> `v1_0_0-rc_7`. Support both raw and sanitized directory names.
+        let parsed = parse_semver(&name_str).or_else(|| parse_semver(&name_str.replace('_', ".")));
+        let should_remove = match (&current, parsed) {
             (Some(cur), Some(tag_ver)) => tag_ver <= *cur,
             _ => false,
         };
@@ -1904,19 +1907,39 @@ mod tests {
             Err(UpdateError::BackupInProgress(2))
         ));
 
-        // 11. Stale downloaded update directories <= current version are removed on startup sweep.
+        // 11. Stale downloaded update directories <= current version (including `sanitize_identifier`
+        //     underscore names produced by `download_release_asset`) are removed on startup sweep.
         let updates_root = cfg.data_dir.join("updates");
-        let old_dir = updates_root.join("v0.1.0");
-        let future_dir = updates_root.join("v99.0.0");
+        let old_sanitized = updates_root.join(sanitize_identifier("v0.1.0-rc.1"));
+        let cur_sanitized = updates_root.join(sanitize_identifier(env!("CARGO_PKG_VERSION")));
+        let future_sanitized = updates_root.join(sanitize_identifier("v99.0.0"));
+        let old_file = updates_root.join("v0.0.1");
         let non_ver_file = updates_root.join("notes.txt");
-        std::fs::create_dir_all(&old_dir).unwrap();
-        std::fs::create_dir_all(&future_dir).unwrap();
-        std::fs::write(old_dir.join("db2worm.msi"), b"old").unwrap();
-        std::fs::write(future_dir.join("db2worm.msi"), b"new").unwrap();
+        std::fs::create_dir_all(&old_sanitized).unwrap();
+        std::fs::create_dir_all(&cur_sanitized).unwrap();
+        std::fs::create_dir_all(&future_sanitized).unwrap();
+        std::fs::write(old_sanitized.join("db2worm.msi"), b"old").unwrap();
+        std::fs::write(cur_sanitized.join("db2worm.msi"), b"cur").unwrap();
+        std::fs::write(future_sanitized.join("db2worm.msi"), b"new").unwrap();
+        std::fs::write(&old_file, b"old-file").unwrap();
         std::fs::write(&non_ver_file, b"keep").unwrap();
         cleanup_stale_update_downloads(&cfg.data_dir);
-        assert!(!old_dir.exists(), "stale older update tag must be removed");
-        assert!(future_dir.exists(), "newer update tag must be preserved");
+        assert!(
+            !old_sanitized.exists(),
+            "stale sanitized older update tag must be removed"
+        );
+        assert!(
+            !cur_sanitized.exists(),
+            "current-version update artifact must be removed"
+        );
+        assert!(
+            !old_file.exists(),
+            "stale top-level semver file must be removed"
+        );
+        assert!(
+            future_sanitized.exists(),
+            "newer sanitized update tag must be preserved"
+        );
         assert!(non_ver_file.exists(), "non-semver file must not be touched");
 
         srv.abort();
