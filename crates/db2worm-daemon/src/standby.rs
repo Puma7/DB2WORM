@@ -846,23 +846,43 @@ impl StandbyStateStore {
         )
     }
 
+    /// Loads `standby_state.json`, failing closed (`Err`) if the file exists (or existence cannot
+    /// be determined) but cannot be read or parsed. All sync/promote/scheduler decision paths MUST
+    /// call this instead of `load` so a transient lock or corrupt file never drops failover fences (#14).
+    pub fn load_checked(data_dir: &Path) -> Result<Self, String> {
+        let path = data_dir.join(STANDBY_STATE_FILE);
+        match path.try_exists() {
+            Ok(false) => return Ok(Self::default()),
+            Ok(true) => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed checking standby state file '{}': {err}",
+                    path.display()
+                ));
+            }
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|err| {
+            format!(
+                "failed reading standby state file '{}': {err}",
+                path.display()
+            )
+        })?;
+        serde_json::from_str(&raw).map_err(|err| {
+            format!(
+                "failed parsing standby state file '{}': {err}",
+                path.display()
+            )
+        })
+    }
+
+    /// Display-only loader that logs and returns an empty store when `standby_state.json` cannot be
+    /// read or parsed. Mutating sync/promote/scheduler paths MUST use [`Self::load_checked`] (#14).
     #[must_use]
     pub fn load(data_dir: &Path) -> Self {
-        let path = data_dir.join(STANDBY_STATE_FILE);
-        if !path.exists() {
-            return Self::default();
-        }
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(path = %path.display(), error = %err, "Failed reading standby_state.json; falling back to empty state (#113)");
-                return Self::default();
-            }
-        };
-        match serde_json::from_str(&raw) {
+        match Self::load_checked(data_dir) {
             Ok(store) => store,
             Err(err) => {
-                warn!(path = %path.display(), error = %err, "Failed parsing standby_state.json; falling back to empty state (#113)");
+                warn!(error = %err, "Failed loading standby_state.json; returning empty state for read-only display (#14)");
                 Self::default()
             }
         }
@@ -980,9 +1000,9 @@ pub fn plan_incremental_standby_sync(
             steps: plan.steps.clone(),
         };
     }
-    if db_state == TargetDbState::Online && prev_state.is_some() {
+    if db_state == TargetDbState::Online {
         return StandbySyncDecision::RefusedPromotedOrOnline {
-            reason: "Previously mirrored standby database is now ONLINE (possible failover); refusing automatic WITH REPLACE re-seed (#113)."
+            reason: "Target database is ONLINE; refusing automatic WITH REPLACE re-seed in NORECOVERY/STANDBY mode to protect live data (#14, #113)."
                 .to_string(),
         };
     }
@@ -1469,7 +1489,17 @@ pub async fn execute_standby_task_with_executor_opt(
         })
         .collect();
     let resolved_targets = disambiguate_standby_targets(wildcard, custom_target, &target_inputs);
-    let mut state_store = StandbyStateStore::load(data_dir);
+    let mut state_store = match StandbyStateStore::load_checked(data_dir) {
+        Ok(store) => store,
+        Err(err) => {
+            let msg = format!(
+                "Refusing standby sync because standby_state.json could not be loaded (failover fence preserved): {err}"
+            );
+            warn!(task_id = %task.id, error = %msg, "Standby state store unreadable/corrupt; failing closed (#14)");
+            summary.failed_dbs.push((task.id.clone(), msg));
+            return summary;
+        }
+    };
     let now_utc = Utc::now();
 
     for (timeline, target_db) in matching.into_iter().zip(resolved_targets) {
@@ -2508,7 +2538,18 @@ pub async fn promote_standby_task_with_executor(
         return summary;
     }
 
-    let mut state_store = StandbyStateStore::load(data_dir);
+    let mut state_store = match StandbyStateStore::load_checked(data_dir) {
+        Ok(store) => store,
+        Err(err) => {
+            summary.failed_dbs.push((
+                task.id.clone(),
+                format!(
+                    "Refusing standby promote because standby_state.json could not be loaded (existing failover fences preserved): {err}"
+                ),
+            ));
+            return summary;
+        }
+    };
     let targets: Vec<String> = if let Some(explicit) =
         target_db_override.map(str::trim).filter(|s| !s.is_empty())
     {
@@ -4521,10 +4562,79 @@ mod tests {
         assert_eq!(refused_promoted.results[0].sync_action, "refused_promoted");
         assert!(refused_promoted.failed_dbs[0].1.contains("failover fence"));
 
-        // Clear promoted fence + state to test overwrite_existing = false against an existing DB
+        // Empty standby_state.json + ONLINE DB in NoRecovery/Standby MUST still refuse overwrite (#14)!
         let mut fresh_store = StandbyStateStore::load(&data_dir);
         fresh_store.entries.clear();
         fresh_store.save(&data_dir).unwrap();
+        let refused_online_no_state = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(refused_online_no_state.failed_dbs.len(), 1);
+        assert_eq!(
+            refused_online_no_state.results[0].sync_action,
+            "refused_promoted"
+        );
+        assert!(refused_online_no_state.failed_dbs[0].1.contains("ONLINE"));
+
+        // Corrupt standby_state.json MUST fail closed on both sync and promote without overwriting file (#14)!
+        let state_path = data_dir.join(STANDBY_STATE_FILE);
+        std::fs::write(&state_path, "{corrupt-json").unwrap();
+        let refused_corrupt_sync = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(refused_corrupt_sync.failed_dbs.len(), 1);
+        assert!(
+            refused_corrupt_sync.failed_dbs[0]
+                .1
+                .contains("standby_state.json")
+        );
+        let refused_corrupt_promote = promote_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(refused_corrupt_promote.failed_dbs.len(), 1);
+        assert!(
+            refused_corrupt_promote.failed_dbs[0]
+                .1
+                .contains("standby_state.json")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&state_path).unwrap(),
+            "{corrupt-json"
+        );
+        fresh_store.save(&data_dir).unwrap();
+
+        // Test overwrite_existing = false against an existing RESTORING DB with empty state
+        executor
+            .db_states
+            .lock()
+            .unwrap()
+            .insert("eazybusiness".to_string(), TargetDbState::Restoring);
         task.overwrite_existing = false;
         let blocked = execute_standby_task_with_executor(
             &task,
@@ -4993,9 +5103,10 @@ mod tests {
         );
         assert_eq!(prefixed, vec!["mirror_erp".to_string()]);
 
-        // Corrupt standby_state.json logs warning and falls back to empty state cleanly
+        // Corrupt standby_state.json fails closed via load_checked; display loader returns empty (#14)
         let bad_dir = tempdir().unwrap();
         std::fs::write(bad_dir.path().join("standby_state.json"), "{corrupt").unwrap();
+        assert!(StandbyStateStore::load_checked(bad_dir.path()).is_err());
         assert!(StandbyStateStore::load(bad_dir.path()).entries.is_empty());
 
         // Promoted standby entries pause automatic scheduling

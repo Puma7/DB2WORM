@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **Preserve Truncated MS SQL LOG on Post-Commit Failures (`#13`):** Disarms `ConditionalStagingGuard` immediately via a shared `Arc<AtomicBool>` once a non-copy-only `BACKUP LOG` completes (or times out post-dispatch), strictly before `RESTORE VERIFYONLY`, UTC-offset/header/filelist queries, or `fs::metadata` run. On post-commit failure (including cancellation or panic), the `.trn` staging directory stays intact with `ATTENTION_REQUIRED_LOG_COMMITTED.txt` and audit event `backup.log_preserved_after_post_backup_failure`. These preserved directories are intentionally **not** auto-queued in `pending_uploads`; see the operator recovery procedure in `README.md` / `README.de.md`.
+- **Fail-Closed `standby_state.json` & Unconditional `ONLINE` Refusal (`#14`):** Added `StandbyStateStore::load_checked` (using `try_exists()`) so unreadable or corrupt `standby_state.json` fails closed across standby sync, emergency promote, scheduler dispatch, and post-promote auto-disable instead of falling back to an empty state or overwriting the file. `plan_incremental_standby_sync` now refuses automatic `FullReseed` / `WITH REPLACE` on any `ONLINE` database in `NoRecovery`/`Standby` mode regardless of whether prior state exists.
+- **SMB3 Empty Wildcard Scan (`#15`):** `Smb3StorageBackend::list_dir_with_pattern` now maps `STATUS_NO_SUCH_FILE` (`0xC000000F`, when zero entries were yielded) and `Status::NoMoreFiles` (`0x80000006`) to an empty result after opening the target directory, fixing uploads to clean SMB3 directories.
+
 ## [1.0.0-rc.9] - 2026-12-18
 
 ### Documentation, Packaging & Release Readiness

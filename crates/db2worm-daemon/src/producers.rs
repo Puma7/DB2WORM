@@ -207,6 +207,24 @@ impl BackupProducer for MsSqlBackupProducer {
         copy_only: bool,
         staging_dir: &Path,
     ) -> Result<ProducedBackup, PipelineError> {
+        self.produce_backup_with_commit_hook(
+            database_name,
+            backup_kind,
+            copy_only,
+            staging_dir,
+            &|_| {},
+        )
+        .await
+    }
+
+    async fn produce_backup_with_commit_hook(
+        &self,
+        database_name: &str,
+        backup_kind: BackupKind,
+        copy_only: bool,
+        staging_dir: &Path,
+        on_irreplaceable_log_committed: &(dyn Fn(PathBuf) + Send + Sync),
+    ) -> Result<ProducedBackup, PipelineError> {
         let cfg = self.build_client_config()?;
         let mut client = MsSqlClient::connect(&cfg)
             .await
@@ -345,8 +363,10 @@ impl BackupProducer for MsSqlBackupProducer {
             SqlServerCompressionMode::DoNotCompress => SqlCompressionArg::DoNotCompress,
             SqlServerCompressionMode::ServerDefault => SqlCompressionArg::ServerDefault,
         };
+        let is_irreplaceable_log = effective_kind == BackupKind::Log && !effective_copy_only;
+        let committed_path = daemon_file_path.clone();
         let header = client
-            .backup_with_options(
+            .backup_with_options_and_commit_hook(
                 database_name,
                 effective_kind,
                 &server_out_str,
@@ -355,6 +375,13 @@ impl BackupProducer for MsSqlBackupProducer {
                     compression: sql_comp,
                     checksum: self.options.checksum,
                     verify_after_backup: self.options.verify_after_backup,
+                },
+                move || {
+                    if is_irreplaceable_log {
+                        // Disarm staging cleanup immediately once BACKUP LOG finishes (before
+                        // VERIFYONLY / header / filelist / metadata checks can fail, #13).
+                        on_irreplaceable_log_committed(committed_path);
+                    }
                 },
             )
             .await

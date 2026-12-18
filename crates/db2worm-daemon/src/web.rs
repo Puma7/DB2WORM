@@ -8874,11 +8874,18 @@ async fn promote_restore_task_handler(
             // Auto-disable task.enabled = false under config_write_lock when all databases in the
             // task have been promoted so scheduled standby syncs cannot resume against production (#113).
             if summary.failed_dbs.is_empty() && !summary.promoted_dbs.is_empty() {
-                let sb_state = StandbyStateStore::load(&snap.data_dir);
-                let task_entries = sb_state.entries_for_task(&task_id_bg);
-                let should_disable = target_db_bg.is_none()
-                    || (!task_entries.is_empty()
-                        && task_entries.iter().all(|e| e.promoted_at_utc.is_some()));
+                let should_disable = match StandbyStateStore::load_checked(&snap.data_dir) {
+                    Ok(sb_state) => {
+                        let task_entries = sb_state.entries_for_task(&task_id_bg);
+                        target_db_bg.is_none()
+                            || (!task_entries.is_empty()
+                                && task_entries.iter().all(|e| e.promoted_at_utc.is_some()))
+                    }
+                    Err(err) => {
+                        tracing::warn!(task_id = %task_id_bg, error = %err, "Failed loading standby_state.json for auto-disable check (#14)");
+                        target_db_bg.is_none()
+                    }
+                };
                 if should_disable {
                     let _cfg_guard = bg_state.config_write_lock.lock().await;
                     let mut fresh = bg_state.config_snapshot();

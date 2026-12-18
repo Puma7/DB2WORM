@@ -383,6 +383,21 @@ impl MsSqlClient {
         target_file_path: &str,
         opts: MsSqlBackupOptions,
     ) -> Result<BackupHeaderInfo, MsSqlError> {
+        self.backup_with_options_and_commit_hook(database_name, kind, target_file_path, opts, || {})
+            .await
+    }
+
+    /// Executes native SQL Server `BACKUP` and invokes `on_backup_committed` as soon as the `BACKUP`
+    /// statement itself finishes (or times out on a regular `LOG` backup where SQL Server may have
+    /// already marked the range reusable), strictly before `RESTORE VERIFYONLY` and header/filelist reads (#13).
+    pub async fn backup_with_options_and_commit_hook(
+        &mut self,
+        database_name: &str,
+        kind: BackupKind,
+        target_file_path: &str,
+        opts: MsSqlBackupOptions,
+        on_backup_committed: impl FnOnce(),
+    ) -> Result<BackupHeaderInfo, MsSqlError> {
         let quoted_db = quote_ident(database_name)?;
         let quoted_path = quote_literal(target_file_path)?;
 
@@ -433,9 +448,16 @@ impl MsSqlClient {
         })
         .await;
         match backup_res {
-            Ok(inner_res) => inner_res?,
+            Ok(inner_res) => {
+                inner_res?;
+                on_backup_committed();
+            }
             Err(_) => {
                 self.cancel_timed_out_query().await;
+                if kind == BackupKind::Log && !opts.copy_only {
+                    // SQL Server may have completed/truncated the log right before client timeout (#13).
+                    on_backup_committed();
+                }
                 return Err(MsSqlError::Timeout {
                     operation: format!("BACKUP {database_name}"),
                     timeout_secs: b_timeout_secs,

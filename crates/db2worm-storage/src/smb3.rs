@@ -27,6 +27,9 @@ use crate::error::StorageError;
 /// deadlock on Samba/NAS configurations granting fewer credits (#120).
 const SMB_IO_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_SMB_TIMEOUT_SECS: u64 = 30;
+/// MS-ERREF `STATUS_NO_SUCH_FILE` (0xC000000F) — returned by Windows/Samba when an initial
+/// `QUERY_DIRECTORY` wildcard scan (e.g. `*.part`) matches zero files in an existing directory (#15).
+const NTSTATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
 /// MS-ERREF `STATUS_CANNOT_DELETE` (0xC0000121) — frequently returned by WORM / immutable shares.
 const NTSTATUS_CANNOT_DELETE: u32 = 0xC000_0121;
 /// MS-ERREF `STATUS_MEDIA_WRITE_PROTECTED` (0xC00000A2) — returned by write-protected / WORM volumes.
@@ -185,12 +188,19 @@ impl Smb3StorageBackend {
 
         let mut entries = Vec::new();
         let query_res: Result<(), StorageError> = async {
-            let mut stream = Directory::query::<FileDirectoryInformation>(&dir, pattern)
-                .await
-                .map_err(|err| map_smb_error(&win_rel, err))?;
+            let mut stream = match Directory::query::<FileDirectoryInformation>(&dir, pattern).await
+            {
+                Ok(s) => s,
+                Err(err) if is_empty_dir_query_status(&err, false) => return Ok(()),
+                Err(err) => return Err(map_smb_error(&win_rel, err)),
+            };
 
             while let Some(item) = stream.next().await {
-                let info = item.map_err(|err| map_smb_error(&win_rel, err))?;
+                let info = match item {
+                    Ok(info) => info,
+                    Err(err) if is_empty_dir_query_status(&err, !entries.is_empty()) => break,
+                    Err(err) => return Err(map_smb_error(&win_rel, err)),
+                };
                 let name = info.file_name.to_string();
                 if name == "." || name == ".." {
                     continue;
@@ -821,6 +831,14 @@ fn extract_status(err: &smb::Error) -> Option<u32> {
     }
 }
 
+fn is_empty_dir_query_status(err: &smb::Error, saw_entries: bool) -> bool {
+    match extract_status(err) {
+        Some(code) if code == Status::NoMoreFiles as u32 => true,
+        Some(NTSTATUS_NO_SUCH_FILE) if !saw_entries => true,
+        _ => false,
+    }
+}
+
 fn is_not_found(err: &smb::Error) -> bool {
     matches!(
         extract_status(err),
@@ -975,5 +993,35 @@ mod smb3_tests {
             map_io_error("DB2WORM\\a.7z", std::io::Error::other("network reset")),
             StorageError::Io(_)
         ));
+    }
+
+    #[test]
+    fn empty_dir_query_status_handles_no_such_file_and_no_more_files() {
+        let no_such_unexpected = smb::Error::UnexpectedMessageStatus(NTSTATUS_NO_SUCH_FILE);
+        assert!(is_empty_dir_query_status(&no_such_unexpected, false));
+        assert!(!is_empty_dir_query_status(&no_such_unexpected, true));
+
+        let no_such_received = smb::Error::ReceivedErrorMessage(
+            NTSTATUS_NO_SUCH_FILE,
+            smb::ErrorResponse { error_data: vec![] },
+        );
+        assert!(is_empty_dir_query_status(&no_such_received, false));
+        assert!(!is_empty_dir_query_status(&no_such_received, true));
+
+        let no_more_unexpected = smb::Error::UnexpectedMessageStatus(Status::NoMoreFiles as u32);
+        assert!(is_empty_dir_query_status(&no_more_unexpected, false));
+        assert!(is_empty_dir_query_status(&no_more_unexpected, true));
+
+        let no_more_received = smb::Error::ReceivedErrorMessage(
+            Status::NoMoreFiles as u32,
+            smb::ErrorResponse { error_data: vec![] },
+        );
+        assert!(is_empty_dir_query_status(&no_more_received, false));
+        assert!(is_empty_dir_query_status(&no_more_received, true));
+
+        let denied = smb::Error::UnexpectedMessageStatus(Status::AccessDenied as u32);
+        assert!(!is_empty_dir_query_status(&denied, false));
+        let obj_not_found = smb::Error::UnexpectedMessageStatus(Status::ObjectNameNotFound as u32);
+        assert!(!is_empty_dir_query_status(&obj_not_found, false));
     }
 }

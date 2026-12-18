@@ -948,23 +948,31 @@ pub async fn run_daemon_server_with_ready(
                     // Evaluate autonomous Warm-Standby polling & nightly DBCC CHECKDB tasks (`[[restore_tasks]]`).
                     if cfg_snap.restore_tasks.iter().any(|t| t.enabled) {
                         let sb_data_dir = cfg_snap.data_dir.clone();
-                        let sb_state = tokio::task::spawn_blocking(move || {
-                            StandbyStateStore::load(&sb_data_dir)
+                        let sb_state_res = tokio::task::spawn_blocking(move || {
+                            StandbyStateStore::load_checked(&sb_data_dir)
                         })
                         .await
-                        .unwrap_or_default();
-                        for rt in cfg_snap.restore_tasks.iter().filter(|t| t.enabled) {
-                            if sched_state.coordinator.is_standby_task_active(&rt.id) {
-                                continue;
+                        .unwrap_or_else(|e| Err(format!("standby state load task failed: {e}")));
+                        match sb_state_res {
+                            Ok(sb_state) => {
+                                for rt in cfg_snap.restore_tasks.iter().filter(|t| t.enabled) {
+                                    if sched_state.coordinator.is_standby_task_active(&rt.id) {
+                                        continue;
+                                    }
+                                    let prev_disp =
+                                        sched_state.coordinator.last_standby_dispatched(&rt.id);
+                                    if standby_task_is_due(rt, &sb_state, prev_disp, now) {
+                                        info!(task_id = %rt.id, task_name = %rt.name, "Dispatching scheduled warm-standby sync / CHECKDB via JobCoordinator");
+                                        let _ = sched_state.coordinator.spawn_standby_task(
+                                            Arc::clone(&sched_state),
+                                            rt.id.clone(),
+                                            false,
+                                        );
+                                    }
+                                }
                             }
-                            let prev_disp = sched_state.coordinator.last_standby_dispatched(&rt.id);
-                            if standby_task_is_due(rt, &sb_state, prev_disp, now) {
-                                info!(task_id = %rt.id, task_name = %rt.name, "Dispatching scheduled warm-standby sync / CHECKDB via JobCoordinator");
-                                let _ = sched_state.coordinator.spawn_standby_task(
-                                    Arc::clone(&sched_state),
-                                    rt.id.clone(),
-                                    false,
-                                );
+                            Err(err) => {
+                                tracing::error!(error = %err, "standby_state.json unreadable/corrupt; failing closed and skipping scheduled standby dispatch (#14)");
                             }
                         }
                     }
