@@ -1372,6 +1372,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn list_recent_per_timeline_keeps_older_daily_db_alongside_noisy_log_db() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let old_daily = mk_manifest_at(
+            "daily_db",
+            BackupKind::Full,
+            now - Duration::days(30),
+            GIB,
+            false,
+        );
+        store
+            .record_backup("nas-a", "daily_db/FULL/old.7z", &old_daily)
+            .unwrap();
+        for i in 0..40 {
+            let log_m = mk_manifest_at(
+                "noisy_db",
+                BackupKind::Log,
+                now - Duration::minutes(i),
+                1024,
+                false,
+            );
+            store
+                .record_backup("nas-a", &format!("noisy_db/LOG/l_{i}.7z"), &log_m)
+                .unwrap();
+        }
+        let other_target = mk_manifest_at("other_db", BackupKind::Full, now, GIB, false);
+        store
+            .record_backup("nas-b", "other_db/FULL/o.7z", &other_target)
+            .unwrap();
+
+        let scoped = store.list_recent_per_timeline(Some("nas-a"), 5).unwrap();
+        assert_eq!(
+            scoped.len(),
+            6,
+            "5 newest logs + 1 older daily FULL must both appear (#28)"
+        );
+        assert!(
+            scoped
+                .iter()
+                .any(|r| r.manifest.database_name == "daily_db")
+        );
+        assert!(
+            !scoped
+                .iter()
+                .any(|r| r.manifest.database_name == "other_db")
+        );
+
+        let s1 = store.active_catalog_stamp_with_worm().unwrap();
+        store
+            .update_worm_level(old_daily.backup_id, "nas-a", WormProtectionLevel::Verified)
+            .unwrap();
+        let s2 = store.active_catalog_stamp_with_worm().unwrap();
+        assert_ne!(
+            s1.3, s2.3,
+            "WORM level upgrade must invalidate summaries_cache stamp (#40)"
+        );
+    }
+
     trait TempHelper {
         fn path_join_sample(&self, name: &str) -> std::path::PathBuf;
     }

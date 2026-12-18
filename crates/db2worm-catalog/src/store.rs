@@ -406,6 +406,31 @@ impl CatalogStore {
 
     /// Fast covering-index stamp `(active_count, max_created_epoch, total_active_bytes)` for
     /// invalidating cached `database_summaries()` without touching `manifest_json` pages.
+    /// Includes a deterministic sum of `verified_worm_level` ranks so WORM probe upgrades
+    /// invalidate `summaries_cache` immediately (#40).
+    pub fn active_catalog_stamp_with_worm(&self) -> Result<(u64, i64, u64, u64), CatalogError> {
+        let (cnt, max_ep, bytes, worm_sum): (i64, i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(MAX(created_at_epoch), 0),
+                    COALESCE(SUM(archive_size_bytes), 0),
+                    COALESCE(SUM(CASE verified_worm_level
+                        WHEN '\"Verified\"' THEN 3
+                        WHEN '\"Configured\"' THEN 2
+                        WHEN '\"SnapshotProtected\"' THEN 1
+                        ELSE 0 END), 0)
+             FROM backups
+             WHERE lifecycle_state = 'active'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok((
+            cnt.max(0).cast_unsigned(),
+            max_ep,
+            bytes.max(0).cast_unsigned(),
+            worm_sum.max(0).cast_unsigned(),
+        ))
+    }
+
     pub fn active_catalog_stamp(&self) -> Result<(u64, i64, u64), CatalogError> {
         let (cnt, max_ep, bytes): (i64, i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(MAX(created_at_epoch), 0), COALESCE(SUM(archive_size_bytes), 0)
@@ -631,6 +656,59 @@ impl CatalogStore {
                  WHERE lifecycle_state = 'active'
                  ORDER BY created_at_epoch DESC
                  LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], parse_backup_row)?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns up to `per_kind_limit` newest active backups per `(target_id, database_name, backup_kind)`
+    /// using a SQLite window query so busy 10-minute LOG databases can never hide older daily-backed-up
+    /// databases from setup wizards (#28).
+    pub fn list_recent_per_timeline(
+        &self,
+        scope_target_id: Option<&str>,
+        per_kind_limit: usize,
+    ) -> Result<Vec<CatalogBackupRow>, CatalogError> {
+        let lim = i64::try_from(per_kind_limit.max(1)).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        if let Some(tid) = scope_target_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT target_id, rel_path, verified_worm_level, manifest_json
+                 FROM (
+                     SELECT target_id, rel_path, verified_worm_level, manifest_json, created_at_epoch,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY target_id, database_name, backup_kind
+                                ORDER BY created_at_epoch DESC
+                            ) AS rn
+                     FROM backups
+                     WHERE lifecycle_state = 'active'
+                       AND LOWER(target_id) = LOWER(?1)
+                 )
+                 WHERE rn <= ?2
+                 ORDER BY created_at_epoch DESC",
+            )?;
+            let rows = stmt.query_map(params![tid, lim], parse_backup_row)?;
+            for item in rows {
+                out.push(item?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT target_id, rel_path, verified_worm_level, manifest_json
+                 FROM (
+                     SELECT target_id, rel_path, verified_worm_level, manifest_json, created_at_epoch,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY target_id, database_name, backup_kind
+                                ORDER BY created_at_epoch DESC
+                            ) AS rn
+                     FROM backups
+                     WHERE lifecycle_state = 'active'
+                 )
+                 WHERE rn <= ?1
+                 ORDER BY created_at_epoch DESC",
             )?;
             let rows = stmt.query_map(params![lim], parse_backup_row)?;
             for item in rows {
