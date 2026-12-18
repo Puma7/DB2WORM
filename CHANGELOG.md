@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Repository & CI
+- **SHA-1 Git Repository Migration (`.github/workflows/{ci,integration,release}.yml`):** Migrated `Puma7/DB2WORM` from SHA-256 (archived at `Puma7/DB2WORM-archive-sha256`) to standard SHA-1 object format for full tooling and Codex review compatibility, and removed the obsolete `GIT_DEFAULT_HASH: sha256` override from GitHub Actions workflows.
+
 ### Edge & Browser Compatibility Fixes (`Origin: null`, Dark Mode & Vault UX)
 - **Same-Origin `Referrer-Policy` & Privacy-Mode `Origin: null` Handling (`web.rs`):** Switched Web UI `Referrer-Policy` from `no-referrer` to `same-origin` so Chromium/Edge/Safari/Firefox no longer redact same-origin `<form method="post">` submissions to `Origin: null`, and allowed `Origin: null` in `verify_same_origin_headers` **only** when the browser-protected forbidden header `Sec-Fetch-Site: same-origin` is explicitly present (while keeping missing/`none`/`cross-site` `Origin: null`, foreign origins, and 256-bit CSRF token checks strictly enforced).
 - **Reliable Dark Mode in Microsoft Edge (`web.rs`, `base.html`, `app.css`, `settings.html`):** Added content-hashed cache-busting (`/assets/app.css?v=<sha256-16>` with `immutable` caching for versioned URLs and `no-cache` for unversioned requests to prevent stale Edge disk caches), anchored `.js-pref-toggle` to server-rendered `current_path` (fixing HTTP 405 when toggling theme/language after a POST form submit), propagated `?lang=&theme=` across all HTML-rendering POST handlers and relative forms (surviving cookie-restricted profiles), added FOUC-free `localStorage` fallback + cross-tab `storage` sync and `:root:has(> head > meta[name="color-scheme"][content="dark"])` + `html` viewport canvas styling, and bound Enter inside vault password inputs to trigger **Save to Vault** directly.
