@@ -114,12 +114,20 @@ where
     }
     .to_string();
 
-    let bind_policy_error =
+    let mut bind_policy_error =
         validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile).err();
     let admin_auth_source = match resolve_admin_token_with(&cfg.data_dir, env_lookup) {
-        Some((_, SecretSource::Env)) => "env",
-        Some((_, SecretSource::Vault)) => "vault",
-        _ => "none",
+        Ok(Some((_, SecretSource::Env))) => "env",
+        Ok(Some((_, SecretSource::Vault))) => "vault",
+        Ok(_) => "none",
+        Err(err) => {
+            if bind_policy_error.is_none() {
+                bind_policy_error = Some(format!(
+                    "Encrypted Secret Vault unreadable while checking admin auth: {err}"
+                ));
+            }
+            "vault_error"
+        }
     }
     .to_string();
 
@@ -157,7 +165,7 @@ where
         .collect();
 
     let candidate_actions: &[ScheduledAction] = match cfg.mode {
-        OperatingMode::Test => &[ScheduledAction::FullCopyOnly],
+        OperatingMode::Test => &[ScheduledAction::FullCopyOnly, ScheduledAction::RestoreTest],
         OperatingMode::Production => &[
             ScheduledAction::FullRegular,
             ScheduledAction::Diff,
@@ -619,6 +627,35 @@ mod tests {
         let blocked_txt = render_status_text(&bad_rep, Path::new("db2worm.toml"), Locale::En);
         assert!(blocked_txt.contains("[BLOCKED]"));
         assert!(blocked_txt.contains("no cataloged backups yet."));
+
+        // Test mode must include scheduled RestoreTest when it precedes the next COPY_ONLY FULL!
+        // 2026-03-29 is Sunday; default restore_test_weekday = Sun at 03:00 UTC, full at 01:05 UTC.
+        let sun_02 = Utc.with_ymd_and_hms(2026, 3, 29, 2, 0, 0).unwrap();
+        let mut test_mode_cfg = DaemonConfig {
+            data_dir: dir.path().join("test_mode_data"),
+            mode: OperatingMode::Test,
+            ..Default::default()
+        };
+        test_mode_cfg.schedule.restore_test_weekday = 7;
+        test_mode_cfg.schedule.restore_test_hour_utc = 3;
+        test_mode_cfg.schedule.full_hour_utc = 1;
+        test_mode_cfg.schedule.full_minute_utc = 5;
+        let tm_rep =
+            collect_daemon_status_with_env(&test_mode_cfg, sun_02, Locale::En, |_| None).unwrap();
+        assert_eq!(tm_rep.next_runs.len(), 1);
+        assert!(
+            tm_rep.next_runs[0].label.contains("RestoreTest"),
+            "Test-mode status must surface upcoming RestoreTest before next FULL: {:?}",
+            tm_rep.next_runs
+        );
+
+        // Corrupt vault surfaces vault_error + blocked bind policy in status output.
+        std::fs::create_dir_all(&test_mode_cfg.data_dir).unwrap();
+        std::fs::write(test_mode_cfg.data_dir.join("secrets.enc.json"), "{corrupt").unwrap();
+        let corrupt_rep =
+            collect_daemon_status_with_env(&test_mode_cfg, sun_02, Locale::En, |_| None).unwrap();
+        assert_eq!(corrupt_rep.admin_auth_source, "vault_error");
+        assert!(!corrupt_rep.bind_policy_ok);
 
         // Exercise Tailscale bind + SMB/unconfigured storage + byte formatting tiers.
         assert_eq!(fmt_bytes(512), "512 B");

@@ -117,7 +117,7 @@ impl SecretVault {
     /// Loads and decrypts `<data_dir>/secrets.enc.json`, returning an empty vault when absent.
     pub fn load(data_dir: &Path) -> Result<Self, VaultError> {
         let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        if !vault_file_path(data_dir).exists() {
+        if !vault_file_path(data_dir).try_exists()? {
             return Ok(Self::default());
         }
         let _file_lock = acquire_vault_file_lock(data_dir)?;
@@ -126,7 +126,7 @@ impl SecretVault {
 
     fn load_unlocked(data_dir: &Path) -> Result<Self, VaultError> {
         let vault_path = vault_file_path(data_dir);
-        if !vault_path.exists() {
+        if !vault_path.try_exists()? {
             return Ok(Self::default());
         }
         let raw_envelope = std::fs::read_to_string(&vault_path)?;
@@ -446,33 +446,44 @@ pub fn clear_admin_token_in_vault(data_dir: &Path) -> Result<bool, VaultError> {
 }
 
 /// Resolves the Web UI admin login token with priority: `DB2WORM_ADMIN_TOKEN` env var > encrypted Vault.
-#[must_use]
-pub fn resolve_admin_token(data_dir: &Path) -> Option<(SecretString, SecretSource)> {
+///
+/// Propagates `VaultError` when `secrets.enc.json` exists (or cannot be inspected) but fails to load
+/// or decrypt, so a corrupt vault or missing master key never silently disables authentication.
+pub fn resolve_admin_token(
+    data_dir: &Path,
+) -> Result<Option<(SecretString, SecretSource)>, VaultError> {
     resolve_admin_token_with(data_dir, |k| std::env::var(k).ok())
 }
 
 /// Testable variant of `resolve_admin_token` accepting a custom env lookup.
-#[must_use]
 pub fn resolve_admin_token_with<F>(
     data_dir: &Path,
     env_lookup: F,
-) -> Option<(SecretString, SecretSource)>
+) -> Result<Option<(SecretString, SecretSource)>, VaultError>
 where
     F: Fn(&str) -> Option<String>,
 {
     if let Some(raw) = env_lookup(ADMIN_TOKEN_VAULT_KEY) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return Some((SecretString::new(trimmed.to_string()), SecretSource::Env));
+            return Ok(Some((
+                SecretString::new(trimmed.to_string()),
+                SecretSource::Env,
+            )));
         }
     }
-    let vault = SecretVault::load(data_dir).ok()?;
-    let val = vault.entries.get(ADMIN_TOKEN_VAULT_KEY)?;
+    let vault = SecretVault::load(data_dir)?;
+    let Some(val) = vault.entries.get(ADMIN_TOKEN_VAULT_KEY) else {
+        return Ok(None);
+    };
     let trimmed = val.trim();
     if trimmed.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some((SecretString::new(trimmed.to_string()), SecretSource::Vault))
+        Ok(Some((
+            SecretString::new(trimmed.to_string()),
+            SecretSource::Vault,
+        )))
     }
 }
 
@@ -1068,19 +1079,27 @@ mod tests {
             !list_vault_keys(admin_dir).contains(&ADMIN_TOKEN_VAULT_KEY.to_string()),
             "admin token must not be listed as a Web UI editable secret"
         );
-        let (tok_vault, src_vault) =
-            resolve_admin_token_with(admin_dir, |_| None).expect("vault admin token");
+        let (tok_vault, src_vault) = resolve_admin_token_with(admin_dir, |_| None)
+            .expect("vault load")
+            .expect("vault admin token");
         assert_eq!(src_vault, SecretSource::Vault);
         assert_eq!(tok_vault.expose(), generated);
         let (tok_env, src_env) = resolve_admin_token_with(admin_dir, |k| {
             (k == ADMIN_TOKEN_VAULT_KEY).then(|| "env-override-token-123456".to_string())
         })
+        .expect("env load")
         .expect("env admin token");
         assert_eq!(src_env, SecretSource::Env);
         assert_eq!(tok_env.expose(), "env-override-token-123456");
         assert!(clear_admin_token_in_vault(admin_dir).expect("clear admin token"));
         assert!(!clear_admin_token_in_vault(admin_dir).expect("clear absent admin token"));
-        assert!(resolve_admin_token_with(admin_dir, |_| None).is_none());
+        assert!(
+            resolve_admin_token_with(admin_dir, |_| None)
+                .expect("empty vault")
+                .is_none()
+        );
+        // Corrupt vault MUST propagate Err rather than silently disabling admin authentication.
+        assert!(resolve_admin_token_with(data_dir, |_| None).is_err());
 
         // Oversized secret values (>8 KiB) are rejected to keep the encrypted vault bounded.
         let huge_val = "a".repeat(9 * 1024);

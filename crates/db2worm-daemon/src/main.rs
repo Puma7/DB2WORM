@@ -307,7 +307,7 @@ fn run_auth_set_from_reader<R: std::io::BufRead>(
 fn run_auth_status_cmd(cfg_path: PathBuf, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = DaemonConfig::load(&cfg_path)?;
     anchor_relative_data_dir(&mut cfg, &cfg_path);
-    let source = match resolve_admin_token(&cfg.data_dir) {
+    let source = match resolve_admin_token(&cfg.data_dir)? {
         Some((_, SecretSource::Env)) => "env",
         Some((_, SecretSource::Vault)) => "vault",
         _ => "none",
@@ -352,7 +352,7 @@ fn run_auth_clear_cmd(cfg_path: PathBuf) -> Result<(), Box<dyn std::error::Error
     }
     if matches!(
         resolve_admin_token(&cfg.data_dir),
-        Some((_, SecretSource::Env))
+        Ok(Some((_, SecretSource::Env)))
     ) {
         println!("Note: DB2WORM_ADMIN_TOKEN environment variable is still set and remains active.");
     }
@@ -4899,12 +4899,12 @@ mod tests {
 
         // Generate + store in Vault.
         run_auth_set_from_reader(cfg_path.clone(), true, false, &mut empty).unwrap();
-        assert!(resolve_admin_token(&cfg.data_dir).is_some());
+        assert!(resolve_admin_token(&cfg.data_dir).unwrap().is_some());
 
         // Overwrite via stdin.
         let mut custom = std::io::Cursor::new(b"LinuxRemoteAdminToken!2026\n" as &[u8]);
         run_auth_set_from_reader(cfg_path.clone(), false, true, &mut custom).unwrap();
-        let (tok, src) = resolve_admin_token(&cfg.data_dir).unwrap();
+        let (tok, src) = resolve_admin_token(&cfg.data_dir).unwrap().unwrap();
         assert_eq!(src, SecretSource::Vault);
         assert_eq!(tok.expose(), "LinuxRemoteAdminToken!2026");
 
@@ -4936,6 +4936,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(bind_err.contains("tailscale_strict"));
+
+        // 1b) Corrupt encrypted Vault MUST fail closed at daemon startup even on loopback (`127.0.0.1`).
+        let corrupt_dir = tempdir().unwrap();
+        let corrupt_cfg_path = corrupt_dir.path().join("db2worm.toml");
+        let mut corrupt_cfg =
+            DaemonConfig::for_config_path(&corrupt_cfg_path, Some(corrupt_dir.path().join("data")));
+        corrupt_cfg.bind_addr = "127.0.0.1:0".to_string();
+        corrupt_cfg.save(&corrupt_cfg_path).unwrap();
+        std::fs::create_dir_all(&corrupt_cfg.data_dir).unwrap();
+        std::fs::write(corrupt_cfg.data_dir.join("secrets.enc.json"), "{corrupt").unwrap();
+        if std::env::var_os("DB2WORM_ADMIN_TOKEN").is_none() {
+            let (_tx2, rx2) = watch::channel(false);
+            let vault_err =
+                db2worm_daemon::run_daemon_server(corrupt_cfg_path, OperationId::new(), rx2)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+            assert!(vault_err.contains("Secret Vault"));
+        }
 
         // 2) Daemon loads Vault-stored admin token on loopback (for `tailscale serve`) and enforces it.
         cfg.bind_addr = "127.0.0.1:0".to_string();

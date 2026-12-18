@@ -201,6 +201,32 @@ Alle Zeitpläne laufen in **UTC** (die Weboberfläche zeigt dir beim Tippen live
 - **Archiv-Verschlüsselung (`encrypt_archives = true` als Standard, optional abwählbar):** Verschlüsselt 7-Zip- (`-mhe=on`) und ZIP-Archive (`-mem=AES256`) mit deinem selbst gewählten Passwort (`DB2WORM_7Z_PASSWORD`, verschlüsselt im Tresor oder als Env-Variable — inkl. 32-Zeichen-Generator + Zwischenablage in den Einstellungen). Es gibt keinen separaten Recovery-Key: **Dein Archiv-Passwort selbst ist der Schlüssel** — sichere unbedingt eine Kopie außerhalb dieses Servers (z. B. Passwortmanager). Wer unverschlüsselte Archive wünscht, kann `encrypt_archives` einfach abwählen.
 - **Native Telegram-Push-Alarme:** Trage `[notify.telegram]` (`chat_id`) in den Einstellungen ein und hinterlege deinen BotFather-Token verschlüsselt im Tresor unter **`DB2WORM_TELEGRAM_BOT_TOKEN`** (niemals im Klartext in `db2worm.toml` oder Logs). Mit **Telegram testen** und **Webhooks testen** prüfst du die Zustellung direkt live — ergänzt durch Dead-Man's-Switch (`PING_URL`) und optionales SMTP.
 
+### Headless-Linux-Konsole & sicherer Fernzugriff auf die Web-UI
+
+Auf Headless-Linux-Servern (ohne lokalen Desktop-Browser) liefert die Konsole direkt eine Statusübersicht und ermöglicht gehärteten Fernzugriff über SSH oder Tailscale:
+
+```bash
+# Kompakte Terminal-Übersicht (ohne Runtime-Overhead; --lang de oder --json)
+db2wormd status --config /etc/db2worm/db2worm.toml --lang de
+
+# 1. Admin-Token nur per CLI im verschlüsselten Tresor setzen (mind. 16 Zeichen, nie als CLI-Argument)
+db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
+# Oder eigenes Token über stdin übergeben:
+printf '%s\n' "$TOKEN" | db2wormd auth set --config /etc/db2worm/db2worm.toml --stdin
+db2wormd auth status --config /etc/db2worm/db2worm.toml   # zeigt Quelle (env / vault / none)
+db2wormd auth clear  --config /etc/db2worm/db2worm.toml   # entfernt Tresor-Token
+
+# Dienst nach jeder Änderung neu starten, damit das neue Token aktiv wird:
+sudo systemctl restart db2wormd
+```
+
+- **Vorrang & Fail-Closed-Schutz:** Die Umgebungsvariable `DB2WORM_ADMIN_TOKEN` hat Vorrang vor dem verschlüsselten Tresor. Ist ein Admin-Token gesetzt, wird die Anmeldung **auch auf `127.0.0.1:8742`** erzwungen (ideal für `tailscale serve`). Ist ein vorhandener Tresor unlesbar oder beschädigt, verweigert `db2wormd` den Start, statt die Anmeldung stillschweigend abzuschalten. Die Web-UI (`/api/secrets/*`) kann `DB2WORM_ADMIN_TOKEN` niemals lesen, ändern oder löschen.
+- **Strikter Tailscale-Bind-Schutz:** Im Standardprofil `network_profile = "tailscale_strict"` lehnt `db2wormd` Wildcard- (`0.0.0.0`, `[::]`) und LAN-/öffentliche `bind_addr`-Adressen beim Start ab — erlaubt sind ausschließlich Loopback (`127.0.0.1` / `[::1]`) oder echte Tailscale-IPs (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
+- **Empfohlene Fernzugriffs-Wege:**
+  1. **SSH-Portweiterleitung (null offene Ports):** `ssh -L 8742:127.0.0.1:8742 user@db-server` → `http://127.0.0.1:8742` lokal öffnen.
+  2. **Tailscale Serve (automatisches Tailnet-HTTPS + Tresor-Login):** `bind_addr = "127.0.0.1:8742"` belassen, Admin-Token per `db2wormd auth set --generate` setzen + neu starten, dann `tailscale serve --bg 8742` ausführen (Session-Cookies erhalten über `X-Forwarded-Proto: https` automatisch `; Secure`).
+  3. **Direkte Tailscale-IP:** `bind_addr = "100.x.y.z:8742"` zusammen mit `db2wormd auth set` (ohne Admin-Token verweigert jeder Nicht-Loopback-Bind den Start).
+
 ### Aus dem Quellcode bauen & prüfen
 
 ```bash

@@ -800,9 +800,15 @@ pub async fn run_daemon_server_with_ready(
     validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile)?;
 
     // Resolve admin token from `DB2WORM_ADMIN_TOKEN` env var OR encrypted local Vault (`db2wormd auth set`).
+    // Fail closed if an existing vault cannot be decrypted/read so login protection is never silently bypassed.
     // Require an explicit admin token before exposing the Web UI on any non-loopback address (#47).
-    let admin_token =
-        secrets::resolve_admin_token(&cfg.data_dir).map(|(secret, _)| secret.expose().to_string());
+    let admin_token = secrets::resolve_admin_token(&cfg.data_dir)
+        .map_err(|err| {
+            format!(
+                "Failed to load encrypted Secret Vault while checking Web UI admin authentication ({err}). Fix or restore the vault before starting db2wormd."
+            )
+        })?
+        .map(|(secret, _)| secret.expose().to_string());
     if !is_loopback_bind(&cfg.bind_addr) && admin_token.is_none() {
         return Err(format!(
             "Refusing to bind Web UI on non-loopback address '{}' without DB2WORM_ADMIN_TOKEN set (set env DB2WORM_ADMIN_TOKEN or run `db2wormd auth set --config {} --generate`, #47).",
