@@ -47,6 +47,16 @@ HEALTH_ADDR="${BIND_ADDR/#0.0.0.0:/127.0.0.1:}"
 HEALTH_ADDR="${HEALTH_ADDR/#\[::\]:/127.0.0.1:}"
 HEALTH_URL="http://${HEALTH_ADDR}/health"
 
+# 0. Verify required health-check prerequisite before making any system changes (#43)
+if ! command -v curl >/dev/null 2>&1; then
+  if [[ "${FORCE_RESTART}" -eq 1 ]]; then
+    echo "WARNING: curl not installed and --force set; skipping active-backup drain and live /health checks." >&2
+  else
+    echo "ERROR: curl is required to drain active backups and verify live /health (install curl or pass --force)." >&2
+    exit 1
+  fi
+fi
+
 # 1. Ensure dedicated unprivileged service account exists (#23)
 if ! getent group "${SERVICE_GROUP}" >/dev/null 2>&1; then
   groupadd --system "${SERVICE_GROUP}"
@@ -90,11 +100,6 @@ if systemctl is-active --quiet db2worm.service 2>/dev/null; then
       sleep 5
       WAITED=$((WAITED + 5))
     done
-  elif [[ "${FORCE_RESTART}" -eq 1 ]]; then
-    echo "WARNING: curl not installed and --force set; skipping active-backup drain check." >&2
-  else
-    echo "ERROR: curl is required to drain active backups before upgrading db2worm.service (install curl or pass --force)." >&2
-    exit 1
   fi
 fi
 
