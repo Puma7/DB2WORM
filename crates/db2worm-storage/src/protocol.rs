@@ -1114,6 +1114,81 @@ mod protocol_tests {
         assert_eq!(parts[0].name, "aborted.7z.part");
         assert!(!parts[0].is_dir);
 
+        // Defense-in-depth inside `cleanup_leftover_parts` even if a custom `list_part_files`
+        // implementation returns directories or non-`.part` files (kills `|| -> &&` mutant).
+        struct LeakyPartListBackend {
+            deleted: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl StorageBackend for LeakyPartListBackend {
+            async fn ensure_dir(&self, _: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn list_dir(&self, _: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                Ok(Vec::new())
+            }
+            async fn list_part_files(&self, _: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                Ok(vec![
+                    RemoteEntry {
+                        name: "dir_trick.part".to_string(),
+                        is_dir: true,
+                        size_bytes: 0,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "healthy.7z".to_string(),
+                        is_dir: false,
+                        size_bytes: 1024,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "stale.7z.part".to_string(),
+                        is_dir: false,
+                        size_bytes: 512,
+                        modified_at_utc: None,
+                    },
+                ])
+            }
+            async fn write_file_from_local(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+            ) -> Result<u64, StorageError> {
+                Ok(0)
+            }
+            async fn write_bytes(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn read_bytes(&self, _: &str) -> Result<Vec<u8>, StorageError> {
+                Ok(Vec::new())
+            }
+            async fn file_size(&self, _: &str) -> Result<Option<u64>, StorageError> {
+                Ok(None)
+            }
+            async fn rename_no_replace(&self, _: &str, _: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn overwrite_existing(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.deleted.lock().unwrap().push(rel_path.to_string());
+                Ok(())
+            }
+        }
+        let leaky = LeakyPartListBackend {
+            deleted: std::sync::Mutex::new(Vec::new()),
+        };
+        let (cleaned, stuck, _) =
+            cleanup_leftover_parts(&leaky, "DB2WORM/db/LOG", Duration::from_secs(0), Utc::now())
+                .await
+                .unwrap();
+        assert_eq!((cleaned, stuck), (1, 0));
+        assert_eq!(
+            *leaky.deleted.lock().unwrap(),
+            vec!["DB2WORM/db/LOG/stale.7z.part".to_string()]
+        );
+
         // Also test LocalStorageBackend::list_part_files override directly.
         let dir = tempdir().unwrap();
         let backend = LocalStorageBackend::new(dir.path()).unwrap();
