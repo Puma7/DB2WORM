@@ -9424,7 +9424,7 @@ fn collect_wizard_catalog_dbs(
         return Vec::new();
     };
     let rows = cat
-        .list_recent_per_timeline(scope_target_id, 24)
+        .list_recent_per_timeline(scope_target_id, scope_subdir, 24)
         .unwrap_or_default();
     let mut grouped: std::collections::BTreeMap<
         (String, String),

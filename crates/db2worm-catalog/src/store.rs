@@ -666,55 +666,73 @@ impl CatalogStore {
         Ok(out)
     }
 
-    /// Returns up to `per_kind_limit` newest active backups per `(target_id, database_name, backup_kind)`
-    /// using a SQLite window query so busy 10-minute LOG databases can never hide older daily-backed-up
-    /// databases from setup wizards (#28).
+    /// Returns up to `per_kind_limit` newest active backups per
+    /// `(target_id, database_name, engine, source_id, backup_kind)` using a SQLite window query
+    /// scoped by `scope_target_id` and `scope_subdir` **before** applying `ROW_NUMBER()` so busy
+    /// 10-minute LOG databases or other subdirectories can never hide older daily backups (#28).
     pub fn list_recent_per_timeline(
         &self,
         scope_target_id: Option<&str>,
+        scope_subdir: Option<&str>,
         per_kind_limit: usize,
     ) -> Result<Vec<CatalogBackupRow>, CatalogError> {
         let lim = i64::try_from(per_kind_limit.max(1)).unwrap_or(i64::MAX);
-        let mut out = Vec::new();
+        let mut where_sql = String::from("lifecycle_state = 'active'");
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(tid) = scope_target_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut stmt = self.conn.prepare(
-                "SELECT target_id, rel_path, verified_worm_level, manifest_json
-                 FROM (
-                     SELECT target_id, rel_path, verified_worm_level, manifest_json, created_at_epoch,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY target_id, database_name, engine, COALESCE(json_extract(manifest_json, '$.source_id'), ''), backup_kind
-                                ORDER BY created_at_epoch DESC
-                            ) AS rn
-                     FROM backups
-                     WHERE lifecycle_state = 'active'
-                       AND LOWER(target_id) = LOWER(?1)
-                 )
-                 WHERE rn <= ?2
-                 ORDER BY created_at_epoch DESC",
-            )?;
-            let rows = stmt.query_map(params![tid, lim], parse_backup_row)?;
-            for item in rows {
-                out.push(item?);
+            bind_vals.push(rusqlite::types::Value::Text(tid.to_string()));
+            where_sql.push_str(&format!(
+                " AND LOWER(target_id) = LOWER(?{})",
+                bind_vals.len()
+            ));
+        }
+        if let Some(sub) = scope_subdir
+            .map(|s| {
+                s.split(['/', '\\'])
+                    .map(str::trim)
+                    .filter(|seg| !seg.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .filter(|s| !s.is_empty())
+        {
+            let mut escaped = String::with_capacity(sub.len());
+            for ch in sub.chars() {
+                if matches!(ch, '!' | '%' | '_') {
+                    escaped.push('!');
+                }
+                escaped.push(ch);
             }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT target_id, rel_path, verified_worm_level, manifest_json
-                 FROM (
-                     SELECT target_id, rel_path, verified_worm_level, manifest_json, created_at_epoch,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY target_id, database_name, engine, COALESCE(json_extract(manifest_json, '$.source_id'), ''), backup_kind
-                                ORDER BY created_at_epoch DESC
-                            ) AS rn
-                     FROM backups
-                     WHERE lifecycle_state = 'active'
-                 )
-                 WHERE rn <= ?1
-                 ORDER BY created_at_epoch DESC",
-            )?;
-            let rows = stmt.query_map(params![lim], parse_backup_row)?;
-            for item in rows {
-                out.push(item?);
-            }
+            bind_vals.push(rusqlite::types::Value::Text(format!("{escaped}/%")));
+            let like_idx = bind_vals.len();
+            bind_vals.push(rusqlite::types::Value::Text(sub));
+            let eq_idx = bind_vals.len();
+            where_sql.push_str(&format!(
+                " AND (LOWER(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) LIKE LOWER(?{like_idx}) ESCAPE '!' \
+                   OR LOWER(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) = LOWER(?{eq_idx}))"
+            ));
+        }
+        bind_vals.push(rusqlite::types::Value::Integer(lim));
+        let lim_idx = bind_vals.len();
+        let sql = format!(
+            "SELECT target_id, rel_path, verified_worm_level, manifest_json
+             FROM (
+                 SELECT target_id, rel_path, verified_worm_level, manifest_json, created_at_epoch,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY target_id, database_name, engine, COALESCE(json_extract(manifest_json, '$.source_id'), ''), backup_kind
+                            ORDER BY created_at_epoch DESC
+                        ) AS rn
+                 FROM backups
+                 WHERE {where_sql}
+             )
+             WHERE rn <= ?{lim_idx}
+             ORDER BY created_at_epoch DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), parse_backup_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
         }
         Ok(out)
     }

@@ -1429,12 +1429,57 @@ mod tests {
                 .unwrap();
         }
 
-        let scoped = store.list_recent_per_timeline(Some("nas-a"), 5).unwrap();
+        let scoped = store
+            .list_recent_per_timeline(Some("nas-a"), None, 5)
+            .unwrap();
         assert_eq!(
             scoped.len(),
             12,
             "5 noisy logs + 1 older daily FULL + 1 srv-a + 5 srv-b must all appear (#28)"
         );
+        // Subdirectory filter MUST apply before ROW_NUMBER() so newer FULLs under `current/`
+        // never consume the quota of an older FULL under `archive_old/` (escaping `_` literally).
+        let old_sub = mk_manifest_at(
+            "sub_db",
+            BackupKind::Full,
+            now - Duration::days(20),
+            GIB,
+            false,
+        );
+        store
+            .record_backup("nas-a", "archive_old/sub_db/FULL/old.7z", &old_sub)
+            .unwrap();
+        let lookalike_sub = mk_manifest_at(
+            "sub_db",
+            BackupKind::Full,
+            now - Duration::days(1),
+            GIB,
+            false,
+        );
+        store
+            .record_backup("nas-a", "archiveXold/sub_db/FULL/wrong.7z", &lookalike_sub)
+            .unwrap();
+        for i in 0..6 {
+            let newer_sub = mk_manifest_at(
+                "sub_db",
+                BackupKind::Full,
+                now - Duration::minutes(i),
+                GIB,
+                false,
+            );
+            store
+                .record_backup(
+                    "nas-a",
+                    &format!("current/sub_db/FULL/n_{i}.7z"),
+                    &newer_sub,
+                )
+                .unwrap();
+        }
+        let sub_only = store
+            .list_recent_per_timeline(Some("nas-a"), Some("archive_old"), 2)
+            .unwrap();
+        assert_eq!(sub_only.len(), 1);
+        assert_eq!(sub_only[0].rel_path, "archive_old/sub_db/FULL/old.7z");
         assert!(
             scoped
                 .iter()
