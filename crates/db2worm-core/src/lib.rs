@@ -17,7 +17,7 @@ pub use disk::{
     check_available_space, required_staging_bytes,
 };
 pub use error::CoreError;
-pub use hash::{HASH_BUFFER_SIZE_BYTES, sha256_file, verify_file_sha256};
+pub use hash::{HASH_BUFFER_SIZE_BYTES, sha256_file, sha256_file_with_cancel, verify_file_sha256};
 pub use i18n::{Locale, MessageKey, translate};
 pub use manifest::{
     BackupManifest, INTERNAL_STORAGE_DIRS, MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION,
@@ -347,6 +347,20 @@ mod tests {
                 .is_ok()
         );
         assert!(sha256_file(dir.path()).is_err());
+
+        let sample = dir.path().join("hash_cancel.bin");
+        std::fs::write(&sample, b"hello cancelable sha256").unwrap();
+        let (expected, expected_len) = sha256_file(&sample).unwrap();
+        let flag_false = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            sha256_file_with_cancel(&sample, Some(&flag_false)).unwrap(),
+            Some((expected, expected_len))
+        );
+        let flag_true = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            sha256_file_with_cancel(&sample, Some(&flag_true)).unwrap(),
+            None
+        );
     }
 
     #[test]

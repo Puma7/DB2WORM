@@ -1198,7 +1198,7 @@ mod tests {
                 "a.7z",
                 "<Error><Code>InternalError</Code><Message>retry</Message></Error>"
             ),
-            Err(StorageError::Smb(_))
+            Err(StorageError::S3(_))
         ));
         assert!(
             check_s3_xml_error(
@@ -1314,6 +1314,18 @@ mod tests {
         assert_eq!(versions.len(), 2);
         assert!(!versions[0].is_delete_marker && versions[0].version_id == "v1");
         assert!(versions[1].is_delete_marker && versions[1].version_id == "dm2");
+
+        // NextVersionIdMarker == "null" MUST be preserved verbatim for pagination (#31).
+        let null_marker_xml = r#"<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+            <IsTruncated>true</IsTruncated>
+            <NextKeyMarker>backups/a.7z</NextKeyMarker>
+            <NextVersionIdMarker>null</NextVersionIdMarker>
+            <Version><Key>backups/a.7z</Key><VersionId>v1</VersionId></Version>
+        </ListVersionsResult>"#;
+        let null_page =
+            s3::parse_list_object_versions_page_xml(null_marker_xml, "backups/a.7z").unwrap();
+        assert_eq!(null_page.next_key_marker.as_deref(), Some("backups/a.7z"));
+        assert_eq!(null_page.next_version_id_marker.as_deref(), Some("null"));
     }
 
     #[tokio::test]
@@ -1343,8 +1355,11 @@ mod tests {
             versions: BTreeMap<String, Vec<MockVersion>>,
             multiparts: BTreeMap<String, MockMultipart>,
             aborted_uploads: Vec<String>,
+            deleted_order: Vec<String>,
             next_id: usize,
             fail_part_number: Option<usize>,
+            fail_complete_invalid_part: bool,
+            complete_attempts: usize,
         }
 
         let state = Arc::new(Mutex::new(MockS3State::default()));
@@ -1449,25 +1464,35 @@ mod tests {
                         "POST" if query_param("uploadId").is_some() => {
                             let uid = query_param("uploadId").unwrap();
                             let mut guard = st.lock().unwrap();
-                            let mp = guard.multiparts.remove(&uid).unwrap();
-                            let mut combined = Vec::new();
-                            for part_bytes in mp.parts.values() {
-                                combined.extend_from_slice(part_bytes);
+                            guard.complete_attempts += 1;
+                            if guard.fail_complete_invalid_part {
+                                let xml = "<Error><Code>InvalidPart</Code><Message>bad part</Message></Error>";
+                                format!(
+                                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                                    xml.len()
+                                )
+                                .into_bytes()
+                            } else {
+                                let mp = guard.multiparts.remove(&uid).unwrap();
+                                let mut combined = Vec::new();
+                                for part_bytes in mp.parts.values() {
+                                    combined.extend_from_slice(part_bytes);
+                                }
+                                guard.next_id += 1;
+                                let vid = format!("v-{}", guard.next_id);
+                                guard.versions.entry(mp.key).or_default().push(MockVersion {
+                                    version_id: vid.clone(),
+                                    data: combined,
+                                    lock_mode: mp.lock_mode,
+                                    retain_until: mp.retain_until,
+                                });
+                                let xml = "<CompleteMultipartUploadResult><ETag>\"mp\"</ETag></CompleteMultipartUploadResult>";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nx-amz-version-id: {vid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                                    xml.len()
+                                )
+                                .into_bytes()
                             }
-                            guard.next_id += 1;
-                            let vid = format!("v-{}", guard.next_id);
-                            guard.versions.entry(mp.key).or_default().push(MockVersion {
-                                version_id: vid.clone(),
-                                data: combined,
-                                lock_mode: mp.lock_mode,
-                                retain_until: mp.retain_until,
-                            });
-                            let xml = "<CompleteMultipartUploadResult><ETag>\"mp\"</ETag></CompleteMultipartUploadResult>";
-                            format!(
-                                "HTTP/1.1 200 OK\r\nx-amz-version-id: {vid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
-                                xml.len()
-                            )
-                            .into_bytes()
                         }
                         "PUT" if query_param("uploadId").is_some() => {
                             let uid = query_param("uploadId").unwrap();
@@ -1547,7 +1572,8 @@ mod tests {
                             let mut xml = String::from("<ListVersionsResult>");
                             for (k, list) in &guard.versions {
                                 if k.starts_with(&prefix) {
-                                    for v in list {
+                                    // Match real S3 `ListObjectVersions` ordering (newest-first) (#31).
+                                    for v in list.iter().rev() {
                                         xml.push_str(&format!(
                                             "<Version><Key>{k}</Key><VersionId>{}</VersionId></Version>",
                                             v.version_id
@@ -1622,6 +1648,7 @@ mod tests {
                         _ => {
                             let target_vid = query_param("versionId").unwrap();
                             let mut guard = st.lock().unwrap();
+                            guard.deleted_order.push(target_vid.clone());
                             let list = guard.versions.get_mut(&key).unwrap();
                             let pos = list
                                 .iter()
@@ -1741,6 +1768,21 @@ mod tests {
             .unwrap();
         assert_eq!(gov_lock.mode, Some(S3ObjectLockMode::Governance));
         assert_eq!(gov_lock.level, WormProtectionLevel::Configured);
+        // Probing / overwriting GOVERNANCE MUST refuse with AccessDenied and NOT create v2 (#31).
+        assert!(matches!(
+            gov_backend
+                .overwrite_existing("DB2WORM/gov.txt", b"tampered")
+                .await,
+            Err(StorageError::AccessDenied { .. })
+        ));
+        assert_eq!(
+            gov_backend
+                .list_object_versions("DB2WORM/gov.txt")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Unlocked object with multiple versions: `delete_all_versions` truly reclaims all versions (#28)!
         let unlocked_backend = S3ObjectLockBackend::new(S3Config {
@@ -1771,6 +1813,7 @@ mod tests {
             .overwrite_existing("DB2WORM/reclaim.bin", b"v2")
             .await
             .unwrap();
+        state.lock().unwrap().deleted_order.clear();
         assert_eq!(
             unlocked_backend
                 .delete_all_versions("DB2WORM/reclaim.bin")
@@ -1778,6 +1821,36 @@ mod tests {
                 .unwrap(),
             2
         );
+        // Must delete oldest-first (`ListObjectVersions` returns newest-first, #31).
+        let del_order = state.lock().unwrap().deleted_order.clone();
+        assert_eq!(del_order.len(), 2);
+        let v0_num: usize = del_order[0].strip_prefix("v-").unwrap().parse().unwrap();
+        let v1_num: usize = del_order[1].strip_prefix("v-").unwrap().parse().unwrap();
+        assert!(
+            v0_num < v1_num,
+            "expected oldest-first deletion order, got {del_order:?}"
+        );
+
+        // CompleteMultipartUpload 400 InvalidPart MUST surface XML error without fallback retry (#31).
+        let mp_tmp = tempfile::tempdir().unwrap();
+        let mp_src = mp_tmp.path().join("bad-complete.bin");
+        std::fs::write(&mp_src, vec![b'x'; 2048]).unwrap();
+        {
+            let mut g = state.lock().unwrap();
+            g.fail_complete_invalid_part = true;
+            g.complete_attempts = 0;
+        }
+        let inv_err = unlocked_backend
+            .write_file_from_local(&mp_src, "DB2WORM/bad-complete.bin")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(inv_err, StorageError::S3(ref m) if m.contains("InvalidPart")),
+            "unexpected error: {inv_err:?}"
+        );
+        assert_eq!(state.lock().unwrap().complete_attempts, 1);
+        assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
+        state.lock().unwrap().fail_complete_invalid_part = false;
         assert!(
             unlocked_backend
                 .list_object_versions("DB2WORM/reclaim.bin")
@@ -1798,7 +1871,7 @@ mod tests {
                 .await,
             Err(StorageError::RemoteChecksumMismatch { .. })
         ));
-        assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
+        assert_eq!(state.lock().unwrap().aborted_uploads.len(), 2);
         assert_eq!(
             backend
                 .file_size("DB2WORM/eazybusiness/FULL/bad_sha.7z")
@@ -1813,7 +1886,7 @@ mod tests {
             .write_file_from_local(&archive, "DB2WORM/eazybusiness/FULL/aborted_mp.7z")
             .await;
         assert!(fail_err.is_err());
-        assert_eq!(state.lock().unwrap().aborted_uploads.len(), 2);
+        assert_eq!(state.lock().unwrap().aborted_uploads.len(), 3);
         state.lock().unwrap().fail_part_number = None;
 
         // `read_bytes_capped` enforces cap on S3 GET (#120)

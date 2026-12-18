@@ -48,6 +48,9 @@ pub enum StorageError {
     #[error("SMB3 protocol error: {0}")]
     Smb(String),
 
+    #[error("S3 protocol error: {0}")]
+    S3(String),
+
     #[error("Core error: {0}")]
     Core(#[from] db2worm_core::CoreError),
 

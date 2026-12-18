@@ -13,7 +13,8 @@ use smb::connection::EncryptionMode;
 use smb::{
     Client, ClientConfig, ConnectionConfig, CreateDisposition, CreateOptions, Dialect,
     DirAccessMask, Directory, FileAccessMask, FileAttributes, FileCreateArgs,
-    FileDirectoryInformation, FileRenameInformation, GetLen, Resource, Status, UncPath,
+    FileDirectoryInformation, FileRenameInformation, GetLen, Resource, ShareAccessFlags, Status,
+    UncPath,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
@@ -744,7 +745,8 @@ impl StorageBackend for Smb3StorageBackend {
 }
 
 /// Minimal write-only `CreateDisposition::Create` args (avoiding `GENERIC_ALL`, which strict
-/// WORM/append-only SMB shares can reject, #120).
+/// WORM/append-only SMB shares can reject, #120) and denying concurrent `SHARE_WRITE`/`SHARE_DELETE`
+/// so another host cannot corrupt or delete an active `.part` upload (#32).
 fn make_create_new_write_only() -> FileCreateArgs {
     FileCreateArgs::default()
         .with_disposition(CreateDisposition::Create)
@@ -756,6 +758,7 @@ fn make_create_new_write_only() -> FileCreateArgs {
                 .with_file_write_attributes(true)
                 .with_synchronize(true),
         )
+        .with_share_access(ShareAccessFlags::new().with_read(true))
 }
 
 async fn write_all_and_close(
@@ -941,14 +944,22 @@ fn map_io_error(path: &str, err: std::io::Error) -> StorageError {
     }
     if lower.contains("objectnamecollision")
         || lower.contains("object_name_collision")
+        || lower.contains("object name collision")
         || lower.contains("0xc0000035")
+        || lower.contains("c0000035")
     {
         return StorageError::AlreadyExists(path.to_string());
     }
     if lower.contains("objectnamenotfound")
+        || lower.contains("object_name_not_found")
+        || lower.contains("object name not found")
         || lower.contains("objectpathnotfound")
+        || lower.contains("object_path_not_found")
+        || lower.contains("object path not found")
         || lower.contains("0xc0000034")
+        || lower.contains("c0000034")
         || lower.contains("0xc000003a")
+        || lower.contains("c000003a")
     {
         return StorageError::NotFound(path.to_string());
     }
@@ -986,9 +997,34 @@ mod smb3_tests {
             StorageError::AlreadyExists(_)
         ));
         assert!(matches!(
+            map_io_error(
+                "DB2WORM\\a.7z",
+                std::io::Error::other("Object Name Collision")
+            ),
+            StorageError::AlreadyExists(_)
+        ));
+        assert!(matches!(
             map_io_error("DB2WORM\\a.7z", std::io::Error::other("0xC0000034")),
             StorageError::NotFound(_)
         ));
+        assert!(matches!(
+            map_io_error(
+                "DB2WORM\\a.7z",
+                std::io::Error::other("Object Name Not Found")
+            ),
+            StorageError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_io_error(
+                "DB2WORM\\a.7z",
+                std::io::Error::other("Object Path Not Found")
+            ),
+            StorageError::NotFound(_)
+        ));
+        let create_args = make_create_new_write_only();
+        assert!(create_args.share_access().read());
+        assert!(!create_args.share_access().write());
+        assert!(!create_args.share_access().delete());
         assert!(matches!(
             map_io_error("DB2WORM\\a.7z", std::io::Error::other("network reset")),
             StorageError::Io(_)

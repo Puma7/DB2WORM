@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{DateTime, Duration, Timelike, Utc};
 use db2worm_core::{
     BackupKind, BackupManifest, DatabaseEngine, MANIFEST_FILE_SUFFIX, OperationId,
-    PART_FILE_SUFFIX, is_internal_storage_dir, sha256_file,
+    PART_FILE_SUFFIX, is_internal_storage_dir, sha256_file_with_cancel,
 };
 use db2worm_db_mssql::{BackupHeaderInfo, resolve_restore_chain};
 use db2worm_notify::{
@@ -153,6 +153,7 @@ pub struct PlannedWatchAudit {
 struct AuditedBucket {
     display_name: String,
     database_name: String,
+    engine: DatabaseEngine,
     source_id: Option<String>,
     manifests: Vec<BackupManifest>,
 }
@@ -367,6 +368,9 @@ pub fn run_nas_audit_planned_with_cancel(
 
     for path in &files {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if cache_dirty && let Ok(json) = serde_json::to_string(&cache) {
+                let _ = write_file_atomic(&cache_path, &json);
+            }
             return Err(WatchError::Cancelled);
         }
         // Gracefully skip files removed concurrently during atomic `.part` -> final renames (#51).
@@ -426,10 +430,17 @@ pub fn run_nas_audit_planned_with_cancel(
             continue;
         }
 
-        let raw_json = match std::fs::read_to_string(path) {
-            Ok(s) => s,
+        let raw_bytes = match std::fs::read(path) {
+            Ok(b) => b,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(WatchError::Io(err)),
+        };
+        let raw_json = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                problems.push(format!("Invalid UTF-8 manifest '{rel_key}': {err}"));
+                continue;
+            }
         };
         let manifest = match BackupManifest::from_json(&raw_json) {
             Ok(m) => m,
@@ -438,6 +449,13 @@ pub fn run_nas_audit_planned_with_cancel(
                 continue;
             }
         };
+        if manifest.manifest_file_name() != name {
+            problems.push(format!(
+                "Manifest filename mismatch for '{rel_key}': expected '{}'",
+                manifest.manifest_file_name()
+            ));
+            continue;
+        }
 
         let archive_path = path
             .parent()
@@ -455,17 +473,8 @@ pub fn run_nas_audit_planned_with_cancel(
                 if cache.entries.remove(&rel_key).is_some() {
                     cache_dirty = true;
                 }
-                let (bucket_key, display_name) = manifest_bucket_key(&manifest);
-                by_db
-                    .entry(bucket_key)
-                    .or_insert_with(|| AuditedBucket {
-                        display_name,
-                        database_name: manifest.database_name.clone(),
-                        source_id: manifest.source_id.clone(),
-                        manifests: Vec::new(),
-                    })
-                    .manifests
-                    .push(manifest);
+                // Exclude missing-archive manifests from `by_db` so they never mask stale intact
+                // FULL backups or broken LSN chains during bucket evaluation (#33).
                 continue;
             }
         };
@@ -516,10 +525,16 @@ pub fn run_nas_audit_planned_with_cancel(
         if is_immutable {
             worm_immutable_archives += 1;
         }
+        // On Linux/Unix, POSIX `chmod 444` (`readonly()`) does NOT prove WORM immutability because
+        // an attacker/owner can `chmod +w` or unlink; require the kernel `chattr +i` flag (#21).
+        let is_worm_locked = if cfg!(unix) {
+            is_immutable
+        } else {
+            is_immutable || is_readonly
+        };
         if cfg.require_worm_locked
             && now_utc - manifest.created_at_utc > Duration::minutes(cfg.worm_lock_grace_minutes)
-            && !is_immutable
-            && !is_readonly
+            && !is_worm_locked
         {
             problems.push(format!(
                 "Archive '{}' is NOT WORM-locked after {} min grace period",
@@ -545,8 +560,8 @@ pub fn run_nas_audit_planned_with_cancel(
             }
             sha
         } else {
-            match sha256_file(&archive_path) {
-                Ok((sha, _)) => {
+            match sha256_file_with_cancel(&archive_path, cancel) {
+                Ok(Some((sha, _))) => {
                     manifests_verified_now += 1;
                     cache.entries.insert(
                         rel_key.clone(),
@@ -563,6 +578,12 @@ pub fn run_nas_audit_planned_with_cancel(
                     );
                     cache_dirty = true;
                     sha
+                }
+                Ok(None) => {
+                    if cache_dirty && let Ok(json) = serde_json::to_string(&cache) {
+                        let _ = write_file_atomic(&cache_path, &json);
+                    }
+                    return Err(WatchError::Cancelled);
                 }
                 Err(err) => {
                     problems.push(format!(
@@ -593,11 +614,13 @@ pub fn run_nas_audit_planned_with_cancel(
         }
 
         let (bucket_key, display_name) = manifest_bucket_key(&manifest);
+        let engine = manifest.engine;
         by_db
             .entry(bucket_key)
             .or_insert_with(|| AuditedBucket {
                 display_name,
                 database_name: manifest.database_name.clone(),
+                engine,
                 source_id: manifest.source_id.clone(),
                 manifests: Vec::new(),
             })
@@ -654,10 +677,11 @@ pub fn run_nas_audit_planned_with_cancel(
                 let matched: Vec<&AuditedBucket> = by_db
                     .values()
                     .filter(|b| {
-                        b.database_name.eq_ignore_ascii_case(&exp.name)
+                        (b.database_name.eq_ignore_ascii_case(&exp.name)
                             || b.source_id
                                 .as_deref()
-                                .is_some_and(|sid| sid.eq_ignore_ascii_case(&exp.name))
+                                .is_some_and(|sid| sid.eq_ignore_ascii_case(&exp.name)))
+                            && exp.engine_override.is_none_or(|eng| b.engine == eng)
                     })
                     .collect();
                 if matched.is_empty() {
@@ -877,6 +901,21 @@ pub fn write_file_atomic(path: &Path, contents: &str) -> Result<(), std::io::Err
         Some(p) => p.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
+    struct TmpCleanupGuard<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TmpCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut guard = TmpCleanupGuard {
+        path: &tmp,
+        armed: true,
+    };
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
@@ -884,6 +923,7 @@ pub fn write_file_atomic(path: &Path, contents: &str) -> Result<(), std::io::Err
         f.sync_all()?;
     }
     db2worm_core::atomic_replace_file(&tmp, path)?;
+    guard.armed = false;
     Ok(())
 }
 
