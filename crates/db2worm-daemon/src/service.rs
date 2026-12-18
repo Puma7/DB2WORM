@@ -87,7 +87,15 @@ fn rotate_service_log_locked(
     let mut old_name = log_path.as_os_str().to_os_string();
     old_name.push(".old");
     let old_path = PathBuf::from(old_name);
-    let _ = db2worm_core::atomic_replace_file(log_path, &old_path);
+    // Never call `atomic_replace_file` here: its error path deletes the source file, which would
+    // destroy the live 5 MiB service log whenever `.old` is locked (#38).
+    if std::fs::rename(log_path, &old_path).is_err() {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(log_path, &old_path);
+        }
+    }
 }
 
 fn write_service_log_bytes(config_path: &Path, bytes: &[u8]) {
@@ -96,17 +104,22 @@ fn write_service_log_bytes(config_path: &Path, bytes: &[u8]) {
     }
     let mut state = SERVICE_LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
     let primary = service_log_path_for_config(config_path);
+    let fallback = std::env::temp_dir().join("db2worm-service.log");
 
-    let need_rotate = state
-        .as_ref()
-        .is_none_or(|(p, _, len)| p != &primary || *len >= MAX_SERVICE_LOG_BYTES);
+    let need_rotate = state.as_ref().is_none_or(|(p, _, len)| {
+        (p != &primary && p != &fallback) || *len >= MAX_SERVICE_LOG_BYTES
+    });
     if need_rotate {
-        rotate_service_log_locked(&mut state, &primary, MAX_SERVICE_LOG_BYTES);
+        let target = state
+            .as_ref()
+            .map_or_else(|| primary.clone(), |(p, _, _)| p.clone());
+        rotate_service_log_locked(&mut state, &target, MAX_SERVICE_LOG_BYTES);
     }
 
-    // Reuse cached file handle when it points to the active primary log (avoiding 2 stat syscalls per write).
+    // Reuse cached handle for either primary or active fallback log so fallback writes avoid
+    // reopening and rotating on every line (#38).
     let need_reopen = match state.as_ref() {
-        Some((cached_path, _, _)) => cached_path != &primary,
+        Some((cached_path, _, _)) => cached_path != &primary && cached_path != &fallback,
         None => true,
     };
     if need_reopen {
@@ -122,7 +135,6 @@ fn write_service_log_bytes(config_path: &Path, bytes: &[u8]) {
             let initial_len = f.metadata().map_or(0, |m| m.len());
             *state = Some((primary, f, initial_len));
         } else {
-            let fallback = std::env::temp_dir().join("db2worm-service.log");
             rotate_service_log_locked(&mut state, &fallback, MAX_SERVICE_LOG_BYTES);
             if let Ok(f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -328,7 +340,7 @@ mod windows_scm {
         let stop_status_handle: std::sync::Arc<
             std::sync::Mutex<Option<service_control_handler::ServiceStatusHandle>>,
         > = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let stopped_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_flag = std::sync::Arc::new(std::sync::Mutex::new(false));
         let stop_handle_cb = std::sync::Arc::clone(&stop_status_handle);
         let stopped_cb = std::sync::Arc::clone(&stopped_flag);
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
@@ -357,11 +369,12 @@ mod windows_scm {
                             .name("scm-stop-checkpoint".to_string())
                             .spawn(move || {
                                 let mut checkpoint = 2u32;
-                                while !hb_stopped.load(std::sync::atomic::Ordering::SeqCst)
-                                    && checkpoint <= 10
-                                {
+                                while checkpoint <= 10 {
                                     std::thread::sleep(Duration::from_secs(5));
-                                    if hb_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                                    // Serialize StopPending against final Stopped transition (#38).
+                                    let guard =
+                                        hb_stopped.lock().unwrap_or_else(|p| p.into_inner());
+                                    if *guard {
                                         break;
                                     }
                                     let _ = handle.set_service_status(ServiceStatus {
@@ -373,6 +386,7 @@ mod windows_scm {
                                         wait_hint: Duration::from_secs(15),
                                         process_id: None,
                                     });
+                                    drop(guard);
                                     checkpoint += 1;
                                 }
                             });
@@ -437,8 +451,6 @@ mod windows_scm {
             Err(err) => Err(Box::new(err)),
         };
 
-        stopped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-
         let exit_code = match &run_result {
             Ok(()) => {
                 append_service_log(
@@ -462,6 +474,10 @@ mod windows_scm {
             }
         };
 
+        // Hold `stopped_flag` while sending `Stopped` so `scm-stop-checkpoint` can never emit
+        // `StopPending` after `Stopped` (#38).
+        let mut final_stopped = stopped_flag.lock().unwrap_or_else(|p| p.into_inner());
+        *final_stopped = true;
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: ServiceState::Stopped,
@@ -471,6 +487,7 @@ mod windows_scm {
             wait_hint: Duration::default(),
             process_id: None,
         });
+        drop(final_stopped);
 
         run_result
     }

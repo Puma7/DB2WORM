@@ -410,6 +410,13 @@ impl DaemonConfig {
                 "storage.quota_gb and storage.retention_days must be >= 1".to_string(),
             ));
         }
+        if let Some(local) = self.storage.local_path.as_ref()
+            && local.to_string_lossy().trim().is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "storage.local_path must not be empty when set".to_string(),
+            ));
+        }
         if !self.storage.subdir.trim().is_empty() {
             db2worm_storage::normalize_rel_path(&self.storage.subdir)
                 .map_err(|err| ConfigError::Validation(format!("Invalid storage.subdir: {err}")))?;
@@ -798,6 +805,9 @@ mod tests {
             extract_tailscale_ip_from_storage(&st).as_deref(),
             Some("100.77.8.9")
         );
+        let mut blank_local = DaemonConfig::default();
+        blank_local.storage.local_path = Some(PathBuf::from("   "));
+        assert!(blank_local.validate().is_err());
         st.s3_endpoint = Some("https://[fd7a:115c:a1e0::1]:9000".to_string());
         assert_eq!(
             extract_tailscale_ip_from_storage(&st).as_deref(),

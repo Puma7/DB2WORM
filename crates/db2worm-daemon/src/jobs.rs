@@ -634,10 +634,23 @@ fn job_action_matches_at(
                 } else {
                     let interval_days = i64::from(sched.full_interval_hours.div_ceil(24));
                     let epoch_days = now_utc.timestamp().div_euclid(86_400);
-                    // Anchor Monday (1970-01-05 = epoch day 4) when no explicit first_full_start_utc is set (#88).
-                    let anchor_days = sched
-                        .first_full_start_utc
-                        .map_or(4, |dt| dt.timestamp().div_euclid(86_400));
+                    // Anchor Monday (1970-01-05 = epoch day 4) normally, or the first allowed weekday
+                    // when `first_full_start_utc` is unset on multi-week intervals so e.g. 336h + [Tue]
+                    // actually fires every other Tuesday instead of silently never firing (#37, #88).
+                    let anchor_days = sched.first_full_start_utc.map_or_else(
+                        || {
+                            if strict_weekday_subset && interval_days > 7 && interval_days % 7 == 0
+                            {
+                                let first_wd = (1..=7u8)
+                                    .find(|&w| (weekday_mask & (1 << (w - 1))) != 0)
+                                    .unwrap_or(1);
+                                4 + i64::from(first_wd - 1)
+                            } else {
+                                4
+                            }
+                        },
+                        |dt| dt.timestamp().div_euclid(86_400),
+                    );
                     hour == sched.full_hour_utc
                         && minute == sched.full_minute_utc
                         && (epoch_days - anchor_days).rem_euclid(interval_days) == 0
@@ -1914,5 +1927,70 @@ mod tests {
         );
         // PGPASSWORD is forbidden in database password_env (#20).
         assert!(validate_db_password_env_name("PGPASSWORD").is_err());
+    }
+
+    #[test]
+    fn multi_week_full_interval_fires_on_allowed_weekday_without_explicit_anchor() {
+        let sched = JobScheduleConfig {
+            full_interval_hours: 336, // bi-weekly
+            full_hour_utc: 2,
+            full_minute_utc: 15,
+            run_weekdays: vec![2], // Tuesday only
+            first_full_start_utc: None,
+            ..Default::default()
+        };
+        let mut fired = 0usize;
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 2, 15, 0).unwrap(); // Monday
+        for d in 0..28 {
+            let ts = base + chrono::Duration::days(d);
+            if job_action_matches_at(
+                &sched,
+                OperatingMode::Production,
+                ScheduledAction::FullRegular,
+                ts,
+            ) {
+                fired += 1;
+            }
+        }
+        assert_eq!(
+            fired, 2,
+            "bi-weekly Tuesday schedule must fire twice in 28 days (#37)"
+        );
+
+        let all_weekdays = JobScheduleConfig {
+            full_interval_hours: 336,
+            full_hour_utc: 2,
+            full_minute_utc: 15,
+            run_weekdays: vec![1, 2, 3, 4, 5, 6, 7],
+            first_full_start_utc: None,
+            ..Default::default()
+        };
+        let mut fired_all = 0usize;
+        for d in 0..28 {
+            if job_action_matches_at(
+                &all_weekdays,
+                OperatingMode::Production,
+                ScheduledAction::FullRegular,
+                base + chrono::Duration::days(d),
+            ) {
+                fired_all += 1;
+            }
+        }
+        assert_eq!(fired_all, 2);
+
+        let anchored = JobScheduleConfig {
+            full_interval_hours: 336,
+            full_hour_utc: 2,
+            full_minute_utc: 15,
+            run_weekdays: vec![3],
+            first_full_start_utc: Some(Utc.with_ymd_and_hms(2026, 1, 7, 2, 15, 0).unwrap()), // Wednesday
+            ..Default::default()
+        };
+        assert!(job_action_matches_at(
+            &anchored,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            Utc.with_ymd_and_hms(2026, 1, 21, 2, 15, 0).unwrap(),
+        ));
     }
 }

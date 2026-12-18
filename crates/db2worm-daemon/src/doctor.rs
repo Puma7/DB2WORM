@@ -543,7 +543,10 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
             missing.push(trimmed.to_string());
         }
     };
-    if cfg.encrypt_archives && (enabled_legacy_dbs > 0 || enabled_jobs == 0) {
+    if cfg.encrypt_archives
+        && cfg.server.role != crate::jobs::ServerRole::Hotspare
+        && (enabled_legacy_dbs > 0 || enabled_jobs == 0)
+    {
         check_env_missing("DB2WORM_7Z_PASSWORD", &mut missing_required_secrets);
     }
     for job in cfg.jobs.iter().filter(|j| j.enabled) {
@@ -621,24 +624,24 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     }
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         if !db.windows_auth {
-            let env_name = db
-                .password_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("DB2WORM_DB_PASSWORD");
-            check_env_missing(env_name, &mut missing_required_secrets);
+            let env_name = match db.password_env.as_deref() {
+                Some(raw) => raw.trim(),
+                None => "DB2WORM_DB_PASSWORD",
+            };
+            if !env_name.is_empty() {
+                check_env_missing(env_name, &mut missing_required_secrets);
+            }
         }
     }
     for conn in cfg.connections.iter().filter(|c| c.enabled) {
         if !conn.windows_auth {
-            let env_name = conn
-                .password_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("DB2WORM_DB_PASSWORD");
-            check_env_missing(env_name, &mut missing_required_secrets);
+            let env_name = match conn.password_env.as_deref() {
+                Some(raw) => raw.trim(),
+                None => "DB2WORM_DB_PASSWORD",
+            };
+            if !env_name.is_empty() {
+                check_env_missing(env_name, &mut missing_required_secrets);
+            }
         }
     }
     missing_required_secrets.sort();
@@ -671,7 +674,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         conn_status.insert(conn.id.trim().to_ascii_lowercase(), chk.status.clone());
         checks.push(chk);
     }
-    // Check explicitly selected databases for enabled `[[jobs]]` when their connection is online (#125).
+    // Check explicitly selected databases AND `AllNonSystem` jobs when their connection is online (#39, #125).
     for job in cfg.jobs.iter().filter(|j| j.enabled) {
         let cid = job.connection_id.trim().to_ascii_lowercase();
         let Some(conn) = cfg
@@ -684,13 +687,35 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         if conn_status.get(&cid) != Some(&CheckStatus::Ok) {
             continue;
         }
-        if job.selection_mode == DatabaseSelectionMode::Selected {
-            for db_name in &job.selected_databases {
-                let target = conn.to_database_target(db_name, &job.options);
-                let mut db_chk =
-                    check_database_target(&target, cfg.mode, &cfg.data_dir, &vault_snapshot).await;
-                db_chk.name = format!("job_db:{}:{}", job.id, db_name);
-                checks.push(db_chk);
+        let job_requires_log = cfg.mode == OperatingMode::Production && job.schedule.log_enabled;
+        match job.selection_mode {
+            DatabaseSelectionMode::Selected => {
+                for db_name in &job.selected_databases {
+                    let target = conn.to_database_target(db_name, &job.options);
+                    let mut db_chk = check_database_target_with_opts(
+                        &target,
+                        cfg.mode,
+                        &cfg.data_dir,
+                        &vault_snapshot,
+                        conn.encrypt_connection,
+                        job_requires_log,
+                    )
+                    .await;
+                    db_chk.name = format!("job_db:{}:{}", job.id, db_name);
+                    checks.push(db_chk);
+                }
+            }
+            DatabaseSelectionMode::AllNonSystem => {
+                let mut chk = check_all_non_system_job_target(
+                    conn,
+                    job,
+                    &cfg.data_dir,
+                    cfg.mode,
+                    job_requires_log,
+                )
+                .await;
+                chk.name = format!("job_db:{}:*", job.id);
+                checks.push(chk);
             }
         }
     }
@@ -765,10 +790,30 @@ async fn check_database_target(
     data_dir: &std::path::Path,
     vault: &SecretVault,
 ) -> DoctorCheck {
+    check_database_target_with_opts(
+        db,
+        mode,
+        data_dir,
+        vault,
+        true,
+        mode == OperatingMode::Production,
+    )
+    .await
+}
+
+async fn check_database_target_with_opts(
+    db: &DatabaseTargetConfig,
+    _mode: OperatingMode,
+    data_dir: &std::path::Path,
+    vault: &SecretVault,
+    encrypt_connection: bool,
+    requires_log: bool,
+) -> DoctorCheck {
     let check_name = format!("db:{}", db.name);
     match db.engine {
         DatabaseEngine::MsSql => {
             let mut opts = crate::producers::ProducerExecutionOptions::from_legacy_target(db);
+            opts.encrypt_connection = encrypt_connection;
             opts.secrets_data_dir = Some(data_dir.to_path_buf());
             let producer = MsSqlBackupProducer::with_options(db.clone(), opts);
             let mut ms_cfg = match producer.build_client_config() {
@@ -814,7 +859,7 @@ async fn check_database_target(
                     ),
                 };
             };
-            let planned_kind = if mode == OperatingMode::Production {
+            let planned_kind = if requires_log {
                 BackupKind::Log
             } else {
                 BackupKind::Full
@@ -898,7 +943,9 @@ async fn check_database_target(
             );
             pg_cfg.command_timeout_secs = 10;
             pg_cfg.ca_cert_path = db.ca_cert_path.clone();
-            if pg_cfg.ca_cert_path.is_some() {
+            if !encrypt_connection {
+                pg_cfg.ssl_mode = "disable".to_string();
+            } else if pg_cfg.ca_cert_path.is_some() {
                 pg_cfg.ssl_mode = "verify-ca".to_string();
             }
             let ver = match check_pg_tool_version(&pg_cfg, "pg_dump").await {
@@ -914,8 +961,8 @@ async fn check_database_target(
             // Verify real authentication + database presence via `psql` when available (#102).
             match discover_postgres_databases(&pg_cfg).await {
                 Ok(dbs) => {
-                    if let Some(found) = dbs.iter().find(|d| d.name.eq_ignore_ascii_case(&db.name))
-                    {
+                    // PostgreSQL database identifiers are case-sensitive (#39).
+                    if let Some(found) = dbs.iter().find(|d| d.name == db.name) {
                         DoctorCheck {
                             name: check_name,
                             status: CheckStatus::Ok,
@@ -937,7 +984,12 @@ async fn check_database_target(
                     }
                 }
                 Err(PgError::ToolNotFound(_)) => {
-                    let addr = format!("{}:{port}", db.host.trim());
+                    let host = db.host.trim();
+                    let addr = if host.contains(':') && !host.starts_with('[') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
                     match tokio::time::timeout(
                         Duration::from_secs(5),
                         tokio::net::TcpStream::connect(&addr),
@@ -990,12 +1042,14 @@ async fn check_connection_target(conn: &DbmsConnectionConfig, vault: &SecretVaul
                         detail: "SQL Login selected but username is empty".to_string(),
                     };
                 }
-                let pw = match conn
-                    .password_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                let pw = match conn.password_env.as_deref().map(str::trim) {
+                    Some("") => {
+                        return DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: "SQL Login selected but password_env is empty".to_string(),
+                        };
+                    }
                     Some(env_name) => match vault.resolve(env_name) {
                         Some(secret) => secret,
                         None => {
@@ -1117,6 +1171,123 @@ async fn check_connection_target(conn: &DbmsConnectionConfig, vault: &SecretVaul
                     status: CheckStatus::Fail,
                     detail: format!("PostgreSQL connection/discovery failed: {err}"),
                 },
+            }
+        }
+    }
+}
+
+async fn check_all_non_system_job_target(
+    conn: &crate::jobs::DbmsConnectionConfig,
+    job: &crate::jobs::BackupJobConfig,
+    data_dir: &std::path::Path,
+    _mode: OperatingMode,
+    requires_log: bool,
+) -> DoctorCheck {
+    let check_name = format!("job_db:{}:*", job.id);
+    let probe_target = conn.to_database_target("master", &job.options);
+    match conn.engine {
+        DatabaseEngine::PostgreSql => {
+            let mut pg_cfg = PgConfig::new(
+                conn.host.clone(),
+                conn.port.unwrap_or(DEFAULT_POSTGRES_PORT),
+                conn.username
+                    .clone()
+                    .unwrap_or_else(|| "postgres".to_string()),
+                None,
+            );
+            pg_cfg.command_timeout_secs = 10;
+            pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
+            if !conn.encrypt_connection {
+                pg_cfg.ssl_mode = "disable".to_string();
+            } else if pg_cfg.ca_cert_path.is_some() {
+                pg_cfg.ssl_mode = "verify-ca".to_string();
+            }
+            match check_pg_tool_version(&pg_cfg, "pg_dump").await {
+                Ok(ver) => DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Ok,
+                    detail: format!("PostgreSQL AllNonSystem tool `pg_dump` ready ({ver})"),
+                },
+                Err(err) => DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Fail,
+                    detail: format!("PostgreSQL AllNonSystem tool `pg_dump` unavailable: {err}"),
+                },
+            }
+        }
+        DatabaseEngine::MsSql => {
+            let mut opts =
+                crate::producers::ProducerExecutionOptions::from_legacy_target(&probe_target);
+            opts.encrypt_connection = conn.encrypt_connection;
+            opts.secrets_data_dir = Some(data_dir.to_path_buf());
+            let producer = MsSqlBackupProducer::with_options(probe_target, opts);
+            let mut ms_cfg = match producer.build_client_config() {
+                Ok(c) => c,
+                Err(err) => {
+                    return DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: err.to_string(),
+                    };
+                }
+            };
+            ms_cfg.connect_timeout_secs = 5;
+            ms_cfg.metadata_timeout_secs = 10;
+            let mut client = match MsSqlClient::connect(&ms_cfg).await {
+                Ok(c) => c,
+                Err(err) => {
+                    return DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: format!("MS SQL AllNonSystem connect failed: {err}"),
+                    };
+                }
+            };
+            let dbs = match client.discover_databases().await {
+                Ok(d) => d,
+                Err(err) => {
+                    return DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: format!("MS SQL AllNonSystem discovery failed: {err}"),
+                    };
+                }
+            };
+            let planned_kind = if requires_log {
+                BackupKind::Log
+            } else {
+                BackupKind::Full
+            };
+            let mut issues = Vec::new();
+            let mut checked = 0usize;
+            for info in dbs.iter().filter(|d| {
+                !matches!(
+                    d.name.to_ascii_lowercase().as_str(),
+                    "master" | "model" | "msdb" | "tempdb"
+                ) && (!job.options.ignore_offline_databases
+                    || d.state.eq_ignore_ascii_case("ONLINE"))
+            }) {
+                checked += 1;
+                if let Err(issue) = evaluate_database_readiness(info, planned_kind) {
+                    issues.push(format!("{}: {issue}", info.name));
+                    continue;
+                }
+                if !matches!(client.check_backup_privileges(&info.name).await, Ok(true)) {
+                    issues.push(format!("{}: lacks BACKUP DATABASE privilege", info.name));
+                }
+            }
+            if !issues.is_empty() {
+                DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Fail,
+                    detail: format!("AllNonSystem check failed: {}", issues.join("; ")),
+                }
+            } else {
+                DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Ok,
+                    detail: format!("MS SQL AllNonSystem verified {checked} user database(s)"),
+                }
             }
         }
     }

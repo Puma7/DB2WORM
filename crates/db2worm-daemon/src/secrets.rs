@@ -364,7 +364,7 @@ pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, Va
 pub fn delete_secret(data_dir: &Path, key: &str) -> Result<bool, VaultError> {
     let clean_key = validate_secret_key(key)?;
     let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if !vault_file_path(data_dir).exists() {
+    if !vault_file_path(data_dir).try_exists()? {
         return Ok(false);
     }
     let _file_lock = acquire_vault_file_lock(data_dir)?;
@@ -428,7 +428,7 @@ pub fn save_admin_token_in_vault(data_dir: &Path, token: &str) -> Result<(), Vau
 /// CLI-only helper removing a Vault-stored Web UI admin token. Returns `true` if one existed.
 pub fn clear_admin_token_in_vault(data_dir: &Path) -> Result<bool, VaultError> {
     let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if !vault_file_path(data_dir).exists() {
+    if !vault_file_path(data_dir).try_exists()? {
         return Ok(false);
     }
     let _file_lock = acquire_vault_file_lock(data_dir)?;
@@ -612,23 +612,48 @@ fn acquire_vault_file_lock(data_dir: &Path) -> Result<std::fs::File, VaultError>
 }
 
 #[cfg(windows)]
-pub(crate) fn restrict_windows_file_acl(path: &Path) {
-    use std::sync::OnceLock;
-    static CURRENT_USER_SID: OnceLock<Option<String>> = OnceLock::new();
+pub(crate) fn restrict_windows_file_acl(path: &Path) -> Result<(), VaultError> {
+    static CURRENT_USER_SID: Mutex<Option<String>> = Mutex::new(None);
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let sys32 = PathBuf::from(&system_root).join("System32");
-    let user_sid = CURRENT_USER_SID.get_or_init(|| {
-        let out = std::process::Command::new(sys32.join("whoami.exe"))
-            .args(["/user", "/fo", "csv", "/nh"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+    // Retry `whoami.exe` on transient failure instead of permanently caching `None`, and fail
+    // closed when ACL hardening cannot complete so secret files never inherit broad permissions (#38).
+    let user_sid = {
+        let mut cache = CURRENT_USER_SID.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sid) = cache.as_ref() {
+            sid.clone()
+        } else {
+            let out = std::process::Command::new(sys32.join("whoami.exe"))
+                .args(["/user", "/fo", "csv", "/nh"])
+                .output()
+                .map_err(|e| {
+                    VaultError::Io(std::io::Error::other(format!(
+                        "failed running whoami.exe to harden vault ACL: {e}"
+                    )))
+                })?;
+            if !out.status.success() {
+                return Err(VaultError::Io(std::io::Error::other(format!(
+                    "whoami.exe exited with {:?} while hardening vault ACL",
+                    out.status.code()
+                ))));
+            }
+            let line = String::from_utf8_lossy(&out.stdout);
+            let sid = line
+                .trim()
+                .rsplit(',')
+                .next()
+                .map(|s| s.trim().trim_matches('"'))
+                .filter(|s| s.starts_with("S-1-"))
+                .ok_or_else(|| {
+                    VaultError::Io(std::io::Error::other(
+                        "could not parse current user SID from whoami.exe output",
+                    ))
+                })?
+                .to_string();
+            *cache = Some(sid.clone());
+            sid
         }
-        let line = String::from_utf8_lossy(&out.stdout);
-        let sid = line.trim().rsplit(',').next()?.trim().trim_matches('"');
-        sid.starts_with("S-1-").then(|| sid.to_string())
-    });
+    };
     let mut cmd = std::process::Command::new(sys32.join("icacls.exe"));
     cmd.arg(path)
         .arg("/inheritance:r")
@@ -636,24 +661,23 @@ pub(crate) fn restrict_windows_file_acl(path: &Path) {
         .arg("*S-1-5-18:(F)")
         .arg("/grant:r")
         .arg("*S-1-5-32-544:(F)");
-    if let Some(sid) = user_sid.as_deref()
-        && !sid.eq_ignore_ascii_case("S-1-5-18")
-    {
-        cmd.arg("/grant:r").arg(format!("*{sid}:(F)"));
+    if !user_sid.eq_ignore_ascii_case("S-1-5-18") {
+        cmd.arg("/grant:r").arg(format!("*{user_sid}:(F)"));
     }
-    match cmd.output() {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => tracing::warn!(
-            path = %path.display(),
-            status = ?out.status.code(),
-            "Failed to tighten Windows NTFS ACL on secret vault file"
-        ),
-        Err(err) => tracing::warn!(
-            path = %path.display(),
-            error = %err,
-            "Unable to execute icacls.exe to tighten Windows NTFS ACL on secret vault file"
-        ),
+    let out = cmd.output().map_err(|e| {
+        VaultError::Io(std::io::Error::other(format!(
+            "unable to execute icacls.exe to tighten Windows NTFS ACL on '{}': {e}",
+            path.display()
+        )))
+    })?;
+    if !out.status.success() {
+        return Err(VaultError::Io(std::io::Error::other(format!(
+            "icacls.exe exited with {:?} while hardening Windows NTFS ACL on '{}'",
+            out.status.code(),
+            path.display()
+        ))));
     }
+    Ok(())
 }
 
 fn read_master_key(data_dir: &Path) -> Result<[u8; MASTER_KEY_LEN], VaultError> {
@@ -718,7 +742,7 @@ fn read_or_create_master_key(data_dir: &Path) -> Result<[u8; MASTER_KEY_LEN], Va
 
     let mut guard = TempFileGuard::new(key_path.clone());
     #[cfg(windows)]
-    restrict_windows_file_acl(&key_path);
+    restrict_windows_file_acl(&key_path)?;
     if let Err(e) = file.write_all(&key).and_then(|()| file.sync_all()) {
         drop(file);
         key.zeroize();
@@ -756,7 +780,7 @@ fn write_private_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
             .create_new(true)
             .open(&tmp_path)?;
         #[cfg(windows)]
-        restrict_windows_file_acl(&tmp_path);
+        restrict_windows_file_acl(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }

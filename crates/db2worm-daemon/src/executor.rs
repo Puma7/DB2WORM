@@ -61,6 +61,9 @@ pub struct JobExecutionOptions {
     pub before_backup_sql: Option<String>,
     pub after_backup_sql: Option<String>,
     pub notify_on_failure: bool,
+    /// When true, suppresses the Dead-Man's-Switch ping inside `finalize_with_notify_opts` so
+    /// `execute_named_backup_job_with_options` can fire it strictly AFTER `after_backup_script` (#37).
+    pub defer_dms_ping: bool,
 }
 
 impl Default for JobExecutionOptions {
@@ -89,6 +92,7 @@ impl Default for JobExecutionOptions {
             before_backup_sql: None,
             after_backup_sql: None,
             notify_on_failure: true,
+            defer_dms_ping: false,
         }
     }
 }
@@ -294,6 +298,7 @@ pub async fn execute_scheduled_action_with_job_options(
             vec![ProblemKey::new("mode", &action_scope, "E_MODE_BLOCKED")],
             preflight_warnings,
             job_opts.notify_on_failure,
+            false,
         )
         .await;
     }
@@ -326,6 +331,7 @@ pub async fn execute_scheduled_action_with_job_options(
             vec![ProblemKey::new("*", &action_scope, "E_NO_DATABASES")],
             preflight_warnings,
             job_opts.notify_on_failure,
+            false,
         )
         .await;
     }
@@ -383,6 +389,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 )],
                 preflight_warnings,
                 job_opts.notify_on_failure,
+                false,
             )
             .await;
         }
@@ -414,6 +421,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     )],
                     preflight_warnings,
                     job_opts.notify_on_failure,
+                    false,
                 )
                 .await;
             }
@@ -472,6 +480,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 )],
                 preflight_warnings,
                 job_opts.notify_on_failure,
+                false,
             )
             .await;
         }
@@ -522,6 +531,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     vec![ProblemKey::new("7-zip", &action_scope, "E_7ZIP")],
                     preflight_warnings,
                     job_opts.notify_on_failure,
+                    false,
                 )
                 .await;
             }
@@ -550,6 +560,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
                 preflight_warnings,
                 job_opts.notify_on_failure,
+                false,
             )
             .await;
         }
@@ -590,6 +601,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     vec![ProblemKey::new("storage", &action_scope, "E_RESTORE")],
                     preflight_warnings,
                     job_opts.notify_on_failure,
+                    false,
                 )
                 .await;
             }
@@ -838,6 +850,7 @@ pub async fn execute_scheduled_action_with_job_options(
         problem_keys,
         preflight_warnings,
         job_opts.notify_on_failure,
+        job_opts.defer_dms_ping,
     )
     .await
 }
@@ -953,6 +966,7 @@ async fn finalize_with_notify(
         problem_keys,
         preflight_warnings,
         true,
+        false,
     )
     .await
 }
@@ -968,6 +982,7 @@ async fn finalize_with_notify_opts(
     problem_keys: Vec<ProblemKey>,
     preflight_warnings: Vec<String>,
     notify_on_failure: bool,
+    defer_dms_ping: bool,
 ) -> ActionRunSummary {
     let problems: Vec<String> = failed_dbs
         .iter()
@@ -999,8 +1014,9 @@ async fn finalize_with_notify_opts(
 
     if let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg)) {
         if problems.is_empty() {
-            // Only ping Dead-Man's-Switch when at least one DB succeeded AND no other scope has an unresolved incident (#17)!
-            if !succeeded_dbs.is_empty() && next_state.scoped.is_empty() {
+            // Only ping Dead-Man's-Switch when at least one DB succeeded, caller did not defer
+            // until after `after_backup_script` (#37), AND no other scope has an unresolved incident (#17)!
+            if !defer_dms_ping && !succeeded_dbs.is_empty() && next_state.scoped.is_empty() {
                 match notifier.ping_dead_man_switch(op_id).await {
                     Ok(pinged) => dead_man_pinged = pinged,
                     Err(err) => {
@@ -1008,7 +1024,7 @@ async fn finalize_with_notify_opts(
                     }
                 }
             }
-            if matches!(decision, AlertDecision::SendRecovery) {
+            if notify_on_failure && matches!(decision, AlertDecision::SendRecovery) {
                 let disp = notifier
                     .dispatch_report(&NotificationMessage {
                         operation_id: op_id,
@@ -1026,12 +1042,14 @@ async fn finalize_with_notify_opts(
                     state_committed = false;
                 }
             }
-        } else if notify_on_failure
-            && matches!(
-                decision,
-                AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
-            )
-        {
+        } else if !notify_on_failure {
+            // Do not record silent/suppressed job failures into global incident state (avoids blocking
+            // DMS globally or sending unprompted ALL CLEAR recovery later, #37).
+            state_committed = false;
+        } else if matches!(
+            decision,
+            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
+        ) {
             let disp = notifier
                 .dispatch_report(&NotificationMessage {
                     operation_id: op_id,
@@ -1140,6 +1158,33 @@ pub async fn execute_named_backup_job_with_options(
     let action_scope = format!("{scope_prefix}:{effective_action:?}");
 
     let notify_on_failure = job.notifications.notify_on_failure;
+    // Enforce Test-mode isolation BEFORE running `before_backup_script` or DB discovery (#37).
+    if !allow_cutover_override
+        && let Err(reason) = validate_action_for_mode(cfg.mode, effective_action)
+    {
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "executor.mode_guard",
+                "E_MODE_BLOCKED",
+                reason,
+            ));
+        }
+        return finalize_with_notify_opts(
+            cfg,
+            op_id,
+            effective_action,
+            &action_scope,
+            Vec::new(),
+            vec![("mode".to_string(), reason.to_string())],
+            vec![ProblemKey::new("mode", &action_scope, "E_MODE_BLOCKED")],
+            Vec::new(),
+            notify_on_failure,
+            false,
+        )
+        .await;
+    }
+
     let Some(conn) = cfg
         .connections
         .iter()
@@ -1168,6 +1213,7 @@ pub async fn execute_named_backup_job_with_options(
             vec![ProblemKey::new(&job.id, &action_scope, "E_CONN_NOT_FOUND")],
             Vec::new(),
             notify_on_failure,
+            false,
         )
         .await;
     };
@@ -1200,12 +1246,14 @@ pub async fn execute_named_backup_job_with_options(
             vec![ProblemKey::new(&job.id, &action_scope, "E_PRE_SCRIPT")],
             Vec::new(),
             notify_on_failure,
+            false,
         )
         .await;
     }
 
     // Resolve target database list (`AllNonSystem` dynamic discovery OR explicit `Selected` checklist).
     // Propagate discovery errors explicitly instead of silently falling back to stale lists (#89).
+    let mut discovered_all_offline = false;
     let db_names = if job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem {
         let probe_target = conn.to_database_target("master", &job.options);
         let prod_opts = ProducerExecutionOptions {
@@ -1213,7 +1261,7 @@ pub async fn execute_named_backup_job_with_options(
             secrets_data_dir: Some(cfg.data_dir.clone()),
             ..ProducerExecutionOptions::from_legacy_target(&probe_target)
         };
-        let discovered: Result<Vec<String>, String> = match conn.engine {
+        let discovered: Result<(Vec<String>, bool), String> = match conn.engine {
             DatabaseEngine::MsSql => {
                 async {
                     let ms_cfg = crate::producers::MsSqlBackupProducer::with_options(
@@ -1229,18 +1277,27 @@ pub async fn execute_named_backup_job_with_options(
                         .discover_databases()
                         .await
                         .map_err(|e| format!("MS SQL database discovery failed: {e}"))?;
-                    Ok(found
+                    let user_dbs: Vec<_> = found
                         .into_iter()
                         .filter(|d| {
-                            let lower = d.name.to_ascii_lowercase();
-                            let sys =
-                                matches!(lower.as_str(), "master" | "model" | "msdb" | "tempdb");
-                            let online_ok = !job.options.ignore_offline_databases
-                                || d.state.eq_ignore_ascii_case("ONLINE");
-                            !sys && online_ok
+                            !matches!(
+                                d.name.to_ascii_lowercase().as_str(),
+                                "master" | "model" | "msdb" | "tempdb"
+                            )
                         })
-                        .map(|d| d.name)
-                        .collect())
+                        .collect();
+                    let online: Vec<String> = user_dbs
+                        .iter()
+                        .filter(|d| {
+                            !job.options.ignore_offline_databases
+                                || d.state.eq_ignore_ascii_case("ONLINE")
+                        })
+                        .map(|d| d.name.clone())
+                        .collect();
+                    let all_off = !user_dbs.is_empty()
+                        && online.is_empty()
+                        && job.options.ignore_offline_databases;
+                    Ok((online, all_off))
                 }
                 .await
             }
@@ -1255,17 +1312,23 @@ pub async fn execute_named_backup_job_with_options(
                     let found = db2worm_db_postgres::discover_postgres_databases(&pg_cfg)
                         .await
                         .map_err(|e| format!("PostgreSQL database discovery failed: {e}"))?;
-                    Ok(found
-                        .into_iter()
-                        .filter(|d| !d.name.eq_ignore_ascii_case("postgres"))
-                        .map(|d| d.name)
-                        .collect())
+                    Ok((
+                        found
+                            .into_iter()
+                            .filter(|d| !d.name.eq_ignore_ascii_case("postgres"))
+                            .map(|d| d.name)
+                            .collect(),
+                        false,
+                    ))
                 }
                 .await
             }
         };
         match discovered {
-            Ok(list) => list,
+            Ok((list, all_off)) => {
+                discovered_all_offline = all_off;
+                list
+            }
             Err(err) => {
                 if let Ok(cat) = catalog.lock() {
                     let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -1285,6 +1348,7 @@ pub async fn execute_named_backup_job_with_options(
                     vec![ProblemKey::new(&job.id, &action_scope, "E_DISCOVER")],
                     Vec::new(),
                     notify_on_failure,
+                    false,
                 )
                 .await;
             }
@@ -1292,6 +1356,37 @@ pub async fn execute_named_backup_job_with_options(
     } else {
         job.selected_databases.clone()
     };
+    if discovered_all_offline {
+        return ActionRunSummary {
+            operation_id: op_id,
+            action: effective_action,
+            succeeded_dbs: Vec::new(),
+            failed_dbs: Vec::new(),
+            preflight_warnings: Vec::new(),
+            alert_decision: "skipped_offline".to_string(),
+            dead_man_pinged: false,
+        };
+    }
+
+    if conn.engine == DatabaseEngine::PostgreSql
+        && job.scripts.enabled
+        && (job
+            .scripts
+            .before_backup_sql
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || job
+                .scripts
+                .after_backup_sql
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+    {
+        warn!(
+            operation_id = %op_id,
+            job = %job.name,
+            "before_backup_sql / after_backup_sql hooks are only supported on MS SQL Server and are ignored for PostgreSQL jobs (#37)"
+        );
+    }
 
     let mut effective_cfg = cfg.clone();
     effective_cfg.encrypt_archives = job.compression.encrypt;
@@ -1337,6 +1432,7 @@ pub async fn execute_named_backup_job_with_options(
             None
         },
         notify_on_failure,
+        defer_dms_ping: true,
     };
 
     let mut summary = execute_scheduled_action_with_job_options(
@@ -1386,18 +1482,19 @@ pub async fn execute_named_backup_job_with_options(
                     vec![ProblemKey::new(&job.id, &post_scope, "E_POST_SCRIPT")],
                     summary.preflight_warnings.clone(),
                     notify_on_failure,
+                    true,
                 )
                 .await;
                 summary.alert_decision = post_summary.alert_decision;
                 summary.dead_man_pinged = false;
             } else {
-                // Post-backup script succeeded: clear any prior `post_script` incident & allow DMS ping (#118).
+                // Post-backup script succeeded: clear any prior `post_script` incident (#118).
                 let state_path = effective_cfg.data_dir.join("daemon_alert_state.json");
                 let had_post_inc = AlertState::load(&state_path)
                     .ok()
                     .is_some_and(|st| st.scoped.contains_key(&post_scope));
                 if had_post_inc {
-                    let cleared = finalize_with_notify_opts(
+                    let _ = finalize_with_notify_opts(
                         &effective_cfg,
                         summary.operation_id,
                         effective_action,
@@ -1407,11 +1504,9 @@ pub async fn execute_named_backup_job_with_options(
                         Vec::new(),
                         summary.preflight_warnings.clone(),
                         notify_on_failure,
+                        true,
                     )
                     .await;
-                    if cleared.dead_man_pinged {
-                        summary.dead_man_pinged = true;
-                    }
                 }
             }
         } else {
@@ -1420,7 +1515,7 @@ pub async fn execute_named_backup_job_with_options(
                 .ok()
                 .is_some_and(|st| st.scoped.contains_key(&post_scope));
             if had_post_inc {
-                let cleared = finalize_with_notify_opts(
+                let _ = finalize_with_notify_opts(
                     &effective_cfg,
                     summary.operation_id,
                     effective_action,
@@ -1430,11 +1525,22 @@ pub async fn execute_named_backup_job_with_options(
                     Vec::new(),
                     summary.preflight_warnings.clone(),
                     notify_on_failure,
+                    true,
                 )
                 .await;
-                if cleared.dead_man_pinged {
-                    summary.dead_man_pinged = true;
-                }
+            }
+        }
+        // Ping Dead-Man's-Switch strictly AFTER `after_backup_script` completed cleanly and only
+        // when no failures and no unresolved scoped incidents remain (#17, #37).
+        if summary.failed_dbs.is_empty() && !summary.succeeded_dbs.is_empty() {
+            let state_path = effective_cfg.data_dir.join("daemon_alert_state.json");
+            let no_open_incidents = AlertState::load(&state_path).is_err()
+                || AlertState::load(&state_path).is_ok_and(|st| st.scoped.is_empty());
+            if no_open_incidents
+                && let Ok(notifier) = Notifier::new(hydrated_notify_config(&effective_cfg))
+                && let Ok(pinged) = notifier.ping_dead_man_switch(summary.operation_id).await
+            {
+                summary.dead_man_pinged = pinged;
             }
         }
     }
