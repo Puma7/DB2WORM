@@ -493,44 +493,17 @@ fn select_stopat_offset_minutes(
     stop_at_utc: Option<DateTime<Utc>>,
     cli_override: Option<i32>,
 ) -> (Option<i32>, bool) {
-    if let Some(override_mins) = cli_override {
-        return (Some(override_mins), false);
-    }
-    if let Some(target) = stop_at_utc {
-        if let Some(bracketing) = steps.iter().find(|s| {
-            s.server_utc_offset_minutes.is_some()
-                && s.backup_start_utc <= target
-                && target <= s.backup_finish_utc
-        }) {
-            return (bracketing.server_utc_offset_minutes, false);
-        }
-        let before = steps
-            .iter()
-            .filter(|s| s.server_utc_offset_minutes.is_some() && s.backup_finish_utc <= target)
-            .max_by_key(|s| s.backup_finish_utc);
-        let after = steps
-            .iter()
-            .filter(|s| s.server_utc_offset_minutes.is_some() && s.backup_start_utc >= target)
-            .min_by_key(|s| s.backup_start_utc);
-        if let (Some(b), Some(a)) = (before, after)
-            && let (Some(b_off), Some(a_off)) =
-                (b.server_utc_offset_minutes, a.server_utc_offset_minutes)
-            && b_off != a_off
-        {
-            return (Some(b_off), true);
-        }
-        if let Some(b) = before {
-            return (b.server_utc_offset_minutes, false);
-        }
-        if let Some(a) = after {
-            return (a.server_utc_offset_minutes, false);
-        }
-    }
-    let fallback = steps
-        .last()
-        .and_then(|s| s.server_utc_offset_minutes)
-        .or_else(|| steps.first().and_then(|s| s.server_utc_offset_minutes));
-    (fallback, false)
+    let windows: Vec<_> = steps
+        .iter()
+        .map(|s| {
+            (
+                s.backup_start_utc,
+                s.backup_finish_utc,
+                s.server_utc_offset_minutes,
+            )
+        })
+        .collect();
+    db2worm_core::select_stopat_offset_minutes(&windows, stop_at_utc, cli_override)
 }
 
 #[cfg(test)]

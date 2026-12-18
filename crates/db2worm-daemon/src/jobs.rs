@@ -868,6 +868,7 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
         "DB2WORM_TELEGRAM_BOT_TOKEN",
         "DB2WORM_ADMIN_TOKEN",
         "DB2WORM_SCRIPTS_DIR",
+        "PGPASSWORD",
     ];
     const FORBIDDEN_PREFIXES: &[&str] = &["AWS_", "AZURE_", "GOOGLE_", "GCP_", "GITHUB_", "SSH_"];
     if FORBIDDEN_EXACT.contains(&upper.as_str())
@@ -880,7 +881,68 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates multi-server identity, DBMS connections, backup jobs, and restore/mirror tasks.
+pub use db2worm_core::normalize_db_instance_key;
+
+/// Daemon configuration adapter over [`db2worm_core::evaluate_hotspare_source_collision`] (#27).
+#[must_use]
+pub fn check_hotspare_source_collision(
+    legacy_databases: &[crate::config::DatabaseTargetConfig],
+    connections: &[DbmsConnectionConfig],
+    jobs: &[BackupJobConfig],
+    target_conn: &DbmsConnectionConfig,
+    source_database: &str,
+    target_database_name: Option<&str>,
+) -> Option<String> {
+    let target_key = normalize_db_instance_key(
+        target_conn.engine,
+        &target_conn.host,
+        target_conn.port,
+        target_conn.instance_name.as_deref(),
+    );
+    let mut same_instance_all_non_system = false;
+    let mut active_source_dbs: Vec<&str> = Vec::new();
+    for db in legacy_databases.iter().filter(|d| d.enabled) {
+        if normalize_db_instance_key(db.engine, &db.host, db.port, db.instance_name.as_deref())
+            == target_key
+        {
+            active_source_dbs.push(db.name.trim());
+        }
+    }
+    for job in jobs.iter().filter(|j| j.enabled) {
+        if let Some(src_conn) = connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id) && c.enabled)
+            && normalize_db_instance_key(
+                src_conn.engine,
+                &src_conn.host,
+                src_conn.port,
+                src_conn.instance_name.as_deref(),
+            ) == target_key
+        {
+            match job.selection_mode {
+                DatabaseSelectionMode::AllNonSystem => {
+                    same_instance_all_non_system = true;
+                }
+                DatabaseSelectionMode::Selected => {
+                    for db_name in &job.selected_databases {
+                        let trimmed = db_name.trim();
+                        if !trimmed.is_empty() {
+                            active_source_dbs.push(trimmed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    db2worm_core::evaluate_hotspare_source_collision(
+        target_conn.engine,
+        same_instance_all_non_system,
+        &active_source_dbs,
+        source_database,
+        target_database_name,
+    )
+}
+
 pub fn validate_multi_server_config(
     server: &ServerIdentityConfig,
     connections: &[DbmsConnectionConfig],
@@ -1062,6 +1124,21 @@ pub fn validate_multi_server_config(
                 "Restore task '{}': checkdb_hour_utc must be 0..=23 (got {h})",
                 task.name
             ));
+        }
+        if task.enabled
+            && let Some(target_conn) = connections
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(task.target_connection_id.trim()) && c.enabled)
+            && let Some(reason) = check_hotspare_source_collision(
+                &[],
+                connections,
+                jobs,
+                target_conn,
+                &task.source_database,
+                task.target_database_name.as_deref(),
+            )
+        {
+            return Err(format!("Restore task '{}': {reason}", task.name));
         }
     }
 
@@ -1597,7 +1674,7 @@ mod tests {
             validate_multi_server_config(
                 &server,
                 std::slice::from_ref(&conn),
-                &[job],
+                &[job.clone()],
                 &[dangling_rt_job]
             )
             .is_err()
@@ -1815,6 +1892,41 @@ mod tests {
         let legacy_server: ServerIdentityConfig =
             toml::from_str("server_name = \"LegacyHost\"\ntimezone = \"UTC\"\n").unwrap();
         assert_eq!(legacy_server.role, ServerRole::Backup);
+
+        // Hotspare source-collision guard enforced inside validate_multi_server_config (#27)
+        let mut enabled_job = job.clone();
+        enabled_job.enabled = true;
+        enabled_job.selection_mode = DatabaseSelectionMode::Selected;
+        enabled_job.selected_databases = vec!["erp".to_string()];
+        let mut colliding_rt = rt.clone();
+        colliding_rt.enabled = true;
+        colliding_rt.source_database = "erp".to_string();
+        colliding_rt.target_database_name = None;
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&enabled_job),
+                &[colliding_rt],
+            )
+            .is_err()
+        );
+        // Distinct source database restored under its own name on a server backing up only `erp` MUST pass.
+        let mut non_colliding_rt = rt.clone();
+        non_colliding_rt.enabled = true;
+        non_colliding_rt.source_database = "sales".to_string();
+        non_colliding_rt.target_database_name = None;
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&enabled_job),
+                &[non_colliding_rt],
+            )
+            .is_ok()
+        );
+        // PGPASSWORD is forbidden in database password_env (#20).
+        assert!(validate_db_password_env_name("PGPASSWORD").is_err());
     }
 
     #[test]

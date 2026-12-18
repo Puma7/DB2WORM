@@ -26,15 +26,16 @@
   <form id="restore-form" method="get" action="/restore">
     <input type="hidden" name="lang" value="{{ lang }}" />
     <input type="hidden" name="theme" value="{{ theme }}" />
+    <input type="hidden" id="engine_input" name="engine" value="{{ selected_engine }}" />
     <div class="field-grid-2">
       <div class="field">
         <label class="field-label" for="db">
           {% if is_de %}Datenbank auswählen{% else %}Select Database{% endif %}
           <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zeigt alle Datenbanken aus dem lokalen Katalog und deiner Konfiguration inklusive Anzahl vorhandener Sicherungen.{% else %}Lists all databases in the catalog and configuration with available backup counts.{% endif %}">?</span>
         </label>
-        <select id="db" name="db" onchange="document.getElementById('stop_at_select').value=''; this.form.submit();">
+        <select id="db" name="db" onchange="const opt=this.selectedOptions[0]; const ei=document.getElementById('engine_input'); if (ei) ei.value=(opt && opt.dataset.engine) || ''; document.getElementById('stop_at_select').value=''; this.form.submit();">
           {% for opt in available_databases %}
-          <option value="{{ opt.name }}"{% if opt.selected %} selected{% endif %}>
+          <option value="{{ opt.name }}" data-engine="{{ opt.engine }}"{% if opt.selected %} selected{% endif %}>
             {{ opt.name }} ({{ opt.engine }} · {% if opt.backup_count > 0 %}{{ opt.backup_count }} {% if is_de %}Backups, bis{% else %}backups, until{% endif %} {{ opt.recoverable_until }}{% else %}{% if is_de %}noch keine Backups{% else %}no backups yet{% endif %}{% endif %})
           </option>
           {% endfor %}
@@ -73,11 +74,11 @@
         </span>
       </div>
       <div class="timeline-track">
-        <a class="tl-node {% if stop_at.is_empty() %}selected{% endif %}" href="/restore?db={{ selected_db_url }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Neuesten vollständig wiederherstellbaren Stand wählen{% else %}Select latest intact recovery point{% endif %}">
+        <a class="tl-node {% if stop_at.is_empty() %}selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Neuesten vollständig wiederherstellbaren Stand wählen{% else %}Select latest intact recovery point{% endif %}">
           {% if is_de %}★ Neuester Stand{% else %}★ Latest{% endif %}
         </a>
         {% for pt in timeline_points %}
-        <a class="tl-node {{ pt.kind_class }} {% if pt.selected %}selected{% endif %}" href="/restore?db={{ selected_db_url }}&stop_at={{ pt.timestamp_url_encoded }}&lang={{ lang }}&theme={{ theme }}" data-tip="{{ pt.display_label }}">
+        <a class="tl-node {{ pt.kind_class }} {% if pt.selected %}selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&stop_at={{ pt.timestamp_url_encoded }}&lang={{ lang }}&theme={{ theme }}" data-tip="{{ pt.display_label }}">
           <span class="tl-dot"></span>
           <span>{{ pt.kind }}</span>
           <span class="small">{{ pt.short_time }}</span>

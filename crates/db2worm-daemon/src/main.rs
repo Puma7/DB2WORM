@@ -5057,6 +5057,15 @@ mod tests {
         }
         let limited = client
             .get(format!("{base}/api/status"))
+            .header(reqwest::header::AUTHORIZATION, "Bearer wrong-token-attempt")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        // Legitimate admin bearer token must still succeed while brute-force counter is tripped (#40).
+        let admin_ok = client
+            .get(format!("{base}/"))
             .header(
                 reqwest::header::AUTHORIZATION,
                 format!("Bearer {admin_secret}"),
@@ -5064,7 +5073,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(admin_ok.status(), reqwest::StatusCode::OK);
 
         // Audit log must record auth events and NEVER leak the secret token!
         let events = CatalogStore::open(&cfg.data_dir.join("catalog.db"))

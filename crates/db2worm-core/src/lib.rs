@@ -29,6 +29,147 @@ pub use types::{
     BackupId, BackupKind, DatabaseEngine, NetworkProfile, SecretString, WormProtectionLevel,
 };
 
+/// Normalizes a database instance endpoint tuple so loopback aliases (`127.0.0.1`, `localhost`,
+/// `::1`, `.`, `(local)`) and default ports compare identically (#27).
+#[must_use]
+pub fn normalize_db_instance_key(
+    engine: DatabaseEngine,
+    host: &str,
+    port: Option<u16>,
+    instance_name: Option<&str>,
+) -> (DatabaseEngine, String, u16, String) {
+    let h = host.trim().to_ascii_lowercase();
+    let canon_host = match h.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "." | "(local)" => "localhost".to_string(),
+        _ => h,
+    };
+    let inst = instance_name
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let eff_port = match port {
+        Some(p) if p > 0 => p,
+        _ if engine == DatabaseEngine::PostgreSql => 5432,
+        _ if !inst.is_empty() => 0,
+        _ => 1433,
+    };
+    (engine, canon_host, eff_port, inst)
+}
+
+/// Compares two database names using engine semantics (PostgreSQL quoted identifiers are
+/// case-sensitive; MS SQL Server default collation is case-insensitive).
+#[must_use]
+pub fn db_names_match(engine: DatabaseEngine, a: &str, b: &str) -> bool {
+    match engine {
+        DatabaseEngine::MsSql => a.eq_ignore_ascii_case(b),
+        DatabaseEngine::PostgreSql => a == b,
+    }
+}
+
+/// Selects the SQL Server UTC offset for `STOPAT` from the backup step bracketing `stop_at_utc`
+/// instead of blindly using `last_step`, flagging ambiguous transitions spanning any DST change (#23, #40).
+/// Each tuple is `(backup_start_utc, backup_finish_utc, server_utc_offset_minutes)`.
+#[must_use]
+pub fn select_stopat_offset_minutes(
+    windows: &[(
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+        Option<i32>,
+    )],
+    stop_at_utc: Option<chrono::DateTime<chrono::Utc>>,
+    cli_override: Option<i32>,
+) -> (Option<i32>, bool) {
+    if let Some(override_mins) = cli_override {
+        return (Some(override_mins), false);
+    }
+    if let Some(target) = stop_at_utc {
+        if let Some((_, _, off)) = windows
+            .iter()
+            .find(|(start, finish, off)| off.is_some() && *start <= target && target <= *finish)
+        {
+            return (*off, false);
+        }
+        let before = windows
+            .iter()
+            .filter(|(_, finish, off)| off.is_some() && *finish <= target)
+            .max_by_key(|(_, finish, _)| *finish);
+        let after = windows
+            .iter()
+            .filter(|(start, _, off)| off.is_some() && *start >= target)
+            .min_by_key(|(start, _, _)| *start);
+        if let (Some((_, _, Some(b_off))), Some((_, _, Some(a_off)))) = (before, after)
+            && b_off != a_off
+        {
+            return (Some(*b_off), true);
+        }
+        if let Some((_, _, off)) = before {
+            return (*off, false);
+        }
+        if let Some((_, _, off)) = after {
+            return (*off, false);
+        }
+    }
+    let fallback = windows
+        .last()
+        .and_then(|(_, _, off)| *off)
+        .or_else(|| windows.first().and_then(|(_, _, off)| *off));
+    (fallback, false)
+}
+
+/// Shared Single Source of Truth safety guard refusing any Hotspare / standby restore task that
+/// would overwrite an active backup source database on the same DBMS instance (#27).
+/// Compares PostgreSQL identifiers case-sensitively and MS SQL identifiers case-insensitively,
+/// and evaluates wildcard `*` custom targets as `{prefix}_` prefixes matching `disambiguate_standby_targets`.
+#[must_use]
+pub fn evaluate_hotspare_source_collision(
+    engine: DatabaseEngine,
+    same_instance_all_non_system: bool,
+    active_source_dbs: &[&str],
+    source_database: &str,
+    target_database_name: Option<&str>,
+) -> Option<String> {
+    if !same_instance_all_non_system && active_source_dbs.is_empty() {
+        return None;
+    }
+    if same_instance_all_non_system {
+        return Some(
+            "Safety guard: Hotspare target points to a database instance with an active 'All Non-System Databases' backup job. Overwriting databases on that same instance risks dropping live production databases — point the Hotspare task at a separate Server B or switch the backup job to Selected Databases with a distinct Target Database Name.".to_string(),
+        );
+    }
+    let trimmed_target = target_database_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if source_database.trim() == "*" {
+        let Some(prefix) = trimmed_target else {
+            return Some(
+                "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring without a target prefix would overwrite live production databases — point the Hotspare task at a separate Server B or set a distinct Target Database Prefix (e.g. 'Mirror').".to_string(),
+            );
+        };
+        let full_prefix = format!("{prefix}_");
+        let full_prefix_lower = full_prefix.to_ascii_lowercase();
+        if let Some(colliding_src) = active_source_dbs.iter().find(|src| match engine {
+            DatabaseEngine::MsSql => src.to_ascii_lowercase().starts_with(&full_prefix_lower),
+            DatabaseEngine::PostgreSql => src.starts_with(&full_prefix),
+        }) {
+            return Some(format!(
+                "Safety guard: Wildcard '*' Hotspare prefix '{prefix}_' can collide with active backup source '{colliding_src}' on the same database instance. Choose a prefix that does not match any backed-up database name."
+            ));
+        }
+        return None;
+    }
+    let effective_target = trimmed_target.unwrap_or_else(|| source_database.trim());
+    if active_source_dbs
+        .iter()
+        .any(|src| db_names_match(engine, src, effective_target))
+    {
+        return Some(format!(
+            "Safety guard: Hotspare target database '{effective_target}' collides with an active backup source on the same database instance. Enter a distinct Target Database Name (e.g. '{}_Standby') that is not backed up by this instance.",
+            source_database.trim()
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -453,5 +594,147 @@ mod tests {
             assert!(!de.is_empty());
             assert_ne!(en, de);
         }
+    }
+
+    #[test]
+    fn instance_normalization_and_hotspare_collision_guard_work() {
+        let a = normalize_db_instance_key(DatabaseEngine::MsSql, "127.0.0.1", None, None);
+        let b = normalize_db_instance_key(DatabaseEngine::MsSql, "(LOCAL)", Some(1433), None);
+        assert_eq!(a, b);
+        assert_eq!(
+            normalize_db_instance_key(DatabaseEngine::PostgreSql, "::1", Some(0), None),
+            normalize_db_instance_key(DatabaseEngine::PostgreSql, "localhost", None, None)
+        );
+        assert_eq!(
+            normalize_db_instance_key(DatabaseEngine::MsSql, ".", None, Some("WAWI")).2,
+            0
+        );
+
+        assert!(
+            evaluate_hotspare_source_collision(DatabaseEngine::MsSql, false, &[], "Sales", None)
+                .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                true,
+                &[],
+                "Sales",
+                Some("Sales_SB")
+            )
+            .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(DatabaseEngine::MsSql, false, &["ERP"], "*", None)
+                .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["Sales"],
+                "*",
+                Some("Mirror")
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["mirror_sales"],
+                "*",
+                Some("Mirror")
+            )
+            .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::PostgreSql,
+                false,
+                &["mirror_sales"],
+                "*",
+                Some("Mirror")
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(DatabaseEngine::MsSql, false, &["ERP"], "erp", None)
+                .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::PostgreSql,
+                false,
+                &["Sales"],
+                "sales",
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::PostgreSql,
+                false,
+                &["Sales"],
+                "Sales",
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["ERP"],
+                "Sales",
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["ERP"],
+                "ERP",
+                Some("ERP_Standby")
+            )
+            .is_none()
+        );
+        assert!(db_names_match(DatabaseEngine::MsSql, "Sales", "sales"));
+        assert!(!db_names_match(
+            DatabaseEngine::PostgreSql,
+            "Sales",
+            "sales"
+        ));
+        assert!(db_names_match(DatabaseEngine::PostgreSql, "Sales", "Sales"));
+
+        use chrono::TimeZone as _;
+        let t0 = Utc.with_ymd_and_hms(2026, 3, 29, 0, 40, 0).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 3, 29, 0, 50, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 3, 29, 1, 20, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 3, 29, 1, 30, 0).unwrap();
+        let wins = [(t0, t1, Some(60)), (t2, t3, Some(120))];
+        assert_eq!(
+            select_stopat_offset_minutes(&wins, Some(t0), None),
+            (Some(60), false)
+        );
+        assert_eq!(
+            select_stopat_offset_minutes(
+                &wins,
+                Some(Utc.with_ymd_and_hms(2026, 3, 29, 1, 5, 0).unwrap()),
+                None
+            ),
+            (Some(60), true)
+        );
+        assert_eq!(
+            select_stopat_offset_minutes(&wins, Some(t2), Some(180)),
+            (Some(180), false)
+        );
+        assert_eq!(
+            select_stopat_offset_minutes(&wins, None, None),
+            (Some(120), false)
+        );
     }
 }
