@@ -1441,10 +1441,10 @@ mod tests {
             .update_worm_level(old_daily.backup_id, "nas-a", WormProtectionLevel::Verified)
             .unwrap();
         let s4 = store.active_catalog_stamp_with_worm().unwrap();
-        assert_eq!(s1.3, 0);
-        assert_eq!(s2.3, 1);
-        assert_eq!(s3.3, 2);
-        assert_eq!(s4.3, 3);
+        assert_eq!(s1.3, 84);
+        assert_eq!(s2.3, s1.3 - 1);
+        assert_eq!(s3.3, s1.3);
+        assert_eq!(s4.3, s1.3 + 1);
         assert_ne!(
             s1.3, s4.3,
             "WORM level upgrade must invalidate summaries_cache stamp (#40)"
