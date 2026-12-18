@@ -4,11 +4,13 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
-    CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, ServiceLogMakeWriter,
-    anchor_relative_data_dir, build_daemon_runtime, execute_named_backup_job,
-    execute_scheduled_action, execute_standby_mirror_task, render_systemd_unit,
-    render_windows_service_commands, run_daemon_server, run_doctor, service::start_windows_service,
-    upload_worm_test_file, validate_action_for_mode,
+    CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, SecretSource, ServiceLogMakeWriter,
+    anchor_relative_data_dir, build_daemon_runtime, clear_admin_token_in_vault,
+    collect_daemon_status, execute_named_backup_job, execute_scheduled_action,
+    execute_standby_mirror_task, generate_secure_admin_token, render_status_text,
+    render_systemd_unit, render_windows_service_commands, resolve_admin_token, run_daemon_server,
+    run_doctor, save_admin_token_in_vault, service::start_windows_service, upload_worm_test_file,
+    validate_action_for_mode,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -89,6 +91,20 @@ enum Commands {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Prints a headless terminal overview of backup status, recovery points, WORM usage & next runs.
+    Status {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Manages the Web UI admin authentication token stored in the local encrypted Vault (CLI-only).
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommands,
+    },
     /// Prints a hardened Linux systemd unit file for `db2wormd`.
     PrintSystemd {
         #[arg(long, default_value = "/usr/local/bin/db2wormd")]
@@ -103,6 +119,33 @@ enum Commands {
         #[arg(long, default_value = r"C:\Program Files\DB2WORM\db2wormd.exe")]
         binary: PathBuf,
         #[arg(long, default_value = r"C:\ProgramData\DB2WORM\db2worm.toml")]
+        config: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommands {
+    /// Stores an admin token in the encrypted local Vault (never pass secrets as CLI arguments).
+    Set {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Generate a cryptographically random 256-bit admin token and print it once.
+        #[arg(long, default_value_t = false)]
+        generate: bool,
+        /// Read a custom admin token (min. 16 chars) from standard input (avoids leaking in `ps`).
+        #[arg(long, default_value_t = false)]
+        stdin: bool,
+    },
+    /// Shows whether admin authentication is active and where it is loaded from (never prints token).
+    Status {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Removes the Vault-stored admin token (`DB2WORM_ADMIN_TOKEN` env var, if set, still applies).
+    Clear {
+        #[arg(long, default_value = "db2worm.toml")]
         config: PathBuf,
     },
 }
@@ -135,6 +178,8 @@ fn main() -> ExitCode {
             data_dir,
             force,
         } => run_init_config(output, data_dir, force, op_id),
+        Commands::Status { config, lang, json } => run_status_cmd(config, &lang, json),
+        Commands::Auth { action } => run_auth_cmd(action),
         Commands::PrintSystemd {
             binary,
             config,
@@ -191,6 +236,126 @@ fn run_init_config(
         "Starter db2worm.toml written"
     );
     println!("Wrote default configuration to {}", output.display());
+    Ok(())
+}
+
+fn run_status_cmd(
+    cfg_path: PathBuf,
+    lang: &str,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = DaemonConfig::load(&cfg_path)?;
+    anchor_relative_data_dir(&mut cfg, &cfg_path);
+    let locale = Locale::parse_or_default(lang);
+    let report = collect_daemon_status(&cfg, chrono::Utc::now(), locale)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", render_status_text(&report, &cfg_path, locale));
+    }
+    Ok(())
+}
+
+fn run_auth_cmd(action: AuthCommands) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        AuthCommands::Set {
+            config,
+            generate,
+            stdin,
+        } => {
+            let stdin_handle = std::io::stdin();
+            let mut locked = stdin_handle.lock();
+            run_auth_set_from_reader(config, generate, stdin, &mut locked)
+        }
+        AuthCommands::Status { config, json } => run_auth_status_cmd(config, json),
+        AuthCommands::Clear { config } => run_auth_clear_cmd(config),
+    }
+}
+
+fn run_auth_set_from_reader<R: std::io::BufRead>(
+    cfg_path: PathBuf,
+    generate: bool,
+    from_stdin: bool,
+    reader: &mut R,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if generate == from_stdin {
+        return Err(
+            "Pass exactly one of --generate or --stdin (never pass admin tokens as CLI arguments)."
+                .into(),
+        );
+    }
+    let mut cfg = DaemonConfig::load(&cfg_path)?;
+    anchor_relative_data_dir(&mut cfg, &cfg_path);
+    if generate {
+        let token = generate_secure_admin_token()?;
+        save_admin_token_in_vault(&cfg.data_dir, &token)?;
+        println!("Generated and stored Web UI admin token in encrypted Vault.");
+        println!("Admin token (shown ONCE — store safely in your password manager):");
+        println!("{token}");
+        println!("Restart db2wormd to apply the new admin token.");
+    } else {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let token = line.trim();
+        save_admin_token_in_vault(&cfg.data_dir, token)?;
+        println!("Stored Web UI admin token in encrypted Vault.");
+        println!("Restart db2wormd to apply the new admin token.");
+    }
+    Ok(())
+}
+
+fn run_auth_status_cmd(cfg_path: PathBuf, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = DaemonConfig::load(&cfg_path)?;
+    anchor_relative_data_dir(&mut cfg, &cfg_path);
+    let source = match resolve_admin_token(&cfg.data_dir) {
+        Some((_, SecretSource::Env)) => "env",
+        Some((_, SecretSource::Vault)) => "vault",
+        _ => "none",
+    };
+    let active = source != "none";
+    let bind_policy_ok =
+        db2worm_daemon::validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile).is_ok();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "admin_auth_active": active,
+                "source": source,
+                "bind_addr": cfg.bind_addr,
+                "network_profile": format!("{:?}", cfg.network_profile),
+                "bind_policy_ok": bind_policy_ok,
+            }))?
+        );
+    } else {
+        println!(
+            "Admin authentication active : {}",
+            if active { "yes" } else { "no" }
+        );
+        println!("Token source                : {source}");
+        println!("Configured bind_addr        : {}", cfg.bind_addr);
+        println!(
+            "Network bind policy         : {}",
+            if bind_policy_ok { "ok" } else { "blocked" }
+        );
+    }
+    Ok(())
+}
+
+fn run_auth_clear_cmd(cfg_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = DaemonConfig::load(&cfg_path)?;
+    anchor_relative_data_dir(&mut cfg, &cfg_path);
+    let removed = clear_admin_token_in_vault(&cfg.data_dir)?;
+    if removed {
+        println!("Removed Web UI admin token from encrypted Vault. Restart db2wormd to apply.");
+    } else {
+        println!("No Web UI admin token was stored in the encrypted Vault.");
+    }
+    if matches!(
+        resolve_admin_token(&cfg.data_dir),
+        Some((_, SecretSource::Env))
+    ) {
+        println!("Note: DB2WORM_ADMIN_TOKEN environment variable is still set and remains active.");
+    }
     Ok(())
 }
 
@@ -348,6 +513,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        Commands::Status { config, lang, json } => run_status_cmd(config, &lang, json),
+        Commands::Auth { action } => run_auth_cmd(action),
         Commands::PrintSystemd {
             binary,
             config,
@@ -4668,6 +4835,228 @@ mod tests {
             combined_cfg.server.role,
             db2worm_daemon::ServerRole::Combined
         );
+
+        server.abort();
+    }
+
+    #[test]
+    fn tailscale_bind_guard_and_headless_status_auth_cli_work_end_to_end() {
+        assert!(db2worm_daemon::is_tailscale_bind("100.64.0.10:8742"));
+        assert!(db2worm_daemon::is_tailscale_bind("100.127.255.254:8742"));
+        assert!(db2worm_daemon::is_tailscale_bind(
+            "[fd7a:115c:a1e0::1]:8742"
+        ));
+        assert!(!db2worm_daemon::is_tailscale_bind("0.0.0.0:8742"));
+        assert!(!db2worm_daemon::is_tailscale_bind("[::]:8742"));
+        assert!(!db2worm_daemon::is_tailscale_bind("192.168.1.50:8742"));
+        assert!(!db2worm_daemon::is_tailscale_bind("127.0.0.1:8742"));
+
+        assert!(
+            db2worm_daemon::validate_bind_addr_for_profile(
+                "127.0.0.1:8742",
+                db2worm_core::NetworkProfile::TailscaleStrict
+            )
+            .is_ok()
+        );
+        assert!(
+            db2worm_daemon::validate_bind_addr_for_profile(
+                "100.88.1.5:8742",
+                db2worm_core::NetworkProfile::TailscaleStrict
+            )
+            .is_ok()
+        );
+        assert!(
+            db2worm_daemon::validate_bind_addr_for_profile(
+                "0.0.0.0:8742",
+                db2worm_core::NetworkProfile::TailscaleStrict
+            )
+            .is_err()
+        );
+        assert!(
+            db2worm_daemon::validate_bind_addr_for_profile(
+                "192.168.10.5:8742",
+                db2worm_core::NetworkProfile::TailscaleStrict
+            )
+            .is_err()
+        );
+        assert!(
+            db2worm_daemon::validate_bind_addr_for_profile(
+                "192.168.10.5:8742",
+                db2worm_core::NetworkProfile::OfflineLan
+            )
+            .is_ok()
+        );
+
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let cfg = DaemonConfig::for_config_path(&cfg_path, Some(dir.path().join("data")));
+        cfg.save(&cfg_path).unwrap();
+
+        // Both flags false or both true must fail cleanly (never accept token on argv).
+        let mut empty = std::io::Cursor::new(b"" as &[u8]);
+        assert!(run_auth_set_from_reader(cfg_path.clone(), false, false, &mut empty).is_err());
+        assert!(run_auth_set_from_reader(cfg_path.clone(), true, true, &mut empty).is_err());
+
+        // Generate + store in Vault.
+        run_auth_set_from_reader(cfg_path.clone(), true, false, &mut empty).unwrap();
+        assert!(resolve_admin_token(&cfg.data_dir).is_some());
+
+        // Overwrite via stdin.
+        let mut custom = std::io::Cursor::new(b"LinuxRemoteAdminToken!2026\n" as &[u8]);
+        run_auth_set_from_reader(cfg_path.clone(), false, true, &mut custom).unwrap();
+        let (tok, src) = resolve_admin_token(&cfg.data_dir).unwrap();
+        assert_eq!(src, SecretSource::Vault);
+        assert_eq!(tok.expose(), "LinuxRemoteAdminToken!2026");
+
+        // Status CLI (both auth status & daemon status in en/de/json).
+        run_auth_status_cmd(cfg_path.clone(), false).unwrap();
+        run_auth_status_cmd(cfg_path.clone(), true).unwrap();
+        run_status_cmd(cfg_path.clone(), "en", false).unwrap();
+        run_status_cmd(cfg_path.clone(), "de", false).unwrap();
+        run_status_cmd(cfg_path.clone(), "en", true).unwrap();
+
+        // Clear Vault admin token cleanly.
+        run_auth_clear_cmd(cfg_path.clone()).unwrap();
+        run_auth_clear_cmd(cfg_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_auth_hardening_enforces_bind_guard_https_secure_cookie_rate_limit_and_audit() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig::for_config_path(&cfg_path, Some(dir.path().join("data")));
+        cfg.network_profile = db2worm_core::NetworkProfile::TailscaleStrict;
+        cfg.bind_addr = "0.0.0.0:8742".to_string();
+        cfg.save(&cfg_path).unwrap();
+
+        // 1) Daemon refuses wildcard bind under tailscale_strict before binding socket.
+        let (_tx, rx) = watch::channel(false);
+        let bind_err = db2worm_daemon::run_daemon_server(cfg_path.clone(), OperationId::new(), rx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(bind_err.contains("tailscale_strict"));
+
+        // 2) Daemon loads Vault-stored admin token on loopback (for `tailscale serve`) and enforces it.
+        cfg.bind_addr = "127.0.0.1:0".to_string();
+        cfg.save(&cfg_path).unwrap();
+        let admin_secret = "VaultBackedSuperSecretAdminToken!42";
+        save_admin_token_in_vault(&cfg.data_dir, admin_secret).unwrap();
+
+        let catalog = CatalogStore::open(&cfg.data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new_with_token(
+            cfg.clone(),
+            catalog,
+            cfg_path.clone(),
+            Some(admin_secret.to_string()),
+        ));
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Unauthenticated API access -> 401.
+        let unauth = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Wrong login + login behind `tailscale serve` (X-Forwarded-Proto: https -> Secure cookie).
+        let bad_login = client
+            .post(format!("{base}/login"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("token=WrongToken123456789")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let ok_login = client
+            .post(format!("{base}/login"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("x-forwarded-proto", "https")
+            .body(format!("token={admin_secret}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_login.status(), reqwest::StatusCode::SEE_OTHER);
+        let set_cookie = ok_login
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("; Secure"));
+
+        // Behind `tailscale serve` (loopback bind), X-Forwarded-Host matches Origin cleanly on logout.
+        let session_cookie = set_cookie.split(';').next().unwrap().to_string();
+        let csrf = state.csrf_token.clone();
+        let logout_ok = client
+            .post(format!("{base}/logout"))
+            .header(reqwest::header::COOKIE, &session_cookie)
+            .header(reqwest::header::ORIGIN, "https://db-linux.tail1234.ts.net")
+            .header("x-forwarded-host", "db-linux.tail1234.ts.net")
+            .header("x-forwarded-proto", "https")
+            .header("x-db2worm-csrf", &csrf)
+            .body("")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_ok.status(), reqwest::StatusCode::SEE_OTHER);
+        let clear_cookie = logout_ok
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(clear_cookie.contains("Max-Age=0; Secure"));
+
+        // Brute-forcing API Bearer token trips rate limit (429) after 10 failures!
+        for _ in 0..10 {
+            let r = client
+                .get(format!("{base}/api/status"))
+                .header(reqwest::header::AUTHORIZATION, "Bearer wrong-token-attempt")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+        }
+        let limited = client
+            .get(format!("{base}/api/status"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {admin_secret}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        // Audit log must record auth events and NEVER leak the secret token!
+        let events = CatalogStore::open(&cfg.data_dir.join("catalog.db"))
+            .unwrap()
+            .list_audit_events(None, 50)
+            .unwrap();
+        assert!(events.iter().any(|e| e.action == "auth.login_failed"));
+        assert!(events.iter().any(|e| e.action == "auth.login"));
+        assert!(events.iter().any(|e| e.action == "auth.token_rejected"));
+        assert!(events.iter().any(|e| e.action == "auth.rate_limited"));
+        for ev in &events {
+            assert!(!ev.detail.contains(admin_secret));
+            assert!(!ev.detail.contains("WrongToken123456789"));
+        }
 
         server.abort();
     }
