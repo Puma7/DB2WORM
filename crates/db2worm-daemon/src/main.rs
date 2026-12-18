@@ -4345,6 +4345,87 @@ mod tests {
             .unwrap();
         assert_eq!(pg_legacy_only["ok"], true);
         assert_eq!(pg_legacy_only["covered_until_utc"], "2026-03-29T00:30:00Z");
+        // Exported CLI command preserves explicit legacy `--source-id ""` so `db2worm-restore` matches!
+        assert!(
+            pg_legacy_only["cli_command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--source-id \"\""),
+            "expected explicit legacy --source-id \"\" in CLI command: {}",
+            pg_legacy_only["cli_command"]
+        );
+
+        // Subdir scoping: scanning a different WORM subdir (`ALT_WORM`) with an older PG dump MUST
+        // scope `/api/wizard/disaster/plan` strictly to `ALT_WORM` and NEVER leak newer `DB2WORM` dumps!
+        let alt_pg_dir = worm_dir.join("ALT_WORM").join("ShopPg").join("FULL");
+        std::fs::create_dir_all(&alt_pg_dir).unwrap();
+        let alt_dump = alt_pg_dir.join("ShopPg_ALT_FULL.dump");
+        std::fs::write(&alt_dump, b"PGDMP-ALT-OLD").unwrap();
+        let (alt_sha, alt_len) = db2worm_core::sha256_file(&alt_dump).unwrap();
+        let alt_time = full_finish - chrono::Duration::days(1);
+        let alt_manifest = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: db2worm_core::BackupId::new(),
+            database_name: "ShopPg".to_string(),
+            engine: db2worm_core::DatabaseEngine::PostgreSql,
+            backup_kind: db2worm_core::BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: alt_time,
+            created_at_epoch: alt_time.timestamp(),
+            original_file_name: "ShopPg_ALT_FULL.dump".to_string(),
+            original_size_bytes: alt_len,
+            archive_file_name: "ShopPg_ALT_FULL.dump".to_string(),
+            archive_size_bytes: alt_len,
+            archive_sha256: alt_sha,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 50_000_000_000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            source_id: None,
+        };
+        std::fs::write(
+            alt_pg_dir.join("ShopPg_ALT_FULL.dump.manifest.json"),
+            serde_json::to_string_pretty(&alt_manifest).unwrap(),
+        )
+        .unwrap();
+        let recon_alt: serde_json::Value = client
+            .post(format!("{base}/api/wizard/reconstruct"))
+            .json(&serde_json::json!({ "csrf_token": csrf, "subdir": "ALT_WORM" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recon_alt["ok"], true);
+
+        let alt_plan: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "ShopPg",
+                "source_worm_subdir": "ALT_WORM",
+                "target_database": "ShopPg_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alt_plan["ok"], true, "ALT_WORM plan failed: {alt_plan}");
+        assert_eq!(alt_plan["covered_until_utc"], "2026-03-28T00:30:00Z");
+        assert!(
+            alt_plan["cli_command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--subdir \"ALT_WORM\"")
+        );
 
         let pg_srv2_only: serde_json::Value = client
             .post(format!("{base}/api/wizard/disaster/plan"))

@@ -8581,7 +8581,27 @@ fn manifest_recoverable_boundary_utc(m: &db2worm_core::BackupManifest) -> DateTi
     m.created_at_utc
 }
 
-fn collect_wizard_catalog_dbs(catalog: &Mutex<CatalogStore>) -> Vec<WizardCatalogDb> {
+fn rel_path_within_subdir(rel_path: &str, clean_subdir: &str) -> bool {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    let clean = clean_subdir.trim_matches('/');
+    if clean.is_empty() {
+        return true;
+    }
+    norm.eq_ignore_ascii_case(clean)
+        || (norm.len() > clean.len()
+            && norm[..clean.len()].eq_ignore_ascii_case(clean)
+            && norm.as_bytes()[clean.len()] == b'/')
+}
+
+fn collect_wizard_catalog_dbs(
+    catalog: &Mutex<CatalogStore>,
+    scope_target_id: Option<&str>,
+    scope_subdir: Option<&str>,
+) -> Vec<WizardCatalogDb> {
     let Ok(cat) = catalog.lock() else {
         return Vec::new();
     };
@@ -8591,6 +8611,17 @@ fn collect_wizard_catalog_dbs(catalog: &Mutex<CatalogStore>) -> Vec<WizardCatalo
         Vec<db2worm_catalog::CatalogBackupRow>,
     > = std::collections::BTreeMap::new();
     for row in rows {
+        if let Some(tid) = scope_target_id
+            && !tid.trim().is_empty()
+            && !row.target_id.eq_ignore_ascii_case(tid.trim())
+        {
+            continue;
+        }
+        if let Some(sub) = scope_subdir
+            && !rel_path_within_subdir(&row.rel_path, sub)
+        {
+            continue;
+        }
         let sid = row.manifest.source_id.clone().unwrap_or_default();
         let key = (
             row.manifest.database_name.to_ascii_lowercase(),
@@ -8661,9 +8692,12 @@ async fn setup_wizards_handler(
         },
         Err(err) => (false, err.to_string()),
     };
+    let scope_tid = cfg.storage.target_id.clone();
+    let scope_sub = normalize_rel_path(&cfg.storage.subdir).ok();
     let (vault_snap, catalog_dbs) = tokio::task::spawn_blocking(move || {
         let vault = SecretVault::load(&data_dir).unwrap_or_default();
-        let dbs = collect_wizard_catalog_dbs(&st_bg.catalog);
+        let dbs =
+            collect_wizard_catalog_dbs(&st_bg.catalog, Some(&scope_tid), scope_sub.as_deref());
         (vault, dbs)
     })
     .await
@@ -9059,7 +9093,10 @@ async fn wizard_reconstruct_handler(
                         ),
                     ));
                 }
-                (imported, collect_wizard_catalog_dbs(&st_bg.catalog))
+                (
+                    imported,
+                    collect_wizard_catalog_dbs(&st_bg.catalog, Some(&target_id), Some(&root)),
+                )
             })
             .await
             .unwrap_or_default();
@@ -10050,6 +10087,7 @@ struct WizardDisasterPlanRequest {
     csrf_token: Option<String>,
     database: String,
     source_id: Option<String>,
+    source_worm_subdir: Option<String>,
     stop_at_utc: Option<String>,
     target_database: Option<String>,
     allow_overwrite: Option<bool>,
@@ -10125,14 +10163,53 @@ async fn wizard_disaster_plan_handler(
         None => None,
     };
 
+    let raw_plan_subdir =
+        clean_opt(req.source_worm_subdir).unwrap_or_else(|| cfg.storage.subdir.clone());
+    let plan_subdir = match normalize_rel_path(&raw_plan_subdir) {
+        Ok(clean) if !clean.is_empty() => clean,
+        Ok(_) => {
+            return Json(WizardDisasterPlanResponse {
+                ok: false,
+                engine: String::new(),
+                covered_until_utc: String::new(),
+                steps: Vec::new(),
+                total_archive_bytes: 0,
+                limitation: None,
+                restore_script: String::new(),
+                cli_command: String::new(),
+                error: Some(
+                    "Invalid WORM storage subdirectory: path must not be empty.".to_string(),
+                ),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+        Err(err) => {
+            return Json(WizardDisasterPlanResponse {
+                ok: false,
+                engine: String::new(),
+                covered_until_utc: String::new(),
+                steps: Vec::new(),
+                total_archive_bytes: 0,
+                limitation: None,
+                restore_script: String::new(),
+                cli_command: String::new(),
+                error: Some(format!(
+                    "Invalid WORM storage subdirectory '{raw_plan_subdir}': {err}"
+                )),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+
     let st_bg = Arc::clone(&state);
     let db_for_q = db_name.clone();
+    let scope_tid_q = cfg.storage.target_id.clone();
+    let scope_sub_q = plan_subdir.clone();
     // Preserve explicit `Some("")` for legacy untagged manifests vs `None` (omitted -> require unique source).
     let raw_source_id = req.source_id.map(|s| s.trim().to_string());
-    let sid_for_cli = raw_source_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let raw_source_id_for_cli = raw_source_id.clone();
     let (rows, ambiguity_err) = tokio::task::spawn_blocking(move || {
         let mut all = st_bg
             .catalog
@@ -10142,6 +10219,12 @@ async fn wizard_disaster_plan_handler(
                     .unwrap_or_default()
             })
             .unwrap_or_default();
+        // Scope strictly to the active storage target & requested WORM subdirectory so preview
+        // matches live disaster execution and never leaks snapshots from other subdirectories.
+        all.retain(|r| {
+            (scope_tid_q.trim().is_empty() || r.target_id.eq_ignore_ascii_case(scope_tid_q.trim()))
+                && rel_path_within_subdir(&r.rel_path, &scope_sub_q)
+        });
         match raw_source_id.as_deref() {
             Some("") => {
                 all.retain(|r| {
@@ -10258,10 +10341,11 @@ async fn wizard_disaster_plan_handler(
             cli_quote(cfg.storage.smb_username.as_deref().unwrap_or_default())
         )
     };
-    let source_flag = sid_for_cli
-        .as_deref()
-        .map(|s| format!(" --source-id \"{}\"", cli_quote(s)))
-        .unwrap_or_default();
+    let source_flag = match raw_source_id_for_cli.as_deref() {
+        Some("") => " --source-id \"\"".to_string(),
+        Some(s) => format!(" --source-id \"{}\"", cli_quote(s)),
+        None => String::new(),
+    };
     let overwrite_flag = if allow_overwrite {
         " --allow-overwrite"
     } else {
@@ -10277,7 +10361,7 @@ async fn wizard_disaster_plan_handler(
         .unwrap_or_default();
     let cli_command = format!(
         "db2worm-restore {storage_cli_flag} --subdir \"{}\" prepare --database \"{}\"{source_flag} --target-db \"{}\"{overwrite_flag}{stop_flag} --output-dir ./restore-kit",
-        cli_quote(&cfg.storage.subdir),
+        cli_quote(&plan_subdir),
         cli_quote(&db_name),
         cli_quote(&target_db),
     );
@@ -10405,17 +10489,10 @@ async fn wizard_disaster_plan_handler(
                     .last()
                     .and_then(|s| s.server_utc_offset_minutes)
                     .or(first.server_utc_offset_minutes);
-                // Merge unique logical files across steps and require checksum support across ALL steps
-                // (matching `db2worm-restore` so a checksum-less DIFF/LOG never fails with Msg 3187).
-                let mut logical_files = Vec::new();
-                let mut seen_logical = std::collections::HashSet::new();
-                for step in &plan.steps {
-                    for lf in &step.logical_files {
-                        if seen_logical.insert(lf.logical_name.to_ascii_lowercase()) {
-                            logical_files.push(lf.clone());
-                        }
-                    }
-                }
+                // Preserve per-step logical file membership so post-FULL files emit MOVE on their
+                // introducing DIFF/LOG step rather than failing on the FULL statement.
+                let per_step_logical_files: Vec<Vec<_>> =
+                    plan.steps.iter().map(|s| s.logical_files.clone()).collect();
                 let use_checksum = plan
                     .steps
                     .iter()
@@ -10427,7 +10504,8 @@ async fn wizard_disaster_plan_handler(
                         allow_overwrite,
                         stop_at_utc: target_utc,
                         server_utc_offset_minutes: stopat_tz_offset,
-                        logical_files: &logical_files,
+                        logical_files: &first.logical_files,
+                        per_step_logical_files: &per_step_logical_files,
                         use_checksum,
                         skip_restore_test_suffix_guard: renamed_safe_target,
                         ..Default::default()

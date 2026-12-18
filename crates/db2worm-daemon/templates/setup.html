@@ -719,7 +719,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="field-grid-2" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="w3_subdir">{% if is_de %}WORM-Unterordner{% else %}WORM Subdir{% endif %}</label>
-          <input id="w3_subdir" type="text" value="{{ cfg_subdir }}" />
+          <input id="w3_subdir" type="text" value="{{ cfg_subdir }}" oninput="invalidateW3Plan()" />
         </div>
         <div class="field">
           <label class="field-label" for="w3_smb_once">{% if is_de %}Optionales Einmal-SMB-Passwort (nur im RAM){% else %}Optional One-Time SMB Password (RAM only){% endif %}</label>
@@ -1271,6 +1271,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const d = await apiPost('/api/wizard/disaster/plan', {
         database: db.name,
         source_id: typeof db.source_id === 'string' ? db.source_id : null,
+        source_worm_subdir: document.getElementById('w3_subdir')?.value || null,
         stop_at_utc: document.getElementById('w3_stop_at').value || null,
         target_database: document.getElementById('w3_target_db').value || (db.name + '_Recovered'),
         allow_overwrite: !!document.getElementById('w3_allow_overwrite')?.checked

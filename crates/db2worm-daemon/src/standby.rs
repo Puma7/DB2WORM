@@ -644,6 +644,8 @@ pub fn build_standby_restore_plan(
                         }
                     }
                 };
+                let per_step_logical_files: Vec<Vec<_>> =
+                    plan.steps.iter().map(|s| s.logical_files.clone()).collect();
                 let script = generate_mssql_restore_script_with_options(
                     &target_db,
                     &native_steps,
@@ -658,6 +660,7 @@ pub fn build_standby_restore_plan(
                         logical_files: first_full
                             .map(|s| s.logical_files.as_slice())
                             .unwrap_or(&[]),
+                        per_step_logical_files: &per_step_logical_files,
                         relocate_data_dir: relocate_str.as_deref(),
                         recovery_clause,
                         use_checksum: plan
@@ -2836,7 +2839,17 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                 } else {
                     let sp =
                         executor.translate_mssql_backup_path(Path::new(&files[idx].1), &work_dir);
-                    executor.read_mssql_filelist(&sp).await.unwrap_or_default()
+                    match executor.read_mssql_filelist(&sp).await {
+                        Ok(lf) => lf,
+                        Err(err) => {
+                            let _ = std::fs::remove_dir_all(&work_dir);
+                            return fail(format!(
+                                "Failed reading RESTORE FILELISTONLY for step {}/{}: {err}",
+                                idx + 1,
+                                files.len()
+                            ));
+                        }
+                    }
                 };
                 for lf in step_files {
                     if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
