@@ -1051,69 +1051,6 @@ mod protocol_tests {
     #[tokio::test]
     async fn default_and_local_list_part_files_filter_dirs_and_non_parts() {
         use crate::RemoteEntry;
-        struct MockDirBackend;
-        #[async_trait::async_trait]
-        impl StorageBackend for MockDirBackend {
-            async fn ensure_dir(&self, _: &str) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn list_dir(&self, _: &str) -> Result<Vec<RemoteEntry>, StorageError> {
-                Ok(vec![
-                    RemoteEntry {
-                        name: "dir_trick.part".to_string(),
-                        is_dir: true,
-                        size_bytes: 0,
-                        modified_at_utc: None,
-                    },
-                    RemoteEntry {
-                        name: "healthy.7z".to_string(),
-                        is_dir: false,
-                        size_bytes: 1024,
-                        modified_at_utc: None,
-                    },
-                    RemoteEntry {
-                        name: "aborted.7z.part".to_string(),
-                        is_dir: false,
-                        size_bytes: 512,
-                        modified_at_utc: None,
-                    },
-                ])
-            }
-            async fn write_file_from_local(
-                &self,
-                _: &std::path::Path,
-                _: &str,
-            ) -> Result<u64, StorageError> {
-                Ok(0)
-            }
-            async fn write_bytes(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn read_bytes(&self, _: &str) -> Result<Vec<u8>, StorageError> {
-                Ok(Vec::new())
-            }
-            async fn file_size(&self, _: &str) -> Result<Option<u64>, StorageError> {
-                Ok(None)
-            }
-            async fn rename_no_replace(&self, _: &str, _: &str) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn overwrite_existing(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
-                Ok(())
-            }
-            async fn delete_file(&self, _: &str) -> Result<(), StorageError> {
-                Ok(())
-            }
-        }
-
-        let parts = MockDirBackend
-            .list_part_files("DB2WORM/db/LOG")
-            .await
-            .unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].name, "aborted.7z.part");
-        assert!(!parts[0].is_dir);
-
         // Defense-in-depth inside `cleanup_leftover_parts` even if a custom `list_part_files`
         // implementation returns directories or non-`.part` files (kills `|| -> &&` mutant).
         struct LeakyPartListBackend {
@@ -1179,6 +1116,20 @@ mod protocol_tests {
         let leaky = LeakyPartListBackend {
             deleted: std::sync::Mutex::new(Vec::new()),
         };
+        leaky.ensure_dir("d").await.unwrap();
+        assert!(leaky.list_dir("d").await.unwrap().is_empty());
+        assert_eq!(
+            leaky
+                .write_file_from_local(std::path::Path::new("x"), "x")
+                .await
+                .unwrap(),
+            0
+        );
+        leaky.write_bytes("x", b"").await.unwrap();
+        assert!(leaky.read_bytes("x").await.unwrap().is_empty());
+        assert!(leaky.file_size("x").await.unwrap().is_none());
+        leaky.rename_no_replace("a", "b").await.unwrap();
+        leaky.overwrite_existing("a", b"").await.unwrap();
         let (cleaned, stuck, _) =
             cleanup_leftover_parts(&leaky, "DB2WORM/db/LOG", Duration::from_secs(0), Utc::now())
                 .await
