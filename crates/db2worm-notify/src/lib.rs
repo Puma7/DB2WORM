@@ -586,4 +586,29 @@ mod tests {
 
         tg_server.abort();
     }
+
+    #[test]
+    fn block3_notify_security_and_dedup_regressions() {
+        // 1) SmtpConfig rejects unknown fields (deny_unknown_fields, #35).
+        let bad_smtp = r#"{"host":"smtp.example.com","port":587,"username":"u","from":"a@example.com","to":["b@example.com"],"tls":"implicit_tls"}"#;
+        assert!(serde_json::from_str::<SmtpConfig>(bad_smtp).is_err());
+
+        // 2) Dedup preserves distinct IPv4 addresses & HTTP/SQL integer codes (#35).
+        let fp_ip1 = fingerprint_problems(&["Server 10.0.0.1 low disk".to_string()]);
+        let fp_ip2 = fingerprint_problems(&["Server 10.0.0.2 low disk".to_string()]);
+        assert_ne!(fp_ip1, fp_ip2);
+        let fp_401 = fingerprint_problems(&["Webhook returned HTTP 401".to_string()]);
+        let fp_503 = fingerprint_problems(&["Webhook returned HTTP 503".to_string()]);
+        assert_ne!(fp_401, fp_503);
+        let fp_sql1 = fingerprint_problems(&["DBCC Err 8939 table error".to_string()]);
+        let fp_sql2 = fingerprint_problems(&["DBCC Err 5001 table error".to_string()]);
+        assert_ne!(fp_sql1, fp_sql2);
+
+        // 3) RFC 2765 (::ffff:0:127.0.0.1) & 6to4 (2002:7f00:0001::) IPv6 SSRF blocked (#35).
+        assert!(validate_notification_url("http://[::ffff:0:127.0.0.1]/hook", false).is_err());
+        assert!(validate_notification_url("http://[2002:7f00:1::]/hook", false).is_err());
+        assert!(
+            validate_notification_url("http://[2002:a9fe:a9fe::]/latest/meta-data", true).is_err()
+        );
+    }
 }
