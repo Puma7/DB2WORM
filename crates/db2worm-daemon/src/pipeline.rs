@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -180,6 +181,21 @@ pub trait BackupProducer: Send + Sync {
         copy_only: bool,
         staging_dir: &Path,
     ) -> Result<ProducedBackup, PipelineError>;
+
+    /// Produces a backup while notifying `on_irreplaceable_log_committed` immediately after a
+    /// non-copy-only `BACKUP LOG` completes (or times out post-dispatch), before verification or
+    /// metadata queries run, so staging cleanup is disarmed even on cancellation/panic (#13).
+    async fn produce_backup_with_commit_hook(
+        &self,
+        database_name: &str,
+        backup_kind: BackupKind,
+        copy_only: bool,
+        staging_dir: &Path,
+        _on_irreplaceable_log_committed: &(dyn Fn(PathBuf) + Send + Sync),
+    ) -> Result<ProducedBackup, PipelineError> {
+        self.produce_backup(database_name, backup_kind, copy_only, staging_dir)
+            .await
+    }
 
     /// Optional post-backup SQL hook executed ONLY after the backup is safely published/journaled
     /// so a hook failure can NEVER trigger staging deletion of an already-truncated regular `.trn` (#114).
@@ -830,17 +846,26 @@ pub async fn replay_pending_uploads_for_source(
     Ok(replayed)
 }
 
-/// Optional RAII guard that removes a staging directory on error ONLY while armed.
-/// Armed during native backup (cleans failed partial `.bak`/`.trn`) and for re-takeable FULL/DIFF/COPY_ONLY;
-/// disarmed immediately after a regular native `LOG` succeeds so the only copy of those transactions is never deleted (#20).
+/// Optional RAII guard that removes a staging directory on error ONLY while armed and no
+/// irreplaceable regular `LOG` commit hook has fired. Sharing `committed` via `Arc<AtomicBool>`
+/// ensures even a panic or async cancellation after `BACKUP LOG` never deletes the `.trn` (#13, #20).
 struct ConditionalStagingGuard {
     dir: PathBuf,
     armed: bool,
+    committed: Arc<AtomicBool>,
 }
 
 impl ConditionalStagingGuard {
     fn new(dir: PathBuf) -> Self {
-        Self { dir, armed: true }
+        Self {
+            dir,
+            armed: true,
+            committed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn committed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.committed)
     }
 
     fn disarm(&mut self) {
@@ -850,7 +875,7 @@ impl ConditionalStagingGuard {
 
 impl Drop for ConditionalStagingGuard {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed && !self.committed.load(Ordering::Acquire) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -1003,10 +1028,72 @@ pub async fn execute_backup_pipeline_with_options(
         }
     };
 
-    // 3. Native Database Backup (if this fails, `staging_guard` cleans up any partial `.bak`/`.trn`!)
-    let produced = producer
-        .produce_backup(database_name, backup_kind, copy_only, &staging_dir)
-        .await?;
+    // 3. Native Database Backup (if native BACKUP fails before commit, `staging_guard` cleans up
+    //    partial `.bak`/`.trn`; once a non-copy-only `BACKUP LOG` commits, `committed_flag` disarms
+    //    cleanup immediately — even on subsequent VERIFYONLY/metadata errors, cancellation, or panic, #13).
+    let committed_flag = staging_guard.committed_flag();
+    let committed_log_path: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let on_irreplaceable_log_committed = |native_path: PathBuf| {
+        committed_flag.store(true, Ordering::Release);
+        if let Ok(mut slot) = committed_log_path.lock() {
+            *slot = Some(native_path);
+        }
+    };
+    let produced = match producer
+        .produce_backup_with_commit_hook(
+            database_name,
+            backup_kind,
+            copy_only,
+            &staging_dir,
+            &on_irreplaceable_log_committed,
+        )
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            if committed_flag.load(Ordering::Acquire) {
+                staging_guard.disarm();
+                let preserved_path = committed_log_path.lock().ok().and_then(|s| s.clone());
+                let note_path = preserved_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| staging_dir.display().to_string());
+                let marker = staging_dir.join("ATTENTION_REQUIRED_LOG_COMMITTED.txt");
+                let _ = std::fs::write(
+                    &marker,
+                    format!(
+                        "DB2WORM preserved this staging directory because BACKUP LOG completed (or timed out after dispatch) before a later step failed.\n\
+                         Database: {database_name}\n\
+                         Native file: {note_path}\n\
+                         Operation ID: {op_id}\n\
+                         Backup ID: {backup_id}\n\
+                         Error: {err}\n\
+                         Action required: inspect the .trn file before deleting; removing it creates an LSN gap.\n"
+                    ),
+                );
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "backup.log_preserved_after_post_backup_failure",
+                        "LOG_PRESERVED",
+                        format!(
+                            "Preserved staging dir '{}' for database '{database_name}' after post-BACKUP LOG failure: {err}",
+                            staging_dir.display()
+                        ),
+                    ));
+                }
+                warn!(
+                    operation_id = %op_id,
+                    db = database_name,
+                    staging_dir = %staging_dir.display(),
+                    native_file = %note_path,
+                    error = %err,
+                    "Disarmed staging cleanup because BACKUP LOG already ran; operator attention required (#13)"
+                );
+            }
+            return Err(err);
+        }
+    };
 
     let now = Utc::now();
     let is_irreplaceable_log = produced.backup_kind == BackupKind::Log && !produced.is_copy_only;
@@ -3033,5 +3120,161 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn post_backup_log_failure_preserves_trn_and_pre_commit_failure_cleans_staging() {
+        struct PostCommitFailProducer {
+            commit_before_fail: bool,
+        }
+
+        #[async_trait]
+        impl BackupProducer for PostCommitFailProducer {
+            async fn produce_backup(
+                &self,
+                _database_name: &str,
+                _backup_kind: BackupKind,
+                _copy_only: bool,
+                _staging_dir: &Path,
+            ) -> Result<ProducedBackup, PipelineError> {
+                Err(PipelineError::Producer(
+                    "unused direct produce_backup".to_string(),
+                ))
+            }
+
+            async fn produce_backup_with_commit_hook(
+                &self,
+                database_name: &str,
+                _backup_kind: BackupKind,
+                _copy_only: bool,
+                staging_dir: &Path,
+                on_irreplaceable_log_committed: &(dyn Fn(PathBuf) + Send + Sync),
+            ) -> Result<ProducedBackup, PipelineError> {
+                let trn_path = staging_dir.join(format!("{database_name}_log.trn"));
+                std::fs::write(&trn_path, b"TRUNCATED-LOG-PAYLOAD")?;
+                if self.commit_before_fail {
+                    on_irreplaceable_log_committed(trn_path);
+                    Err(PipelineError::Producer(
+                        "simulated RESTORE VERIFYONLY / header failure".to_string(),
+                    ))
+                } else {
+                    Err(PipelineError::Producer(
+                        "simulated pre-commit BACKUP LOG failure".to_string(),
+                    ))
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let storage_root = dir.path().join("storage");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&storage_root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(storage_root);
+        let backend = LocalStorageBackend::new(cfg.storage.local_path.as_ref().unwrap()).unwrap();
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+        let opts = PipelineExecutionOptions {
+            archive_format: ArchiveFormat::None,
+            ..Default::default()
+        };
+        let guard = DiskGuardConfig {
+            full_reserve_bytes: 0,
+            diff_reserve_bytes: 0,
+            log_reserve_bytes: 0,
+            ..Default::default()
+        };
+
+        // 1) Post-commit failure MUST preserve the .trn, write marker file, and record audit event (#13).
+        let err = execute_backup_pipeline_with_options(
+            &cfg,
+            &PostCommitFailProducer {
+                commit_before_fail: true,
+            },
+            None,
+            &backend,
+            &catalog,
+            "erp_log_post_fail",
+            BackupKind::Log,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Configured,
+            &guard,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("VERIFYONLY"));
+
+        let staging_entries: Vec<PathBuf> = std::fs::read_dir(data_dir.join("staging"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            staging_entries.len(),
+            1,
+            "committed .trn staging dir must survive post-BACKUP LOG failure"
+        );
+        assert!(
+            staging_entries[0]
+                .join("erp_log_post_fail_log.trn")
+                .is_file()
+        );
+        assert!(
+            staging_entries[0]
+                .join("ATTENTION_REQUIRED_LOG_COMMITTED.txt")
+                .is_file()
+        );
+        let events = catalog.lock().unwrap().list_audit_events(None, 10).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.action == "backup.log_preserved_after_post_backup_failure")
+        );
+
+        // 2) Pre-commit failure (hook never fired) MUST still clean up staging dir.
+        let pre_err = execute_backup_pipeline_with_options(
+            &cfg,
+            &PostCommitFailProducer {
+                commit_before_fail: false,
+            },
+            None,
+            &backend,
+            &catalog,
+            "erp_log_pre_fail",
+            BackupKind::Log,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Configured,
+            &guard,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(pre_err.to_string().contains("pre-commit"));
+        let remaining: Vec<PathBuf> = std::fs::read_dir(data_dir.join("staging"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].ends_with(staging_entries[0].file_name().unwrap()));
+
+        // 3) Guard dropped with committed=true (e.g. panic or future cancellation) keeps dir intact.
+        let cancel_dir = data_dir.join("cancel_staging_test");
+        std::fs::create_dir_all(&cancel_dir).unwrap();
+        let trn = cancel_dir.join("cancel.trn");
+        std::fs::write(&trn, b"KEEP").unwrap();
+        {
+            let guard = ConditionalStagingGuard::new(cancel_dir.clone());
+            guard.committed_flag().store(true, Ordering::Release);
+        }
+        assert!(trn.is_file());
     }
 }
