@@ -29,11 +29,45 @@ const fn default_min_free_disk_gb() -> u64 {
     20
 }
 
-/// Host identity, timezone, and health-check alert thresholds displayed on the Server Overview.
+/// Operational role of this DB2WORM host:
+/// - `Backup`: primary backup server (runs scheduled `FULL`/`DIFF`/`LOG` jobs -> WORM storage).
+/// - `Hotspare`: dedicated warm-standby / verification server (pauses backup schedules; runs Read-Only WORM sync + nightly `DBCC CHECKDB`).
+/// - `Combined`: runs both backup jobs and warm-standby restore tasks on the same host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerRole {
+    #[default]
+    Backup,
+    Hotspare,
+    Combined,
+}
+
+impl ServerRole {
+    #[must_use]
+    pub fn parse_or_default(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hotspare" | "standby" | "restore" => Self::Hotspare,
+            "combined" | "both" => Self::Combined,
+            _ => Self::Backup,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Backup => "backup",
+            Self::Hotspare => "hotspare",
+            Self::Combined => "combined",
+        }
+    }
+}
+
+/// Host identity, role, timezone, and health-check alert thresholds displayed on the Server Overview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerIdentityConfig {
     pub server_name: String,
+    pub role: ServerRole,
     pub timezone: String,
     pub health_check_enabled: bool,
     pub min_free_disk_gb: u64,
@@ -45,6 +79,7 @@ impl Default for ServerIdentityConfig {
     fn default() -> Self {
         Self {
             server_name: default_server_name(),
+            role: ServerRole::Backup,
             timezone: default_timezone(),
             health_check_enabled: true,
             min_free_disk_gb: default_min_free_disk_gb(),
@@ -1733,5 +1768,27 @@ mod tests {
             validate_multi_server_config(&server, std::slice::from_ref(&conn), &[], &[bad_sub_rt])
                 .is_err()
         );
+
+        // ServerRole parsing, stringification & backwards-compatible default deserialization
+        assert_eq!(ServerRole::parse_or_default("backup"), ServerRole::Backup);
+        assert_eq!(
+            ServerRole::parse_or_default("hotspare"),
+            ServerRole::Hotspare
+        );
+        assert_eq!(
+            ServerRole::parse_or_default("standby"),
+            ServerRole::Hotspare
+        );
+        assert_eq!(
+            ServerRole::parse_or_default("COMBINED"),
+            ServerRole::Combined
+        );
+        assert_eq!(ServerRole::parse_or_default("unknown"), ServerRole::Backup);
+        assert_eq!(ServerRole::Backup.as_str(), "backup");
+        assert_eq!(ServerRole::Hotspare.as_str(), "hotspare");
+        assert_eq!(ServerRole::Combined.as_str(), "combined");
+        let legacy_server: ServerIdentityConfig =
+            toml::from_str("server_name = \"LegacyHost\"\ntimezone = \"UTC\"\n").unwrap();
+        assert_eq!(legacy_server.role, ServerRole::Backup);
     }
 }

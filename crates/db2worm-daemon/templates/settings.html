@@ -56,13 +56,24 @@
   </div>
   <form method="post" action="/settings/server/save">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-    <div class="field-grid-3">
+    <div class="field-grid-2">
       <div class="field">
         <label class="field-label" for="server_name">
           {% if is_de %}Servername{% else %}Server Name{% endif %}
           <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Frei wählbarer Anzeigename dieses Servers (erscheint im Dashboard, in Alarmen und in Backup-Manifesten).{% else %}Display name for this server shown in the Dashboard, alerts, and backup manifests.{% endif %}">?</span>
         </label>
         <input id="server_name" type="text" name="server_name" value="{{ cfg_server_name }}" required />
+      </div>
+      <div class="field">
+        <label class="field-label" for="server_role">
+          {% if is_de %}Server-Rolle{% else %}Server Role{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Backup-Server (Server A): führt Backup-Jobs aus. Hotspare-Server (Server B): pausiert Backup-Zeitpläne, vermeidet falsche '0 Backup-DBs'-Warnungen und führt ausschließlich Read-Only WORM-Sync + nächtliches DBCC CHECKDB aus. Kombiniert: beides gleichzeitig.{% else %}Backup Server (Server A): runs scheduled backups. Hotspare Server (Server B): pauses backup schedules, hides bogus '0 backup DBs' warnings, uses Read-Only doctor storage checks, and runs continuous Warm-Standby sync + nightly DBCC CHECKDB. Combined: both.{% endif %}">?</span>
+        </label>
+        <select id="server_role" name="server_role">
+          <option value="backup"{% if cfg_server_role == "backup" %} selected{% endif %}>{% if is_de %}Backup-Server (Quelle → WORM){% else %}Backup Server (Source → WORM){% endif %}</option>
+          <option value="hotspare"{% if cfg_server_role == "hotspare" %} selected{% endif %}>{% if is_de %}Hotspare-Server (WORM → Warm-Standby + CHECKDB){% else %}Hotspare Server (WORM → Warm-Standby + CHECKDB){% endif %}</option>
+          <option value="combined"{% if cfg_server_role == "combined" %} selected{% endif %}>{% if is_de %}Kombiniert (Backup + Hotspare){% else %}Combined (Backup + Hotspare){% endif %}</option>
+        </select>
       </div>
       <div class="field">
         <label class="field-label" for="server_timezone">

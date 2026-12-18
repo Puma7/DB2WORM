@@ -25,7 +25,7 @@ use db2worm_restore::{
     select_latest_postgres_manifest, stage_and_decrypt_chain_with_options,
     stage_and_decrypt_postgres_dump_with_options,
 };
-use db2worm_storage::StorageBackend;
+use db2worm_storage::{StorageBackend, normalize_rel_path};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -2568,6 +2568,445 @@ pub async fn promote_standby_task_with_executor(
     summary
 }
 
+/// Input specification for a guided one-time Disaster Recovery restore (Wizard 3).
+#[derive(Debug, Clone)]
+pub struct DisasterRestoreRequest {
+    pub source_database: String,
+    pub source_id: Option<String>,
+    pub source_worm_subdir: String,
+    pub target_database: String,
+    pub stop_at_utc: Option<DateTime<Utc>>,
+    pub allow_overwrite: bool,
+    pub run_checkdb: bool,
+}
+
+/// Measured outcome of a guided one-time Disaster Recovery restore.
+#[derive(Debug, Clone, Serialize)]
+pub struct DisasterRestoreOutcome {
+    pub operation_id: OperationId,
+    pub source_database: String,
+    pub target_database: String,
+    pub passed: bool,
+    pub files_restored: usize,
+    pub duration_secs: u64,
+    pub covered_until_utc: Option<String>,
+    pub checkdb_passed: Option<bool>,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+fn attach_mssql_stopat_clause(
+    sql: &str,
+    stop_at_utc: DateTime<Utc>,
+    server_utc_offset_minutes: Option<i32>,
+) -> String {
+    let offset_mins = server_utc_offset_minutes.unwrap_or(0);
+    let local_iso = chrono::FixedOffset::east_opt(offset_mins.saturating_mul(60))
+        .map(|off| {
+            stop_at_utc
+                .with_timezone(&off)
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| stop_at_utc.format("%Y-%m-%dT%H:%M:%S").to_string());
+    let trimmed = sql.trim_end();
+    if let Some(without_semi) = trimmed.strip_suffix(';') {
+        format!("{without_semi}, STOPAT = '{local_iso}';")
+    } else {
+        format!("{trimmed}, STOPAT = '{local_iso}';")
+    }
+}
+
+/// Executes a guided one-time Point-in-Time Disaster Recovery restore directly from WORM storage
+/// onto `target_conn`, verifying SHA-256, enforcing overwrite protection (`allow_overwrite`),
+/// relocating files via `WITH MOVE`, bringing the database ONLINE (`WITH RECOVERY`), running
+/// `DBCC CHECKDB (DATA_PURITY)` on MS SQL (or keeping the verified PostgreSQL DB online), and
+/// recording measured RTO & audit trails.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_one_time_disaster_restore_with_executor(
+    req: &DisasterRestoreRequest,
+    target_conn: &DbmsConnectionConfig,
+    backend: &dyn StorageBackend,
+    archiver: Option<&SevenZipArchiver>,
+    catalog: &Mutex<CatalogStore>,
+    data_dir: &Path,
+    archive_password: Option<&SecretString>,
+    executor: &dyn StandbyTargetExecutor,
+    op_id: OperationId,
+) -> DisasterRestoreOutcome {
+    let started = Instant::now();
+    let fail = |msg: String| -> DisasterRestoreOutcome {
+        let dur = started.elapsed().as_secs();
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "disaster_restore.failed",
+                "E_DISASTER_RESTORE",
+                msg.clone(),
+            ));
+        }
+        DisasterRestoreOutcome {
+            operation_id: op_id,
+            source_database: req.source_database.clone(),
+            target_database: req.target_database.clone(),
+            passed: false,
+            files_restored: 0,
+            duration_secs: dur,
+            covered_until_utc: None,
+            checkdb_passed: None,
+            summary: msg.clone(),
+            error: Some(msg),
+        }
+    };
+
+    let source_db = req.source_database.trim();
+    let target_db = req.target_database.trim();
+    if source_db.is_empty() || target_db.is_empty() {
+        return fail("Source and target database names must not be empty.".to_string());
+    }
+    let clean_subdir = match normalize_rel_path(&req.source_worm_subdir) {
+        Ok(s) => s,
+        Err(err) => return fail(format!("Invalid WORM subdir: {err}")),
+    };
+    if target_conn.engine == DatabaseEngine::MsSql
+        && let Err(err) = quote_ident(target_db)
+    {
+        return fail(format!(
+            "Invalid MS SQL target database name '{target_db}': {err}"
+        ));
+    }
+
+    let timelines = match reconstruct_all_timelines(backend, &clean_subdir).await {
+        Ok(t) => t,
+        Err(err) => {
+            return fail(format!(
+                "Failed to scan WORM storage '{clean_subdir}': {err}"
+            ));
+        }
+    };
+    let req_source_id = req
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(timeline) = timelines.into_iter().find(|t| {
+        t.engine == target_conn.engine
+            && t.database_name.eq_ignore_ascii_case(source_db)
+            && req_source_id.is_none_or(|sid| {
+                t.source_id
+                    .as_deref()
+                    .is_some_and(|tsid| tsid.eq_ignore_ascii_case(sid))
+            })
+    }) else {
+        return fail(format!(
+            "No {:?} backups found in WORM folder '{clean_subdir}' matching database '{source_db}'.",
+            target_conn.engine
+        ));
+    };
+
+    let work_dir = data_dir
+        .join("standby_work")
+        .join(format!("disaster_{op_id}"));
+    if let Err(err) = std::fs::create_dir_all(&work_dir) {
+        return fail(format!(
+            "Failed creating disaster-restore working dir '{}': {err}",
+            work_dir.display()
+        ));
+    }
+
+    let outcome = match target_conn.engine {
+        DatabaseEngine::MsSql => {
+            let plan = match build_mssql_plan_from_manifests(&timeline.manifests, req.stop_at_utc) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(format!(
+                        "No valid MS SQL restore chain for '{source_db}': {err}"
+                    ));
+                }
+            };
+
+            let existing_state = match executor.query_mssql_db_state(target_db).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(format!("Failed querying target DB '{target_db}': {err}"));
+                }
+            };
+            if existing_state != TargetDbState::NotFound && !req.allow_overwrite {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return fail(format!(
+                    "Target database '{target_db}' already exists ({existing_state:?}). Choose a new target name (e.g. '{source_db}_Recovered') or explicitly confirm overwrite."
+                ));
+            }
+            if existing_state != TargetDbState::NotFound
+                && let Err(err) = executor.disconnect_mssql_sessions(target_db).await
+            {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return fail(format!(
+                    "Failed disconnecting sessions on '{target_db}' before overwrite: {err}"
+                ));
+            }
+
+            let files = match stage_and_decrypt_chain_with_options(
+                backend,
+                &clean_subdir,
+                &timeline.manifests,
+                Some(&timeline.manifest_dirs),
+                &plan,
+                archiver,
+                archive_password,
+                &work_dir,
+            )
+            .await
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(format!(
+                        "Failed downloading/decrypting chain for '{source_db}': {err}"
+                    ));
+                }
+            };
+
+            let (data_d, log_d) = match executor.query_mssql_default_dirs().await {
+                Ok(dirs) => dirs,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(format!(
+                        "Failed querying SQL Server default data/log paths: {err}"
+                    ));
+                }
+            };
+            let first_server_path =
+                executor.translate_mssql_backup_path(Path::new(&files[0].1), &work_dir);
+            let full_step = &plan.steps[0];
+            let logical_files = if !full_step.logical_files.is_empty() {
+                full_step.logical_files.clone()
+            } else {
+                match executor.read_mssql_filelist(&first_server_path).await {
+                    Ok(lf) => lf,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(format!("Failed reading RESTORE FILELISTONLY: {err}"));
+                    }
+                }
+            };
+            if let Err(err) =
+                validate_mssql_relocated_moves(target_db, &logical_files, &data_d, &log_d)
+            {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return fail(err);
+            }
+
+            for (idx, (kind, local_path)) in files.iter().enumerate() {
+                let is_first = idx == 0;
+                let is_last = idx + 1 == files.len();
+                let recovery = if is_last {
+                    MsSqlStepRecovery::Recovery
+                } else {
+                    MsSqlStepRecovery::NoRecovery
+                };
+                let server_path =
+                    executor.translate_mssql_backup_path(Path::new(local_path), &work_dir);
+                let step_meta = &plan.steps[idx];
+                let use_checksum = step_meta.has_backup_checksums.unwrap_or(true);
+                let mut sql = match build_mssql_restore_step_sql_with_checksum(
+                    target_db,
+                    *kind,
+                    &server_path,
+                    &recovery,
+                    is_first && req.allow_overwrite,
+                    use_checksum,
+                    if is_first {
+                        logical_files.as_slice()
+                    } else {
+                        &[]
+                    },
+                    Some(&data_d),
+                    Some(&log_d),
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(format!("Failed building RESTORE SQL: {err}"));
+                    }
+                };
+                if is_last
+                    && *kind == BackupKind::Log
+                    && let Some(stop_utc) = req.stop_at_utc
+                {
+                    sql = attach_mssql_stopat_clause(
+                        &sql,
+                        stop_utc,
+                        step_meta.server_utc_offset_minutes,
+                    );
+                }
+                if let Err(err) = executor.execute_mssql_sql(&sql).await {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(format!(
+                        "RESTORE step {}/{} ({kind:?}) failed for '{target_db}': {err}",
+                        idx + 1,
+                        files.len()
+                    ));
+                }
+            }
+
+            let (checkdb_passed, checkdb_note) = if req.run_checkdb {
+                match executor.run_mssql_checkdb(target_db).await {
+                    Ok(rep) => (Some(rep.passed), rep.summary),
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(format!(
+                            "Database '{target_db}' restored ONLINE, but DBCC CHECKDB failed: {err}"
+                        ));
+                    }
+                }
+            } else {
+                (None, "DBCC CHECKDB skipped by operator".to_string())
+            };
+
+            let dur = started.elapsed().as_secs();
+            let passed = checkdb_passed.unwrap_or(true);
+            let covered_iso = plan.covered_until_utc.to_rfc3339();
+            let summary_text = format!(
+                "Disaster Recovery restored '{source_db}' -> '{target_db}' ({} file(s), covered until {covered_iso}, RTO {dur}s): {checkdb_note}",
+                files.len()
+            );
+            record_standby_restore_test(
+                catalog,
+                op_id,
+                source_db,
+                plan.covered_until_utc,
+                dur,
+                files.len(),
+                passed,
+                &summary_text,
+            );
+            if let Ok(cat) = catalog.lock() {
+                let ev = if passed {
+                    AuditEvent::success(op_id, "disaster_restore.complete", summary_text.clone())
+                } else {
+                    AuditEvent::failure(
+                        op_id,
+                        "disaster_restore.corrupt",
+                        "E_CHECKDB_CORRUPTION",
+                        summary_text.clone(),
+                    )
+                };
+                let _ = cat.record_audit_event(&ev);
+            }
+            DisasterRestoreOutcome {
+                operation_id: op_id,
+                source_database: source_db.to_string(),
+                target_database: target_db.to_string(),
+                passed,
+                files_restored: files.len(),
+                duration_secs: dur,
+                covered_until_utc: Some(covered_iso),
+                checkdb_passed,
+                summary: summary_text.clone(),
+                error: if passed { None } else { Some(summary_text) },
+            }
+        }
+        DatabaseEngine::PostgreSql => {
+            let cutoff = req.stop_at_utc.unwrap_or_else(Utc::now);
+            let selected = timeline
+                .manifests
+                .iter()
+                .filter(|m| m.backup_kind == BackupKind::Full && m.created_at_utc <= cutoff)
+                .max_by_key(|m| m.created_at_utc)
+                .or_else(|| {
+                    timeline
+                        .manifests
+                        .iter()
+                        .filter(|m| m.backup_kind == BackupKind::Full)
+                        .max_by_key(|m| m.created_at_utc)
+                });
+            let Some(manifest) = selected else {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return fail(format!(
+                    "No PostgreSQL FULL dump found for '{source_db}' in WORM folder '{clean_subdir}'."
+                ));
+            };
+            let dump_path = match stage_and_decrypt_postgres_dump_with_options(
+                backend,
+                &clean_subdir,
+                manifest,
+                Some(&timeline.manifest_dirs),
+                archiver,
+                archive_password,
+                &work_dir,
+            )
+            .await
+            {
+                Ok((p, _)) => p,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(format!(
+                        "Failed staging PostgreSQL dump for '{source_db}': {err}"
+                    ));
+                }
+            };
+            match executor
+                .restore_and_verify_postgres(
+                    target_db,
+                    Path::new(&dump_path),
+                    req.allow_overwrite,
+                    false,
+                )
+                .await
+            {
+                Ok(detail) => {
+                    let dur = started.elapsed().as_secs();
+                    let covered_iso = manifest.created_at_utc.to_rfc3339();
+                    let summary_text = format!(
+                        "Disaster Recovery restored PostgreSQL '{source_db}' -> '{target_db}' (dump {covered_iso}, RTO {dur}s): {detail}"
+                    );
+                    record_standby_restore_test(
+                        catalog,
+                        op_id,
+                        source_db,
+                        manifest.created_at_utc,
+                        dur,
+                        1,
+                        true,
+                        &summary_text,
+                    );
+                    if let Ok(cat) = catalog.lock() {
+                        let _ = cat.record_audit_event(&AuditEvent::success(
+                            op_id,
+                            "disaster_restore.complete",
+                            summary_text.clone(),
+                        ));
+                    }
+                    DisasterRestoreOutcome {
+                        operation_id: op_id,
+                        source_database: source_db.to_string(),
+                        target_database: target_db.to_string(),
+                        passed: true,
+                        files_restored: 1,
+                        duration_secs: dur,
+                        covered_until_utc: Some(covered_iso),
+                        checkdb_passed: Some(true),
+                        summary: summary_text,
+                        error: None,
+                    }
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(format!(
+                        "PostgreSQL restore failed for '{source_db}' -> '{target_db}': {err}"
+                    ));
+                }
+            }
+        }
+    };
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    outcome
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -4532,5 +4971,60 @@ mod tests {
             "online standby DB must refuse automatic overwrite: {:?}",
             run_refused.failed_dbs
         );
+
+        // One-time Disaster Recovery: refuses overwrite when target exists & allow_overwrite=false,
+        // succeeds with WITH MOVE + WITH RECOVERY + STOPAT + DBCC CHECKDB when restoring to a new DB!
+        let dr_refused = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "db_alpha".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "db_alpha".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: true,
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert!(!dr_refused.passed);
+        assert!(dr_refused.summary.contains("already exists"));
+
+        let dr_ok = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "db_alpha".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "db_alpha_Recovered".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: true,
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert!(dr_ok.passed, "disaster restore failed: {}", dr_ok.summary);
+        assert_eq!(dr_ok.files_restored, 1);
+        assert_eq!(dr_ok.checkdb_passed, Some(true));
+        let stopat_sql = attach_mssql_stopat_clause(
+            "USE [master]; RESTORE LOG [db] FROM DISK = N'a.trn' WITH RECOVERY, CHECKSUM;",
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 18, 9, 35, 0).unwrap(),
+            Some(60),
+        );
+        assert!(stopat_sql.ends_with("STOPAT = '2026-12-18T10:35:00';"));
     }
 }

@@ -3551,4 +3551,446 @@ mod tests {
         mock_server.abort();
         server.abort();
     }
+
+    #[tokio::test]
+    async fn web_ui_guided_3_wizards_and_server_role_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("db2worm.toml");
+        let data_dir = tmp.path().join("data");
+        let worm_dir = tmp.path().join("worm");
+        std::fs::create_dir_all(worm_dir.join("DB2WORM")).unwrap();
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: db2worm_core::NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir.clone());
+        cfg.storage.smb_unc = None;
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new(cfg.clone(), catalog, cfg_path.clone()));
+        let csrf = state.csrf_token.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1) First-run Dashboard invites into the 3-Wizard Setup Hub
+        let dash_first = client
+            .get(format!("{base}/?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(dash_first.contains("first-run-wizard-banner"));
+        assert!(dash_first.contains("/setup?wizard=backup"));
+        assert!(dash_first.contains("/setup?wizard=hotspare"));
+        assert!(dash_first.contains("/setup?wizard=disaster"));
+
+        // 2) GET /setup?lang=en and ?lang=de render all 3 wizard cards + Least-Privilege SQL
+        let setup_en = client
+            .get(format!("{base}/setup?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(setup_en.contains("hub-card-backup"));
+        assert!(setup_en.contains("hub-card-hotspare"));
+        assert!(setup_en.contains("hub-card-disaster"));
+        assert!(setup_en.contains("GRANT CREATE DATABASE TO [db2worm_backup]"));
+        assert!(setup_en.contains("pg_read_all_data"));
+
+        let setup_de = client
+            .get(format!("{base}/setup?lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(setup_de.contains("Backup-Server einrichten"));
+        assert!(setup_de.contains("Permanenten Hotspare-Server einrichten"));
+        assert!(setup_de.contains("Einmalige Disaster-Recovery-Wiederherstellung"));
+
+        // 3) Wizard 1: Backup Server Apply (and encrypted Production gate check)
+        let w1_bad_prod: serde_json::Value = client
+            .post(format!("{base}/api/wizard/backup/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-PROD-01",
+                "timezone": "Europe/Berlin",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "username": "db2worm_backup",
+                "selection_mode": "selected",
+                "selected_databases": ["SalesDb"],
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "encrypt_archives": true,
+                "recovery_key_confirmed": false,
+                "mode": "production",
+                "start_first_backup": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w1_bad_prod["ok"], false);
+
+        let w1_ok: serde_json::Value = client
+            .post(format!("{base}/api/wizard/backup/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-PROD-01",
+                "timezone": "Europe/Berlin",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "username": "db2worm_backup",
+                "selection_mode": "selected",
+                "selected_databases": ["SalesDb"],
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "encrypt_archives": false,
+                "schedule_preset": "tight",
+                "telegram_chat_id": "-100987654321",
+                "mode": "test",
+                "start_first_backup": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w1_ok["ok"], true, "backup wizard failed: {w1_ok}");
+        assert_eq!(w1_ok["server_role"], "backup");
+        let after_w1 = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(after_w1.server.role, db2worm_daemon::ServerRole::Backup);
+        assert_eq!(after_w1.schedule.log_interval_minutes, 5);
+        assert_eq!(after_w1.schedule.log_offset_minute, 2);
+        assert_eq!(after_w1.jobs.len(), 1);
+        assert_eq!(after_w1.jobs[0].selected_databases, vec!["SalesDb"]);
+        assert_eq!(
+            after_w1.notify.telegram.as_ref().unwrap().chat_id,
+            "-100987654321"
+        );
+
+        // 4) Wizard 2: Hotspare Server Apply -> role=hotspare hides bogus 0-DB warning on Dashboard!
+        // Clear backup jobs first via Hotspare role on a clean Hotspare server check:
+        let w2_ok: serde_json::Value = client
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-HOTSPARE-02",
+                "combined_mode": false,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "instance_name": "HOTSPARE",
+                "username": "db2worm_restore",
+                "source_database": "SalesDb",
+                "standby_mode": "standby",
+                "poll_interval_minutes": 15,
+                "checkdb_hour_utc": 3,
+                "start_initial_sync": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w2_ok["ok"], true, "hotspare wizard failed: {w2_ok}");
+        assert_eq!(w2_ok["server_role"], "hotspare");
+        let after_w2 = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(after_w2.server.role, db2worm_daemon::ServerRole::Hotspare);
+        assert_eq!(after_w2.restore_tasks.len(), 1);
+        assert_eq!(after_w2.restore_tasks[0].checkdb_hour_utc, Some(3));
+        assert!(after_w2.restore_tasks[0].verify_checkdb);
+
+        let dash_hs = client
+            .get(format!("{base}/?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(dash_hs.contains("hotspare-kpi-grid"));
+        assert!(dash_hs.contains("Role: Hotspare Server"));
+        assert!(!dash_hs.contains("Zero enabled databases configured"));
+
+        // Wizard doctor in Hotspare mode runs Read-Only storage check & pauses backup schedule cleanly
+        let doc_json: serde_json::Value = client
+            .post(format!("{base}/api/wizard/doctor"))
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(doc_json["ok"], true);
+        let checks = doc_json["checks"].as_array().unwrap();
+        assert!(
+            checks.iter().any(|c| c["name"] == "schedule"
+                && c["detail"].as_str().unwrap_or("").contains("hotspare"))
+        );
+        assert!(checks.iter().any(|c| {
+            c["name"] == "storage"
+                && c["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Read-only WORM source verified")
+        }));
+
+        // 5) Wizard 3: Seed a real manifest in WORM dir -> Reconstruct -> Plan -> Live Execute guards
+        let full_dir = worm_dir.join("DB2WORM").join("SalesDb").join("FULL");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        let bak_bytes = b"simulated-native-mssql-full";
+        let bak_path = full_dir.join("SalesDb_FULL_01.bak");
+        std::fs::write(&bak_path, bak_bytes).unwrap();
+        let (bak_sha, bak_len) = db2worm_core::sha256_file(&bak_path).unwrap();
+        let now_utc = chrono::Utc::now();
+        let manifest = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: db2worm_core::BackupId::new(),
+            database_name: "SalesDb".to_string(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            backup_kind: db2worm_core::BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now_utc,
+            created_at_epoch: now_utc.timestamp(),
+            original_file_name: "SalesDb_FULL_01.bak".to_string(),
+            original_size_bytes: bak_len,
+            archive_file_name: "SalesDb_FULL_01.bak".to_string(),
+            archive_size_bytes: bak_len,
+            archive_sha256: bak_sha,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 50_000_000_000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Standard,
+            mssql_lsn: Some(db2worm_core::MsSqlLsnMetadata {
+                backup_set_guid: "11111111-2222-3333-4444-555555555555".to_string(),
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "150".to_string(),
+                database_backup_lsn: "0".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-001".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(now_utc),
+                backup_finish_utc: Some(now_utc),
+                server_utc_offset_minutes: Some(60),
+                logical_files: vec![db2worm_core::MsSqlLogicalFile {
+                    logical_name: "SalesDb".to_string(),
+                    file_type: "D".to_string(),
+                    physical_name: r"C:\SQL\SalesDb.mdf".to_string(),
+                }],
+                has_backup_checksums: Some(true),
+            }),
+            pg_globals_status: None,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            source_id: None,
+        };
+        std::fs::write(
+            full_dir.join("SalesDb_FULL_01.bak.manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Anti-exfiltration (#92): unsaved SMB host without one-time password rejected!
+        let exfil_res: serde_json::Value = client
+            .post(format!("{base}/api/wizard/reconstruct"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "storage_type": "smb",
+                "network_profile": "offline_lan",
+                "smb_unc": r"\\100.64.88.99\evil"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(exfil_res["ok"], false);
+
+        let recon_res: serde_json::Value = client
+            .post(format!("{base}/api/wizard/reconstruct"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "subdir": "DB2WORM"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recon_res["ok"], true, "reconstruct failed: {recon_res}");
+        assert!(recon_res["reconstructed_count"].as_u64().unwrap_or(0) >= 1);
+
+        let plan_res: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "SalesDb",
+                "target_database": "SalesDb_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan_res["ok"], true, "disaster plan failed: {plan_res}");
+        assert_eq!(plan_res["steps"].as_array().unwrap().len(), 1);
+        assert!(
+            plan_res["restore_script"]
+                .as_str()
+                .unwrap_or("")
+                .contains("RESTORE DATABASE [SalesDb_Recovered]")
+        );
+        assert!(
+            plan_res["cli_command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--target-db \"SalesDb_Recovered\"")
+        );
+
+        // Live Disaster Execute guards: unknown connection (#92), system DB, traversal subdir & unconfirmed overwrite blocked!
+        let dr_bad_conn: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": "unsaved-attacker-conn",
+                "source_database": "SalesDb",
+                "target_database": "SalesDb_Recovered"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dr_bad_conn["ok"], false);
+
+        let saved_conn_id = after_w2.connections[0].id.clone();
+        let dr_sys_db: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": saved_conn_id,
+                "source_database": "SalesDb",
+                "target_database": "master",
+                "allow_overwrite": true,
+                "confirm_overwrite": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dr_sys_db["ok"], false);
+
+        let dr_bad_subdir: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": saved_conn_id,
+                "source_database": "SalesDb",
+                "source_worm_subdir": "../../etc",
+                "target_database": "SalesDb_Recovered"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dr_bad_subdir["ok"], false);
+
+        let dr_unconfirmed: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": saved_conn_id,
+                "source_database": "SalesDb",
+                "target_database": "SalesDb",
+                "allow_overwrite": true,
+                "confirm_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dr_unconfirmed["ok"], false);
+
+        let dr_dispatched: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": after_w2.connections[0].id,
+                "source_database": "SalesDb",
+                "target_database": "SalesDb_Recovered",
+                "allow_overwrite": false,
+                "run_checkdb": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dr_dispatched["ok"], true);
+        assert!(dr_dispatched["job_id"].as_str().is_some());
+
+        // 6) Settings Section 0 also persists server_role=combined cleanly
+        let role_save = client
+            .post(format!("{base}/settings/server/save"))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("server_name", "SQL-COMBINED-01"),
+                ("server_role", "combined"),
+                ("timezone", "Europe/Berlin"),
+                ("min_free_disk_gb", "25"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(role_save.status(), reqwest::StatusCode::OK);
+        let combined_cfg = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(
+            combined_cfg.server.role,
+            db2worm_daemon::ServerRole::Combined
+        );
+
+        server.abort();
+    }
 }
