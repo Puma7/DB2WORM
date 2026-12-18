@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -43,11 +44,12 @@ pub fn sha256_file_with_cancel(
             path: path.display().to_string(),
             source,
         })?;
-        if read == 0 {
+        let Some(chunk_len) = NonZeroUsize::new(read) else {
             break;
-        }
-        hasher.update(&buf[..read]);
-        total_bytes = total_bytes.saturating_add(read as u64);
+        };
+        let n = chunk_len.get();
+        hasher.update(&buf[..n]);
+        total_bytes = total_bytes.saturating_add(n as u64);
     }
 
     let digest = hex::encode(hasher.finalize());
