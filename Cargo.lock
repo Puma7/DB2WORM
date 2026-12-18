@@ -776,6 +776,7 @@ version = "1.0.0-rc.9"
 dependencies = [
  "chrono",
  "db2worm-core",
+ "futures-util",
  "serde",
  "thiserror",
  "tiberius-ng",

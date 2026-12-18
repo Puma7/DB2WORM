@@ -868,36 +868,9 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates multi-server identity, DBMS connections, backup jobs, and restore/mirror tasks.
-/// Normalizes a database instance endpoint tuple so loopback aliases (`127.0.0.1`, `localhost`,
-/// `::1`, `.`, `(local)`) and default ports compare identically (#27).
-#[must_use]
-pub fn normalize_db_instance_key(
-    engine: DatabaseEngine,
-    host: &str,
-    port: Option<u16>,
-    instance_name: Option<&str>,
-) -> (DatabaseEngine, String, u16, String) {
-    let h = host.trim().to_ascii_lowercase();
-    let canon_host = match h.as_str() {
-        "localhost" | "127.0.0.1" | "::1" | "." | "(local)" => "localhost".to_string(),
-        _ => h,
-    };
-    let inst = instance_name
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let eff_port = match port {
-        Some(p) if p > 0 => p,
-        _ if engine == DatabaseEngine::PostgreSql => 5432,
-        _ if !inst.is_empty() => 0,
-        _ => 1433,
-    };
-    (engine, canon_host, eff_port, inst)
-}
+pub use db2worm_core::normalize_db_instance_key;
 
-/// Single Source of Truth safety guard refusing any Hotspare / standby restore task that would
-/// overwrite an active backup source database on the same DBMS instance (#27).
+/// Daemon configuration adapter over [`db2worm_core::evaluate_hotspare_source_collision`] (#27).
 #[must_use]
 pub fn check_hotspare_source_collision(
     legacy_databases: &[crate::config::DatabaseTargetConfig],
@@ -914,12 +887,12 @@ pub fn check_hotspare_source_collision(
         target_conn.instance_name.as_deref(),
     );
     let mut same_instance_all_non_system = false;
-    let mut active_source_dbs: Vec<String> = Vec::new();
+    let mut active_source_dbs: Vec<&str> = Vec::new();
     for db in legacy_databases.iter().filter(|d| d.enabled) {
         if normalize_db_instance_key(db.engine, &db.host, db.port, db.instance_name.as_deref())
             == target_key
         {
-            active_source_dbs.push(db.name.trim().to_string());
+            active_source_dbs.push(db.name.trim());
         }
     }
     for job in jobs.iter().filter(|j| j.enabled) {
@@ -939,41 +912,21 @@ pub fn check_hotspare_source_collision(
                 }
                 DatabaseSelectionMode::Selected => {
                     for db_name in &job.selected_databases {
-                        if !db_name.trim().is_empty() {
-                            active_source_dbs.push(db_name.trim().to_string());
+                        let trimmed = db_name.trim();
+                        if !trimmed.is_empty() {
+                            active_source_dbs.push(trimmed);
                         }
                     }
                 }
             }
         }
     }
-    if !same_instance_all_non_system && active_source_dbs.is_empty() {
-        return None;
-    }
-    if same_instance_all_non_system {
-        return Some(
-            "Safety guard: Hotspare target points to a database instance with an active 'All Non-System Databases' backup job. Overwriting databases on that same instance risks dropping live production databases — point the Hotspare task at a separate Server B or switch the backup job to Selected Databases with a distinct Target Database Name.".to_string(),
-        );
-    }
-    if source_database.trim() == "*" {
-        return Some(
-            "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring would overwrite live production databases — point the Hotspare task at a separate Server B or choose a single source database with a distinct target database name (e.g. 'SalesDb_Standby').".to_string(),
-        );
-    }
-    let effective_target = target_database_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| source_database.trim());
-    if active_source_dbs
-        .iter()
-        .any(|src| src.eq_ignore_ascii_case(effective_target))
-    {
-        return Some(format!(
-            "Safety guard: Hotspare target database '{effective_target}' collides with an active backup source on the same database instance. Enter a distinct Target Database Name (e.g. '{}_Standby') that is not backed up by this instance.",
-            source_database.trim()
-        ));
-    }
-    None
+    db2worm_core::evaluate_hotspare_source_collision(
+        same_instance_all_non_system,
+        &active_source_dbs,
+        source_database,
+        target_database_name,
+    )
 }
 
 pub fn validate_multi_server_config(

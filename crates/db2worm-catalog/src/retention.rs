@@ -58,6 +58,24 @@ fn parse_lsn(raw: &str) -> Option<u128> {
     raw.parse::<u128>().ok()
 }
 
+/// Computes a canonical grouping key matching database case-sensitivity rules:
+/// MS SQL identifiers are case-insensitive; PostgreSQL identifiers preserve case (#36).
+#[must_use]
+pub fn catalog_identity_key(
+    engine: db2worm_core::DatabaseEngine,
+    source_id: Option<&str>,
+    database_name: &str,
+) -> String {
+    let raw = source_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(database_name);
+    match engine {
+        db2worm_core::DatabaseEngine::MsSql => raw.to_ascii_lowercase(),
+        db2worm_core::DatabaseEngine::PostgreSql => raw.to_string(),
+    }
+}
+
 /// Evaluates which backups may be safely purged without breaking any retained
 /// FULL -> DIFF -> LOG restore chain (including bridge LOGs crossing the retention cutoff, #8),
 /// violating active WORM lock timers, or stalling Test-mode COPY_ONLY pruning (#67).
@@ -68,16 +86,10 @@ pub fn plan_retention(
     now_utc: DateTime<Utc>,
 ) -> RetentionPlan {
     // Group strictly by `(engine, normalized_identity)` matching `CatalogStore::database_summaries`
-    // so multi-engine DBs, blank `source_id`, and case-variant DB names never collide or split (#121).
+    // so multi-engine DBs, blank `source_id`, and MS SQL/PG casing rules stay exact (#36, #121).
     let mut by_db: HashMap<(DatabaseEngine, String), Vec<&BackupManifest>> = HashMap::new();
     for m in manifests {
-        let identity = m
-            .source_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&m.database_name)
-            .to_ascii_lowercase();
+        let identity = catalog_identity_key(m.engine, m.source_id.as_deref(), &m.database_name);
         by_db.entry((m.engine, identity)).or_default().push(m);
     }
 

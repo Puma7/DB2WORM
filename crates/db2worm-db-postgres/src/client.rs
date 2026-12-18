@@ -301,14 +301,14 @@ pub async fn run_basebackup_and_verify(cfg: &PgConfig, output_dir: &Path) -> Res
     )
     .await;
     if let Err(PgError::CommandFailed { ref stderr, .. }) = verify_res {
-        let lower = stderr.to_ascii_lowercase();
-        let tar_unsupported = lower.contains("tar")
-            || lower.contains("not a plain")
-            || lower.contains("cannot verify")
-            || lower.contains("unrecognized option");
-        if tar_unsupported {
+        let pg_major = check_pg_tool_version(cfg, "pg_verifybackup")
+            .await
+            .ok()
+            .and_then(|v| parse_pg_major_version(&v));
+        if should_ignore_pg_verifybackup_tar_error(stderr, pg_major) {
             warn!(
                 output = %output_dir.display(),
+                pg_major = ?pg_major,
                 stderr = %stderr,
                 "pg_verifybackup does not support tar-format base backups on this PostgreSQL client version; backup_manifest JSON validated"
             );
@@ -503,10 +503,13 @@ async fn drop_database_force(
     };
 
     let drop_force = format!("DROP DATABASE IF EXISTS {quoted_ident} WITH (FORCE);");
-    if run_admin(drop_force).await.is_ok() {
-        return Ok(());
+    match run_admin(drop_force).await {
+        Ok(()) => return Ok(()),
+        Err(err) if is_missing_drop_force_syntax_error(&err) => {
+            // PostgreSQL 12 lacks `DROP DATABASE ... WITH (FORCE)`: terminate backends first, then drop (#114, #36).
+        }
+        Err(err) => return Err(err),
     }
-    // PostgreSQL 12 lacks `DROP DATABASE ... WITH (FORCE)`: terminate backends first, then drop (#114).
     let escaped_lit = target_db.replace('\'', "''");
     let _ = run_admin(format!(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
@@ -514,6 +517,96 @@ async fn drop_database_force(
     ))
     .await;
     run_admin(format!("DROP DATABASE IF EXISTS {quoted_ident};")).await
+}
+
+fn parse_pg_major_version(version_line: &str) -> Option<u32> {
+    let tail = version_line
+        .split_once("(PostgreSQL)")
+        .map_or(version_line, |(_, rest)| rest);
+    for token in tail.split_whitespace() {
+        let digits: String = token.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            return digits.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Returns true ONLY for the real PostgreSQL 13-17 `pg_verifybackup` failure mode where tar-format
+/// base backup archives (`base.tar`, `pg_wal.tar`, etc.) are reported as present on disk but not in
+/// `backup_manifest`, alongside manifest entries residing inside those archives. PostgreSQL 18+
+/// supports tar verification natively, so all errors fail (#22).
+fn should_ignore_pg_verifybackup_tar_error(stderr: &str, pg_major: Option<u32>) -> bool {
+    if pg_major.is_some_and(|v| v >= 18) {
+        return false;
+    }
+    let error_lines: Vec<String> = {
+        let all: Vec<String> = stderr
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let explicit: Vec<String> = all
+            .iter()
+            .filter(|l| l.contains("error:"))
+            .cloned()
+            .collect();
+        if explicit.is_empty() { all } else { explicit }
+    };
+    if error_lines.is_empty() {
+        return false;
+    }
+    let mut saw_tar_on_disk = false;
+    for line in &error_lines {
+        if line.contains("checksum")
+            || line.contains("could not open")
+            || line.contains("could not parse")
+            || line.contains("size mismatch")
+            || line.contains("corrupt")
+            || line.contains("does not match")
+            || line.contains("invalid")
+            || line.contains("permission denied")
+            || line.contains("unrecognized")
+        {
+            return false;
+        }
+        let is_on_disk_not_in_manifest = line
+            .contains("is present on disk but not in the manifest")
+            || line.contains("is present on disk, but not in the manifest");
+        let is_in_manifest_not_on_disk = line
+            .contains("is present in the manifest but not on disk")
+            || line.contains("is present in the manifest, but not on disk");
+        let is_tar_entry = line.contains(".tar\"")
+            || line.contains(".tar.gz\"")
+            || line.contains(".tar.zst\"")
+            || line.contains(".tar.lz4\"")
+            || line.contains(".tar'")
+            || line.contains(".tar.gz'")
+            || line.contains(".tar.zst'")
+            || line.contains(".tar.lz4'")
+            || line.contains("base.tar")
+            || line.contains("pg_wal.tar");
+        if is_on_disk_not_in_manifest && is_tar_entry {
+            saw_tar_on_disk = true;
+        } else if is_in_manifest_not_on_disk {
+            // Expected for archived files inside `base.tar` when `base.tar` is also reported.
+        } else {
+            return false;
+        }
+    }
+    saw_tar_on_disk
+}
+
+fn is_missing_drop_force_syntax_error(err: &PgError) -> bool {
+    let PgError::CommandFailed { stderr, .. } = err else {
+        return false;
+    };
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("syntax error") && (lower.contains("with") || lower.contains("force")))
+        || (lower.contains("force")
+            && (lower.contains("unrecognized")
+                || lower.contains("not supported")
+                || lower.contains("invalid")))
 }
 
 /// Restores a PostgreSQL Custom-format dump live into `target_db`, runs a catalog integrity sanity
@@ -720,5 +813,98 @@ mod client_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pg_verifybackup_tar_error_filter_and_drop_force_detection_fail_closed() {
+        assert_eq!(
+            parse_pg_major_version("pg_verifybackup (PostgreSQL) 18.1"),
+            Some(18)
+        );
+        assert_eq!(
+            parse_pg_major_version("pg_verifybackup (PostgreSQL) 16.4 (Ubuntu 16.4-1)"),
+            Some(16)
+        );
+        assert_eq!(parse_pg_major_version("unknown"), None);
+
+        let pg16_tar_err = "pg_verifybackup: error: \"base.tar\" is present on disk, but not in the manifest\n\
+             pg_verifybackup: error: \"pg_wal.tar\" is present on disk, but not in the manifest";
+        assert!(should_ignore_pg_verifybackup_tar_error(
+            pg16_tar_err,
+            Some(16)
+        ));
+        // Real upstream PostgreSQL 17 output (no comma, plus manifest entries archived inside base.tar).
+        let pg17_real_err = "pg_verifybackup: error: \"base.tar\" is present on disk but not in the manifest\n\
+             pg_verifybackup: error: \"pg_wal.tar\" is present on disk but not in the manifest\n\
+             pg_verifybackup: error: \"global/pg_control\" is present in the manifest but not on disk\n\
+             pg_verifybackup: error: \"base/1/1259\" is present in the manifest but not on disk";
+        assert!(should_ignore_pg_verifybackup_tar_error(
+            pg17_real_err,
+            Some(17)
+        ));
+        assert!(!should_ignore_pg_verifybackup_tar_error(
+            pg17_real_err,
+            Some(18)
+        ));
+        // Missing manifest files WITHOUT any tar archive present must still fail loudly.
+        assert!(!should_ignore_pg_verifybackup_tar_error(
+            "pg_verifybackup: error: \"global/pg_control\" is present in the manifest but not on disk",
+            Some(17)
+        ));
+        assert!(should_ignore_pg_verifybackup_tar_error(pg16_tar_err, None));
+        assert!(!should_ignore_pg_verifybackup_tar_error(
+            pg16_tar_err,
+            Some(18)
+        ));
+
+        for real_err in [
+            "pg_verifybackup: error: checksum mismatch for file \"base.tar\"",
+            "pg_verifybackup: error: could not open file \"pg_wal.tar\": Permission denied",
+            "pg_verifybackup: error: \"extra.dat\" is present on disk, but not in the manifest",
+            "pg_verifybackup: error: unrecognized option '--target'",
+            "pg_verifybackup: error: cannot verify restart point",
+            "",
+        ] {
+            assert!(
+                !should_ignore_pg_verifybackup_tar_error(real_err, Some(16)),
+                "must NOT swallow: {real_err}"
+            );
+            assert!(
+                !should_ignore_pg_verifybackup_tar_error(real_err, Some(18)),
+                "must NOT swallow on PG 18: {real_err}"
+            );
+        }
+
+        // Mixed tar line + real corruption line must fail loudly.
+        let mixed = format!(
+            "{pg16_tar_err}\npg_verifybackup: error: checksum mismatch for file \"base/1/1259\""
+        );
+        assert!(!should_ignore_pg_verifybackup_tar_error(&mixed, Some(16)));
+
+        assert!(is_missing_drop_force_syntax_error(
+            &PgError::CommandFailed {
+                tool: "psql".to_string(),
+                code: Some(1),
+                stderr: "ERROR:  syntax error at or near \"WITH\"".to_string(),
+            }
+        ));
+        assert!(is_missing_drop_force_syntax_error(
+            &PgError::CommandFailed {
+                tool: "psql".to_string(),
+                code: Some(1),
+                stderr: "ERROR:  unrecognized option \"force\"".to_string(),
+            }
+        ));
+        assert!(!is_missing_drop_force_syntax_error(&PgError::Timeout {
+            tool: "psql".to_string(),
+            timeout_secs: 60,
+        }));
+        assert!(!is_missing_drop_force_syntax_error(
+            &PgError::CommandFailed {
+                tool: "psql".to_string(),
+                code: Some(2),
+                stderr: "psql: error: password authentication failed".to_string(),
+            }
+        ));
     }
 }

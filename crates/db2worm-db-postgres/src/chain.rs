@@ -88,13 +88,31 @@ pub const fn next_wal_coords(timeline: u32, log_id: u32, seg_id: u32) -> (u32, u
     next_wal_coords_with_segsize(timeline, log_id, seg_id, DEFAULT_PG_WAL_SEGSIZE_BYTES)
 }
 
-/// Resolves a gap-free PostgreSQL physical PITR chain (`pg_basebackup` + contiguous WAL segments).
+/// Resolves a gap-free PostgreSQL physical PITR chain (`pg_basebackup` + contiguous WAL segments)
+/// using the standard 16 MiB WAL segment size.
 /// Never treats delayed WAL arrival (`archived_at_utc`) as proof of transaction commit coverage (#19):
 /// recovery coverage advances strictly on `last_commit_utc` when available.
 pub fn resolve_pg_pitr_chain(
     base_backups: &[PgBaseBackupInfo],
     wal_segments: &[PgWalSegmentInfo],
     target_utc: Option<DateTime<Utc>>,
+) -> Result<PgRestorePlan, PgError> {
+    resolve_pg_pitr_chain_with_segsize(
+        base_backups,
+        wal_segments,
+        target_utc,
+        DEFAULT_PG_WAL_SEGSIZE_BYTES,
+    )
+}
+
+/// Resolves a gap-free PostgreSQL physical PITR chain honoring a custom `wal_segsize_bytes`
+/// (e.g., 64 MiB or 1 GiB) and setting `commit_coverage_verified` only from commits strictly
+/// beyond `base.finished_at_utc` (#36).
+pub fn resolve_pg_pitr_chain_with_segsize(
+    base_backups: &[PgBaseBackupInfo],
+    wal_segments: &[PgWalSegmentInfo],
+    target_utc: Option<DateTime<Utc>>,
+    wal_segsize_bytes: u64,
 ) -> Result<PgRestorePlan, PgError> {
     let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
 
@@ -143,13 +161,15 @@ pub fn resolve_pg_pitr_chain(
         chosen.push((*seg).clone());
         if let Some(commit_ts) = seg.last_commit_utc {
             covered_until = covered_until.max(commit_ts);
-            any_commit_ts = true;
+            if commit_ts > base.finished_at_utc {
+                any_commit_ts = true;
+            }
         }
         if cur == (stop_tl, stop_log, stop_seg) {
             reached_stop = true;
             break;
         }
-        cur = next_wal_coords(cur.0, cur.1, cur.2);
+        cur = next_wal_coords_with_segsize(cur.0, cur.1, cur.2, wal_segsize_bytes);
     }
     if !reached_stop {
         return Err(PgError::WalGapDetected {
@@ -160,7 +180,7 @@ pub fn resolve_pg_pitr_chain(
     }
 
     // 2) Walk contiguous WAL segments beyond stop_wal up to limit (or latest contiguous WAL).
-    let mut next_cur = next_wal_coords(cur.0, cur.1, cur.2);
+    let mut next_cur = next_wal_coords_with_segsize(cur.0, cur.1, cur.2, wal_segsize_bytes);
     for _ in 0..=wal_segments.len() {
         if covered_until >= limit {
             break;
@@ -169,9 +189,12 @@ pub fn resolve_pg_pitr_chain(
             chosen.push((*seg).clone());
             if let Some(commit_ts) = seg.last_commit_utc {
                 covered_until = covered_until.max(commit_ts);
-                any_commit_ts = true;
+                if commit_ts > base.finished_at_utc {
+                    any_commit_ts = true;
+                }
             }
-            next_cur = next_wal_coords(next_cur.0, next_cur.1, next_cur.2);
+            next_cur =
+                next_wal_coords_with_segsize(next_cur.0, next_cur.1, next_cur.2, wal_segsize_bytes);
         } else {
             if let Some((_, detached)) = timeline_wals.iter().find(|(c, _)| next_cur.cmp(c).is_lt())
             {
