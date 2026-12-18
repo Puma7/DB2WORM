@@ -689,7 +689,7 @@ impl LabSandbox {
                     None,
                     Some("MSSQLSERVER".to_string()),
                     Some("SQL Server 2025 (17.0.1000.1)".to_string()),
-                    "sql_browser+tcp_probe",
+                    "sql_browser+windows_service",
                     true,
                 ),
                 make_detected(

@@ -5050,7 +5050,7 @@ struct QuickSaveConnectionRequest {
     windows_auth: bool,
     #[serde(default = "default_req_true")]
     encrypt_connection: bool,
-    #[serde(default = "default_req_true")]
+    #[serde(default)]
     trust_server_certificate: bool,
 }
 

@@ -833,7 +833,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             </div>
             <div class="field">
               <label class="field-label" for="w3_qc_engine">Engine</label>
-              <select id="w3_qc_engine">
+              <select id="w3_qc_engine" onchange="toggleW3QcEngineFields()">
                 <option value="mssql">Microsoft SQL Server (2019+)</option>
                 <option value="postgresql">PostgreSQL (14+)</option>
               </select>
@@ -857,9 +857,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           </div>
           <div class="pw-input-row" style="margin-top:10px;">
             <input id="w3_qc_pw" type="password" autocomplete="new-password" placeholder="{% if is_de %}Passwort (wird verschlüsselt im Tresor gespeichert){% else %}Password (encrypted in local Vault){% endif %}" />
-            <label class="check-row" style="margin:0 6px;"><input id="w3_qc_win_auth" type="checkbox" /><span>Windows Auth</span></label>
+            <label class="check-row" id="w3_qc_win_wrap" style="margin:0 6px;"><input id="w3_qc_win_auth" type="checkbox" /><span>Windows Auth</span></label>
             <button type="button" class="btn-success btn-sm" id="w3-qc-save-btn" onclick="saveW3QuickConnection()">{% if is_de %}Ziel-Server speichern &amp; wählen ✓{% else %}Save &amp; Select Target ✓{% endif %}</button>
           </div>
+          <label class="check-row small" id="w3_qc_trust_wrap" style="margin-top:8px;">
+            <input id="w3_qc_trust_cert" type="checkbox" />
+            <span>{% if is_de %}Selbstsigniertem SQL-Server-Zertifikat vertrauen (Opt-in — für Remote-Server CA-Prüfung bevorzugen){% else %}Trust self-signed SQL Server certificate (opt-in — prefer CA verification for remote servers){% endif %}</span>
+          </label>
           <div id="w3-qc-res" class="inline-result" role="status" aria-live="polite"></div>
         </div>
 
@@ -1641,9 +1645,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       : '';
     LOCAL_SERVERS.forEach(function (srv) {
       const supported = srv.support_level === 'official' && !!srv.engine_slug;
-      const engineMatchesW3 = supported && !!wantedW3Engine && srv.engine_slug === wantedW3Engine;
+      const verified = supported && srv.service_verified === true;
+      const engineMatchesW3 = verified && !!wantedW3Engine && srv.engine_slug === wantedW3Engine;
       const card = document.createElement('div');
-      card.className = 'detect-card ' + (supported ? (engineMatchesW3 ? 'supported match' : 'supported') : 'detected-only');
+      card.className = 'detect-card ' + (verified ? (engineMatchesW3 ? 'supported match' : 'supported') : 'detected-only');
 
       const top = document.createElement('div');
       top.className = 'detect-card-top';
@@ -1651,12 +1656,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       title.className = 'small';
       title.textContent = srv.display_name;
       const badge = document.createElement('span');
-      badge.className = 'badge ' + (supported ? 'badge-ok' : 'badge-warn');
+      badge.className = 'badge ' + (verified ? 'badge-ok' : 'badge-warn');
       badge.textContent = engineMatchesW3
         ? (IS_DE ? '✓ Passende Engine' : '✓ Matching Engine')
-        : supported
-          ? (IS_DE ? 'Läuft · Unterstützt' : 'Running · Supported')
-          : (IS_DE ? 'Erkannt · Noch nicht unterstützt' : 'Detected · Not yet supported');
+        : verified
+          ? (IS_DE ? 'OS-Dienst · Unterstützt' : 'OS Service · Supported')
+          : supported
+            ? (IS_DE ? 'Nur Port · Ungeprüft' : 'Port Only · Unverified')
+            : (IS_DE ? 'Erkannt · Noch nicht unterstützt' : 'Detected · Not yet supported');
       top.appendChild(title);
       top.appendChild(badge);
       card.appendChild(top);
@@ -1666,13 +1673,17 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const bits = [];
       if (srv.version_hint) bits.push(srv.version_hint);
       if (srv.service_name) bits.push(srv.service_name);
-      if (!supported) {
+      if (supported && !verified) {
+        bits.push(IS_DE
+          ? 'Kein privilegierter OS-Dienst (z. B. Container/Benutzerprozess) — Zugangsdaten aus Sicherheitsgründen manuell unten eintragen'
+          : 'No privileged OS service backing this port (e.g. container/user process) — enter credentials manually below for security');
+      } else if (!supported) {
         bits.push(IS_DE ? 'Offiziell aktuell: MS SQL 2019+ & PostgreSQL 14+' : 'Official today: MS SQL 2019+ & PostgreSQL 14+');
       }
       meta.textContent = bits.join(' · ') || srv.detection_source;
       card.appendChild(meta);
 
-      if (supported) {
+      if (verified) {
         const foot = document.createElement('div');
         foot.className = 'detect-card-foot';
         const srcTag = document.createElement('span');
@@ -1755,12 +1766,22 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       document.getElementById('w3_qc_instance').value = srv.instance_name || '';
       const winCb = document.getElementById('w3_qc_win_auth');
       if (winCb) winCb.checked = !!srv.suggested_windows_auth;
+      const trustCb = document.getElementById('w3_qc_trust_cert');
+      if (trustCb) trustCb.checked = false;
+      toggleW3QcEngineFields();
       document.getElementById('w3_qc_user')?.focus();
     }
   }
 
+  function toggleW3QcEngineFields() {
+    const isPg = document.getElementById('w3_qc_engine')?.value === 'postgresql';
+    document.getElementById('w3_qc_win_wrap')?.classList.toggle('hidden', isPg);
+    document.getElementById('w3_qc_trust_wrap')?.classList.toggle('hidden', isPg);
+  }
+
   function toggleW3QuickConn(show) {
     document.getElementById('w3-quick-conn-box')?.classList.toggle('hidden', !show);
+    if (show) toggleW3QcEngineFields();
   }
 
   async function saveW3QuickConnection() {
@@ -1776,7 +1797,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         password_once: document.getElementById('w3_qc_pw').value || null,
         windows_auth: !!document.getElementById('w3_qc_win_auth')?.checked,
         encrypt_connection: true,
-        trust_server_certificate: true
+        trust_server_certificate: !!document.getElementById('w3_qc_trust_cert')?.checked
       });
       showBox('w3-qc-res', !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
       if (d.ok && d.connection_id) {

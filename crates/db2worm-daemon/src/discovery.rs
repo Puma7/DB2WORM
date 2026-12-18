@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
@@ -92,6 +93,11 @@ pub struct DetectedDbServer {
     pub detection_source: String,
     pub running: bool,
     pub suggested_windows_auth: bool,
+    /// `true` ONLY when backed by a privileged local OS service (`sc.exe` / `systemctl`).
+    /// Port-only loopback hits (`service_verified = false`) are labeled unverified in the UI
+    /// and never unlock 1-click credential setup, preventing unprivileged local port-spoofing.
+    #[serde(default)]
+    pub service_verified: bool,
 }
 
 /// Complete local database server discovery snapshot returned by `GET /api/databases/local-servers`.
@@ -182,6 +188,18 @@ pub fn parse_sql_browser_response(bytes: &[u8]) -> Vec<SqlBrowserInstance> {
         }
     }
     out
+}
+
+/// Returns `true` if `sc.exe` output reports the privileged Windows `SQLBrowser` service as active.
+#[must_use]
+pub fn has_active_sql_browser_service(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix("SERVICE_NAME:")
+            .or_else(|| trimmed.strip_prefix("DIENSTNAME:"))
+            .is_some_and(|svc| svc.trim().eq_ignore_ascii_case("SQLBrowser"))
+    })
 }
 
 /// Parses `sc.exe query type= service state= active` output for active local database services.
@@ -446,6 +464,7 @@ pub fn make_detected(
         },
         port.unwrap_or(0)
     );
+    let service_verified = is_os_verified_source(detection_source);
     DetectedDbServer {
         id,
         engine,
@@ -460,7 +479,14 @@ pub fn make_detected(
         detection_source: detection_source.to_string(),
         running: true,
         suggested_windows_auth,
+        service_verified,
     }
+}
+
+fn is_os_verified_source(detection_source: &str) -> bool {
+    detection_source
+        .split('+')
+        .any(|part| matches!(part, "windows_service" | "systemd_service"))
 }
 
 /// Deduplicates and merges overlapping local discovery hits (e.g. OS service + TCP probe + SQL Browser).
@@ -484,8 +510,19 @@ pub fn merge_detected_servers(candidates: Vec<DetectedDbServer>) -> Vec<Detected
         merged
             .entry(key)
             .and_modify(|existing| {
-                if existing.port.is_none() && cand.port.is_some() {
+                // Keep OS-verified port authoritative regardless of candidate ordering:
+                // - If `cand` upgrades an unverified hit to OS-verified, replace port with `cand.port`.
+                // - Only adopt a dynamic port onto an OS-verified service from another verified source
+                //   (or an active Windows SQLBrowser service).
+                if !existing.service_verified && cand.service_verified {
                     existing.port = cand.port;
+                } else {
+                    let can_enrich_port = !existing.service_verified
+                        || cand.service_verified
+                        || cand.detection_source == "sql_browser";
+                    if existing.port.is_none() && cand.port.is_some() && can_enrich_port {
+                        existing.port = cand.port;
+                    }
                 }
                 if existing.service_name.is_none() && cand.service_name.is_some() {
                     existing.service_name = cand.service_name.clone();
@@ -508,6 +545,7 @@ pub fn merge_detected_servers(candidates: Vec<DetectedDbServer>) -> Vec<Detected
                     existing.detection_source.push_str(&cand.detection_source);
                 }
                 existing.suggested_windows_auth |= cand.suggested_windows_auth;
+                existing.service_verified |= cand.service_verified;
                 // Recompute canonical display name & ID after enriching port/instance.
                 let refreshed = make_detected(
                     existing.engine,
@@ -528,11 +566,26 @@ pub fn merge_detected_servers(candidates: Vec<DetectedDbServer>) -> Vec<Detected
     list.sort_by(|a, b| {
         a.support_level
             .cmp(&b.support_level)
+            .then_with(|| b.service_verified.cmp(&a.service_verified))
             .then_with(|| a.engine.cmp(&b.engine))
             .then_with(|| a.display_name.cmp(&b.display_name))
     });
     list
 }
+
+/// Minimal MS-TDS 7.x `PRELOGIN` probe packet (VERSION + ENCRYPTION=NOT_SUP + TERMINATOR).
+const TDS_PRELOGIN_PACKET: [u8; 26] = [
+    0x12, 0x01, 0x00, 0x1a, 0x00, 0x00, 0x01,
+    0x00, // TDS Header: Prelogin (0x12), EOM, len 26
+    0x00, 0x00, 0x0b, 0x00, 0x06, // VERSION @ payload offset 11, len 6
+    0x01, 0x00, 0x11, 0x00, 0x01, // ENCRYPTION @ payload offset 17, len 1
+    0xff, // TERMINATOR
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // VERSION bytes
+    0x02, // ENCRYPT_NOT_SUP
+];
+
+/// PostgreSQL wire-protocol v3 `SSLRequest` packet (`len=8`, `code=80877103`).
+const PG_SSL_REQUEST_PACKET: [u8; 8] = [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f];
 
 /// Checks if a local loopback TCP port (`127.0.0.1:<port>`) accepts a connection within 150ms.
 pub async fn probe_local_tcp_port(port: u16) -> bool {
@@ -540,6 +593,49 @@ pub async fn probe_local_tcp_port(port: u16) -> bool {
     timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(addr))
         .await
         .is_ok_and(|res| res.is_ok())
+}
+
+/// Verifies a loopback TCP port speaks the expected database wire protocol before reporting it.
+///
+/// - `PostgreSql`: sends `SSLRequest` and requires a `'S'` or `'N'` 1-byte protocol response.
+/// - `MsSql`: sends MS-TDS `PRELOGIN` (`0x12`) and requires a `TABULAR_RESULT` (`0x04`) header
+///   with a valid length (`>= 8`).
+/// - Informational-only engines (`MySqlMariaDb`, `Oracle`, `MongoDb`, `Sqlite`): connect-only
+///   since they are never offered for 1-click credential setup.
+pub async fn probe_local_db_protocol(engine: DetectedEngineKind, port: u16) -> bool {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let Ok(Ok(mut stream)) = timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(addr)).await else {
+        return false;
+    };
+    match engine {
+        DetectedEngineKind::PostgreSql => {
+            let fut = async {
+                stream.write_all(&PG_SSL_REQUEST_PACKET).await?;
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).await?;
+                Ok::<bool, std::io::Error>(matches!(byte[0], b'S' | b'N'))
+            };
+            timeout(TCP_PROBE_TIMEOUT, fut)
+                .await
+                .is_ok_and(|res| res.unwrap_or(false))
+        }
+        DetectedEngineKind::MsSql => {
+            let fut = async {
+                stream.write_all(&TDS_PRELOGIN_PACKET).await?;
+                let mut hdr = [0u8; 8];
+                stream.read_exact(&mut hdr).await?;
+                let pkt_len = u16::from_be_bytes([hdr[2], hdr[3]]);
+                Ok::<bool, std::io::Error>(hdr[0] == 0x04 && pkt_len >= 8)
+            };
+            timeout(TCP_PROBE_TIMEOUT, fut)
+                .await
+                .is_ok_and(|res| res.unwrap_or(false))
+        }
+        DetectedEngineKind::MySqlMariaDb
+        | DetectedEngineKind::Oracle
+        | DetectedEngineKind::MongoDb
+        | DetectedEngineKind::Sqlite => true,
+    }
 }
 
 /// Sends a single-byte `CLNT_UCAST_EX` (`0x02`) UDP probe to a local SQL Server Browser socket.
@@ -561,7 +657,7 @@ pub async fn probe_sql_browser_addr(target: SocketAddr) -> Vec<SqlBrowserInstanc
     }
 }
 
-async fn query_local_os_services() -> Vec<DetectedDbServer> {
+async fn query_local_os_services() -> (Vec<DetectedDbServer>, bool) {
     #[cfg(windows)]
     {
         let mut cmd = tokio::process::Command::new("sc.exe");
@@ -572,9 +668,13 @@ async fn query_local_os_services() -> Vec<DetectedDbServer> {
         if let Ok(Ok(out)) = timeout(SERVICE_CMD_TIMEOUT, cmd.output()).await
             && out.status.success()
         {
-            return parse_windows_sc_services(&String::from_utf8_lossy(&out.stdout));
+            let text = String::from_utf8_lossy(&out.stdout);
+            return (
+                parse_windows_sc_services(&text),
+                has_active_sql_browser_service(&text),
+            );
         }
-        Vec::new()
+        (Vec::new(), false)
     }
     #[cfg(not(windows))]
     {
@@ -592,9 +692,12 @@ async fn query_local_os_services() -> Vec<DetectedDbServer> {
         if let Ok(Ok(out)) = timeout(SERVICE_CMD_TIMEOUT, cmd.output()).await
             && out.status.success()
         {
-            return parse_systemd_services(&String::from_utf8_lossy(&out.stdout));
+            return (
+                parse_systemd_services(&String::from_utf8_lossy(&out.stdout)),
+                false,
+            );
         }
-        Vec::new()
+        (Vec::new(), false)
     }
 }
 
@@ -607,8 +710,9 @@ const DEFAULT_LOCAL_TCP_PROBES: &[(DetectedEngineKind, u16)] = &[
     (DetectedEngineKind::MongoDb, 27017),
 ];
 
-/// Scans ONLY `127.0.0.1` loopback ports, local SQL Server Browser (`127.0.0.1:1434`), and local OS
-/// services in parallel (typically `< 250ms`), returning a merged list of detected database servers.
+/// Scans ONLY `127.0.0.1` loopback ports (with wire-protocol verification for official engines),
+/// local OS services (`sc.exe` / `systemctl`), and local SQL Server Browser (`127.0.0.1:1434`,
+/// ONLY when the privileged Windows `SQLBrowser` OS service is active) in parallel.
 pub async fn discover_local_db_servers() -> LocalDiscoveryReport {
     let browser_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1434);
     discover_local_db_servers_with_probes(DEFAULT_LOCAL_TCP_PROBES, browser_addr, true).await
@@ -624,7 +728,7 @@ pub async fn discover_local_db_servers_with_probes(
     let tcp_fut = async move {
         let mut set = tokio::task::JoinSet::new();
         for &(engine, port) in tcp_probes {
-            set.spawn(async move { (engine, port, probe_local_tcp_port(port).await) });
+            set.spawn(async move { (engine, port, probe_local_db_protocol(engine, port).await) });
         }
         let mut out = Vec::with_capacity(tcp_probes.len());
         while let Some(res) = set.join_next().await {
@@ -638,11 +742,17 @@ pub async fn discover_local_db_servers_with_probes(
         if include_os_services {
             query_local_os_services().await
         } else {
-            Vec::new()
+            (Vec::new(), true)
         }
     };
-    let (tcp_results, browser_instances, os_services) =
-        tokio::join!(tcp_fut, probe_sql_browser_addr(browser_addr), os_fut);
+    let (tcp_results, (os_services, query_sql_browser)) = tokio::join!(tcp_fut, os_fut);
+    // Only probe UDP 1434 when the privileged Windows SQLBrowser service is confirmed active
+    // (or in unit tests where `include_os_services == false` passes a mock loopback UDP socket).
+    let browser_instances = if query_sql_browser {
+        probe_sql_browser_addr(browser_addr).await
+    } else {
+        Vec::new()
+    };
 
     let mut candidates = os_services;
     for inst in &browser_instances {
@@ -757,9 +867,10 @@ mod tests {
         let browser_legacy = from_sql_browser_instance(&parsed[2], false);
         assert_eq!(browser_legacy.version_hint.as_deref(), Some("v10.50.1600"));
 
-        // 2) Windows sc.exe parser (both English and German localized headers)
+        // 2) Windows sc.exe parser (both English and German localized headers) + SQLBrowser check
         let sc_out = "\
 SERVICE_NAME: Spooler
+SERVICE_NAME: SQLBrowser
 SERVICE_NAME: MSSQLSERVER
 DIENSTNAME: MSSQL$WAWI
 SERVICE_NAME: postgresql-x64-17
@@ -769,8 +880,11 @@ SERVICE_NAME: OracleServiceXE
 SERVICE_NAME: MongoDB
 SERVICE_NAME:
 ";
+        assert!(has_active_sql_browser_service(sc_out));
+        assert!(!has_active_sql_browser_service("SERVICE_NAME: Spooler\n"));
         let win = parse_windows_sc_services(sc_out);
         assert_eq!(win.len(), 7);
+        assert!(win.iter().all(|s| s.service_verified));
         assert!(
             win.iter()
                 .any(|s| s.instance_name.as_deref() == Some("WAWI"))
@@ -861,7 +975,9 @@ oracle-xe.service loaded active running Oracle XE
         let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let open_port = tcp_listener.local_addr().unwrap().port();
         assert!(probe_local_tcp_port(open_port).await);
+        assert!(probe_local_db_protocol(DetectedEngineKind::MySqlMariaDb, open_port).await);
         drop(tcp_listener);
+        assert!(!probe_local_db_protocol(DetectedEngineKind::PostgreSql, open_port).await);
 
         // Non-loopback UDP SQL Browser target is refused immediately.
         let non_loopback: SocketAddr = "203.0.113.10:1434".parse().unwrap();
@@ -887,9 +1003,45 @@ oracle-xe.service loaded active running Oracle XE
         assert_eq!(found[0].instance_name, "SQLEXPRESS");
         assert_eq!(found[0].tcp_port, Some(49888));
 
-        // Exercise `discover_local_db_servers_with_probes` against live local TCP + UDP mocks!
+        // Exercise wire-protocol verification: a generic non-DB loopback socket MUST be rejected
+        // for PostgreSQL and MS SQL, while genuine protocol responses succeed (marked service_verified=false).
+        let decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_port = decoy_listener.local_addr().unwrap().port();
+        let decoy_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = decoy_listener.accept().await {
+                    let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                }
+            }
+        });
+        assert!(!probe_local_db_protocol(DetectedEngineKind::PostgreSql, decoy_port).await);
+        assert!(!probe_local_db_protocol(DetectedEngineKind::MsSql, decoy_port).await);
+        decoy_task.await.unwrap();
+
+        // Exercise `discover_local_db_servers_with_probes` against live local PG + TDS + UDP mocks!
         let mock_pg = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_pg_port = mock_pg.local_addr().unwrap().port();
+        let pg_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = mock_pg.accept().await {
+                let mut req = [0u8; 8];
+                if s.read_exact(&mut req).await.is_ok() && req == PG_SSL_REQUEST_PACKET {
+                    let _ = s.write_all(b"S").await;
+                }
+            }
+        });
+        let mock_tds = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_tds_port = mock_tds.local_addr().unwrap().port();
+        let tds_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = mock_tds.accept().await {
+                let mut req = [0u8; 26];
+                if s.read_exact(&mut req).await.is_ok() && req[0] == 0x12 {
+                    // Valid TDS TABULAR_RESULT (0x04), EOM (0x01), length 8
+                    let _ = s
+                        .write_all(&[0x04, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00])
+                        .await;
+                }
+            }
+        });
         let mock_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mock_udp_addr = mock_udp.local_addr().unwrap();
         let udp_task = tokio::spawn(async move {
@@ -903,14 +1055,20 @@ oracle-xe.service loaded active running Oracle XE
             }
         });
         let custom_rep = discover_local_db_servers_with_probes(
-            &[(DetectedEngineKind::PostgreSql, mock_pg_port)],
+            &[
+                (DetectedEngineKind::PostgreSql, mock_pg_port),
+                (DetectedEngineKind::MsSql, mock_tds_port),
+            ],
             mock_udp_addr,
             false,
         )
         .await;
+        pg_task.await.unwrap();
+        tds_task.await.unwrap();
         udp_task.await.unwrap();
-        drop(mock_pg);
-        assert_eq!(custom_rep.servers.len(), 2);
+        assert_eq!(custom_rep.servers.len(), 3);
+        // Without a backing OS service, port-only/UDP-only hits MUST be marked `service_verified = false`!
+        assert!(custom_rep.servers.iter().all(|s| !s.service_verified));
         assert!(
             custom_rep
                 .servers
@@ -922,6 +1080,12 @@ oracle-xe.service loaded active running Oracle XE
                 .servers
                 .iter()
                 .any(|s| s.engine == DetectedEngineKind::PostgreSql && s.port == Some(mock_pg_port))
+        );
+        assert!(
+            custom_rep
+                .servers
+                .iter()
+                .any(|s| s.engine == DetectedEngineKind::MsSql && s.port == Some(mock_tds_port))
         );
 
         // Full local discovery completes quickly without panicking on any host.

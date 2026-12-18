@@ -5134,8 +5134,10 @@ mod tests {
         assert_eq!(srvs.len(), 2);
         assert_eq!(srvs[0]["engine_slug"], "mssql");
         assert_eq!(srvs[0]["support_level"], "official");
+        assert_eq!(srvs[0]["service_verified"], true);
         assert_eq!(srvs[0]["instance_name"], "WAWI");
         assert_eq!(srvs[1]["support_level"], "detected_only");
+        assert_eq!(srvs[1]["service_verified"], false);
 
         // 2) POST /api/connections/quick-save enforces CSRF, validates input & encrypts password in Vault.
         let no_csrf = client
@@ -5202,6 +5204,7 @@ mod tests {
         assert!(!ok_save.to_string().contains(rec_pw));
         let saved_cfg = DaemonConfig::load(&cfg_path).unwrap();
         assert_eq!(saved_cfg.connections.len(), 1);
+        assert!(!saved_cfg.connections[0].trust_server_certificate);
         assert_eq!(
             saved_cfg.connections[0].instance_name.as_deref(),
             Some("WAWI")
