@@ -10,8 +10,8 @@ pub use forecast::{
 };
 pub use retention::{DEFAULT_FRESH_FULL_MAX_HOURS, RetentionPlan, RetentionPolicy, plan_retention};
 pub use store::{
-    CatalogBackupRow, CatalogStore, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED,
-    LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES, RestoreTestRecord,
+    CatalogBackupRow, CatalogStore, CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE,
+    LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES, RestoreTestRecord,
 };
 
 #[cfg(test)]
@@ -412,6 +412,54 @@ mod tests {
         assert!(del_ids.contains(&m_old_del_log.backup_id));
         assert!(del_ids.contains(&m_other_fork_log.backup_id));
         assert_eq!(bridge_ret.protected_by_chain, 2);
+
+        // Unrelated expired DIFFs (before `full` even with matching base GUID, or in-range with
+        // wrong base GUID) must NOT be falsely protected as the retained LOG's DIFF anchor
+        // (kills both `&& -> ||` mutants in `plan_retention`).
+        let m_before_full_diff = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff - Duration::minutes(95),
+            "50",
+            "80",
+            "g-before-full-diff",
+            Some("g-f1"),
+            "fork-1",
+        );
+        let m_wrong_base_diff = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff - Duration::minutes(40),
+            "100",
+            "120",
+            "g-wrong-diff",
+            Some("g-old"),
+            "fork-1",
+        );
+        let mut diff_filter_set = bridge_set.clone();
+        diff_filter_set.push(m_before_full_diff.clone());
+        diff_filter_set.push(m_wrong_base_diff.clone());
+        let diff_ret = plan_retention(&diff_filter_set, &default_pol, now);
+        let diff_del_ids: std::collections::HashSet<_> =
+            diff_ret.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(diff_del_ids.contains(&m_before_full_diff.backup_id));
+        assert!(diff_del_ids.contains(&m_wrong_base_diff.backup_id));
+
+        // Retained LOG without LSN metadata falls back to timestamp-based bridge protection
+        // (protects expired LOGs >= anchor, deletes expired LOGs < anchor).
+        let mut m_no_lsn_retained = mk_manifest_at(
+            "orders",
+            BackupKind::Log,
+            cutoff + Duration::minutes(10),
+            1024,
+            false,
+        );
+        m_no_lsn_retained.mssql_lsn = None;
+        let mut no_lsn_set = bridge_set.clone();
+        no_lsn_set.push(m_no_lsn_retained);
+        let no_lsn_ret = plan_retention(&no_lsn_set, &default_pol, now);
+        let no_lsn_del: std::collections::HashSet<_> =
+            no_lsn_ret.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(!no_lsn_del.contains(&m_bridge_log_a.backup_id));
+        assert!(no_lsn_del.contains(&m_old_del_log.backup_id));
 
         // Invariant (#8): every in-window point resolvable BEFORE pruning MUST stay resolvable AFTER pruning!
         let remaining_hdrs: Vec<_> = bridge_set
@@ -836,7 +884,11 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
+        // Reopening an already-v4 catalog hits the fast read-only schema check.
+        let store_reopen = CatalogStore::open(&db_path).unwrap();
+        assert_eq!(store_reopen.schema_version().unwrap(), 4);
+        drop(store_reopen);
 
         let imported = store
             .reconstruct_from_storage("synology-1", &backend, "DB2WORM")
@@ -1097,7 +1149,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 3);
+                    assert_eq!(store.schema_version().unwrap(), 4);
                 }));
             }
             for h in handles {
@@ -1291,6 +1343,32 @@ mod tests {
                 .list_backups(Some("nonexistent_db"), 10)
                 .unwrap()
                 .is_empty()
+        );
+
+        // Verify schema v4 helpers: covering-index stamp, scalar CSV projection, and restore_tests pruning.
+        let stamp_before = store.active_catalog_stamp().unwrap();
+        assert!(stamp_before.0 >= 1);
+        let csv_rows = store.list_backup_csv_rows().unwrap();
+        assert_eq!(csv_rows.len() as u64, stamp_before.0);
+        assert_eq!(csv_rows[0].database_name, "eazybusiness");
+
+        let old_rt = RestoreTestRecord {
+            operation_id: OperationId::new(),
+            database_name: "eazybusiness".to_string(),
+            tested_at_utc: now - Duration::days(400),
+            target_point_in_time_utc: now - Duration::days(400),
+            duration_secs: 5,
+            files_restored: 1,
+            checkdb_passed: true,
+            passed: true,
+            summary: "old test".to_string(),
+        };
+        store.record_restore_test(&old_rt).unwrap();
+        assert_eq!(store.list_restore_tests(10).unwrap().len(), 1);
+        let _ = store.prune_old_records(90, 90, now).unwrap();
+        assert!(
+            store.list_restore_tests(10).unwrap().is_empty(),
+            "restore_tests older than 365 days must be pruned"
         );
     }
 

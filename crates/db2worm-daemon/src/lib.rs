@@ -699,6 +699,20 @@ impl JobCoordinator {
     }
 }
 
+/// Builds a bounded multi-thread Tokio runtime tailored for the DB2WORM daemon.
+///
+/// Caps worker threads (`2..=4`) and blocking pool size (`16`) so `db2wormd` stays
+/// lightweight on 16–64 core database hosts instead of spawning dozens of idle threads.
+pub fn build_daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(30))
+        .enable_all()
+        .build()
+}
+
 /// Runs the background scheduler loop and the embedded local Web UI until `shutdown_rx` signals `true`.
 /// Fails closed if `cfg_path` does not exist (#63) or if binding non-loopback without `DB2WORM_ADMIN_TOKEN` (#47).
 pub async fn run_daemon_server(
@@ -801,7 +815,9 @@ pub async fn run_daemon_server_with_ready(
     let mut sched_shutdown = shutdown_rx.clone();
     let sched_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_evaluated: Option<DateTime<Utc>> = None;
+        let mut last_daily_maintenance = Utc::now();
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
@@ -870,8 +886,13 @@ pub async fn run_daemon_server_with_ready(
                     }
 
                     // Evaluate autonomous Warm-Standby polling & nightly DBCC CHECKDB tasks (`[[restore_tasks]]`).
-                    if !cfg_snap.restore_tasks.is_empty() {
-                        let sb_state = StandbyStateStore::load(&cfg_snap.data_dir);
+                    if cfg_snap.restore_tasks.iter().any(|t| t.enabled) {
+                        let sb_data_dir = cfg_snap.data_dir.clone();
+                        let sb_state = tokio::task::spawn_blocking(move || {
+                            StandbyStateStore::load(&sb_data_dir)
+                        })
+                        .await
+                        .unwrap_or_default();
                         for rt in cfg_snap.restore_tasks.iter().filter(|t| t.enabled) {
                             if sched_state.coordinator.is_standby_task_active(&rt.id) {
                                 continue;
@@ -886,6 +907,28 @@ pub async fn run_daemon_server_with_ready(
                                 );
                             }
                         }
+                    }
+
+                    // Periodic daily catalog pruning + WAL truncation + stale update sweep so
+                    // long-running daemons keep `catalog.db` bounded without restarting.
+                    if now.signed_duration_since(last_daily_maintenance)
+                        >= chrono::Duration::hours(24)
+                    {
+                        last_daily_maintenance = now;
+                        let maint_state = Arc::clone(&sched_state);
+                        let maint_dir = cfg_snap.data_dir.clone();
+                        tokio::spawn(async move {
+                            let _exec_guard =
+                                maint_state.coordinator.execution_lock().lock_owned().await;
+                            let maint_blocking = Arc::clone(&maint_state);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                crate::updater::cleanup_stale_update_downloads(&maint_dir);
+                                if let Ok(cat) = maint_blocking.catalog.lock() {
+                                    let _ = cat.prune_old_records(90, 90, Utc::now());
+                                }
+                            })
+                            .await;
+                        });
                     }
                     last_evaluated = Some(now);
                 }

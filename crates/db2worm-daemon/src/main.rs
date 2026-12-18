@@ -5,10 +5,10 @@ use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, ServiceLogMakeWriter,
-    anchor_relative_data_dir, execute_named_backup_job, execute_scheduled_action,
-    execute_standby_mirror_task, render_systemd_unit, render_windows_service_commands,
-    run_daemon_server, run_doctor, service::start_windows_service, upload_worm_test_file,
-    validate_action_for_mode,
+    anchor_relative_data_dir, build_daemon_runtime, execute_named_backup_job,
+    execute_scheduled_action, execute_standby_mirror_task, render_systemd_unit,
+    render_windows_service_commands, run_daemon_server, run_doctor, service::start_windows_service,
+    upload_worm_test_file, validate_action_for_mode,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -130,10 +130,24 @@ fn main() -> ExitCode {
 
     let result = match cli.command {
         Commands::RunService { config } => start_windows_service(config),
-        other => match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        Commands::InitConfig {
+            output,
+            data_dir,
+            force,
+        } => run_init_config(output, data_dir, force, op_id),
+        Commands::PrintSystemd {
+            binary,
+            config,
+            data_dir,
+        } => {
+            print!("{}", render_systemd_unit(&binary, &config, &data_dir));
+            Ok(())
+        }
+        Commands::PrintWindowsService { binary, config } => {
+            print!("{}", render_windows_service_commands(&binary, &config));
+            Ok(())
+        }
+        other => match build_daemon_runtime() {
             Ok(rt) => rt.block_on(dispatch(other, op_id)),
             Err(err) => Err(Box::new(err) as Box<dyn std::error::Error>),
         },
@@ -155,31 +169,38 @@ fn main() -> ExitCode {
     }
 }
 
+fn run_init_config(
+    output: PathBuf,
+    data_dir: Option<PathBuf>,
+    force: bool,
+    op_id: OperationId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if output.exists() && !force {
+        return Err(format!(
+            "Configuration file '{}' already exists. Pass --force to overwrite it (#125).",
+            output.display()
+        )
+        .into());
+    }
+    let cfg = DaemonConfig::for_config_path(&output, data_dir);
+    cfg.save(&output)?;
+    info!(
+        operation_id = %op_id,
+        path = %output.display(),
+        data_dir = %cfg.data_dir.display(),
+        "Starter db2worm.toml written"
+    );
+    println!("Wrote default configuration to {}", output.display());
+    Ok(())
+}
+
 async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::InitConfig {
             output,
             data_dir,
             force,
-        } => {
-            if output.exists() && !force {
-                return Err(format!(
-                    "Configuration file '{}' already exists. Pass --force to overwrite it (#125).",
-                    output.display()
-                )
-                .into());
-            }
-            let cfg = DaemonConfig::for_config_path(&output, data_dir);
-            cfg.save(&output)?;
-            info!(
-                operation_id = %op_id,
-                path = %output.display(),
-                data_dir = %cfg.data_dir.display(),
-                "Starter db2worm.toml written"
-            );
-            println!("Wrote default configuration to {}", output.display());
-            Ok(())
-        }
+        } => run_init_config(output, data_dir, force, op_id),
         Commands::Serve { config: cfg_path } => {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             tokio::spawn(async move {
@@ -2965,8 +2986,42 @@ mod tests {
         let settings_html = settings_resp.text().await.unwrap();
         assert!(settings_html.contains(r#"data-theme="dark""#));
         assert!(settings_html.contains("/assets/app.css?v="));
+        assert!(settings_html.contains("/assets/app.js?v="));
         assert!(settings_html.contains("db2worm_theme"));
-        assert!(settings_html.contains("link.getAttribute('href')"));
+
+        // Verify shared `/assets/app.js` is served with ETag + contains theme-toggle sync logic.
+        let js_resp = client
+            .get(format!("{base}/assets/app.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(js_resp.status(), reqwest::StatusCode::OK);
+        let js_etag = js_resp
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let js_body = js_resp.text().await.unwrap();
+        assert!(js_body.contains("link.getAttribute('href')"));
+        let js_304 = client
+            .get(format!("{base}/assets/app.js"))
+            .header("if-none-match", &js_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(js_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        // Verify strict body limit rejects oversized `/login` payloads (413 Payload Too Large).
+        let huge_login = client
+            .post(format!("{base}/login"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("x".repeat(8 * 1024))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge_login.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
 
         // 4. POST form handlers preserve Dark Mode via ?lang=&theme= query params even when a
         //    browser blocks cookies completely (zero Cookie header sent).

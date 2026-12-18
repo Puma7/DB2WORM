@@ -212,7 +212,10 @@ async fn execute_audit_cycle_with_cancel(
                     }
                 }
             }
+            let skip_noop_save = planned.decision == AlertDecision::HealthyNoOp
+                && planned.alert_state_path.is_file();
             if state_committed
+                && !skip_noop_save
                 && let Err(err) = planned.next_alert_state.save(&planned.alert_state_path)
             {
                 warn!(error = %err, "Failed to persist alert_state.json");
@@ -330,7 +333,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1066,5 +1069,24 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("postgres:srv-low:5432:-") && p.contains("free space"))
         );
+
+        // 4) Enabling `require_worm_locked` after an earlier disabled audit MUST NOT reuse an
+        //    unchecked `is_immutable: false` cache entry: `immutable_checked` transitions false -> true.
+        let cache_file = per_srv_cfg.state_dir.join("verified_cache.json");
+        let cache_before = std::fs::read_to_string(&cache_file).unwrap();
+        assert!(cache_before.contains("\"immutable_checked\":false"));
+        let mut worm_cfg = per_srv_cfg.clone();
+        worm_cfg.require_worm_locked = true;
+        worm_cfg.worm_lock_grace_minutes = 0;
+        let _ = run_nas_audit(&worm_cfg, Utc::now()).unwrap();
+        let cache_after = std::fs::read_to_string(&cache_file).unwrap();
+        assert!(cache_after.contains("\"immutable_checked\":true"));
+        // Subsequent run hits the cached `immutable_checked == true` path without re-hashing.
+        let r_worm_cached = run_nas_audit(&worm_cfg, Utc::now()).unwrap();
+        assert_eq!(r_worm_cached.manifests_verified_now, 0);
+        // Switching back to `require_worm_locked = false` preserves `immutable_checked: true` in cache.
+        let _ = run_nas_audit(&per_srv_cfg, Utc::now()).unwrap();
+        let cache_preserved = std::fs::read_to_string(&cache_file).unwrap();
+        assert!(cache_preserved.contains("\"immutable_checked\":true"));
     }
 }

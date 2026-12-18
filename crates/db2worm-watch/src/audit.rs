@@ -109,6 +109,10 @@ struct CachedArchiveDigest {
     verified_at_epoch: i64,
     #[serde(default)]
     is_immutable: bool,
+    /// Tracks whether `detect_linux_immutable_flag` actually ran for this cached `(mtime, ctime)`
+    /// so enabling `require_worm_locked` later never reuses an unchecked `false` default.
+    #[serde(default)]
+    immutable_checked: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -490,14 +494,25 @@ pub fn run_nas_audit_planned_with_cancel(
                 && now_epoch >= entry.verified_at_epoch
                 && (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs
         });
-        let cached_immutable = still_fresh && cached_entry.is_some_and(|e| e.is_immutable);
-        let is_immutable = if cached_immutable {
-            true
-        } else if cfg.require_worm_locked {
-            detect_linux_immutable_flag(&archive_path)
-        } else {
-            false
-        };
+        // Reuse cached immutability ONLY when `lsattr` was actually checked for this `(mtime, ctime)`
+        // (`chattr +i/-i` always bumps `ctime`), avoiding both `lsattr` fork storms and stale `false`
+        // results when `require_worm_locked` is enabled after an earlier disabled audit.
+        let (is_immutable, cache_is_immutable, cache_immutable_checked) =
+            if !cfg.require_worm_locked {
+                if still_fresh && let Some(entry) = cached_entry {
+                    (false, entry.is_immutable, entry.immutable_checked)
+                } else {
+                    (false, false, false)
+                }
+            } else if still_fresh
+                && let Some(entry) = cached_entry
+                && entry.immutable_checked
+            {
+                (entry.is_immutable, entry.is_immutable, true)
+            } else {
+                let detected = detect_linux_immutable_flag(&archive_path);
+                (detected, detected, true)
+            };
         if is_immutable {
             worm_immutable_archives += 1;
         }
@@ -521,9 +536,11 @@ pub fn run_nas_audit_planned_with_cancel(
 
         let actual_sha = if let Some(sha) = cached_digest {
             if let Some(entry) = cache.entries.get_mut(&rel_key)
-                && entry.is_immutable != is_immutable
+                && (entry.is_immutable != cache_is_immutable
+                    || entry.immutable_checked != cache_immutable_checked)
             {
-                entry.is_immutable = is_immutable;
+                entry.is_immutable = cache_is_immutable;
+                entry.immutable_checked = cache_immutable_checked;
                 cache_dirty = true;
             }
             sha
@@ -540,7 +557,8 @@ pub fn run_nas_audit_planned_with_cancel(
                             ctime_ns,
                             computed_sha256: sha.clone(),
                             verified_at_epoch: now_epoch,
-                            is_immutable,
+                            is_immutable: cache_is_immutable,
+                            immutable_checked: cache_immutable_checked,
                         },
                     );
                     cache_dirty = true;
@@ -612,7 +630,7 @@ pub fn run_nas_audit_planned_with_cancel(
         cache_dirty = true;
     }
     if cache_dirty {
-        write_file_atomic(&cache_path, &serde_json::to_string_pretty(&cache)?)?;
+        write_file_atomic(&cache_path, &serde_json::to_string(&cache)?)?;
     }
 
     // Empty inventory MUST NOT report healthy unless explicitly opted in (#10)!

@@ -97,6 +97,15 @@ fn load_secret(
     env_name: &str,
 ) -> Result<Option<SecretString>, Box<dyn std::error::Error>> {
     if let Some(path) = file_path {
+        const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_SECRET_FILE_BYTES {
+            return Err(format!(
+                "Secret file '{}' exceeds {MAX_SECRET_FILE_BYTES}-byte safety limit",
+                path.display()
+            )
+            .into());
+        }
         let raw = std::fs::read_to_string(path)?;
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() {
@@ -112,7 +121,7 @@ fn load_secret(
     Ok(None)
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1216,5 +1225,74 @@ mod tests {
         .unwrap();
         assert!(pg_globals.is_none());
         assert_eq!(std::fs::read(&pg_staged).unwrap(), b"PGDMP_RAW_UNARCHIVED");
+
+        // Mid-chain checksum mismatch triggers RestoreCleanupGuard and removes temporary dirs.
+        let mut tampered_m = ms_tl.manifests[0].clone();
+        tampered_m.archive_sha256 = "0".repeat(64);
+        let fail_out = tmp.path().join("ms_fail_cleanup");
+        let err = stage_and_decrypt_chain_with_options(
+            &backend,
+            "DB2WORM",
+            &[tampered_m],
+            Some(&ms_tl.manifest_dirs),
+            &plan,
+            None,
+            None,
+            &fail_out,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            db2worm_restore::RestoreError::ChecksumMismatch(_)
+        ));
+        assert!(
+            !fail_out.join("_archives").exists(),
+            "RestoreCleanupGuard must remove _archives on mid-chain error"
+        );
+
+        let mut tampered_pg = pg_tl.manifests[0].clone();
+        tampered_pg.archive_sha256 = "0".repeat(64);
+        let pg_fail_out = tmp.path().join("pg_fail_cleanup");
+        let pg_err = stage_and_decrypt_postgres_dump_with_options(
+            &backend,
+            "DB2WORM",
+            &tampered_pg,
+            Some(&pg_tl.manifest_dirs),
+            None,
+            None,
+            &pg_fail_out,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            pg_err,
+            db2worm_restore::RestoreError::ChecksumMismatch(_)
+        ));
+        assert!(!pg_fail_out.join("_archives").exists());
+
+        // Pre-existing step directories from a prior successful prepare MUST NOT be deleted
+        // when a repeated run fails on the same output directory.
+        let retry_out = tmp.path().join("ms_raw_out");
+        let existing_step = std::path::Path::new(&staged[0].1);
+        assert!(existing_step.is_file());
+        let mut bad_size_m = ms_tl.manifests[0].clone();
+        bad_size_m.original_size_bytes = 999_999;
+        let _ = stage_and_decrypt_chain_with_options(
+            &backend,
+            "DB2WORM",
+            &[bad_size_m],
+            Some(&ms_tl.manifest_dirs),
+            &plan,
+            None,
+            None,
+            &retry_out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            existing_step.is_file(),
+            "failed retry must not delete pre-existing verified step directory"
+        );
     }
 }

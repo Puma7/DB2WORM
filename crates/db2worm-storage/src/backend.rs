@@ -54,6 +54,19 @@ pub trait StorageBackend: Send + Sync {
 
     async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError>;
 
+    /// Lists only `.part` staging files inside `rel_dir`.
+    ///
+    /// Backends that support server-side wildcard filtering (such as SMB3 `*.part`) or
+    /// filename pre-filtering before `stat` override this to avoid loading tens of thousands
+    /// of unrelated archive entries on every backup upload.
+    async fn list_part_files(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+        let entries = self.list_dir(rel_dir).await?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| !e.is_dir && e.name.ends_with(".part"))
+            .collect())
+    }
+
     async fn write_file_from_local(
         &self,
         local_path: &Path,

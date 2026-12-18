@@ -8,7 +8,7 @@ pub const WINDOWS_SERVICE_NAME: &str = "DB2WORM";
 /// Rotate `db2worm-service.log` once it reaches 5 MiB, keeping one `.log.old` archive (#102).
 pub const MAX_SERVICE_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
-static SERVICE_LOG_STATE: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
+static SERVICE_LOG_STATE: Mutex<Option<(PathBuf, std::fs::File, u64)>> = Mutex::new(None);
 
 /// Maps daemon startup/runtime error messages to meaningful Win32 exit codes so Windows SCM
 /// and Event Viewer show the real failure class instead of misleading `ServiceSpecific(1)`
@@ -67,7 +67,7 @@ pub fn rotate_service_log_if_needed(log_path: &Path, max_bytes: u64) {
 }
 
 fn rotate_service_log_locked(
-    state: &mut Option<(PathBuf, std::fs::File)>,
+    state: &mut Option<(PathBuf, std::fs::File, u64)>,
     log_path: &Path,
     max_bytes: u64,
 ) {
@@ -81,7 +81,7 @@ fn rotate_service_log_locked(
         return;
     }
     // Release any open cached handle to `log_path` before renaming on Windows (#125).
-    if state.as_ref().is_some_and(|(p, _)| p == log_path) {
+    if state.as_ref().is_some_and(|(p, _, _)| p == log_path) {
         *state = None;
     }
     let mut old_name = log_path.as_os_str().to_os_string();
@@ -96,11 +96,17 @@ fn write_service_log_bytes(config_path: &Path, bytes: &[u8]) {
     }
     let mut state = SERVICE_LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
     let primary = service_log_path_for_config(config_path);
-    rotate_service_log_locked(&mut state, &primary, MAX_SERVICE_LOG_BYTES);
 
-    // Reuse cached file handle when it points to the active primary log and still exists on disk.
+    let need_rotate = state
+        .as_ref()
+        .is_none_or(|(p, _, len)| p != &primary || *len >= MAX_SERVICE_LOG_BYTES);
+    if need_rotate {
+        rotate_service_log_locked(&mut state, &primary, MAX_SERVICE_LOG_BYTES);
+    }
+
+    // Reuse cached file handle when it points to the active primary log (avoiding 2 stat syscalls per write).
     let need_reopen = match state.as_ref() {
-        Some((cached_path, _)) => cached_path != &primary || !primary.exists(),
+        Some((cached_path, _, _)) => cached_path != &primary,
         None => true,
     };
     if need_reopen {
@@ -113,7 +119,8 @@ fn write_service_log_bytes(config_path: &Path, bytes: &[u8]) {
             .append(true)
             .open(&primary)
         {
-            *state = Some((primary, f));
+            let initial_len = f.metadata().map_or(0, |m| m.len());
+            *state = Some((primary, f, initial_len));
         } else {
             let fallback = std::env::temp_dir().join("db2worm-service.log");
             rotate_service_log_locked(&mut state, &fallback, MAX_SERVICE_LOG_BYTES);
@@ -122,12 +129,15 @@ fn write_service_log_bytes(config_path: &Path, bytes: &[u8]) {
                 .append(true)
                 .open(&fallback)
             {
-                *state = Some((fallback, f));
+                let initial_len = f.metadata().map_or(0, |m| m.len());
+                *state = Some((fallback, f, initial_len));
             }
         }
     }
-    if let Some((_, ref mut f)) = *state {
-        let _ = f.write_all(bytes);
+    if let Some((_, ref mut f, ref mut len)) = *state
+        && f.write_all(bytes).is_ok()
+    {
+        *len = len.saturating_add(bytes.len() as u64);
     }
 }
 
@@ -164,7 +174,7 @@ impl Write for ServiceLogGuard {
 
     fn flush(&mut self) -> std::io::Result<()> {
         let mut state = SERVICE_LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, ref mut f)) = *state {
+        if let Some((_, ref mut f, _)) = *state {
             let _ = f.flush();
         }
         Ok(())
@@ -391,44 +401,41 @@ mod windows_scm {
             process_id: None,
         })?;
 
-        let run_result: Result<(), Box<dyn std::error::Error>> =
-            match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => {
-                    let ready_handle = status_handle;
-                    let ready_cfg = cfg_path.clone();
-                    let on_ready = Box::new(move || {
-                        let _ = ready_handle.set_service_status(ServiceStatus {
-                            service_type: ServiceType::OWN_PROCESS,
-                            current_state: ServiceState::Running,
-                            controls_accepted: ServiceControlAccept::STOP
-                                | ServiceControlAccept::SHUTDOWN,
-                            exit_code: ServiceExitCode::Win32(0),
-                            checkpoint: 0,
-                            wait_hint: Duration::default(),
-                            process_id: None,
-                        });
-                        append_service_log(
-                            &ready_cfg,
-                            "INFO",
-                            &format!("Windows service entered Running state (op={op_id})"),
-                        );
+        let run_result: Result<(), Box<dyn std::error::Error>> = match crate::build_daemon_runtime()
+        {
+            Ok(runtime) => {
+                let ready_handle = status_handle;
+                let ready_cfg = cfg_path.clone();
+                let on_ready = Box::new(move || {
+                    let _ = ready_handle.set_service_status(ServiceStatus {
+                        service_type: ServiceType::OWN_PROCESS,
+                        current_state: ServiceState::Running,
+                        controls_accepted: ServiceControlAccept::STOP
+                            | ServiceControlAccept::SHUTDOWN,
+                        exit_code: ServiceExitCode::Win32(0),
+                        checkpoint: 0,
+                        wait_hint: Duration::default(),
+                        process_id: None,
                     });
-                    let res = runtime.block_on(crate::run_daemon_server_with_ready(
-                        cfg_path.clone(),
-                        op_id,
-                        shutdown_rx,
-                        Some(on_ready),
-                    ));
-                    // Never block indefinitely in Runtime::drop on stuck blocking threads before
-                    // reporting ServiceState::Stopped to Windows SCM (#125).
-                    runtime.shutdown_timeout(Duration::from_secs(5));
-                    res
-                }
-                Err(err) => Err(Box::new(err)),
-            };
+                    append_service_log(
+                        &ready_cfg,
+                        "INFO",
+                        &format!("Windows service entered Running state (op={op_id})"),
+                    );
+                });
+                let res = runtime.block_on(crate::run_daemon_server_with_ready(
+                    cfg_path.clone(),
+                    op_id,
+                    shutdown_rx,
+                    Some(on_ready),
+                ));
+                // Never block indefinitely in Runtime::drop on stuck blocking threads before
+                // reporting ServiceState::Stopped to Windows SCM (#125).
+                runtime.shutdown_timeout(Duration::from_secs(5));
+                res
+            }
+            Err(err) => Err(Box::new(err)),
+        };
 
         stopped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
 

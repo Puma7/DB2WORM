@@ -607,7 +607,9 @@ impl MsSqlClient {
             }
         };
 
+        const MAX_RETAINED_CHECKDB_ISSUES: usize = 1_000;
         let mut issues = Vec::new();
+        let mut omitted_issues: usize = 0;
         for set in results {
             for row in set {
                 // SQL Server returns `Level`/`State` as `tinyint`/`smallint`/`int` depending on version;
@@ -626,15 +628,30 @@ impl MsSqlClient {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 if error != 0 || level >= 11 || repair_level.is_some() || !message.is_empty() {
-                    issues.push(CheckDbIssue {
-                        error,
-                        level,
-                        state,
-                        message,
-                        repair_level,
-                    });
+                    if issues.len() < MAX_RETAINED_CHECKDB_ISSUES {
+                        issues.push(CheckDbIssue {
+                            error,
+                            level,
+                            state,
+                            message,
+                            repair_level,
+                        });
+                    } else {
+                        omitted_issues = omitted_issues.saturating_add(1);
+                    }
                 }
             }
+        }
+        if omitted_issues > 0 {
+            issues.push(CheckDbIssue {
+                error: 8999,
+                level: 16,
+                state: 1,
+                message: format!(
+                    "DBCC CHECKDB reported {omitted_issues} additional issue(s) beyond the {MAX_RETAINED_CHECKDB_ISSUES}-row in-memory cap"
+                ),
+                repair_level: None,
+            });
         }
         Ok(evaluate_checkdb_rows(database_name, issues))
     }

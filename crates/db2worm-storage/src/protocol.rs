@@ -376,7 +376,7 @@ async fn cleanup_leftover_parts(
     stale_age: Duration,
     now_utc: DateTime<Utc>,
 ) -> Result<(usize, usize, u64), StorageError> {
-    let entries = backend.list_dir(target_dir).await?;
+    let entries = backend.list_part_files(target_dir).await?;
     let mut cleaned = 0;
     let mut stuck = 0;
     let mut stuck_bytes: u64 = 0;
@@ -1045,6 +1045,126 @@ mod protocol_tests {
                 || p.ends_with("sales_full.7z")
                 || p.ends_with("too_big.manifest.json")),
             "filtered dir/non-manifest/oversized entries must never be read: {reads:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_and_local_list_part_files_filter_dirs_and_non_parts() {
+        use crate::RemoteEntry;
+        // Defense-in-depth inside `cleanup_leftover_parts` even if a custom `list_part_files`
+        // implementation returns directories or non-`.part` files (kills `|| -> &&` mutant).
+        struct LeakyPartListBackend {
+            deleted: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl StorageBackend for LeakyPartListBackend {
+            async fn ensure_dir(&self, _: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn list_dir(&self, _: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                Ok(Vec::new())
+            }
+            async fn list_part_files(&self, _: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                Ok(vec![
+                    RemoteEntry {
+                        name: "dir_trick.part".to_string(),
+                        is_dir: true,
+                        size_bytes: 0,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "healthy.7z".to_string(),
+                        is_dir: false,
+                        size_bytes: 1024,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "stale.7z.part".to_string(),
+                        is_dir: false,
+                        size_bytes: 512,
+                        modified_at_utc: None,
+                    },
+                ])
+            }
+            async fn write_file_from_local(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+            ) -> Result<u64, StorageError> {
+                Ok(0)
+            }
+            async fn write_bytes(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn read_bytes(&self, _: &str) -> Result<Vec<u8>, StorageError> {
+                Ok(Vec::new())
+            }
+            async fn file_size(&self, _: &str) -> Result<Option<u64>, StorageError> {
+                Ok(None)
+            }
+            async fn rename_no_replace(&self, _: &str, _: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn overwrite_existing(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.deleted.lock().unwrap().push(rel_path.to_string());
+                Ok(())
+            }
+        }
+        let leaky = LeakyPartListBackend {
+            deleted: std::sync::Mutex::new(Vec::new()),
+        };
+        leaky.ensure_dir("d").await.unwrap();
+        assert!(leaky.list_dir("d").await.unwrap().is_empty());
+        assert_eq!(
+            leaky
+                .write_file_from_local(std::path::Path::new("x"), "x")
+                .await
+                .unwrap(),
+            0
+        );
+        leaky.write_bytes("x", b"").await.unwrap();
+        assert!(leaky.read_bytes("x").await.unwrap().is_empty());
+        assert!(leaky.file_size("x").await.unwrap().is_none());
+        leaky.rename_no_replace("a", "b").await.unwrap();
+        leaky.overwrite_existing("a", b"").await.unwrap();
+        let (cleaned, stuck, _) =
+            cleanup_leftover_parts(&leaky, "DB2WORM/db/LOG", Duration::from_secs(0), Utc::now())
+                .await
+                .unwrap();
+        assert_eq!((cleaned, stuck), (1, 0));
+        assert_eq!(
+            *leaky.deleted.lock().unwrap(),
+            vec!["DB2WORM/db/LOG/stale.7z.part".to_string()]
+        );
+
+        // Also test LocalStorageBackend::list_part_files override directly.
+        let dir = tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path()).unwrap();
+        backend
+            .ensure_dir("DB2WORM/db/LOG/dir_trick.part")
+            .await
+            .unwrap();
+        backend
+            .write_bytes("DB2WORM/db/LOG/healthy.7z", b"ok")
+            .await
+            .unwrap();
+        backend
+            .write_bytes("DB2WORM/db/LOG/aborted.7z.part", b"partial")
+            .await
+            .unwrap();
+        let local_parts = backend.list_part_files("DB2WORM/db/LOG").await.unwrap();
+        assert_eq!(local_parts.len(), 1);
+        assert_eq!(local_parts[0].name, "aborted.7z.part");
+        assert_eq!(local_parts[0].size_bytes, 7);
+        assert!(
+            backend
+                .list_part_files("DB2WORM/db/MISSING")
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

@@ -7,6 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use db2worm_core::{OperationId, SecretString, atomic_replace_file};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -178,8 +179,9 @@ impl SecretVault {
         let key = LessSafeKey::new(unbound?);
 
         let mut nonce_arr = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce_arr)
-            .map_err(|e| VaultError::Corrupt(format!("OS CSPRNG unavailable: {e}")))?;
+        SystemRandom::new()
+            .fill(&mut nonce_arr)
+            .map_err(|_| VaultError::Corrupt("OS CSPRNG unavailable".to_string()))?;
 
         let mut in_out = serde_json::to_vec(&self.entries)
             .map_err(|e| VaultError::Corrupt(format!("serialize vault entries failed: {e}")))?;
@@ -333,6 +335,12 @@ pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, Va
     let clean_key = validate_secret_key(key)?;
     if value.trim().is_empty() {
         return Err(VaultError::EmptyValue);
+    }
+    const MAX_SECRET_VALUE_BYTES: usize = 8 * 1024;
+    if value.len() > MAX_SECRET_VALUE_BYTES {
+        return Err(VaultError::InvalidKey(format!(
+            "Secret value for '{clean_key}' exceeds {MAX_SECRET_VALUE_BYTES}-byte safety limit"
+        )));
     }
     let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     ensure_private_dir(data_dir)?;
@@ -564,8 +572,9 @@ fn read_or_create_master_key(data_dir: &Path) -> Result<[u8; MASTER_KEY_LEN], Va
     }
     ensure_private_dir(data_dir)?;
     let mut key = [0u8; MASTER_KEY_LEN];
-    getrandom::fill(&mut key)
-        .map_err(|e| VaultError::Corrupt(format!("OS CSPRNG unavailable: {e}")))?;
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| VaultError::Corrupt("OS CSPRNG unavailable".to_string()))?;
 
     #[cfg(unix)]
     let open_res = {
@@ -933,6 +942,13 @@ mod tests {
             SecretSource::Missing
         );
         assert!(list_vault_keys(data_dir).is_empty());
+
+        // Oversized secret values (>8 KiB) are rejected to keep the encrypted vault bounded.
+        let huge_val = "a".repeat(9 * 1024);
+        assert!(matches!(
+            save_secret(data_dir, "DB2WORM_TOO_BIG", &huge_val),
+            Err(VaultError::InvalidKey(_))
+        ));
 
         // TempFileGuard deletes orphaned temp file on Drop.
         let orphan = data_dir.join("orphan.tmp");

@@ -269,6 +269,18 @@ mod tests {
             11
         );
 
+        // Default `list_part_files` filters out directories and non-`.part` entries (kills backend.rs mutants).
+        backend.ensure_dir("parts/dir_trick.part").await.unwrap();
+        backend.write_bytes("parts/ok.7z", b"ok").await.unwrap();
+        backend
+            .write_bytes("parts/aborted.7z.part", b"part")
+            .await
+            .unwrap();
+        let parts = backend.list_part_files("parts").await.unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "aborted.7z.part");
+        assert!(!parts[0].is_dir);
+
         assert_eq!(
             backend.delete_all_versions("sub/sample.bin").await.unwrap(),
             1

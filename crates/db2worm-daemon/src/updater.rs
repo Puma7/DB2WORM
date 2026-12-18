@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use db2worm_core::{OperationId, atomic_replace_file, sanitize_identifier};
@@ -957,10 +958,49 @@ async fn fetch_github_latest_release(
     Ok(Some(rel))
 }
 
+/// Removes stale downloaded update folders under `<data_dir>/updates/` that belong to versions
+/// older than or equal to the currently running binary, freeing up to hundreds of MiB after upgrades.
+pub fn cleanup_stale_update_downloads(data_dir: &Path) {
+    let updates_dir = data_dir.join("updates");
+    let Ok(entries) = std::fs::read_dir(&updates_dir) else {
+        return;
+    };
+    let current = parse_semver(env!("CARGO_PKG_VERSION"));
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // `download_release_asset` names directories via `sanitize_identifier(&tag)` (dots -> `_`),
+        // e.g. `v1.0.0-rc.7` -> `v1_0_0-rc_7`. Support both raw and sanitized directory names.
+        let parsed = parse_semver(&name_str).or_else(|| parse_semver(&name_str.replace('_', ".")));
+        let should_remove = match (&current, parsed) {
+            (Some(cur), Some(tag_ver)) => tag_ver <= *cur,
+            _ => false,
+        };
+        if should_remove {
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 fn build_http_client(
     timeout_secs: u64,
     allow_loopback_http: bool,
 ) -> Result<reqwest::Client, UpdateError> {
+    type CachedClientEntry = ((u64, bool), reqwest::Client);
+    static CLIENT_CACHE: OnceLock<Mutex<Vec<CachedClientEntry>>> = OnceLock::new();
+    let cache = CLIENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let key = (timeout_secs, allow_loopback_http);
+    if let Ok(guard) = cache.lock()
+        && let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key)
+    {
+        return Ok(existing.clone());
+    }
+
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error("too many HTTP redirects");
@@ -970,12 +1010,21 @@ fn build_http_client(
         }
         attempt.follow()
     });
-    reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(60))
         .redirect(policy)
         .user_agent(format!("DB2WORM/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| UpdateError::Http(format!("HTTP client init failed: {e}")))
+        .map_err(|e| UpdateError::Http(format!("HTTP client init failed: {e}")))?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 4 {
+            guard.remove(0);
+        }
+        guard.push((key, client.clone()));
+    }
+    Ok(client)
 }
 
 fn truncate_notes(raw: &str) -> String {
@@ -1857,6 +1906,41 @@ mod tests {
                 .await,
             Err(UpdateError::BackupInProgress(2))
         ));
+
+        // 11. Stale downloaded update directories <= current version (including `sanitize_identifier`
+        //     underscore names produced by `download_release_asset`) are removed on startup sweep.
+        let updates_root = cfg.data_dir.join("updates");
+        let old_sanitized = updates_root.join(sanitize_identifier("v0.1.0-rc.1"));
+        let cur_sanitized = updates_root.join(sanitize_identifier(env!("CARGO_PKG_VERSION")));
+        let future_sanitized = updates_root.join(sanitize_identifier("v99.0.0"));
+        let old_file = updates_root.join("v0.0.1");
+        let non_ver_file = updates_root.join("notes.txt");
+        std::fs::create_dir_all(&old_sanitized).unwrap();
+        std::fs::create_dir_all(&cur_sanitized).unwrap();
+        std::fs::create_dir_all(&future_sanitized).unwrap();
+        std::fs::write(old_sanitized.join("db2worm.msi"), b"old").unwrap();
+        std::fs::write(cur_sanitized.join("db2worm.msi"), b"cur").unwrap();
+        std::fs::write(future_sanitized.join("db2worm.msi"), b"new").unwrap();
+        std::fs::write(&old_file, b"old-file").unwrap();
+        std::fs::write(&non_ver_file, b"keep").unwrap();
+        cleanup_stale_update_downloads(&cfg.data_dir);
+        assert!(
+            !old_sanitized.exists(),
+            "stale sanitized older update tag must be removed"
+        );
+        assert!(
+            !cur_sanitized.exists(),
+            "current-version update artifact must be removed"
+        );
+        assert!(
+            !old_file.exists(),
+            "stale top-level semver file must be removed"
+        );
+        assert!(
+            future_sanitized.exists(),
+            "newer sanitized update tag must be preserved"
+        );
+        assert!(non_ver_file.exists(), "non-semver file must not be touched");
 
         srv.abort();
     }

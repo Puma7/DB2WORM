@@ -168,7 +168,7 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
     // Group strictly by `(engine, source_id || database_name)` so normalized folder collisions
     // such as `Sales.EU` and `Sales EU` never collapse into one timeline (#14)!
     type GroupedTimelineBucket = (Vec<BackupManifest>, HashMap<BackupId, String>);
-    let mut grouped: BTreeMap<(String, String), GroupedTimelineBucket> = BTreeMap::new();
+    let mut grouped: BTreeMap<(&'static str, String), GroupedTimelineBucket> = BTreeMap::new();
 
     // Collect candidate tier directories: both flat `<root>/FULL|DIFF|LOG` and `<root>/<db>/FULL|DIFF|LOG` (#115).
     let mut tier_dirs: Vec<String> = Vec::new();
@@ -218,7 +218,10 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                 Ok(raw) => match String::from_utf8(raw) {
                     Ok(text) => match BackupManifest::from_json(&text) {
                         Ok(parsed) => {
-                            let engine_key = format!("{:?}", parsed.engine);
+                            let engine_key = match parsed.engine {
+                                DatabaseEngine::MsSql => "MsSql",
+                                DatabaseEngine::PostgreSql => "PostgreSql",
+                            };
                             let identity = parsed
                                 .source_id
                                 .as_deref()
@@ -451,11 +454,15 @@ pub async fn stage_and_decrypt_chain_with_options(
         return Err(RestoreError::NoManifestsFound(plan.database_name.clone()));
     }
 
+    let by_archive: HashMap<&str, &BackupManifest> = manifests
+        .iter()
+        .map(|m| (m.archive_file_name.as_str(), m))
+        .collect();
     let mut ordered_manifests = Vec::with_capacity(plan.steps.len());
     for step in &plan.steps {
-        let manifest = manifests
-            .iter()
-            .find(|m| m.archive_file_name == step.file_path)
+        let manifest = by_archive
+            .get(step.file_path.as_str())
+            .copied()
             .ok_or_else(|| RestoreError::NoManifestsFound(step.file_path.clone()))?;
         ordered_manifests.push(manifest);
     }
@@ -466,8 +473,9 @@ pub async fn stage_and_decrypt_chain_with_options(
     let required_bytes = estimate_required_extract_bytes(&ordered_manifests);
     check_available_space(extract_dir, required_bytes)?;
 
+    let mut cleanup_guard = RestoreCleanupGuard::default();
     let archive_tmp = extract_dir.join("_archives");
-    std::fs::create_dir_all(&archive_tmp)?;
+    create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
     restrict_dir_permissions(&archive_tmp);
 
     let root = normalize_rel_path(base_subdir)?;
@@ -483,7 +491,13 @@ pub async fn stage_and_decrypt_chain_with_options(
         let local_archive = archive_tmp.join(&manifest.archive_file_name);
         backend.read_file_to_local(&rel, &local_archive).await?;
 
-        if !verify_file_sha256(&local_archive, &manifest.archive_sha256)? {
+        let hash_path = local_archive.clone();
+        let expected_sha = manifest.archive_sha256.clone();
+        let hash_ok =
+            tokio::task::spawn_blocking(move || verify_file_sha256(&hash_path, &expected_sha))
+                .await
+                .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
+        if !hash_ok {
             let _ = std::fs::remove_file(&local_archive);
             return Err(RestoreError::ChecksumMismatch(
                 manifest.archive_file_name.clone(),
@@ -492,7 +506,7 @@ pub async fn stage_and_decrypt_chain_with_options(
 
         // Dedicated directory per backup ID so sequential `<db>_LOG.trn` files never overwrite each other (#6)!
         let step_dir = extract_dir.join(format!("step_{idx:03}_{}", manifest.backup_id));
-        std::fs::create_dir_all(&step_dir)?;
+        create_dir_tracked(&step_dir, &mut cleanup_guard)?;
         restrict_dir_permissions(&step_dir);
 
         let native_file = step_dir.join(&manifest.original_file_name);
@@ -504,7 +518,8 @@ pub async fn stage_and_decrypt_chain_with_options(
                 let _ = std::fs::remove_file(&local_archive);
                 RestoreError::Archiver(db2worm_archiver::ArchiverError::BinaryNotFound)
             })?;
-            let extract_res = arch
+            let step_archiver = scoped_archiver_for_manifest(arch, manifest, 0)?;
+            let extract_res = step_archiver
                 .extract_archive(&local_archive, &step_dir, password)
                 .await;
             // Always delete temporary downloaded archive immediately to bound disk usage (#54, #65).
@@ -526,8 +541,69 @@ pub async fn stage_and_decrypt_chain_with_options(
         extracted_files.push((manifest.backup_kind, native_path));
     }
 
+    cleanup_guard.disarm();
     let _ = std::fs::remove_dir(&archive_tmp);
     Ok(extracted_files)
+}
+
+#[derive(Default)]
+struct RestoreCleanupGuard {
+    paths: Vec<std::path::PathBuf>,
+    armed: bool,
+}
+
+impl RestoreCleanupGuard {
+    fn track(&mut self, path: std::path::PathBuf) {
+        self.armed = true;
+        self.paths.push(path);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+/// Atomically creates `dir` and registers it with `guard` ONLY if this invocation created it,
+/// so a failed retry into an existing output directory never deletes a previously verified restore kit.
+fn create_dir_tracked(dir: &Path, guard: &mut RestoreCleanupGuard) -> Result<(), RestoreError> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            guard.track(dir.to_path_buf());
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(err) => Err(RestoreError::Io(err)),
+    }
+}
+
+impl Drop for RestoreCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for p in &self.paths {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    }
+}
+
+/// Bounds 7-Zip's per-archive extraction limit to `manifest.original_size_bytes + slack_bytes`
+/// (never exceeding the caller's configured cap) so a rogue small LOG archive cannot expand to
+/// the entire chain's disk budget before failing post-extract size checks.
+fn scoped_archiver_for_manifest(
+    arch: &SevenZipArchiver,
+    manifest: &BackupManifest,
+    slack_bytes: u64,
+) -> Result<SevenZipArchiver, RestoreError> {
+    if manifest.original_size_bytes == 0 {
+        return Ok(arch.clone());
+    }
+    let per_archive_cap = manifest.original_size_bytes.saturating_add(slack_bytes);
+    let mut cfg = arch.config().clone();
+    cfg.max_extract_bytes = Some(
+        cfg.max_extract_bytes
+            .map_or(per_archive_cap, |existing| existing.min(per_archive_cap)),
+    );
+    Ok(SevenZipArchiver::new(cfg)?)
 }
 
 /// Generates a clean, ready-to-run T-SQL Point-in-Time restore & verification script (`CHECKSUM`, `NORECOVERY`, `STOPAT`, `DBCC CHECKDB`).
@@ -765,8 +841,9 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
     let required_bytes = estimate_required_extract_bytes(&[manifest]);
     check_available_space(extract_dir, required_bytes)?;
 
+    let mut cleanup_guard = RestoreCleanupGuard::default();
     let archive_tmp = extract_dir.join("_archives");
-    std::fs::create_dir_all(&archive_tmp)?;
+    create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
     restrict_dir_permissions(&archive_tmp);
 
     let root = normalize_rel_path(base_subdir)?;
@@ -780,7 +857,13 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
     let local_archive = archive_tmp.join(&manifest.archive_file_name);
     backend.read_file_to_local(&rel, &local_archive).await?;
 
-    if !verify_file_sha256(&local_archive, &manifest.archive_sha256)? {
+    let hash_path = local_archive.clone();
+    let expected_sha = manifest.archive_sha256.clone();
+    let hash_ok =
+        tokio::task::spawn_blocking(move || verify_file_sha256(&hash_path, &expected_sha))
+            .await
+            .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
+    if !hash_ok {
         let _ = std::fs::remove_file(&local_archive);
         return Err(RestoreError::ChecksumMismatch(
             manifest.archive_file_name.clone(),
@@ -789,7 +872,7 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
 
     // Isolated per-backup extraction dir prevents picking up a stale `globals.sql` from an earlier run (#54).
     let step_dir = extract_dir.join(format!("pg_{}", manifest.backup_id));
-    std::fs::create_dir_all(&step_dir)?;
+    create_dir_tracked(&step_dir, &mut cleanup_guard)?;
     restrict_dir_permissions(&step_dir);
 
     let dump_file = step_dir.join(&manifest.original_file_name);
@@ -801,7 +884,9 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
             let _ = std::fs::remove_file(&local_archive);
             RestoreError::Archiver(db2worm_archiver::ArchiverError::BinaryNotFound)
         })?;
-        let extract_res = arch
+        // Allow up to 64 MiB slack for optional sibling `<db>_globals.sql` inside PG archives.
+        let step_archiver = scoped_archiver_for_manifest(arch, manifest, 64 * 1024 * 1024)?;
+        let extract_res = step_archiver
             .extract_archive(&local_archive, &step_dir, password)
             .await;
         let _ = std::fs::remove_file(&local_archive);
@@ -818,6 +903,7 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
         });
     }
 
+    cleanup_guard.disarm();
     let dump_path = dump_file.to_string_lossy().into_owned();
     let globals_candidate = step_dir.join(format!("{safe_db}_globals.sql"));
     let globals_path = globals_candidate

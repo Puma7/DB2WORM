@@ -68,45 +68,51 @@ pub struct BestReachablePlan {
     pub limitation: Option<String>,
 }
 
-struct ChainAttempt {
-    plan: RestorePlan,
+#[derive(Debug)]
+struct ChainAttempt<'a> {
+    database_name: &'a str,
+    steps: Vec<&'a BackupHeaderInfo>,
+    covered_until_utc: DateTime<Utc>,
+    stop_at_utc: Option<DateTime<Utc>>,
     gap: Option<(u128, u128, String)>,
     full_is_regular: bool,
 }
 
-/// Evaluates a single `(FULL [+ optional DIFF] + contiguous LOGs)` candidate chain.
-fn build_chain_from_base(
-    full: &BackupHeaderInfo,
-    diff: Option<&BackupHeaderInfo>,
-    all_valid: &[&BackupHeaderInfo],
+impl<'a> ChainAttempt<'a> {
+    fn into_restore_plan(self) -> RestorePlan {
+        RestorePlan {
+            database_name: self.database_name.to_string(),
+            steps: self.steps.into_iter().cloned().collect(),
+            covered_until_utc: self.covered_until_utc,
+            stop_at_utc: self.stop_at_utc,
+        }
+    }
+}
+
+/// Evaluates a single `(FULL [+ optional DIFF] + contiguous LOGs)` candidate chain without cloning
+/// `BackupHeaderInfo` structs until a winning plan is selected (`O(L)` memory instead of `O(F * L)`).
+fn build_chain_from_base<'a>(
+    full: &'a BackupHeaderInfo,
+    diff: Option<&'a BackupHeaderInfo>,
+    candidate_logs: &[&'a BackupHeaderInfo],
     limit: DateTime<Utc>,
     target_utc: Option<DateTime<Utc>>,
-) -> ChainAttempt {
-    let mut steps = vec![full.clone()];
+) -> ChainAttempt<'a> {
+    let mut steps = vec![full];
     let mut current_lsn = full.last_lsn;
     // Guaranteed PITR point: FULL/DIFF recover to their recovery LSN near `backup_finish_utc`,
     // whereas `BACKUP LOG` captures `LastLSN` near `backup_start_utc` (#122).
     let mut covered_until = full.backup_finish_utc;
     let mut last_finish_utc = full.backup_finish_utc;
-    let fork_id = full.recovery_fork_id.as_str();
 
     if let Some(d) = diff {
         current_lsn = d.last_lsn;
         covered_until = d.backup_finish_utc;
         last_finish_utc = d.backup_finish_utc;
-        steps.push(d.clone());
+        steps.push(d);
     }
 
     let mut used_paths: HashSet<&str> = HashSet::new();
-    let mut candidate_logs: Vec<&BackupHeaderInfo> = all_valid
-        .iter()
-        .copied()
-        .filter(|h| {
-            h.backup_kind == BackupKind::Log && h.recovery_fork_id.eq_ignore_ascii_case(fork_id)
-        })
-        .collect();
-    candidate_logs.sort_by_key(|h| (h.first_lsn, h.last_lsn, h.backup_finish_utc));
-
     let mut log_iter = candidate_logs.iter().enumerate().peekable();
     let mut advancing_heap: BinaryHeap<(u128, usize)> = BinaryHeap::new();
     let mut quiet_by_lsn: HashMap<u128, VecDeque<usize>> = HashMap::new();
@@ -167,7 +173,7 @@ fn build_chain_from_base(
         // committed during a long-running LOG backup are never silently dropped (#122).
         covered_until = covered_until.max(chosen.backup_start_utc);
         last_finish_utc = last_finish_utc.max(chosen.backup_finish_utc);
-        steps.push(chosen.clone());
+        steps.push(chosen);
     }
 
     let gap = if covered_until < limit {
@@ -181,12 +187,10 @@ fn build_chain_from_base(
     };
 
     ChainAttempt {
-        plan: RestorePlan {
-            database_name: full.database_name.clone(),
-            steps,
-            covered_until_utc: covered_until,
-            stop_at_utc: target_utc,
-        },
+        database_name: full.database_name.as_str(),
+        steps,
+        covered_until_utc: covered_until,
+        stop_at_utc: target_utc,
         gap,
         full_is_regular: !full.is_copy_only,
     }
@@ -219,55 +223,86 @@ fn filter_valid_headers(
     Ok(valid)
 }
 
-fn candidate_chains(
-    valid: &[&BackupHeaderInfo],
+/// Streams candidate chains in newest-FULL-first order, pre-indexing LOGs per recovery fork and
+/// best DIFFs per `(fork, base_guid)` once so multi-month histories evaluate in `O(L)` memory.
+fn evaluate_candidate_chains<'a>(
+    valid: &[&'a BackupHeaderInfo],
     limit: DateTime<Utc>,
     target_utc: Option<DateTime<Utc>>,
-) -> Result<Vec<ChainAttempt>, MsSqlError> {
-    let mut fulls: Vec<&BackupHeaderInfo> = valid
-        .iter()
-        .copied()
-        .filter(|h| h.backup_kind == BackupKind::Full && h.backup_finish_utc <= limit)
-        .collect();
+    mut visit: impl FnMut(ChainAttempt<'a>),
+) -> Result<(), MsSqlError> {
+    let mut fulls: Vec<&'a BackupHeaderInfo> = Vec::new();
+    let mut logs_by_fork: HashMap<String, Vec<&'a BackupHeaderInfo>> = HashMap::new();
+    let mut best_diff_by_base: HashMap<(String, String), &'a BackupHeaderInfo> = HashMap::new();
+
+    for &h in valid {
+        match h.backup_kind {
+            BackupKind::Full if h.backup_finish_utc <= limit => fulls.push(h),
+            BackupKind::Log => {
+                logs_by_fork
+                    .entry(h.recovery_fork_id.to_ascii_lowercase())
+                    .or_default()
+                    .push(h);
+            }
+            BackupKind::Diff if h.backup_finish_utc <= limit => {
+                if let Some(base_guid) = h.differential_base_guid.as_deref() {
+                    let key = (
+                        h.recovery_fork_id.to_ascii_lowercase(),
+                        base_guid.to_ascii_lowercase(),
+                    );
+                    best_diff_by_base
+                        .entry(key)
+                        .and_modify(|cur| {
+                            if h.backup_finish_utc > cur.backup_finish_utc {
+                                *cur = h;
+                            }
+                        })
+                        .or_insert(h);
+                }
+            }
+            _ => {}
+        }
+    }
+
     if fulls.is_empty() {
         return Err(MsSqlError::NoFullBackupFound);
     }
     // Newest first so any reported gap comes from the newest FULL candidate.
     fulls.sort_by_key(|a| std::cmp::Reverse(a.backup_finish_utc));
+    for logs in logs_by_fork.values_mut() {
+        logs.sort_by_key(|h| (h.first_lsn, h.last_lsn, h.backup_finish_utc));
+    }
 
-    let mut attempts = Vec::new();
+    let empty_logs: &[&BackupHeaderInfo] = &[];
     for full in fulls {
+        let fork_key = full.recovery_fork_id.to_ascii_lowercase();
+        let fork_logs = logs_by_fork
+            .get(&fork_key)
+            .map(Vec::as_slice)
+            .unwrap_or(empty_logs);
         let best_diff = if full.is_copy_only {
             None
         } else {
-            valid
-                .iter()
+            best_diff_by_base
+                .get(&(fork_key, full.backup_set_guid.to_ascii_lowercase()))
                 .copied()
-                .filter(|h| {
-                    h.backup_kind == BackupKind::Diff
-                        && h.backup_finish_utc <= limit
-                        && h.recovery_fork_id
-                            .eq_ignore_ascii_case(&full.recovery_fork_id)
-                        && h.differential_base_guid
-                            .as_deref()
-                            .is_some_and(|g| g.eq_ignore_ascii_case(&full.backup_set_guid))
-                })
-                .max_by_key(|h| h.backup_finish_utc)
         };
         // Try WITH latest matching DIFF first (fewest logs), then ALSO try FULL-only in case the DIFF
         // sits across a broken log range while FULL + LOGs remain contiguous (#66).
         if let Some(diff) = best_diff {
-            attempts.push(build_chain_from_base(
+            visit(build_chain_from_base(
                 full,
                 Some(diff),
-                valid,
+                fork_logs,
                 limit,
                 target_utc,
             ));
         }
-        attempts.push(build_chain_from_base(full, None, valid, limit, target_utc));
+        visit(build_chain_from_base(
+            full, None, fork_logs, limit, target_utc,
+        ));
     }
-    Ok(attempts)
+    Ok(())
 }
 
 /// Resolves a strict, gap-free SQL Server restore chain (`FULL` + optional `DIFF` + ordered `LOG`s).
@@ -284,54 +319,62 @@ pub fn resolve_restore_chain(
 ) -> Result<RestorePlan, MsSqlError> {
     let valid = filter_valid_headers(headers)?;
     let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
-    let attempts = candidate_chains(&valid, limit, target_utc)?;
 
-    // Prefer a gap-free chain covering `target_utc` (if given):
-    // - When `target_utc.is_some()`, every matching intact chain already covers the requested point,
-    //   so rank by fewest steps first, then newest base FULL, then regular over COPY_ONLY (#122).
-    // - When `target_utc.is_none()`, maximize `covered_until_utc` first, then fewest steps, then regular.
-    let intact = attempts
-        .iter()
-        .filter(|a| a.gap.is_none() && target_utc.is_none_or(|req| a.plan.covered_until_utc >= req))
-        .max_by(|a, b| {
-            if target_utc.is_some() {
-                b.plan
-                    .steps
-                    .len()
-                    .cmp(&a.plan.steps.len())
-                    .then_with(|| {
-                        a.plan.steps[0]
-                            .backup_finish_utc
-                            .cmp(&b.plan.steps[0].backup_finish_utc)
-                    })
-                    .then_with(|| a.full_is_regular.cmp(&b.full_is_regular))
-                    .then_with(|| a.plan.covered_until_utc.cmp(&b.plan.covered_until_utc))
-            } else {
-                a.plan
-                    .covered_until_utc
-                    .cmp(&b.plan.covered_until_utc)
-                    .then_with(|| b.plan.steps.len().cmp(&a.plan.steps.len()))
-                    .then_with(|| a.full_is_regular.cmp(&b.full_is_regular))
+    let mut best_intact: Option<ChainAttempt<'_>> = None;
+    let mut first_gap: Option<(u128, u128, String)> = None;
+    let mut best_covered = DateTime::<Utc>::MIN_UTC;
+
+    evaluate_candidate_chains(&valid, limit, target_utc, |cand| {
+        if first_gap.is_none()
+            && let Some(ref g) = cand.gap
+        {
+            first_gap = Some(g.clone());
+        }
+        best_covered = best_covered.max(cand.covered_until_utc);
+
+        if cand.gap.is_none() && target_utc.is_none_or(|req| cand.covered_until_utc >= req) {
+            let better = match &best_intact {
+                None => true,
+                Some(cur) => {
+                    let ord = if target_utc.is_some() {
+                        cur.steps
+                            .len()
+                            .cmp(&cand.steps.len())
+                            .then_with(|| {
+                                cand.steps[0]
+                                    .backup_finish_utc
+                                    .cmp(&cur.steps[0].backup_finish_utc)
+                            })
+                            .then_with(|| cand.full_is_regular.cmp(&cur.full_is_regular))
+                            .then_with(|| cand.covered_until_utc.cmp(&cur.covered_until_utc))
+                    } else {
+                        cand.covered_until_utc
+                            .cmp(&cur.covered_until_utc)
+                            .then_with(|| cur.steps.len().cmp(&cand.steps.len()))
+                            .then_with(|| cand.full_is_regular.cmp(&cur.full_is_regular))
+                    };
+                    ord == std::cmp::Ordering::Greater
+                }
+            };
+            if better {
+                best_intact = Some(cand);
             }
-        });
-    if let Some(best) = intact {
-        return Ok(best.plan.clone());
+        }
+    })?;
+
+    if let Some(best) = best_intact {
+        return Ok(best.into_restore_plan());
     }
 
     // No intact chain met the request: surface the most actionable failure from the newest candidate.
-    if let Some(first_gap) = attempts.iter().find_map(|a| a.gap.clone()) {
+    if let Some((expected_lsn, next_first_lsn, next_file)) = first_gap {
         return Err(MsSqlError::LogGapDetected {
-            expected_lsn: first_gap.0,
-            next_first_lsn: first_gap.1,
-            next_file: first_gap.2,
+            expected_lsn,
+            next_first_lsn,
+            next_file,
         });
     }
 
-    let best_covered = attempts
-        .iter()
-        .map(|a| a.plan.covered_until_utc)
-        .max()
-        .unwrap_or(DateTime::<Utc>::MIN_UTC);
     Err(MsSqlError::TargetTimeNotCovered {
         covered_until: best_covered.to_rfc3339(),
         requested: target_utc.unwrap_or(limit).to_rfc3339(),
@@ -346,39 +389,47 @@ pub fn resolve_best_reachable_chain(
 ) -> Result<BestReachablePlan, MsSqlError> {
     let valid = filter_valid_headers(headers)?;
     let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
-    let attempts = candidate_chains(&valid, limit, target_utc)?;
 
-    let best = attempts
-        .into_iter()
-        .max_by(|a, b| {
-            a.plan
-                .covered_until_utc
-                .cmp(&b.plan.covered_until_utc)
-                .then_with(|| a.gap.is_none().cmp(&b.gap.is_none()))
-                .then_with(|| b.plan.steps.len().cmp(&a.plan.steps.len()))
-                .then_with(|| a.full_is_regular.cmp(&b.full_is_regular))
-        })
-        .ok_or(MsSqlError::NoFullBackupFound)?;
+    let mut best: Option<ChainAttempt<'_>> = None;
+    evaluate_candidate_chains(&valid, limit, target_utc, |cand| {
+        let better = match &best {
+            None => true,
+            Some(cur) => {
+                let ord = cand
+                    .covered_until_utc
+                    .cmp(&cur.covered_until_utc)
+                    .then_with(|| cand.gap.is_none().cmp(&cur.gap.is_none()))
+                    .then_with(|| cur.steps.len().cmp(&cand.steps.len()))
+                    .then_with(|| cand.full_is_regular.cmp(&cur.full_is_regular));
+                ord == std::cmp::Ordering::Greater
+            }
+        };
+        if better {
+            best = Some(cand);
+        }
+    })?;
 
-    let limitation = if let Some((expected_lsn, next_first_lsn, next_file)) = best.gap {
+    let best = best.ok_or(MsSqlError::NoFullBackupFound)?;
+
+    let limitation = if let Some((expected_lsn, next_first_lsn, next_file)) = best.gap.clone() {
         Some(format!(
             "LSN gap detected after {} (expected LSN <= {expected_lsn}, next log starts at {next_first_lsn} in '{next_file}'); best reachable recovery point is {}",
-            best.plan.covered_until_utc.to_rfc3339(),
-            best.plan.covered_until_utc.to_rfc3339()
+            best.covered_until_utc.to_rfc3339(),
+            best.covered_until_utc.to_rfc3339()
         ))
     } else if let Some(req) = target_utc
-        && best.plan.covered_until_utc < req
+        && best.covered_until_utc < req
     {
         Some(format!(
             "Requested target {} is beyond latest available chain; best reachable recovery point is {}",
             req.to_rfc3339(),
-            best.plan.covered_until_utc.to_rfc3339()
+            best.covered_until_utc.to_rfc3339()
         ))
     } else {
         None
     };
 
-    let mut plan = best.plan;
+    let mut plan = best.into_restore_plan();
     // Only clamp `stop_at_utc` when an explicit target was requested; for latest-reachable restore
     // (`target_utc = None`), omitting `STOPAT` restores the complete intact prefix without Msg 4338 drift (#122).
     if target_utc.is_some() && limitation.is_some() {
@@ -1169,5 +1220,93 @@ mod tests {
         assert_eq!(plan_b.steps[1].file_path, "log_early.trn");
         assert_eq!(plan_b.steps[2].file_path, "log_late.trn");
         assert_eq!(plan_b.covered_until_utc, utc(1, 20));
+    }
+
+    #[test]
+    fn resolves_30_day_multi_full_and_log_history_in_linear_memory() {
+        // 30 daily FULLs + 30 DIFFs + 2,880 LOGs (~96/day) verifying O(L) streaming evaluation
+        // selects the newest optimal FULL+DIFF+LOG chain cleanly without cloning 60 candidate histories.
+        let mut headers = Vec::with_capacity(30 + 30 + 2_880);
+        let base_t = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let mut lsn: u128 = 1_000;
+        for day in 0..30i64 {
+            let full_t = base_t + chrono::Duration::days(day);
+            let full_guid = format!("full-day-{day:02}");
+            headers.push(hdr(
+                &format!("day{day:02}_full.bak"),
+                BackupKind::Full,
+                lsn,
+                lsn + 10,
+                full_t,
+                &full_guid,
+                None,
+            ));
+            let mut cur_lsn = lsn + 10;
+            for step in 1..=96i64 {
+                let t = full_t + chrono::Duration::minutes(step * 15 - 1);
+                if step == 48 {
+                    headers.push(hdr(
+                        &format!("day{day:02}_diff.bak"),
+                        BackupKind::Diff,
+                        cur_lsn,
+                        cur_lsn + 5,
+                        t,
+                        &format!("diff-day-{day:02}"),
+                        Some(&full_guid),
+                    ));
+                }
+                headers.push(hdr(
+                    &format!("day{day:02}_log_{step:02}.trn"),
+                    BackupKind::Log,
+                    cur_lsn,
+                    cur_lsn + 10,
+                    t,
+                    &format!("log-day-{day:02}-{step:02}"),
+                    None,
+                ));
+                cur_lsn += 10;
+            }
+            lsn = cur_lsn;
+        }
+        let plan = resolve_restore_chain(&headers, None).unwrap();
+        assert_eq!(plan.steps[0].file_path, "day29_full.bak");
+        assert_eq!(plan.steps[1].file_path, "day29_diff.bak");
+        assert_eq!(plan.steps.len(), 51); // 1 FULL + 1 DIFF + 49 LOGs (48..=96)
+
+        // Verify multiple DIFFs on the same FULL select the strictly newest DIFF regardless of
+        // input order and keep the first entry on equal timestamps (kills `>` -> `==`/`<`/`>=` mutants).
+        let f = hdr("f.bak", BackupKind::Full, 100, 110, utc(1, 0), "g-f", None);
+        let d_old = hdr(
+            "d_old.bak",
+            BackupKind::Diff,
+            110,
+            130,
+            utc(2, 0),
+            "g-d1",
+            Some("g-f"),
+        );
+        let d_new = hdr(
+            "d_new.bak",
+            BackupKind::Diff,
+            110,
+            150,
+            utc(3, 0),
+            "g-d2",
+            Some("g-f"),
+        );
+        let d_tie = hdr(
+            "d_tie.bak",
+            BackupKind::Diff,
+            110,
+            150,
+            utc(3, 0),
+            "g-d3",
+            Some("g-f"),
+        );
+        let p_asc =
+            resolve_restore_chain(&[f.clone(), d_old.clone(), d_new.clone(), d_tie], None).unwrap();
+        assert_eq!(p_asc.steps[1].file_path, "d_new.bak");
+        let p_desc = resolve_restore_chain(&[f, d_new, d_old], None).unwrap();
+        assert_eq!(p_desc.steps[1].file_path, "d_new.bak");
     }
 }

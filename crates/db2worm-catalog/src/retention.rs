@@ -115,84 +115,136 @@ pub fn plan_retention(
             any_aborted = true;
         }
 
-        // First determine which backups MUST stay because they are within retention or WORM lock.
+        // First determine which backups MUST stay because they are within retention or WORM lock,
+        // and pre-index regular FULLs, DIFFs, expired LOGs, and parsed LSNs once (`O(N)` instead of `O(N^2)`).
         let mut retained_ids: HashSet<BackupId> = HashSet::new();
-        for m in db_manifests.iter() {
-            if m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff {
+        let mut regular_fulls: Vec<usize> = Vec::new();
+        let mut regular_diffs: Vec<usize> = Vec::new();
+        let mut expired_regular_logs: Vec<usize> = Vec::new();
+        let mut has_expired_regular = false;
+        let mut parsed_lsns: Vec<(Option<u128>, Option<u128>)> =
+            Vec::with_capacity(db_manifests.len());
+
+        for (idx, m) in db_manifests.iter().enumerate() {
+            let first_lsn = m.mssql_lsn.as_ref().and_then(|l| parse_lsn(&l.first_lsn));
+            let last_lsn = m.mssql_lsn.as_ref().and_then(|l| parse_lsn(&l.last_lsn));
+            parsed_lsns.push((first_lsn, last_lsn));
+
+            let is_retained =
+                m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff;
+            if is_retained {
                 retained_ids.insert(m.backup_id);
+            } else if !m.is_copy_only {
+                has_expired_regular = true;
+                if m.backup_kind == BackupKind::Log {
+                    expired_regular_logs.push(idx);
+                }
+            }
+            if !m.is_copy_only {
+                match m.backup_kind {
+                    BackupKind::Full => regular_fulls.push(idx),
+                    BackupKind::Diff => regular_diffs.push(idx),
+                    BackupKind::Log => {}
+                }
             }
         }
 
         // Dependency protection (#8): for EVERY retained regular DIFF/LOG, protect its base FULL,
-        // matching DIFF base, and ALL intervening bridge LOGs on the same recovery fork.
+        // matching DIFF base, and ALL intervening expired bridge LOGs on the same recovery fork.
+        // Skip the scan altogether when no regular backup is old enough to be pruned.
         let mut chain_protected_ids: HashSet<BackupId> = HashSet::new();
-        for m in db_manifests.iter() {
-            if !retained_ids.contains(&m.backup_id)
-                || m.backup_kind == BackupKind::Full
-                || m.is_copy_only
-            {
-                continue;
-            }
-            let base_full = db_manifests.iter().rev().find(|cand| {
-                cand.backup_kind == BackupKind::Full
-                    && !cand.is_copy_only
-                    && cand.created_at_utc <= m.created_at_utc
-                    && if m.backup_kind == BackupKind::Diff {
-                        diff_matches_full(m, cand)
-                    } else {
-                        same_fork(m, cand)
+        if has_expired_regular {
+            // Group retained LOG requirements per `(anchor_idx, fork_key)` so bridge-LOG evaluation
+            // runs once per unique anchor instead of once per retained LOG (`O(N)`).
+            type LogBridgeKey = (usize, Option<String>);
+            type LogBridgeWindow<'a> = (&'a BackupManifest, Option<u128>, bool);
+            let mut log_bridge_windows: HashMap<LogBridgeKey, LogBridgeWindow<'_>> = HashMap::new();
+
+            for (idx, m) in db_manifests.iter().enumerate() {
+                if !retained_ids.contains(&m.backup_id)
+                    || m.backup_kind == BackupKind::Full
+                    || m.is_copy_only
+                {
+                    continue;
+                }
+                let base_full_idx = regular_fulls.iter().rev().copied().find(|&cand_idx| {
+                    let cand = db_manifests[cand_idx];
+                    cand.created_at_utc <= m.created_at_utc
+                        && if m.backup_kind == BackupKind::Diff {
+                            diff_matches_full(m, cand)
+                        } else {
+                            same_fork(m, cand)
+                        }
+                });
+                let Some(full_idx) = base_full_idx else {
+                    // Fail closed (#8): if dependencies cannot be established, protect older regular backups.
+                    for older in db_manifests.iter() {
+                        if !older.is_copy_only && older.created_at_utc <= m.created_at_utc {
+                            chain_protected_ids.insert(older.backup_id);
+                        }
                     }
-            });
-            let Some(full) = base_full else {
-                // Fail closed (#8): if dependencies cannot be established, protect older regular backups.
-                for older in db_manifests.iter() {
-                    if !older.is_copy_only && older.created_at_utc <= m.created_at_utc {
-                        chain_protected_ids.insert(older.backup_id);
+                    continue;
+                };
+                let full = db_manifests[full_idx];
+                chain_protected_ids.insert(full.backup_id);
+
+                if m.backup_kind == BackupKind::Log {
+                    let base_diff_idx = regular_diffs.iter().rev().copied().find(|&cand_idx| {
+                        let cand = db_manifests[cand_idx];
+                        cand.created_at_utc >= full.created_at_utc
+                            && cand.created_at_utc <= m.created_at_utc
+                            && diff_matches_full(cand, full)
+                    });
+                    let anchor_idx = if let Some(diff_idx) = base_diff_idx {
+                        chain_protected_ids.insert(db_manifests[diff_idx].backup_id);
+                        diff_idx
+                    } else {
+                        full_idx
+                    };
+                    if !expired_regular_logs.is_empty() {
+                        let fork_key = m
+                            .mssql_lsn
+                            .as_ref()
+                            .map(|l| l.recovery_fork_id.to_ascii_lowercase());
+                        let target_first = parsed_lsns[idx].0;
+                        let entry = log_bridge_windows
+                            .entry((anchor_idx, fork_key))
+                            .or_insert((m, None, false));
+                        match target_first {
+                            Some(t_lsn) => {
+                                entry.1 = Some(entry.1.map_or(t_lsn, |cur| cur.max(t_lsn)));
+                            }
+                            None => {
+                                entry.2 = true;
+                            }
+                        }
                     }
                 }
-                continue;
-            };
+            }
 
-            chain_protected_ids.insert(full.backup_id);
-
-            if m.backup_kind == BackupKind::Log {
-                let base_diff = db_manifests.iter().rev().find(|cand| {
-                    cand.backup_kind == BackupKind::Diff
-                        && !cand.is_copy_only
-                        && cand.created_at_utc >= full.created_at_utc
-                        && cand.created_at_utc <= m.created_at_utc
-                        && diff_matches_full(cand, full)
-                });
-                let anchor = if let Some(diff) = base_diff {
-                    chain_protected_ids.insert(diff.backup_id);
-                    diff
-                } else {
-                    full
-                };
-
-                let anchor_last_lsn = anchor
-                    .mssql_lsn
-                    .as_ref()
-                    .and_then(|l| parse_lsn(&l.last_lsn));
-                let target_first_lsn = m.mssql_lsn.as_ref().and_then(|l| parse_lsn(&l.first_lsn));
-
-                // Protect ALL bridge LOGs between anchor and retained LOG `m` (#8).
-                for cand in db_manifests.iter() {
-                    if cand.backup_kind != BackupKind::Log
-                        || cand.is_copy_only
-                        || !same_fork(cand, m)
-                    {
+            // Protect ALL expired bridge LOGs between each referenced anchor and its retained LOGs (#8).
+            for ((anchor_idx, _), (rep_manifest, max_target_first, any_missing_target_lsn)) in
+                log_bridge_windows
+            {
+                let anchor = db_manifests[anchor_idx];
+                let anchor_last_lsn = parsed_lsns[anchor_idx].1;
+                for &cand_idx in &expired_regular_logs {
+                    let cand = db_manifests[cand_idx];
+                    if !same_fork(cand, rep_manifest) {
                         continue;
                     }
-                    let cand_first = cand
-                        .mssql_lsn
-                        .as_ref()
-                        .and_then(|l| parse_lsn(&l.first_lsn));
-                    let cand_last = cand.mssql_lsn.as_ref().and_then(|l| parse_lsn(&l.last_lsn));
-
-                    let bridges_anchor = if let (Some(a_lsn), Some(t_lsn), Some(cf), Some(cl)) =
-                        (anchor_last_lsn, target_first_lsn, cand_first, cand_last)
-                    {
+                    let (cand_first, cand_last) = parsed_lsns[cand_idx];
+                    let effective_target_first = if any_missing_target_lsn {
+                        None
+                    } else {
+                        max_target_first
+                    };
+                    let bridges_anchor = if let (Some(a_lsn), Some(t_lsn), Some(cf), Some(cl)) = (
+                        anchor_last_lsn,
+                        effective_target_first,
+                        cand_first,
+                        cand_last,
+                    ) {
                         cf <= t_lsn
                             && (cl > a_lsn
                                 || (cl == a_lsn && cand.created_at_utc >= anchor.created_at_utc))
