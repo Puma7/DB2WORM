@@ -3,8 +3,9 @@ pub mod dedup;
 pub mod error;
 
 pub use channels::{
-    DispatchReport, NotificationMessage, Notifier, NotifyConfig, SmtpConfig, SmtpTlsMode,
-    redact_url_for_log, resolve_smtp_tls_mode, validate_notification_url,
+    DEFAULT_TELEGRAM_API_BASE, DEFAULT_TELEGRAM_BOT_TOKEN_ENV, DispatchReport, NotificationMessage,
+    Notifier, NotifyConfig, SmtpConfig, SmtpTlsMode, TelegramConfig, redact_url_for_log,
+    resolve_smtp_tls_mode, validate_notification_url, validate_telegram_chat_id,
 };
 pub use dedup::{
     AlertDecision, AlertState, DEFAULT_REMINDER_HOURS, MAX_REMINDER_HOURS, ProblemKey,
@@ -468,5 +469,121 @@ mod tests {
         assert!(!r_dns.all_succeeded());
 
         server.abort();
+
+        // Native Telegram Bot delivery + validation + bot token redaction test
+        assert!(validate_telegram_chat_id("123456789").is_ok());
+        assert!(validate_telegram_chat_id("-1001234567890").is_ok());
+        assert!(validate_telegram_chat_id("@db2worm_alerts").is_ok());
+        assert!(validate_telegram_chat_id("").is_err());
+        assert!(validate_telegram_chat_id("@abc").is_err());
+        assert!(validate_telegram_chat_id("not a chat id").is_err());
+
+        let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tg_addr = tg_listener.local_addr().unwrap();
+        let captured_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = std::sync::Arc::clone(&captured_bodies);
+        let tg_server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut sock, _) = tg_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                captured_clone.lock().unwrap().push(req_str);
+                let resp = if idx == 0 {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+
+        let secret_bot_tok = "123456:ABC-SuperSecretBotTokenXYZ";
+        let tg_notifier = Notifier::new(NotifyConfig {
+            telegram: Some(TelegramConfig {
+                chat_id: "-1001234567890".to_string(),
+                bot_token_env: DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string(),
+                bot_token: Some(db2worm_core::SecretString::new(secret_bot_tok)),
+                api_base_url: Some(format!("http://{tg_addr}")),
+            }),
+            allow_insecure_local_urls: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(tg_notifier.has_alert_channels());
+        // First response is 401 -> must fail AND never leak the bot token in the error text!
+        let tg_err = tg_notifier.dispatch_report(&msg).await;
+        assert!(!tg_err.all_succeeded());
+        assert!(tg_err.errors[0].to_string().contains("401"));
+        assert!(!tg_err.errors[0].to_string().contains(secret_bot_tok));
+        // Second response is 200 OK -> delivered_count == 1!
+        let tg_ok = tg_notifier.dispatch_report(&msg).await;
+        assert!(tg_ok.all_succeeded());
+        assert_eq!(tg_ok.delivered_count, 1);
+
+        // Oversized (>4096 char) alert body is safely truncated well below Telegram's 4096-char cap!
+        let long_msg = NotificationMessage {
+            operation_id: op,
+            severity: "CRITICAL".to_string(),
+            title: "Long CHECKDB".to_string(),
+            body: "X".repeat(5000),
+        };
+        let tg_long = tg_notifier.dispatch_report(&long_msg).await;
+        assert!(tg_long.all_succeeded());
+        {
+            let reqs = captured_bodies.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert!(reqs[2].contains("[truncated]"));
+            assert!(!reqs[2].contains(&"X".repeat(4000)));
+        }
+
+        // Query/fragment in api_base_url rejected cleanly
+        let tg_bad_base = Notifier::new(NotifyConfig {
+            telegram: Some(TelegramConfig {
+                chat_id: "12345".to_string(),
+                bot_token_env: DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string(),
+                bot_token: Some(db2worm_core::SecretString::new(secret_bot_tok)),
+                api_base_url: Some(format!("http://{tg_addr}?evil=1")),
+            }),
+            allow_insecure_local_urls: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let bad_base_rep = tg_bad_base.dispatch_report(&msg).await;
+        assert!(!bad_base_rep.all_succeeded());
+        assert!(
+            bad_base_rep.errors[0]
+                .to_string()
+                .contains("query or fragment")
+        );
+
+        // Missing bot token & invalid token chars rejected cleanly
+        let tg_missing = Notifier::new(NotifyConfig {
+            telegram: Some(TelegramConfig {
+                chat_id: "12345".to_string(),
+                bot_token_env: DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string(),
+                bot_token: None,
+                api_base_url: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!tg_missing.dispatch_report(&msg).await.all_succeeded());
+
+        let tg_bad_tok = Notifier::new(NotifyConfig {
+            telegram: Some(TelegramConfig {
+                chat_id: "12345".to_string(),
+                bot_token_env: DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string(),
+                bot_token: Some(db2worm_core::SecretString::new("bad/token?x=1")),
+                api_base_url: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!tg_bad_tok.dispatch_report(&msg).await.all_succeeded());
+
+        tg_server.abort();
     }
 }

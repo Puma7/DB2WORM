@@ -17,6 +17,9 @@ pub enum NotifyError {
     #[error("SMTP delivery error: {0}")]
     Smtp(String),
 
+    #[error("Telegram delivery error: {0}")]
+    Telegram(String),
+
     #[error("Alert state I/O error: {0}")]
     Io(#[from] std::io::Error),
 

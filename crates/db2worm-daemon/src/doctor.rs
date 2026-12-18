@@ -505,6 +505,18 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     {
         check_env_missing("DB2WORM_SMTP_PASSWORD", &mut missing_required_secrets);
     }
+    if let Some(ref tg) = cfg.notify.telegram
+        && !tg.chat_id.trim().is_empty()
+        && tg.bot_token.is_none()
+    {
+        let env_name = tg.bot_token_env.trim();
+        let key = if env_name.is_empty() {
+            db2worm_notify::DEFAULT_TELEGRAM_BOT_TOKEN_ENV
+        } else {
+            env_name
+        };
+        check_env_missing(key, &mut missing_required_secrets);
+    }
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         if !db.windows_auth {
             let env_name = db
