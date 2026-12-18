@@ -9208,7 +9208,7 @@ async fn preview_restore_task_handler(
             worm_err = Some(err.to_string());
         }
     }
-    if manifests.is_empty() && worm_err.is_none() {
+    if manifests.is_empty() {
         let st_bg = Arc::clone(&state);
         let target_id_filter = cfg.storage.target_id.clone();
         let subdir_filter = subdir.clone();

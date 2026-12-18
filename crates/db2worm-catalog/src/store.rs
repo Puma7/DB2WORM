@@ -414,9 +414,9 @@ impl CatalogStore {
                     COALESCE(MAX(created_at_epoch), 0),
                     COALESCE(SUM(archive_size_bytes), 0),
                     COALESCE(SUM(CASE verified_worm_level
-                        WHEN '\"Verified\"' THEN 3
-                        WHEN '\"Configured\"' THEN 2
-                        WHEN '\"SnapshotProtected\"' THEN 1
+                        WHEN '\"verified\"' THEN 3
+                        WHEN '\"configured\"' THEN 2
+                        WHEN '\"snapshot_protected\"' THEN 1
                         ELSE 0 END), 0)
              FROM backups
              WHERE lifecycle_state = 'active'",

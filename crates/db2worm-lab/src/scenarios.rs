@@ -559,6 +559,13 @@ impl LabSandbox {
                     Some(1433),
                     None,
                 ));
+                cfg.connections.push(make_mssql_conn(
+                    "mssql-standby",
+                    "SQL Server 2025 — Hotspare",
+                    "203.0.113.23",
+                    Some(1433),
+                    None,
+                ));
                 cfg.connections.push(make_pg_conn(
                     "pg-shop",
                     "PostgreSQL 17 — Online Shop",
@@ -613,7 +620,7 @@ impl LabSandbox {
                     source_job_id: Some("job-crm-worm".to_string()),
                     source_database: "CentauroCRM".to_string(),
                     source_worm_subdir: "DB2WORM".to_string(),
-                    target_connection_id: "mssql-crm".to_string(),
+                    target_connection_id: "mssql-standby".to_string(),
                     target_database_name: Some("CentauroCRM_Standby".to_string()),
                     restore_mode: RestoreMirrorMode::Standby,
                     poll_interval_minutes: 15,
