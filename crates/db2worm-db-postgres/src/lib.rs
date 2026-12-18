@@ -5,7 +5,7 @@ pub mod error;
 pub use chain::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgRestorePlan, PgWalSegmentInfo,
     format_wal_filename, next_wal_coords, next_wal_coords_with_segsize, parse_wal_filename,
-    resolve_pg_pitr_chain,
+    resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
 };
 pub use client::{
     DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PgConfig, PgDatabaseInfo,
@@ -153,6 +153,59 @@ mod tests {
             resolve_pg_pitr_chain(std::slice::from_ref(&base), &wals[..2], None).unwrap();
         assert_eq!(base_window_commit.covered_until_utc, utc(2, 1));
         assert!(base_window_commit.commit_coverage_verified);
+
+        // Pre-base commit timestamps must NOT falsely set `commit_coverage_verified` (#36).
+        let pre_base_only = vec![
+            PgWalSegmentInfo {
+                file_name: "0000000100000001000000FE".to_string(),
+                path: "wal/FE".to_string(),
+                archived_at_utc: utc(2, 0),
+                last_commit_utc: Some(utc(1, 55)),
+            },
+            PgWalSegmentInfo {
+                file_name: "0000000100000001000000FF".to_string(),
+                path: "wal/FF".to_string(),
+                archived_at_utc: utc(2, 0),
+                last_commit_utc: Some(utc(2, 0)),
+            },
+        ];
+        let pre_base_plan =
+            resolve_pg_pitr_chain(std::slice::from_ref(&base), &pre_base_only, None).unwrap();
+        assert!(!pre_base_plan.commit_coverage_verified);
+
+        // Custom 64 MiB WAL segment size wraps at seg 0x3F instead of 0xFF (#36).
+        let base_64m = PgBaseBackupInfo {
+            backup_id: "b-64m".to_string(),
+            path: "base".to_string(),
+            timeline_id: 1,
+            start_wal: "00000001000000010000003F".to_string(),
+            stop_wal: "000000010000000200000000".to_string(),
+            finished_at_utc: utc(2, 0),
+            verified: true,
+        };
+        let wals_64m = vec![
+            PgWalSegmentInfo {
+                file_name: "00000001000000010000003F".to_string(),
+                path: "wal/3F".to_string(),
+                archived_at_utc: utc(2, 0),
+                last_commit_utc: Some(utc(2, 0)),
+            },
+            PgWalSegmentInfo {
+                file_name: "000000010000000200000000".to_string(),
+                path: "wal/00".to_string(),
+                archived_at_utc: utc(2, 5),
+                last_commit_utc: Some(utc(2, 5)),
+            },
+        ];
+        let plan_64m = resolve_pg_pitr_chain_with_segsize(
+            std::slice::from_ref(&base_64m),
+            &wals_64m,
+            Some(utc(2, 5)),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(plan_64m.wal_segments.len(), 2);
+        assert!(plan_64m.commit_coverage_verified);
 
         // Extra WAL segment on another timeline (2) is ignored; stopping early when target already covered works!
         let mut wals_with_extra = wals.clone();
