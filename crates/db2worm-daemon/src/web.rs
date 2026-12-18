@@ -3043,8 +3043,8 @@ async fn save_settings_handler(
             _ => {}
         }
     }
-    if let Some(sub) = clean_opt(form.subdir) {
-        candidate.storage.subdir = sub;
+    if let Some(raw_sub) = form.subdir {
+        candidate.storage.subdir = raw_sub.trim().to_string();
     }
     // Auto-derive Tailscale Target IP from SMB UNC / S3 Endpoint when left blank under Tailscale Strict.
     if candidate.network_profile == NetworkProfile::TailscaleStrict
@@ -3963,8 +3963,8 @@ async fn test_storage_connection_handler(
     if req.s3_bucket.is_some() {
         test_cfg.storage.s3_bucket = clean_opt(req.s3_bucket);
     }
-    if let Some(sub) = clean_opt(req.subdir) {
-        test_cfg.storage.subdir = sub;
+    if let Some(raw_sub) = req.subdir {
+        test_cfg.storage.subdir = raw_sub.trim().to_string();
     }
     if let Some(st) = req.storage_type.as_deref().map(str::trim) {
         match st.to_ascii_lowercase().as_str() {
@@ -9801,8 +9801,8 @@ async fn wizard_reconstruct_handler(
             _ => {}
         }
     }
-    if let Some(sub) = clean_opt(req.subdir) {
-        scan_cfg.storage.subdir = sub;
+    if let Some(raw_sub) = req.subdir {
+        scan_cfg.storage.subdir = raw_sub.trim().to_string();
     }
     if scan_cfg.network_profile == NetworkProfile::TailscaleStrict
         && scan_cfg.tailscale_target_ip.is_none()
@@ -10130,8 +10130,8 @@ fn apply_wizard_storage_and_notify(candidate: &mut DaemonConfig, input: WizardSt
             _ => {}
         }
     }
-    if let Some(sub) = clean_opt(input.subdir) {
-        candidate.storage.subdir = sub;
+    if let Some(raw_sub) = input.subdir {
+        candidate.storage.subdir = raw_sub.trim().to_string();
     }
     if candidate.network_profile == NetworkProfile::TailscaleStrict
         && candidate.tailscale_target_ip.is_none()
@@ -10953,27 +10953,13 @@ async fn wizard_disaster_plan_handler(
         None => None,
     };
 
-    let raw_plan_subdir =
-        clean_opt(req.source_worm_subdir).unwrap_or_else(|| cfg.storage.subdir.clone());
+    // Preserve explicit `Some("")` to target the share root; fall back only when omitted (`None`).
+    let raw_plan_subdir = match req.source_worm_subdir {
+        Some(raw) => raw.trim().to_string(),
+        None => cfg.storage.subdir.clone(),
+    };
     let plan_subdir = match normalize_rel_path(&raw_plan_subdir) {
-        Ok(clean) if !clean.is_empty() => clean,
-        Ok(_) => {
-            return Json(WizardDisasterPlanResponse {
-                ok: false,
-                engine: String::new(),
-                covered_until_utc: String::new(),
-                steps: Vec::new(),
-                total_archive_bytes: 0,
-                limitation: None,
-                restore_script: String::new(),
-                cli_command: String::new(),
-                error: Some(
-                    "Invalid WORM storage subdirectory: path must not be empty.".to_string(),
-                ),
-                operation_id: op_id.to_string(),
-            })
-            .into_response();
-        }
+        Ok(clean) => clean,
         Err(err) => {
             return Json(WizardDisasterPlanResponse {
                 ok: false,
@@ -11482,19 +11468,13 @@ async fn wizard_disaster_execute_handler(
         None => None,
     };
 
-    let raw_subdir =
-        clean_opt(req.source_worm_subdir).unwrap_or_else(|| cfg.storage.subdir.clone());
+    // Preserve explicit `Some("")` to target the share root; fall back only when omitted (`None`).
+    let raw_subdir = match req.source_worm_subdir {
+        Some(raw) => raw.trim().to_string(),
+        None => cfg.storage.subdir.clone(),
+    };
     let subdir = match normalize_rel_path(&raw_subdir) {
-        Ok(clean) if !clean.is_empty() => clean,
-        Ok(_) => {
-            return Json(WizardDisasterExecuteResponse {
-                ok: false,
-                summary: "Invalid WORM storage subdirectory: path must not be empty.".to_string(),
-                job_id: None,
-                operation_id: op_id.to_string(),
-            })
-            .into_response();
-        }
+        Ok(clean) => clean,
         Err(err) => {
             return Json(WizardDisasterExecuteResponse {
                 ok: false,

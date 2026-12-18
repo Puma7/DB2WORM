@@ -641,7 +641,8 @@ pub fn bind_verified_service_endpoints(
             verified_owned.dedup();
 
             // Prefer the SQL Browser advertised port ONLY if the service's own PID actually owns it;
-            // otherwise pick the primary (lowest) protocol-verified owned port (e.g., 1433 before DAC).
+            // otherwise skip MS SQL's default DAC port (1434) when another verified listener exists
+            // (e.g. custom port 1444 > 1434) and fall back to the lowest verified owned port.
             let inst_key = srv
                 .instance_name
                 .as_deref()
@@ -651,6 +652,16 @@ pub fn bind_verified_service_endpoints(
                 .get(&inst_key)
                 .copied()
                 .filter(|p| verified_owned.contains(p))
+                .or_else(|| {
+                    (srv.engine == DetectedEngineKind::MsSql)
+                        .then(|| {
+                            verified_owned
+                                .iter()
+                                .copied()
+                                .find(|&p| p != MSSQL_DAC_TCP_PORT)
+                        })
+                        .flatten()
+                })
                 .or_else(|| verified_owned.first().copied());
 
             if let Some(port) = chosen_port {
@@ -1088,6 +1099,9 @@ async fn query_local_os_services() -> OsDiscoverySnapshot {
     }
 }
 
+/// Default TCP port for the MS SQL Dedicated Administrator Connection (DAC).
+const MSSQL_DAC_TCP_PORT: u16 = 1434;
+
 const DEFAULT_LOCAL_TCP_PROBES: &[(DetectedEngineKind, u16)] = &[
     (DetectedEngineKind::MsSql, 1433),
     (DetectedEngineKind::PostgreSql, 5432),
@@ -1096,6 +1110,36 @@ const DEFAULT_LOCAL_TCP_PROBES: &[(DetectedEngineKind, u16)] = &[
     (DetectedEngineKind::Oracle, 1521),
     (DetectedEngineKind::MongoDb, 27017),
 ];
+
+/// Returns per-service flags indicating official MS SQL services whose PID owns TCP `1434` (DAC).
+fn service_owns_mssql_dac(
+    os_services: &[(DetectedDbServer, Option<u32>)],
+    pid_ports: &BTreeMap<u32, Vec<u16>>,
+) -> Vec<bool> {
+    os_services
+        .iter()
+        .map(|(srv, pid_opt)| {
+            srv.engine == DetectedEngineKind::MsSql
+                && srv.support_level == SupportLevel::Official
+                && pid_opt
+                    .and_then(|pid| pid_ports.get(&pid))
+                    .is_some_and(|ports| ports.contains(&MSSQL_DAC_TCP_PORT))
+        })
+        .collect()
+}
+
+/// Returns `true` when an active official MS SQL OS service owns TCP `1434` (DAC)
+/// alongside another verified listener that was selected as its primary endpoint.
+/// Suppressing the raw `tcp_probe` hit for `1434` prevents showing a phantom DAC card.
+fn is_mssql_dac_suppressed(
+    service_owns_dac: &[bool],
+    bound_candidates: &[DetectedDbServer],
+) -> bool {
+    service_owns_dac
+        .iter()
+        .zip(bound_candidates.iter())
+        .any(|(&owns_dac, bound)| owns_dac && bound.port.is_some_and(|p| p != MSSQL_DAC_TCP_PORT))
+}
 
 /// Scans ONLY `127.0.0.1` loopback ports (with wire-protocol verification for official engines),
 /// resolves actual listening sockets owned by active OS database service PIDs (`sc.exe queryex` +
@@ -1169,17 +1213,23 @@ pub async fn discover_local_db_servers_with_probes(
         }
     }
 
+    let owns_mssql_dac = service_owns_mssql_dac(&os_services_with_pids, &pid_ports);
     let mut candidates = bind_verified_service_endpoints(
         os_services_with_pids,
         &pid_ports,
         &protocol_verified_ports,
         &browser_preferred_ports,
     );
+    let suppress_mssql_dac = is_mssql_dac_suppressed(&owns_mssql_dac, &candidates);
     for inst in &browser_instances {
         candidates.push(from_sql_browser_instance(inst, windows_host));
     }
     for (engine, port, is_open) in tcp_results {
-        if is_open {
+        if is_open
+            && !(suppress_mssql_dac
+                && engine == DetectedEngineKind::MsSql
+                && port == MSSQL_DAC_TCP_PORT)
+        {
             candidates.push(make_detected(
                 engine,
                 Some(port),
@@ -1683,5 +1733,84 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
         assert_eq!(map.get(&9999).map(Vec::as_slice), Some(&[1025][..]));
         assert_eq!(map.get(&8888).map(Vec::as_slice), Some(&[1026][..]));
         assert_eq!(map.get(&7777).map(Vec::as_slice), Some(&[1027][..]));
+    }
+
+    #[test]
+    fn bind_and_merge_skip_mssql_dac_port_and_keep_ten_instances_distinct() {
+        let mut sc_output = String::from(
+            "SERVICE_NAME: MSSQLSERVER\n\
+             \tPID : 1000\n",
+        );
+        let mut pid_ports = BTreeMap::new();
+        pid_ports.insert(1000, vec![MSSQL_DAC_TCP_PORT, 1444]);
+        let mut proto_ok = vec![
+            (DetectedEngineKind::MsSql, MSSQL_DAC_TCP_PORT),
+            (DetectedEngineKind::MsSql, 1444),
+        ];
+
+        for idx in 1..=9u16 {
+            let pid = 1000 + u32::from(idx);
+            let port = 1450 + idx * 10;
+            sc_output.push_str(&format!("SERVICE_NAME: MSSQL$INST{idx}\n\tPID : {pid}\n"));
+            pid_ports.insert(pid, vec![port]);
+            proto_ok.push((DetectedEngineKind::MsSql, port));
+        }
+
+        // Without SQL Browser, default instance owning [1434 (DAC), 1444] MUST pick 1444 and suppress raw 1434.
+        let services = parse_windows_sc_queryex(&sc_output);
+        assert_eq!(services.len(), 10);
+        let owns_dac = service_owns_mssql_dac(&services, &pid_ports);
+        let bound = bind_verified_service_endpoints(
+            services.clone(),
+            &pid_ports,
+            &proto_ok,
+            &BTreeMap::new(),
+        );
+        assert_eq!(bound[0].port, Some(1444));
+        assert!(bound[0].service_verified);
+        assert!(is_mssql_dac_suppressed(&owns_dac, &bound));
+
+        let mut merged_inputs = bound.clone();
+        // Raw tcp_probe on 1434 would be filtered by `is_mssql_dac_suppressed` in live discovery;
+        // verify all 10 instances remain distinct after merging with tcp_probe hits on their real ports.
+        for &(_, port) in &proto_ok {
+            if port != MSSQL_DAC_TCP_PORT {
+                merged_inputs.push(make_detected(
+                    DetectedEngineKind::MsSql,
+                    Some(port),
+                    None,
+                    None,
+                    None,
+                    "tcp_probe",
+                    true,
+                ));
+            }
+        }
+        let merged = merge_detected_servers(merged_inputs);
+        assert_eq!(merged.len(), 10);
+        assert!(merged.iter().all(|s| s.service_verified));
+        assert!(merged.iter().all(|s| s.port != Some(MSSQL_DAC_TCP_PORT)));
+        assert!(merged.iter().any(|s| s.port == Some(1444)));
+
+        // If 1434 is the sole verified listener owned by a SQL Server PID, fall back honestly and do not suppress.
+        let sole_dac_services =
+            parse_windows_sc_queryex("SERVICE_NAME: MSSQLSERVER\n\tPID : 2000\n");
+        let sole_dac_ports = BTreeMap::from([(2000, vec![MSSQL_DAC_TCP_PORT])]);
+        let sole_owns_dac = service_owns_mssql_dac(&sole_dac_services, &sole_dac_ports);
+        let sole_bound = bind_verified_service_endpoints(
+            sole_dac_services,
+            &sole_dac_ports,
+            &[(DetectedEngineKind::MsSql, MSSQL_DAC_TCP_PORT)],
+            &BTreeMap::new(),
+        );
+        assert_eq!(sole_bound[0].port, Some(MSSQL_DAC_TCP_PORT));
+        assert!(!is_mssql_dac_suppressed(&sole_owns_dac, &sole_bound));
+
+        // With SQL Browser preferring 1444 on default instance, 1444 is selected and raw 1434 is suppressed.
+        let browser_pref = BTreeMap::from([("mssqlserver".to_string(), 1444)]);
+        let browser_bound =
+            bind_verified_service_endpoints(services, &pid_ports, &proto_ok, &browser_pref);
+        assert_eq!(browser_bound[0].port, Some(1444));
+        assert!(is_mssql_dac_suppressed(&owns_dac, &browser_bound));
     }
 }

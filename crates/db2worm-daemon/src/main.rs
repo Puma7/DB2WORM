@@ -4819,6 +4819,185 @@ mod tests {
         assert_eq!(dr_dispatched["ok"], true);
         assert!(dr_dispatched["job_id"].as_str().is_some());
 
+        // 5b) Explicit empty subdir ("") targets share root across reconstruct, disaster plan/execute & apply,
+        // while omitting `subdir` preserves the existing configured value.
+        let root_pg_dir = worm_dir.join("RootDb").join("FULL");
+        std::fs::create_dir_all(&root_pg_dir).unwrap();
+        let root_dump = root_pg_dir.join("RootDb_FULL_01.dump");
+        std::fs::write(&root_dump, b"PGDMP-ROOT").unwrap();
+        let (root_sha, root_len) = db2worm_core::sha256_file(&root_dump).unwrap();
+        let mut root_manifest = alt_manifest.clone();
+        root_manifest.backup_id = db2worm_core::BackupId::new();
+        root_manifest.database_name = "RootDb".to_string();
+        root_manifest.original_file_name = "RootDb_FULL_01.dump".to_string();
+        root_manifest.original_size_bytes = root_len;
+        root_manifest.archive_file_name = "RootDb_FULL_01.dump".to_string();
+        root_manifest.archive_size_bytes = root_len;
+        root_manifest.archive_sha256 = root_sha;
+        std::fs::write(
+            root_pg_dir.join("RootDb_FULL_01.dump.manifest.json"),
+            serde_json::to_string_pretty(&root_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let recon_root: serde_json::Value = client
+            .post(format!("{base}/api/wizard/reconstruct"))
+            .json(&serde_json::json!({ "csrf_token": csrf, "subdir": "" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            recon_root["ok"], true,
+            "root reconstruct failed: {recon_root}"
+        );
+        assert!(
+            recon_root["databases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["name"] == "RootDb"),
+            "RootDb missing from share-root scan: {recon_root}"
+        );
+
+        let root_plan: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "RootDb",
+                "source_worm_subdir": "",
+                "target_database": "RootDb_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(root_plan["ok"], true, "root plan failed: {root_plan}");
+        assert!(
+            root_plan["cli_command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--subdir ''"),
+            "expected explicit empty --subdir '' in CLI command: {}",
+            root_plan["cli_command"]
+        );
+
+        let root_exec: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": after_w2.connections[0].id,
+                "source_database": "RootDb",
+                "source_worm_subdir": "",
+                "target_database": "RootDb_Recovered",
+                "allow_overwrite": false,
+                "run_checkdb": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(root_exec["ok"], true, "root execute failed: {root_exec}");
+
+        let w2_clear_sub: serde_json::Value = client
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-HOTSPARE-02",
+                "combined_mode": false,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "   ",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "instance_name": "HOTSPARE",
+                "username": "db2worm_restore",
+                "source_database": "SalesDb",
+                "standby_mode": "standby",
+                "poll_interval_minutes": 15,
+                "checkdb_hour_utc": 3,
+                "start_initial_sync": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            w2_clear_sub["ok"], true,
+            "hotspare clear subdir failed: {w2_clear_sub}"
+        );
+        let cleared_cfg = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(cleared_cfg.storage.subdir, "");
+        assert_eq!(cleared_cfg.restore_tasks[0].source_worm_subdir, "");
+
+        let w2_set_sub: serde_json::Value = client
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-HOTSPARE-02",
+                "combined_mode": false,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "instance_name": "HOTSPARE",
+                "username": "db2worm_restore",
+                "source_database": "SalesDb",
+                "standby_mode": "standby",
+                "poll_interval_minutes": 15,
+                "checkdb_hour_utc": 3,
+                "start_initial_sync": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w2_set_sub["ok"], true);
+        let w2_omit_sub: serde_json::Value = client
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-HOTSPARE-02",
+                "combined_mode": false,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "instance_name": "HOTSPARE",
+                "username": "db2worm_restore",
+                "source_database": "SalesDb",
+                "standby_mode": "standby",
+                "poll_interval_minutes": 15,
+                "checkdb_hour_utc": 3,
+                "start_initial_sync": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w2_omit_sub["ok"], true);
+        assert_eq!(
+            DaemonConfig::load(&cfg_path).unwrap().storage.subdir,
+            "DB2WORM"
+        );
+
         // 6) Settings Section 0 also persists server_role=combined cleanly
         let role_save = client
             .post(format!("{base}/settings/server/save"))

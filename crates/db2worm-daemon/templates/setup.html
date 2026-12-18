@@ -346,6 +346,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field">
           <label class="field-label" for="w1_subdir">{% if is_de %}Backup-Unterordner{% else %}Backup Subdir{% endif %}</label>
           <input id="w1_subdir" type="text" value="{{ cfg_subdir }}" placeholder="DB2WORM" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <div class="small muted">{% if is_de %}Leer lassen = Freigabe-Wurzelverzeichnis.{% else %}Leave blank = share root.{% endif %}</div>
         </div>
       </div>
 
@@ -353,6 +354,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field">
           <label class="field-label" for="w1_smb_unc">SMB UNC Share</label>
           <input id="w1_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w1')" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <div class="small muted">{% if is_de %}Nur <code>\\IP\Freigabename</code> — Unterordner gehören in <strong>Backup-Unterordner</strong>.{% else %}Use <code>\\IP\ShareName</code> only — put subfolders in <strong>Backup Subdir</strong>.{% endif %}</div>
         </div>
         <div class="field">
           <label class="field-label" for="w1_smb_user">SMB Username</label>
@@ -533,7 +535,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <!-- W2 STEP 1 -->
     <div class="w2-step" data-step="1" style="margin-top:16px;">
       <h3>1. {% if is_de %}WORM-Speicher anbinden (Read-Only reicht!) &amp; NAS scannen{% else %}Connect WORM Storage (Read-Only suffices!) &amp; Scan NAS{% endif %}</h3>
-      <p class="small muted">{% if is_de %}Best Practice: Verwende auf dem Hotspare-Server einen reinen Read-Only-NAS-Benutzer. Server B liest alle Backups direkt aus .manifest.json ohne SQLite von Server A.{% else %}Best practice: Use a Read-Only NAS account on the Hotspare server. Server B discovers all backups directly from .manifest.json with zero SQLite from Server A.{% endif %}</p>
+      <p class="small muted">{% if is_de %}Best Practice: Verwende auf dem Hotspare-Server einen reinen Read-Only-NAS-Benutzer. Server B erkennt automatisch DB2WORM-Backups mit <code>.manifest.json</code>-Begleitdatei (ohne SQLite von Server A). Fremde <code>.7z</code>-Archive (z. B. von SqlBak) werden nicht automatisch erkannt.{% else %}Best practice: Use a Read-Only NAS account on the Hotspare server. Server B auto-detects DB2WORM backups with <code>.manifest.json</code> sidecar files (zero SQLite from Server A). Bare <code>.7z</code> archives from other tools (e.g. SqlBak) are not auto-detected.{% endif %}</p>
       <div class="type-tabs" style="margin-top:10px;">
         <button type="button" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w2-st="smb" onclick="selectWizStorage('w2','smb')">SMB3 / NAS</button>
         <button type="button" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w2-st="s3" onclick="selectWizStorage('w2','s3')">S3 Object Lock</button>
@@ -554,13 +556,15 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="field">
           <label class="field-label" for="w2_subdir">WORM Subdir</label>
-          <input id="w2_subdir" type="text" value="{{ cfg_subdir }}" />
+          <input id="w2_subdir" type="text" value="{{ cfg_subdir }}" placeholder="DB2WORM" />
+          <div class="small muted">{% if is_de %}Leer lassen = Freigabe-Wurzelverzeichnis.{% else %}Leave blank = share root.{% endif %}</div>
         </div>
       </div>
       <div id="w2-st-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="w2_smb_unc">SMB UNC Share</label>
-          <input id="w2_smb_unc" type="text" value="{{ cfg_smb_unc }}" oninput="syncWizTsIp('w2')" />
+          <input id="w2_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w2')" />
+          <div class="small muted">{% if is_de %}Nur <code>\\IP\Freigabename</code> — Unterordner gehören in <strong>WORM Subdir</strong>.{% else %}Use <code>\\IP\ShareName</code> only — put subfolders in <strong>WORM Subdir</strong>.{% endif %}</div>
         </div>
         <div class="field">
           <label class="field-label" for="w2_smb_user">{% if is_de %}Read-Only SMB-Benutzer{% else %}Read-Only SMB User{% endif %}</label>
@@ -747,11 +751,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <!-- W3 STEP 1 -->
     <div class="w3-step" data-step="1" style="margin-top:16px;">
       <h3>1. {% if is_de %}WORM-Speicher scannen &amp; Entschlüsselung prüfen{% else %}Scan WORM Storage &amp; Check Decryption Key{% endif %}</h3>
-      <p class="small muted">{% if is_de %}Liest alle unveränderlichen .manifest.json-Dateien direkt vom konfigurierten NAS/S3-Ziel ein — komplett ohne alten Katalog.{% else %}Scans all immutable .manifest.json files directly from your configured NAS/S3 target — zero old catalog required.{% endif %}</p>
+      <p class="small muted">{% if is_de %}Liest unveränderliche DB2WORM-Backups mit <code>.manifest.json</code>-Begleitdatei direkt vom konfigurierten NAS/S3-Ziel ein — komplett ohne alten Katalog. Fremde <code>.7z</code>-Archive (z. B. von SqlBak) werden nicht automatisch erkannt.{% else %}Scans immutable DB2WORM backups with <code>.manifest.json</code> sidecar files directly from your configured NAS/S3 target — zero old catalog required. Bare <code>.7z</code> archives from other tools (e.g. SqlBak) are not auto-detected.{% endif %}</p>
       <div class="field-grid-2" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="w3_subdir">{% if is_de %}WORM-Unterordner{% else %}WORM Subdir{% endif %}</label>
-          <input id="w3_subdir" type="text" value="{{ cfg_subdir }}" oninput="invalidateW3Plan()" />
+          <input id="w3_subdir" type="text" value="{{ cfg_subdir }}" placeholder="DB2WORM" oninput="invalidateW3Plan()" />
+          <div class="small muted">{% if is_de %}Leer lassen = Freigabe-Wurzelverzeichnis scannen.{% else %}Leave blank = scan share root.{% endif %}</div>
         </div>
         <div class="field">
           <label class="field-label" for="w3_smb_once">{% if is_de %}Optionales Einmal-SMB-Passwort (nur im RAM){% else %}Optional One-Time SMB Password (RAM only){% endif %}</label>
@@ -1229,7 +1234,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         s3_endpoint: document.getElementById(prefix + '_s3_endpoint').value,
         s3_region: document.getElementById(prefix + '_s3_region').value,
         s3_bucket: document.getElementById(prefix + '_s3_bucket').value,
-        subdir: document.getElementById(prefix + '_subdir').value
+        subdir: document.getElementById(prefix + '_subdir').value.trim()
       });
       const extra = (d.warnings || []).concat(['op=' + d.operation_id + ' · ' + d.elapsed_ms + ' ms']);
       showBox(resId, !!d.ok, d.summary || 'Done', extra);
@@ -1281,9 +1286,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         s3_endpoint: document.getElementById('w2_s3_endpoint').value,
         s3_region: document.getElementById('w2_s3_region').value,
         s3_bucket: document.getElementById('w2_s3_bucket').value,
-        subdir: document.getElementById('w2_subdir').value
+        subdir: document.getElementById('w2_subdir').value.trim()
       } : {
-        subdir: document.getElementById('w3_subdir').value,
+        subdir: document.getElementById('w3_subdir').value.trim(),
         smb_password_once: document.getElementById('w3_smb_once').value || null
       };
       const d = await apiPost('/api/wizard/reconstruct', payload);
@@ -1398,7 +1403,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const d = await apiPost('/api/wizard/disaster/plan', {
         database: db.name,
         source_id: typeof db.source_id === 'string' ? db.source_id : null,
-        source_worm_subdir: document.getElementById('w3_subdir')?.value || null,
+        source_worm_subdir: document.getElementById('w3_subdir') ? document.getElementById('w3_subdir').value.trim() : null,
         stop_at_utc: document.getElementById('w3_stop_at').value || null,
         target_database: document.getElementById('w3_target_db').value || (db.name + '_Recovered'),
         allow_overwrite: !!document.getElementById('w3_allow_overwrite')?.checked
@@ -1501,7 +1506,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         s3_region: document.getElementById('w1_s3_region').value || null,
         s3_bucket: document.getElementById('w1_s3_bucket').value || null,
         local_path: document.getElementById('w1_local_path').value || null,
-        subdir: document.getElementById('w1_subdir').value || null,
+        subdir: document.getElementById('w1_subdir').value.trim(),
         encrypt_archives: !!document.getElementById('w1_encrypt')?.checked,
         recovery_key_confirmed: !!document.getElementById('w1_key_confirmed')?.checked,
         schedule_preset: document.getElementById('w1_preset').value,
@@ -1532,7 +1537,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         s3_region: document.getElementById('w2_s3_region').value || null,
         s3_bucket: document.getElementById('w2_s3_bucket').value || null,
         local_path: document.getElementById('w2_local_path').value || null,
-        subdir: document.getElementById('w2_subdir').value || null,
+        subdir: document.getElementById('w2_subdir').value.trim(),
         engine: document.getElementById('w2_engine').value,
         host: document.getElementById('w2_db_host').value,
         port: document.getElementById('w2_db_port').value || null,
@@ -1579,7 +1584,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         target_connection_id: document.getElementById('w3_target_conn').value,
         source_database: db.name,
         source_id: typeof db.source_id === 'string' ? db.source_id : null,
-        source_worm_subdir: document.getElementById('w3_subdir').value || null,
+        source_worm_subdir: document.getElementById('w3_subdir') ? document.getElementById('w3_subdir').value.trim() : null,
         target_database: document.getElementById('w3_target_db').value,
         stop_at_utc: document.getElementById('w3_stop_at').value || null,
         allow_overwrite: !!document.getElementById('w3_allow_overwrite')?.checked,
