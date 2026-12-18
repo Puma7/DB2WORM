@@ -2394,22 +2394,29 @@ fn render_restore_page(
             }
         }
     }
+    let opt_matches_db = |engine_str: &str, opt_name: &str, target_name: &str| {
+        if engine_str.eq_ignore_ascii_case("PostgreSql") {
+            db2worm_core::db_names_match(DatabaseEngine::PostgreSql, opt_name, target_name)
+        } else {
+            db2worm_core::db_names_match(DatabaseEngine::MsSql, opt_name, target_name)
+        }
+    };
     if selected_engine.is_none() {
         // When `?db=` omits engine, prefer a colliding entry that actually has backups over an empty one.
         selected_engine = db_map
             .values()
-            .find(|d| d.name.eq_ignore_ascii_case(&selected_db) && d.backup_count > 0)
+            .find(|d| opt_matches_db(&d.engine, &d.name, &selected_db) && d.backup_count > 0)
             .or_else(|| {
                 db_map
                     .values()
-                    .find(|d| d.name.eq_ignore_ascii_case(&selected_db))
+                    .find(|d| opt_matches_db(&d.engine, &d.name, &selected_db))
             })
             .map(|d| d.engine.clone());
     }
     let available_databases: Vec<RestoreDbOption> = db_map
         .into_values()
         .map(|mut opt| {
-            opt.selected = opt.name.eq_ignore_ascii_case(&selected_db)
+            opt.selected = opt_matches_db(&opt.engine, &opt.name, &selected_db)
                 && selected_engine
                     .as_deref()
                     .is_none_or(|e| e.eq_ignore_ascii_case(&opt.engine));
@@ -2570,24 +2577,36 @@ fn render_restore_page(
                                 native_steps.push((step.backup_kind, native_path));
                             }
                             let first_full = plan.steps.first();
-                            let last_step = plan.steps.last();
                             let per_step_logical_files: Vec<Vec<_>> =
                                 plan.steps.iter().map(|s| s.logical_files.clone()).collect();
                             let use_checksum = plan
                                 .steps
                                 .iter()
                                 .all(|s| s.has_backup_checksums.unwrap_or(true));
+                            let offset_windows: Vec<_> = plan
+                                .steps
+                                .iter()
+                                .map(|s| {
+                                    (
+                                        s.backup_start_utc,
+                                        s.backup_finish_utc,
+                                        s.server_utc_offset_minutes,
+                                    )
+                                })
+                                .collect();
+                            let (stopat_offset, dst_ambiguous) =
+                                db2worm_core::select_stopat_offset_minutes(
+                                    &offset_windows,
+                                    target_utc,
+                                    None,
+                                );
                             let rendered = generate_mssql_restore_script_with_options(
                                 &test_db,
                                 &native_steps,
                                 &MsSqlRestoreScriptOptions {
                                     allow_overwrite: false,
                                     stop_at_utc: target_utc,
-                                    server_utc_offset_minutes: last_step
-                                        .and_then(|s| s.server_utc_offset_minutes)
-                                        .or_else(|| {
-                                            first_full.and_then(|s| s.server_utc_offset_minutes)
-                                        }),
+                                    server_utc_offset_minutes: stopat_offset,
                                     logical_files: first_full
                                         .map(|s| s.logical_files.as_slice())
                                         .unwrap_or(&[]),
@@ -2598,8 +2617,13 @@ fn render_restore_page(
                                 },
                             )
                             .unwrap_or_else(|e| format!("-- error: {e}"));
+                            let dst_warn = if dst_ambiguous {
+                                "-- WARNING: target timestamp falls between backup steps spanning a DST transition; verify local STOPAT or re-run db2worm-restore with --server-tz-offset.\n"
+                            } else {
+                                ""
+                            };
                             sql_preview = format!(
-                                "-- Step 1: Extract & verify native files using:\n--   db2worm-restore prepare --database \"{}\" --output-dir C:\\DB2WORM-Restore{}\n\n{rendered}",
+                                "{dst_warn}-- Step 1: Extract & verify native files using:\n--   db2worm-restore prepare --database \"{}\" --output-dir C:\\DB2WORM-Restore{}\n\n{rendered}",
                                 plan.database_name,
                                 target_utc
                                     .map(|t| format!(" --stop-at {}", t.to_rfc3339()))
