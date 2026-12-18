@@ -222,13 +222,16 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                                 DatabaseEngine::MsSql => "MsSql",
                                 DatabaseEngine::PostgreSql => "PostgreSql",
                             };
-                            let identity = parsed
+                            let raw_identity = parsed
                                 .source_id
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| parsed.database_name.clone());
+                                .unwrap_or(&parsed.database_name);
+                            let identity = match parsed.engine {
+                                DatabaseEngine::MsSql => raw_identity.to_ascii_lowercase(),
+                                DatabaseEngine::PostgreSql => raw_identity.to_string(),
+                            };
                             let entry = grouped.entry((engine_key, identity)).or_default();
                             entry.1.insert(parsed.backup_id, tier_dir.clone());
                             entry.0.push(parsed);
@@ -648,10 +651,12 @@ pub fn generate_mssql_restore_script_with_options(
     sql.push_str("SET NOCOUNT ON;\n");
     sql.push_str("SET XACT_ABORT ON;\n\n");
 
-    let relocate_root = opts
-        .relocate_data_dir
-        .unwrap_or(r"C:\SQLRestore")
-        .trim_end_matches(['\\', '/']);
+    let emit_move_clauses = !opts.allow_overwrite || opts.relocate_data_dir.is_some();
+    let relocate_root = match opts.relocate_data_dir {
+        Some(raw) if raw.starts_with('/') && raw.trim_end_matches('/').is_empty() => "/",
+        Some(raw) => raw.trim_end_matches(['\\', '/']),
+        None => r"C:\SQLRestore",
+    };
 
     // Convert UTC target into source SQL Server's local timezone for `STOPAT` (#41).
     let stop_at_local_str: Option<String> = opts.stop_at_utc.map(|utc_ts| {
@@ -698,22 +703,24 @@ pub fn generate_mssql_restore_script_with_options(
             &[]
         };
         let mut step_move_clauses: Vec<String> = Vec::new();
-        for lf in step_files {
-            if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
-                let dest_phys = build_relocate_dest_path(
-                    target_db_name,
-                    next_file_idx,
-                    lf,
-                    relocate_root,
-                    relocate_root,
-                    &mut saw_primary_data,
-                );
-                next_file_idx += 1;
-                step_move_clauses.push(format!(
-                    "MOVE {} TO {}",
-                    quote_literal(&lf.logical_name)?,
-                    quote_literal(&dest_phys)?
-                ));
+        if emit_move_clauses {
+            for lf in step_files {
+                if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+                    let dest_phys = build_relocate_dest_path(
+                        target_db_name,
+                        next_file_idx,
+                        lf,
+                        relocate_root,
+                        relocate_root,
+                        &mut saw_primary_data,
+                    );
+                    next_file_idx += 1;
+                    step_move_clauses.push(format!(
+                        "MOVE {} TO {}",
+                        quote_literal(&lf.logical_name)?,
+                        quote_literal(&dest_phys)?
+                    ));
+                }
             }
         }
         let move_suffix = if step_move_clauses.is_empty() {

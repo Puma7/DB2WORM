@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, Utc};
 use db2worm_core::{BackupKind, MsSqlLogicalFile};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Row, SqlBrowser};
 use tokio::net::TcpStream;
@@ -15,8 +15,8 @@ use crate::sql::{
     CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
     SqlCompressionArg, SqlServiceInfo, TargetDbState, build_mssql_checkdb_sql,
     build_mssql_drop_db_sql, build_mssql_kick_sessions_sql, build_mssql_promote_sql,
-    build_sql_like_prefix_pattern, decode_backup_type_code, evaluate_checkdb_rows,
-    naive_server_local_to_utc, quote_ident, quote_literal,
+    build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
+    evaluate_checkdb_rows, is_checkdb_corruption_row, quote_ident, quote_literal,
 };
 
 pub struct MsSqlClient {
@@ -429,6 +429,9 @@ impl MsSqlClient {
             options.join(", ")
         );
 
+        // Capture server UTC offset BEFORE starting BACKUP (for BackupStartDate) and AFTER
+        // BACKUP+VERIFYONLY (for BackupFinishDate) so DST changes cannot shift timestamps by ±1h (#23).
+        let pre_offset_mins = self.server_utc_offset_minutes().await?;
         info!(
             db = database_name,
             kind = kind.as_str(),
@@ -492,9 +495,9 @@ impl MsSqlClient {
             };
         }
 
-        let offset_mins = self.server_utc_offset_minutes().await?;
+        let post_offset_mins = self.server_utc_offset_minutes().await?;
         let mut header = self
-            .read_backup_header_with_offset(target_file_path, offset_mins)
+            .read_backup_header_with_offsets(target_file_path, pre_offset_mins, post_offset_mins)
             .await?;
         // Capture logical filelist for FULL, DIFF, and LOG so newly added `.ndf`/`.ldf` files
         // are always available for `WITH MOVE` relocation (#122).
@@ -614,26 +617,17 @@ impl MsSqlClient {
             db = database_name,
             "Running live DBCC CHECKDB WITH DATA_PURITY"
         );
-        let results = match tokio::time::timeout(self.backup_timeout, async {
-            self.inner.simple_query(&sql).await?.into_results().await
-        })
-        .await
-        {
-            Ok(inner_res) => inner_res?,
-            Err(_) => {
-                self.cancel_timed_out_query().await;
-                return Err(MsSqlError::Timeout {
-                    operation: format!("DBCC CHECKDB({database_name})"),
-                    timeout_secs,
-                });
-            }
-        };
-
         const MAX_RETAINED_CHECKDB_ISSUES: usize = 1_000;
         let mut issues = Vec::new();
         let mut omitted_issues: usize = 0;
-        for set in results {
-            for row in set {
+        // Stream rows directly off TDS so huge corrupt CHECKDB outputs never buffer unbounded RAM (#36).
+        let stream_res = tokio::time::timeout(self.backup_timeout, async {
+            use futures_util::TryStreamExt as _;
+            let mut stream = self.inner.simple_query(&sql).await?;
+            while let Some(item) = stream.try_next().await? {
+                let tiberius::QueryItem::Row(row) = item else {
+                    continue;
+                };
                 // SQL Server returns `Level`/`State` as `tinyint`/`smallint`/`int` depending on version;
                 // decode all integer widths fail-closed so corruption rows can never coerce to 0 (#122).
                 let error = extract_sql_int(&row, "Error", database_name)?;
@@ -649,7 +643,7 @@ impl MsSqlClient {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                if error != 0 || level >= 11 || repair_level.is_some() || !message.is_empty() {
+                if is_checkdb_corruption_row(level, repair_level.as_deref()) {
                     if issues.len() < MAX_RETAINED_CHECKDB_ISSUES {
                         issues.push(CheckDbIssue {
                             error,
@@ -662,6 +656,18 @@ impl MsSqlClient {
                         omitted_issues = omitted_issues.saturating_add(1);
                     }
                 }
+            }
+            Ok::<(), MsSqlError>(())
+        })
+        .await;
+        match stream_res {
+            Ok(inner_res) => inner_res?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: format!("DBCC CHECKDB({database_name})"),
+                    timeout_secs,
+                });
             }
         }
         if omitted_issues > 0 {
@@ -700,14 +706,15 @@ impl MsSqlClient {
         file_path: &str,
     ) -> Result<BackupHeaderInfo, MsSqlError> {
         let offset_mins = self.server_utc_offset_minutes().await?;
-        self.read_backup_header_with_offset(file_path, offset_mins)
+        self.read_backup_header_with_offsets(file_path, offset_mins, offset_mins)
             .await
     }
 
-    async fn read_backup_header_with_offset(
+    async fn read_backup_header_with_offsets(
         &mut self,
         file_path: &str,
-        server_utc_offset_minutes: i32,
+        start_utc_offset_minutes: i32,
+        finish_utc_offset_minutes: i32,
     ) -> Result<BackupHeaderInfo, MsSqlError> {
         let quoted_path = quote_literal(file_path)?;
         let sql = format!("RESTORE HEADERONLY FROM DISK = {quoted_path};");
@@ -732,7 +739,12 @@ impl MsSqlClient {
             )));
         }
 
-        parse_header_row(file_path, &rows[0], server_utc_offset_minutes)
+        parse_header_row(
+            file_path,
+            &rows[0],
+            start_utc_offset_minutes,
+            finish_utc_offset_minutes,
+        )
     }
 
     /// Reads `RESTORE FILELISTONLY` to capture logical names and file types for safe `WITH MOVE` (#41).
@@ -858,7 +870,8 @@ async fn connect_tcp(config: &Config, has_instance: bool) -> Result<TcpStream, M
 fn parse_header_row(
     file_path: &str,
     row: &Row,
-    server_utc_offset_minutes: i32,
+    start_utc_offset_minutes: i32,
+    finish_utc_offset_minutes: i32,
 ) -> Result<BackupHeaderInfo, MsSqlError> {
     // `BackupType` is documented as `smallint` (`i16`); decode fallibly without ever panicking (#5).
     let raw_type = if let Ok(Some(v)) = row.try_get::<i16, _>("BackupType") {
@@ -905,14 +918,14 @@ fn parse_header_row(
             MsSqlError::MissingBackupHeader(format!("{file_path}: RecoveryForkID missing"))
         })?;
 
-    let backup_start_utc =
-        extract_datetime_utc(row, "BackupStartDate", server_utc_offset_minutes, file_path)?;
-    let backup_finish_utc = extract_datetime_utc(
-        row,
-        "BackupFinishDate",
-        server_utc_offset_minutes,
-        file_path,
-    )?;
+    let start_local = extract_naive_datetime(row, "BackupStartDate", file_path)?;
+    let finish_local = extract_naive_datetime(row, "BackupFinishDate", file_path)?;
+    let (backup_start_utc, backup_finish_utc) = convert_backup_window_to_utc(
+        start_local,
+        finish_local,
+        start_utc_offset_minutes,
+        finish_utc_offset_minutes,
+    );
 
     let has_backup_checksums = if let Ok(Some(b)) = row.try_get::<bool, _>("HasBackupChecksums") {
         Some(b)
@@ -941,7 +954,7 @@ fn parse_header_row(
         recovery_fork_id,
         backup_start_utc,
         backup_finish_utc,
-        server_utc_offset_minutes: Some(server_utc_offset_minutes),
+        server_utc_offset_minutes: Some(finish_utc_offset_minutes),
         logical_files: Vec::new(),
         has_backup_checksums,
     })
@@ -986,14 +999,13 @@ fn extract_lsn(row: &Row, col: &str, file_path: &str) -> Result<u128, MsSqlError
     )))
 }
 
-fn extract_datetime_utc(
+fn extract_naive_datetime(
     row: &Row,
     col: &str,
-    server_utc_offset_minutes: i32,
     file_path: &str,
-) -> Result<DateTime<Utc>, MsSqlError> {
+) -> Result<NaiveDateTime, MsSqlError> {
     if let Ok(Some(dt)) = row.try_get::<NaiveDateTime, _>(col) {
-        return Ok(naive_server_local_to_utc(dt, server_utc_offset_minutes));
+        return Ok(dt);
     }
     Err(MsSqlError::MissingBackupHeader(format!(
         "{file_path}: required timestamp column '{col}' missing or NULL"

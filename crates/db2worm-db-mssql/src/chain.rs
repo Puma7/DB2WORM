@@ -169,9 +169,9 @@ fn build_chain_from_base<'a>(
         let chosen = candidate_logs[idx];
         used_paths.insert(chosen.file_path.as_str());
         current_lsn = chosen.last_lsn;
-        // Advance guaranteed PITR coverage using `backup_start_utc` for LOG backups so transactions
-        // committed during a long-running LOG backup are never silently dropped (#122).
-        covered_until = covered_until.max(chosen.backup_start_utc);
+        // Advance guaranteed PITR coverage using `backup_start_utc` (clamped <= finish_utc so
+        // legacy single-offset headers across DST fall-back never advertise +1h past finish, #23, #122).
+        covered_until = covered_until.max(chosen.backup_start_utc.min(chosen.backup_finish_utc));
         last_finish_utc = last_finish_utc.max(chosen.backup_finish_utc);
         steps.push(chosen);
     }
