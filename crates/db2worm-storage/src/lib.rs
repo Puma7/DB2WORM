@@ -377,7 +377,11 @@ mod tests {
                 from_rel: &str,
                 to_rel: &str,
             ) -> Result<(), StorageError> {
-                if from_rel.starts_with(&self.target_part_prefix) && from_rel.ends_with(".part") {
+                let matches_archive_part = from_rel
+                    .strip_prefix(&self.target_part_prefix)
+                    .and_then(|rest| rest.strip_suffix(".part"))
+                    .is_some_and(|nonce| !nonce.contains('.'));
+                if matches_archive_part {
                     *self.captured_part_rel.lock().unwrap() = Some(from_rel.to_string());
                     tokio::time::timeout(Duration::from_secs(3), self.entered_rename.wait())
                         .await
