@@ -9252,6 +9252,89 @@ fn apply_wizard_storage_and_notify(candidate: &mut DaemonConfig, input: WizardSt
     }
 }
 
+fn normalize_db_instance_key(
+    engine: DatabaseEngine,
+    host: &str,
+    port: Option<u16>,
+    instance_name: Option<&str>,
+) -> (DatabaseEngine, String, u16, String) {
+    let h = host.trim().to_ascii_lowercase();
+    let canon_host = match h.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "." | "(local)" => "localhost".to_string(),
+        _ => h,
+    };
+    let inst = instance_name
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let eff_port = match port {
+        Some(p) if p > 0 => p,
+        _ if engine == DatabaseEngine::PostgreSql => DEFAULT_POSTGRES_PORT,
+        _ if !inst.is_empty() => 0,
+        _ => 1433,
+    };
+    (engine, canon_host, eff_port, inst)
+}
+
+fn hotspare_collides_with_backup_source(
+    cfg: &DaemonConfig,
+    target_conn: &DbmsConnectionConfig,
+    source_database: &str,
+    target_database_name: Option<&str>,
+) -> Option<String> {
+    let target_key = normalize_db_instance_key(
+        target_conn.engine,
+        &target_conn.host,
+        target_conn.port,
+        target_conn.instance_name.as_deref(),
+    );
+    let mut same_instance_backup = false;
+    for db in cfg.databases.iter().filter(|d| d.enabled) {
+        if normalize_db_instance_key(db.engine, &db.host, db.port, db.instance_name.as_deref())
+            == target_key
+        {
+            same_instance_backup = true;
+            break;
+        }
+    }
+    if !same_instance_backup {
+        for job in cfg.jobs.iter().filter(|j| j.enabled) {
+            if let Some(src_conn) = cfg
+                .connections
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id) && c.enabled)
+                && normalize_db_instance_key(
+                    src_conn.engine,
+                    &src_conn.host,
+                    src_conn.port,
+                    src_conn.instance_name.as_deref(),
+                ) == target_key
+            {
+                same_instance_backup = true;
+                break;
+            }
+        }
+    }
+    if !same_instance_backup {
+        return None;
+    }
+    if source_database.trim() == "*" {
+        return Some(
+            "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring would overwrite live production databases — point the Hotspare Wizard at a separate Server B or choose a single source database with a distinct target database name (e.g. 'SalesDb_Standby').".to_string(),
+        );
+    }
+    let renamed = target_database_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if renamed.is_none_or(|t| t.eq_ignore_ascii_case(source_database.trim())) {
+        return Some(format!(
+            "Safety guard: Hotspare target points to the same database instance as an active backup source. Enter a distinct Target Database Name (e.g. '{}_Standby') so the live source database is never overwritten.",
+            source_database.trim()
+        ));
+    }
+    None
+}
+
 async fn wizard_apply_backup_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -9533,6 +9616,29 @@ async fn wizard_apply_backup_handler(
     } else {
         candidate.jobs.push(new_job);
     }
+    for task in candidate.restore_tasks.iter().filter(|t| t.enabled) {
+        if let Some(t_conn) = candidate
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id) && c.enabled)
+            && let Some(msg) = hotspare_collides_with_backup_source(
+                &candidate,
+                t_conn,
+                &task.source_database,
+                task.target_database_name.as_deref(),
+            )
+        {
+            return Json(WizardApplyResponse {
+                ok: false,
+                summary: msg,
+                operation_id: op_id.to_string(),
+                job_ids: Vec::new(),
+                server_role: candidate.server.role.as_str().to_string(),
+                mode: format!("{:?}", candidate.mode),
+            })
+            .into_response();
+        }
+    }
 
     if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
         return Json(WizardApplyResponse {
@@ -9790,6 +9896,28 @@ async fn wizard_apply_hotspare_handler(
         _ => RestoreMirrorMode::Standby,
     };
     let source_database = clean_opt(req.source_database).unwrap_or_else(|| "*".to_string());
+    let target_database_name = clean_opt(req.target_database_name);
+    if let Some(t_conn) = candidate
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&conn_id))
+        && let Some(collision_msg) = hotspare_collides_with_backup_source(
+            &candidate,
+            t_conn,
+            &source_database,
+            target_database_name.as_deref(),
+        )
+    {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: collision_msg,
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
     let poll_interval_minutes = req.poll_interval_minutes.unwrap_or(10).clamp(1, 1440);
     let checkdb_hour_utc = req.checkdb_hour_utc.map(|h| h.min(23));
     let task_id = "wizard-hotspare-task".to_string();
@@ -9801,7 +9929,7 @@ async fn wizard_apply_hotspare_handler(
         source_worm_subdir: candidate.storage.subdir.clone(),
         source_database,
         target_connection_id: conn_id,
-        target_database_name: clean_opt(req.target_database_name),
+        target_database_name,
         restore_mode: mode,
         relocate_data_dir: None,
         overwrite_existing: true,
@@ -9967,7 +10095,10 @@ async fn wizard_disaster_plan_handler(
         let mut all = st_bg
             .catalog
             .lock()
-            .map(|c| c.list_backups(Some(&db_for_q), 5000).unwrap_or_default())
+            .map(|c| {
+                c.list_all_active_for_database(&db_for_q)
+                    .unwrap_or_default()
+            })
             .unwrap_or_default();
         if let Some(ref sid) = sid_filter {
             all.retain(|r| {

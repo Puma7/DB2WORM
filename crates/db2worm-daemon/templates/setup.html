@@ -612,6 +612,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           </select>
         </div>
         <div class="field">
+          <label class="field-label" for="w2_target_db">{% if is_de %}Ziel-Datenbankname (optional — Pflicht auf demselben Server){% else %}Target Database Name (optional — required on same server){% endif %}</label>
+          <input id="w2_target_db" type="text" placeholder="{% if is_de %}leer = Originalname (nur auf separatem Server B){% else %}blank = original name (separate Server B only){% endif %}" />
+        </div>
+        <div class="field">
           <label class="field-label" for="w2_standby_mode">{% if is_de %}Hotspare-Wiederherstellungsmodus{% else %}Standby Recovery Mode{% endif %}</label>
           <select id="w2_standby_mode">
             <option value="standby">WITH STANDBY ({% if is_de %}Read-Only abfragbar + 1-Klick-Failover{% else %}Read-Only queryable + 1-click failover{% endif %})</option>
@@ -1025,6 +1029,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         password_env: document.getElementById(prefix + '_db_pw_env').value,
         password_once: document.getElementById(prefix + '_db_pw_val').value || null,
         windows_auth: !!document.getElementById(prefix + '_win_auth')?.checked,
+        encrypt_connection: !!document.getElementById(prefix + '_encrypt_conn')?.checked,
         trust_server_certificate: !!document.getElementById(prefix + '_trust_cert')?.checked
       });
       showBox(resId, !!d.ok, d.summary || 'Done', (d.details || []).concat(['op=' + d.operation_id]));
@@ -1043,6 +1048,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         password_env: document.getElementById('w1_db_pw_env').value,
         password_once: document.getElementById('w1_db_pw_val').value || null,
         windows_auth: !!document.getElementById('w1_win_auth')?.checked,
+        encrypt_connection: !!document.getElementById('w1_encrypt_conn')?.checked,
         trust_server_certificate: !!document.getElementById('w1_trust_cert')?.checked
       });
       showBox('w1-db-test-res', !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
@@ -1383,6 +1389,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         encrypt_connection: !!document.getElementById('w2_encrypt_conn')?.checked,
         trust_server_certificate: !!document.getElementById('w2_trust_cert')?.checked,
         source_database: document.getElementById('w2_source_db').value || '*',
+        target_database_name: document.getElementById('w2_target_db')?.value || null,
         standby_mode: document.getElementById('w2_standby_mode').value,
         poll_interval_minutes: Number(document.getElementById('w2_poll_mins').value || 10),
         checkdb_hour_utc: Number(document.getElementById('w2_checkdb_hour').value || 3),

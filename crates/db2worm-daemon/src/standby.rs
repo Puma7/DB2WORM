@@ -2704,15 +2704,22 @@ pub async fn execute_one_time_disaster_restore_with_executor(
         ));
     };
 
-    let work_dir = data_dir
-        .join("standby_work")
-        .join(format!("disaster_{op_id}"));
+    // When target SQL Server uses a shared `sql_server_staging_dir`, stage extracted files inside
+    // `<data_dir>/staging/_disaster_*` so the remote mount exposes them to SQL Server (#114).
+    let work_dir = if target_conn.sql_server_staging_dir.is_some() {
+        data_dir.join("staging").join(format!("_disaster_{op_id}"))
+    } else {
+        data_dir
+            .join("standby_work")
+            .join(format!("disaster_{op_id}"))
+    };
     if let Err(err) = std::fs::create_dir_all(&work_dir) {
         return fail(format!(
             "Failed creating disaster-restore working dir '{}': {err}",
             work_dir.display()
         ));
     }
+    let _cleanup_guard = StandbyWorkGuard(work_dir.clone());
 
     let outcome = match target_conn.engine {
         DatabaseEngine::MsSql => {
@@ -2873,16 +2880,20 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                 "Disaster Recovery restored '{source_db}' -> '{target_db}' ({} file(s), covered until {covered_iso}, RTO {dur}s): {checkdb_note}",
                 files.len()
             );
-            record_standby_restore_test(
-                catalog,
-                op_id,
-                source_db,
-                plan.covered_until_utc,
-                dur,
-                files.len(),
-                passed,
-                &summary_text,
-            );
+            // Only record a verified restore-test entry when DBCC CHECKDB actually ran;
+            // skipping CHECKDB restores the DB without claiming verified integrity.
+            if let Some(chk_ok) = checkdb_passed {
+                record_standby_restore_test(
+                    catalog,
+                    op_id,
+                    source_db,
+                    plan.covered_until_utc,
+                    dur,
+                    files.len(),
+                    chk_ok,
+                    &summary_text,
+                );
+            }
             if let Ok(cat) = catalog.lock() {
                 let ev = if passed {
                     AuditEvent::success(op_id, "disaster_restore.complete", summary_text.clone())
@@ -5281,12 +5292,22 @@ mod tests {
         .await;
         assert!(!future_fail.passed);
 
-        // 2b) Existing target DB + allow_overwrite=true + STOPAT + run_checkdb=false -> disconnects sessions & applies STOPAT with +120!
+        // 2b) Existing target DB + allow_overwrite=true + STOPAT + run_checkdb=false
+        // -> disconnects sessions, applies STOPAT with +120, stages under <data_dir>/staging/_disaster_*
+        // when sql_server_staging_dir is set, AND does NOT record a bogus verified restore test!
+        let mut remote_mssql_conn = mssql_conn.clone();
+        remote_mssql_conn.sql_server_staging_dir = Some(PathBuf::from(r"\\sqlhost\staging"));
         executor
             .db_states
             .lock()
             .unwrap()
             .insert("erp_ow".to_string(), TargetDbState::Online);
+        let rt_before = catalog
+            .lock()
+            .unwrap()
+            .list_restore_tests(50)
+            .unwrap()
+            .len();
         let ow_ok = execute_one_time_disaster_restore_with_executor(
             &DisasterRestoreRequest {
                 source_database: "erp".to_string(),
@@ -5297,7 +5318,7 @@ mod tests {
                 allow_overwrite: true,
                 run_checkdb: false,
             },
-            &mssql_conn,
+            &remote_mssql_conn,
             &backend,
             None,
             &catalog,
@@ -5310,6 +5331,16 @@ mod tests {
         assert!(ow_ok.passed, "overwrite PITR failed: {}", ow_ok.summary);
         assert_eq!(ow_ok.files_restored, 2);
         assert_eq!(ow_ok.checkdb_passed, None);
+        assert_eq!(
+            catalog
+                .lock()
+                .unwrap()
+                .list_restore_tests(50)
+                .unwrap()
+                .len(),
+            rt_before,
+            "run_checkdb=false must NEVER write a verified restore-test record!"
+        );
         assert!(
             executor
                 .disconnected
@@ -5325,6 +5356,16 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("STOPAT = '2026-03-29T03:15:00'")),
             "expected DST +120 STOPAT literal, got: {:?}",
+            executor.executed_sql.lock().unwrap()
+        );
+        assert!(
+            executor
+                .executed_sql
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("staging") && s.contains("_disaster_")),
+            "expected shared sql_server_staging_dir path under staging/_disaster_*, got: {:?}",
             executor.executed_sql.lock().unwrap()
         );
 

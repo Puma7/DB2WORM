@@ -3762,8 +3762,68 @@ mod tests {
             "-100987654321"
         );
 
-        // 4) Wizard 2: Hotspare Server Apply -> role=hotspare hides bogus 0-DB warning on Dashboard!
-        // Clear backup jobs first via Hotspare role on a clean Hotspare server check:
+        // 4) Wizard 2: Same-instance collision guard (cannot overwrite active backup source without distinct target name!)
+        let w2_collide_wild: serde_json::Value = client
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-COMBINED-01",
+                "combined_mode": true,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "engine": "mssql",
+                "host": "localhost",
+                "username": "db2worm_restore",
+                "source_database": "*",
+                "start_initial_sync": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w2_collide_wild["ok"], false);
+        assert!(
+            w2_collide_wild["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Safety guard")
+        );
+
+        let w2_collide_same_name: serde_json::Value = client
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "SQL-COMBINED-01",
+                "combined_mode": true,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "username": "db2worm_restore",
+                "source_database": "SalesDb",
+                "start_initial_sync": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(w2_collide_same_name["ok"], false);
+        assert!(
+            w2_collide_same_name["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Target Database Name")
+        );
+
+        // Separate instance (HOTSPARE) -> succeeds cleanly & role=hotspare hides bogus 0-DB warning on Dashboard!
         let w2_ok: serde_json::Value = client
             .post(format!("{base}/api/wizard/hotspare/apply"))
             .json(&serde_json::json!({
