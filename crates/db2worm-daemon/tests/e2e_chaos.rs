@@ -843,10 +843,23 @@ async fn daemon_live_server_graceful_shutdown_and_health_check() {
         "missing config path must never be auto-created by serve"
     );
 
-    // Non-loopback bind without DB2WORM_ADMIN_TOKEN MUST fail closed (#47)
+    // Wildcard bind under default tailscale_strict MUST fail closed before opening any socket
+    let wildcard_cfg_path = dir.path().join("wildcard.toml");
+    let wildcard_cfg = DaemonConfig {
+        bind_addr: "0.0.0.0:8742".to_string(),
+        ..Default::default()
+    };
+    wildcard_cfg.save(&wildcard_cfg_path).unwrap();
+    let (_, wc_rx) = watch::channel(false);
+    let wc_err = run_daemon_server(wildcard_cfg_path, OperationId::new(), wc_rx)
+        .await
+        .unwrap_err();
+    assert!(wc_err.to_string().contains("tailscale_strict"));
+
+    // Non-loopback Tailscale/LAN bind without DB2WORM_ADMIN_TOKEN MUST fail closed (#47)
     let non_loopback_cfg_path = dir.path().join("public.toml");
     let pub_cfg = DaemonConfig {
-        bind_addr: "0.0.0.0:8742".to_string(),
+        bind_addr: "100.64.0.10:8742".to_string(),
         ..Default::default()
     };
     pub_cfg.save(&non_loopback_cfg_path).unwrap();

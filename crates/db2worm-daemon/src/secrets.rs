@@ -14,6 +14,9 @@ use zeroize::Zeroize;
 
 pub const VAULT_FILE_NAME: &str = "secrets.enc.json";
 pub const VAULT_KEY_FILE_NAME: &str = ".vault.key";
+pub const ADMIN_TOKEN_VAULT_KEY: &str = "DB2WORM_ADMIN_TOKEN";
+const MIN_ADMIN_TOKEN_LEN: usize = 16;
+const MAX_ADMIN_TOKEN_LEN: usize = 512;
 const VAULT_LOCK_FILE_NAME: &str = ".vault.lock";
 
 const VAULT_FORMAT_VERSION: u8 = 1;
@@ -114,7 +117,7 @@ impl SecretVault {
     /// Loads and decrypts `<data_dir>/secrets.enc.json`, returning an empty vault when absent.
     pub fn load(data_dir: &Path) -> Result<Self, VaultError> {
         let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        if !vault_file_path(data_dir).exists() {
+        if !vault_file_path(data_dir).try_exists()? {
             return Ok(Self::default());
         }
         let _file_lock = acquire_vault_file_lock(data_dir)?;
@@ -123,7 +126,7 @@ impl SecretVault {
 
     fn load_unlocked(data_dir: &Path) -> Result<Self, VaultError> {
         let vault_path = vault_file_path(data_dir);
-        if !vault_path.exists() {
+        if !vault_path.try_exists()? {
             return Ok(Self::default());
         }
         let raw_envelope = std::fs::read_to_string(&vault_path)?;
@@ -227,7 +230,11 @@ impl SecretVault {
 
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
-        self.entries.keys().cloned().collect()
+        self.entries
+            .keys()
+            .filter(|k| !k.eq_ignore_ascii_case(ADMIN_TOKEN_VAULT_KEY))
+            .cloned()
+            .collect()
     }
 
     /// Resolves a secret using process environment first, then this loaded vault snapshot.
@@ -371,6 +378,112 @@ pub fn delete_secret(data_dir: &Path, key: &str) -> Result<bool, VaultError> {
         Ok(true)
     } else {
         Ok(false)
+    }
+}
+
+/// Generates a cryptographically strong 256-bit hex admin token for `db2wormd auth set --generate`.
+pub fn generate_secure_admin_token() -> Result<String, VaultError> {
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| VaultError::Corrupt("OS CSPRNG unavailable".to_string()))?;
+    let hex_tok = hex::encode(bytes);
+    bytes.zeroize();
+    Ok(hex_tok)
+}
+
+/// CLI-only helper that stores the Web UI admin login token encrypted inside `<data_dir>/secrets.enc.json`.
+///
+/// The Web UI HTTP API continues to reject `DB2WORM_ADMIN_TOKEN` in `validate_secret_key` so a
+/// compromised browser session can never replace or clear admin authentication.
+pub fn save_admin_token_in_vault(data_dir: &Path, token: &str) -> Result<(), VaultError> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::EmptyValue);
+    }
+    if trimmed.len() < MIN_ADMIN_TOKEN_LEN || trimmed.len() > MAX_ADMIN_TOKEN_LEN {
+        return Err(VaultError::InvalidKey(format!(
+            "Admin token must be {MIN_ADMIN_TOKEN_LEN}..={MAX_ADMIN_TOKEN_LEN} characters long"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(VaultError::InvalidKey(
+            "Admin token must not contain control characters or newlines".to_string(),
+        ));
+    }
+    let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    ensure_private_dir(data_dir)?;
+    let _file_lock = acquire_vault_file_lock(data_dir)?;
+    let mut vault = SecretVault::load_unlocked(data_dir)?;
+    if let Some(mut old) = vault
+        .entries
+        .insert(ADMIN_TOKEN_VAULT_KEY.to_string(), trimmed.to_string())
+    {
+        old.zeroize();
+    }
+    vault.save_unlocked(data_dir)?;
+    Ok(())
+}
+
+/// CLI-only helper removing a Vault-stored Web UI admin token. Returns `true` if one existed.
+pub fn clear_admin_token_in_vault(data_dir: &Path) -> Result<bool, VaultError> {
+    let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if !vault_file_path(data_dir).exists() {
+        return Ok(false);
+    }
+    let _file_lock = acquire_vault_file_lock(data_dir)?;
+    let mut vault = SecretVault::load_unlocked(data_dir)?;
+    let removed = vault.entries.remove(ADMIN_TOKEN_VAULT_KEY).map(|mut old| {
+        old.zeroize();
+        true
+    });
+    if removed.is_some() {
+        vault.save_unlocked(data_dir)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Resolves the Web UI admin login token with priority: `DB2WORM_ADMIN_TOKEN` env var > encrypted Vault.
+///
+/// Propagates `VaultError` when `secrets.enc.json` exists (or cannot be inspected) but fails to load
+/// or decrypt, so a corrupt vault or missing master key never silently disables authentication.
+pub fn resolve_admin_token(
+    data_dir: &Path,
+) -> Result<Option<(SecretString, SecretSource)>, VaultError> {
+    resolve_admin_token_with(data_dir, |k| std::env::var(k).ok())
+}
+
+/// Testable variant of `resolve_admin_token` accepting a custom env lookup.
+pub fn resolve_admin_token_with<F>(
+    data_dir: &Path,
+    env_lookup: F,
+) -> Result<Option<(SecretString, SecretSource)>, VaultError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = env_lookup(ADMIN_TOKEN_VAULT_KEY) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some((
+                SecretString::new(trimmed.to_string()),
+                SecretSource::Env,
+            )));
+        }
+    }
+    let vault = SecretVault::load(data_dir)?;
+    let Some(val) = vault.entries.get(ADMIN_TOKEN_VAULT_KEY) else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some((
+            SecretString::new(trimmed.to_string()),
+            SecretSource::Vault,
+        )))
     }
 }
 
@@ -942,6 +1055,51 @@ mod tests {
             SecretSource::Missing
         );
         assert!(list_vault_keys(data_dir).is_empty());
+
+        // CLI-only admin token vault helpers: enforce length/control checks, hide from Web UI key list,
+        // and preserve env-var precedence over Vault storage.
+        let admin_tmp = tempfile::tempdir().expect("admin tmpdir");
+        let admin_dir = admin_tmp.path();
+        assert!(matches!(
+            save_admin_token_in_vault(admin_dir, "   "),
+            Err(VaultError::EmptyValue)
+        ));
+        assert!(matches!(
+            save_admin_token_in_vault(admin_dir, "too-short"),
+            Err(VaultError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            save_admin_token_in_vault(admin_dir, "valid-length-but\nhas-newline"),
+            Err(VaultError::InvalidKey(_))
+        ));
+        let generated = generate_secure_admin_token().expect("generate token");
+        assert_eq!(generated.len(), 64);
+        save_admin_token_in_vault(admin_dir, &generated).expect("save admin token");
+        assert!(
+            !list_vault_keys(admin_dir).contains(&ADMIN_TOKEN_VAULT_KEY.to_string()),
+            "admin token must not be listed as a Web UI editable secret"
+        );
+        let (tok_vault, src_vault) = resolve_admin_token_with(admin_dir, |_| None)
+            .expect("vault load")
+            .expect("vault admin token");
+        assert_eq!(src_vault, SecretSource::Vault);
+        assert_eq!(tok_vault.expose(), generated);
+        let (tok_env, src_env) = resolve_admin_token_with(admin_dir, |k| {
+            (k == ADMIN_TOKEN_VAULT_KEY).then(|| "env-override-token-123456".to_string())
+        })
+        .expect("env load")
+        .expect("env admin token");
+        assert_eq!(src_env, SecretSource::Env);
+        assert_eq!(tok_env.expose(), "env-override-token-123456");
+        assert!(clear_admin_token_in_vault(admin_dir).expect("clear admin token"));
+        assert!(!clear_admin_token_in_vault(admin_dir).expect("clear absent admin token"));
+        assert!(
+            resolve_admin_token_with(admin_dir, |_| None)
+                .expect("empty vault")
+                .is_none()
+        );
+        // Corrupt vault MUST propagate Err rather than silently disabling admin authentication.
+        assert!(resolve_admin_token_with(data_dir, |_| None).is_err());
 
         // Oversized secret values (>8 KiB) are rejected to keep the encrypted vault bounded.
         let huge_val = "a".repeat(9 * 1024);

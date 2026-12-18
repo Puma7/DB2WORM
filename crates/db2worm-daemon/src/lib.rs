@@ -8,6 +8,7 @@ pub mod scheduler;
 pub mod secrets;
 pub mod service;
 pub mod standby;
+pub mod status;
 pub mod updater;
 pub mod web;
 
@@ -68,8 +69,10 @@ pub use scheduler::{
     next_due_action_after, validate_action_for_mode,
 };
 pub use secrets::{
-    SecretSource, SecretVault, VAULT_FILE_NAME, VAULT_KEY_FILE_NAME, VaultError, delete_secret,
-    list_vault_keys, resolve_secret, save_secret, secret_source, validate_secret_key,
+    ADMIN_TOKEN_VAULT_KEY, SecretSource, SecretVault, VAULT_FILE_NAME, VAULT_KEY_FILE_NAME,
+    VaultError, clear_admin_token_in_vault, delete_secret, generate_secure_admin_token,
+    list_vault_keys, resolve_admin_token, resolve_secret, save_admin_token_in_vault, save_secret,
+    secret_source, validate_secret_key,
 };
 pub use service::{
     MAX_SERVICE_LOG_BYTES, ServiceLogMakeWriter, WINDOWS_SERVICE_NAME, append_service_log,
@@ -87,6 +90,9 @@ pub use standby::{
     promote_standby_task_with_executor, resolve_script_invocation, run_custom_os_script,
     run_custom_os_script_in_dir, should_run_checkdb, standby_task_is_due,
     validate_script_path_in_root,
+};
+pub use status::{
+    DaemonStatusReport, StatusDbRow, StatusNextRun, collect_daemon_status, render_status_text,
 };
 pub use updater::{
     GitHubAsset, GitHubRelease, MAX_UPDATE_ASSET_BYTES, SelectedRelease, SemVer, TargetPlatform,
@@ -734,6 +740,43 @@ pub fn anchor_relative_data_dir(cfg: &mut DaemonConfig, cfg_path: &std::path::Pa
     }
 }
 
+/// Returns `true` ONLY when `bind_addr` listens on a literal Tailscale CGNAT (`100.64.0.0/10`)
+/// or Tailscale ULA (`fd7a:115c:a1e0::/48`) address.
+#[must_use]
+pub fn is_tailscale_bind(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return db2worm_tailscale::is_tailscale_ip(sock.ip());
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(db2worm_tailscale::is_tailscale_ip)
+}
+
+/// Enforces network-profile bind restrictions before opening the embedded Web UI socket.
+///
+/// Under `NetworkProfile::TailscaleStrict`, `db2wormd` refuses wildcard (`0.0.0.0`, `[::]`) and
+/// non-Tailscale LAN/public binds so an operator cannot accidentally expose the Web UI outside
+/// loopback (SSH tunnel / `tailscale serve`) or the Tailnet.
+pub fn validate_bind_addr_for_profile(
+    bind_addr: &str,
+    profile: db2worm_core::NetworkProfile,
+) -> Result<(), String> {
+    if is_loopback_bind(bind_addr) {
+        return Ok(());
+    }
+    if profile == db2worm_core::NetworkProfile::TailscaleStrict && !is_tailscale_bind(bind_addr) {
+        return Err(format!(
+            "Refusing to bind Web UI on non-Tailscale address '{bind_addr}' while network_profile = \"tailscale_strict\". Bind to 127.0.0.1:8742 (recommended with SSH tunnel or `tailscale serve --bg 8742`), bind to your node's Tailscale IP (100.64.0.0/10), or explicitly set network_profile = \"offline_lan\"."
+        ));
+    }
+    Ok(())
+}
+
 /// Same as `run_daemon_server`, invoking `on_ready` only AFTER config validation, SQLite catalog
 /// open, and `TcpListener::bind` succeed (used by the Windows SCM `StartPending -> Running` transition).
 pub async fn run_daemon_server_with_ready(
@@ -753,15 +796,24 @@ pub async fn run_daemon_server_with_ready(
     let mut cfg = DaemonConfig::load(&cfg_path)?;
     anchor_relative_data_dir(&mut cfg, &cfg_path);
 
+    // Block accidental LAN/wildcard exposure under `tailscale_strict` BEFORE binding the listener.
+    validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile)?;
+
+    // Resolve admin token from `DB2WORM_ADMIN_TOKEN` env var OR encrypted local Vault (`db2wormd auth set`).
+    // Fail closed if an existing vault cannot be decrypted/read so login protection is never silently bypassed.
     // Require an explicit admin token before exposing the Web UI on any non-loopback address (#47).
-    let admin_token = std::env::var("DB2WORM_ADMIN_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let admin_token = secrets::resolve_admin_token(&cfg.data_dir)
+        .map_err(|err| {
+            format!(
+                "Failed to load encrypted Secret Vault while checking Web UI admin authentication ({err}). Fix or restore the vault before starting db2wormd."
+            )
+        })?
+        .map(|(secret, _)| secret.expose().to_string());
     if !is_loopback_bind(&cfg.bind_addr) && admin_token.is_none() {
         return Err(format!(
-            "Refusing to bind Web UI on non-loopback address '{}' without DB2WORM_ADMIN_TOKEN set (#47).",
-            cfg.bind_addr
+            "Refusing to bind Web UI on non-loopback address '{}' without DB2WORM_ADMIN_TOKEN set (set env DB2WORM_ADMIN_TOKEN or run `db2wormd auth set --config {} --generate`, #47).",
+            cfg.bind_addr,
+            cfg_path.display()
         )
         .into());
     }

@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::JobCoordinator;
 use crate::config::{
     DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel,
-    extract_tailscale_ip_from_storage,
+    extract_tailscale_ip_from_storage, is_loopback_bind,
 };
 use crate::doctor::{DoctorCheck, run_doctor};
 use crate::executor::{
@@ -449,10 +449,24 @@ fn append_ui_pref_cookies(resp: &mut Response, locale: Option<Locale>, theme: Op
     }
 }
 
+fn request_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',')
+                .next()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+        })
+}
+
 fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let Some(expected) = state.admin_token.as_deref() else {
         return Ok(());
     };
+    if extract_session_cookie(headers).is_some_and(|tok| state.is_valid_session_token(&tok)) {
+        return Ok(());
+    }
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -463,11 +477,34 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
         });
-    if supplied.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes())) {
-        return Ok(());
-    }
-    if extract_session_cookie(headers).is_some_and(|tok| state.is_valid_session_token(&tok)) {
-        return Ok(());
+    if let Some(tok) = supplied {
+        if state.is_login_rate_limited() {
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    OperationId::new(),
+                    "auth.rate_limited",
+                    "E_RATE_LIMITED",
+                    "API token authentication blocked by brute-force rate limit",
+                ));
+            }
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many failed authentication attempts. Please wait 5 minutes.".to_string(),
+            ));
+        }
+        if constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
+            state.clear_login_failures();
+            return Ok(());
+        }
+        state.record_login_failure();
+        if let Ok(cat) = state.catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                OperationId::new(),
+                "auth.token_rejected",
+                "E_UNAUTHORIZED",
+                "Rejected invalid API Bearer/X-DB2WORM-Token header",
+            ));
+        }
     }
     Err((
         StatusCode::UNAUTHORIZED,
@@ -514,14 +551,14 @@ fn render_login_html(error_msg: Option<&str>, locale: Locale, theme: Theme) -> S
     let (title, subtitle, label, btn) = if is_de {
         (
             "DB2WORM Admin-Anmeldung",
-            "Gib das konfigurierte <code>DB2WORM_ADMIN_TOKEN</code> ein, um die Oberfläche freizuschalten.",
+            "Gib das konfigurierte Admin-Token ein (<code>DB2WORM_ADMIN_TOKEN</code> oder <code>db2wormd auth set</code>), um die Oberfläche freizuschalten.",
             "Admin-Token",
             "Anmelden",
         )
     } else {
         (
             "DB2WORM Admin Login",
-            "Enter the configured <code>DB2WORM_ADMIN_TOKEN</code> to unlock the Web UI.",
+            "Enter the configured admin token (<code>DB2WORM_ADMIN_TOKEN</code> or <code>db2wormd auth set</code>) to unlock the Web UI.",
             "Admin Token",
             "Sign In",
         )
@@ -577,6 +614,14 @@ async fn login_submit_handler(
     let cfg = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, None);
     if state.is_login_rate_limited() {
+        if let Ok(cat) = state.catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                OperationId::new(),
+                "auth.rate_limited",
+                "E_RATE_LIMITED",
+                "Web UI login blocked by brute-force rate limit",
+            ));
+        }
         let msg = if locale == Locale::De {
             "Zu viele fehlgeschlagene Anmeldeversuche. Bitte 5 Minuten warten."
         } else {
@@ -591,6 +636,14 @@ async fn login_submit_handler(
     let supplied = extract_urlencoded_field(&body, "token").unwrap_or_default();
     if !constant_time_eq(supplied.trim().as_bytes(), expected.as_bytes()) {
         state.record_login_failure();
+        if let Ok(cat) = state.catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                OperationId::new(),
+                "auth.login_failed",
+                "E_UNAUTHORIZED",
+                "Rejected invalid Web UI admin login attempt",
+            ));
+        }
         let msg = if locale == Locale::De {
             "Ungültiges Admin-Token."
         } else {
@@ -603,9 +656,21 @@ async fn login_submit_handler(
             .into_response();
     }
     state.clear_login_failures();
+    if let Ok(cat) = state.catalog.lock() {
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            OperationId::new(),
+            "auth.login",
+            "Admin Web UI session authenticated",
+        ));
+    }
     let session = state.issue_session_token();
+    let secure_attr = if request_is_https(&headers) {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        "{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
         SESSION_TOKEN_TTL.as_secs()
     );
     let mut resp = Redirect::to("/").into_response();
@@ -621,7 +686,7 @@ async fn logout_handler(
     body: String,
 ) -> Response {
     let form_csrf = extract_urlencoded_field(&body, "csrf_token");
-    if let Err(err) = verify_same_origin_headers(&headers) {
+    if let Err(err) = verify_same_origin_headers(&state, &headers) {
         return err.into_response();
     }
     let supplied_csrf = headers
@@ -648,10 +713,13 @@ async fn logout_handler(
         state.revoke_session_token(&tok);
     }
     let mut resp = Redirect::to("/login").into_response();
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("db2worm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
-    );
+    let clear_cookie = if request_is_https(&headers) {
+        "db2worm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure"
+    } else {
+        "db2worm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+    };
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, HeaderValue::from_static(clear_cookie));
     resp
 }
 
@@ -737,7 +805,10 @@ async fn security_and_auth_middleware(
     resp
 }
 
-fn verify_same_origin_headers(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+fn verify_same_origin_headers(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, String)> {
     let sec_fetch_site = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -777,7 +848,19 @@ fn verify_same_origin_headers(headers: &HeaderMap) -> Result<(), (StatusCode, St
             .or_else(|| origin.strip_prefix("https://"))
             .unwrap_or(origin)
             .trim_end_matches('/');
-        if !origin_host.eq_ignore_ascii_case(host) {
+        let matches_host = origin_host.eq_ignore_ascii_case(host);
+        // When `db2wormd` is bound to loopback behind a trusted local reverse proxy such as
+        // `tailscale serve --bg 8742`, the proxy may rewrite `Host` to `127.0.0.1:8742` while
+        // forwarding the public Tailnet hostname in `X-Forwarded-Host`.
+        let matches_forwarded_host = !matches_host
+            && is_loopback_bind(&state.config_snapshot().bind_addr)
+            && headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.split(',').next())
+                .map(str::trim)
+                .is_some_and(|fwd| origin_host.eq_ignore_ascii_case(fwd));
+        if !matches_host && !matches_forwarded_host {
             return Err((
                 StatusCode::FORBIDDEN,
                 format!("Cross-origin mutating request blocked (Origin: {origin}, #47)"),
@@ -793,7 +876,7 @@ fn verify_mutating_request(
     form_csrf: Option<&str>,
 ) -> Result<(), (StatusCode, String)> {
     verify_admin_token(state, headers)?;
-    verify_same_origin_headers(headers)?;
+    verify_same_origin_headers(state, headers)?;
 
     let supplied_csrf = headers
         .get("x-db2worm-csrf")

@@ -248,6 +248,32 @@ All schedules run in **UTC** (the Web UI shows a live preview of the exact clock
 - **Archive Encryption (`encrypt_archives = true` by default, optional):** Encrypts 7-Zip (`-mhe=on`) and ZIP (`-mem=AES256`) archives using your self-chosen password (`DB2WORM_7Z_PASSWORD`, stored encrypted in the Secret Vault or env var — generate & copy a 32-char key directly in Settings). There is no separate recovery key file: **the archive password itself is your recovery key** — keep an off-server copy (e.g., password manager) for disaster recovery. Uncheck `encrypt_archives` if you explicitly prefer unencrypted archives.
 - **Native Telegram Push Alerts:** Configure `[notify.telegram]` (`chat_id`) in Settings and store your BotFather token encrypted in the Secret Vault under **`DB2WORM_TELEGRAM_BOT_TOKEN`** (never written to `db2worm.toml` or logs). Verify delivery immediately with **Test Telegram** and **Test Webhooks** alongside Dead-Man's-Switch (`PING_URL`) and optional SMTP email.
 
+### Headless Linux CLI & Secure Remote Web UI Access
+
+On headless Linux servers (without a local desktop browser), use the synchronous terminal overview or connect securely over Tailscale / SSH:
+
+```bash
+# Compact terminal dashboard (zero-runtime; add --lang de or --json for scripting)
+db2wormd status --config /etc/db2worm/db2worm.toml
+
+# 1. Configure CLI-only encrypted Vault admin token (min. 16 chars; never passed via argv)
+db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
+# Or pipe a custom token via stdin:
+printf '%s\n' "$TOKEN" | db2wormd auth set --config /etc/db2worm/db2worm.toml --stdin
+db2wormd auth status --config /etc/db2worm/db2worm.toml   # shows source (env / vault / none)
+db2wormd auth clear  --config /etc/db2worm/db2worm.toml   # removes Vault token
+
+# Restart db2wormd after changing/clearing the token so the daemon loads the new credential:
+sudo systemctl restart db2wormd
+```
+
+- **Precedence & Fail-Closed Guarantee:** `DB2WORM_ADMIN_TOKEN` (environment variable) takes precedence over the encrypted Vault token. When an admin token is configured, Web UI login is enforced **even on `127.0.0.1:8742`** (required for `tailscale serve`), and if an existing Secret Vault cannot be read or decrypted, `db2wormd` refuses to start rather than silently disabling login. The Web UI `/api/secrets/*` endpoints can never read, modify, or clear `DB2WORM_ADMIN_TOKEN`.
+- **Strict Tailscale Bind Guard:** Under `network_profile = "tailscale_strict"` (default), `db2wormd` refuses wildcard (`0.0.0.0`, `[::]`) and non-Tailscale LAN/public `bind_addr` values at startup — allowing only loopback (`127.0.0.1` / `[::1]`) or literal Tailscale IPs (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
+- **Recommended Remote Access Options:**
+  1. **SSH Port Forwarding (zero exposed ports):** `ssh -L 8742:127.0.0.1:8742 user@db-server` → open `http://127.0.0.1:8742`.
+  2. **Tailscale Serve (automatic Tailnet HTTPS + Vault login):** keep `bind_addr = "127.0.0.1:8742"`, set a Vault admin token via `db2wormd auth set --generate` + restart, then run `tailscale serve --bg 8742` (session cookies automatically receive `; Secure` via `X-Forwarded-Proto: https`).
+  3. **Direct Tailscale IP Bind:** set `bind_addr = "100.x.y.z:8742"` together with `db2wormd auth set` (non-loopback binds refuse startup without an admin token).
+
 Or test a small non-sensitive file from the terminal *(note: `--file` uploads unencrypted plaintext, max 16 MiB, subject to WORM lock retention)*:
 
 ```bash

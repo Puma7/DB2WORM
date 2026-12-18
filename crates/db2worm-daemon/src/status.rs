@@ -1,0 +1,683 @@
+use std::fmt::Write as _;
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use db2worm_catalog::{CatalogStore, DatabaseSummary, RestoreTestRecord};
+use db2worm_core::{GIB, Locale, NetworkProfile};
+use serde::Serialize;
+
+use crate::config::{DaemonConfig, OperatingMode, is_loopback_bind};
+use crate::jobs::{ServerRole, next_job_action_after};
+use crate::pipeline::list_pending_uploads;
+use crate::scheduler::{ScheduledAction, next_due_action_after};
+use crate::secrets::{SecretSource, resolve_admin_token_with};
+use crate::standby::StandbyStateStore;
+use crate::{is_tailscale_bind, validate_bind_addr_for_profile};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusDbRow {
+    pub database_name: String,
+    pub engine: String,
+    pub backup_count: usize,
+    pub latest_full_utc: Option<DateTime<Utc>>,
+    pub latest_diff_utc: Option<DateTime<Utc>>,
+    pub latest_log_utc: Option<DateTime<Utc>>,
+    pub recoverable_until_utc: Option<DateTime<Utc>>,
+    pub worm_level: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusNextRun {
+    pub label: String,
+    pub next_run_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonStatusReport {
+    pub generated_at_utc: DateTime<Utc>,
+    pub server_name: String,
+    pub server_role: String,
+    pub mode: String,
+    pub timezone: String,
+    pub bind_addr: String,
+    pub bind_scope: String,
+    pub bind_policy_ok: bool,
+    pub bind_policy_error: Option<String>,
+    pub network_profile: String,
+    pub admin_auth_source: String,
+    pub storage_target: String,
+    pub storage_used_bytes: u64,
+    pub storage_quota_bytes: u64,
+    pub storage_usage_percent: u8,
+    pub active_backup_count: u64,
+    pub configured_connections: usize,
+    pub configured_jobs: usize,
+    pub enabled_standby_tasks: usize,
+    pub pending_uploads: usize,
+    pub databases: Vec<StatusDbRow>,
+    pub last_restore_test: Option<RestoreTestRecord>,
+    pub standby_synced_count: usize,
+    pub standby_error_count: usize,
+    pub next_runs: Vec<StatusNextRun>,
+}
+
+/// Collects a complete headless operational status snapshot from `cfg`, `catalog.db`,
+/// `standby_state.json`, `pending_uploads/`, and admin auth configuration (zero network I/O).
+pub fn collect_daemon_status(
+    cfg: &DaemonConfig,
+    now_utc: DateTime<Utc>,
+    locale: Locale,
+) -> Result<DaemonStatusReport, Box<dyn std::error::Error>> {
+    collect_daemon_status_with_env(cfg, now_utc, locale, |k| std::env::var(k).ok())
+}
+
+pub fn collect_daemon_status_with_env<F>(
+    cfg: &DaemonConfig,
+    now_utc: DateTime<Utc>,
+    locale: Locale,
+    env_lookup: F,
+) -> Result<DaemonStatusReport, Box<dyn std::error::Error>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let db_path = cfg.data_dir.join("catalog.db");
+    let (summaries, active_backup_count, storage_used_bytes, last_restore_test) =
+        if db_path.is_file() {
+            let store = CatalogStore::open(&db_path)?;
+            let summaries = store.database_summaries()?;
+            let (cnt, used) = store.active_storage_totals()?;
+            let last_rt = store.list_restore_tests(1)?.into_iter().next();
+            (summaries, cnt, used, last_rt)
+        } else {
+            (Vec::new(), 0, 0, None)
+        };
+
+    let sb_state = StandbyStateStore::load(&cfg.data_dir);
+    let standby_synced_count = sb_state
+        .entries
+        .values()
+        .filter(|e| e.last_sync_utc.is_some() && e.last_error.is_none())
+        .count();
+    let standby_error_count = sb_state
+        .entries
+        .values()
+        .filter(|e| e.last_error.is_some() || e.last_checkdb_passed == Some(false))
+        .count();
+
+    let pending_uploads = list_pending_uploads(&cfg.data_dir, None).len();
+    let bind_scope = if is_loopback_bind(&cfg.bind_addr) {
+        "loopback"
+    } else if is_tailscale_bind(&cfg.bind_addr) {
+        "tailscale"
+    } else {
+        "lan_or_wildcard"
+    }
+    .to_string();
+
+    let mut bind_policy_error =
+        validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile).err();
+    let admin_auth_source = match resolve_admin_token_with(&cfg.data_dir, env_lookup) {
+        Ok(Some((_, SecretSource::Env))) => "env",
+        Ok(Some((_, SecretSource::Vault))) => "vault",
+        Ok(_) => "none",
+        Err(err) => {
+            if bind_policy_error.is_none() {
+                bind_policy_error = Some(format!(
+                    "Encrypted Secret Vault unreadable while checking admin auth: {err}"
+                ));
+            }
+            "vault_error"
+        }
+    }
+    .to_string();
+
+    let storage_target = if let Some(local) = &cfg.storage.local_path {
+        format!("local:{}", local.display())
+    } else if let Some(s3) = cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let bucket = cfg.storage.s3_bucket.as_deref().unwrap_or("-");
+        format!("s3:{s3}/{bucket}/{}", cfg.storage.subdir)
+    } else if let Some(unc) = cfg
+        .storage
+        .smb_unc
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        format!("smb:{unc}/{}", cfg.storage.subdir)
+    } else {
+        "unconfigured".to_string()
+    };
+
+    let storage_quota_bytes = cfg.storage.quota_gb.saturating_mul(GIB);
+    let storage_usage_percent = storage_used_bytes
+        .saturating_mul(100)
+        .checked_div(storage_quota_bytes)
+        .unwrap_or(0)
+        .min(100) as u8;
+
+    let databases = summaries
+        .into_iter()
+        .map(|s| summary_to_status_row(s, locale))
+        .collect();
+
+    let candidate_actions: &[ScheduledAction] = match cfg.mode {
+        OperatingMode::Test => &[ScheduledAction::FullCopyOnly, ScheduledAction::RestoreTest],
+        OperatingMode::Production => &[
+            ScheduledAction::FullRegular,
+            ScheduledAction::Diff,
+            ScheduledAction::Log,
+            ScheduledAction::RestoreTest,
+        ],
+    };
+    let mut next_runs = Vec::new();
+    if cfg.server.role != ServerRole::Hotspare {
+        for job in cfg.jobs.iter().filter(|j| j.enabled) {
+            if let Some((ts, act)) = candidate_actions
+                .iter()
+                .filter_map(|&a| {
+                    next_job_action_after(&job.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
+                })
+                .min_by_key(|(t, _)| *t)
+            {
+                next_runs.push(StatusNextRun {
+                    label: format!("job:{} ({act:?})", job.name),
+                    next_run_utc: ts,
+                });
+            }
+        }
+        let has_legacy =
+            !cfg.databases.is_empty() || (cfg.jobs.is_empty() && cfg.restore_tasks.is_empty());
+        if has_legacy
+            && let Some((ts, act)) = candidate_actions
+                .iter()
+                .filter_map(|&a| {
+                    next_due_action_after(&cfg.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
+                })
+                .min_by_key(|(t, _)| *t)
+        {
+            next_runs.push(StatusNextRun {
+                label: format!("default ({act:?})"),
+                next_run_utc: ts,
+            });
+        }
+    }
+    next_runs.sort_by_key(|r| r.next_run_utc);
+
+    Ok(DaemonStatusReport {
+        generated_at_utc: now_utc,
+        server_name: cfg.server.server_name.clone(),
+        server_role: cfg.server.role.as_str().to_string(),
+        mode: match cfg.mode {
+            OperatingMode::Test => "TEST",
+            OperatingMode::Production => "PRODUCTION",
+        }
+        .to_string(),
+        timezone: cfg.server.timezone.clone(),
+        bind_addr: cfg.bind_addr.clone(),
+        bind_scope,
+        bind_policy_ok: bind_policy_error.is_none(),
+        bind_policy_error,
+        network_profile: match cfg.network_profile {
+            NetworkProfile::TailscaleStrict => "tailscale_strict",
+            NetworkProfile::OfflineLan => "offline_lan",
+        }
+        .to_string(),
+        admin_auth_source,
+        storage_target,
+        storage_used_bytes,
+        storage_quota_bytes,
+        storage_usage_percent,
+        active_backup_count: active_backup_count as u64,
+        configured_connections: cfg.connections.len(),
+        configured_jobs: cfg.jobs.iter().filter(|j| j.enabled).count(),
+        enabled_standby_tasks: cfg.restore_tasks.iter().filter(|t| t.enabled).count(),
+        pending_uploads,
+        databases,
+        last_restore_test,
+        standby_synced_count,
+        standby_error_count,
+        next_runs,
+    })
+}
+
+fn summary_to_status_row(s: DatabaseSummary, locale: Locale) -> StatusDbRow {
+    let display = match s
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(sid) => format!("{} ({sid})", s.database_name),
+        None => s.database_name,
+    };
+    StatusDbRow {
+        database_name: display,
+        engine: format!("{:?}", s.engine),
+        backup_count: s.backup_count,
+        latest_full_utc: s.latest_full_utc,
+        latest_diff_utc: s.latest_diff_utc,
+        latest_log_utc: s.latest_log_utc,
+        recoverable_until_utc: s.recoverable_until_utc,
+        worm_level: s.worm_level.label(locale).to_string(),
+    }
+}
+
+fn fmt_opt_ts(ts: Option<DateTime<Utc>>) -> String {
+    ts.map_or_else(
+        || "-".to_string(),
+        |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Renders a compact, scannable terminal dashboard suitable for headless Linux SSH sessions.
+#[must_use]
+pub fn render_status_text(
+    report: &DaemonStatusReport,
+    config_path: &Path,
+    locale: Locale,
+) -> String {
+    let is_de = locale == Locale::De;
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(
+        out,
+        "DB2WORM Status — {} [{} | {}]",
+        report.server_name, report.server_role, report.mode
+    );
+    let _ = writeln!(out, "{}", "=".repeat(72));
+    let _ = writeln!(
+        out,
+        "{:<18} {}",
+        if is_de { "Konfiguration:" } else { "Config:" },
+        config_path.display()
+    );
+    let _ = writeln!(
+        out,
+        "{:<18} {} ({}, {}, Auth: {})",
+        "Web UI:",
+        report.bind_addr,
+        report.bind_scope,
+        report.network_profile,
+        report.admin_auth_source
+    );
+    if let Some(err) = &report.bind_policy_error {
+        let _ = writeln!(
+            out,
+            "{:<18} [BLOCKED] {}",
+            if is_de { "Bind-Schutz:" } else { "Bind Guard:" },
+            err
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{:<18} {} ({} / {} — {}%, {} {})",
+        if is_de { "Speicher:" } else { "Storage:" },
+        report.storage_target,
+        fmt_bytes(report.storage_used_bytes),
+        fmt_bytes(report.storage_quota_bytes),
+        report.storage_usage_percent,
+        report.active_backup_count,
+        if is_de { "Archive" } else { "archives" }
+    );
+    let _ = writeln!(
+        out,
+        "{:<18} {} {} | {} {} | {} {} | {} {}",
+        if is_de { "Topologie:" } else { "Topology:" },
+        report.configured_connections,
+        if is_de { "Verbindungen" } else { "connections" },
+        report.configured_jobs,
+        if is_de { "Jobs" } else { "jobs" },
+        report.enabled_standby_tasks,
+        if is_de { "Standby" } else { "standby" },
+        report.pending_uploads,
+        if is_de {
+            "offene Uploads"
+        } else {
+            "pending uploads"
+        }
+    );
+
+    if let Some(rt) = &report.last_restore_test {
+        let _ = writeln!(
+            out,
+            "{:<18} {} ({} | CHECKDB={} | {})",
+            if is_de {
+                "Restore-Test:"
+            } else {
+                "Restore Test:"
+            },
+            if rt.passed { "PASS" } else { "FAIL" },
+            rt.database_name,
+            if rt.checkdb_passed { "OK" } else { "FAIL" },
+            rt.tested_at_utc.format("%Y-%m-%d %H:%M UTC")
+        );
+    }
+    if report.enabled_standby_tasks > 0
+        || report.standby_synced_count > 0
+        || report.standby_error_count > 0
+    {
+        let _ = writeln!(
+            out,
+            "{:<18} {} synced | {} errors",
+            "Hotspare:", report.standby_synced_count, report.standby_error_count
+        );
+    }
+
+    let _ = writeln!(out);
+    if report.databases.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}",
+            if is_de {
+                "Datenbanken: keine katalogisierten Backups vorhanden."
+            } else {
+                "Databases: no cataloged backups yet."
+            }
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{:<22} {:<10} {:<18} {:<18} WORM",
+            if is_de { "Datenbank" } else { "Database" },
+            "Engine",
+            if is_de { "Letztes FULL" } else { "Latest FULL" },
+            if is_de {
+                "Wiederherstellbar"
+            } else {
+                "Recoverable Until"
+            }
+        );
+        let _ = writeln!(out, "{}", "-".repeat(72));
+        for db in &report.databases {
+            let _ = writeln!(
+                out,
+                "{:<22} {:<10} {:<18} {:<18} {}",
+                db.database_name,
+                db.engine,
+                fmt_opt_ts(db.latest_full_utc),
+                fmt_opt_ts(db.recoverable_until_utc),
+                db.worm_level
+            );
+        }
+    }
+
+    if !report.next_runs.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            if is_de {
+                "Nächste geplante Läufe (UTC):"
+            } else {
+                "Next Scheduled Runs (UTC):"
+            }
+        );
+        for nr in report.next_runs.iter().take(5) {
+            let _ = writeln!(
+                out,
+                "  - {} -> {}",
+                nr.next_run_utc.format("%Y-%m-%d %H:%M UTC"),
+                nr.label
+            );
+        }
+    }
+
+    if report.bind_scope == "loopback" {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            if is_de {
+                "Remote-Zugriff (Linux): ssh -L 8742:127.0.0.1:8742 <user>@<host>  oder  tailscale serve --bg 8742"
+            } else {
+                "Remote Access (Linux): ssh -L 8742:127.0.0.1:8742 <user>@<host>  or  tailscale serve --bg 8742"
+            }
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use chrono::TimeZone;
+    use db2worm_core::{
+        BackupId, BackupKind, BackupManifest, DatabaseEngine, MANIFEST_SCHEMA_VERSION, OperationId,
+        WormProtectionLevel,
+    };
+
+    use super::*;
+    use crate::config::DatabaseTargetConfig;
+    use crate::jobs::{BackupJobConfig, RestoreMirrorTaskConfig};
+    use crate::secrets::save_admin_token_in_vault;
+    use crate::standby::StandbyDbState;
+
+    #[test]
+    fn status_collects_and_renders_en_de_with_catalog_standby_and_bind_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        save_admin_token_in_vault(&data_dir, "super-secure-token-123456").unwrap();
+
+        let store = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "erp_prod".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now - chrono::Duration::hours(2),
+            created_at_epoch: (now - chrono::Duration::hours(2)).timestamp(),
+            archive_file_name: "erp.7z".to_string(),
+            archive_size_bytes: 2 * GIB,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "erp.bak".to_string(),
+            original_size_bytes: 4 * GIB,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.7".to_string(),
+            source_id: Some("mssql:sql01:1433:-:erp_prod".to_string()),
+            pg_globals_status: None,
+        };
+        store
+            .record_backup("nas", "DB2WORM/erp_prod/FULL/erp.7z", &manifest)
+            .unwrap();
+        store
+            .record_restore_test(&RestoreTestRecord {
+                operation_id: OperationId::new(),
+                database_name: "erp_prod".to_string(),
+                tested_at_utc: now - chrono::Duration::hours(1),
+                target_point_in_time_utc: now - chrono::Duration::hours(2),
+                duration_secs: 18,
+                files_restored: 1,
+                checkdb_passed: true,
+                passed: true,
+                summary: "ok".to_string(),
+            })
+            .unwrap();
+        drop(store);
+
+        let mut sb = StandbyStateStore::default();
+        sb.entries.insert(
+            "t1::erp_prod".to_string(),
+            StandbyDbState {
+                task_id: "t1".to_string(),
+                source_key: "erp_prod".to_string(),
+                source_database: "erp_prod".to_string(),
+                target_database: "erp_prod_sb".to_string(),
+                engine: DatabaseEngine::MsSql,
+                applied_full_guid: None,
+                applied_recovery_fork_id: None,
+                applied_last_lsn: None,
+                applied_backup_id: None,
+                covered_until_utc: Some(now - chrono::Duration::minutes(5)),
+                last_sync_utc: Some(now - chrono::Duration::minutes(5)),
+                last_checkdb_utc: None,
+                last_checkdb_passed: Some(true),
+                last_checkdb_summary: None,
+                verified_full_guid: None,
+                last_applied_steps: 1,
+                last_error: None,
+                promoted_at_utc: None,
+                last_attempted_checkdb_full_guid: None,
+                last_attempted_checkdb_utc: None,
+                applied_restore_mode: None,
+            },
+        );
+        sb.save(&data_dir).unwrap();
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            mode: OperatingMode::Production,
+            bind_addr: "127.0.0.1:8742".to_string(),
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(dir.path().join("worm"));
+        cfg.storage.quota_gb = 100;
+        cfg.databases.push(DatabaseTargetConfig {
+            name: "erp_prod".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            username: Some("sa".to_string()),
+            password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            require_pg_globals: false,
+            msdb_cleanup_retention_days: None,
+            sql_compress: true,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.jobs.push(BackupJobConfig {
+            id: "j1".to_string(),
+            name: "Nightly".to_string(),
+            enabled: true,
+            ..Default::default()
+        });
+        cfg.restore_tasks.push(RestoreMirrorTaskConfig {
+            id: "t1".to_string(),
+            name: "Hotspare".to_string(),
+            enabled: true,
+            ..Default::default()
+        });
+
+        let report = collect_daemon_status_with_env(&cfg, now, Locale::En, |_| None).unwrap();
+        assert_eq!(report.admin_auth_source, "vault");
+        assert_eq!(report.bind_scope, "loopback");
+        assert!(report.bind_policy_ok);
+        assert_eq!(report.databases.len(), 1);
+        assert_eq!(report.standby_synced_count, 1);
+        assert_eq!(report.storage_usage_percent, 2);
+        assert!(!report.next_runs.is_empty());
+
+        let en_text = render_status_text(&report, &dir.path().join("db2worm.toml"), Locale::En);
+        assert!(en_text.contains("DB2WORM Status"));
+        assert!(en_text.contains("erp_prod (mssql:sql01:1433:-:erp_prod)"));
+        assert!(en_text.contains("PASS"));
+        assert!(en_text.contains("tailscale serve --bg 8742"));
+
+        let de_text = render_status_text(&report, &dir.path().join("db2worm.toml"), Locale::De);
+        assert!(de_text.contains("Konfiguration:"));
+        assert!(de_text.contains("Nächste geplante Läufe (UTC):"));
+
+        // Exercise non-loopback Tailscale vs blocked wildcard + S3/SMB/unconfigured targets + empty catalog.
+        let mut bad_cfg = DaemonConfig {
+            data_dir: dir.path().join("empty_data"),
+            bind_addr: "0.0.0.0:8742".to_string(),
+            network_profile: NetworkProfile::TailscaleStrict,
+            ..Default::default()
+        };
+        bad_cfg.storage.local_path = None;
+        bad_cfg.storage.smb_unc = None;
+        bad_cfg.storage.s3_endpoint = Some("https://100.64.0.10:9000".to_string());
+        bad_cfg.storage.s3_bucket = Some("worm".to_string());
+        let bad_rep = collect_daemon_status_with_env(&bad_cfg, now, Locale::En, |k| {
+            (k == "DB2WORM_ADMIN_TOKEN").then(|| "env-token-0123456789".to_string())
+        })
+        .unwrap();
+        assert_eq!(bad_rep.admin_auth_source, "env");
+        assert_eq!(bad_rep.bind_scope, "lan_or_wildcard");
+        assert!(!bad_rep.bind_policy_ok);
+        assert!(bad_rep.storage_target.starts_with("s3:"));
+        let blocked_txt = render_status_text(&bad_rep, Path::new("db2worm.toml"), Locale::En);
+        assert!(blocked_txt.contains("[BLOCKED]"));
+        assert!(blocked_txt.contains("no cataloged backups yet."));
+
+        // Test mode must include scheduled RestoreTest when it precedes the next COPY_ONLY FULL!
+        // 2026-03-29 is Sunday; default restore_test_weekday = Sun at 03:00 UTC, full at 01:05 UTC.
+        let sun_02 = Utc.with_ymd_and_hms(2026, 3, 29, 2, 0, 0).unwrap();
+        let mut test_mode_cfg = DaemonConfig {
+            data_dir: dir.path().join("test_mode_data"),
+            mode: OperatingMode::Test,
+            ..Default::default()
+        };
+        test_mode_cfg.schedule.restore_test_weekday = 7;
+        test_mode_cfg.schedule.restore_test_hour_utc = 3;
+        test_mode_cfg.schedule.full_hour_utc = 1;
+        test_mode_cfg.schedule.full_minute_utc = 5;
+        let tm_rep =
+            collect_daemon_status_with_env(&test_mode_cfg, sun_02, Locale::En, |_| None).unwrap();
+        assert_eq!(tm_rep.next_runs.len(), 1);
+        assert!(
+            tm_rep.next_runs[0].label.contains("RestoreTest"),
+            "Test-mode status must surface upcoming RestoreTest before next FULL: {:?}",
+            tm_rep.next_runs
+        );
+
+        // Corrupt vault surfaces vault_error + blocked bind policy in status output.
+        std::fs::create_dir_all(&test_mode_cfg.data_dir).unwrap();
+        std::fs::write(test_mode_cfg.data_dir.join("secrets.enc.json"), "{corrupt").unwrap();
+        let corrupt_rep =
+            collect_daemon_status_with_env(&test_mode_cfg, sun_02, Locale::En, |_| None).unwrap();
+        assert_eq!(corrupt_rep.admin_auth_source, "vault_error");
+        assert!(!corrupt_rep.bind_policy_ok);
+
+        // Exercise Tailscale bind + SMB/unconfigured storage + byte formatting tiers.
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(4096), "4.0 KiB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(fmt_opt_ts(None), "-");
+
+        bad_cfg.bind_addr = "100.64.0.5:8742".to_string();
+        bad_cfg.storage.s3_endpoint = None;
+        bad_cfg.storage.smb_unc = Some(r"\\100.64.0.10\backup".to_string());
+        bad_cfg.storage.quota_gb = 0;
+        let ts_rep = collect_daemon_status(&bad_cfg, now, Locale::De).unwrap();
+        assert_eq!(ts_rep.bind_scope, "tailscale");
+        assert!(ts_rep.bind_policy_ok);
+        assert!(ts_rep.storage_target.starts_with("smb:"));
+        let de_empty = render_status_text(&ts_rep, Path::new("db2worm.toml"), Locale::De);
+        assert!(de_empty.contains("keine katalogisierten Backups vorhanden."));
+
+        bad_cfg.storage.smb_unc = None;
+        let uncfg_rep =
+            collect_daemon_status_with_env(&bad_cfg, now, Locale::En, |_| None).unwrap();
+        assert_eq!(uncfg_rep.storage_target, "unconfigured");
+        assert_eq!(uncfg_rep.admin_auth_source, "none");
+    }
+}
