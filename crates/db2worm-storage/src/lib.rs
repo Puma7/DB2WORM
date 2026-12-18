@@ -744,6 +744,21 @@ mod tests {
             flip_err,
             StorageError::RemoteChecksumMismatch { .. }
         ));
+        // Manifest MUST NOT be published when remote archive SHA-256 fails, and corrupt archive is deleted best-effort (#61).
+        assert_eq!(
+            flip_backend
+                .file_size("DB2WORM/eazybusiness/FULL/bitflip.7z.manifest.json")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            flip_backend
+                .file_size("DB2WORM/eazybusiness/FULL/bitflip.7z")
+                .await
+                .unwrap(),
+            None
+        );
 
         // Disabling `verify_remote_content` skips post-upload verification (kills option mutant)
         let m_skip = sample_manifest(&archive, "bitflip_skip.7z");
@@ -1051,6 +1066,54 @@ mod tests {
         assert!(matches!(
             run_worm_probe(&net_err2, "DB2Worm", Duration::ZERO).await,
             Err(StorageError::Smb(_))
+        ));
+
+        // Unreadable / missing probe file after auto-lock wait MUST fail instead of reporting Configured (#61).
+        struct UnstatProbeMock(LocalStorageBackend);
+        #[async_trait::async_trait]
+        impl StorageBackend for UnstatProbeMock {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.0.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.0.list_dir(d).await
+            }
+            async fn write_file_from_local(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+            ) -> Result<u64, StorageError> {
+                self.0.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.0.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.read_bytes(r).await
+            }
+            async fn file_size(&self, _r: &str) -> Result<Option<u64>, StorageError> {
+                Err(StorageError::S3("HEAD returned 403 Forbidden".to_string()))
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.0.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, _d: &[u8]) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "must not be reached".to_string(),
+                })
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "must not be reached".to_string(),
+                })
+            }
+        }
+        let unstat = UnstatProbeMock(LocalStorageBackend::new(net_err_dir.path()).unwrap());
+        assert!(matches!(
+            run_worm_probe(&unstat, "DB2Worm", Duration::ZERO).await,
+            Err(StorageError::S3(_))
         ));
     }
 

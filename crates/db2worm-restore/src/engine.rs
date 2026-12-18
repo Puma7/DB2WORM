@@ -531,7 +531,7 @@ pub async fn stage_and_decrypt_chain_with_options(
         }
 
         let actual_size = std::fs::metadata(&native_file)?.len();
-        if manifest.original_size_bytes > 0 && actual_size != manifest.original_size_bytes {
+        if actual_size != manifest.original_size_bytes {
             return Err(RestoreError::ExtractedSizeMismatch {
                 file: native_file.display().to_string(),
                 expected: manifest.original_size_bytes,
@@ -598,7 +598,11 @@ fn scoped_archiver_for_manifest(
     slack_bytes: u64,
 ) -> Result<SevenZipArchiver, RestoreError> {
     if manifest.original_size_bytes == 0 {
-        return Ok(arch.clone());
+        return Err(RestoreError::Core(
+            db2worm_core::CoreError::InvalidManifest(
+                "original_size_bytes must be greater than zero".to_string(),
+            ),
+        ));
     }
     let per_archive_cap = manifest.original_size_bytes.saturating_add(slack_bytes);
     let mut cfg = arch.config().clone();
@@ -902,7 +906,7 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
     }
 
     let actual_size = std::fs::metadata(&dump_file)?.len();
-    if manifest.original_size_bytes > 0 && actual_size != manifest.original_size_bytes {
+    if actual_size != manifest.original_size_bytes {
         return Err(RestoreError::ExtractedSizeMismatch {
             file: dump_file.display().to_string(),
             expected: manifest.original_size_bytes,
@@ -1080,7 +1084,18 @@ fn ps_quote_safe(raw: &str) -> Result<String, RestoreError> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err(RestoreError::InvalidTargetName(raw.to_string()));
     }
-    Ok(format!("'{}'", raw.replace('\'', "''")))
+    // PowerShell treats U+2018..=U+201B as closing single-quote delimiters equivalent to ASCII `'`;
+    // double all five quote characters so crafted filenames cannot break out of single-quoted args (#58).
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    escaped.push('\'');
+    for ch in raw.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            escaped.push(ch);
+        }
+        escaped.push(ch);
+    }
+    escaped.push('\'');
+    Ok(escaped)
 }
 
 fn restrict_dir_permissions(path: &Path) {
@@ -1092,5 +1107,69 @@ fn restrict_dir_permissions(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps_quote_safe_doubles_all_powershell_single_quote_delimiters() {
+        for ch in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let input = format!("a{ch};whoami;#.dump");
+            let quoted = ps_quote_safe(&input).unwrap();
+            let expected = format!("'a{ch}{ch};whoami;#.dump'");
+            assert_eq!(quoted, expected);
+        }
+        assert!(ps_quote_safe("").is_err());
+        assert!(ps_quote_safe("bad\nname").is_err());
+    }
+
+    #[test]
+    fn scoped_archiver_rejects_zero_original_size() {
+        let now = Utc::now();
+        let fake_bin = tempfile::NamedTempFile::new().unwrap();
+        let arch = SevenZipArchiver::new(db2worm_archiver::SevenZipConfig {
+            binary_path: fake_bin.path().to_path_buf(),
+            expected_sha256: None,
+            expected_dll_sha256: None,
+            format: db2worm_archiver::ArchiveFormatKind::SevenZip,
+            compression_level: 3,
+            max_threads: Some(2),
+            encrypt_headers: false,
+            low_priority: true,
+            split_volume_mb: None,
+            extra_switches: Vec::new(),
+            max_extract_bytes: None,
+            command_timeout: std::time::Duration::from_secs(60),
+        })
+        .unwrap();
+        let m = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "db".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "db.7z".to_string(),
+            archive_size_bytes: 100,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "db.bak".to_string(),
+            original_size_bytes: 0,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 1000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.9".to_string(),
+            source_id: None,
+        };
+        assert!(scoped_archiver_for_manifest(&arch, &m, 1024).is_err());
     }
 }

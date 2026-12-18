@@ -517,31 +517,12 @@ pub fn slugify_id(raw: &str) -> String {
 }
 
 /// Strictly validates user-supplied 7-Zip tuning switches (e.g., `-m0=lzma2 -mmt=6 -md=64m`).
-/// Rejects password overrides (`-p`), listfiles (`@`), path traversal, and any non-method switch.
+/// Validates custom 7-Zip command-line switches by delegating every token directly to
+/// `db2worm_archiver::validate_extra_7z_switch` (single source of truth, #18, #68).
 pub fn parse_and_validate_7z_switches(raw: &str) -> Result<Vec<String>, String> {
-    const ALLOWED_PREFIXES: &[&str] = &[
-        "-m0=", "-m1=", "-m2=", "-mmt=", "-md=", "-ms=", "-mfb=", "-mx=", "-mqs=", "-mtc=",
-        "-mta=", "-mtm=", "-mm=", "-mf=",
-    ];
     let mut switches = Vec::new();
     for token in raw.split_whitespace() {
-        let lower = token.to_ascii_lowercase();
-        let allowed = ALLOWED_PREFIXES.iter().any(|p| lower.starts_with(p));
-        let chars_ok = token
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '=' | ':' | '_'));
-        if !allowed || !chars_ok || token.len() > 64 {
-            return Err(format!(
-                "Unsupported or unsafe 7-Zip switch '{token}'. Allowed compression tuning switches: -m0=, -mmt=, -md=, -ms=, -mfb=, -mx=, -mqs=, -mf= (alphanumeric/=/:/_ only)."
-            ));
-        }
-        // Reuse archiver's single-source-of-truth bounds check for `-m0=`, `-m1=`, `-m2=`, `-md=`, `-mmt=` (#18).
-        if lower.starts_with("-m0=") || lower.starts_with("-m1=") || lower.starts_with("-m2=") {
-            db2worm_archiver::validate_7z_method_params(token, &token[4..])
-                .map_err(|e| e.to_string())?;
-        } else if lower.starts_with("-md=") || lower.starts_with("-mmt=") {
-            db2worm_archiver::validate_extra_7z_switch(token).map_err(|e| e.to_string())?;
-        }
+        db2worm_archiver::validate_extra_7z_switch(token).map_err(|e| e.to_string())?;
         switches.push(token.to_string());
     }
     Ok(switches)
@@ -1207,15 +1188,36 @@ mod tests {
         );
         assert_eq!(slugify_id("   !!!  "), "item");
 
-        let ok = parse_and_validate_7z_switches("-m0=lzma2 -mmt=6 -md=64m -ms=off").unwrap();
-        assert_eq!(ok, vec!["-m0=lzma2", "-mmt=6", "-md=64m", "-ms=off"]);
+        let ok = parse_and_validate_7z_switches(
+            "-m0=lzma2 -m1=bcj -M0=lzma2 -mmt=6 -md=64m -ms=off -mqs=on -mf=on",
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                "-m0=lzma2",
+                "-m1=bcj",
+                "-M0=lzma2",
+                "-mmt=6",
+                "-md=64m",
+                "-ms=off",
+                "-mqs=on",
+                "-mf=on"
+            ]
+        );
         for bad in [
             "-pSecret",
             "@list.txt",
             "-o/tmp/evil",
+            "-mx=5",
+            "-ms=",
             "-m0=lzma2;calc",
             "-m0=a/b",
             "-m0=lzma2:d=1g",
+            "-m0=lzma2:1g",
+            "-m0=lzma2:30",
+            "-m0=lzma2:c=2g",
+            "-m0=lzma2:mt",
             "-m0=ppmd:mem=2g",
             "-m1=lzma2:d1024m",
             "-md=128m",

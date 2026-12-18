@@ -956,6 +956,9 @@ fn detect_linux_immutable_flag(path: &Path) -> bool {
 }
 
 fn manifest_to_mssql_header(m: &BackupManifest) -> Option<BackupHeaderInfo> {
+    if m.engine != DatabaseEngine::MsSql {
+        return None;
+    }
     let lsn = m.mssql_lsn.as_ref()?;
     Some(BackupHeaderInfo {
         file_path: m.archive_file_name.clone(),

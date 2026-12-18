@@ -134,6 +134,17 @@ pub async fn upload_backup_atomic(
     .await
 }
 
+fn build_attempt_part_file_name(target_name: &str) -> String {
+    let ulid = BackupId::new().to_string();
+    let nonce = ulid.get(18..26).unwrap_or(ulid.as_str());
+    let candidate = format!("{target_name}.{nonce}.part");
+    if candidate.len() <= 255 {
+        candidate
+    } else {
+        format!(".db2worm_{nonce}.part")
+    }
+}
+
 /// Uploads a verified `.7z` archive and its `.manifest.json` with explicit concurrency, breaker,
 /// and remote-verification options (#16, #27, #37, #50, #59).
 pub async fn upload_backup_atomic_with_options(
@@ -197,6 +208,7 @@ pub async fn upload_backup_atomic_with_options(
     let manifest_name = manifest.manifest_file_name();
     let manifest_rel = join_rel(&target_dir, &manifest_name);
 
+    let mut archive_sha_verified = false;
     if backend.supports_atomic_direct_put() {
         // S3 single PUT / Multipart Upload is natively atomic: publish directly without creating `.part` garbage (#27/#28),
         // verifying the transmitted byte stream against `manifest.archive_sha256` before finalizing (#120).
@@ -219,7 +231,9 @@ pub async fn upload_backup_atomic_with_options(
             .write_bytes(&manifest_rel, manifest_json.as_bytes())
             .await?;
     } else {
-        let part_name = BackupManifest::part_file_name(&manifest.archive_file_name);
+        // Use a fresh per-attempt nonce in `.part` names so a WORM-locked leftover `.part` from an
+        // interrupted upload never permanently deadlocks pending LOG retries (#53).
+        let part_name = build_attempt_part_file_name(&manifest.archive_file_name);
         let part_rel = join_rel(&target_dir, &part_name);
         let _archive_part_guard = ActivePartGuard::register(part_rel.clone());
 
@@ -248,9 +262,33 @@ pub async fn upload_backup_atomic_with_options(
             return Err(err);
         }
 
+        // Verify remote archive SHA-256 BEFORE publishing `.manifest.json` so a bitflip or NAS write
+        // corruption never commits a corrupt backup with a visible manifest on WORM storage (#61).
+        if options.verify_remote_content && !backend.supports_server_side_sha256() {
+            match backend.compute_remote_sha256(&archive_rel).await {
+                Ok((actual_sha, _))
+                    if actual_sha.eq_ignore_ascii_case(&manifest.archive_sha256) =>
+                {
+                    archive_sha_verified = true;
+                }
+                Ok((actual_sha, _)) => {
+                    let _ = backend.delete_file(&archive_rel).await;
+                    return Err(StorageError::RemoteChecksumMismatch {
+                        path: archive_rel,
+                        expected: manifest.archive_sha256.clone(),
+                        actual: actual_sha,
+                    });
+                }
+                Err(err) => {
+                    let _ = backend.delete_file(&archive_rel).await;
+                    return Err(err);
+                }
+            }
+        }
+
         // Manifest is written LAST via `.part` -> rename so a backup is only visible once complete.
         let manifest_part_rel =
-            join_rel(&target_dir, &BackupManifest::part_file_name(&manifest_name));
+            join_rel(&target_dir, &build_attempt_part_file_name(&manifest_name));
         let _manifest_part_guard = ActivePartGuard::register(manifest_part_rel.clone());
 
         if let Err(err) = backend
@@ -273,7 +311,14 @@ pub async fn upload_backup_atomic_with_options(
 
     // End-to-end remote content verification BEFORE returning Ok (protects local staging cleanup, #37).
     if options.verify_remote_content {
-        verify_published_backup(backend, &archive_rel, &manifest_rel, manifest).await?;
+        verify_published_backup(
+            backend,
+            &archive_rel,
+            &manifest_rel,
+            manifest,
+            archive_sha_verified,
+        )
+        .await?;
     }
 
     info!(
@@ -298,6 +343,7 @@ async fn verify_published_backup(
     archive_rel: &str,
     manifest_rel: &str,
     expected: &BackupManifest,
+    archive_already_verified: bool,
 ) -> Result<(), StorageError> {
     if backend.supports_server_side_sha256() {
         // S3 already verified x-amz-checksum-sha256 server-side on PUT/UploadPart; avoid doubling
@@ -310,7 +356,7 @@ async fn verify_published_backup(
                 actual: remote_size,
             });
         }
-    } else {
+    } else if !archive_already_verified {
         let (actual_sha, _) = backend.compute_remote_sha256(archive_rel).await?;
         if !actual_sha.eq_ignore_ascii_case(&expected.archive_sha256) {
             return Err(StorageError::RemoteChecksumMismatch {
@@ -432,6 +478,13 @@ pub async fn run_worm_probe(
             "Waiting for NAS WORM Auto-Lock timer before testing immutability"
         );
         tokio::time::sleep(auto_lock_wait).await;
+    }
+
+    // Confirm the probe object is readable/stat-able before testing overwrite/delete so missing
+    // read permissions, expired credentials, or S3 HEAD 403 errors fail instead of counting as WORM (#61).
+    match backend.file_size(&probe_rel).await? {
+        Some(n) if n > 0 => {}
+        _ => return Err(StorageError::NotFound(probe_rel)),
     }
 
     let overwrite_blocked = match backend
@@ -723,6 +776,7 @@ mod protocol_tests {
             &outcome.archive_rel_path,
             &outcome.manifest_rel_path,
             &s3_m,
+            false,
         )
         .await
         .unwrap();
@@ -736,7 +790,8 @@ mod protocol_tests {
                 &bad_size_s3,
                 &outcome.archive_rel_path,
                 &outcome.manifest_rel_path,
-                &s3_m
+                &s3_m,
+                false,
             )
             .await,
             Err(StorageError::RemoteSizeMismatch { .. })
@@ -1165,6 +1220,72 @@ mod protocol_tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn attempt_part_file_name_uses_unique_nonce_and_respects_255_byte_limit() {
+        let short_a = build_attempt_part_file_name("erp_FULL.7z");
+        let short_b = build_attempt_part_file_name("erp_FULL.7z");
+        assert!(short_a.starts_with("erp_FULL.7z.") && short_a.ends_with(".part"));
+        assert_ne!(short_a, short_b);
+
+        let long_name = format!("{}.7z", "a".repeat(250));
+        let long_part = build_attempt_part_file_name(&long_name);
+        assert!(long_part.len() <= 255);
+        assert!(long_part.starts_with(".db2worm_") && long_part.ends_with(".part"));
+    }
+
+    #[tokio::test]
+    async fn worm_locked_leftover_part_does_not_block_same_manifest_retry() {
+        let dir = tempdir().unwrap();
+        let nas = dir.path().join("nas");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&nas).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let archive = staging.join("log_retry.7z");
+        std::fs::write(&archive, b"log-segment-bytes").unwrap();
+        let (sha, len) = db2worm_core::sha256_file(&archive).unwrap();
+        let now = Utc::now();
+        let m = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Log,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "log_retry.7z".to_string(),
+            archive_size_bytes: len,
+            archive_sha256: sha,
+            original_file_name: "log_retry.trn".to_string(),
+            original_size_bytes: len,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 1_000_000,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.9".to_string(),
+            source_id: None,
+        };
+
+        let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
+        backend.ensure_dir("DB2WORM/erp/LOG").await.unwrap();
+        // Pre-plant a WORM-locked deterministic `.part` leftover from a prior interrupted attempt (#53).
+        backend
+            .write_bytes("DB2WORM/erp/LOG/log_retry.7z.part", b"locked-partial")
+            .await
+            .unwrap();
+        let outcome = upload_backup_atomic(&backend, "DB2WORM", &archive, &m)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.file_size(&outcome.archive_rel_path).await.unwrap(),
+            Some(len)
         );
     }
 }

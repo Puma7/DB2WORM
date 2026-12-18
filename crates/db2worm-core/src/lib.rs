@@ -737,4 +737,70 @@ mod tests {
             (Some(120), false)
         );
     }
+
+    #[test]
+    fn manifest_validate_enforces_size_epoch_and_engine_bounds() {
+        let now = Utc::now();
+        let id = BackupId::new();
+        let base = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: id,
+            engine: DatabaseEngine::MsSql,
+            database_name: "Orders".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "orders.7z".to_string(),
+            archive_size_bytes: i64::MAX as u64,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "orders.bak".to_string(),
+            original_size_bytes: i64::MAX as u64,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 1,
+            worm_level_at_upload: WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.9".to_string(),
+            source_id: None,
+        };
+        assert!(base.validate().is_ok());
+
+        let mut bad_arch_max = base.clone();
+        bad_arch_max.archive_size_bytes = i64::MAX as u64 + 1;
+        assert!(bad_arch_max.validate().is_err());
+
+        let mut bad_orig_zero = base.clone();
+        bad_orig_zero.original_size_bytes = 0;
+        assert!(bad_orig_zero.validate().is_err());
+
+        let mut bad_orig_max = base.clone();
+        bad_orig_max.original_size_bytes = i64::MAX as u64 + 1;
+        assert!(bad_orig_max.validate().is_err());
+
+        let mut bad_epoch = base.clone();
+        bad_epoch.created_at_epoch += 1;
+        assert!(bad_epoch.validate().is_err());
+
+        let mut bad_pg_lsn = base;
+        bad_pg_lsn.engine = DatabaseEngine::PostgreSql;
+        bad_pg_lsn.mssql_lsn = Some(MsSqlLsnMetadata {
+            backup_set_guid: "guid-1".to_string(),
+            first_lsn: "10".to_string(),
+            last_lsn: "20".to_string(),
+            checkpoint_lsn: "15".to_string(),
+            database_backup_lsn: "0".to_string(),
+            differential_base_guid: None,
+            recovery_fork_id: "fork-1".to_string(),
+            is_damaged: false,
+            backup_start_utc: Some(now),
+            backup_finish_utc: Some(now),
+            server_utc_offset_minutes: Some(0),
+            logical_files: Vec::new(),
+            has_backup_checksums: Some(true),
+        });
+        assert!(bad_pg_lsn.validate().is_err());
+    }
 }

@@ -497,6 +497,53 @@ pub fn list_pending_uploads(
 }
 
 /// Lists persisted pending uploads filtered by database name and optional `source_id` (#20, #103).
+/// Fail-closed variant for backup/replay paths: propagates directory read errors and unreadable or
+/// corrupt `.json` pending LOG journals so a subsequent `BACKUP LOG` can never skip an un-uploaded
+/// truncated `.trn` segment (#53).
+pub fn list_pending_uploads_checked(
+    data_dir: &Path,
+    database_name: Option<&str>,
+    source_id: Option<&str>,
+) -> Result<Vec<PendingUploadRecord>, PipelineError> {
+    let dir = pending_uploads_dir(data_dir);
+    if !dir.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let entries = std::fs::read_dir(&dir)?;
+    let mut records = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| {
+            PipelineError::Producer(format!(
+                "Failed reading pending LOG upload journal '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let rec: PendingUploadRecord = serde_json::from_str(&raw).map_err(|e| {
+            PipelineError::Producer(format!(
+                "Corrupt pending LOG upload journal '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if database_name.is_none_or(|db| rec.database_name.eq_ignore_ascii_case(db))
+            && source_id.is_none_or(|sid| {
+                rec.source_id
+                    .as_deref()
+                    .is_none_or(|rs| rs.eq_ignore_ascii_case(sid))
+            })
+        {
+            records.push(rec);
+        }
+    }
+    records.sort_by_key(|r| r.created_at_utc);
+    Ok(records)
+}
+
+/// Best-effort read-only listing of persisted pending uploads for UI/status views (#20, #103).
 pub fn list_pending_uploads_for_source(
     data_dir: &Path,
     database_name: Option<&str>,
@@ -512,9 +559,21 @@ pub fn list_pending_uploads_for_source(
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(rec) = serde_json::from_str::<PendingUploadRecord>(&raw)
-            && database_name.is_none_or(|db| rec.database_name.eq_ignore_ascii_case(db))
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "Skipping unreadable pending LOG upload journal in read-only view");
+                continue;
+            }
+        };
+        let rec = match serde_json::from_str::<PendingUploadRecord>(&raw) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "Skipping corrupt pending LOG upload journal in read-only view");
+                continue;
+            }
+        };
+        if database_name.is_none_or(|db| rec.database_name.eq_ignore_ascii_case(db))
             && source_id.is_none_or(|sid| {
                 rec.source_id
                     .as_deref()
@@ -565,7 +624,7 @@ pub async fn replay_pending_uploads_for_source(
     archive_password: Option<&SecretString>,
     observed_worm_level: WormProtectionLevel,
 ) -> Result<usize, PipelineError> {
-    let pending = list_pending_uploads_for_source(&cfg.data_dir, database_name, source_id);
+    let pending = list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?;
     if pending.is_empty() {
         return Ok(0);
     }
@@ -839,8 +898,20 @@ pub async fn replay_pending_uploads_for_source(
                         Err(err) => return Err(PipelineError::Storage(err)),
                     }
                 } else {
-                    // Atomic `.part` -> `rename_no_replace` manifest publish on SMB/local shares (#98).
-                    let manifest_part = format!("{manifest_rel}.part");
+                    // Atomic `.part` -> `rename_no_replace` manifest publish on SMB/local shares (#98),
+                    // using a per-attempt nonce so a WORM-locked leftover `.part` never deadlocks retries (#53).
+                    let op_str = op_id.to_string();
+                    let nonce = op_str.get(18..26).unwrap_or(op_str.as_str());
+                    let manifest_part = {
+                        let base_name = manifest_rel.rsplit('/').next().unwrap_or(&manifest_rel);
+                        let parent = manifest_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+                        let part_name = if base_name.len() + nonce.len() + 6 <= 255 {
+                            format!("{base_name}.{nonce}.part")
+                        } else {
+                            format!(".db2worm_m_{nonce}.part")
+                        };
+                        db2worm_storage::join_rel(parent, &part_name)
+                    };
                     if let Err(err) = backend
                         .write_bytes(&manifest_part, manifest_json.as_bytes())
                         .await
@@ -3462,5 +3533,23 @@ mod tests {
                 .len(),
             1
         );
+
+        // Corrupt pending LOG journal MUST fail closed instead of silently skipping (#53).
+        let pending_dir = pending_uploads_dir(&data_dir);
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        std::fs::write(pending_dir.join("corrupt.json"), b"{not-valid-json").unwrap();
+        let err = replay_pending_uploads_for_source(
+            &cfg,
+            None,
+            &backend,
+            &catalog,
+            Some("erp_crash"),
+            Some("mssql:srv:1433:-:erp_crash"),
+            None,
+            WormProtectionLevel::Configured,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::Producer(_)));
     }
 }
