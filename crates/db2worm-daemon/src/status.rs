@@ -96,7 +96,11 @@ where
     let standby_synced_count = sb_state
         .entries
         .values()
-        .filter(|e| e.last_sync_utc.is_some() && e.last_error.is_none())
+        .filter(|e| {
+            e.last_sync_utc.is_some()
+                && e.last_error.is_none()
+                && e.last_checkdb_passed != Some(false)
+        })
         .count();
     let standby_error_count = sb_state
         .entries
@@ -119,7 +123,15 @@ where
     let admin_auth_source = match resolve_admin_token_with(&cfg.data_dir, env_lookup) {
         Ok(Some((_, SecretSource::Env))) => "env",
         Ok(Some((_, SecretSource::Vault))) => "vault",
-        Ok(_) => "none",
+        Ok(_) => {
+            if bind_policy_error.is_none() && !is_loopback_bind(&cfg.bind_addr) {
+                bind_policy_error = Some(format!(
+                    "Non-loopback bind_addr '{}' requires an admin token (`db2wormd auth set` or DB2WORM_ADMIN_TOKEN)",
+                    cfg.bind_addr
+                ));
+            }
+            "none"
+        }
         Err(err) => {
             if bind_policy_error.is_none() {
                 bind_policy_error = Some(format!(
@@ -232,7 +244,7 @@ where
         storage_quota_bytes,
         storage_usage_percent,
         active_backup_count: active_backup_count as u64,
-        configured_connections: cfg.connections.len(),
+        configured_connections: cfg.connections.iter().filter(|c| c.enabled).count(),
         configured_jobs: cfg.jobs.iter().filter(|j| j.enabled).count(),
         enabled_standby_tasks: cfg.restore_tasks.iter().filter(|t| t.enabled).count(),
         pending_uploads,
