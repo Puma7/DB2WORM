@@ -686,31 +686,38 @@ impl CatalogStore {
                 bind_vals.len()
             ));
         }
-        if let Some(sub) = scope_subdir
-            .map(|s| {
-                s.split(['/', '\\'])
-                    .map(str::trim)
-                    .filter(|seg| !seg.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-            .filter(|s| !s.is_empty())
-        {
-            let mut escaped = String::with_capacity(sub.len());
-            for ch in sub.chars() {
-                if matches!(ch, '!' | '%' | '_') {
-                    escaped.push('!');
+        if let Some(raw_sub) = scope_subdir {
+            let sub = raw_sub
+                .split(['/', '\\'])
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .collect::<Vec<_>>()
+                .join("/");
+            if sub.is_empty() {
+                // Explicit share-root scan: only `<TIER>/<file>` (1 slash) or `<db>/<TIER>/<file>`
+                // (2 slashes) match `reconstruct_all_timelines_with_diagnostics`, so nested subdirs
+                // like `DB2WORM/<db>/FULL/<file>` never crowd out root-level rows before ROW_NUMBER().
+                where_sql.push_str(
+                    " AND (LENGTH(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) \
+                       - LENGTH(REPLACE(LTRIM(REPLACE(rel_path, '\\', '/'), '/'), '/', ''))) IN (1, 2)",
+                );
+            } else {
+                let mut escaped = String::with_capacity(sub.len());
+                for ch in sub.chars() {
+                    if matches!(ch, '!' | '%' | '_') {
+                        escaped.push('!');
+                    }
+                    escaped.push(ch);
                 }
-                escaped.push(ch);
+                bind_vals.push(rusqlite::types::Value::Text(format!("{escaped}/%")));
+                let like_idx = bind_vals.len();
+                bind_vals.push(rusqlite::types::Value::Text(sub));
+                let eq_idx = bind_vals.len();
+                where_sql.push_str(&format!(
+                    " AND (LOWER(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) LIKE LOWER(?{like_idx}) ESCAPE '!' \
+                       OR LOWER(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) = LOWER(?{eq_idx}))"
+                ));
             }
-            bind_vals.push(rusqlite::types::Value::Text(format!("{escaped}/%")));
-            let like_idx = bind_vals.len();
-            bind_vals.push(rusqlite::types::Value::Text(sub));
-            let eq_idx = bind_vals.len();
-            where_sql.push_str(&format!(
-                " AND (LOWER(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) LIKE LOWER(?{like_idx}) ESCAPE '!' \
-                   OR LOWER(LTRIM(REPLACE(rel_path, '\\', '/'), '/')) = LOWER(?{eq_idx}))"
-            ));
         }
         bind_vals.push(rusqlite::types::Value::Integer(lim));
         let lim_idx = bind_vals.len();

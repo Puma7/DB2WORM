@@ -4853,13 +4853,36 @@ mod tests {
             recon_root["ok"], true,
             "root reconstruct failed: {recon_root}"
         );
+        let root_dbs = recon_root["databases"].as_array().unwrap();
         assert!(
-            recon_root["databases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|d| d["name"] == "RootDb"),
+            root_dbs.iter().any(|d| d["name"] == "RootDb"),
             "RootDb missing from share-root scan: {recon_root}"
+        );
+        assert!(
+            root_dbs
+                .iter()
+                .all(|d| d["name"] != "SalesDb" && d["name"] != "ShopPg"),
+            "nested DB2WORM/ALT_WORM backups must not leak into share-root scan: {recon_root}"
+        );
+
+        let sales_at_root_plan: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "SalesDb",
+                "source_worm_subdir": "",
+                "target_database": "SalesDb_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            sales_at_root_plan["ok"], false,
+            "nested DB2WORM/SalesDb must not match share-root plan: {sales_at_root_plan}"
         );
 
         let root_plan: serde_json::Value = client

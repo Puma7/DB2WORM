@@ -9431,6 +9431,13 @@ fn manifest_recoverable_boundary_utc(m: &db2worm_core::BackupManifest) -> DateTi
     m.created_at_utc
 }
 
+fn is_scanned_tier_dir(segment: &str) -> bool {
+    matches!(segment, "FULL" | "DIFF" | "LOG")
+}
+
+/// Returns `true` only when `rel_path` matches one of the exact layouts scanned by
+/// `reconstruct_all_timelines_with_diagnostics` under `clean_subdir` (`<root>/<TIER>/<file>` or
+/// `<root>/<db>/<TIER>/<file>`, skipping internal storage dirs).
 fn rel_path_within_subdir(rel_path: &str, clean_subdir: &str) -> bool {
     let norm = rel_path.replace('\\', "/");
     let rel_parts: Vec<&str> = norm
@@ -9442,14 +9449,21 @@ fn rel_path_within_subdir(rel_path: &str, clean_subdir: &str) -> bool {
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
-    if sub_parts.is_empty() {
-        return true;
-    }
-    rel_parts.len() >= sub_parts.len()
-        && rel_parts
+    if rel_parts.len() < sub_parts.len()
+        || !rel_parts
             .iter()
             .zip(sub_parts.iter())
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return false;
+    }
+    match &rel_parts[sub_parts.len()..] {
+        [tier, _file] => is_scanned_tier_dir(tier),
+        [db_dir, tier, _file] => {
+            !db2worm_core::is_internal_storage_dir(db_dir) && is_scanned_tier_dir(tier)
+        }
+        _ => false,
+    }
 }
 
 fn collect_wizard_catalog_dbs(

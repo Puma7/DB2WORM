@@ -1483,6 +1483,34 @@ mod tests {
             .unwrap();
         assert_eq!(sub_only.len(), 1);
         assert_eq!(sub_only[0].rel_path, "archive_old/sub_db/FULL/old.7z");
+
+        // Explicit share-root filter (`Some("")`) must exclude nested `current/sub_db/FULL/*` rows
+        // so they never crowd out an older root-level `sub_db/FULL/root.7z` before ROW_NUMBER().
+        let root_sub = mk_manifest_at(
+            "sub_db",
+            BackupKind::Full,
+            now - Duration::days(30),
+            GIB,
+            false,
+        );
+        store
+            .record_backup("nas-a", "sub_db/FULL/root.7z", &root_sub)
+            .unwrap();
+        let root_only = store
+            .list_recent_per_timeline(Some("nas-a"), Some(""), 2)
+            .unwrap();
+        assert!(
+            root_only
+                .iter()
+                .any(|r| r.rel_path == "sub_db/FULL/root.7z"),
+            "root-level row must not be evicted by nested subdirs"
+        );
+        assert!(
+            root_only
+                .iter()
+                .all(|r| !r.rel_path.starts_with("current/sub_db/FULL/")),
+            "nested subdir rows must be excluded on explicit share-root query"
+        );
         assert!(
             scoped
                 .iter()
