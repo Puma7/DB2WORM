@@ -392,10 +392,7 @@ mod windows_scm {
         })?;
 
         let run_result: Result<(), Box<dyn std::error::Error>> =
-            match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
+            match crate::build_daemon_runtime() {
                 Ok(runtime) => {
                     let ready_handle = status_handle;
                     let ready_cfg = cfg_path.clone();

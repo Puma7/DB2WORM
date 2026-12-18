@@ -699,6 +699,20 @@ impl JobCoordinator {
     }
 }
 
+/// Builds a bounded multi-thread Tokio runtime tailored for the DB2WORM daemon.
+///
+/// Caps worker threads (`2..=4`) and blocking pool size (`16`) so `db2wormd` stays
+/// lightweight on 16–64 core database hosts instead of spawning dozens of idle threads.
+pub fn build_daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(30))
+        .enable_all()
+        .build()
+}
+
 /// Runs the background scheduler loop and the embedded local Web UI until `shutdown_rx` signals `true`.
 /// Fails closed if `cfg_path` does not exist (#63) or if binding non-loopback without `DB2WORM_ADMIN_TOKEN` (#47).
 pub async fn run_daemon_server(

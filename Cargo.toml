@@ -30,13 +30,13 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [workspace.dependencies]
-askama = "0.13"
+askama = { version = "0.13", default-features = false, features = ["config", "derive", "std"] }
 async-trait = "0.1"
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "json", "query"] }
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive", "env"] }
-futures-util = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 hmac = "0.12"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
@@ -47,18 +47,18 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-smb = "0.13"
+smb = { version = "0.13", default-features = false, features = ["async", "sign", "encrypt"] }
 sysinfo = { version = "0.33", default-features = false, features = ["disk"] }
 tempfile = "3"
 thiserror = "2"
-tiberius = { package = "tiberius-ng", version = "0.13", default-features = false, features = ["rustls", "chrono", "tds73", "winauth", "sql-browser-tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "fs", "io-util", "sync", "signal"] }
+tiberius = { package = "tiberius-ng", version = "0.13", default-features = false, features = ["rustls", "chrono", "tds73", "sql-browser-tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "net", "time", "sync"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = { version = "1", features = ["serde"] }
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", default-features = false }
 windows-service = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 
@@ -73,8 +73,15 @@ db2worm-notify = { path = "crates/db2worm-notify" }
 db2worm-watch = { path = "crates/db2worm-watch" }
 db2worm-restore = { path = "crates/db2worm-restore" }
 
-# Lightweight production release binaries (#104)
+# Lightweight production release binaries (I/O-bound daemon & CLIs; keep crypto hot paths at opt-level 3)
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

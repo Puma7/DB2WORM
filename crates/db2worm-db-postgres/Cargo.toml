@@ -14,7 +14,7 @@ chrono.workspace = true
 db2worm-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "fs"] }
 tracing.workspace = true
 
 [dev-dependencies]

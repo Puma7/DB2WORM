@@ -7,6 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use db2worm_core::{OperationId, SecretString, atomic_replace_file};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -178,8 +179,9 @@ impl SecretVault {
         let key = LessSafeKey::new(unbound?);
 
         let mut nonce_arr = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce_arr)
-            .map_err(|e| VaultError::Corrupt(format!("OS CSPRNG unavailable: {e}")))?;
+        SystemRandom::new()
+            .fill(&mut nonce_arr)
+            .map_err(|_| VaultError::Corrupt("OS CSPRNG unavailable".to_string()))?;
 
         let mut in_out = serde_json::to_vec(&self.entries)
             .map_err(|e| VaultError::Corrupt(format!("serialize vault entries failed: {e}")))?;
@@ -564,8 +566,9 @@ fn read_or_create_master_key(data_dir: &Path) -> Result<[u8; MASTER_KEY_LEN], Va
     }
     ensure_private_dir(data_dir)?;
     let mut key = [0u8; MASTER_KEY_LEN];
-    getrandom::fill(&mut key)
-        .map_err(|e| VaultError::Corrupt(format!("OS CSPRNG unavailable: {e}")))?;
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| VaultError::Corrupt("OS CSPRNG unavailable".to_string()))?;
 
     #[cfg(unix)]
     let open_res = {

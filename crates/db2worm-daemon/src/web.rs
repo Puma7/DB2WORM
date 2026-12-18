@@ -151,8 +151,9 @@ fn host_health_cache_key(cfg: &DaemonConfig) -> String {
 }
 
 fn generate_random_hex_token() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 32];
-    if getrandom::fill(&mut bytes).is_ok() {
+    if SystemRandom::new().fill(&mut bytes).is_ok() {
         return hex::encode(bytes);
     }
     format!(

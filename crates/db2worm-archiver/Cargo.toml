@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 db2worm-core.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "fs", "io-util"] }
 tracing.workspace = true
 zeroize.workspace = true
 
