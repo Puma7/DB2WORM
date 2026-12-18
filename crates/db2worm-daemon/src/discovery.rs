@@ -1605,6 +1605,15 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"rogue\",pid=9999,fd=3))
             parse_sc_resume_index("More data is available; resume index 17"),
             Some(17)
         );
+        assert_eq!(
+            parse_sc_resume_index("EnumServicesStatus MORE_DATA = 9"),
+            Some(9)
+        );
+        assert_eq!(parse_sc_resume_index("EnumServicesStatus MORE_DATA"), None);
+        assert_eq!(
+            parse_sc_resume_index("FAILED 234 resume index 12"),
+            Some(12)
+        );
         assert!(
             custom_rep
                 .servers

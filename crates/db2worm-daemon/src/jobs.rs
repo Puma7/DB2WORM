@@ -1832,5 +1832,41 @@ mod tests {
             fired, 2,
             "bi-weekly Tuesday schedule must fire twice in 28 days (#37)"
         );
+
+        let all_weekdays = JobScheduleConfig {
+            full_interval_hours: 336,
+            full_hour_utc: 2,
+            full_minute_utc: 15,
+            run_weekdays: vec![1, 2, 3, 4, 5, 6, 7],
+            first_full_start_utc: None,
+            ..Default::default()
+        };
+        let mut fired_all = 0usize;
+        for d in 0..28 {
+            if job_action_matches_at(
+                &all_weekdays,
+                OperatingMode::Production,
+                ScheduledAction::FullRegular,
+                base + chrono::Duration::days(d),
+            ) {
+                fired_all += 1;
+            }
+        }
+        assert_eq!(fired_all, 2);
+
+        let anchored = JobScheduleConfig {
+            full_interval_hours: 336,
+            full_hour_utc: 2,
+            full_minute_utc: 15,
+            run_weekdays: vec![3],
+            first_full_start_utc: Some(Utc.with_ymd_and_hms(2026, 1, 7, 2, 15, 0).unwrap()), // Wednesday
+            ..Default::default()
+        };
+        assert!(job_action_matches_at(
+            &anchored,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            Utc.with_ymd_and_hms(2026, 1, 21, 2, 15, 0).unwrap(),
+        ));
     }
 }
