@@ -130,6 +130,39 @@ impl StorageBackend for LocalStorageBackend {
         Ok(entries)
     }
 
+    async fn list_part_files(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+        let (norm, full) = self.resolve(rel_dir).await?;
+        let mut rd = match tokio::fs::read_dir(&full).await {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(map_local_io(&norm, err)),
+        };
+        let mut entries = Vec::new();
+        while let Some(entry) = rd.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".part") {
+                continue;
+            }
+            let meta = match tokio::fs::symlink_metadata(entry.path()).await {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(StorageError::Io(err)),
+            };
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                continue;
+            }
+            let modified_at_utc = meta.modified().ok().map(DateTime::<Utc>::from);
+            entries.push(RemoteEntry {
+                name,
+                is_dir: false,
+                size_bytes: meta.len(),
+                modified_at_utc,
+            });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
     async fn write_file_from_local(
         &self,
         local_path: &Path,

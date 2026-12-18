@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -31,7 +32,27 @@ const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 300;
 /// Default S3 multipart part size (8 MiB: above AWS's 5 MiB minimum and bounded RAM, #27).
 pub const DEFAULT_S3_MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Upper clamp for configured multipart part size so a misconfigured value cannot buffer hundreds of MiB.
+const MAX_CONFIGURED_S3_PART_BYTES: usize = 64 * 1024 * 1024;
 const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
+
+static SHARED_S3_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_s3_http_client() -> Result<reqwest::Client, StorageError> {
+    if let Some(client) = SHARED_S3_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    // Disable redirects (prevents credential/SSRF leakage, #43) and cap idle sockets for low RAM.
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS))
+        .read_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| StorageError::Smb(format!("S3 HTTP client init failed: {e}")))?;
+    Ok(SHARED_S3_HTTP_CLIENT.get_or_init(|| built).clone())
+}
 const MAX_S3_PART_BYTES: u64 = 5 * db2worm_core::GIB;
 const MAX_S3_OBJECT_BYTES: u64 = 5 * 1024 * db2worm_core::GIB;
 const MAX_S3_COPY_OBJECT_BYTES: u64 = 5 * db2worm_core::GIB;
@@ -188,15 +209,11 @@ impl S3ObjectLockBackend {
         let part_size = if config.multipart_part_size_bytes == 0 {
             DEFAULT_S3_MULTIPART_PART_BYTES
         } else {
-            config.multipart_part_size_bytes
+            config
+                .multipart_part_size_bytes
+                .min(MAX_CONFIGURED_S3_PART_BYTES)
         };
-        // Disable redirects (prevents credential/SSRF leakage, #43) and use connect + idle read timeouts (#27).
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS))
-            .read_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| StorageError::Smb(format!("S3 HTTP client init failed: {e}")))?;
+        let http = shared_s3_http_client()?;
         Ok(Self {
             config,
             http,
@@ -1022,7 +1039,7 @@ impl StorageBackend for S3ObjectLockBackend {
         check_s3_status("S3 GET", rel_path, resp.status())?;
         resp.bytes()
             .await
-            .map(|b| b.to_vec())
+            .map(Vec::from)
             .map_err(|e| StorageError::Smb(format!("S3 body read failed: {e}")))
     }
 
@@ -1118,11 +1135,12 @@ impl StorageBackend for S3ObjectLockBackend {
         }
         let tmp_dest = temp_download_path(local_dest);
         let dl_res: Result<u64, StorageError> = async {
-            let mut writer = tokio::fs::OpenOptions::new()
+            let raw_writer = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp_dest)
                 .await?;
+            let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, raw_writer);
             let mut total: u64 = 0;
             while let Some(chunk) = resp
                 .chunk()
@@ -1132,8 +1150,10 @@ impl StorageBackend for S3ObjectLockBackend {
                 writer.write_all(&chunk).await?;
                 total = total.saturating_add(chunk.len() as u64);
             }
-            writer.sync_all().await?;
-            drop(writer);
+            writer.flush().await?;
+            let raw_writer = writer.into_inner();
+            raw_writer.sync_all().await?;
+            drop(raw_writer);
             tokio::fs::rename(&tmp_dest, local_dest).await?;
             Ok(total)
         }
@@ -1636,11 +1656,10 @@ pub fn parse_list_objects_v2_xml(
             Ok(Event::Start(e)) => {
                 saw_root = true;
                 open_depth = open_depth.saturating_add(1);
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 text_buf.clear();
-                match local.as_str() {
-                    "CommonPrefixes" => in_common_prefixes = true,
-                    "Contents" => {
+                match e.local_name().as_ref() {
+                    b"CommonPrefixes" => in_common_prefixes = true,
+                    b"Contents" => {
                         in_contents = true;
                         cur_key = None;
                         cur_size = 0;
@@ -1663,8 +1682,9 @@ pub fn parse_list_objects_v2_xml(
             }
             Ok(Event::End(e)) => {
                 open_depth = open_depth.saturating_sub(1);
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if in_common_prefixes && local == "Prefix" {
+                let local = e.local_name();
+                let local_bytes = local.as_ref();
+                if in_common_prefixes && local_bytes == b"Prefix" {
                     if let Some(stripped) = text_buf.strip_prefix(expected_prefix) {
                         let rel = stripped.trim_end_matches('/');
                         if !rel.is_empty() && !rel.contains('/') {
@@ -1677,15 +1697,15 @@ pub fn parse_list_objects_v2_xml(
                         }
                     }
                 } else if in_contents {
-                    match local.as_str() {
-                        "Key" => cur_key = Some(text_buf.clone()),
-                        "Size" => cur_size = text_buf.trim().parse::<u64>().unwrap_or(0),
-                        "LastModified" => {
+                    match local_bytes {
+                        b"Key" => cur_key = Some(std::mem::take(&mut text_buf)),
+                        b"Size" => cur_size = text_buf.trim().parse::<u64>().unwrap_or(0),
+                        b"LastModified" => {
                             cur_modified = DateTime::parse_from_rfc3339(text_buf.trim())
                                 .ok()
                                 .map(|d| d.with_timezone(&Utc));
                         }
-                        "Contents" => {
+                        b"Contents" => {
                             if let Some(raw_key) = cur_key.take()
                                 && let Some(rel) = raw_key.strip_prefix(expected_prefix)
                                 && !rel.is_empty()
@@ -1704,18 +1724,18 @@ pub fn parse_list_objects_v2_xml(
                         _ => {}
                     }
                 } else {
-                    match local.as_str() {
-                        "CommonPrefixes" => in_common_prefixes = false,
-                        "IsTruncated" => {
+                    match local_bytes {
+                        b"CommonPrefixes" => in_common_prefixes = false,
+                        b"IsTruncated" => {
                             is_truncated = text_buf.trim().eq_ignore_ascii_case("true")
                         }
-                        "NextContinuationToken" if !text_buf.is_empty() => {
-                            next_token = Some(text_buf.clone());
+                        b"NextContinuationToken" if !text_buf.is_empty() => {
+                            next_token = Some(std::mem::take(&mut text_buf));
                         }
                         _ => {}
                     }
                 }
-                if local == "CommonPrefixes" {
+                if local_bytes == b"CommonPrefixes" {
                     in_common_prefixes = false;
                 }
                 text_buf.clear();
@@ -1778,15 +1798,14 @@ fn parse_list_object_versions_page_xml(
             Ok(Event::Start(e)) => {
                 saw_root = true;
                 open_depth = open_depth.saturating_add(1);
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 text_buf.clear();
-                match local.as_str() {
-                    "Version" => {
+                match e.local_name().as_ref() {
+                    b"Version" => {
                         in_block = Some(false);
                         cur_key = None;
                         cur_vid = None;
                     }
-                    "DeleteMarker" => {
+                    b"DeleteMarker" => {
                         in_block = Some(true);
                         cur_key = None;
                         cur_vid = None;
@@ -1805,12 +1824,13 @@ fn parse_list_object_versions_page_xml(
             }
             Ok(Event::End(e)) => {
                 open_depth = open_depth.saturating_sub(1);
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name();
+                let local_bytes = local.as_ref();
                 if let Some(is_dm) = in_block {
-                    match local.as_str() {
-                        "Key" => cur_key = Some(text_buf.clone()),
-                        "VersionId" => cur_vid = Some(text_buf.trim().to_string()),
-                        "Version" | "DeleteMarker" => {
+                    match local_bytes {
+                        b"Key" => cur_key = Some(std::mem::take(&mut text_buf)),
+                        b"VersionId" => cur_vid = Some(text_buf.trim().to_string()),
+                        b"Version" | b"DeleteMarker" => {
                             if let (Some(k), Some(vid)) = (cur_key.take(), cur_vid.take())
                                 && k == expected_key
                                 && !vid.is_empty()
@@ -1827,14 +1847,14 @@ fn parse_list_object_versions_page_xml(
                         _ => {}
                     }
                 } else {
-                    match local.as_str() {
-                        "IsTruncated" => {
+                    match local_bytes {
+                        b"IsTruncated" => {
                             is_truncated = text_buf.trim().eq_ignore_ascii_case("true");
                         }
-                        "NextKeyMarker" if !text_buf.is_empty() => {
-                            next_key_marker = Some(text_buf.clone());
+                        b"NextKeyMarker" if !text_buf.is_empty() => {
+                            next_key_marker = Some(std::mem::take(&mut text_buf));
                         }
-                        "NextVersionIdMarker" if !text_buf.trim().is_empty() => {
+                        b"NextVersionIdMarker" if !text_buf.trim().is_empty() => {
                             let v = text_buf.trim().to_string();
                             if v != "null" {
                                 next_version_id_marker = Some(v);

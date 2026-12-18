@@ -190,7 +190,47 @@ pub fn validate_extra_7z_switch(raw: &str) -> Result<(), ArchiverError> {
             "7-Zip switch '{raw}' has an empty or invalid parameter value"
         )));
     }
+    if *matched_prefix == "-md=" && !is_bounded_7z_dict_size(val) {
+        return Err(ArchiverError::UnsupportedConfig(format!(
+            "7-Zip dictionary switch '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
+        )));
+    }
+    if *matched_prefix == "-mmt=" && !is_bounded_7z_thread_spec(val) {
+        return Err(ArchiverError::UnsupportedConfig(format!(
+            "7-Zip thread switch '{raw}' must be 'off' or a bounded thread count 1..=16 (avoid unbounded CPU/RAM saturation)"
+        )));
+    }
     Ok(())
+}
+
+fn is_bounded_7z_dict_size(val: &str) -> bool {
+    const MAX_DICT_BYTES: u64 = 64 * 1024 * 1024;
+    let lower = val.to_ascii_lowercase();
+    let (digits, mult): (&str, u64) = if let Some(d) = lower.strip_suffix('k') {
+        (d, 1024)
+    } else if let Some(d) = lower.strip_suffix('m') {
+        (d, 1024 * 1024)
+    } else if let Some(d) = lower.strip_suffix('g') {
+        (d, 1024 * 1024 * 1024)
+    } else if let Some(d) = lower.strip_suffix('b') {
+        (d, 1)
+    } else if let Ok(pow) = lower.parse::<u32>() {
+        // Bare integer `N` means 2^N bytes in 7-Zip (`-md=26` = 64 MiB).
+        return (12..=26).contains(&pow);
+    } else {
+        return false;
+    };
+    let Ok(n) = digits.parse::<u64>() else {
+        return false;
+    };
+    n > 0 && n.checked_mul(mult).is_some_and(|b| b <= MAX_DICT_BYTES)
+}
+
+fn is_bounded_7z_thread_spec(val: &str) -> bool {
+    if val.eq_ignore_ascii_case("off") {
+        return true;
+    }
+    val.parse::<u16>().is_ok_and(|n| (1..=16).contains(&n))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,9 +318,26 @@ impl SevenZipArchiver {
         Ok(actual_hash)
     }
 
-    async fn verify_binary_async(&self) -> Result<String, ArchiverError> {
+    async fn verify_binary_async(&self) -> Result<(), ArchiverError> {
+        self.config.validate()?;
+        // Skip hashing the entire 7z binary on every invocation when no SHA-256 pin is configured.
+        if self.config.expected_sha256.is_none() && self.config.expected_dll_sha256.is_none() {
+            let is_7z_exe = self
+                .config
+                .binary_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("7z.exe"));
+            if is_7z_exe && let Some(parent) = self.config.binary_path.parent() {
+                let dll_path = parent.join("7z.dll");
+                if !dll_path.is_file() {
+                    return Err(ArchiverError::DllNotFound(dll_path.display().to_string()));
+                }
+            }
+            return Ok(());
+        }
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.verify_binary())
+        tokio::task::spawn_blocking(move || this.verify_binary().map(|_| ()))
             .await
             .map_err(|e| ArchiverError::ProcessIo(std::io::Error::other(e.to_string())))?
     }
@@ -1453,5 +1510,26 @@ Attributes = D
         let ok_sha_cfg = archiver.config().clone().with_expected_sha256(real_bin_sha);
         let ok_sha_archiver = SevenZipArchiver::new(ok_sha_cfg).unwrap();
         assert!(ok_sha_archiver.detect_version().await.is_ok());
+    }
+
+    #[test]
+    fn extra_7z_switch_caps_dictionary_ram_and_thread_count() {
+        assert!(validate_extra_7z_switch("-md=16m").is_ok());
+        assert!(validate_extra_7z_switch("-md=64m").is_ok());
+        assert!(validate_extra_7z_switch("-md=65536k").is_ok());
+        assert!(validate_extra_7z_switch("-md=26").is_ok());
+        assert!(validate_extra_7z_switch("-md=128m").is_err());
+        assert!(validate_extra_7z_switch("-md=1024m").is_err());
+        assert!(validate_extra_7z_switch("-md=1g").is_err());
+        assert!(validate_extra_7z_switch("-md=27").is_err());
+        assert!(validate_extra_7z_switch("-md=0m").is_err());
+
+        assert!(validate_extra_7z_switch("-mmt=1").is_ok());
+        assert!(validate_extra_7z_switch("-mmt=4").is_ok());
+        assert!(validate_extra_7z_switch("-mmt=16").is_ok());
+        assert!(validate_extra_7z_switch("-mmt=off").is_ok());
+        assert!(validate_extra_7z_switch("-mmt=on").is_err());
+        assert!(validate_extra_7z_switch("-mmt=0").is_err());
+        assert!(validate_extra_7z_switch("-mmt=32").is_err());
     }
 }

@@ -490,13 +490,14 @@ pub fn run_nas_audit_planned_with_cancel(
                 && now_epoch >= entry.verified_at_epoch
                 && (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs
         });
-        let cached_immutable = still_fresh && cached_entry.is_some_and(|e| e.is_immutable);
-        let is_immutable = if cached_immutable {
-            true
-        } else if cfg.require_worm_locked {
-            detect_linux_immutable_flag(&archive_path)
-        } else {
+        // Since `ctime_ns` matched, both `true` and `false` Linux immutability states are still
+        // valid (`chattr +i/-i` always bumps inode `ctime`), avoiding a per-file `lsattr` fork storm.
+        let is_immutable = if !cfg.require_worm_locked {
             false
+        } else if still_fresh && let Some(entry) = cached_entry {
+            entry.is_immutable
+        } else {
+            detect_linux_immutable_flag(&archive_path)
         };
         if is_immutable {
             worm_immutable_archives += 1;
@@ -612,7 +613,7 @@ pub fn run_nas_audit_planned_with_cancel(
         cache_dirty = true;
     }
     if cache_dirty {
-        write_file_atomic(&cache_path, &serde_json::to_string_pretty(&cache)?)?;
+        write_file_atomic(&cache_path, &serde_json::to_string(&cache)?)?;
     }
 
     // Empty inventory MUST NOT report healthy unless explicitly opted in (#10)!

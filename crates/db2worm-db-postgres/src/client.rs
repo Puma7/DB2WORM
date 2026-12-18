@@ -287,20 +287,7 @@ pub async fn run_basebackup_and_verify(cfg: &PgConfig, output_dir: &Path) -> Res
     run_pg_command(cfg, "pg_basebackup", &args, true).await?;
 
     let manifest_path = output_dir.join("backup_manifest");
-    let manifest_raw = tokio::fs::read_to_string(&manifest_path).await?;
-    let trimmed = manifest_raw.trim();
-    if !(trimmed.starts_with('{')
-        && trimmed.ends_with('}')
-        && trimmed.contains("\"PostgreSQL-Backup-Manifest-Version\"")
-        && trimmed.contains("\"Manifest-Checksum\""))
-    {
-        return Err(PgError::CommandFailed {
-            tool: "pg_verifybackup".to_string(),
-            code: None,
-            stderr: "backup_manifest is missing required PostgreSQL manifest structure/checksum"
-                .to_string(),
-        });
-    }
+    validate_pg_backup_manifest_head_tail(&manifest_path).await?;
 
     let verify_res = run_pg_command(
         cfg,
@@ -393,7 +380,7 @@ pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabas
         .env("PGSSLMODE", &cfg.ssl_mode)
         .env_remove("PGPASSWORD")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(ca) = &cfg.ca_cert_path {
@@ -607,6 +594,46 @@ pub async fn restore_database_and_verify(
     ))
 }
 
+/// Validates PostgreSQL `backup_manifest` header & trailing checksum by reading only the first
+/// and last 4 KiB so clusters with hundreds of thousands of relations never load a 100+ MiB
+/// manifest file into RAM.
+async fn validate_pg_backup_manifest_head_tail(manifest_path: &Path) -> Result<(), PgError> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    const WINDOW_BYTES: usize = 4096;
+
+    let mut file = tokio::fs::File::open(manifest_path).await?;
+    let file_len = file.metadata().await?.len();
+    let head_len = (file_len as usize).min(WINDOW_BYTES);
+    let mut head_buf = vec![0u8; head_len];
+    file.read_exact(&mut head_buf).await?;
+
+    let tail_buf = if file_len <= WINDOW_BYTES as u64 {
+        head_buf.clone()
+    } else {
+        let seek_pos = file_len.saturating_sub(WINDOW_BYTES as u64);
+        file.seek(std::io::SeekFrom::Start(seek_pos)).await?;
+        let mut buf = vec![0u8; WINDOW_BYTES];
+        file.read_exact(&mut buf).await?;
+        buf
+    };
+
+    let head = std::str::from_utf8(&head_buf).unwrap_or("");
+    let tail = std::str::from_utf8(&tail_buf).unwrap_or("");
+    if !(head.trim_start().starts_with('{')
+        && tail.trim_end().ends_with('}')
+        && head.contains("\"PostgreSQL-Backup-Manifest-Version\"")
+        && tail.contains("\"Manifest-Checksum\""))
+    {
+        return Err(PgError::CommandFailed {
+            tool: "pg_verifybackup".to_string(),
+            code: None,
+            stderr: "backup_manifest is missing required PostgreSQL manifest structure/checksum"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 async fn run_pg_command(
     cfg: &PgConfig,
     tool: &str,
@@ -619,7 +646,7 @@ async fn run_pg_command(
         .env("PGSSLMODE", &cfg.ssl_mode)
         .env_remove("PGPASSWORD")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(ca) = &cfg.ca_cert_path {

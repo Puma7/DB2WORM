@@ -212,7 +212,10 @@ async fn execute_audit_cycle_with_cancel(
                     }
                 }
             }
+            let skip_noop_save = planned.decision == AlertDecision::HealthyNoOp
+                && planned.alert_state_path.is_file();
             if state_committed
+                && !skip_noop_save
                 && let Err(err) = planned.next_alert_state.save(&planned.alert_state_path)
             {
                 warn!(error = %err, "Failed to persist alert_state.json");

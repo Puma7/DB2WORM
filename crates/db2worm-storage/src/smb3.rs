@@ -159,6 +159,68 @@ impl Smb3StorageBackend {
         };
         Ok((win_rel, unc))
     }
+
+    async fn list_dir_with_pattern(
+        &self,
+        rel_dir: &str,
+        pattern: &str,
+    ) -> Result<Vec<RemoteEntry>, StorageError> {
+        let (win_rel, target) = self.unc_for(rel_dir)?;
+        let args = FileCreateArgs::make_list_dir();
+        let resource = match self.client.create_file(&target, &args).await {
+            Ok(res) => res,
+            Err(err) if is_not_found(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(map_smb_error(&win_rel, err)),
+        };
+
+        let dir = match resource {
+            Resource::Directory(d) => Arc::new(d),
+            other => {
+                close_resource(other).await;
+                return Err(StorageError::InvalidPath(format!(
+                    "'{win_rel}' is not a directory"
+                )));
+            }
+        };
+
+        let mut entries = Vec::new();
+        let query_res: Result<(), StorageError> = async {
+            let mut stream = Directory::query::<FileDirectoryInformation>(&dir, pattern)
+                .await
+                .map_err(|err| map_smb_error(&win_rel, err))?;
+
+            while let Some(item) = stream.next().await {
+                let info = item.map_err(|err| map_smb_error(&win_rel, err))?;
+                let name = info.file_name.to_string();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let modified_at_utc = if info.last_write_time.is_zero() {
+                    None
+                } else {
+                    const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+                    let since_1601 = info.last_write_time.since_epoch();
+                    since_1601
+                        .as_secs()
+                        .checked_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
+                        .and_then(|s| DateTime::from_timestamp(s as i64, since_1601.subsec_nanos()))
+                };
+                entries.push(RemoteEntry {
+                    name,
+                    is_dir: info.file_attributes.directory(),
+                    size_bytes: info.end_of_file,
+                    modified_at_utc,
+                });
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = dir.close().await;
+        query_res?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
 }
 
 #[async_trait]
@@ -219,61 +281,15 @@ impl StorageBackend for Smb3StorageBackend {
     }
 
     async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
-        let (win_rel, target) = self.unc_for(rel_dir)?;
-        let args = FileCreateArgs::make_list_dir();
-        let resource = match self.client.create_file(&target, &args).await {
-            Ok(res) => res,
-            Err(err) if is_not_found(&err) => return Ok(Vec::new()),
-            Err(err) => return Err(map_smb_error(&win_rel, err)),
-        };
+        self.list_dir_with_pattern(rel_dir, "*").await
+    }
 
-        let dir = match resource {
-            Resource::Directory(d) => Arc::new(d),
-            other => {
-                close_resource(other).await;
-                return Err(StorageError::InvalidPath(format!(
-                    "'{win_rel}' is not a directory"
-                )));
-            }
-        };
-
-        let mut entries = Vec::new();
-        let query_res: Result<(), StorageError> = async {
-            let mut stream = Directory::query::<FileDirectoryInformation>(&dir, "*")
-                .await
-                .map_err(|err| map_smb_error(&win_rel, err))?;
-
-            while let Some(item) = stream.next().await {
-                let info = item.map_err(|err| map_smb_error(&win_rel, err))?;
-                let name = info.file_name.to_string();
-                if name == "." || name == ".." {
-                    continue;
-                }
-                let modified_at_utc = if info.last_write_time.is_zero() {
-                    None
-                } else {
-                    const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
-                    let since_1601 = info.last_write_time.since_epoch();
-                    since_1601
-                        .as_secs()
-                        .checked_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
-                        .and_then(|s| DateTime::from_timestamp(s as i64, since_1601.subsec_nanos()))
-                };
-                entries.push(RemoteEntry {
-                    name,
-                    is_dir: info.file_attributes.directory(),
-                    size_bytes: info.end_of_file,
-                    modified_at_utc,
-                });
-            }
-            Ok(())
-        }
-        .await;
-
-        let _ = dir.close().await;
-        query_res?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entries)
+    async fn list_part_files(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+        let entries = self.list_dir_with_pattern(rel_dir, "*.part").await?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| !e.is_dir && e.name.ends_with(".part"))
+            .collect())
     }
 
     async fn write_file_from_local(
@@ -502,11 +518,12 @@ impl StorageBackend for Smb3StorageBackend {
             if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let mut writer = tokio::fs::OpenOptions::new()
+            let raw_writer = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp_dest)
                 .await?;
+            let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, raw_writer);
             let mut buf = vec![0u8; SMB_IO_CHUNK_BYTES];
             let mut offset: u64 = 0;
             loop {
@@ -520,8 +537,10 @@ impl StorageBackend for Smb3StorageBackend {
                 writer.write_all(&buf[..n]).await?;
                 offset = offset.saturating_add(n as u64);
             }
-            writer.sync_all().await?;
-            drop(writer);
+            writer.flush().await?;
+            let raw_writer = writer.into_inner();
+            raw_writer.sync_all().await?;
+            drop(raw_writer);
             tokio::fs::rename(&tmp_dest, local_dest).await?;
             Ok(offset)
         }

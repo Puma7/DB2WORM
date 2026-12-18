@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use db2worm_core::{OperationId, atomic_replace_file, sanitize_identifier};
@@ -957,10 +958,45 @@ async fn fetch_github_latest_release(
     Ok(Some(rel))
 }
 
+/// Removes stale downloaded update folders under `<data_dir>/updates/` that belong to versions
+/// older than or equal to the currently running binary, freeing up to hundreds of MiB after upgrades.
+pub fn cleanup_stale_update_downloads(data_dir: &Path) {
+    let updates_dir = data_dir.join("updates");
+    let Ok(entries) = std::fs::read_dir(&updates_dir) else {
+        return;
+    };
+    let current = SemVer::parse(env!("CARGO_PKG_VERSION")).ok();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let should_remove = match (&current, SemVer::parse(&name_str)) {
+            (Some(cur), Ok(tag_ver)) => tag_ver <= *cur,
+            _ => false,
+        };
+        if should_remove {
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 fn build_http_client(
     timeout_secs: u64,
     allow_loopback_http: bool,
 ) -> Result<reqwest::Client, UpdateError> {
+    static CLIENT_CACHE: OnceLock<Mutex<Vec<((u64, bool), reqwest::Client)>>> = OnceLock::new();
+    let cache = CLIENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let key = (timeout_secs, allow_loopback_http);
+    if let Ok(guard) = cache.lock()
+        && let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key)
+    {
+        return Ok(existing.clone());
+    }
+
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error("too many HTTP redirects");
@@ -970,12 +1006,21 @@ fn build_http_client(
         }
         attempt.follow()
     });
-    reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(60))
         .redirect(policy)
         .user_agent(format!("DB2WORM/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| UpdateError::Http(format!("HTTP client init failed: {e}")))
+        .map_err(|e| UpdateError::Http(format!("HTTP client init failed: {e}")))?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 4 {
+            guard.remove(0);
+        }
+        guard.push((key, client.clone()));
+    }
+    Ok(client)
 }
 
 fn truncate_notes(raw: &str) -> String {
