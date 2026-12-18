@@ -837,7 +837,7 @@ pub async fn execute_scheduled_action_with_job_options(
     .await
 }
 
-fn hydrated_notify_config(cfg: &DaemonConfig) -> db2worm_notify::NotifyConfig {
+pub(crate) fn hydrated_notify_config(cfg: &DaemonConfig) -> db2worm_notify::NotifyConfig {
     let mut notify_cfg = cfg.notify.clone();
     if let Some(ref mut smtp) = notify_cfg.smtp
         && smtp.password.is_none()

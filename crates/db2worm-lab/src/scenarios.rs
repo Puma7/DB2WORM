@@ -722,6 +722,15 @@ impl LabSandbox {
                     false,
                 ),
                 make_detected(
+                    DetectedEngineKind::PostgreSql,
+                    Some(5433),
+                    None,
+                    None,
+                    Some("Docker / Unverified Loopback Listener".to_string()),
+                    "tcp_probe",
+                    false,
+                ),
+                make_detected(
                     DetectedEngineKind::MySqlMariaDb,
                     Some(3306),
                     None,

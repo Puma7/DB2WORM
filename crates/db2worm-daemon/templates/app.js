@@ -79,68 +79,112 @@
     window.addEventListener('scroll', hideTip, true);
   }
 
-  const currentLang = (document.documentElement.getAttribute('lang') || 'en').toLowerCase();
+  const currentLang = (document.documentElement.getAttribute('lang') || 'en').toLowerCase() === 'de' ? 'de' : 'en';
   const isDe = currentLang === 'de';
-  const currentPath = (document.body && document.body.getAttribute('data-path')) || '/';
-  const SAFE_VIEW_PARAMS = ['db', 'stop_at', 'q', 'edit', 'new'];
+  const SAFE_UI_PATHS = {
+    '/': '/',
+    '/backup-jobs': '/backup-jobs',
+    '/restore': '/restore',
+    '/history': '/history',
+    '/settings': '/settings',
+    '/setup': '/setup'
+  };
+  const SAFE_PATH_RE = /^\/[a-zA-Z0-9/_-]*$/;
+  const SAFE_HASH_RE = /^#[a-zA-Z0-9_-]+$/;
+  const rawBodyPath = (document.body && document.body.getAttribute('data-path')) || '/';
+  const currentPath = Object.prototype.hasOwnProperty.call(SAFE_UI_PATHS, rawBodyPath)
+    ? SAFE_UI_PATHS[rawBodyPath]
+    : '/';
+  const SAFE_VIEW_PARAMS = ['db', 'stop_at', 'q', 'edit', 'new', 'wizard'];
 
   function activeTheme() {
     return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
   }
 
-  function setQueryParamsOnUrl(rawHref, langVal, themeVal, preserveViewParams) {
-    if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('http://') || rawHref.startsWith('https://') || rawHref.startsWith('mailto:')) {
-      return rawHref;
+  function sanitizePrefLang(val) {
+    return val === 'de' ? 'de' : (val === 'en' ? 'en' : null);
+  }
+
+  function sanitizePrefTheme(val) {
+    return val === 'dark' ? 'dark' : (val === 'light' ? 'light' : null);
+  }
+
+  function buildSafeRelativeUrl(rawHref, langVal, themeVal, preserveViewParams) {
+    if (typeof rawHref !== 'string' || !rawHref.startsWith('/') || rawHref.startsWith('//')) {
+      return null;
     }
-    const url = new URL(rawHref, window.location.origin);
+    let parsed;
+    try {
+      parsed = new URL(rawHref, window.location.origin);
+    } catch (_) {
+      return null;
+    }
+    if (parsed.origin !== window.location.origin || !SAFE_PATH_RE.test(parsed.pathname)) {
+      return null;
+    }
+    const params = new URLSearchParams(parsed.search);
     if (preserveViewParams) {
       const cur = new URLSearchParams(window.location.search);
       SAFE_VIEW_PARAMS.forEach(function (k) {
         const v = cur.get(k);
-        if (v !== null && v !== '' && !url.searchParams.has(k)) {
-          url.searchParams.set(k, v);
+        if (v !== null && v !== '' && !params.has(k)) {
+          params.set(k, v);
         }
       });
-      if (!url.hash && window.location.hash) url.hash = window.location.hash;
     }
-    if (langVal) url.searchParams.set('lang', langVal);
-    if (themeVal) url.searchParams.set('theme', themeVal);
-    return url.pathname + url.search + url.hash;
+    const cleanLang = sanitizePrefLang(langVal);
+    const cleanTheme = sanitizePrefTheme(themeVal);
+    if (cleanLang) params.set('lang', cleanLang);
+    if (cleanTheme) params.set('theme', cleanTheme);
+    const qs = params.toString();
+    const rawHash = parsed.hash || (preserveViewParams ? window.location.hash : '');
+    const safeHash = SAFE_HASH_RE.test(rawHash) ? rawHash : '';
+    return '/' + parsed.pathname.slice(1) + (qs ? '?' + qs : '') + safeHash;
   }
 
   function syncThemeControls(themeVal) {
-    const alt = themeVal === 'dark' ? 'light' : 'dark';
+    const cleanTheme = sanitizePrefTheme(themeVal) || 'light';
+    const alt = cleanTheme === 'dark' ? 'light' : 'dark';
     const toggleLabel = isDe
-      ? (themeVal === 'dark' ? 'Hell' : 'Dunkel')
-      : (themeVal === 'dark' ? 'Light Mode' : 'Dark Mode');
+      ? (cleanTheme === 'dark' ? 'Hell' : 'Dunkel')
+      : (cleanTheme === 'dark' ? 'Light Mode' : 'Dark Mode');
     document.querySelectorAll('.js-pref-toggle').forEach(function (link) {
-      const targetLang = link.getAttribute('data-pref-lang');
+      const targetLang = sanitizePrefLang(link.getAttribute('data-pref-lang'));
       const isThemeToggle = link.hasAttribute('data-pref-theme');
       if (isThemeToggle) {
         link.setAttribute('data-pref-theme', alt);
         link.textContent = toggleLabel;
       }
-      const rawHref = link.getAttribute('href') || currentPath;
-      link.href = setQueryParamsOnUrl(
-        rawHref,
+      const nextHref = buildSafeRelativeUrl(
+        currentPath,
         targetLang || currentLang,
-        isThemeToggle ? alt : themeVal,
+        isThemeToggle ? alt : cleanTheme,
         true
       );
+      if (nextHref) {
+        link.setAttribute('href', nextHref);
+      }
     });
     document.querySelectorAll('a[href]').forEach(function (a) {
       if (a.classList.contains('js-pref-toggle')) return;
       const raw = a.getAttribute('href') || '';
-      if (raw.includes('theme=')) {
-        a.setAttribute('href', setQueryParamsOnUrl(raw, null, themeVal, false));
+      if (raw.startsWith('/') && !raw.startsWith('//') && raw.includes('theme=')) {
+        const nextHref = buildSafeRelativeUrl(raw, null, cleanTheme, false);
+        if (nextHref) a.setAttribute('href', nextHref);
       }
     });
     document.querySelectorAll('form[method="post"], form[method="POST"]').forEach(function (form) {
       const act = form.getAttribute('action');
-      if (act) form.setAttribute('action', setQueryParamsOnUrl(act, currentLang, themeVal, false));
+      if (act && act.startsWith('/') && !act.startsWith('//')) {
+        const nextAct = buildSafeRelativeUrl(act, currentLang, cleanTheme, false);
+        if (nextAct) form.setAttribute('action', nextAct);
+      }
       form.querySelectorAll('[formaction]').forEach(function (btn) {
         const fa = btn.getAttribute('formaction');
-        if (fa) btn.setAttribute('formaction', setQueryParamsOnUrl(fa, currentLang, themeVal, false));
+        if (fa && fa.startsWith('/') && !fa.startsWith('//')) {
+          const nextFa = buildSafeRelativeUrl(fa, currentLang, cleanTheme, false);
+          if (nextFa) btn.setAttribute('formaction', nextFa);
+        }
       });
     });
   }
