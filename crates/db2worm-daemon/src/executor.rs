@@ -922,7 +922,7 @@ async fn clear_preflight_warning_alert(cfg: &DaemonConfig, op_id: OperationId) {
             state_committed = false;
         }
     }
-    if state_committed {
+    if state_committed && (next_state != cur || !state_path.is_file()) {
         let _ = next_state.save(&state_path);
     }
 }
@@ -1042,7 +1042,7 @@ async fn finalize_with_notify_opts(
         }
     }
 
-    if state_committed {
+    if state_committed && (next_state != current_state || !state_path.is_file()) {
         let _ = next_state.save(&state_path);
     }
 
@@ -1688,7 +1688,7 @@ async fn finalize_standby_alerts(
         }
     }
 
-    if state_committed {
+    if state_committed && (next_state != current_state || !state_path.is_file()) {
         let _ = next_state.save(&state_path);
     }
     summary

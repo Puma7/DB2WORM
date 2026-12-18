@@ -4,14 +4,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use askama::Template;
-use axum::extract::{Form, Path as AxumPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Form, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use db2worm_catalog::{CatalogStore, FORECAST_WINDOW_DAYS, compute_storage_forecast_from_samples};
+use db2worm_catalog::{
+    CatalogStore, DatabaseSummary, FORECAST_WINDOW_DAYS, compute_storage_forecast_from_samples,
+};
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId,
     PgGlobalsStatus, SecretString, WormProtectionLevel, sanitize_identifier,
@@ -75,12 +77,20 @@ const SESSION_TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
 const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
 const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
 const HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
+const SUMMARIES_CACHE_TTL: Duration = Duration::from_secs(30);
+const SEVEN_ZIP_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_WEB_BODY_BYTES: usize = 64 * 1024;
+const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
 const APP_CSS: &str = include_str!("../templates/app.css");
+const APP_JS: &str = include_str!("../templates/app.js");
 
 fn app_css_version() -> &'static str {
     static VER: OnceLock<String> = OnceLock::new();
     VER.get_or_init(|| {
-        let digest = db2worm_storage::sha256_hex(APP_CSS.as_bytes());
+        let mut combined = Vec::with_capacity(APP_CSS.len() + APP_JS.len());
+        combined.extend_from_slice(APP_CSS.as_bytes());
+        combined.extend_from_slice(APP_JS.as_bytes());
+        let digest = db2worm_storage::sha256_hex(&combined);
         digest[..16].to_string()
     })
 }
@@ -95,7 +105,12 @@ struct AssetQuery {
     v: Option<String>,
 }
 
-async fn app_css_handler(headers: HeaderMap, Query(query): Query<AssetQuery>) -> Response {
+fn serve_static_asset(
+    headers: &HeaderMap,
+    query: &AssetQuery,
+    content_type: &'static str,
+    body: &'static str,
+) -> Response {
     let etag = app_css_etag();
     let cache_control = if query.v.as_deref() == Some(app_css_version()) {
         "public, max-age=31536000, immutable"
@@ -116,13 +131,26 @@ async fn app_css_handler(headers: HeaderMap, Query(query): Query<AssetQuery>) ->
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CONTENT_TYPE, content_type),
             (header::ETAG, etag),
             (header::CACHE_CONTROL, cache_control),
         ],
-        APP_CSS,
+        body,
     )
         .into_response()
+}
+
+async fn app_css_handler(headers: HeaderMap, Query(query): Query<AssetQuery>) -> Response {
+    serve_static_asset(&headers, &query, "text/css; charset=utf-8", APP_CSS)
+}
+
+async fn app_js_handler(headers: HeaderMap, Query(query): Query<AssetQuery>) -> Response {
+    serve_static_asset(
+        &headers,
+        &query,
+        "application/javascript; charset=utf-8",
+        APP_JS,
+    )
 }
 
 /// Offloads blocking `DaemonConfig::save` (`sync_all()`) off Tokio async worker threads (#104).
@@ -165,6 +193,8 @@ fn generate_random_hex_token() -> String {
     )
 }
 
+type SummariesCacheSlot = (Instant, (u64, i64, u64), Vec<DatabaseSummary>);
+
 pub struct AppState {
     pub config: Mutex<DaemonConfig>,
     /// Serializes concurrent config read-modify-save handlers to prevent lost updates (#99).
@@ -183,6 +213,11 @@ pub struct AppState {
     active_worm_probes: Arc<Mutex<HashSet<String>>>,
     /// Short-lived (20s) cache for `collect_host_health_snapshot` (`sysinfo::Disks` + IP probe, #104).
     host_health_cache: Mutex<Option<(Instant, String, HostHealthSnapshot)>>,
+    /// Stamp-validated cache for `CatalogStore::database_summaries()` so `/` and `/restore` do not
+    /// re-deserialize every active `manifest_json` on every page load.
+    summaries_cache: Mutex<Option<SummariesCacheSlot>>,
+    /// Short-lived (60s) cache for `7z` binary discovery + version banner on `/setup`.
+    seven_zip_cache: Mutex<Option<(Instant, (bool, String))>>,
 }
 
 impl AppState {
@@ -212,7 +247,47 @@ impl AppState {
             login_failures: Mutex::new(VecDeque::new()),
             active_worm_probes: Arc::new(Mutex::new(HashSet::new())),
             host_health_cache: Mutex::new(None),
+            summaries_cache: Mutex::new(None),
+            seven_zip_cache: Mutex::new(None),
         }
+    }
+
+    fn cached_database_summaries(&self, cat: &CatalogStore) -> Vec<DatabaseSummary> {
+        let stamp = cat.active_catalog_stamp().unwrap_or((0, 0, 0));
+        if let Ok(guard) = self.summaries_cache.lock()
+            && let Some((captured_at, cached_stamp, summaries)) = guard.as_ref()
+            && *cached_stamp == stamp
+            && captured_at.elapsed() < SUMMARIES_CACHE_TTL
+        {
+            return summaries.clone();
+        }
+        let fresh = cat.database_summaries().unwrap_or_default();
+        if let Ok(mut guard) = self.summaries_cache.lock() {
+            *guard = Some((Instant::now(), stamp, fresh.clone()));
+        }
+        fresh
+    }
+
+    async fn cached_seven_zip_status(&self) -> (bool, String) {
+        if let Ok(guard) = self.seven_zip_cache.lock()
+            && let Some((captured_at, status)) = guard.as_ref()
+            && captured_at.elapsed() < SEVEN_ZIP_CACHE_TTL
+        {
+            return status.clone();
+        }
+        let sz_archiver = db2worm_archiver::SevenZipConfig::discover()
+            .and_then(db2worm_archiver::SevenZipArchiver::new);
+        let fresh = match sz_archiver {
+            Ok(a) => match a.detect_version().await.ok().flatten() {
+                Some((maj, min)) => (true, format!("7-Zip v{maj}.{min:02} · SHA-256 ✓")),
+                None => (true, "7-Zip · SHA-256 ✓".to_string()),
+            },
+            Err(err) => (false, err.to_string()),
+        };
+        if let Ok(mut guard) = self.seven_zip_cache.lock() {
+            *guard = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
     }
 
     fn cached_host_health_snapshot(&self, cfg: &DaemonConfig) -> HostHealthSnapshot {
@@ -331,17 +406,18 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn extract_cookie_value(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
-    let prefix = format!("{cookie_name}=");
     for raw in headers.get_all(header::COOKIE) {
         let Ok(cookie_str) = raw.to_str() else {
             continue;
         };
         for pair in cookie_str.split(';') {
-            let trimmed = pair.trim();
-            if let Some(val) = trimmed.strip_prefix(&prefix)
-                && !val.trim().is_empty()
+            if let Some((k, v)) = pair.trim().split_once('=')
+                && k == cookie_name
             {
-                return Some(val.trim().to_string());
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
     }
@@ -584,7 +660,6 @@ async fn security_and_auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path().to_string();
     let query_lang = if req.method() == axum::http::Method::GET {
         req.uri()
             .query()
@@ -603,18 +678,25 @@ async fn security_and_auth_middleware(
     } else {
         None
     };
-    let is_static_asset = path == "/assets/app.css";
-    let is_public = path == "/health" || path == "/login" || path == "/logout" || is_static_asset;
+    let is_static_asset = {
+        let p = req.uri().path();
+        p == "/assets/app.css" || p == "/assets/app.js"
+    };
+    let is_public = {
+        let p = req.uri().path();
+        p == "/health" || p == "/login" || p == "/logout" || is_static_asset
+    };
     let mut resp = if !is_public && state.admin_token.is_some() {
         if let Err((status, msg)) = verify_admin_token(&state, req.headers()) {
+            let p = req.uri().path();
             let wants_html = req
                 .headers()
                 .get(header::ACCEPT)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|a| a.contains("text/html"))
-                && !path.starts_with("/api/")
-                && !path.starts_with("/export/")
-                && !path.starts_with("/jobs/");
+                && !p.starts_with("/api/")
+                && !p.starts_with("/export/")
+                && !p.starts_with("/jobs/");
             if wants_html && req.method() == axum::http::Method::GET {
                 let cfg_snap = state.config_snapshot();
                 let (locale, theme) = resolve_ui_prefs(&cfg_snap, req.headers(), None);
@@ -1557,10 +1639,15 @@ struct SettingsTemplate {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/assets/app.css", get(app_css_handler))
+    let auth_routes = Router::new()
         .route("/login", get(login_page_handler).post(login_submit_handler))
         .route("/logout", post(logout_handler))
+        .layer(DefaultBodyLimit::max(MAX_AUTH_BODY_BYTES));
+
+    Router::new()
+        .route("/assets/app.css", get(app_css_handler))
+        .route("/assets/app.js", get(app_js_handler))
+        .merge(auth_routes)
         .route("/", get(dashboard_handler))
         .route("/setup", get(setup_wizards_handler))
         .route("/api/wizard/doctor", post(wizard_doctor_handler))
@@ -1636,6 +1723,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/export/config.toml", get(export_config_toml))
         .route("/export/restore-tests.json", get(export_restore_tests_json))
         .route("/health", get(health_handler))
+        .layer(DefaultBodyLimit::max(MAX_WEB_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             security_and_auth_middleware,
@@ -1710,12 +1798,12 @@ async fn dashboard_handler(
     let since_epoch = (now_utc - chrono::Duration::days(FORECAST_WINDOW_DAYS)).timestamp();
     let st_bg = Arc::clone(&state);
     let cfg_bg = cfg.clone();
-    // Offload blocking SQLite reads & cached sysinfo disk/IP check off Tokio worker threads (#104).
-    let (summaries, forecast_samples, (_, used_bytes), last_test, host) =
+    // Offload blocking SQLite reads, cached summaries, StandbyStateStore, Vault, & sysinfo off Tokio workers (#104).
+    let (summaries, forecast_samples, (_, used_bytes), last_test, host, sb_state, connections) =
         tokio::task::spawn_blocking(move || {
             let (summaries, samples, totals, last_test) = if let Ok(cat) = st_bg.catalog.lock() {
                 (
-                    cat.database_summaries().unwrap_or_default(),
+                    st_bg.cached_database_summaries(&cat),
                     cat.list_forecast_samples_since(since_epoch)
                         .unwrap_or_default(),
                     cat.active_storage_totals().unwrap_or((0, 0)),
@@ -1728,7 +1816,17 @@ async fn dashboard_handler(
                 (Vec::new(), Vec::new(), (0, 0), None)
             };
             let host = st_bg.cached_host_health_snapshot(&cfg_bg);
-            (summaries, samples, totals, last_test, host)
+            let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
+            let connections = build_connection_views(&cfg_bg);
+            (
+                summaries,
+                samples,
+                totals,
+                last_test,
+                host,
+                sb_state,
+                connections,
+            )
         })
         .await
         .unwrap_or_else(|_| {
@@ -1738,6 +1836,8 @@ async fn dashboard_handler(
                 (0, 0),
                 None,
                 state.cached_host_health_snapshot(&cfg),
+                StandbyStateStore::default(),
+                Vec::new(),
             )
         });
 
@@ -1869,7 +1969,6 @@ async fn dashboard_handler(
     let is_first_run =
         cfg.databases.is_empty() && cfg.jobs.is_empty() && cfg.restore_tasks.is_empty();
     let enabled_restore_tasks = cfg.restore_tasks.iter().filter(|t| t.enabled).count();
-    let sb_state = StandbyStateStore::load(&cfg.data_dir);
     let hotspare_synced_count = sb_state
         .entries
         .values()
@@ -2002,7 +2101,7 @@ async fn dashboard_handler(
         next_runs_summary,
         databases,
         host,
-        connections: build_connection_views(&cfg),
+        connections,
         jobs: build_job_summary_views(&cfg, locale),
         server_role: cfg.server.role.as_str().to_string(),
         is_hotspare,
@@ -2044,11 +2143,11 @@ fn render_restore_page(
 ) -> Html<String> {
     let chrome = UiChrome::build(locale, theme, cfg.mode);
 
-    // Gather all real databases from catalog + configured targets so users pick from a real dropdown.
+    // Gather all real databases from cached catalog summaries + configured targets.
     let summaries = state
         .catalog
         .lock()
-        .map(|c| c.database_summaries().unwrap_or_default())
+        .map(|c| state.cached_database_summaries(&c))
         .unwrap_or_default();
 
     let mut db_map: std::collections::BTreeMap<String, RestoreDbOption> =
@@ -2108,7 +2207,7 @@ fn render_restore_page(
     let mut has_backups = false;
 
     if !selected_db.is_empty() {
-        let rows = state
+        let mut rows = state
             .catalog
             .lock()
             .map(|c| {
@@ -2121,10 +2220,9 @@ fn render_restore_page(
             .first()
             .is_some_and(|r| r.manifest.engine == DatabaseEngine::PostgreSql);
 
-        // Build real available recovery points (chronological for timeline, reverse-chronological for dropdown).
-        let mut sorted_rows = rows.clone();
-        sorted_rows.sort_by_key(|r| r.manifest.created_at_utc);
-        if let (Some(first), Some(last)) = (sorted_rows.first(), sorted_rows.last()) {
+        // Sort in-place (avoiding 2x extra Vec<CatalogBackupRow> + Vec<BackupManifest> clones in RAM).
+        rows.sort_by_key(|r| r.manifest.created_at_utc);
+        if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
             let first_ts = first.manifest.created_at_utc;
             let last_ts = last.manifest.created_at_utc;
             earliest_utc = first_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
@@ -2165,13 +2263,10 @@ fn render_restore_page(
                 kind_class,
             }
         };
-        let total_pts = sorted_rows.len();
+        let total_pts = rows.len();
         let timeline_start = total_pts.saturating_sub(36);
-        timeline_points = sorted_rows[timeline_start..]
-            .iter()
-            .map(make_point)
-            .collect();
-        recovery_points = sorted_rows.iter().rev().take(200).map(make_point).collect();
+        timeline_points = rows[timeline_start..].iter().map(make_point).collect();
+        recovery_points = rows.iter().rev().take(200).map(make_point).collect();
 
         let parsed_stop: Result<Option<DateTime<Utc>>, String> = if stop_at.trim().is_empty() {
             Ok(None)
@@ -2181,11 +2276,11 @@ fn render_restore_page(
                 .map_err(|e| format!("Invalid RFC3339 UTC timestamp: {e}"))
         };
 
+        let manifests: Vec<_> = rows.into_iter().map(|r| r.manifest).collect();
         match parsed_stop {
             Err(err) => plan_error = err,
             Ok(target_utc) => {
                 if is_postgres {
-                    let manifests: Vec<_> = rows.iter().map(|r| r.manifest.clone()).collect();
                     match select_latest_postgres_manifest(&manifests, target_utc) {
                         Ok(manifest) => {
                             covered_until = manifest.created_at_utc.to_rfc3339();
@@ -2220,7 +2315,6 @@ fn render_restore_page(
                 } else {
                     // Use the single shared MS SQL chain planner & script renderer (native extracted paths,
                     // local-TZ STOPAT, WITH MOVE, and db2worm-restore prepare instructions — never `.7z` paths, #21)!
-                    let manifests: Vec<_> = rows.iter().map(|r| r.manifest.clone()).collect();
                     match build_mssql_plan_from_manifests(&manifests, target_utc) {
                         Ok(plan) => {
                             covered_until = plan.covered_until_utc.to_rfc3339();
@@ -6304,29 +6398,33 @@ async fn export_backups_csv(State(state): State<Arc<AppState>>, headers: HeaderM
     if let Err(err) = verify_admin_token(&state, &headers) {
         return err.into_response();
     }
-    // Offload full-catalog CSV serialization to Tokio's blocking pool (#33, #104).
+    // Offload full-catalog CSV serialization to Tokio's blocking pool using scalar SQL columns
+    // (avoids deserializing multi-KB `manifest_json` blobs for every row, #33, #104).
     let st = Arc::clone(&state);
     let csv_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        use std::fmt::Write as _;
         let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
         let rows = cat
-            .list_backups(None, usize::MAX)
+            .list_backup_csv_rows()
             .map_err(|err| format!("Failed to export backup inventory: {err}"))?;
         let mut csv = String::with_capacity(80 + rows.len().saturating_mul(160));
         csv.push_str("backup_id,database,kind,created_utc,size_bytes,sha256,worm_level,rel_path\n");
         for row in rows {
-            let m = &row.manifest;
+            let ts = DateTime::<Utc>::from_timestamp(row.created_at_epoch, 0)
+                .map_or_else(String::new, |d| d.to_rfc3339());
             let worm = format!("{:?}", row.verified_worm_level);
-            csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{}\n",
-                csv_escape_field(&m.backup_id.to_string()),
-                csv_escape_field(&m.database_name),
-                csv_escape_field(m.backup_kind.as_str()),
-                csv_escape_field(&m.created_at_utc.to_rfc3339()),
-                m.archive_size_bytes,
-                csv_escape_field(&m.archive_sha256),
+            let _ = writeln!(
+                csv,
+                "{},{},{},{},{},{},{},{}",
+                csv_escape_field(&row.backup_id),
+                csv_escape_field(&row.database_name),
+                csv_escape_field(&row.backup_kind),
+                csv_escape_field(&ts),
+                row.archive_size_bytes,
+                csv_escape_field(&row.archive_sha256),
                 csv_escape_field(&worm),
                 csv_escape_field(&row.rel_path),
-            ));
+            );
         }
         Ok(csv)
     })
@@ -8689,15 +8787,7 @@ async fn setup_wizards_handler(
     let data_dir = cfg.data_dir.clone();
     let cfg_for_bg = cfg.clone();
     let st_bg = Arc::clone(&state);
-    let sz_archiver = db2worm_archiver::SevenZipConfig::discover()
-        .and_then(db2worm_archiver::SevenZipArchiver::new);
-    let sz_info = match sz_archiver {
-        Ok(a) => match a.detect_version().await.ok().flatten() {
-            Some((maj, min)) => (true, format!("7-Zip v{maj}.{min:02} · SHA-256 ✓")),
-            None => (true, "7-Zip · SHA-256 ✓".to_string()),
-        },
-        Err(err) => (false, err.to_string()),
-    };
+    let sz_info = state.cached_seven_zip_status().await;
     let scope_tid = cfg.storage.target_id.clone();
     let scope_sub = normalize_rel_path(&cfg.storage.subdir).ok();
     let (vault_snap, catalog_dbs) = tokio::task::spawn_blocking(move || {
@@ -8836,7 +8926,7 @@ async fn setup_wizards_handler(
         seven_zip_secret_ready: vault_snap.source_for("DB2WORM_7Z_PASSWORD").is_configured(),
         telegram_secret_ready: vault_snap.source_for(&tg_env).is_configured(),
         db_secret_ready: vault_snap.source_for("DB2WORM_DB_PASSWORD").is_configured(),
-        connections: build_connection_views(&cfg_for_bg),
+        connections: build_connection_views_with_vault(&cfg_for_bg, &vault_snap),
         catalog_dbs_json,
     };
     render_template(tmpl)

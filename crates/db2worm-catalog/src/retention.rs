@@ -130,7 +130,8 @@ pub fn plan_retention(
             let last_lsn = m.mssql_lsn.as_ref().and_then(|l| parse_lsn(&l.last_lsn));
             parsed_lsns.push((first_lsn, last_lsn));
 
-            let is_retained = m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff;
+            let is_retained =
+                m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff;
             if is_retained {
                 retained_ids.insert(m.backup_id);
             } else if !m.is_copy_only {

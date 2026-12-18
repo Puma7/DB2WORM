@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::error::CatalogError;
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 /// Maximum allowed `.manifest.json` size (4 MiB) to prevent OOM on corrupt/rogue files (#105).
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -21,6 +21,18 @@ pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const LIFECYCLE_ACTIVE: &str = "active";
 pub const LIFECYCLE_PENDING_DELETE: &str = "pending_delete";
 pub const LIFECYCLE_DELETED: &str = "deleted";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvBackupRow {
+    pub backup_id: String,
+    pub database_name: String,
+    pub backup_kind: String,
+    pub created_at_epoch: i64,
+    pub archive_size_bytes: u64,
+    pub archive_sha256: String,
+    pub verified_worm_level: WormProtectionLevel,
+    pub rel_path: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogBackupRow {
@@ -95,14 +107,33 @@ impl CatalogStore {
         self.conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Switching a brand-new database into WAL mode can return immediate SQLITE_BUSY under concurrent opens
         // even with busy_timeout configured, so retry transient busy/locked errors with brief backoff.
+        // Tune SQLite for a low-RAM, low-fsync daemon: WAL + NORMAL sync + 8 MiB WAL cap + 2 MiB page cache.
         retry_on_sqlite_busy(|| {
             self.conn.execute_batch(
                 "PRAGMA journal_mode = WAL;
-                 PRAGMA foreign_keys = ON;",
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA journal_size_limit = 8388608;
+                 PRAGMA cache_size = -2000;",
             )
         })?;
 
+        // Fast read-only check: skip acquiring an immediate write lock when already at latest schema.
+        let already_current = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .is_some_and(|v| v >= CURRENT_SCHEMA_VERSION);
+        if already_current {
+            return Ok(());
+        }
+
         retry_on_sqlite_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))?;
+        let mut migrated_to_v4 = false;
         let migrate_res: Result<(), CatalogError> = (|| {
             self.conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -188,8 +219,27 @@ impl CatalogStore {
                 )?;
                 self.conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
+                    params![3i64, Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current < 4 {
+                // Schema v4: index `audit_events(timestamp_utc)` for fast retention pruning,
+                // add covering index `(lifecycle_state, created_at_epoch DESC, archive_size_bytes)`
+                // so forecast/totals/cache-stamp queries never touch multi-KB `manifest_json` pages,
+                // and drop redundant `idx_backups_db_time` + superseded `idx_backups_lifecycle_time`.
+                self.conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_audit_timestamp
+                         ON audit_events (timestamp_utc);
+                     CREATE INDEX IF NOT EXISTS idx_backups_lifecycle_time_size
+                         ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes);
+                     DROP INDEX IF EXISTS idx_backups_db_time;
+                     DROP INDEX IF EXISTS idx_backups_lifecycle_time;",
+                )?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
                     params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
                 )?;
+                migrated_to_v4 = true;
             }
             Ok(())
         })();
@@ -199,6 +249,19 @@ impl CatalogStore {
                 if let Err(err) = retry_on_sqlite_busy(|| self.conn.execute_batch("COMMIT;")) {
                     let _ = self.conn.execute_batch("ROLLBACK;");
                     return Err(err.into());
+                }
+                // Enable INCREMENTAL auto_vacuum outside the migration transaction (best-effort under concurrent opens).
+                if migrated_to_v4 {
+                    let auto_vac: i64 = self
+                        .conn
+                        .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    if auto_vac != 2 {
+                        let _ = retry_on_sqlite_busy(|| {
+                            self.conn
+                                .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                        });
+                    }
                 }
                 Ok(())
             }
@@ -224,7 +287,7 @@ impl CatalogStore {
         manifest: &BackupManifest,
     ) -> Result<(), CatalogError> {
         manifest.validate()?;
-        let manifest_json = manifest.to_pretty_json()?;
+        let manifest_json = serde_json::to_string(manifest)?;
         let engine_json = serde_json::to_string(&manifest.engine)?;
         let worm_json = serde_json::to_string(&manifest.worm_level_at_upload)?;
 
@@ -280,7 +343,7 @@ impl CatalogStore {
             )?;
             for (target_id, rel_path, manifest) in items {
                 manifest.validate()?;
-                let manifest_json = manifest.to_pretty_json()?;
+                let manifest_json = serde_json::to_string(manifest)?;
                 let engine_json = serde_json::to_string(&manifest.engine)?;
                 let worm_json = serde_json::to_string(&manifest.worm_level_at_upload)?;
                 stmt.execute(params![
@@ -341,7 +404,82 @@ impl CatalogStore {
         Ok(out)
     }
 
-    /// Prunes old `audit_events` and already-`'deleted'` backup rows to keep `catalog.db` bounded (#104).
+    /// Fast covering-index stamp `(active_count, max_created_epoch, total_active_bytes)` for
+    /// invalidating cached `database_summaries()` without touching `manifest_json` pages.
+    pub fn active_catalog_stamp(&self) -> Result<(u64, i64, u64), CatalogError> {
+        let (cnt, max_ep, bytes): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(created_at_epoch), 0), COALESCE(SUM(archive_size_bytes), 0)
+             FROM backups
+             WHERE lifecycle_state = 'active'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok((
+            cnt.max(0).cast_unsigned(),
+            max_ep,
+            bytes.max(0).cast_unsigned(),
+        ))
+    }
+
+    /// Queries lightweight scalar columns for CSV export directly from SQL without deserializing
+    /// `manifest_json` blobs into RAM.
+    pub fn list_backup_csv_rows(&self) -> Result<Vec<CsvBackupRow>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT backup_id, database_name, backup_kind, created_at_epoch,
+                    archive_size_bytes, archive_sha256, verified_worm_level, rel_path
+             FROM backups
+             WHERE lifecycle_state = 'active'
+             ORDER BY created_at_epoch DESC",
+        )?;
+        let mapped = stmt.query_map([], |row| {
+            let backup_id: String = row.get(0)?;
+            let database_name: String = row.get(1)?;
+            let backup_kind: String = row.get(2)?;
+            let created_at_epoch: i64 = row.get(3)?;
+            let archive_size_bytes: i64 = row.get(4)?;
+            let archive_sha256: String = row.get(5)?;
+            let worm_json: String = row.get(6)?;
+            let rel_path: String = row.get(7)?;
+            Ok((
+                backup_id,
+                database_name,
+                backup_kind,
+                created_at_epoch,
+                archive_size_bytes,
+                archive_sha256,
+                worm_json,
+                rel_path,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in mapped {
+            let (
+                backup_id,
+                database_name,
+                backup_kind,
+                created_at_epoch,
+                archive_size_bytes,
+                archive_sha256,
+                worm_json,
+                rel_path,
+            ) = item?;
+            let verified_worm_level: WormProtectionLevel = serde_json::from_str(&worm_json)?;
+            out.push(CsvBackupRow {
+                backup_id,
+                database_name,
+                backup_kind,
+                created_at_epoch,
+                archive_size_bytes: archive_size_bytes.max(0).cast_unsigned(),
+                archive_sha256,
+                verified_worm_level,
+                rel_path,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Prunes old `audit_events`, already-`'deleted'` backup rows, and `restore_tests` (>365d),
+    /// then reclaims freed SQLite pages via `incremental_vacuum` and truncates `-wal` (#104).
     pub fn prune_old_records(
         &self,
         audit_keep_days: i64,
@@ -355,6 +493,7 @@ impl CatalogStore {
         let deleted_cutoff_epoch = (now_utc
             - chrono::Duration::days(deleted_keep_days.clamp(1, MAX_KEEP_DAYS)))
         .timestamp();
+        let restore_tests_cutoff = (now_utc - chrono::Duration::days(365)).to_rfc3339();
         let audit_pruned = self.conn.execute(
             "DELETE FROM audit_events WHERE timestamp_utc < ?1",
             params![audit_cutoff],
@@ -363,6 +502,15 @@ impl CatalogStore {
             "DELETE FROM backups WHERE lifecycle_state = 'deleted' AND created_at_epoch < ?1",
             params![deleted_cutoff_epoch],
         )?;
+        let restore_pruned = self.conn.execute(
+            "DELETE FROM restore_tests WHERE tested_at_utc < ?1",
+            params![restore_tests_cutoff],
+        )?;
+        if audit_pruned > 0 || deleted_pruned > 0 || restore_pruned > 0 {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok((audit_pruned, deleted_pruned))
     }
 

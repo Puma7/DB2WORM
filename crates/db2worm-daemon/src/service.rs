@@ -174,7 +174,7 @@ impl Write for ServiceLogGuard {
 
     fn flush(&mut self) -> std::io::Result<()> {
         let mut state = SERVICE_LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, ref mut f)) = *state {
+        if let Some((_, ref mut f, _)) = *state {
             let _ = f.flush();
         }
         Ok(())
@@ -401,41 +401,41 @@ mod windows_scm {
             process_id: None,
         })?;
 
-        let run_result: Result<(), Box<dyn std::error::Error>> =
-            match crate::build_daemon_runtime() {
-                Ok(runtime) => {
-                    let ready_handle = status_handle;
-                    let ready_cfg = cfg_path.clone();
-                    let on_ready = Box::new(move || {
-                        let _ = ready_handle.set_service_status(ServiceStatus {
-                            service_type: ServiceType::OWN_PROCESS,
-                            current_state: ServiceState::Running,
-                            controls_accepted: ServiceControlAccept::STOP
-                                | ServiceControlAccept::SHUTDOWN,
-                            exit_code: ServiceExitCode::Win32(0),
-                            checkpoint: 0,
-                            wait_hint: Duration::default(),
-                            process_id: None,
-                        });
-                        append_service_log(
-                            &ready_cfg,
-                            "INFO",
-                            &format!("Windows service entered Running state (op={op_id})"),
-                        );
+        let run_result: Result<(), Box<dyn std::error::Error>> = match crate::build_daemon_runtime()
+        {
+            Ok(runtime) => {
+                let ready_handle = status_handle;
+                let ready_cfg = cfg_path.clone();
+                let on_ready = Box::new(move || {
+                    let _ = ready_handle.set_service_status(ServiceStatus {
+                        service_type: ServiceType::OWN_PROCESS,
+                        current_state: ServiceState::Running,
+                        controls_accepted: ServiceControlAccept::STOP
+                            | ServiceControlAccept::SHUTDOWN,
+                        exit_code: ServiceExitCode::Win32(0),
+                        checkpoint: 0,
+                        wait_hint: Duration::default(),
+                        process_id: None,
                     });
-                    let res = runtime.block_on(crate::run_daemon_server_with_ready(
-                        cfg_path.clone(),
-                        op_id,
-                        shutdown_rx,
-                        Some(on_ready),
-                    ));
-                    // Never block indefinitely in Runtime::drop on stuck blocking threads before
-                    // reporting ServiceState::Stopped to Windows SCM (#125).
-                    runtime.shutdown_timeout(Duration::from_secs(5));
-                    res
-                }
-                Err(err) => Err(Box::new(err)),
-            };
+                    append_service_log(
+                        &ready_cfg,
+                        "INFO",
+                        &format!("Windows service entered Running state (op={op_id})"),
+                    );
+                });
+                let res = runtime.block_on(crate::run_daemon_server_with_ready(
+                    cfg_path.clone(),
+                    op_id,
+                    shutdown_rx,
+                    Some(on_ready),
+                ));
+                // Never block indefinitely in Runtime::drop on stuck blocking threads before
+                // reporting ServiceState::Stopped to Windows SCM (#125).
+                runtime.shutdown_timeout(Duration::from_secs(5));
+                res
+            }
+            Err(err) => Err(Box::new(err)),
+        };
 
         stopped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
 

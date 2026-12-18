@@ -336,6 +336,12 @@ pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, Va
     if value.trim().is_empty() {
         return Err(VaultError::EmptyValue);
     }
+    const MAX_SECRET_VALUE_BYTES: usize = 8 * 1024;
+    if value.len() > MAX_SECRET_VALUE_BYTES {
+        return Err(VaultError::InvalidKey(format!(
+            "Secret value for '{clean_key}' exceeds {MAX_SECRET_VALUE_BYTES}-byte safety limit"
+        )));
+    }
     let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     ensure_private_dir(data_dir)?;
     let _file_lock = acquire_vault_file_lock(data_dir)?;

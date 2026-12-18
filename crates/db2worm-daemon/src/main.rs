@@ -2986,8 +2986,42 @@ mod tests {
         let settings_html = settings_resp.text().await.unwrap();
         assert!(settings_html.contains(r#"data-theme="dark""#));
         assert!(settings_html.contains("/assets/app.css?v="));
+        assert!(settings_html.contains("/assets/app.js?v="));
         assert!(settings_html.contains("db2worm_theme"));
-        assert!(settings_html.contains("link.getAttribute('href')"));
+
+        // Verify shared `/assets/app.js` is served with ETag + contains theme-toggle sync logic.
+        let js_resp = client
+            .get(format!("{base}/assets/app.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(js_resp.status(), reqwest::StatusCode::OK);
+        let js_etag = js_resp
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let js_body = js_resp.text().await.unwrap();
+        assert!(js_body.contains("link.getAttribute('href')"));
+        let js_304 = client
+            .get(format!("{base}/assets/app.js"))
+            .header("if-none-match", &js_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(js_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        // Verify strict body limit rejects oversized `/login` payloads (413 Payload Too Large).
+        let huge_login = client
+            .post(format!("{base}/login"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("x".repeat(8 * 1024))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge_login.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
 
         // 4. POST form handlers preserve Dark Mode via ?lang=&theme= query params even when a
         //    browser blocks cookies completely (zero Cookie header sent).

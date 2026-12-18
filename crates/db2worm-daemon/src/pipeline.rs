@@ -134,8 +134,8 @@ pub trait LiveRestoreVerifier: Send + Sync {
     ) -> Result<String, PipelineError>;
 }
 
-/// Cleans up leftover restore-test and standby extraction directories under `<data_dir>/restore_tests`
-/// and `<data_dir>/staging/_restore_test_*` / `_standby_*` on daemon startup (#65, #114).
+/// Cleans up leftover restore-test, standby, disaster-recovery, unreferenced crashed staging
+/// directories, and stale downloaded updates on daemon startup (#65, #114).
 pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
     let mut removed = 0;
     let root = data_dir.join("restore_tests");
@@ -147,20 +147,29 @@ pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
             }
         }
     }
+    // Preserve staging directories still referenced by `pending_uploads/*.json` (e.g. unsent regular LOGs).
+    let pending_dirs: std::collections::HashSet<PathBuf> = list_pending_uploads(data_dir, None)
+        .into_iter()
+        .map(|rec| rec.staging_dir)
+        .collect();
     let staging = data_dir.join("staging");
     if let Ok(rd) = std::fs::read_dir(&staging) {
         for entry in rd.flatten() {
             let p = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
+            let is_transient_dir = name_str.starts_with("_restore_test_")
+                || name_str.starts_with("_standby_")
+                || name_str.starts_with("_disaster_");
             if p.is_dir()
-                && (name_str.starts_with("_restore_test_") || name_str.starts_with("_standby_"))
+                && (is_transient_dir || !pending_dirs.contains(&p))
                 && std::fs::remove_dir_all(&p).is_ok()
             {
                 removed += 1;
             }
         }
     }
+    crate::updater::cleanup_stale_update_downloads(data_dir);
     removed
 }
 
@@ -1344,44 +1353,98 @@ pub async fn execute_backup_pipeline_with_options(
         .run_after_backup_hook(&manifest.database_name)
         .await?;
 
-    // 8. Dependency- & WORM-aware retention sweep with lifecycle reconciliation (#8, #30, #67)
-    let policy = RetentionPolicy {
-        retention_days: cfg.storage.retention_days,
-        worm_lock_days: cfg.storage.worm_lock_days,
-        require_fresh_full_hours: 48,
-    };
-    let ret_plan = plan_retention(&all_manifests, &policy, Utc::now());
-    if ret_plan.aborted_no_fresh_full {
-        warn!(
-            operation_id = %op_id,
-            db = %manifest.database_name,
-            "Retention cleanup skipped for regular backups: no fresh regular FULL within 48h (#67)"
-        );
-        if let Ok(cat) = catalog.lock() {
-            let _ = cat.record_audit_event(&AuditEvent::success(
-                op_id,
-                "retention.skipped",
-                format!(
-                    "{}: retention deferred for regular chain (no fresh regular FULL within 48h)",
-                    manifest.database_name
-                ),
-            ));
-        }
-    }
-
-    // Reconcile previously partial `pending_delete` rows + newly eligible `ret_plan.deletable` rows.
-    // When `aborted_no_fresh_full` is set, only finish removing manifests whose archive is ALREADY gone;
-    // restore any still-present archive back to `LIFECYCLE_ACTIVE` so no intact anchor is deleted (#98).
-    let mut to_purge: Vec<db2worm_catalog::CatalogBackupRow> = Vec::new();
-    for row in pending_rows {
+    // 8. Dependency- & WORM-aware retention sweep with lifecycle reconciliation (#8, #30, #67).
+    // Skip full catalog retention + remote `_worm_probes` listing on frequent `Log` backups unless
+    // there are already `pending_delete` rows to reconcile (FULL/DIFF runs always sweep).
+    let mut retention_deleted = 0usize;
+    let mut retention_aborted_no_fresh_full = false;
+    let should_run_retention = backup_kind != BackupKind::Log || !pending_rows.is_empty();
+    if should_run_retention {
+        let policy = RetentionPolicy {
+            retention_days: cfg.storage.retention_days,
+            worm_lock_days: cfg.storage.worm_lock_days,
+            require_fresh_full_hours: 48,
+        };
+        let ret_plan = plan_retention(&all_manifests, &policy, Utc::now());
+        retention_aborted_no_fresh_full = ret_plan.aborted_no_fresh_full;
         if ret_plan.aborted_no_fresh_full {
-            match backend.file_size(&row.rel_path).await {
-                Ok(None) => to_purge.push(row),
-                Ok(Some(_)) => {
-                    warn!(
-                        path = %row.rel_path,
-                        "Retention aborted (no fresh FULL); restoring still-present pending_delete row to active (#98)"
-                    );
+            warn!(
+                operation_id = %op_id,
+                db = %manifest.database_name,
+                "Retention cleanup skipped for regular backups: no fresh regular FULL within 48h (#67)"
+            );
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "retention.skipped",
+                    format!(
+                        "{}: retention deferred for regular chain (no fresh regular FULL within 48h)",
+                        manifest.database_name
+                    ),
+                ));
+            }
+        }
+
+        // Reconcile previously partial `pending_delete` rows + newly eligible `ret_plan.deletable` rows.
+        // When `aborted_no_fresh_full` is set, only finish removing manifests whose archive is ALREADY gone;
+        // restore any still-present archive back to `LIFECYCLE_ACTIVE` so no intact anchor is deleted (#98).
+        let mut to_purge: Vec<db2worm_catalog::CatalogBackupRow> = Vec::new();
+        let mut purge_ids: std::collections::HashSet<BackupId> = std::collections::HashSet::new();
+        for row in pending_rows {
+            if ret_plan.aborted_no_fresh_full {
+                match backend.file_size(&row.rel_path).await {
+                    Ok(None) => {
+                        purge_ids.insert(row.manifest.backup_id);
+                        to_purge.push(row);
+                    }
+                    Ok(Some(_)) => {
+                        warn!(
+                            path = %row.rel_path,
+                            "Retention aborted (no fresh FULL); restoring still-present pending_delete row to active (#98)"
+                        );
+                        if let Ok(cat) = catalog.lock() {
+                            let _ = cat.mark_backup_lifecycle(
+                                row.manifest.backup_id,
+                                &row.target_id,
+                                LIFECYCLE_ACTIVE,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(path = %row.rel_path, error = %err, "Unable to inspect pending_delete row while retention aborted");
+                    }
+                }
+            } else {
+                purge_ids.insert(row.manifest.backup_id);
+                to_purge.push(row);
+            }
+        }
+        let existing_by_id: std::collections::HashMap<BackupId, usize> = existing
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.manifest.backup_id, i))
+            .collect();
+        for candidate in &ret_plan.deletable {
+            if let Some(&idx) = existing_by_id.get(&candidate.backup_id)
+                && purge_ids.insert(candidate.backup_id)
+            {
+                to_purge.push(existing[idx].clone());
+            }
+        }
+
+        for row in &to_purge {
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.mark_backup_lifecycle(
+                    row.manifest.backup_id,
+                    &row.target_id,
+                    LIFECYCLE_PENDING_DELETE,
+                );
+            }
+            let archive_gone = match backend.delete_all_versions(&row.rel_path).await {
+                Ok(_) | Err(StorageError::NotFound(_)) => true,
+                Err(StorageError::AccessDenied { .. }) => {
+                    // Active WORM compliance lock on NAS — expected, restore to active until lock expires.
+                    warn!(path = %row.rel_path, "Skipping WORM-locked file during retention");
                     if let Ok(cat) = catalog.lock() {
                         let _ = cat.mark_backup_lifecycle(
                             row.manifest.backup_id,
@@ -1389,93 +1452,53 @@ pub async fn execute_backup_pipeline_with_options(
                             LIFECYCLE_ACTIVE,
                         );
                     }
-                }
-                Err(err) => {
-                    warn!(path = %row.rel_path, error = %err, "Unable to inspect pending_delete row while retention aborted");
-                }
-            }
-        } else {
-            to_purge.push(row);
-        }
-    }
-    for candidate in &ret_plan.deletable {
-        if let Some(row) = existing
-            .iter()
-            .find(|r| r.manifest.backup_id == candidate.backup_id)
-            && !to_purge
-                .iter()
-                .any(|p| p.manifest.backup_id == row.manifest.backup_id)
-        {
-            to_purge.push(row.clone());
-        }
-    }
-
-    let mut retention_deleted = 0usize;
-    for row in &to_purge {
-        if let Ok(cat) = catalog.lock() {
-            let _ = cat.mark_backup_lifecycle(
-                row.manifest.backup_id,
-                &row.target_id,
-                LIFECYCLE_PENDING_DELETE,
-            );
-        }
-        let archive_gone = match backend.delete_all_versions(&row.rel_path).await {
-            Ok(_) | Err(StorageError::NotFound(_)) => true,
-            Err(StorageError::AccessDenied { .. }) => {
-                // Active WORM compliance lock on NAS — expected, restore to active until lock expires.
-                warn!(path = %row.rel_path, "Skipping WORM-locked file during retention");
-                if let Ok(cat) = catalog.lock() {
-                    let _ = cat.mark_backup_lifecycle(
-                        row.manifest.backup_id,
-                        &row.target_id,
-                        LIFECYCLE_ACTIVE,
-                    );
-                }
-                false
-            }
-            Err(err) => {
-                // Any non-NotFound delete failure means the archive may still exist on storage:
-                // restore `LIFECYCLE_ACTIVE` so catalogs/restores and fresh-full guards remain honest (#98).
-                warn!(path = %row.rel_path, error = %err, "Retention archive delete failed; restoring lifecycle to active (#98)");
-                if let Ok(cat) = catalog.lock() {
-                    let _ = cat.mark_backup_lifecycle(
-                        row.manifest.backup_id,
-                        &row.target_id,
-                        LIFECYCLE_ACTIVE,
-                    );
-                }
-                false
-            }
-        };
-
-        if archive_gone {
-            let manifest_rel = format!("{}{}", row.rel_path, db2worm_core::MANIFEST_FILE_SUFFIX);
-            let manifest_gone = match backend.delete_all_versions(&manifest_rel).await {
-                Ok(_) | Err(StorageError::NotFound(_)) => true,
-                Err(StorageError::AccessDenied { .. }) => {
-                    warn!(path = %manifest_rel, "Manifest still WORM-locked during retention; keeping pending_delete");
                     false
                 }
                 Err(err) => {
-                    warn!(path = %manifest_rel, error = %err, "Retention manifest delete deferred; keeping pending_delete");
+                    // Any non-NotFound delete failure means the archive may still exist on storage:
+                    // restore `LIFECYCLE_ACTIVE` so catalogs/restores and fresh-full guards remain honest (#98).
+                    warn!(path = %row.rel_path, error = %err, "Retention archive delete failed; restoring lifecycle to active (#98)");
+                    if let Ok(cat) = catalog.lock() {
+                        let _ = cat.mark_backup_lifecycle(
+                            row.manifest.backup_id,
+                            &row.target_id,
+                            LIFECYCLE_ACTIVE,
+                        );
+                    }
                     false
                 }
             };
-            if manifest_gone {
-                if let Ok(cat) = catalog.lock() {
-                    let _ = cat.mark_backup_lifecycle(
-                        row.manifest.backup_id,
-                        &row.target_id,
-                        LIFECYCLE_DELETED,
-                    );
+
+            if archive_gone {
+                let manifest_rel =
+                    format!("{}{}", row.rel_path, db2worm_core::MANIFEST_FILE_SUFFIX);
+                let manifest_gone = match backend.delete_all_versions(&manifest_rel).await {
+                    Ok(_) | Err(StorageError::NotFound(_)) => true,
+                    Err(StorageError::AccessDenied { .. }) => {
+                        warn!(path = %manifest_rel, "Manifest still WORM-locked during retention; keeping pending_delete");
+                        false
+                    }
+                    Err(err) => {
+                        warn!(path = %manifest_rel, error = %err, "Retention manifest delete deferred; keeping pending_delete");
+                        false
+                    }
+                };
+                if manifest_gone {
+                    if let Ok(cat) = catalog.lock() {
+                        let _ = cat.mark_backup_lifecycle(
+                            row.manifest.backup_id,
+                            &row.target_id,
+                            LIFECYCLE_DELETED,
+                        );
+                    }
+                    retention_deleted += 1;
                 }
-                retention_deleted += 1;
             }
         }
-    }
 
-    // Best-effort cleanup of expired probe/test files in `<subdir>/_worm_probes/` once past WORM & retention windows.
-    let _ = cleanup_expired_worm_probes(backend, cfg, Utc::now()).await;
+        // Best-effort cleanup of expired probe/test files in `<subdir>/_worm_probes/` once past WORM & retention windows.
+        let _ = cleanup_expired_worm_probes(backend, cfg, Utc::now()).await;
+    }
 
     info!(
         operation_id = %op_id,
@@ -1493,7 +1516,7 @@ pub async fn execute_backup_pipeline_with_options(
         remote_manifest_path: uploaded.manifest_rel_path,
         staging_cleaned,
         retention_deleted,
-        retention_aborted_no_fresh_full: ret_plan.aborted_no_fresh_full,
+        retention_aborted_no_fresh_full,
     })
 }
 

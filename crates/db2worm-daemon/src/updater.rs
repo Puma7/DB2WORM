@@ -965,13 +965,13 @@ pub fn cleanup_stale_update_downloads(data_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(&updates_dir) else {
         return;
     };
-    let current = SemVer::parse(env!("CARGO_PKG_VERSION")).ok();
+    let current = parse_semver(env!("CARGO_PKG_VERSION"));
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let should_remove = match (&current, SemVer::parse(&name_str)) {
-            (Some(cur), Ok(tag_ver)) => tag_ver <= *cur,
+        let should_remove = match (&current, parse_semver(&name_str)) {
+            (Some(cur), Some(tag_ver)) => tag_ver <= *cur,
             _ => false,
         };
         if should_remove {
@@ -988,7 +988,8 @@ fn build_http_client(
     timeout_secs: u64,
     allow_loopback_http: bool,
 ) -> Result<reqwest::Client, UpdateError> {
-    static CLIENT_CACHE: OnceLock<Mutex<Vec<((u64, bool), reqwest::Client)>>> = OnceLock::new();
+    type CachedClientEntry = ((u64, bool), reqwest::Client);
+    static CLIENT_CACHE: OnceLock<Mutex<Vec<CachedClientEntry>>> = OnceLock::new();
     let cache = CLIENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let key = (timeout_secs, allow_loopback_http);
     if let Ok(guard) = cache.lock()
