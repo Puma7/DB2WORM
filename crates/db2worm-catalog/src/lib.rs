@@ -443,6 +443,24 @@ mod tests {
         assert!(diff_del_ids.contains(&m_before_full_diff.backup_id));
         assert!(diff_del_ids.contains(&m_wrong_base_diff.backup_id));
 
+        // Retained LOG without LSN metadata falls back to timestamp-based bridge protection
+        // (protects expired LOGs >= anchor, deletes expired LOGs < anchor).
+        let mut m_no_lsn_retained = mk_manifest_at(
+            "orders",
+            BackupKind::Log,
+            cutoff + Duration::minutes(10),
+            1024,
+            false,
+        );
+        m_no_lsn_retained.mssql_lsn = None;
+        let mut no_lsn_set = bridge_set.clone();
+        no_lsn_set.push(m_no_lsn_retained);
+        let no_lsn_ret = plan_retention(&no_lsn_set, &default_pol, now);
+        let no_lsn_del: std::collections::HashSet<_> =
+            no_lsn_ret.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(!no_lsn_del.contains(&m_bridge_log_a.backup_id));
+        assert!(no_lsn_del.contains(&m_old_del_log.backup_id));
+
         // Invariant (#8): every in-window point resolvable BEFORE pruning MUST stay resolvable AFTER pruning!
         let remaining_hdrs: Vec<_> = bridge_set
             .iter()
@@ -867,6 +885,10 @@ mod tests {
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
         assert_eq!(store.schema_version().unwrap(), 4);
+        // Reopening an already-v4 catalog hits the fast read-only schema check.
+        let store_reopen = CatalogStore::open(&db_path).unwrap();
+        assert_eq!(store_reopen.schema_version().unwrap(), 4);
+        drop(store_reopen);
 
         let imported = store
             .reconstruct_from_storage("synology-1", &backend, "DB2WORM")

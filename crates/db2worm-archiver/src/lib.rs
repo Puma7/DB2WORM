@@ -1517,12 +1517,15 @@ Attributes = D
         assert!(validate_extra_7z_switch("-md=16m").is_ok());
         assert!(validate_extra_7z_switch("-md=64m").is_ok());
         assert!(validate_extra_7z_switch("-md=65536k").is_ok());
+        assert!(validate_extra_7z_switch("-md=65536b").is_ok());
         assert!(validate_extra_7z_switch("-md=26").is_ok());
         assert!(validate_extra_7z_switch("-md=128m").is_err());
         assert!(validate_extra_7z_switch("-md=1024m").is_err());
         assert!(validate_extra_7z_switch("-md=1g").is_err());
         assert!(validate_extra_7z_switch("-md=27").is_err());
         assert!(validate_extra_7z_switch("-md=0m").is_err());
+        assert!(validate_extra_7z_switch("-md=abcm").is_err());
+        assert!(validate_extra_7z_switch("-md=16x").is_err());
 
         assert!(validate_extra_7z_switch("-mmt=1").is_ok());
         assert!(validate_extra_7z_switch("-mmt=4").is_ok());

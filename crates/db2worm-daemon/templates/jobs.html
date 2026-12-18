@@ -413,7 +413,7 @@
         <div class="field">
           <label class="field-label" for="custom_7z_switches">
             {% if is_de %}7-Zip CLI-Switches (optional){% else %}7-Zip Command-Line Switches (optional){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Feintuning-Parameter für 7-Zip (Allowlist-geprüft, z. B. -m0=lzma2 -mmt=6 -md=64m -ms=off). Passwort-/Pfad-Switches sind aus Sicherheitsgründen blockiert.{% else %}Allowlist-validated 7-Zip tuning switches (e.g. -m0=lzma2 -mmt=6 -md=64m -ms=off). Password/path switches are blocked for safety.{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Feintuning-Parameter für 7-Zip (Allowlist-geprüft, z. B. -m0=lzma2 -mmt=6 -md=64m -ms=off). Zum Schutz produktiver DB-Server sind -md maximal 64m und -mmt auf 1..=16 oder off begrenzt. Passwort-/Pfad-Switches sind blockiert.{% else %}Allowlist-validated 7-Zip tuning switches (e.g. -m0=lzma2 -mmt=6 -md=64m -ms=off). To protect production DB hosts, -md is capped at 64m and -mmt is bounded to 1..=16 or off. Password/path switches are blocked.{% endif %}">?</span>
           </label>
           <input id="custom_7z_switches" type="text" name="custom_7z_switches" value="{{ editing.custom_7z_switches }}" placeholder="-m0=lzma2 -mmt=6" />
         </div>

@@ -234,11 +234,17 @@ pub fn plan_retention(
                         continue;
                     }
                     let (cand_first, cand_last) = parsed_lsns[cand_idx];
-                    let bridges_anchor = if any_missing_target_lsn {
-                        cand.created_at_utc >= anchor.created_at_utc
-                    } else if let (Some(a_lsn), Some(t_lsn), Some(cf), Some(cl)) =
-                        (anchor_last_lsn, max_target_first, cand_first, cand_last)
-                    {
+                    let effective_target_first = if any_missing_target_lsn {
+                        None
+                    } else {
+                        max_target_first
+                    };
+                    let bridges_anchor = if let (Some(a_lsn), Some(t_lsn), Some(cf), Some(cl)) = (
+                        anchor_last_lsn,
+                        effective_target_first,
+                        cand_first,
+                        cand_last,
+                    ) {
                         cf <= t_lsn
                             && (cl > a_lsn
                                 || (cl == a_lsn && cand.created_at_utc >= anchor.created_at_utc))

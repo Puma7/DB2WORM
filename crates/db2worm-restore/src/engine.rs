@@ -473,13 +473,10 @@ pub async fn stage_and_decrypt_chain_with_options(
     let required_bytes = estimate_required_extract_bytes(&ordered_manifests);
     check_available_space(extract_dir, required_bytes)?;
 
+    let mut cleanup_guard = RestoreCleanupGuard::default();
     let archive_tmp = extract_dir.join("_archives");
-    std::fs::create_dir_all(&archive_tmp)?;
+    create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
     restrict_dir_permissions(&archive_tmp);
-
-    // Track created staging directories and clean them all on any mid-chain error so multi-GB
-    // partial restores never leak disk space.
-    let mut cleanup_guard = RestoreCleanupGuard::new(archive_tmp.clone());
 
     let root = normalize_rel_path(base_subdir)?;
     let db_dir = join_rel(&root, &sanitize_identifier(&plan.database_name));
@@ -509,9 +506,8 @@ pub async fn stage_and_decrypt_chain_with_options(
 
         // Dedicated directory per backup ID so sequential `<db>_LOG.trn` files never overwrite each other (#6)!
         let step_dir = extract_dir.join(format!("step_{idx:03}_{}", manifest.backup_id));
-        std::fs::create_dir_all(&step_dir)?;
+        create_dir_tracked(&step_dir, &mut cleanup_guard)?;
         restrict_dir_permissions(&step_dir);
-        cleanup_guard.track(step_dir.clone());
 
         let native_file = step_dir.join(&manifest.original_file_name);
         if is_raw_unarchived_manifest(manifest) {
@@ -550,25 +546,33 @@ pub async fn stage_and_decrypt_chain_with_options(
     Ok(extracted_files)
 }
 
+#[derive(Default)]
 struct RestoreCleanupGuard {
     paths: Vec<std::path::PathBuf>,
     armed: bool,
 }
 
 impl RestoreCleanupGuard {
-    fn new(initial: std::path::PathBuf) -> Self {
-        Self {
-            paths: vec![initial],
-            armed: true,
-        }
-    }
-
     fn track(&mut self, path: std::path::PathBuf) {
+        self.armed = true;
         self.paths.push(path);
     }
 
     fn disarm(&mut self) {
         self.armed = false;
+    }
+}
+
+/// Atomically creates `dir` and registers it with `guard` ONLY if this invocation created it,
+/// so a failed retry into an existing output directory never deletes a previously verified restore kit.
+fn create_dir_tracked(dir: &Path, guard: &mut RestoreCleanupGuard) -> Result<(), RestoreError> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            guard.track(dir.to_path_buf());
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(err) => Err(RestoreError::Io(err)),
     }
 }
 
@@ -837,10 +841,10 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
     let required_bytes = estimate_required_extract_bytes(&[manifest]);
     check_available_space(extract_dir, required_bytes)?;
 
+    let mut cleanup_guard = RestoreCleanupGuard::default();
     let archive_tmp = extract_dir.join("_archives");
-    std::fs::create_dir_all(&archive_tmp)?;
+    create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
     restrict_dir_permissions(&archive_tmp);
-    let mut cleanup_guard = RestoreCleanupGuard::new(archive_tmp.clone());
 
     let root = normalize_rel_path(base_subdir)?;
     let safe_db = sanitize_identifier(&manifest.database_name);
@@ -868,9 +872,8 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
 
     // Isolated per-backup extraction dir prevents picking up a stale `globals.sql` from an earlier run (#54).
     let step_dir = extract_dir.join(format!("pg_{}", manifest.backup_id));
-    std::fs::create_dir_all(&step_dir)?;
+    create_dir_tracked(&step_dir, &mut cleanup_guard)?;
     restrict_dir_permissions(&step_dir);
-    cleanup_guard.track(step_dir.clone());
 
     let dump_file = step_dir.join(&manifest.original_file_name);
     if is_raw_unarchived_manifest(manifest) {

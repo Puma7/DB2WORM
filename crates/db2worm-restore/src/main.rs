@@ -1270,5 +1270,29 @@ mod tests {
             db2worm_restore::RestoreError::ChecksumMismatch(_)
         ));
         assert!(!pg_fail_out.join("_archives").exists());
+
+        // Pre-existing step directories from a prior successful prepare MUST NOT be deleted
+        // when a repeated run fails on the same output directory.
+        let retry_out = tmp.path().join("ms_raw_out");
+        let existing_step = std::path::Path::new(&staged[0].1);
+        assert!(existing_step.is_file());
+        let mut bad_size_m = ms_tl.manifests[0].clone();
+        bad_size_m.original_size_bytes = 999_999;
+        let _ = stage_and_decrypt_chain_with_options(
+            &backend,
+            "DB2WORM",
+            &[bad_size_m],
+            Some(&ms_tl.manifest_dirs),
+            &plan,
+            None,
+            None,
+            &retry_out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            existing_step.is_file(),
+            "failed retry must not delete pre-existing verified step directory"
+        );
     }
 }

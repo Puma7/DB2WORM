@@ -134,8 +134,13 @@ pub trait LiveRestoreVerifier: Send + Sync {
     ) -> Result<String, PipelineError>;
 }
 
-/// Cleans up leftover restore-test, standby, disaster-recovery, unreferenced crashed staging
-/// directories, and stale downloaded updates on daemon startup (#65, #114).
+/// Cleans up leftover transient restore-test, standby, and disaster-recovery directories under
+/// `<data_dir>/restore_tests` and `<data_dir>/staging/_{restore_test,standby,disaster}_*`, plus
+/// stale downloaded update artifacts under `<data_dir>/updates`, on daemon startup (#65, #114).
+///
+/// Regular backup staging directories (`staging/<op>_<db>_<id>`) are intentionally NEVER deleted
+/// here: if the daemon crashed after a native `BACKUP LOG` succeeded but before `pending_uploads`
+/// was written, that directory may hold the only remaining `.trn` segment.
 pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
     let mut removed = 0;
     let root = data_dir.join("restore_tests");
@@ -147,11 +152,6 @@ pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
             }
         }
     }
-    // Preserve staging directories still referenced by `pending_uploads/*.json` (e.g. unsent regular LOGs).
-    let pending_dirs: std::collections::HashSet<PathBuf> = list_pending_uploads(data_dir, None)
-        .into_iter()
-        .map(|rec| rec.staging_dir)
-        .collect();
     let staging = data_dir.join("staging");
     if let Ok(rd) = std::fs::read_dir(&staging) {
         for entry in rd.flatten() {
@@ -161,10 +161,7 @@ pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
             let is_transient_dir = name_str.starts_with("_restore_test_")
                 || name_str.starts_with("_standby_")
                 || name_str.starts_with("_disaster_");
-            if p.is_dir()
-                && (is_transient_dir || !pending_dirs.contains(&p))
-                && std::fs::remove_dir_all(&p).is_ok()
-            {
+            if p.is_dir() && is_transient_dir && std::fs::remove_dir_all(&p).is_ok() {
                 removed += 1;
             }
         }
