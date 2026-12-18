@@ -496,9 +496,10 @@ pub async fn stage_and_decrypt_chain_with_options(
 
         let hash_path = local_archive.clone();
         let expected_sha = manifest.archive_sha256.clone();
-        let hash_ok = tokio::task::spawn_blocking(move || verify_file_sha256(&hash_path, &expected_sha))
-            .await
-            .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
+        let hash_ok =
+            tokio::task::spawn_blocking(move || verify_file_sha256(&hash_path, &expected_sha))
+                .await
+                .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
         if !hash_ok {
             let _ = std::fs::remove_file(&local_archive);
             return Err(RestoreError::ChecksumMismatch(
@@ -854,9 +855,10 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
 
     let hash_path = local_archive.clone();
     let expected_sha = manifest.archive_sha256.clone();
-    let hash_ok = tokio::task::spawn_blocking(move || verify_file_sha256(&hash_path, &expected_sha))
-        .await
-        .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
+    let hash_ok =
+        tokio::task::spawn_blocking(move || verify_file_sha256(&hash_path, &expected_sha))
+            .await
+            .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
     if !hash_ok {
         let _ = std::fs::remove_file(&local_archive);
         return Err(RestoreError::ChecksumMismatch(

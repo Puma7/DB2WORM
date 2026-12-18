@@ -1106,7 +1106,10 @@ mod protocol_tests {
             }
         }
 
-        let parts = MockDirBackend.list_part_files("DB2WORM/db/LOG").await.unwrap();
+        let parts = MockDirBackend
+            .list_part_files("DB2WORM/db/LOG")
+            .await
+            .unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].name, "aborted.7z.part");
         assert!(!parts[0].is_dir);
@@ -1114,7 +1117,10 @@ mod protocol_tests {
         // Also test LocalStorageBackend::list_part_files override directly.
         let dir = tempdir().unwrap();
         let backend = LocalStorageBackend::new(dir.path()).unwrap();
-        backend.ensure_dir("DB2WORM/db/LOG/dir_trick.part").await.unwrap();
+        backend
+            .ensure_dir("DB2WORM/db/LOG/dir_trick.part")
+            .await
+            .unwrap();
         backend
             .write_bytes("DB2WORM/db/LOG/healthy.7z", b"ok")
             .await
