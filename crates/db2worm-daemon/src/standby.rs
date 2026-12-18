@@ -2777,14 +2777,6 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                     "Target database '{target_db}' already exists ({existing_state:?}). Choose a new target name (e.g. '{source_db}_Recovered') or explicitly confirm overwrite."
                 ));
             }
-            if existing_state != TargetDbState::NotFound
-                && let Err(err) = executor.disconnect_mssql_sessions(target_db).await
-            {
-                let _ = std::fs::remove_dir_all(&work_dir);
-                return fail(format!(
-                    "Failed disconnecting sessions on '{target_db}' before overwrite: {err}"
-                ));
-            }
 
             let files = match stage_and_decrypt_chain_with_options(
                 backend,
@@ -2819,7 +2811,7 @@ pub async fn execute_one_time_disaster_restore_with_executor(
             let first_server_path =
                 executor.translate_mssql_backup_path(Path::new(&files[0].1), &work_dir);
             let full_step = &plan.steps[0];
-            let logical_files = if !full_step.logical_files.is_empty() {
+            let mut all_logical_files = if !full_step.logical_files.is_empty() {
                 full_step.logical_files.clone()
             } else {
                 match executor.read_mssql_filelist(&first_server_path).await {
@@ -2830,11 +2822,64 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                     }
                 }
             };
+            // Discover any files added in subsequent DIFF/LOG steps BEFORE touching the target DB
+            // so newly introduced data files / FILESTREAM containers are also relocated via MOVE.
+            let mut known_logical: std::collections::HashSet<String> = all_logical_files
+                .iter()
+                .map(|lf| lf.logical_name.to_ascii_lowercase())
+                .collect();
+            let mut per_step_new_indices: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
+            for idx in 1..files.len() {
+                let step_meta = &plan.steps[idx];
+                let step_files = if !step_meta.logical_files.is_empty() {
+                    step_meta.logical_files.clone()
+                } else {
+                    let sp =
+                        executor.translate_mssql_backup_path(Path::new(&files[idx].1), &work_dir);
+                    executor.read_mssql_filelist(&sp).await.unwrap_or_default()
+                };
+                for lf in step_files {
+                    if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+                        let new_idx = all_logical_files.len();
+                        all_logical_files.push(lf);
+                        per_step_new_indices[idx].push(new_idx);
+                    }
+                }
+            }
             if let Err(err) =
-                validate_mssql_relocated_moves(target_db, &logical_files, &data_d, &log_d)
+                validate_mssql_relocated_moves(target_db, &all_logical_files, &data_d, &log_d)
             {
                 let _ = std::fs::remove_dir_all(&work_dir);
                 return fail(err);
+            }
+            let mut saw_primary_data = false;
+            let relocated_dests: Vec<String> = all_logical_files
+                .iter()
+                .enumerate()
+                .map(|(i, lf)| {
+                    build_relocate_dest_path(
+                        target_db,
+                        i,
+                        lf,
+                        &data_d,
+                        &log_d,
+                        &mut saw_primary_data,
+                    )
+                })
+                .collect();
+            let full_file_count = all_logical_files
+                .len()
+                .saturating_sub(per_step_new_indices.iter().map(Vec::len).sum::<usize>());
+
+            // Disconnect target sessions ONLY AFTER staging and validation succeed so clients
+            // cannot reconnect during a long download/decrypt window.
+            if existing_state != TargetDbState::NotFound
+                && let Err(err) = executor.disconnect_mssql_sessions(target_db).await
+            {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return fail(format!(
+                    "Failed disconnecting sessions on '{target_db}' before overwrite: {err}"
+                ));
             }
 
             // Per Microsoft RESTORE LOG specification, apply the same STOPAT cutoff (using the
@@ -2866,7 +2911,7 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                     is_first && req.allow_overwrite,
                     use_checksum,
                     if is_first {
-                        logical_files.as_slice()
+                        &all_logical_files[..full_file_count]
                     } else {
                         &[]
                     },
@@ -2879,12 +2924,59 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                         return fail(format!("Failed building RESTORE SQL: {err}"));
                     }
                 };
+                if !is_first && !per_step_new_indices[idx].is_empty() {
+                    let mut move_parts = Vec::with_capacity(per_step_new_indices[idx].len());
+                    for &file_idx in &per_step_new_indices[idx] {
+                        let lf = &all_logical_files[file_idx];
+                        let q_log = match quote_literal(&lf.logical_name) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let _ = std::fs::remove_dir_all(&work_dir);
+                                return fail(format!("Invalid logical file name: {err}"));
+                            }
+                        };
+                        let q_dest = match quote_literal(&relocated_dests[file_idx]) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let _ = std::fs::remove_dir_all(&work_dir);
+                                return fail(format!("Invalid relocated path: {err}"));
+                            }
+                        };
+                        move_parts.push(format!("MOVE {q_log} TO {q_dest}"));
+                    }
+                    let trimmed = sql.trim_end();
+                    let body = trimmed.strip_suffix(';').unwrap_or(trimmed);
+                    sql = format!("{body}, {};", move_parts.join(", "));
+                }
                 if *kind == BackupKind::Log
                     && let Some(stop_utc) = req.stop_at_utc
                 {
                     sql = attach_mssql_stopat_clause(&sql, stop_utc, stopat_tz_offset);
                 }
+                // For an ONLINE target overwrite, acquire SINGLE_USER atomically inside step 0's
+                // batch so reconnecting clients cannot grab the DB before RESTORE WITH REPLACE.
+                let atomic_single_user =
+                    is_first && req.allow_overwrite && existing_state == TargetDbState::Online;
+                if atomic_single_user
+                    && let (Ok(q_db), Ok(q_lit)) =
+                        (quote_ident(target_db), quote_literal(target_db))
+                {
+                    let inner = sql.trim_start_matches("USE [master];").trim_start();
+                    sql = format!(
+                        "USE [master]; IF DATABASEPROPERTYEX({q_lit}, 'Status') = 'ONLINE' ALTER DATABASE {q_db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; {inner}"
+                    );
+                }
                 if let Err(err) = executor.execute_mssql_sql(&sql).await {
+                    if atomic_single_user
+                        && let (Ok(q_db), Ok(q_lit)) =
+                            (quote_ident(target_db), quote_literal(target_db))
+                    {
+                        let _ = executor
+                            .execute_mssql_sql(&format!(
+                                "USE [master]; IF DATABASEPROPERTYEX({q_lit}, 'UserAccess') = 'SINGLE_USER' ALTER DATABASE {q_db} SET MULTI_USER;"
+                            ))
+                            .await;
+                    }
                     let _ = std::fs::remove_dir_all(&work_dir);
                     return fail(format!(
                         "RESTORE step {}/{} ({kind:?}) failed for '{target_db}': {err}",
@@ -5326,7 +5418,12 @@ mod tests {
                 backup_start_utc: Some(t_log2_start),
                 backup_finish_utc: Some(t_log2_finish),
                 server_utc_offset_minutes: Some(120),
-                logical_files: Vec::new(),
+                // Introduce a newly added secondary data file in LOG2 to prove mid-chain MOVE relocation!
+                logical_files: vec![MsSqlLogicalFile {
+                    logical_name: "eazy_Data2".to_string(),
+                    physical_name: r"C:\Old\eazy_2.ndf".to_string(),
+                    file_type: "D".to_string(),
+                }],
                 has_backup_checksums: Some(true),
             }),
         );
@@ -5432,6 +5529,29 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("staging") && s.contains("_disaster_")),
             "expected shared sql_server_staging_dir path under staging/_disaster_*, got: {:?}",
+            executor.executed_sql.lock().unwrap()
+        );
+        // Step 0 ONLINE overwrite MUST acquire SINGLE_USER atomically inside the RESTORE batch,
+        // and LOG2 MUST relocate its newly introduced `eazy_Data2` file via MOVE!
+        assert!(
+            executor
+                .executed_sql
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
+                    && s.contains("RESTORE DATABASE [erp_ow]")),
+            "expected atomic SINGLE_USER + RESTORE DATABASE on ONLINE overwrite: {:?}",
+            executor.executed_sql.lock().unwrap()
+        );
+        assert!(
+            executor
+                .executed_sql
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("RESTORE LOG") && s.contains("MOVE N'eazy_Data2' TO")),
+            "expected MOVE clause for file introduced in LOG2: {:?}",
             executor.executed_sql.lock().unwrap()
         );
 

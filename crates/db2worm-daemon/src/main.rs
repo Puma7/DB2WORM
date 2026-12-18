@@ -4205,6 +4205,11 @@ mod tests {
         let mssql_script = plan_res["restore_script"].as_str().unwrap_or("");
         assert!(mssql_script.contains("RESTORE DATABASE [SalesDb_Recovered]"));
         assert!(
+            mssql_script.contains(r"C:\RestoreKit\step_000_")
+                && mssql_script.contains(r"C:\RestoreKit\step_001_"),
+            "expected unique per-step RestoreKit folders matching db2worm-restore:\n{mssql_script}"
+        );
+        assert!(
             !mssql_script.contains("CHECKSUM"),
             "mixed-checksum chain (FULL=true, LOG=false) must omit CHECKSUM in exported script:\n{mssql_script}"
         );

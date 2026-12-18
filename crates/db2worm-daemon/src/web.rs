@@ -10292,7 +10292,8 @@ async fn wizard_disaster_plan_handler(
         match select_latest_postgres_manifest(&manifests, target_utc) {
             Ok(m) => {
                 let safe_db = sanitize_identifier(&m.database_name);
-                let globals = format!("{safe_db}_globals.sql");
+                let dump_rel = format!("./restore-kit/pg_{}/{}", m.backup_id, m.original_file_name);
+                let globals = format!("./restore-kit/pg_{}/{safe_db}_globals.sql", m.backup_id);
                 let has_globals = matches!(
                     m.pg_globals_status,
                     Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords)
@@ -10301,7 +10302,7 @@ async fn wizard_disaster_plan_handler(
                     &target_db,
                     allow_overwrite,
                     renamed_safe_target,
-                    &m.original_file_name,
+                    &dump_rel,
                     has_globals.then_some(globals.as_str()),
                 ) {
                     Ok(s) => s,
@@ -10365,7 +10366,7 @@ async fn wizard_disaster_plan_handler(
                 let mut steps = Vec::with_capacity(plan.steps.len());
                 let mut script_steps = Vec::with_capacity(plan.steps.len());
                 let mut total_bytes = 0u64;
-                for h in &plan.steps {
+                for (idx, h) in plan.steps.iter().enumerate() {
                     let matched = manifests.iter().find(|m| {
                         m.mssql_lsn
                             .as_ref()
@@ -10379,6 +10380,9 @@ async fn wizard_disaster_plan_handler(
                     let native_name = matched
                         .map(|m| m.original_file_name.clone())
                         .unwrap_or_else(|| format!("{}.bak", h.backup_set_guid));
+                    let step_id = matched
+                        .map(|m| m.backup_id.to_string())
+                        .unwrap_or_else(|| h.backup_set_guid.clone());
                     steps.push(WizardDisasterPlanStep {
                         kind: h.backup_kind.as_str().to_string(),
                         finished_utc: h
@@ -10388,7 +10392,12 @@ async fn wizard_disaster_plan_handler(
                         archive_file_name: arch,
                         archive_size_bytes: size,
                     });
-                    script_steps.push((h.backup_kind, format!(r"C:\RestoreKit\{native_name}")));
+                    // Match `stage_and_decrypt_chain_with_options`'s per-step folder layout so
+                    // repeated `<db>_LOG.trn` native filenames never overwrite each other (#6).
+                    script_steps.push((
+                        h.backup_kind,
+                        format!(r"C:\RestoreKit\step_{idx:03}_{step_id}\{native_name}"),
+                    ));
                 }
                 let first = &plan.steps[0];
                 let stopat_tz_offset = plan
