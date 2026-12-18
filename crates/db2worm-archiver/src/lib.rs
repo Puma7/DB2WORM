@@ -1783,7 +1783,12 @@ Attributes = D
         assert!(validate_extra_7z_switch("-m0=lzma2/evil").is_err());
         assert!(parse_slt_members_strict("----------\nBad!Key = 1\n").is_err());
         assert!(parse_slt_members_strict("----------\nPath = a.bak\nSize = abc\n").is_err());
-        assert!(parse_slt_members_strict("Path = a.bak\nSize = 1\n").is_err());
+        assert!(
+            parse_slt_members_strict("Path = a.bak\nSize = 1\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_slt_members_strict("----------\nPath = a.bak\nSize = \n").is_err());
         let dir_symlink = parse_slt_members_strict(
             "----------\nPath = d\nFolder = +\n\nPath = s\nSymbolic Link = /etc/passwd\n",
         )
