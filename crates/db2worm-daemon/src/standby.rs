@@ -1246,6 +1246,50 @@ impl Drop for StandbyWorkGuard {
     }
 }
 
+/// Validates MS SQL disaster-recovery relocation paths: always ensures non-empty directories,
+/// non-empty file metadata, and unique relocated destination paths, and enforces source-physical-path
+/// collision rejection only when `check_source_path_collision` is true (e.g. side-by-side restore
+/// on an instance where the live source DB is present).
+fn validate_mssql_disaster_relocated_moves(
+    target_db: &str,
+    logical_files: &[MsSqlLogicalFile],
+    data_dir: &str,
+    log_dir: &str,
+    check_source_path_collision: bool,
+) -> Result<(), String> {
+    if data_dir.trim().is_empty() || log_dir.trim().is_empty() {
+        return Err(
+            "Target SQL Server relocation directories are empty — configure relocate_data_dir or InstanceDefaultDataPath before running restore (#114)"
+                .to_string(),
+        );
+    }
+    if logical_files.is_empty() {
+        return Err(
+            "RESTORE FILELISTONLY returned 0 logical files; refusing restore without WITH MOVE (#114)"
+                .to_string(),
+        );
+    }
+    let mut saw_primary_data = false;
+    let mut seen_dests = std::collections::HashSet::new();
+    for (idx, lf) in logical_files.iter().enumerate() {
+        let dest =
+            build_relocate_dest_path(target_db, idx, lf, data_dir, log_dir, &mut saw_primary_data);
+        if !seen_dests.insert(dest.trim().to_ascii_lowercase()) {
+            return Err(format!(
+                "Refusing restore for '{target_db}': duplicate relocated destination path '{dest}'"
+            ));
+        }
+        if check_source_path_collision && dest.trim().eq_ignore_ascii_case(lf.physical_name.trim())
+        {
+            return Err(format!(
+                "Refusing side-by-side restore for '{target_db}': relocated file '{dest}' collides with live source physical path '{}'",
+                lf.physical_name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates that MS SQL relocation directories and `RESTORE FILELISTONLY` metadata are non-empty
 /// and that NO relocated destination file path collides with a source production physical path (#114).
 pub(crate) fn validate_mssql_relocated_moves(
@@ -2859,9 +2903,31 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                     }
                 }
             }
-            if let Err(err) =
-                validate_mssql_relocated_moves(target_db, &all_logical_files, &data_d, &log_d)
-            {
+            // Only reject equality with the historical source physical path when `source_db` is
+            // ALSO present on this target SQL Server instance as a different DB (side-by-side
+            // restore). On a clean replacement server (where `source_db` is NotFound), matching
+            // the lost server's directory layout is valid and expected.
+            let check_source_collision = if target_db.eq_ignore_ascii_case(source_db) {
+                false
+            } else {
+                match executor.query_mssql_db_state(source_db).await {
+                    Ok(TargetDbState::NotFound) => false,
+                    Ok(_) => true,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(format!(
+                            "Failed checking whether source DB '{source_db}' exists on target server: {err}"
+                        ));
+                    }
+                }
+            };
+            if let Err(err) = validate_mssql_disaster_relocated_moves(
+                target_db,
+                &all_logical_files,
+                &data_d,
+                &log_d,
+                check_source_collision,
+            ) {
                 let _ = std::fs::remove_dir_all(&work_dir);
                 return fail(err);
             }
@@ -5847,6 +5913,62 @@ mod tests {
         assert_eq!(
             srv2_explicit.covered_until_utc.as_deref(),
             Some(s2_time.to_rfc3339().as_str())
+        );
+
+        // 4) Clean replacement SQL Server with identical historical directory layout (`D:\SQLDefault\Data\clean_repl_0.mdf`)
+        // MUST succeed when `clean_repl` does not exist on the replacement server!
+        write_raw_manifest(
+            "clean_repl",
+            "FULL",
+            "clean_repl_full.bak",
+            b"RAW-CLEAN-REPL-FULL",
+            DatabaseEngine::MsSql,
+            BackupKind::Full,
+            t0,
+            Some(MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "150".to_string(),
+                database_backup_lsn: "0".to_string(),
+                backup_set_guid: "clean-repl-guid".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-clean".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(t0 - chrono::Duration::minutes(5)),
+                backup_finish_utc: Some(t0),
+                server_utc_offset_minutes: Some(0),
+                logical_files: vec![MsSqlLogicalFile {
+                    logical_name: "clean_repl".to_string(),
+                    physical_name: r"D:\SQLDefault\Data\clean_repl_0.mdf".to_string(),
+                    file_type: "D".to_string(),
+                }],
+                has_backup_checksums: Some(true),
+            }),
+        );
+        let clean_repl_res = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "clean_repl".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "clean_repl".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: true,
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert!(
+            clean_repl_res.passed,
+            "clean replacement server matching historical source path must succeed: {}",
+            clean_repl_res.summary
         );
     }
 }

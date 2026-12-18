@@ -4362,7 +4362,8 @@ mod tests {
         let alt_dump = alt_pg_dir.join("ShopPg_ALT_FULL.dump");
         std::fs::write(&alt_dump, b"PGDMP-ALT-OLD").unwrap();
         let (alt_sha, alt_len) = db2worm_core::sha256_file(&alt_dump).unwrap();
-        let alt_time = full_finish - chrono::Duration::days(1);
+        let alt_time =
+            full_finish - chrono::Duration::days(1) + chrono::Duration::milliseconds(500);
         let alt_manifest = db2worm_core::BackupManifest {
             schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
             backup_id: db2worm_core::BackupId::new(),
@@ -4392,6 +4393,29 @@ mod tests {
             serde_json::to_string_pretty(&alt_manifest).unwrap(),
         )
         .unwrap();
+        // Also seed a non-ASCII UTF-8 subdir (`äö`) with a distinct backup_id so both rows coexist
+        // in SQLite and prove subdir prefix comparison never panics on multi-byte UTF-8 boundaries!
+        let mut utf8_manifest = alt_manifest.clone();
+        utf8_manifest.backup_id = db2worm_core::BackupId::new();
+        let utf8_dir = worm_dir.join("äö").join("ShopPg").join("FULL");
+        std::fs::create_dir_all(&utf8_dir).unwrap();
+        std::fs::write(utf8_dir.join("ShopPg_ALT_FULL.dump"), b"PGDMP-ALT-OLD").unwrap();
+        std::fs::write(
+            utf8_dir.join("ShopPg_ALT_FULL.dump.manifest.json"),
+            serde_json::to_string_pretty(&utf8_manifest).unwrap(),
+        )
+        .unwrap();
+        let recon_utf8: serde_json::Value = client
+            .post(format!("{base}/api/wizard/reconstruct"))
+            .json(&serde_json::json!({ "csrf_token": csrf, "subdir": "äö" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recon_utf8["ok"], true);
+
         let recon_alt: serde_json::Value = client
             .post(format!("{base}/api/wizard/reconstruct"))
             .json(&serde_json::json!({ "csrf_token": csrf, "subdir": "ALT_WORM" }))
@@ -4409,6 +4433,7 @@ mod tests {
                 "csrf_token": csrf,
                 "database": "ShopPg",
                 "source_worm_subdir": "ALT_WORM",
+                "stop_at_utc": "2026-03-28T00:30:00.500Z",
                 "target_database": "ShopPg_Recovered",
                 "allow_overwrite": false
             }))
@@ -4419,12 +4444,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(alt_plan["ok"], true, "ALT_WORM plan failed: {alt_plan}");
-        assert_eq!(alt_plan["covered_until_utc"], "2026-03-28T00:30:00Z");
+        assert_eq!(alt_plan["covered_until_utc"], "2026-03-28T00:30:00.500Z");
         assert!(
             alt_plan["cli_command"]
                 .as_str()
                 .unwrap_or("")
                 .contains("--subdir \"ALT_WORM\"")
+        );
+        assert!(
+            alt_plan["cli_command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--stop-at \"2026-03-28T00:30:00.500Z\""),
+            "fractional seconds must be preserved in --stop-at: {}",
+            alt_plan["cli_command"]
         );
 
         let pg_srv2_only: serde_json::Value = client

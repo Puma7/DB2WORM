@@ -8582,19 +8582,24 @@ fn manifest_recoverable_boundary_utc(m: &db2worm_core::BackupManifest) -> DateTi
 }
 
 fn rel_path_within_subdir(rel_path: &str, clean_subdir: &str) -> bool {
-    let norm = rel_path
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string();
-    let clean = clean_subdir.trim_matches('/');
-    if clean.is_empty() {
+    let norm = rel_path.replace('\\', "/");
+    let rel_parts: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let clean_norm = clean_subdir.replace('\\', "/");
+    let sub_parts: Vec<&str> = clean_norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if sub_parts.is_empty() {
         return true;
     }
-    norm.eq_ignore_ascii_case(clean)
-        || (norm.len() > clean.len()
-            && norm[..clean.len()].eq_ignore_ascii_case(clean)
-            && norm.as_bytes()[clean.len()] == b'/')
+    rel_parts.len() >= sub_parts.len()
+        && rel_parts
+            .iter()
+            .zip(sub_parts.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 fn collect_wizard_catalog_dbs(
@@ -10355,7 +10360,7 @@ async fn wizard_disaster_plan_handler(
         .map(|ts| {
             format!(
                 " --stop-at \"{}\"",
-                ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
             )
         })
         .unwrap_or_default();
@@ -10419,7 +10424,7 @@ async fn wizard_disaster_plan_handler(
                     engine: "postgresql".to_string(),
                     covered_until_utc: m
                         .created_at_utc
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
                     steps,
                     total_archive_bytes: m.archive_size_bytes,
                     limitation: None,
