@@ -93,13 +93,13 @@
 
     <!-- Restrict C:\ProgramData\DB2WORM exclusively to SYSTEM (SY) and Built-in Administrators (BA) on fresh installs only,
          preserving any custom service-account ACLs granted by the administrator across upgrades (#46, #100). -->
-    <Component Id="DataDirComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01005" Condition="NOT WIX_UPGRADE_DETECTED">
+    <Component Id="DataDirComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01005" Condition="NOT WIX_UPGRADE_DETECTED" Permanent="yes">
       <CreateFolder>
         <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
       </CreateFolder>
     </Component>
 
-    <Component Id="StateDirComponent" Directory="STATEDIR" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01006" Condition="NOT WIX_UPGRADE_DETECTED">
+    <Component Id="StateDirComponent" Directory="STATEDIR" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01006" Condition="NOT WIX_UPGRADE_DETECTED" Permanent="yes">
       <CreateFolder>
         <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
       </CreateFolder>
@@ -125,7 +125,7 @@
           Arguments='"[DATAFOLDER]db2worm-service.log"' />
       <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
       <RegistryValue
-          Root="HKCU"
+          Root="HKLM"
           Key="Software\DB2WORM"
           Name="StartMenuShortcuts"
           Type="integer"
