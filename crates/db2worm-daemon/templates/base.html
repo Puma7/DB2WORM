@@ -47,6 +47,7 @@
       </div>
       <nav aria-label="Primary">
         <a href="/?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/" %}active{% endif %}">{{ nav_overview }}</a>
+        <a href="/setup?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/setup" %}active{% endif %}">{% if is_de %}Assistenten{% else %}Setup Wizards{% endif %}</a>
         <a href="/backup-jobs?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/backup-jobs" %}active{% endif %}">{{ nav_jobs }}</a>
         <a href="/restore?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/restore" %}active{% endif %}">{{ nav_restore }}</a>
         <a href="/history?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/history" %}active{% endif %}">{{ nav_history }}</a>

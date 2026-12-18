@@ -36,17 +36,19 @@ pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{
     ActionRunSummary, JobExecutionOptions, execute_named_backup_job,
     execute_named_backup_job_with_op_id, execute_named_backup_job_with_options,
-    execute_scheduled_action, execute_scheduled_action_with_job_options,
-    execute_scheduled_action_with_options, execute_standby_mirror_task, load_observed_worm_level,
-    promote_standby_mirror_task, save_observed_worm_level,
+    execute_one_time_disaster_restore, execute_scheduled_action,
+    execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
+    execute_standby_mirror_task, load_observed_worm_level, promote_standby_mirror_task,
+    save_observed_worm_level,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
     CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig, JobNotificationConfig,
     JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode, RestoreMirrorTaskConfig,
-    ServerIdentityConfig, SqlServerCompressionMode, due_job_actions_at, due_job_actions_in_range,
-    next_job_action_after, parse_and_validate_7z_switches, render_backup_filename, slugify_id,
-    validate_db_password_env_name, validate_multi_server_config,
+    ServerIdentityConfig, ServerRole, SqlServerCompressionMode, due_job_actions_at,
+    due_job_actions_in_range, next_job_action_after, parse_and_validate_7z_switches,
+    render_backup_filename, slugify_id, validate_db_password_env_name,
+    validate_multi_server_config,
 };
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
@@ -75,11 +77,12 @@ pub use service::{
     rotate_service_log_if_needed, service_log_path_for_config,
 };
 pub use standby::{
-    HostHealthSnapshot, SCRIPTS_DIR_ENV, STANDBY_STATE_FILE, StandbyDbRunResult, StandbyDbState,
-    StandbyPromoteSummary, StandbyRestorePlan, StandbyStateStore, StandbySyncDecision,
-    StandbyTargetExecutor, StandbyTaskRunSummary, build_safe_verification_db_name,
-    build_standby_restore_plan, build_standby_undo_path, collect_host_health_snapshot,
-    configured_scripts_dir, execute_standby_task_with_executor,
+    DisasterRestoreOutcome, DisasterRestoreRequest, HostHealthSnapshot, SCRIPTS_DIR_ENV,
+    STANDBY_STATE_FILE, StandbyDbRunResult, StandbyDbState, StandbyPromoteSummary,
+    StandbyRestorePlan, StandbyStateStore, StandbySyncDecision, StandbyTargetExecutor,
+    StandbyTaskRunSummary, build_safe_verification_db_name, build_standby_restore_plan,
+    build_standby_undo_path, collect_host_health_snapshot, configured_scripts_dir,
+    execute_one_time_disaster_restore_with_executor, execute_standby_task_with_executor,
     execute_standby_task_with_executor_opt, is_sensitive_env_key, plan_incremental_standby_sync,
     promote_standby_task_with_executor, resolve_script_invocation, run_custom_os_script,
     run_custom_os_script_in_dir, should_run_checkdb, standby_task_is_due,
@@ -509,6 +512,88 @@ impl JobCoordinator {
         op_id
     }
 
+    /// Spawns a daemon-owned one-time Disaster Recovery restore (Wizard 3) serialized on
+    /// `execution_lock`, tracked in `/jobs/{id}` & `/health`, and drained cleanly on shutdown.
+    pub fn spawn_disaster_restore(
+        &self,
+        state: Arc<AppState>,
+        target_connection_id: String,
+        req: DisasterRestoreRequest,
+        smb_password_override: Option<db2worm_core::SecretString>,
+        archive_password_override: Option<db2worm_core::SecretString>,
+    ) -> OperationId {
+        let dedup_key = format!(
+            "disaster:{}:{}",
+            target_connection_id.trim().to_ascii_lowercase(),
+            req.target_database.trim().to_ascii_lowercase()
+        );
+        let op_id = match self.reserve_dedup_key(&dedup_key) {
+            Ok(id) => id,
+            Err(existing) => return existing,
+        };
+        self.record_job_entry(
+            op_id,
+            BackgroundJobStatus {
+                operation_id: op_id,
+                action: ScheduledAction::RestoreTest,
+                state: "queued".to_string(),
+                started_at_utc: Utc::now(),
+                finished_at_utc: None,
+                summary: None,
+            },
+        );
+        let mut run_guard = self.make_run_guard(op_id, dedup_key.clone(), None);
+        let exec_lock = Arc::clone(&self.execution_lock);
+        tokio::spawn(async move {
+            let _guard = exec_lock.lock().await;
+            state.coordinator.mark_running(op_id, &dedup_key);
+            let cfg_snap = state.config_snapshot();
+            let outcome = execute_one_time_disaster_restore(
+                &cfg_snap,
+                &state.catalog,
+                &target_connection_id,
+                &req,
+                smb_password_override.as_ref(),
+                archive_password_override.as_ref(),
+                op_id,
+            )
+            .await;
+            let summary = ActionRunSummary {
+                operation_id: outcome.operation_id,
+                action: ScheduledAction::RestoreTest,
+                succeeded_dbs: if outcome.passed {
+                    vec![format!(
+                        "{} -> {} (RTO {}s, {} file(s))",
+                        outcome.source_database,
+                        outcome.target_database,
+                        outcome.duration_secs,
+                        outcome.files_restored
+                    )]
+                } else {
+                    Vec::new()
+                },
+                failed_dbs: if outcome.passed {
+                    Vec::new()
+                } else {
+                    vec![(
+                        outcome.target_database.clone(),
+                        outcome.error.unwrap_or_else(|| outcome.summary.clone()),
+                    )]
+                },
+                alert_decision: if outcome.passed {
+                    "disaster_restore_ok".to_string()
+                } else {
+                    "disaster_restore_failed".to_string()
+                },
+                dead_man_pinged: false,
+                preflight_warnings: vec![outcome.summary],
+            };
+            state.coordinator.finish_job_entry(op_id, summary);
+            run_guard.mark_completed();
+        });
+        op_id
+    }
+
     /// Spawns a daemon-owned Warm-Standby incremental sync & isolated `DBCC CHECKDB` task
     /// serialized on `execution_lock`, tracked in `/jobs/{id}` & `/health`, and drained on shutdown.
     pub fn spawn_standby_task(
@@ -742,37 +827,45 @@ pub async fn run_daemon_server_with_ready(
                     }
                     let cfg_snap = sched_state.config_snapshot();
 
-                    // Evaluate every enabled named backup job (`[[jobs]]`, #88).
-                    for job in cfg_snap.jobs.iter().filter(|j| j.enabled) {
-                        let job_actions = match last_evaluated {
-                            Some(prev) => due_job_actions_in_range(&job.schedule, cfg_snap.mode, prev, now),
-                            None => due_job_actions_at(&job.schedule, cfg_snap.mode, now),
-                        };
-                        for action in job_actions {
-                            info!(job_id = %job.id, job_name = %job.name, ?action, "Dispatching scheduled named backup job via JobCoordinator");
-                            let _ = sched_state.coordinator.spawn_named_job(
-                                Arc::clone(&sched_state),
-                                job.id.clone(),
-                                action,
-                            );
+                    // Dedicated Hotspare Server B pauses all backup-source schedules (`[[jobs]]` &
+                    // legacy `schedule`) and runs exclusively Warm-Standby sync + nightly CHECKDB.
+                    if cfg_snap.server.role != ServerRole::Hotspare {
+                        // Evaluate every enabled named backup job (`[[jobs]]`, #88).
+                        for job in cfg_snap.jobs.iter().filter(|j| j.enabled) {
+                            let job_actions = match last_evaluated {
+                                Some(prev) => {
+                                    due_job_actions_in_range(&job.schedule, cfg_snap.mode, prev, now)
+                                }
+                                None => due_job_actions_at(&job.schedule, cfg_snap.mode, now),
+                            };
+                            for action in job_actions {
+                                info!(job_id = %job.id, job_name = %job.name, ?action, "Dispatching scheduled named backup job via JobCoordinator");
+                                let _ = sched_state.coordinator.spawn_named_job(
+                                    Arc::clone(&sched_state),
+                                    job.id.clone(),
+                                    action,
+                                );
+                            }
                         }
-                    }
 
-                    // Evaluate legacy top-level `schedule` only when legacy `[[databases]]` exist OR
-                    // neither `[[jobs]]` nor `[[restore_tasks]]` exist (dedicated standby Server B
-                    // must NOT spam E_NO_DATABASES, #88, #124).
-                    let run_legacy = !cfg_snap.databases.is_empty()
-                        || (cfg_snap.jobs.is_empty() && cfg_snap.restore_tasks.is_empty());
-                    if run_legacy {
-                        let actions = match last_evaluated {
-                            Some(prev) => due_actions_in_range(&cfg_snap.schedule, cfg_snap.mode, prev, now),
-                            None => due_actions_at(&cfg_snap.schedule, cfg_snap.mode, now),
-                        };
-                        for action in actions {
-                            info!(?action, "Dispatching scheduled legacy backup action via JobCoordinator");
-                            let _ = sched_state
-                                .coordinator
-                                .spawn_action(Arc::clone(&sched_state), action);
+                        // Evaluate legacy top-level `schedule` only when legacy `[[databases]]` exist OR
+                        // neither `[[jobs]]` nor `[[restore_tasks]]` exist (dedicated standby Server B
+                        // must NOT spam E_NO_DATABASES, #88, #124).
+                        let run_legacy = !cfg_snap.databases.is_empty()
+                            || (cfg_snap.jobs.is_empty() && cfg_snap.restore_tasks.is_empty());
+                        if run_legacy {
+                            let actions = match last_evaluated {
+                                Some(prev) => {
+                                    due_actions_in_range(&cfg_snap.schedule, cfg_snap.mode, prev, now)
+                                }
+                                None => due_actions_at(&cfg_snap.schedule, cfg_snap.mode, now),
+                            };
+                            for action in actions {
+                                info!(?action, "Dispatching scheduled legacy backup action via JobCoordinator");
+                                let _ = sched_state
+                                    .coordinator
+                                    .spawn_action(Arc::clone(&sched_state), action);
+                            }
                         }
                     }
 

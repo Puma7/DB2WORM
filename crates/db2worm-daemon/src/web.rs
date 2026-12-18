@@ -25,8 +25,9 @@ use db2worm_notify::{
     SmtpTlsMode, TelegramConfig, redact_url_for_log, validate_telegram_chat_id,
 };
 use db2worm_restore::{
-    MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
-    generate_mssql_restore_script_with_options, generate_postgres_restore_script,
+    MsSqlRestoreScriptOptions, build_mssql_best_reachable_from_manifests,
+    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
+    generate_postgres_restore_script, generate_postgres_restore_script_with_options,
     reconstruct_all_timelines, reconstruct_all_timelines_with_diagnostics,
     select_latest_postgres_manifest,
 };
@@ -38,6 +39,7 @@ use crate::config::{
     DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel,
     extract_tailscale_ip_from_storage,
 };
+use crate::doctor::{DoctorCheck, run_doctor};
 use crate::executor::{
     ActionRunSummary, JobExecutionOptions, execute_named_backup_job_with_options,
     execute_scheduled_action_with_job_options, promote_standby_mirror_task,
@@ -46,7 +48,7 @@ use crate::executor::{
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
     CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig, JobNotificationConfig,
-    JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode, RestoreMirrorTaskConfig,
+    JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode, RestoreMirrorTaskConfig, ServerRole,
     SqlServerCompressionMode, next_job_action_after, parse_and_validate_7z_switches, slugify_id,
     validate_db_password_env_name,
 };
@@ -59,9 +61,9 @@ use crate::secrets::{
 };
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 use crate::standby::{
-    HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan, StandbyStateStore,
-    build_standby_restore_plan, collect_host_health_snapshot, configured_scripts_dir,
-    validate_script_path_in_root,
+    DisasterRestoreRequest, HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan,
+    StandbyStateStore, build_standby_restore_plan, collect_host_health_snapshot,
+    configured_scripts_dir, validate_script_path_in_root,
 };
 use crate::updater::{apply_verified_update, check_for_updates, detect_platform_install_mode};
 
@@ -1298,6 +1300,14 @@ struct DashboardTemplate {
     host: HostHealthSnapshot,
     connections: Vec<DbmsConnectionView>,
     jobs: Vec<BackupJobSummaryView>,
+    server_role: String,
+    is_hotspare: bool,
+    is_first_run: bool,
+    hotspare_task_count: usize,
+    hotspare_synced_count: usize,
+    hotspare_last_sync: String,
+    hotspare_last_checkdb: String,
+    hotspare_checkdb_state: String,
     csrf_token: String,
 }
 
@@ -1496,6 +1506,7 @@ struct SettingsTemplate {
     storage_secret_ready: bool,
     next_runs_summary: String,
     cfg_server_name: String,
+    cfg_server_role: String,
     cfg_timezone: String,
     cfg_timezone_is_preset: bool,
     backup_now_tier_label: String,
@@ -1550,6 +1561,25 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/login", get(login_page_handler).post(login_submit_handler))
         .route("/logout", post(logout_handler))
         .route("/", get(dashboard_handler))
+        .route("/setup", get(setup_wizards_handler))
+        .route("/api/wizard/doctor", post(wizard_doctor_handler))
+        .route("/api/wizard/reconstruct", post(wizard_reconstruct_handler))
+        .route(
+            "/api/wizard/backup/apply",
+            post(wizard_apply_backup_handler),
+        )
+        .route(
+            "/api/wizard/hotspare/apply",
+            post(wizard_apply_hotspare_handler),
+        )
+        .route(
+            "/api/wizard/disaster/plan",
+            post(wizard_disaster_plan_handler),
+        )
+        .route(
+            "/api/wizard/disaster/execute",
+            post(wizard_disaster_execute_handler),
+        )
         .route("/backup-jobs", get(backup_jobs_handler))
         .route("/backup-jobs/save", post(save_backup_job_handler))
         .route("/backup-jobs/delete", post(delete_backup_job_handler))
@@ -1834,12 +1864,53 @@ async fn dashboard_handler(
         .collect();
 
     let nas_assessment = cfg.storage.vendor_profile.assess(locale);
-    let zero_db_warning = if !cfg.databases.iter().any(|d| d.enabled)
-        && !cfg.jobs.iter().any(|j| j.enabled)
-    {
+    let is_hotspare = cfg.server.role == ServerRole::Hotspare;
+    let is_first_run =
+        cfg.databases.is_empty() && cfg.jobs.is_empty() && cfg.restore_tasks.is_empty();
+    let enabled_restore_tasks = cfg.restore_tasks.iter().filter(|t| t.enabled).count();
+    let sb_state = StandbyStateStore::load(&cfg.data_dir);
+    let hotspare_synced_count = sb_state
+        .entries
+        .values()
+        .filter(|e| e.last_sync_utc.is_some() && e.last_error.is_none())
+        .count();
+    let hotspare_last_sync = fmt_opt_time(
+        sb_state
+            .entries
+            .values()
+            .filter_map(|e| e.last_sync_utc)
+            .max(),
+    );
+    let latest_checkdb_entry = sb_state
+        .entries
+        .values()
+        .filter(|e| e.last_checkdb_utc.is_some())
+        .max_by_key(|e| e.last_checkdb_utc);
+    let (hotspare_last_checkdb, hotspare_checkdb_state) = match latest_checkdb_entry {
+        Some(e) if e.last_checkdb_passed == Some(true) => (
+            format!("OK ({})", fmt_opt_time(e.last_checkdb_utc)),
+            "ok".to_string(),
+        ),
+        Some(e) if e.last_checkdb_passed == Some(false) => (
+            format!("FAILED ({})", fmt_opt_time(e.last_checkdb_utc)),
+            "failed".to_string(),
+        ),
+        _ => ("—".to_string(), "unknown".to_string()),
+    };
+
+    let zero_db_warning = if is_hotspare {
+        if enabled_restore_tasks == 0 {
+            match locale {
+                Locale::En => "Hotspare Server role active, but 0 enabled Warm-Standby tasks are configured yet. Launch the Hotspare Wizard under Setup Wizards.".to_string(),
+                Locale::De => "Hotspare-Server-Rolle aktiv, aber noch kein aktiver Warm-Standby-Task konfiguriert. Starte den Hotspare-Assistenten unter Assistenten.".to_string(),
+            }
+        } else {
+            String::new()
+        }
+    } else if !cfg.databases.iter().any(|d| d.enabled) && !cfg.jobs.iter().any(|j| j.enabled) {
         match locale {
-            Locale::En => "WARNING: Zero enabled databases configured (and no enabled backup jobs) — no scheduled backups are running. Add a target under Settings or Backup Jobs.".to_string(),
-            Locale::De => "WARNUNG: Keine aktivierten Datenbanken konfiguriert (und keine aktiven Backup-Jobs) — es laufen keine geplanten Backups. Ziel unter Einstellungen oder Backup-Jobs hinzufügen.".to_string(),
+            Locale::En => "WARNING: Zero enabled databases configured (and no enabled backup jobs) — no scheduled backups are running. Add a target under Setup Wizards, Settings, or Backup Jobs.".to_string(),
+            Locale::De => "WARNUNG: Keine aktivierten Datenbanken konfiguriert (und keine aktiven Backup-Jobs) — es laufen keine geplanten Backups. Starte den Backup-Assistenten oder füge ein Ziel unter Einstellungen / Backup-Jobs hinzu.".to_string(),
         }
     } else {
         String::new()
@@ -1932,6 +2003,14 @@ async fn dashboard_handler(
         host,
         connections: build_connection_views(&cfg),
         jobs: build_job_summary_views(&cfg, locale),
+        server_role: cfg.server.role.as_str().to_string(),
+        is_hotspare,
+        is_first_run,
+        hotspare_task_count: enabled_restore_tasks,
+        hotspare_synced_count,
+        hotspare_last_sync,
+        hotspare_last_checkdb,
+        hotspare_checkdb_state,
         csrf_token: state.csrf_token.clone(),
     };
 
@@ -6161,6 +6240,7 @@ fn render_settings_page(
         storage_secret_ready,
         next_runs_summary,
         cfg_server_name: cfg.server.server_name.clone(),
+        cfg_server_role: cfg.server.role.as_str().to_string(),
         cfg_timezone: cfg.server.timezone.clone(),
         cfg_timezone_is_preset,
         backup_now_tier_label,
@@ -7408,6 +7488,9 @@ async fn save_server_and_smtp_handler(
     if let Some(name) = get_s("server_name") {
         candidate.server.server_name = name;
     }
+    if let Some(role_raw) = get_s("server_role") {
+        candidate.server.role = ServerRole::parse_or_default(&role_raw);
+    }
     if let Some(tz) = get_s("timezone") {
         candidate.server.timezone = tz;
     }
@@ -8402,4 +8485,2268 @@ async fn preview_restore_task_handler(
         })
         .into_response(),
     }
+}
+
+// ============================================================================
+// Guided 3-Wizard Setup Hub (/setup & /api/wizard/...)
+// ============================================================================
+
+fn clean_opt(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WizardRecoveryPoint {
+    timestamp_rfc3339: String,
+    short_label: String,
+    kind: String,
+    size_bytes: u64,
+    is_copy_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WizardCatalogDb {
+    name: String,
+    engine: String,
+    source_id: String,
+    backup_count: usize,
+    latest_utc: String,
+    points: Vec<WizardRecoveryPoint>,
+}
+
+#[derive(Template)]
+#[template(path = "setup.html")]
+struct SetupTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    csrf_token: String,
+    detected_os: String,
+    seven_zip_ok: bool,
+    seven_zip_status: String,
+    cfg_server_name: String,
+    cfg_server_role: String,
+    cfg_timezone: String,
+    cfg_timezone_is_preset: bool,
+    cfg_mode: String,
+    active_storage_type: String,
+    cfg_network_profile: String,
+    cfg_tailscale_target_ip: String,
+    cfg_vendor_profile: String,
+    cfg_smb_unc: String,
+    cfg_smb_username: String,
+    cfg_s3_endpoint: String,
+    cfg_s3_region: String,
+    cfg_s3_bucket: String,
+    cfg_local_path: String,
+    cfg_subdir: String,
+    cfg_encrypt_archives: bool,
+    cfg_recovery_key_confirmed: bool,
+    cfg_telegram_chat_id: String,
+    telegram_token_env: String,
+    cfg_webhook_urls: String,
+    smb_secret_ready: bool,
+    seven_zip_secret_ready: bool,
+    telegram_secret_ready: bool,
+    db_secret_ready: bool,
+    connections: Vec<DbmsConnectionView>,
+    catalog_dbs_json: String,
+}
+
+fn manifest_recoverable_boundary_utc(m: &db2worm_core::BackupManifest) -> DateTime<Utc> {
+    if m.engine == DatabaseEngine::MsSql
+        && let Some(ref lsn) = m.mssql_lsn
+    {
+        return match m.backup_kind {
+            BackupKind::Log => lsn
+                .backup_start_utc
+                .or(lsn.backup_finish_utc)
+                .unwrap_or(m.created_at_utc),
+            BackupKind::Full | BackupKind::Diff => {
+                lsn.backup_finish_utc.unwrap_or(m.created_at_utc)
+            }
+        };
+    }
+    m.created_at_utc
+}
+
+fn rel_path_within_subdir(rel_path: &str, clean_subdir: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let rel_parts: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let clean_norm = clean_subdir.replace('\\', "/");
+    let sub_parts: Vec<&str> = clean_norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if sub_parts.is_empty() {
+        return true;
+    }
+    rel_parts.len() >= sub_parts.len()
+        && rel_parts
+            .iter()
+            .zip(sub_parts.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+fn collect_wizard_catalog_dbs(
+    catalog: &Mutex<CatalogStore>,
+    scope_target_id: Option<&str>,
+    scope_subdir: Option<&str>,
+) -> Vec<WizardCatalogDb> {
+    let Ok(cat) = catalog.lock() else {
+        return Vec::new();
+    };
+    let rows = cat.list_backups(None, 5000).unwrap_or_default();
+    let mut grouped: std::collections::BTreeMap<
+        (String, String),
+        Vec<db2worm_catalog::CatalogBackupRow>,
+    > = std::collections::BTreeMap::new();
+    for row in rows {
+        if let Some(tid) = scope_target_id
+            && !tid.trim().is_empty()
+            && !row.target_id.eq_ignore_ascii_case(tid.trim())
+        {
+            continue;
+        }
+        if let Some(sub) = scope_subdir
+            && !rel_path_within_subdir(&row.rel_path, sub)
+        {
+            continue;
+        }
+        let sid = row.manifest.source_id.clone().unwrap_or_default();
+        let key = (
+            row.manifest.database_name.to_ascii_lowercase(),
+            sid.to_ascii_lowercase(),
+        );
+        grouped.entry(key).or_default().push(row);
+    }
+    let mut out = Vec::with_capacity(grouped.len());
+    for (_key, mut group) in grouped {
+        group.sort_by_key(|r| manifest_recoverable_boundary_utc(&r.manifest));
+        let Some(last) = group.last() else {
+            continue;
+        };
+        let name = last.manifest.database_name.clone();
+        let engine = match last.manifest.engine {
+            DatabaseEngine::MsSql => "mssql",
+            DatabaseEngine::PostgreSql => "postgresql",
+        }
+        .to_string();
+        let source_id = last.manifest.source_id.clone().unwrap_or_default();
+        let latest_utc = manifest_recoverable_boundary_utc(&last.manifest)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let backup_count = group.len();
+        let start = group.len().saturating_sub(24);
+        let points = group[start..]
+            .iter()
+            .map(|r| {
+                let ts = manifest_recoverable_boundary_utc(&r.manifest);
+                WizardRecoveryPoint {
+                    timestamp_rfc3339: ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                    short_label: ts.format("%m-%d %H:%M UTC").to_string(),
+                    kind: r.manifest.backup_kind.as_str().to_string(),
+                    size_bytes: r.manifest.archive_size_bytes,
+                    is_copy_only: r.manifest.is_copy_only,
+                }
+            })
+            .collect();
+        out.push(WizardCatalogDb {
+            name,
+            engine,
+            source_id,
+            backup_count,
+            latest_utc,
+            points,
+        });
+    }
+    out
+}
+
+async fn setup_wizards_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let chrome = UiChrome::build(locale, theme, cfg.mode);
+
+    let data_dir = cfg.data_dir.clone();
+    let cfg_for_bg = cfg.clone();
+    let st_bg = Arc::clone(&state);
+    let sz_archiver = db2worm_archiver::SevenZipConfig::discover()
+        .and_then(db2worm_archiver::SevenZipArchiver::new);
+    let sz_info = match sz_archiver {
+        Ok(a) => match a.detect_version().await.ok().flatten() {
+            Some((maj, min)) => (true, format!("7-Zip v{maj}.{min:02} · SHA-256 ✓")),
+            None => (true, "7-Zip · SHA-256 ✓".to_string()),
+        },
+        Err(err) => (false, err.to_string()),
+    };
+    let scope_tid = cfg.storage.target_id.clone();
+    let scope_sub = normalize_rel_path(&cfg.storage.subdir).ok();
+    let (vault_snap, catalog_dbs) = tokio::task::spawn_blocking(move || {
+        let vault = SecretVault::load(&data_dir).unwrap_or_default();
+        let dbs =
+            collect_wizard_catalog_dbs(&st_bg.catalog, Some(&scope_tid), scope_sub.as_deref());
+        (vault, dbs)
+    })
+    .await
+    .unwrap_or_else(|_| (SecretVault::default(), Vec::new()));
+
+    let active_storage_type = if cfg_for_bg.storage.local_path.is_some() {
+        "local"
+    } else if cfg_for_bg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "s3"
+    } else {
+        "smb"
+    }
+    .to_string();
+
+    let tg_env = cfg_for_bg
+        .notify
+        .telegram
+        .as_ref()
+        .map(|t| t.bot_token_env.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_TELEGRAM_BOT_TOKEN_ENV)
+        .to_string();
+
+    let cfg_timezone_is_preset = matches!(
+        cfg_for_bg.server.timezone.as_str(),
+        "" | "UTC"
+            | "Europe/Berlin"
+            | "Europe/Vienna"
+            | "Europe/Zurich"
+            | "Europe/London"
+            | "Europe/Paris"
+            | "Europe/Amsterdam"
+            | "Europe/Warsaw"
+            | "Europe/Madrid"
+            | "Europe/Rome"
+            | "America/New_York"
+            | "America/Chicago"
+            | "America/Denver"
+            | "America/Los_Angeles"
+            | "Asia/Tokyo"
+            | "Asia/Singapore"
+            | "Australia/Sydney"
+    );
+
+    let detected_os = format!(
+        "{} ({})",
+        match std::env::consts::OS {
+            "windows" => "Windows",
+            "linux" => "Linux",
+            other => other,
+        },
+        std::env::consts::ARCH
+    );
+
+    let catalog_dbs_json = serde_json::to_string(&catalog_dbs).unwrap_or_else(|_| "[]".to_string());
+    let tmpl = SetupTemplate {
+        is_de: locale == Locale::De,
+        lang: chrome.lang,
+        theme: chrome.theme,
+        alt_theme: chrome.alt_theme,
+        theme_toggle_label: chrome.theme_toggle_label,
+        mode_label: chrome.mode_label,
+        nav_overview: chrome.nav_overview,
+        nav_jobs: chrome.nav_jobs,
+        nav_restore: chrome.nav_restore,
+        nav_history: chrome.nav_history,
+        nav_settings: chrome.nav_settings,
+        css_version: chrome.css_version,
+        current_path: "/setup".to_string(),
+        page_title: if locale == Locale::De {
+            "Einrichtungs-Assistenten".to_string()
+        } else {
+            "Setup Wizards".to_string()
+        },
+        csrf_token: state.csrf_token.clone(),
+        detected_os,
+        seven_zip_ok: sz_info.0,
+        seven_zip_status: sz_info.1,
+        cfg_server_name: cfg_for_bg.server.server_name.clone(),
+        cfg_server_role: cfg_for_bg.server.role.as_str().to_string(),
+        cfg_timezone: cfg_for_bg.server.timezone.clone(),
+        cfg_timezone_is_preset,
+        cfg_mode: match cfg_for_bg.mode {
+            OperatingMode::Test => "test",
+            OperatingMode::Production => "production",
+        }
+        .to_string(),
+        active_storage_type,
+        cfg_network_profile: match cfg_for_bg.network_profile {
+            NetworkProfile::TailscaleStrict => "tailscale_strict",
+            NetworkProfile::OfflineLan => "offline_lan",
+        }
+        .to_string(),
+        cfg_tailscale_target_ip: cfg_for_bg.tailscale_target_ip.clone().unwrap_or_default(),
+        cfg_vendor_profile: vendor_profile_slug(cfg_for_bg.storage.vendor_profile).to_string(),
+        cfg_smb_unc: cfg_for_bg.storage.smb_unc.clone().unwrap_or_default(),
+        cfg_smb_username: cfg_for_bg.storage.smb_username.clone().unwrap_or_default(),
+        cfg_s3_endpoint: cfg_for_bg.storage.s3_endpoint.clone().unwrap_or_default(),
+        cfg_s3_region: cfg_for_bg
+            .storage
+            .s3_region
+            .clone()
+            .unwrap_or_else(|| "us-east-1".to_string()),
+        cfg_s3_bucket: cfg_for_bg.storage.s3_bucket.clone().unwrap_or_default(),
+        cfg_local_path: cfg_for_bg
+            .storage
+            .local_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        cfg_subdir: cfg_for_bg.storage.subdir.clone(),
+        cfg_encrypt_archives: cfg_for_bg.encrypt_archives,
+        cfg_recovery_key_confirmed: cfg_for_bg.recovery_key_confirmed,
+        cfg_telegram_chat_id: cfg_for_bg
+            .notify
+            .telegram
+            .as_ref()
+            .map(|t| t.chat_id.clone())
+            .unwrap_or_default(),
+        telegram_token_env: tg_env.clone(),
+        cfg_webhook_urls: cfg_for_bg.notify.webhook_urls.join("\n"),
+        smb_secret_ready: vault_snap
+            .source_for("DB2WORM_SMB_PASSWORD")
+            .is_configured(),
+        seven_zip_secret_ready: vault_snap.source_for("DB2WORM_7Z_PASSWORD").is_configured(),
+        telegram_secret_ready: vault_snap.source_for(&tg_env).is_configured(),
+        db_secret_ready: vault_snap.source_for("DB2WORM_DB_PASSWORD").is_configured(),
+        connections: build_connection_views(&cfg_for_bg),
+        catalog_dbs_json,
+    };
+    render_template(tmpl)
+}
+
+#[derive(Debug, Deserialize)]
+struct WizardDoctorRequest {
+    csrf_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WizardDoctorResponse {
+    ok: bool,
+    passed: bool,
+    operation_id: String,
+    checks: Vec<DoctorCheck>,
+}
+
+async fn wizard_doctor_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WizardDoctorRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let rep = run_doctor(&cfg, ui_locale).await;
+    Json(WizardDoctorResponse {
+        ok: true,
+        passed: rep.passed,
+        operation_id: rep.operation_id.to_string(),
+        checks: rep.checks,
+    })
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct WizardReconstructRequest {
+    csrf_token: Option<String>,
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    smb_password_once: Option<String>,
+    local_path: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
+    subdir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WizardReconstructResponse {
+    ok: bool,
+    summary: String,
+    reconstructed_count: usize,
+    databases: Vec<WizardCatalogDb>,
+    operation_id: String,
+}
+
+async fn wizard_reconstruct_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WizardReconstructRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let saved_cfg = state.config_snapshot();
+    let mut scan_cfg = saved_cfg.clone();
+
+    if let Some(np) = clean_opt(req.network_profile) {
+        scan_cfg.network_profile = match np.as_str() {
+            "offline_lan" => NetworkProfile::OfflineLan,
+            _ => NetworkProfile::TailscaleStrict,
+        };
+    }
+    if req.tailscale_target_ip.is_some() {
+        scan_cfg.tailscale_target_ip = clean_opt(req.tailscale_target_ip);
+    }
+    if req.smb_unc.is_some() {
+        scan_cfg.storage.smb_unc = clean_opt(req.smb_unc);
+    }
+    if req.smb_username.is_some() {
+        scan_cfg.storage.smb_username = clean_opt(req.smb_username);
+    }
+    if req.local_path.is_some() {
+        scan_cfg.storage.local_path = clean_opt(req.local_path).map(PathBuf::from);
+    }
+    if req.s3_endpoint.is_some() {
+        scan_cfg.storage.s3_endpoint = clean_opt(req.s3_endpoint);
+    }
+    if req.s3_region.is_some() {
+        scan_cfg.storage.s3_region = clean_opt(req.s3_region);
+    }
+    if req.s3_bucket.is_some() {
+        scan_cfg.storage.s3_bucket = clean_opt(req.s3_bucket);
+    }
+    if let Some(st) = clean_opt(req.storage_type) {
+        match st.as_str() {
+            "smb" => {
+                scan_cfg.storage.local_path = None;
+                scan_cfg.storage.s3_endpoint = None;
+                scan_cfg.storage.s3_bucket = None;
+            }
+            "s3" => {
+                scan_cfg.storage.local_path = None;
+                scan_cfg.storage.smb_unc = None;
+            }
+            "local" => {
+                scan_cfg.storage.smb_unc = None;
+                scan_cfg.storage.s3_endpoint = None;
+                scan_cfg.storage.s3_bucket = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(sub) = clean_opt(req.subdir) {
+        scan_cfg.storage.subdir = sub;
+    }
+    if scan_cfg.network_profile == NetworkProfile::TailscaleStrict
+        && scan_cfg.tailscale_target_ip.is_none()
+    {
+        scan_cfg.tailscale_target_ip = extract_tailscale_ip_from_storage(&scan_cfg.storage);
+    }
+
+    // Anti-exfiltration guard (#92): never send stored vault/env SMB or S3 credentials to an unsaved target!
+    let same_smb = scan_cfg
+        .storage
+        .smb_unc
+        .as_deref()
+        .map(str::trim)
+        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_s3 = scan_cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && scan_cfg
+            .storage
+            .s3_bucket
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.s3_bucket.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a == b);
+
+    let pw_once = req
+        .smb_password_once
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new);
+
+    if scan_cfg.storage.local_path.is_none() && scan_cfg.storage.s3_endpoint.is_some() && !same_s3 {
+        return Json(WizardReconstructResponse {
+            ok: false,
+            summary: "S3 target differs from saved configuration — save storage settings first before scanning with stored S3 keys (#92).".to_string(),
+            reconstructed_count: 0,
+            databases: Vec::new(),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    if scan_cfg.storage.local_path.is_none()
+        && scan_cfg.storage.s3_endpoint.is_none()
+        && scan_cfg.storage.smb_unc.is_some()
+        && !same_smb
+        && pw_once.is_none()
+    {
+        return Json(WizardReconstructResponse {
+            ok: false,
+            summary: "SMB target differs from saved configuration — enter a one-time SMB password or save storage settings first (#92).".to_string(),
+            reconstructed_count: 0,
+            databases: Vec::new(),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    if let Err(err) = check_network_gate(&scan_cfg).await {
+        return Json(WizardReconstructResponse {
+            ok: false,
+            summary: format!("Network gate blocked scan: {err}"),
+            reconstructed_count: 0,
+            databases: Vec::new(),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    let smb_pw = if same_smb {
+        pw_once
+            .clone()
+            .or_else(|| resolve_secret(&saved_cfg.data_dir, "DB2WORM_SMB_PASSWORD"))
+    } else {
+        pw_once.clone()
+    };
+
+    let backend = match open_configured_storage(&scan_cfg, smb_pw.as_ref()).await {
+        Ok(b) => b,
+        Err(err) => {
+            let safe = redact_secret(&err.to_string(), pw_once.as_ref());
+            return Json(WizardReconstructResponse {
+                ok: false,
+                summary: format!("Storage connection failed: {safe}"),
+                reconstructed_count: 0,
+                databases: Vec::new(),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+
+    let subdir = scan_cfg.storage.subdir.clone();
+    let scan_res = reconstruct_all_timelines_with_diagnostics(backend.as_ref(), &subdir).await;
+    let _ = backend.close().await;
+
+    match scan_res {
+        Ok(diag) => {
+            let corrupted = diag.diagnostics.len();
+            let root = normalize_rel_path(&subdir).unwrap_or_else(|_| subdir.clone());
+            let target_id = scan_cfg.storage.target_id.clone();
+            let st_bg = Arc::clone(&state);
+            let (count, dbs) = tokio::task::spawn_blocking(move || {
+                let mut items = Vec::new();
+                for tl in &diag.timelines {
+                    let fallback_db_dir =
+                        join_rel(&root, &sanitize_identifier(&tl.database_name));
+                    for m in &tl.manifests {
+                        let rel = if let Some(dir) = tl.manifest_dirs.get(&m.backup_id) {
+                            join_rel(dir, &m.archive_file_name)
+                        } else {
+                            let tier_dir = join_rel(&fallback_db_dir, m.backup_kind.as_str());
+                            join_rel(&tier_dir, &m.archive_file_name)
+                        };
+                        items.push((rel, m));
+                    }
+                }
+                let batch: Vec<(&str, &str, &db2worm_core::BackupManifest)> = items
+                    .iter()
+                    .map(|(rel, m)| (target_id.as_str(), rel.as_str(), *m))
+                    .collect();
+                let mut imported = batch.len();
+                if let Ok(cat) = st_bg.catalog.lock() {
+                    if let Ok(c) = cat.record_backups_batch(&batch) {
+                        imported = c;
+                    }
+                    let _ = cat.record_audit_event(&AuditEvent::success(
+                        op_id,
+                        "wizard.reconstruct",
+                        format!(
+                            "Scanned {imported} manifest(s) from WORM storage ({corrupted} unreadable)"
+                        ),
+                    ));
+                }
+                (
+                    imported,
+                    collect_wizard_catalog_dbs(&st_bg.catalog, Some(&target_id), Some(&root)),
+                )
+            })
+            .await
+            .unwrap_or_default();
+
+            let summary = if corrupted > 0 {
+                format!(
+                    "Scanned {count} backup manifest(s) across {} database(s) ({corrupted} unreadable manifest(s) skipped).",
+                    dbs.len()
+                )
+            } else {
+                format!(
+                    "Scanned {count} backup manifest(s) across {} database(s) directly from WORM storage.",
+                    dbs.len()
+                )
+            };
+            Json(WizardReconstructResponse {
+                ok: true,
+                summary,
+                reconstructed_count: count,
+                databases: dbs,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Err(err) => {
+            let safe = redact_secret(&err.to_string(), pw_once.as_ref());
+            Json(WizardReconstructResponse {
+                ok: false,
+                summary: format!("Failed scanning WORM manifests: {safe}"),
+                reconstructed_count: 0,
+                databases: Vec::new(),
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WizardBackupApplyRequest {
+    csrf_token: Option<String>,
+    server_name: Option<String>,
+    timezone: Option<String>,
+    server_role: Option<String>,
+    engine: String,
+    connection_id: Option<String>,
+    connection_name: Option<String>,
+    host: String,
+    port: Option<String>,
+    instance_name: Option<String>,
+    windows_auth: Option<bool>,
+    username: Option<String>,
+    password_env: Option<String>,
+    encrypt_connection: Option<bool>,
+    trust_server_certificate: Option<bool>,
+    selection_mode: Option<String>,
+    selected_databases: Option<Vec<String>>,
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    vendor_profile: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
+    local_path: Option<String>,
+    subdir: Option<String>,
+    encrypt_archives: Option<bool>,
+    recovery_key_confirmed: Option<bool>,
+    schedule_preset: Option<String>,
+    telegram_chat_id: Option<String>,
+    webhook_urls: Option<String>,
+    mode: Option<String>,
+    confirm_no_competing_backup_tool: Option<bool>,
+    start_first_backup: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct WizardApplyResponse {
+    ok: bool,
+    summary: String,
+    operation_id: String,
+    job_ids: Vec<String>,
+    server_role: String,
+    mode: String,
+}
+
+struct WizardStorageNotifyInput {
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    vendor_profile: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
+    local_path: Option<String>,
+    subdir: Option<String>,
+    telegram_chat_id: Option<String>,
+    webhook_urls: Option<String>,
+}
+
+fn apply_wizard_storage_and_notify(candidate: &mut DaemonConfig, input: WizardStorageNotifyInput) {
+    if let Some(np) = clean_opt(input.network_profile) {
+        candidate.network_profile = match np.as_str() {
+            "offline_lan" => NetworkProfile::OfflineLan,
+            _ => NetworkProfile::TailscaleStrict,
+        };
+    }
+    if input.tailscale_target_ip.is_some() {
+        candidate.tailscale_target_ip = clean_opt(input.tailscale_target_ip);
+    }
+    if let Some(vp) = clean_opt(input.vendor_profile) {
+        candidate.storage.vendor_profile = parse_vendor_profile(&vp);
+    }
+    if input.smb_unc.is_some() {
+        candidate.storage.smb_unc = clean_opt(input.smb_unc);
+    }
+    if input.smb_username.is_some() {
+        candidate.storage.smb_username = clean_opt(input.smb_username);
+    }
+    if input.s3_endpoint.is_some() {
+        candidate.storage.s3_endpoint = clean_opt(input.s3_endpoint);
+    }
+    if input.s3_region.is_some() {
+        candidate.storage.s3_region = clean_opt(input.s3_region);
+    }
+    if input.s3_bucket.is_some() {
+        candidate.storage.s3_bucket = clean_opt(input.s3_bucket);
+    }
+    if input.local_path.is_some() {
+        candidate.storage.local_path = clean_opt(input.local_path).map(PathBuf::from);
+    }
+    if let Some(st) = clean_opt(input.storage_type) {
+        match st.as_str() {
+            "smb" => {
+                candidate.storage.local_path = None;
+                candidate.storage.s3_endpoint = None;
+                candidate.storage.s3_region = None;
+                candidate.storage.s3_bucket = None;
+            }
+            "s3" => {
+                candidate.storage.local_path = None;
+                candidate.storage.smb_unc = None;
+                candidate.storage.smb_username = None;
+            }
+            "local" => {
+                candidate.storage.smb_unc = None;
+                candidate.storage.smb_username = None;
+                candidate.storage.s3_endpoint = None;
+                candidate.storage.s3_region = None;
+                candidate.storage.s3_bucket = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(sub) = clean_opt(input.subdir) {
+        candidate.storage.subdir = sub;
+    }
+    if candidate.network_profile == NetworkProfile::TailscaleStrict
+        && candidate.tailscale_target_ip.is_none()
+    {
+        candidate.tailscale_target_ip = extract_tailscale_ip_from_storage(&candidate.storage);
+    }
+    if let Some(raw_hooks) = input.webhook_urls {
+        candidate.notify.webhook_urls = raw_hooks
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    if input.telegram_chat_id.is_some() {
+        if let Some(chat_id) = clean_opt(input.telegram_chat_id) {
+            let existing = candidate.notify.telegram.as_ref();
+            candidate.notify.telegram = Some(TelegramConfig {
+                chat_id,
+                bot_token_env: existing
+                    .map(|t| t.bot_token_env.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string()),
+                bot_token: None,
+                api_base_url: existing.and_then(|t| t.api_base_url.clone()),
+            });
+        } else {
+            candidate.notify.telegram = None;
+        }
+    }
+}
+
+fn normalize_db_instance_key(
+    engine: DatabaseEngine,
+    host: &str,
+    port: Option<u16>,
+    instance_name: Option<&str>,
+) -> (DatabaseEngine, String, u16, String) {
+    let h = host.trim().to_ascii_lowercase();
+    let canon_host = match h.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "." | "(local)" => "localhost".to_string(),
+        _ => h,
+    };
+    let inst = instance_name
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let eff_port = match port {
+        Some(p) if p > 0 => p,
+        _ if engine == DatabaseEngine::PostgreSql => DEFAULT_POSTGRES_PORT,
+        _ if !inst.is_empty() => 0,
+        _ => 1433,
+    };
+    (engine, canon_host, eff_port, inst)
+}
+
+fn hotspare_collides_with_backup_source(
+    cfg: &DaemonConfig,
+    target_conn: &DbmsConnectionConfig,
+    source_database: &str,
+    target_database_name: Option<&str>,
+) -> Option<String> {
+    let target_key = normalize_db_instance_key(
+        target_conn.engine,
+        &target_conn.host,
+        target_conn.port,
+        target_conn.instance_name.as_deref(),
+    );
+    let mut same_instance_all_non_system = false;
+    let mut active_source_dbs: Vec<String> = Vec::new();
+    for db in cfg.databases.iter().filter(|d| d.enabled) {
+        if normalize_db_instance_key(db.engine, &db.host, db.port, db.instance_name.as_deref())
+            == target_key
+        {
+            active_source_dbs.push(db.name.trim().to_string());
+        }
+    }
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        if let Some(src_conn) = cfg
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id) && c.enabled)
+            && normalize_db_instance_key(
+                src_conn.engine,
+                &src_conn.host,
+                src_conn.port,
+                src_conn.instance_name.as_deref(),
+            ) == target_key
+        {
+            match job.selection_mode {
+                DatabaseSelectionMode::AllNonSystem => {
+                    same_instance_all_non_system = true;
+                }
+                DatabaseSelectionMode::Selected => {
+                    for db_name in &job.selected_databases {
+                        if !db_name.trim().is_empty() {
+                            active_source_dbs.push(db_name.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !same_instance_all_non_system && active_source_dbs.is_empty() {
+        return None;
+    }
+    if same_instance_all_non_system {
+        return Some(
+            "Safety guard: Hotspare target points to a database instance with an active 'All Non-System Databases' backup job. Overwriting databases on that same instance risks dropping live production databases — point the Hotspare Wizard at a separate Server B or switch the backup job to Selected Databases with a distinct Target Database Name.".to_string(),
+        );
+    }
+    if source_database.trim() == "*" {
+        return Some(
+            "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring would overwrite live production databases — point the Hotspare Wizard at a separate Server B or choose a single source database with a distinct target database name (e.g. 'SalesDb_Standby').".to_string(),
+        );
+    }
+    let effective_target = target_database_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| source_database.trim());
+    if effective_target.eq_ignore_ascii_case(source_database.trim())
+        || active_source_dbs
+            .iter()
+            .any(|src| src.eq_ignore_ascii_case(effective_target))
+    {
+        return Some(format!(
+            "Safety guard: Hotspare target database '{effective_target}' collides with an active backup source on the same database instance. Enter a distinct Target Database Name (e.g. '{}_Standby') that is not backed up by this instance.",
+            source_database.trim()
+        ));
+    }
+    None
+}
+
+async fn wizard_apply_backup_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WizardBackupApplyRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let mut candidate = current.clone();
+
+    if let Some(name) = clean_opt(req.server_name) {
+        candidate.server.server_name = name;
+    }
+    if let Some(tz) = clean_opt(req.timezone) {
+        candidate.server.timezone = tz;
+    }
+    candidate.server.role = match clean_opt(req.server_role).as_deref() {
+        Some(r) => ServerRole::parse_or_default(r),
+        None if !candidate.restore_tasks.is_empty() => ServerRole::Combined,
+        None => ServerRole::Backup,
+    };
+
+    let engine = match req.engine.trim().to_ascii_lowercase().as_str() {
+        "postgresql" | "postgres" | "pg" => DatabaseEngine::PostgreSql,
+        _ => DatabaseEngine::MsSql,
+    };
+    let host = req.host.trim().to_string();
+    if host.is_empty() {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: "Database server host must not be empty.".to_string(),
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
+    let port = match clean_opt(req.port) {
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                return Json(WizardApplyResponse {
+                    ok: false,
+                    summary: format!("Invalid database port '{raw}' (must be 1..65535)."),
+                    operation_id: op_id.to_string(),
+                    job_ids: Vec::new(),
+                    server_role: candidate.server.role.as_str().to_string(),
+                    mode: format!("{:?}", candidate.mode),
+                })
+                .into_response();
+            }
+        },
+        None => None,
+    };
+    let pw_env = clean_opt(req.password_env).or_else(|| Some("DB2WORM_DB_PASSWORD".to_string()));
+    if let Some(ref env_name) = pw_env
+        && let Err(err) = validate_db_password_env_name(env_name)
+    {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: err,
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
+
+    let conn_name = clean_opt(req.connection_name).unwrap_or_else(|| match engine {
+        DatabaseEngine::MsSql => format!("MS SQL ({host})"),
+        DatabaseEngine::PostgreSql => format!("PostgreSQL ({host})"),
+    });
+    let conn_id = clean_opt(req.connection_id)
+        .filter(|id| {
+            candidate
+                .connections
+                .iter()
+                .any(|c| c.id.eq_ignore_ascii_case(id))
+        })
+        .unwrap_or_else(|| {
+            let slug = slugify_id(&conn_name);
+            if slug.is_empty() {
+                "wizard-primary-db".to_string()
+            } else {
+                slug
+            }
+        });
+    let existing_conn = candidate
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&conn_id));
+    let preserved_ca_cert = existing_conn.and_then(|c| c.ca_cert_path.clone());
+    let preserved_staging_dir = if engine == DatabaseEngine::MsSql {
+        existing_conn.and_then(|c| c.sql_server_staging_dir.clone())
+    } else {
+        None
+    };
+    let new_conn = DbmsConnectionConfig {
+        id: conn_id.clone(),
+        name: conn_name.clone(),
+        engine,
+        host,
+        port,
+        instance_name: if engine == DatabaseEngine::MsSql {
+            clean_opt(req.instance_name)
+        } else {
+            None
+        },
+        windows_auth: engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false),
+        username: clean_opt(req.username),
+        password_env: pw_env,
+        encrypt_connection: req.encrypt_connection.unwrap_or(true),
+        trust_server_certificate: engine == DatabaseEngine::MsSql
+            && req.trust_server_certificate.unwrap_or(true),
+        ca_cert_path: preserved_ca_cert,
+        sql_server_staging_dir: preserved_staging_dir,
+        enabled: true,
+    };
+    if let Some(slot) = candidate
+        .connections
+        .iter_mut()
+        .find(|c| c.id.eq_ignore_ascii_case(&conn_id))
+    {
+        *slot = new_conn;
+    } else {
+        candidate.connections.push(new_conn);
+    }
+
+    apply_wizard_storage_and_notify(
+        &mut candidate,
+        WizardStorageNotifyInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            vendor_profile: req.vendor_profile,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            local_path: req.local_path,
+            subdir: req.subdir,
+            telegram_chat_id: req.telegram_chat_id,
+            webhook_urls: req.webhook_urls,
+        },
+    );
+
+    if let Some(enc) = req.encrypt_archives {
+        candidate.encrypt_archives = enc;
+    }
+    if let Some(conf) = req.recovery_key_confirmed {
+        candidate.recovery_key_confirmed = conf;
+    }
+    let mut direct_fresh_cutover_approved = false;
+    if let Some(mode_raw) = clean_opt(req.mode) {
+        let requested_mode = if mode_raw.eq_ignore_ascii_case("production") {
+            OperatingMode::Production
+        } else {
+            OperatingMode::Test
+        };
+        if current.mode == OperatingMode::Test && requested_mode == OperatingMode::Production {
+            let existing_targets = !current.databases.is_empty() || !current.jobs.is_empty();
+            if existing_targets {
+                return Json(WizardApplyResponse {
+                    ok: false,
+                    summary: "Cutover safeguard: an existing TEST installation cannot switch directly to PRODUCTION from the wizard. Use Settings -> Guided Test-to-Production Cutover so competing backup tools (e.g. SqlBak) cannot lose their differential/log chain.".to_string(),
+                    operation_id: op_id.to_string(),
+                    job_ids: Vec::new(),
+                    server_role: candidate.server.role.as_str().to_string(),
+                    mode: "test".to_string(),
+                })
+                .into_response();
+            }
+            if !req.confirm_no_competing_backup_tool.unwrap_or(false) {
+                return Json(WizardApplyResponse {
+                    ok: false,
+                    summary: "Cutover safeguard: direct PRODUCTION activation on a fresh server requires explicit confirmation that no competing backup tool (e.g. SqlBak, Veeam, SQL Agent backup jobs) is active on this server.".to_string(),
+                    operation_id: op_id.to_string(),
+                    job_ids: Vec::new(),
+                    server_role: candidate.server.role.as_str().to_string(),
+                    mode: "test".to_string(),
+                })
+                .into_response();
+            }
+            direct_fresh_cutover_approved = true;
+        }
+        candidate.mode = requested_mode;
+    }
+
+    let preset = clean_opt(req.schedule_preset).unwrap_or_else(|| "standard".to_string());
+    let mut job_sched = JobScheduleConfig::default();
+    match preset.as_str() {
+        "tight" => {
+            candidate.schedule.full_hour_utc = 1;
+            candidate.schedule.full_minute_utc = 5;
+            candidate.schedule.diff_start_hour_utc = 3;
+            candidate.schedule.diff_end_hour_utc = 23;
+            candidate.schedule.diff_interval_hours = 2;
+            candidate.schedule.diff_minute_utc = 5;
+            candidate.schedule.log_interval_minutes = 5;
+            candidate.schedule.log_offset_minute = 2;
+            job_sched.full_hour_utc = 1;
+            job_sched.full_minute_utc = 5;
+            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.diff_interval_hours = 2;
+            job_sched.diff_start_hour_utc = 3;
+            job_sched.diff_end_hour_utc = 23;
+            job_sched.diff_minute_utc = 5;
+            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.log_interval_minutes = 5;
+            job_sched.log_offset_minute = 2;
+        }
+        "daily" => {
+            candidate.schedule.full_hour_utc = 1;
+            candidate.schedule.full_minute_utc = 5;
+            job_sched.full_hour_utc = 1;
+            job_sched.full_minute_utc = 5;
+            job_sched.diff_enabled = false;
+            job_sched.log_enabled = false;
+        }
+        _ => {
+            candidate.schedule.full_hour_utc = 1;
+            candidate.schedule.full_minute_utc = 5;
+            candidate.schedule.diff_start_hour_utc = 5;
+            candidate.schedule.diff_end_hour_utc = 21;
+            candidate.schedule.diff_interval_hours = 4;
+            candidate.schedule.diff_minute_utc = 5;
+            candidate.schedule.log_interval_minutes = 10;
+            candidate.schedule.log_offset_minute = 5;
+            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
+        }
+    }
+
+    let selection_mode = match clean_opt(req.selection_mode).as_deref() {
+        Some("selected") => DatabaseSelectionMode::Selected,
+        _ => DatabaseSelectionMode::AllNonSystem,
+    };
+    let selected_dbs: Vec<String> = req
+        .selected_databases
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if selection_mode == DatabaseSelectionMode::Selected && selected_dbs.is_empty() {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: "Select at least one database (or choose 'All Non-System Databases')."
+                .to_string(),
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
+
+    let job_id = "wizard-backup-job".to_string();
+    let new_job = BackupJobConfig {
+        id: job_id.clone(),
+        name: format!("{} Backup", candidate.server.server_name),
+        enabled: true,
+        connection_id: conn_id,
+        selection_mode,
+        selected_databases: selected_dbs,
+        destination_label: candidate.storage.target_id.clone(),
+        show_system_databases: false,
+        schedule: job_sched,
+        notifications: JobNotificationConfig::default(),
+        compression: CompressionOptions {
+            encrypt: candidate.encrypt_archives,
+            ..CompressionOptions::default()
+        },
+        scripts: CustomScriptsConfig::default(),
+        options: JobOptionsConfig::default(),
+    };
+    if let Some(slot) = candidate
+        .jobs
+        .iter_mut()
+        .find(|j| j.id.eq_ignore_ascii_case(&job_id))
+    {
+        *slot = new_job;
+    } else {
+        candidate.jobs.push(new_job);
+    }
+    for task in candidate.restore_tasks.iter().filter(|t| t.enabled) {
+        if let Some(t_conn) = candidate
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id) && c.enabled)
+            && let Some(msg) = hotspare_collides_with_backup_source(
+                &candidate,
+                t_conn,
+                &task.source_database,
+                task.target_database_name.as_deref(),
+            )
+        {
+            return Json(WizardApplyResponse {
+                ok: false,
+                summary: msg,
+                operation_id: op_id.to_string(),
+                job_ids: Vec::new(),
+                server_role: candidate.server.role.as_str().to_string(),
+                mode: format!("{:?}", candidate.mode),
+            })
+            .into_response();
+        }
+    }
+
+    if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: format!("Configuration validation failed: {err}"),
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
+
+    *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+    let mut dispatched_jobs = Vec::new();
+    if req.start_first_backup.unwrap_or(false) {
+        let act = match candidate.mode {
+            OperatingMode::Test => ScheduledAction::FullCopyOnly,
+            OperatingMode::Production => ScheduledAction::FullRegular,
+        };
+        let jid = state
+            .coordinator
+            .spawn_named_job(Arc::clone(&state), job_id.clone(), act);
+        dispatched_jobs.push(jid.to_string());
+    }
+    {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        if direct_fresh_cutover_approved {
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "cutover.direct_activated",
+                "Production mode activated via Backup Server Wizard on fresh server (no competing backup tool confirmed)",
+            ));
+        }
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "wizard.backup.apply",
+            format!(
+                "Backup Server Wizard applied (role={}, mode={:?}, jobs_started={})",
+                candidate.server.role.as_str(),
+                candidate.mode,
+                dispatched_jobs.len()
+            ),
+        ));
+    }
+
+    let mode_str = match candidate.mode {
+        OperatingMode::Test => "test",
+        OperatingMode::Production => "production",
+    };
+    Json(WizardApplyResponse {
+        ok: true,
+        summary: if dispatched_jobs.is_empty() {
+            format!(
+                "Backup Server configuration saved (role={}, mode={mode_str}).",
+                candidate.server.role.as_str()
+            )
+        } else {
+            format!(
+                "Backup Server saved (role={}, mode={mode_str}) and first backup started in background (job {}).",
+                candidate.server.role.as_str(),
+                dispatched_jobs[0]
+            )
+        },
+        operation_id: op_id.to_string(),
+        job_ids: dispatched_jobs,
+        server_role: candidate.server.role.as_str().to_string(),
+        mode: mode_str.to_string(),
+    })
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct WizardHotspareApplyRequest {
+    csrf_token: Option<String>,
+    server_name: Option<String>,
+    combined_mode: Option<bool>,
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    vendor_profile: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
+    local_path: Option<String>,
+    subdir: Option<String>,
+    engine: String,
+    connection_id: Option<String>,
+    connection_name: Option<String>,
+    host: String,
+    port: Option<String>,
+    instance_name: Option<String>,
+    windows_auth: Option<bool>,
+    username: Option<String>,
+    password_env: Option<String>,
+    encrypt_connection: Option<bool>,
+    trust_server_certificate: Option<bool>,
+    source_database: Option<String>,
+    target_database_name: Option<String>,
+    standby_mode: Option<String>,
+    poll_interval_minutes: Option<u32>,
+    checkdb_hour_utc: Option<u32>,
+    encrypt_archives: Option<bool>,
+    telegram_chat_id: Option<String>,
+    webhook_urls: Option<String>,
+    start_initial_sync: Option<bool>,
+}
+
+async fn wizard_apply_hotspare_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WizardHotspareApplyRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let mut candidate = current.clone();
+
+    if let Some(name) = clean_opt(req.server_name) {
+        candidate.server.server_name = name;
+    }
+    candidate.server.role = if req.combined_mode.unwrap_or(false) {
+        ServerRole::Combined
+    } else {
+        ServerRole::Hotspare
+    };
+
+    let engine = match req.engine.trim().to_ascii_lowercase().as_str() {
+        "postgresql" | "postgres" | "pg" => DatabaseEngine::PostgreSql,
+        _ => DatabaseEngine::MsSql,
+    };
+    let host = req.host.trim().to_string();
+    if host.is_empty() {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: "Hotspare target database host must not be empty.".to_string(),
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
+    let port = match clean_opt(req.port) {
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                return Json(WizardApplyResponse {
+                    ok: false,
+                    summary: format!("Invalid target database port '{raw}' (must be 1..65535)."),
+                    operation_id: op_id.to_string(),
+                    job_ids: Vec::new(),
+                    server_role: candidate.server.role.as_str().to_string(),
+                    mode: format!("{:?}", candidate.mode),
+                })
+                .into_response();
+            }
+        },
+        None => None,
+    };
+    let pw_env = clean_opt(req.password_env).or_else(|| Some("DB2WORM_DB_PASSWORD".to_string()));
+    if let Some(ref env_name) = pw_env
+        && let Err(err) = validate_db_password_env_name(env_name)
+    {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: err,
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
+
+    let conn_name = clean_opt(req.connection_name).unwrap_or_else(|| match engine {
+        DatabaseEngine::MsSql => format!("Hotspare MS SQL ({host})"),
+        DatabaseEngine::PostgreSql => format!("Hotspare PostgreSQL ({host})"),
+    });
+    let conn_id = clean_opt(req.connection_id)
+        .filter(|id| {
+            candidate
+                .connections
+                .iter()
+                .any(|c| c.id.eq_ignore_ascii_case(id))
+        })
+        .unwrap_or_else(|| {
+            let slug = slugify_id(&conn_name);
+            if slug.is_empty() {
+                "wizard-hotspare-db".to_string()
+            } else {
+                slug
+            }
+        });
+    let existing_conn = candidate
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&conn_id));
+    let preserved_ca_cert = existing_conn.and_then(|c| c.ca_cert_path.clone());
+    let preserved_staging_dir = if engine == DatabaseEngine::MsSql {
+        existing_conn.and_then(|c| c.sql_server_staging_dir.clone())
+    } else {
+        None
+    };
+    let new_conn = DbmsConnectionConfig {
+        id: conn_id.clone(),
+        name: conn_name,
+        engine,
+        host,
+        port,
+        instance_name: if engine == DatabaseEngine::MsSql {
+            clean_opt(req.instance_name)
+        } else {
+            None
+        },
+        windows_auth: engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false),
+        username: clean_opt(req.username),
+        password_env: pw_env,
+        encrypt_connection: req.encrypt_connection.unwrap_or(true),
+        trust_server_certificate: engine == DatabaseEngine::MsSql
+            && req.trust_server_certificate.unwrap_or(true),
+        ca_cert_path: preserved_ca_cert,
+        sql_server_staging_dir: preserved_staging_dir,
+        enabled: true,
+    };
+    if let Some(slot) = candidate
+        .connections
+        .iter_mut()
+        .find(|c| c.id.eq_ignore_ascii_case(&conn_id))
+    {
+        *slot = new_conn;
+    } else {
+        candidate.connections.push(new_conn);
+    }
+
+    apply_wizard_storage_and_notify(
+        &mut candidate,
+        WizardStorageNotifyInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            vendor_profile: req.vendor_profile,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            local_path: req.local_path,
+            subdir: req.subdir,
+            telegram_chat_id: req.telegram_chat_id,
+            webhook_urls: req.webhook_urls,
+        },
+    );
+    if let Some(enc) = req.encrypt_archives {
+        candidate.encrypt_archives = enc;
+    }
+
+    let mode = match clean_opt(req.standby_mode).as_deref() {
+        Some("norecovery") => RestoreMirrorMode::NoRecovery,
+        _ => RestoreMirrorMode::Standby,
+    };
+    let source_database = clean_opt(req.source_database).unwrap_or_else(|| "*".to_string());
+    let target_database_name = clean_opt(req.target_database_name);
+    if let Some(t_conn) = candidate
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&conn_id))
+        && let Some(collision_msg) = hotspare_collides_with_backup_source(
+            &candidate,
+            t_conn,
+            &source_database,
+            target_database_name.as_deref(),
+        )
+    {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: collision_msg,
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
+    let poll_interval_minutes = req.poll_interval_minutes.unwrap_or(10).clamp(1, 1440);
+    let checkdb_hour_utc = req.checkdb_hour_utc.map(|h| h.min(23));
+    let task_id = "wizard-hotspare-task".to_string();
+    let new_task = RestoreMirrorTaskConfig {
+        id: task_id.clone(),
+        name: format!("Hotspare Mirror ({})", candidate.server.server_name),
+        enabled: true,
+        source_job_id: None,
+        source_worm_subdir: candidate.storage.subdir.clone(),
+        source_database,
+        target_connection_id: conn_id,
+        target_database_name,
+        restore_mode: mode,
+        relocate_data_dir: None,
+        overwrite_existing: true,
+        run_after_backup: candidate.server.role == ServerRole::Combined,
+        poll_interval_minutes,
+        verify_checkdb: true,
+        checkdb_hour_utc,
+    };
+    if let Some(slot) = candidate
+        .restore_tasks
+        .iter_mut()
+        .find(|t| t.id.eq_ignore_ascii_case(&task_id))
+    {
+        *slot = new_task;
+    } else {
+        candidate.restore_tasks.push(new_task);
+    }
+
+    if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: format!("Hotspare configuration validation failed: {err}"),
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
+    }
+
+    *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+    let mut dispatched = Vec::new();
+    if req.start_initial_sync.unwrap_or(false) {
+        let jid = state
+            .coordinator
+            .spawn_standby_task(Arc::clone(&state), task_id.clone(), true);
+        dispatched.push(jid.to_string());
+    }
+    {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "wizard.hotspare.apply",
+            format!(
+                "Hotspare Server Wizard applied (role={}, initial_sync_started={})",
+                candidate.server.role.as_str(),
+                !dispatched.is_empty()
+            ),
+        ));
+    }
+
+    Json(WizardApplyResponse {
+        ok: true,
+        summary: if dispatched.is_empty() {
+            format!(
+                "Hotspare Server saved (server_role={}) — backup schedules paused, continuous sync & nightly CHECKDB active.",
+                candidate.server.role.as_str()
+            )
+        } else {
+            format!(
+                "Hotspare Server activated (server_role={}) and initial Sync + DBCC CHECKDB started (job {}).",
+                candidate.server.role.as_str(),
+                dispatched[0]
+            )
+        },
+        operation_id: op_id.to_string(),
+        job_ids: dispatched,
+        server_role: candidate.server.role.as_str().to_string(),
+        mode: match candidate.mode {
+            OperatingMode::Test => "test",
+            OperatingMode::Production => "production",
+        }
+        .to_string(),
+    })
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct WizardDisasterPlanRequest {
+    csrf_token: Option<String>,
+    database: String,
+    source_id: Option<String>,
+    source_worm_subdir: Option<String>,
+    stop_at_utc: Option<String>,
+    target_database: Option<String>,
+    allow_overwrite: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct WizardDisasterPlanStep {
+    kind: String,
+    finished_utc: String,
+    archive_file_name: String,
+    archive_size_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct WizardDisasterPlanResponse {
+    ok: bool,
+    engine: String,
+    covered_until_utc: String,
+    steps: Vec<WizardDisasterPlanStep>,
+    total_archive_bytes: u64,
+    limitation: Option<String>,
+    restore_script: String,
+    cli_command: String,
+    error: Option<String>,
+    operation_id: String,
+}
+
+async fn wizard_disaster_plan_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WizardDisasterPlanRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let db_name = req.database.trim().to_string();
+    if db_name.is_empty() {
+        return Json(WizardDisasterPlanResponse {
+            ok: false,
+            engine: String::new(),
+            covered_until_utc: String::new(),
+            steps: Vec::new(),
+            total_archive_bytes: 0,
+            limitation: None,
+            restore_script: String::new(),
+            cli_command: String::new(),
+            error: Some("Please select a database first.".to_string()),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    let target_utc: Option<DateTime<Utc>> = match clean_opt(req.stop_at_utc) {
+        Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
+            Ok(dt) => Some(dt.with_timezone(&Utc)),
+            Err(err) => {
+                return Json(WizardDisasterPlanResponse {
+                    ok: false,
+                    engine: String::new(),
+                    covered_until_utc: String::new(),
+                    steps: Vec::new(),
+                    total_archive_bytes: 0,
+                    limitation: None,
+                    restore_script: String::new(),
+                    cli_command: String::new(),
+                    error: Some(format!("Invalid RFC3339 UTC timestamp '{raw}': {err}")),
+                    operation_id: op_id.to_string(),
+                })
+                .into_response();
+            }
+        },
+        None => None,
+    };
+
+    let raw_plan_subdir =
+        clean_opt(req.source_worm_subdir).unwrap_or_else(|| cfg.storage.subdir.clone());
+    let plan_subdir = match normalize_rel_path(&raw_plan_subdir) {
+        Ok(clean) if !clean.is_empty() => clean,
+        Ok(_) => {
+            return Json(WizardDisasterPlanResponse {
+                ok: false,
+                engine: String::new(),
+                covered_until_utc: String::new(),
+                steps: Vec::new(),
+                total_archive_bytes: 0,
+                limitation: None,
+                restore_script: String::new(),
+                cli_command: String::new(),
+                error: Some(
+                    "Invalid WORM storage subdirectory: path must not be empty.".to_string(),
+                ),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+        Err(err) => {
+            return Json(WizardDisasterPlanResponse {
+                ok: false,
+                engine: String::new(),
+                covered_until_utc: String::new(),
+                steps: Vec::new(),
+                total_archive_bytes: 0,
+                limitation: None,
+                restore_script: String::new(),
+                cli_command: String::new(),
+                error: Some(format!(
+                    "Invalid WORM storage subdirectory '{raw_plan_subdir}': {err}"
+                )),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+
+    let st_bg = Arc::clone(&state);
+    let db_for_q = db_name.clone();
+    let scope_tid_q = cfg.storage.target_id.clone();
+    let scope_sub_q = plan_subdir.clone();
+    // Preserve explicit `Some("")` for legacy untagged manifests vs `None` (omitted -> require unique source).
+    let raw_source_id = req.source_id.map(|s| s.trim().to_string());
+    let raw_source_id_for_cli = raw_source_id.clone();
+    let (rows, ambiguity_err) = tokio::task::spawn_blocking(move || {
+        let mut all = st_bg
+            .catalog
+            .lock()
+            .map(|c| {
+                c.list_all_active_for_database(&db_for_q)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        // Scope strictly to the active storage target & requested WORM subdirectory so preview
+        // matches live disaster execution and never leaks snapshots from other subdirectories.
+        all.retain(|r| {
+            (scope_tid_q.trim().is_empty() || r.target_id.eq_ignore_ascii_case(scope_tid_q.trim()))
+                && rel_path_within_subdir(&r.rel_path, &scope_sub_q)
+        });
+        match raw_source_id.as_deref() {
+            Some("") => {
+                all.retain(|r| {
+                    r.manifest
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                });
+                (all, None)
+            }
+            Some(sid) => {
+                all.retain(|r| {
+                    r.manifest
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(sid))
+                });
+                (all, None)
+            }
+            None => {
+                let mut distinct_sources: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                for r in &all {
+                    let key = r
+                        .manifest
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_else(|| "[legacy/untagged]".to_string());
+                    distinct_sources.insert(key);
+                }
+                if distinct_sources.len() > 1 {
+                    let list: Vec<String> = distinct_sources.into_iter().collect();
+                    return (
+                        Vec::new(),
+                        Some(format!(
+                            "Ambiguous restore plan: '{db_for_q}' exists across {} sources ({}). Select a specific source_id explicitly.",
+                            list.len(),
+                            list.join(", ")
+                        )),
+                    );
+                }
+                (all, None)
+            }
+        }
+    })
+    .await
+    .unwrap_or_default();
+
+    if let Some(amb_err) = ambiguity_err {
+        return Json(WizardDisasterPlanResponse {
+            ok: false,
+            engine: String::new(),
+            covered_until_utc: String::new(),
+            steps: Vec::new(),
+            total_archive_bytes: 0,
+            limitation: None,
+            restore_script: String::new(),
+            cli_command: String::new(),
+            error: Some(amb_err),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    if rows.is_empty() {
+        return Json(WizardDisasterPlanResponse {
+            ok: false,
+            engine: String::new(),
+            covered_until_utc: String::new(),
+            steps: Vec::new(),
+            total_archive_bytes: 0,
+            limitation: None,
+            restore_script: String::new(),
+            cli_command: String::new(),
+            error: Some(format!(
+                "No backups indexed for '{db_name}'. Run 'Scan WORM Storage' in Step 1 first."
+            )),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    let manifests: Vec<_> = rows.iter().map(|r| r.manifest.clone()).collect();
+    let is_pg = manifests[0].engine == DatabaseEngine::PostgreSql;
+    let target_db =
+        clean_opt(req.target_database).unwrap_or_else(|| format!("{db_name}_Recovered"));
+    let allow_overwrite = req.allow_overwrite.unwrap_or(false);
+
+    // Literal POSIX single-quoting prevents `$VAR`, `$(...)`, backtick, and backslash expansion
+    // (matching `db2worm-restore/src/engine.rs` shell quoting and stripping any control chars).
+    let cli_quote = |raw: &str| {
+        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+        format!("'{}'", clean.replace('\'', "'\"'\"'"))
+    };
+    let storage_cli_flag = if let Some(ref p) = cfg.storage.local_path {
+        format!("--local-dir {}", cli_quote(&p.display().to_string()))
+    } else if let Some(ref ep) = cfg.storage.s3_endpoint {
+        let region = cfg
+            .storage
+            .s3_region
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or("us-east-1");
+        format!(
+            "--s3-endpoint {} --s3-region {} --s3-bucket {}",
+            cli_quote(ep),
+            cli_quote(region),
+            cli_quote(cfg.storage.s3_bucket.as_deref().unwrap_or_default())
+        )
+    } else {
+        format!(
+            "--smb-unc {} --smb-user {}",
+            cli_quote(cfg.storage.smb_unc.as_deref().unwrap_or_default()),
+            cli_quote(cfg.storage.smb_username.as_deref().unwrap_or_default())
+        )
+    };
+    let source_flag = match raw_source_id_for_cli.as_deref() {
+        Some("") => " --source-id ''".to_string(),
+        Some(s) => format!(" --source-id {}", cli_quote(s)),
+        None => String::new(),
+    };
+    let overwrite_flag = if allow_overwrite {
+        " --allow-overwrite"
+    } else {
+        ""
+    };
+    let stop_flag = target_utc
+        .map(|ts| {
+            format!(
+                " --stop-at {}",
+                cli_quote(&ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+            )
+        })
+        .unwrap_or_default();
+    let cli_command = format!(
+        "db2worm-restore {storage_cli_flag} --subdir {} prepare --database {}{source_flag} --target-db {}{overwrite_flag}{stop_flag} --output-dir ./restore-kit",
+        cli_quote(&plan_subdir),
+        cli_quote(&db_name),
+        cli_quote(&target_db),
+    );
+
+    let is_system_target = matches!(
+        target_db.to_ascii_lowercase().as_str(),
+        "master" | "model" | "msdb" | "tempdb" | "postgres" | "template0" | "template1"
+    );
+    let renamed_safe_target = !target_db.eq_ignore_ascii_case(&db_name) && !is_system_target;
+
+    if is_pg {
+        match select_latest_postgres_manifest(&manifests, target_utc) {
+            Ok(m) => {
+                let safe_db = sanitize_identifier(&m.database_name);
+                let dump_rel = format!("./restore-kit/pg_{}/{}", m.backup_id, m.original_file_name);
+                let globals = format!("./restore-kit/pg_{}/{safe_db}_globals.sql", m.backup_id);
+                let has_globals = matches!(
+                    m.pg_globals_status,
+                    Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords)
+                );
+                let script = match generate_postgres_restore_script_with_options(
+                    &target_db,
+                    allow_overwrite,
+                    renamed_safe_target,
+                    &dump_rel,
+                    has_globals.then_some(globals.as_str()),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Json(WizardDisasterPlanResponse {
+                            ok: false,
+                            engine: "postgresql".to_string(),
+                            covered_until_utc: m
+                                .created_at_utc
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            steps: Vec::new(),
+                            total_archive_bytes: m.archive_size_bytes,
+                            limitation: None,
+                            restore_script: String::new(),
+                            cli_command,
+                            error: Some(format!("Restore script generation failed: {e}")),
+                            operation_id: op_id.to_string(),
+                        })
+                        .into_response();
+                    }
+                };
+                let steps = vec![WizardDisasterPlanStep {
+                    kind: m.backup_kind.as_str().to_string(),
+                    finished_utc: m.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                    archive_file_name: m.archive_file_name.clone(),
+                    archive_size_bytes: m.archive_size_bytes,
+                }];
+                Json(WizardDisasterPlanResponse {
+                    ok: true,
+                    engine: "postgresql".to_string(),
+                    covered_until_utc: m
+                        .created_at_utc
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                    steps,
+                    total_archive_bytes: m.archive_size_bytes,
+                    limitation: None,
+                    restore_script: script,
+                    cli_command,
+                    error: None,
+                    operation_id: op_id.to_string(),
+                })
+                .into_response()
+            }
+            Err(err) => Json(WizardDisasterPlanResponse {
+                ok: false,
+                engine: "postgresql".to_string(),
+                covered_until_utc: String::new(),
+                steps: Vec::new(),
+                total_archive_bytes: 0,
+                limitation: None,
+                restore_script: String::new(),
+                cli_command,
+                error: Some(err.to_string()),
+                operation_id: op_id.to_string(),
+            })
+            .into_response(),
+        }
+    } else {
+        match build_mssql_plan_from_manifests(&manifests, target_utc) {
+            Ok(plan) => {
+                let mut steps = Vec::with_capacity(plan.steps.len());
+                let mut script_steps = Vec::with_capacity(plan.steps.len());
+                let mut total_bytes = 0u64;
+                for (idx, h) in plan.steps.iter().enumerate() {
+                    let matched = manifests.iter().find(|m| {
+                        m.mssql_lsn
+                            .as_ref()
+                            .is_some_and(|l| l.backup_set_guid == h.backup_set_guid)
+                    });
+                    let size = matched.map(|m| m.archive_size_bytes).unwrap_or(0);
+                    total_bytes = total_bytes.saturating_add(size);
+                    let arch = matched
+                        .map(|m| m.archive_file_name.clone())
+                        .unwrap_or_else(|| h.backup_set_guid.clone());
+                    let native_name = matched
+                        .map(|m| m.original_file_name.clone())
+                        .unwrap_or_else(|| format!("{}.bak", h.backup_set_guid));
+                    let step_id = matched
+                        .map(|m| m.backup_id.to_string())
+                        .unwrap_or_else(|| h.backup_set_guid.clone());
+                    steps.push(WizardDisasterPlanStep {
+                        kind: h.backup_kind.as_str().to_string(),
+                        finished_utc: h
+                            .backup_finish_utc
+                            .format("%Y-%m-%d %H:%M:%S UTC")
+                            .to_string(),
+                        archive_file_name: arch,
+                        archive_size_bytes: size,
+                    });
+                    // Match `stage_and_decrypt_chain_with_options`'s per-step folder layout so
+                    // repeated `<db>_LOG.trn` native filenames never overwrite each other (#6).
+                    script_steps.push((
+                        h.backup_kind,
+                        format!(r"C:\RestoreKit\step_{idx:03}_{step_id}\{native_name}"),
+                    ));
+                }
+                let first = &plan.steps[0];
+                let stopat_tz_offset = plan
+                    .steps
+                    .last()
+                    .and_then(|s| s.server_utc_offset_minutes)
+                    .or(first.server_utc_offset_minutes);
+                // Preserve per-step logical file membership so post-FULL files emit MOVE on their
+                // introducing DIFF/LOG step rather than failing on the FULL statement.
+                let per_step_logical_files: Vec<Vec<_>> =
+                    plan.steps.iter().map(|s| s.logical_files.clone()).collect();
+                let use_checksum = plan
+                    .steps
+                    .iter()
+                    .all(|s| s.has_backup_checksums.unwrap_or(true));
+                let script = match generate_mssql_restore_script_with_options(
+                    &target_db,
+                    &script_steps,
+                    &MsSqlRestoreScriptOptions {
+                        allow_overwrite,
+                        stop_at_utc: target_utc,
+                        server_utc_offset_minutes: stopat_tz_offset,
+                        logical_files: &first.logical_files,
+                        per_step_logical_files: &per_step_logical_files,
+                        use_checksum,
+                        skip_restore_test_suffix_guard: renamed_safe_target,
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Json(WizardDisasterPlanResponse {
+                            ok: false,
+                            engine: "mssql".to_string(),
+                            covered_until_utc: plan
+                                .covered_until_utc
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            steps,
+                            total_archive_bytes: total_bytes,
+                            limitation: None,
+                            restore_script: String::new(),
+                            cli_command,
+                            error: Some(format!("Restore script generation failed: {e}")),
+                            operation_id: op_id.to_string(),
+                        })
+                        .into_response();
+                    }
+                };
+                Json(WizardDisasterPlanResponse {
+                    ok: true,
+                    engine: "mssql".to_string(),
+                    covered_until_utc: plan
+                        .covered_until_utc
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    steps,
+                    total_archive_bytes: total_bytes,
+                    limitation: None,
+                    restore_script: script,
+                    cli_command,
+                    error: None,
+                    operation_id: op_id.to_string(),
+                })
+                .into_response()
+            }
+            Err(err) => {
+                let best_hint =
+                    build_mssql_best_reachable_from_manifests(&manifests, target_utc)
+                        .ok()
+                        .map(|best| {
+                            format!(
+                                "Best reachable intact recovery point: {} ({} step(s)). Use --latest-reachable or select that timestamp.",
+                                best.plan
+                                    .covered_until_utc
+                                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                                best.plan.steps.len()
+                            )
+                        });
+                Json(WizardDisasterPlanResponse {
+                    ok: false,
+                    engine: "mssql".to_string(),
+                    covered_until_utc: String::new(),
+                    steps: Vec::new(),
+                    total_archive_bytes: 0,
+                    limitation: best_hint,
+                    restore_script: String::new(),
+                    cli_command,
+                    error: Some(err.to_string()),
+                    operation_id: op_id.to_string(),
+                })
+                .into_response()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WizardDisasterExecuteRequest {
+    csrf_token: Option<String>,
+    target_connection_id: String,
+    source_database: String,
+    source_id: Option<String>,
+    source_worm_subdir: Option<String>,
+    target_database: String,
+    stop_at_utc: Option<String>,
+    allow_overwrite: Option<bool>,
+    confirm_overwrite: Option<bool>,
+    run_checkdb: Option<bool>,
+    smb_password_once: Option<String>,
+    archive_password_once: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WizardDisasterExecuteResponse {
+    ok: bool,
+    summary: String,
+    job_id: Option<String>,
+    operation_id: String,
+}
+
+async fn wizard_disaster_execute_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WizardDisasterExecuteRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let conn_id = req.target_connection_id.trim().to_string();
+    let source_db = req.source_database.trim().to_string();
+    let target_db = req.target_database.trim().to_string();
+    if conn_id.is_empty() || source_db.is_empty() || target_db.is_empty() {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary:
+                "Target DBMS connection, source database, and target database name are required."
+                    .to_string(),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    // Anti-exfiltration guard (#92): live disaster restore ONLY runs against a saved DBMS connection.
+    if !cfg
+        .connections
+        .iter()
+        .any(|c| c.id.eq_ignore_ascii_case(&conn_id) && c.enabled)
+    {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: format!(
+                "Target DBMS connection '{conn_id}' must be saved and enabled before starting a live disaster restore (#92)."
+            ),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    if matches!(
+        target_db.to_ascii_lowercase().as_str(),
+        "master" | "model" | "msdb" | "tempdb" | "postgres" | "template0" | "template1"
+    ) {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: format!(
+                "Safety guard: refusing to restore over system database '{target_db}'."
+            ),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    let allow_overwrite = req.allow_overwrite.unwrap_or(false);
+    let confirm_overwrite = req.confirm_overwrite.unwrap_or(false);
+    if (allow_overwrite || target_db.eq_ignore_ascii_case(&source_db)) && !confirm_overwrite {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: format!(
+                "Safety guard: restoring into '{target_db}' with overwrite or matching source name requires explicit overwrite confirmation."
+            ),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    let stop_at_utc = match clean_opt(req.stop_at_utc) {
+        Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
+            Ok(dt) => Some(dt.with_timezone(&Utc)),
+            Err(err) => {
+                return Json(WizardDisasterExecuteResponse {
+                    ok: false,
+                    summary: format!("Invalid RFC3339 UTC timestamp '{raw}': {err}"),
+                    job_id: None,
+                    operation_id: op_id.to_string(),
+                })
+                .into_response();
+            }
+        },
+        None => None,
+    };
+
+    let raw_subdir =
+        clean_opt(req.source_worm_subdir).unwrap_or_else(|| cfg.storage.subdir.clone());
+    let subdir = match normalize_rel_path(&raw_subdir) {
+        Ok(clean) if !clean.is_empty() => clean,
+        Ok(_) => {
+            return Json(WizardDisasterExecuteResponse {
+                ok: false,
+                summary: "Invalid WORM storage subdirectory: path must not be empty.".to_string(),
+                job_id: None,
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+        Err(err) => {
+            return Json(WizardDisasterExecuteResponse {
+                ok: false,
+                summary: format!("Invalid WORM storage subdirectory '{raw_subdir}': {err}"),
+                job_id: None,
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+    let dr_req = DisasterRestoreRequest {
+        source_database: source_db.clone(),
+        // Preserve `Some("")` for explicit legacy untagged timelines vs `None` (requires unique source).
+        source_id: req.source_id.map(|s| s.trim().to_string()),
+        source_worm_subdir: subdir,
+        target_database: target_db.clone(),
+        stop_at_utc,
+        allow_overwrite,
+        run_checkdb: req.run_checkdb.unwrap_or(true),
+    };
+    let smb_once = clean_opt(req.smb_password_once).map(SecretString::new);
+    let arch_once = clean_opt(req.archive_password_once).map(SecretString::new);
+
+    let job_id = state.coordinator.spawn_disaster_restore(
+        Arc::clone(&state),
+        conn_id,
+        dr_req,
+        smb_once,
+        arch_once,
+    );
+    Json(WizardDisasterExecuteResponse {
+        ok: true,
+        summary: format!(
+            "Live Disaster Recovery started in background for '{source_db}' -> '{target_db}' (job {job_id})."
+        ),
+        job_id: Some(job_id.to_string()),
+        operation_id: job_id.to_string(),
+    })
+    .into_response()
 }

@@ -11,10 +11,10 @@ use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError,
     build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
     estimate_required_extract_bytes, generate_mssql_restore_script_with_options,
-    generate_postgres_restore_powershell_script, generate_postgres_restore_script,
-    is_raw_unarchived_manifest, reconstruct_all_timelines_with_diagnostics,
-    select_latest_postgres_manifest, stage_and_decrypt_chain_with_options,
-    stage_and_decrypt_postgres_dump_with_options,
+    generate_postgres_restore_powershell_script_with_options,
+    generate_postgres_restore_script_with_options, is_raw_unarchived_manifest,
+    reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
+    stage_and_decrypt_chain_with_options, stage_and_decrypt_postgres_dump_with_options,
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
@@ -237,12 +237,22 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 .timelines
                 .iter()
                 .filter(|t| {
-                    t.database_name.eq_ignore_ascii_case(&database)
-                        && source_id.as_deref().is_none_or(|sid| {
-                            t.source_id
-                                .as_deref()
-                                .is_some_and(|ts| ts.eq_ignore_ascii_case(sid))
-                        })
+                    if !t.database_name.eq_ignore_ascii_case(&database) {
+                        return false;
+                    }
+                    match source_id.as_deref().map(str::trim) {
+                        None => true,
+                        Some("") => t
+                            .source_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty),
+                        Some(sid) => t
+                            .source_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|ts| ts.eq_ignore_ascii_case(sid)),
+                    }
                 })
                 .collect();
             let tl = match matching.as_slice() {
@@ -268,6 +278,14 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
 
             let pw = load_secret(archive_password_file.as_ref(), "DB2WORM_7Z_PASSWORD")?;
             let dest_db = target_db.unwrap_or_else(|| format!("{}_RestoreTest", tl.database_name));
+            let is_system_dest = matches!(
+                dest_db.to_ascii_lowercase().as_str(),
+                "master" | "model" | "msdb" | "tempdb" | "postgres" | "template0" | "template1"
+            );
+            // Allow renamed non-system targets (such as `<db>_Recovered`) without requiring
+            // destructive `--allow-overwrite`, while still blocking unrenamed overwrites and system DBs.
+            let renamed_safe_target =
+                !dest_db.eq_ignore_ascii_case(&tl.database_name) && !is_system_dest;
 
             if tl.engine == DatabaseEngine::PostgreSql {
                 let manifest = select_latest_postgres_manifest(&tl.manifests, stop_utc)?;
@@ -289,15 +307,17 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     &output_dir,
                 )
                 .await?;
-                let sh_script = generate_postgres_restore_script(
+                let sh_script = generate_postgres_restore_script_with_options(
                     &dest_db,
                     allow_overwrite,
+                    renamed_safe_target,
                     &dump_path,
                     globals_path.as_deref(),
                 )?;
-                let ps_script = generate_postgres_restore_powershell_script(
+                let ps_script = generate_postgres_restore_powershell_script_with_options(
                     &dest_db,
                     allow_overwrite,
+                    renamed_safe_target,
                     &dump_path,
                     globals_path.as_deref(),
                 )?;
@@ -361,16 +381,13 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
 
                 let first_full = plan.steps.first();
                 let last_step = plan.steps.last();
-                // Merge unique logical files across steps so newly added DIFF/LOG files are relocated too (#122).
-                let mut logical_files = Vec::new();
-                let mut seen_logical = std::collections::HashSet::new();
-                for step in &plan.steps {
-                    for lf in &step.logical_files {
-                        if seen_logical.insert(lf.logical_name.to_ascii_lowercase()) {
-                            logical_files.push(lf.clone());
-                        }
-                    }
-                }
+                // Preserve per-step file membership so files introduced after FULL emit MOVE on
+                // their introducing DIFF/LOG step instead of failing on the FULL statement.
+                let per_step_logical_files: Vec<Vec<_>> =
+                    plan.steps.iter().map(|s| s.logical_files.clone()).collect();
+                let first_logical_files = first_full
+                    .map(|s| s.logical_files.as_slice())
+                    .unwrap_or(&[]);
                 // Use last step's TZ offset so `STOPAT` is accurate across DST transitions (#122).
                 let tz_offset = server_tz_offset
                     .or_else(|| last_step.and_then(|s| s.server_utc_offset_minutes))
@@ -387,11 +404,12 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         allow_overwrite,
                         stop_at_utc: effective_stop,
                         server_utc_offset_minutes: tz_offset,
-                        logical_files: &logical_files,
+                        logical_files: first_logical_files,
+                        per_step_logical_files: &per_step_logical_files,
                         relocate_data_dir: relocate_data_dir.as_deref(),
                         recovery_clause: MsSqlRecoveryClause::Recovery,
                         use_checksum,
-                        ..Default::default()
+                        skip_restore_test_suffix_guard: renamed_safe_target,
                     },
                 )?;
                 let script_path = output_dir.join("restore.sql");
@@ -413,7 +431,8 @@ mod tests {
         MsSqlLogicalFile, MsSqlLsnMetadata, PgGlobalsStatus, WormProtectionLevel,
     };
     use db2worm_restore::{
-        generate_mssql_restore_script, reconstruct_all_timelines, stage_and_decrypt_chain,
+        generate_mssql_restore_script, generate_postgres_restore_powershell_script,
+        generate_postgres_restore_script, reconstruct_all_timelines, stage_and_decrypt_chain,
         stage_and_decrypt_postgres_dump,
     };
     use db2worm_storage::{LocalStorageBackend, upload_backup_atomic};
@@ -544,6 +563,61 @@ mod tests {
             generate_mssql_restore_script("eazybusiness", true, &steps_no_stop, None).unwrap();
         assert!(sql_full.contains("REPLACE"));
         assert!(sql_full.contains("RESTORE LOG [eazybusiness]"));
+
+        // Post-FULL added file MUST emit MOVE on its introducing DIFF/LOG step, NEVER on the FULL statement!
+        let per_step = vec![
+            vec![
+                MsSqlLogicalFile {
+                    logical_name: "eazy_Data".to_string(),
+                    physical_name: r"C:\SQL\eazy.mdf".to_string(),
+                    file_type: "D".to_string(),
+                },
+                MsSqlLogicalFile {
+                    logical_name: "eazy_Log".to_string(),
+                    physical_name: r"C:\SQL\eazy_log.ldf".to_string(),
+                    file_type: "L".to_string(),
+                },
+            ],
+            vec![MsSqlLogicalFile {
+                logical_name: "eazy_Data2".to_string(),
+                physical_name: r"C:\SQL\eazy_2.ndf".to_string(),
+                file_type: "D".to_string(),
+            }],
+            vec![MsSqlLogicalFile {
+                logical_name: "eazy_Data3".to_string(),
+                physical_name: r"C:\SQL\eazy_3.ndf".to_string(),
+                file_type: "D".to_string(),
+            }],
+        ];
+        let sql_per_step = generate_mssql_restore_script_with_options(
+            "eazybusiness_Recovered",
+            &steps_no_stop,
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: false,
+                logical_files: &per_step[0],
+                per_step_logical_files: &per_step,
+                skip_restore_test_suffix_guard: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let full_line = sql_per_step
+            .lines()
+            .find(|l| l.contains("full.bak"))
+            .unwrap();
+        let diff_line = sql_per_step
+            .lines()
+            .find(|l| l.contains("diff.bak"))
+            .unwrap();
+        let log_line = sql_per_step
+            .lines()
+            .find(|l| l.contains("log1.trn"))
+            .unwrap();
+        assert!(full_line.contains("MOVE N'eazy_Data' TO"));
+        assert!(!full_line.contains("eazy_Data2"));
+        assert!(!full_line.contains("eazy_Data3"));
+        assert!(diff_line.contains("MOVE N'eazy_Data2' TO"));
+        assert!(log_line.contains("MOVE N'eazy_Data3' TO"));
         assert!(!sql_full.contains("STOPAT"));
 
         // PostgreSQL script injection, fail-fast createdb, and PowerShell `.ps1` checks (#38, #48, #54)
@@ -596,6 +670,17 @@ mod tests {
         assert!(ps.contains("pg_restore.exe --file NUL --"));
         assert!(ps.contains("createdb.exe -- 'shopdb_RestoreTest'"));
         assert!(ps.contains("pg_restore.exe --exit-on-error"));
+
+        let ps_rec = generate_postgres_restore_powershell_script_with_options(
+            "shopdb_Recovered",
+            false,
+            true,
+            r"C:\Restore\shop.dump",
+            None,
+        )
+        .unwrap();
+        assert!(ps_rec.contains("createdb.exe -- 'shopdb_Recovered'"));
+        assert!(!ps_rec.contains("dropdb.exe"));
     }
 
     #[tokio::test]

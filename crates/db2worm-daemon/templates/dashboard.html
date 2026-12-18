@@ -1,11 +1,32 @@
 {% extends "base.html" %}
 {% block content %}
+{% if is_first_run %}
+<div class="wiz-hero-banner" id="first-run-wizard-banner">
+  <div>
+    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+      <span class="badge badge-ok">{% if is_de %}Erststart-Assistent{% else %}First-Run Setup{% endif %}</span>
+      <h2 style="margin:0;">{% if is_de %}Willkommen bei DB2WORM — wähle deinen geführten Assistenten{% else %}Welcome to DB2WORM — launch a Guided Setup Wizard{% endif %}</h2>
+    </div>
+    <div class="small muted" style="margin-top:5px;">
+      {% if is_de %}Richte in wenigen Minuten einen Backup-Server (Server A), einen permanenten Hotspare-Server (Server B + nächtliches DBCC CHECKDB) oder eine einmalige Disaster-Recovery-Wiederherstellung ein — mit Live-Test an jedem Schritt.{% else %}Configure a Backup Server (Server A), a permanent Hotspare / Warm-Standby Server (Server B + nightly DBCC CHECKDB), or a one-time Disaster Recovery restore in minutes — with live tests at every step.{% endif %}
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <a class="btn btn-sm" href="/setup?wizard=backup&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Backup-Server einrichten →{% else %}Backup Server Wizard →{% endif %}</a>
+    <a class="btn btn-success btn-sm" href="/setup?wizard=hotspare&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Hotspare-Server einrichten →{% else %}Hotspare Wizard →{% endif %}</a>
+    <a class="btn btn-secondary btn-sm" href="/setup?wizard=disaster&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Notfall-Restore →{% else %}Disaster Recovery →{% endif %}</a>
+  </div>
+</div>
+{% endif %}
 {% if !zero_db_warning.is_empty() %}
 <div class="alert alert-warn">
   <div><strong>{{ zero_db_warning }}</strong></div>
   <div style="display:flex; gap:8px; flex-wrap:wrap;">
-    <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
-      {% if is_de %}DBMS-Verbindung anlegen →{% else %}Add DBMS Connection →{% endif %}
+    <a class="btn btn-sm" href="/setup?lang={{ lang }}&theme={{ theme }}">
+      {% if is_de %}Einrichtungs-Assistent starten →{% else %}Launch Setup Wizard →{% endif %}
+    </a>
+    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
+      {% if is_de %}DBMS-Verbindung anlegen{% else %}Add DBMS Connection{% endif %}
     </a>
     <a class="btn btn-secondary btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">
       {% if is_de %}+ Backup-Job anlegen{% else %}+ New Backup Job{% endif %}
@@ -24,6 +45,15 @@
       </div>
     </div>
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <span class="badge {% if server_role == "hotspare" %}badge-ok{% else %}badge-info{% endif %}" id="dashboard-role-badge">
+        {% if server_role == "hotspare" %}
+          {% if is_de %}Rolle: Hotspare-Server{% else %}Role: Hotspare Server{% endif %}
+        {% else if server_role == "combined" %}
+          {% if is_de %}Rolle: Kombiniert{% else %}Role: Combined{% endif %}
+        {% else %}
+          {% if is_de %}Rolle: Backup-Server{% else %}Role: Backup Server{% endif %}
+        {% endif %}
+      </span>
       <span class="badge {% if host.healthy %}badge-ok{% else %}badge-err{% endif %}">
         {% if host.healthy %}{% if is_de %}● Server Online &amp; Gesund{% else %}● Server Online &amp; Healthy{% endif %}{% else %}{% if is_de %}● Health-Check Warnung{% else %}● Health Check Warning{% endif %}{% endif %}
       </span>
@@ -71,7 +101,51 @@
   {% endif %}
 </div>
 
-<!-- KPI GRID -->
+<!-- KPI GRID (ROLE-AWARE) -->
+{% if is_hotspare %}
+<div class="kpi-grid" id="hotspare-kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {% if is_de %}Hotspare-Stand (Letzter Sync){% else %}Hotspare Sync Freshness{% endif %}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zeitpunkt der letzten erfolgreichen inkrementellen FULL/DIFF/LOG-Synchronisierung vom WORM-Speicher auf diesen Hotspare-Server.{% else %}Timestamp of the latest successful incremental FULL/DIFF/LOG sync from WORM storage onto this hotspare server.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ hotspare_last_sync }}</div>
+    <div class="kpi-sub">{% if is_de %}Backup-Zeitpläne pausiert (Hotspare-Rolle){% else %}Backup schedules paused (Hotspare role){% endif %}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {% if is_de %}Letztes DBCC CHECKDB{% else %}Latest DBCC CHECKDB{% endif %}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis der nächtlichen physischen &amp; logischen Integritätsprüfung (DATA_PURITY) in isolierter *_DB2WORM_Check-Datenbank.{% else %}Outcome of the isolated nightly physical &amp; logical integrity verification (DATA_PURITY) via *_DB2WORM_Check.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ hotspare_last_checkdb }}</div>
+    <div class="kpi-sub">
+      {% if hotspare_checkdb_state == "ok" %}
+        <span class="badge badge-ok">DATA_PURITY OK</span>
+      {% else if hotspare_checkdb_state == "failed" %}
+        <span class="badge badge-err">{% if is_de %}Prüfung fehlgeschlagen{% else %}Check Failed{% endif %}</span>
+      {% else %}
+        <span class="badge badge-warn">{% if is_de %}Noch nicht geprüft{% else %}Not yet verified{% endif %}</span>
+      {% endif %}
+    </div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {% if is_de %}Aktive Warm-Standby-Tasks{% else %}Active Warm-Standby Tasks{% endif %}
+    </div>
+    <div class="kpi-value">{{ hotspare_task_count }}</div>
+    <div class="kpi-sub">{{ hotspare_synced_count }} {% if is_de %}DB(s) synchron{% else %}DB(s) synced{% endif %}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {% if is_de %}Notfall-Failover{% else %}Emergency Failover{% endif %}
+    </div>
+    <div class="kpi-value" style="font-size:1.05rem;">
+      <a class="btn btn-sm" href="/restore?lang={{ lang }}&theme={{ theme }}#section-standby">{% if is_de %}Standby &amp; Failover öffnen →{% else %}Open Standby &amp; Failover →{% endif %}</a>
+    </div>
+    <div class="kpi-sub">WITH RECOVERY · {% if is_de %}1-Klick-Umschaltung{% else %}1-click promote{% endif %}</div>
+  </div>
+</div>
+{% else %}
 <div class="kpi-grid">
   <div class="kpi-card">
     <div class="kpi-label">
@@ -103,6 +177,7 @@
     <div class="kpi-value">{{ last_restore_test }}</div>
   </div>
 </div>
+{% endif %}
 
 <!-- DBMS CONNECTIONS ON THIS SERVER -->
 <div class="card">

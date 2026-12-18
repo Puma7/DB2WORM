@@ -17,7 +17,7 @@ use db2worm_storage::{join_rel, normalize_rel_path};
 use serde::Serialize;
 
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
-use crate::jobs::{DatabaseSelectionMode, DbmsConnectionConfig, next_job_action_after};
+use crate::jobs::{DatabaseSelectionMode, DbmsConnectionConfig, ServerRole, next_job_action_after};
 use crate::pipeline::{check_network_gate, open_configured_storage};
 use crate::producers::MsSqlBackupProducer;
 use crate::scheduler::{ScheduledAction, next_due_action_after};
@@ -78,17 +78,27 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }
     };
 
-    // 1. Config, legacy databases, multi-server jobs & standby restore tasks (#102, #125)
+    // 1. Config, role, legacy databases, multi-server jobs & standby restore tasks (#102, #125)
+    let is_hotspare = cfg.server.role == ServerRole::Hotspare;
     let enabled_legacy_dbs = cfg.databases.iter().filter(|d| d.enabled).count();
     let enabled_jobs = cfg.jobs.iter().filter(|j| j.enabled).count();
     let enabled_restore_tasks = cfg.restore_tasks.iter().filter(|t| t.enabled).count();
     match cfg.validate() {
+        Ok(()) if is_hotspare && enabled_restore_tasks == 0 => checks.push(DoctorCheck {
+            name: "config".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "Valid (role=hotspare, {:?} mode), but 0 enabled [[restore_tasks]] configured yet",
+                cfg.mode
+            ),
+        }),
         Ok(()) if enabled_legacy_dbs > 0 || enabled_jobs > 0 || enabled_restore_tasks > 0 => {
             checks.push(DoctorCheck {
                 name: "config".to_string(),
                 status: CheckStatus::Ok,
                 detail: format!(
-                    "Valid ({:?} mode, {} enabled database(s), {} enabled job(s), {} restore task(s), {} connection(s))",
+                    "Valid (role={}, {:?} mode, {} enabled database(s), {} enabled job(s), {} restore task(s), {} connection(s))",
+                    cfg.server.role.as_str(),
                     cfg.mode,
                     enabled_legacy_dbs,
                     enabled_jobs,
@@ -101,7 +111,8 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
             name: "config".to_string(),
             status: CheckStatus::Warn,
             detail: format!(
-                "Valid ({:?} mode), but 0 enabled databases under [[databases]], 0 enabled jobs under [[jobs]], and 0 enabled [[restore_tasks]]",
+                "Valid (role={}, {:?} mode), but 0 enabled databases under [[databases]], 0 enabled jobs under [[jobs]], and 0 enabled [[restore_tasks]]",
+                cfg.server.role.as_str(),
                 cfg.mode
             ),
         }),
@@ -117,29 +128,39 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
-    let fmt_next = |act: ScheduledAction| -> String {
-        next_due_action_after(&cfg.schedule, cfg.mode, act, now).map_or_else(
-            || "none".to_string(),
-            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-        )
-    };
-    let next_full = fmt_next(full_action);
-    let next_diff = fmt_next(ScheduledAction::Diff);
-    let next_log = fmt_next(ScheduledAction::Log);
-    let next_rt = fmt_next(ScheduledAction::RestoreTest);
-    checks.push(DoctorCheck {
-        name: "schedule".to_string(),
-        status: if next_full == "none"
-            || (cfg.mode == OperatingMode::Production && next_log == "none")
-        {
-            CheckStatus::Fail
-        } else {
-            CheckStatus::Ok
-        },
-        detail: format!(
-            "Next runs — FULL: {next_full}, DIFF: {next_diff}, LOG: {next_log}, RestoreTest: {next_rt}"
-        ),
-    });
+    if is_hotspare {
+        checks.push(DoctorCheck {
+            name: "schedule".to_string(),
+            status: CheckStatus::Ok,
+            detail: format!(
+                "Backup schedule paused (server_role = hotspare; running {enabled_restore_tasks} enabled warm-standby / CHECKDB task(s))"
+            ),
+        });
+    } else {
+        let fmt_next = |act: ScheduledAction| -> String {
+            next_due_action_after(&cfg.schedule, cfg.mode, act, now).map_or_else(
+                || "none".to_string(),
+                |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+            )
+        };
+        let next_full = fmt_next(full_action);
+        let next_diff = fmt_next(ScheduledAction::Diff);
+        let next_log = fmt_next(ScheduledAction::Log);
+        let next_rt = fmt_next(ScheduledAction::RestoreTest);
+        checks.push(DoctorCheck {
+            name: "schedule".to_string(),
+            status: if next_full == "none"
+                || (cfg.mode == OperatingMode::Production && next_log == "none")
+            {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Ok
+            },
+            detail: format!(
+                "Next runs — FULL: {next_full}, DIFF: {next_diff}, LOG: {next_log}, RestoreTest: {next_rt}"
+            ),
+        });
+    }
 
     for job in cfg.jobs.iter().filter(|j| j.enabled) {
         let fmt_job_next = |act: ScheduledAction| -> String {
@@ -380,49 +401,80 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     } else {
         match open_configured_storage(cfg, smb_pw.as_ref()).await {
             Ok(backend) => {
-                let probe_res: Result<(), String> = async {
-                    let clean_base =
-                        normalize_rel_path(&cfg.storage.subdir).map_err(|e| e.to_string())?;
-                    let probe_dir = join_rel(&clean_base, "_worm_probes");
-                    backend
-                        .ensure_dir(&probe_dir)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    // Use `.part` suffix so S3 Object Lock Compliance buckets skip lock headers and allow clean deletion (#102).
-                    let probe_rel = join_rel(&probe_dir, &format!("doctor_{op_id}.txt.part"));
-                    let payload = b"db2worm-doctor-probe";
-                    backend
-                        .write_bytes(&probe_rel, payload)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let got = backend
-                        .read_bytes(&probe_rel)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if got != payload {
-                        return Err("storage read-back mismatch on probe object".to_string());
+                if is_hotspare {
+                    // Dedicated Hotspare Server B is encouraged to use Read-Only WORM credentials;
+                    // verify read/list access without attempting writes.
+                    let ro_res: Result<usize, String> = async {
+                        let clean_base =
+                            normalize_rel_path(&cfg.storage.subdir).map_err(|e| e.to_string())?;
+                        let entries = backend
+                            .list_dir(&clean_base)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(entries.len())
                     }
-                    let _ = backend.delete_file(&probe_rel).await;
-                    Ok(())
-                }
-                .await;
-                let _ = backend.close().await;
-                match probe_res {
-                    Ok(()) => checks.push(DoctorCheck {
-                        name: "storage".to_string(),
-                        status: CheckStatus::Ok,
-                        detail: format!(
-                            "Read/write verified (profile={:?}, max_worm={:?}): {}",
-                            cfg.storage.vendor_profile,
-                            assessment.max_achievable_level,
-                            assessment.guidance
-                        ),
-                    }),
-                    Err(err) => checks.push(DoctorCheck {
-                        name: "storage".to_string(),
-                        status: CheckStatus::Fail,
-                        detail: format!("Storage read/write probe failed: {err}"),
-                    }),
+                    .await;
+                    let _ = backend.close().await;
+                    match ro_res {
+                        Ok(count) => checks.push(DoctorCheck {
+                            name: "storage".to_string(),
+                            status: CheckStatus::Ok,
+                            detail: format!(
+                                "Read-only WORM source verified (hotspare role, {} entry/entries, profile={:?}, max_worm={:?})",
+                                count, cfg.storage.vendor_profile, assessment.max_achievable_level
+                            ),
+                        }),
+                        Err(err) => checks.push(DoctorCheck {
+                            name: "storage".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: format!("Hotspare read-only storage check failed: {err}"),
+                        }),
+                    }
+                } else {
+                    let probe_res: Result<(), String> = async {
+                        let clean_base =
+                            normalize_rel_path(&cfg.storage.subdir).map_err(|e| e.to_string())?;
+                        let probe_dir = join_rel(&clean_base, "_worm_probes");
+                        backend
+                            .ensure_dir(&probe_dir)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        // Use `.part` suffix so S3 Object Lock Compliance buckets skip lock headers and allow clean deletion (#102).
+                        let probe_rel = join_rel(&probe_dir, &format!("doctor_{op_id}.txt.part"));
+                        let payload = b"db2worm-doctor-probe";
+                        backend
+                            .write_bytes(&probe_rel, payload)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let got = backend
+                            .read_bytes(&probe_rel)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if got != payload {
+                            return Err("storage read-back mismatch on probe object".to_string());
+                        }
+                        let _ = backend.delete_file(&probe_rel).await;
+                        Ok(())
+                    }
+                    .await;
+                    let _ = backend.close().await;
+                    match probe_res {
+                        Ok(()) => checks.push(DoctorCheck {
+                            name: "storage".to_string(),
+                            status: CheckStatus::Ok,
+                            detail: format!(
+                                "Read/write verified (profile={:?}, max_worm={:?}): {}",
+                                cfg.storage.vendor_profile,
+                                assessment.max_achievable_level,
+                                assessment.guidance
+                            ),
+                        }),
+                        Err(err) => checks.push(DoctorCheck {
+                            name: "storage".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: format!("Storage read/write probe failed: {err}"),
+                        }),
+                    }
                 }
             }
             Err(err) => checks.push(DoctorCheck {
@@ -1203,5 +1255,26 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "secret_vault" && c.status == CheckStatus::Fail)
         );
+
+        // Dedicated Hotspare role pauses backup schedule & runs Read-Only WORM storage check cleanly!
+        let hs_tmp = tempfile::tempdir().unwrap();
+        let hs_worm = hs_tmp.path().join("worm");
+        std::fs::create_dir_all(hs_worm.join("DB2WORM")).unwrap();
+        let mut hs_cfg = DaemonConfig {
+            data_dir: hs_tmp.path().join("data"),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        hs_cfg.server.role = ServerRole::Hotspare;
+        hs_cfg.storage.local_path = Some(hs_worm);
+        hs_cfg.storage.smb_unc = None;
+        let hs_rep = run_doctor(&hs_cfg, Locale::En).await;
+        assert!(hs_rep.checks.iter().any(|c| c.name == "schedule"
+            && c.status == CheckStatus::Ok
+            && c.detail.contains("hotspare")));
+        assert!(hs_rep.checks.iter().any(|c| c.name == "storage"
+            && c.status == CheckStatus::Ok
+            && c.detail.contains("Read-only WORM source verified")));
     }
 }

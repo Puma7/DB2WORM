@@ -122,6 +122,10 @@ pub struct MsSqlRestoreScriptOptions<'a> {
     pub server_utc_offset_minutes: Option<i32>,
     /// Logical files captured via `RESTORE FILELISTONLY` for emitting `WITH MOVE` clauses (#41).
     pub logical_files: &'a [MsSqlLogicalFile],
+    /// Optional per-step logical file lists (parallel to `steps`). When provided, `MOVE` clauses
+    /// are emitted on each file's introducing step (FULL, DIFF, or LOG) rather than placing
+    /// post-FULL files on the first FULL statement.
+    pub per_step_logical_files: &'a [Vec<MsSqlLogicalFile>],
     /// Target directory on SQL Server host for relocated `.mdf`/`.ldf` files (defaults to `C:\SQLRestore`).
     pub relocate_data_dir: Option<&'a str>,
     /// Final recovery state (`RECOVERY`, `NORECOVERY`, or `STANDBY = N'...'`, #96).
@@ -142,6 +146,7 @@ impl Default for MsSqlRestoreScriptOptions<'_> {
             stop_at_utc: None,
             server_utc_offset_minutes: None,
             logical_files: &[],
+            per_step_logical_files: &[],
             relocate_data_dir: None,
             recovery_clause: MsSqlRecoveryClause::Recovery,
             use_checksum: true,
@@ -592,13 +597,54 @@ pub fn generate_mssql_restore_script_with_options(
         local_iso
     });
 
-    if opts.logical_files.is_empty() && !opts.allow_overwrite {
+    let use_per_step_files = opts.per_step_logical_files.len() == steps.len();
+    let has_any_logical = if use_per_step_files {
+        opts.per_step_logical_files.iter().any(|v| !v.is_empty())
+    } else {
+        !opts.logical_files.is_empty()
+    };
+    if !has_any_logical && !opts.allow_overwrite {
         sql.push_str("-- NOTE: Legacy manifest lacks RESTORE FILELISTONLY metadata; run `RESTORE FILELISTONLY` and add WITH MOVE if restoring side-by-side.\n");
     }
+
+    let mut known_logical: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut saw_primary_data = false;
+    let mut next_file_idx: usize = 0;
 
     let checksum_clause = if opts.use_checksum { ", CHECKSUM" } else { "" };
     for (idx, (kind, path)) in steps.iter().enumerate() {
         let q_path = quote_literal(path)?;
+        let step_files: &[MsSqlLogicalFile] = if use_per_step_files {
+            &opts.per_step_logical_files[idx]
+        } else if idx == 0 {
+            opts.logical_files
+        } else {
+            &[]
+        };
+        let mut step_move_clauses: Vec<String> = Vec::new();
+        for lf in step_files {
+            if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+                let dest_phys = build_relocate_dest_path(
+                    target_db_name,
+                    next_file_idx,
+                    lf,
+                    relocate_root,
+                    relocate_root,
+                    &mut saw_primary_data,
+                );
+                next_file_idx += 1;
+                step_move_clauses.push(format!(
+                    "MOVE {} TO {}",
+                    quote_literal(&lf.logical_name)?,
+                    quote_literal(&dest_phys)?
+                ));
+            }
+        }
+        let move_suffix = if step_move_clauses.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", step_move_clauses.join(", "))
+        };
         match kind {
             BackupKind::Full => {
                 let mut clauses = vec!["NORECOVERY".to_string()];
@@ -609,24 +655,7 @@ pub fn generate_mssql_restore_script_with_options(
                 if opts.allow_overwrite {
                     clauses.push("REPLACE".to_string());
                 }
-                if idx == 0 {
-                    let mut saw_primary_data = false;
-                    for (fidx, lf) in opts.logical_files.iter().enumerate() {
-                        let dest_phys = build_relocate_dest_path(
-                            target_db_name,
-                            fidx,
-                            lf,
-                            relocate_root,
-                            relocate_root,
-                            &mut saw_primary_data,
-                        );
-                        clauses.push(format!(
-                            "MOVE {} TO {}",
-                            quote_literal(&lf.logical_name)?,
-                            quote_literal(&dest_phys)?
-                        ));
-                    }
-                }
+                clauses.extend(step_move_clauses);
                 sql.push_str(&format!(
                     "RESTORE DATABASE {q_target} FROM DISK = {q_path} WITH {};\n",
                     clauses.join(", ")
@@ -634,17 +663,17 @@ pub fn generate_mssql_restore_script_with_options(
             }
             BackupKind::Diff => {
                 sql.push_str(&format!(
-                    "RESTORE DATABASE {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}, STATS = 10;\n"
+                    "RESTORE DATABASE {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}, STATS = 10{move_suffix};\n"
                 ));
             }
             BackupKind::Log => {
                 if let Some(ref iso) = stop_at_local_str {
                     sql.push_str(&format!(
-                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}, STOPAT = '{iso}';\n"
+                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}{move_suffix}, STOPAT = '{iso}';\n"
                     ));
                 } else {
                     sql.push_str(&format!(
-                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause};\n"
+                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}{move_suffix};\n"
                     ));
                 }
             }
@@ -890,7 +919,29 @@ pub fn generate_postgres_restore_powershell_script(
     dump_path: &str,
     globals_path: Option<&str>,
 ) -> Result<String, RestoreError> {
-    validate_pg_target_db(target_db_name, allow_overwrite, false)?;
+    generate_postgres_restore_powershell_script_with_options(
+        target_db_name,
+        allow_overwrite,
+        false,
+        dump_path,
+        globals_path,
+    )
+}
+
+/// Extended PowerShell PostgreSQL restore script generator allowing non-`_RestoreTest` renamed targets
+/// (such as `<db>_Recovered`) without emitting `dropdb.exe` when `allow_overwrite = false`.
+pub fn generate_postgres_restore_powershell_script_with_options(
+    target_db_name: &str,
+    allow_overwrite: bool,
+    skip_restore_test_suffix_guard: bool,
+    dump_path: &str,
+    globals_path: Option<&str>,
+) -> Result<String, RestoreError> {
+    validate_pg_target_db(
+        target_db_name,
+        allow_overwrite,
+        skip_restore_test_suffix_guard,
+    )?;
     let q_db = ps_quote_safe(target_db_name)?;
     let q_dump = ps_quote_safe(dump_path)?;
 

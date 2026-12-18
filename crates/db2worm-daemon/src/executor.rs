@@ -30,7 +30,8 @@ use crate::producers::{
 };
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 use crate::standby::{
-    StandbyPromoteSummary, StandbyTaskRunSummary, execute_standby_task_with_executor_opt,
+    DisasterRestoreOutcome, DisasterRestoreRequest, StandbyPromoteSummary, StandbyTaskRunSummary,
+    execute_one_time_disaster_restore_with_executor, execute_standby_task_with_executor_opt,
     promote_standby_task_with_executor,
 };
 
@@ -1929,6 +1930,89 @@ pub async fn promote_standby_mirror_task(
     }
 
     summary
+}
+
+/// Executes a guided one-time Disaster Recovery restore (Wizard 3) onto a saved DBMS connection
+/// directly from WORM storage, returning the measured RTO & `DBCC CHECKDB` result.
+pub async fn execute_one_time_disaster_restore(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    target_connection_id: &str,
+    req: &DisasterRestoreRequest,
+    smb_password_override: Option<&db2worm_core::SecretString>,
+    archive_password_override: Option<&db2worm_core::SecretString>,
+    op_id: OperationId,
+) -> DisasterRestoreOutcome {
+    let make_err = |msg: String| DisasterRestoreOutcome {
+        operation_id: op_id,
+        source_database: req.source_database.clone(),
+        target_database: req.target_database.clone(),
+        passed: false,
+        files_restored: 0,
+        duration_secs: 0,
+        covered_until_utc: None,
+        checkdb_passed: None,
+        summary: msg.clone(),
+        error: Some(msg),
+    };
+
+    let Some(target_conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(target_connection_id.trim()))
+        .cloned()
+    else {
+        return make_err(format!(
+            "Target DBMS connection '{target_connection_id}' not found in configuration."
+        ));
+    };
+
+    if let Err(err) = check_network_gate(cfg).await {
+        return make_err(format!(
+            "Network pre-flight gate blocked disaster restore: {err}"
+        ));
+    }
+
+    let archiver = SevenZipConfig::discover()
+        .and_then(SevenZipArchiver::new)
+        .ok();
+    let smb_pw = smb_password_override
+        .cloned()
+        .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD"));
+    let archive_pw = archive_password_override
+        .cloned()
+        .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
+
+    let backend = match open_configured_storage(cfg, smb_pw.as_ref()).await {
+        Ok(b) => b,
+        Err(err) => {
+            let mut safe = err.to_string();
+            if let Some(pw) = smb_pw.as_ref()
+                && !pw.expose().is_empty()
+            {
+                safe = safe.replace(pw.expose(), "***");
+            }
+            return make_err(format!(
+                "WORM storage connection failed for disaster restore: {safe}"
+            ));
+        }
+    };
+
+    let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
+    let outcome = execute_one_time_disaster_restore_with_executor(
+        req,
+        &target_conn,
+        backend.as_ref(),
+        archiver.as_ref(),
+        catalog,
+        &cfg.data_dir,
+        archive_pw.as_ref(),
+        &executor,
+        op_id,
+    )
+    .await;
+    let _ = backend.close().await;
+    outcome
 }
 
 #[cfg(test)]
