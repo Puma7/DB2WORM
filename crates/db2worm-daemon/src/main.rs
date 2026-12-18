@@ -412,6 +412,8 @@ mod tests {
         assert_eq!(Theme::parse_or_default("DARK"), Theme::Dark);
         assert_eq!(Theme::parse_or_default("light"), Theme::Light);
         assert_eq!(Theme::parse_or_default("other"), Theme::Light);
+        assert_eq!(Theme::Light.as_str(), "light");
+        assert_eq!(Theme::Dark.as_str(), "dark");
 
         let mut bad = cfg.clone();
         bad.bind_addr = "   ".to_string();

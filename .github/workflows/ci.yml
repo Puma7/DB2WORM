@@ -3,11 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  schedule:
+    # Weekly full mutation & coverage safety net (Sunday 03:00 UTC)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      full_mutations:
+        description: "Run full mutation matrix across all crates (ignore path filter)"
+        type: boolean
+        default: true
 
 env:
   CARGO_TERM_COLOR: always
-  GIT_DEFAULT_HASH: sha256
 
 permissions:
   contents: read
@@ -17,8 +26,185 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  detect-changes:
+    name: Detect Changed Paths & Crates
+    runs-on: ubuntu-latest
+    outputs:
+      rust_changed: ${{ steps.filter.outputs.rust_changed }}
+      full_mutations: ${{ steps.filter.outputs.full_mutations }}
+      has_mutations: ${{ steps.filter.outputs.has_mutations }}
+      mutation_matrix: ${{ steps.filter.outputs.mutation_matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths and build dynamic mutation matrix
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          INPUT_FULL_MUTATIONS: ${{ inputs.full_mutations }}
+        run: |
+          set -euo pipefail
+
+          full_run=false
+          if [[ "$EVENT_NAME" == "schedule" ]] || [[ "$REF_TYPE" == "tag" ]]; then
+            full_run=true
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_FULL_MUTATIONS:-true}" != "false" ]]; then
+              full_run=true
+            fi
+          fi
+
+          diff_base=""
+          if [[ "$EVENT_NAME" == "pull_request" ]] && [[ -n "$PR_BASE_SHA" ]]; then
+            diff_base="$PR_BASE_SHA"
+          elif [[ "$EVENT_NAME" == "push" ]] && [[ -n "$PUSH_BEFORE_SHA" ]] && [[ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+            diff_base="$PUSH_BEFORE_SHA"
+          fi
+
+          changed_files=""
+          if [[ "$full_run" != "true" ]]; then
+            if [[ -n "$diff_base" ]] && git cat-file -e "${diff_base}^{commit}" 2>/dev/null; then
+              changed_files="$(git diff --name-only "${diff_base}..HEAD")"
+            else
+              full_run=true
+            fi
+          fi
+
+          rust_changed=false
+          full_mutations=false
+          if [[ "$full_run" == "true" ]]; then
+            rust_changed=true
+            full_mutations=true
+          else
+            # Any Rust code, Cargo manifest/lock, CI workflow, packaging or installer change triggers Rust CI.
+            # Pure documentation / license / metadata PRs skip Rust builds and mutation suites cleanly.
+            if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$|packaging/|installer/)' <<< "$changed_files"; then
+              rust_changed=true
+            fi
+            # Run full mutation suite when CI workflow, workspace manifest, or lockfile changes.
+            if grep -Eq '^(\.github/workflows/ci\.yml$|Cargo\.toml$|Cargo\.lock$)' <<< "$changed_files"; then
+              full_mutations=true
+            fi
+          fi
+
+          # Define all 8 critical mutation targets (db2worm-daemon split into scheduler & config for parallel speed).
+          # Each watch_regex covers BOTH the mutated production files AND every test file that exercises them so
+          # weakened test assertions always trigger that crate's full mutation suite (AGENTS.md zero-surviving-mutants).
+          read -r -d '' ALL_TARGETS <<'JSON' || true
+          [
+            {
+              "label": "db2worm-core",
+              "cache_key": "core",
+              "crate": "db2worm-core",
+              "files": "--file crates/db2worm-core/src/manifest.rs --file crates/db2worm-core/src/hash.rs --file crates/db2worm-core/src/i18n.rs --file crates/db2worm-core/src/observability.rs",
+              "extra_mutants_args": "",
+              "watch_regex": "^crates/db2worm-core/(src|tests)/"
+            },
+            {
+              "label": "db2worm-storage",
+              "cache_key": "storage",
+              "crate": "db2worm-storage",
+              "files": "--file crates/db2worm-storage/src/protocol.rs --file crates/db2worm-storage/src/backend.rs --file crates/db2worm-storage/src/profiles.rs",
+              "extra_mutants_args": "",
+              "watch_regex": "^crates/db2worm-storage/(src|tests)/"
+            },
+            {
+              "label": "db2worm-db-mssql",
+              "cache_key": "mssql",
+              "crate": "db2worm-db-mssql",
+              "files": "--file crates/db2worm-db-mssql/src/chain.rs --file crates/db2worm-db-mssql/src/maintenance.rs",
+              "extra_mutants_args": "",
+              "watch_regex": "^crates/db2worm-db-mssql/(src|tests)/"
+            },
+            {
+              "label": "db2worm-db-postgres",
+              "cache_key": "postgres",
+              "crate": "db2worm-db-postgres",
+              "files": "--file crates/db2worm-db-postgres/src/chain.rs",
+              "extra_mutants_args": "",
+              "watch_regex": "^crates/db2worm-db-postgres/(src|tests)/"
+            },
+            {
+              "label": "db2worm-catalog",
+              "cache_key": "catalog",
+              "crate": "db2worm-catalog",
+              "files": "--file crates/db2worm-catalog/src/forecast.rs --file crates/db2worm-catalog/src/retention.rs",
+              "extra_mutants_args": "",
+              "watch_regex": "^crates/db2worm-catalog/(src|tests)/"
+            },
+            {
+              "label": "db2worm-notify",
+              "cache_key": "notify",
+              "crate": "db2worm-notify",
+              "files": "--file crates/db2worm-notify/src/dedup.rs",
+              "extra_mutants_args": "",
+              "watch_regex": "^crates/db2worm-notify/(src|tests)/"
+            },
+            {
+              "label": "db2worm-daemon (scheduler)",
+              "cache_key": "daemon-scheduler",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/scheduler.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
+              "watch_regex": "^crates/db2worm-daemon/src/(scheduler|main)\\.rs$"
+            },
+            {
+              "label": "db2worm-daemon (config)",
+              "cache_key": "daemon-config",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/config.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+            }
+          ]
+          JSON
+
+          if [[ "$full_mutations" == "true" ]]; then
+            selected_matrix="$(jq -c '[.[] | del(.watch_regex)]' <<< "$ALL_TARGETS")"
+          else
+            selected_matrix="$(jq -c --arg files "$changed_files" '
+              [
+                .[]
+                | select(.watch_regex as $re | ($files | split("\n") | any(test($re))))
+                | del(.watch_regex)
+              ]
+            ' <<< "$ALL_TARGETS")"
+          fi
+
+          selected_count="$(jq 'length' <<< "$selected_matrix")"
+          has_mutations=false
+          if [[ "$selected_count" -gt 0 ]]; then
+            has_mutations=true
+          fi
+
+          {
+            echo "rust_changed=${rust_changed}"
+            echo "full_mutations=${full_mutations}"
+            echo "has_mutations=${has_mutations}"
+            echo "mutation_matrix=${selected_matrix}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "rust_changed=${rust_changed} full_mutations=${full_mutations} has_mutations=${has_mutations} selected_targets=${selected_count}"
+
+  docs-only-check:
+    name: Docs / Metadata Only (Rust CI Skipped)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.rust_changed == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm no Rust, Cargo, CI, or packaging files changed
+        run: echo "Only documentation or metadata files changed — Rust builds, coverage, and mutation suites skipped."
+
   check-and-test:
     name: Build, Lint & Test (${{ matrix.os }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.rust_changed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -32,9 +218,17 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: nextest
+
       - name: Install 7-Zip on Ubuntu
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y 7zip
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -43,20 +237,23 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run full workspace unit, integration & E2E chaos tests
-        run: cargo test --workspace
+        run: cargo nextest run --workspace --no-fail-fast
 
       - name: Smoke-test all 3 DB2WORM binaries
         run: |
-          cargo run -p db2worm-daemon -- --version
-          cargo run -p db2worm-daemon -- print-systemd
-          cargo run -p db2worm-daemon -- print-windows-service
-          cargo run -p db2worm-daemon -- test-storage --help
-          cargo run -p db2worm-daemon -- run-standby --help
-          cargo run -p db2worm-watch -- --help
-          cargo run -p db2worm-restore -- --help
+          cargo build --bins
+          ./target/debug/db2wormd --version
+          ./target/debug/db2wormd print-systemd
+          ./target/debug/db2wormd print-windows-service
+          ./target/debug/db2wormd test-storage --help
+          ./target/debug/db2wormd run-standby --help
+          ./target/debug/db2worm-watch --help
+          ./target/debug/db2worm-restore --help
 
   coverage:
     name: Coverage Gate (>=95% core & logic)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -66,49 +263,74 @@ jobs:
         with:
           components: llvm-tools-preview
 
-      - name: Install 7-Zip
-        run: sudo apt-get update && sudo apt-get install -y 7zip
+      - name: Cache Cargo registry and llvm-cov artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: llvm-cov
 
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
+      - name: Install 7-Zip
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip
+
+      - name: Install cargo-llvm-cov and cargo-nextest
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-llvm-cov,nextest
 
       - name: Enforce >= 95% line coverage on core, chain, storage, catalog, notify, watch, restore & scheduler modules
         # External network/socket/SCM entrypoints are tested via docker/docker-compose.test.yml.
         run: >
-          cargo llvm-cov --workspace
+          cargo llvm-cov nextest --workspace
           --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale/src/cli\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web\.rs|db2worm-daemon/src/pipeline\.rs|db2worm-daemon/src/producers\.rs|db2worm-daemon/src/executor\.rs|db2worm-daemon/src/doctor\.rs)$'
           --fail-under-lines 95
           --summary-only
 
   mutation-tests:
-    name: Mutation Testing (${{ matrix.crate }})
+    name: Mutation Testing (${{ matrix.label }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has_mutations == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - crate: db2worm-core
-            files: "--file crates/db2worm-core/src/manifest.rs --file crates/db2worm-core/src/hash.rs --file crates/db2worm-core/src/i18n.rs --file crates/db2worm-core/src/observability.rs"
-          - crate: db2worm-storage
-            files: "--file crates/db2worm-storage/src/protocol.rs --file crates/db2worm-storage/src/backend.rs --file crates/db2worm-storage/src/profiles.rs"
-          - crate: db2worm-db-mssql
-            files: "--file crates/db2worm-db-mssql/src/chain.rs --file crates/db2worm-db-mssql/src/maintenance.rs"
-          - crate: db2worm-db-postgres
-            files: "--file crates/db2worm-db-postgres/src/chain.rs"
-          - crate: db2worm-catalog
-            files: "--file crates/db2worm-catalog/src/forecast.rs --file crates/db2worm-catalog/src/retention.rs"
-          - crate: db2worm-notify
-            files: "--file crates/db2worm-notify/src/dedup.rs"
-          - crate: db2worm-daemon
-            files: "--file crates/db2worm-daemon/src/scheduler.rs --file crates/db2worm-daemon/src/config.rs"
+        include: ${{ fromJson(needs.detect-changes.outputs.mutation_matrix) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Install cargo-mutants
-        uses: taiki-e/install-action@c9e463e7e6cfa36ddea45a233b6383e7329f7747 # cargo-mutants
+      - name: Cache Cargo registry and mutation target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants-${{ matrix.cache_key }}
 
-      - name: Run mutation tests on ${{ matrix.crate }}
-        run: cargo mutants -p ${{ matrix.crate }} ${{ matrix.files }} --timeout 60
+      - name: Install cargo-mutants and cargo-nextest
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-mutants,nextest
+
+      - name: Run mutation tests on ${{ matrix.label }}
+        shell: bash
+        env:
+          # Step-level override wins after dtolnay/rust-toolchain and Swatinem/rust-cache
+          # (both write CARGO_INCREMENTAL=0 into $GITHUB_ENV), making per-mutant rebuilds ~10x faster.
+          CARGO_INCREMENTAL: "1"
+          MUT_CRATE: ${{ matrix.crate }}
+          MUT_FILES: ${{ matrix.files }}
+          MUT_EXTRA_ARGS: ${{ matrix.extra_mutants_args }}
+        run: |
+          set -euo pipefail
+
+          # Split word-separated args safely into arrays.
+          read -r -a file_args <<< "$MUT_FILES"
+          extra_args=()
+          if [[ -n "$MUT_EXTRA_ARGS" ]]; then
+            read -r -a extra_args <<< "$MUT_EXTRA_ARGS"
+          fi
+
+          cmd=(cargo mutants --in-place --test-tool=nextest -p "$MUT_CRATE" "${file_args[@]}" --timeout 60)
+          if [[ "${#extra_args[@]}" -gt 0 ]]; then
+            cmd+=("${extra_args[@]}")
+          fi
+          echo "Running: ${cmd[*]}"
+          "${cmd[@]}"
