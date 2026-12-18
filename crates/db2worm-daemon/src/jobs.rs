@@ -848,6 +848,7 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
         "DB2WORM_TELEGRAM_BOT_TOKEN",
         "DB2WORM_ADMIN_TOKEN",
         "DB2WORM_SCRIPTS_DIR",
+        "PGPASSWORD",
     ];
     const FORBIDDEN_PREFIXES: &[&str] = &["AWS_", "AZURE_", "GOOGLE_", "GCP_", "GITHUB_", "SSH_"];
     if FORBIDDEN_EXACT.contains(&upper.as_str())
@@ -861,6 +862,114 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
 }
 
 /// Validates multi-server identity, DBMS connections, backup jobs, and restore/mirror tasks.
+/// Normalizes a database instance endpoint tuple so loopback aliases (`127.0.0.1`, `localhost`,
+/// `::1`, `.`, `(local)`) and default ports compare identically (#27).
+#[must_use]
+pub fn normalize_db_instance_key(
+    engine: DatabaseEngine,
+    host: &str,
+    port: Option<u16>,
+    instance_name: Option<&str>,
+) -> (DatabaseEngine, String, u16, String) {
+    let h = host.trim().to_ascii_lowercase();
+    let canon_host = match h.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "." | "(local)" => "localhost".to_string(),
+        _ => h,
+    };
+    let inst = instance_name
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let eff_port = match port {
+        Some(p) if p > 0 => p,
+        _ if engine == DatabaseEngine::PostgreSql => 5432,
+        _ if !inst.is_empty() => 0,
+        _ => 1433,
+    };
+    (engine, canon_host, eff_port, inst)
+}
+
+/// Single Source of Truth safety guard refusing any Hotspare / standby restore task that would
+/// overwrite an active backup source database on the same DBMS instance (#27).
+#[must_use]
+pub fn check_hotspare_source_collision(
+    legacy_databases: &[crate::config::DatabaseTargetConfig],
+    connections: &[DbmsConnectionConfig],
+    jobs: &[BackupJobConfig],
+    target_conn: &DbmsConnectionConfig,
+    source_database: &str,
+    target_database_name: Option<&str>,
+) -> Option<String> {
+    let target_key = normalize_db_instance_key(
+        target_conn.engine,
+        &target_conn.host,
+        target_conn.port,
+        target_conn.instance_name.as_deref(),
+    );
+    let mut same_instance_all_non_system = false;
+    let mut active_source_dbs: Vec<String> = Vec::new();
+    for db in legacy_databases.iter().filter(|d| d.enabled) {
+        if normalize_db_instance_key(db.engine, &db.host, db.port, db.instance_name.as_deref())
+            == target_key
+        {
+            active_source_dbs.push(db.name.trim().to_string());
+        }
+    }
+    for job in jobs.iter().filter(|j| j.enabled) {
+        if let Some(src_conn) = connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id) && c.enabled)
+            && normalize_db_instance_key(
+                src_conn.engine,
+                &src_conn.host,
+                src_conn.port,
+                src_conn.instance_name.as_deref(),
+            ) == target_key
+        {
+            match job.selection_mode {
+                DatabaseSelectionMode::AllNonSystem => {
+                    same_instance_all_non_system = true;
+                }
+                DatabaseSelectionMode::Selected => {
+                    for db_name in &job.selected_databases {
+                        if !db_name.trim().is_empty() {
+                            active_source_dbs.push(db_name.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !same_instance_all_non_system && active_source_dbs.is_empty() {
+        return None;
+    }
+    if same_instance_all_non_system {
+        return Some(
+            "Safety guard: Hotspare target points to a database instance with an active 'All Non-System Databases' backup job. Overwriting databases on that same instance risks dropping live production databases — point the Hotspare task at a separate Server B or switch the backup job to Selected Databases with a distinct Target Database Name.".to_string(),
+        );
+    }
+    if source_database.trim() == "*" {
+        return Some(
+            "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring would overwrite live production databases — point the Hotspare task at a separate Server B or choose a single source database with a distinct target database name (e.g. 'SalesDb_Standby').".to_string(),
+        );
+    }
+    let effective_target = target_database_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| source_database.trim());
+    if effective_target.eq_ignore_ascii_case(source_database.trim())
+        || active_source_dbs
+            .iter()
+            .any(|src| src.eq_ignore_ascii_case(effective_target))
+    {
+        return Some(format!(
+            "Safety guard: Hotspare target database '{effective_target}' collides with an active backup source on the same database instance. Enter a distinct Target Database Name (e.g. '{}_Standby') that is not backed up by this instance.",
+            source_database.trim()
+        ));
+    }
+    None
+}
+
 pub fn validate_multi_server_config(
     server: &ServerIdentityConfig,
     connections: &[DbmsConnectionConfig],
@@ -1042,6 +1151,21 @@ pub fn validate_multi_server_config(
                 "Restore task '{}': checkdb_hour_utc must be 0..=23 (got {h})",
                 task.name
             ));
+        }
+        if task.enabled
+            && let Some(target_conn) = connections
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(task.target_connection_id.trim()) && c.enabled)
+            && let Some(reason) = check_hotspare_source_collision(
+                &[],
+                connections,
+                jobs,
+                target_conn,
+                &task.source_database,
+                task.target_database_name.as_deref(),
+            )
+        {
+            return Err(format!("Restore task '{}': {reason}", task.name));
         }
     }
 
@@ -1572,7 +1696,7 @@ mod tests {
             validate_multi_server_config(
                 &server,
                 std::slice::from_ref(&conn),
-                &[job],
+                &[job.clone()],
                 &[dangling_rt_job]
             )
             .is_err()
@@ -1790,5 +1914,26 @@ mod tests {
         let legacy_server: ServerIdentityConfig =
             toml::from_str("server_name = \"LegacyHost\"\ntimezone = \"UTC\"\n").unwrap();
         assert_eq!(legacy_server.role, ServerRole::Backup);
+
+        // Hotspare source-collision guard enforced inside validate_multi_server_config (#27)
+        let mut enabled_job = job.clone();
+        enabled_job.enabled = true;
+        enabled_job.selection_mode = DatabaseSelectionMode::Selected;
+        enabled_job.selected_databases = vec!["erp".to_string()];
+        let mut colliding_rt = rt.clone();
+        colliding_rt.enabled = true;
+        colliding_rt.source_database = "erp".to_string();
+        colliding_rt.target_database_name = None;
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&enabled_job),
+                &[colliding_rt],
+            )
+            .is_err()
+        );
+        // PGPASSWORD is forbidden in database password_env (#20).
+        assert!(validate_db_password_env_name("PGPASSWORD").is_err());
     }
 }

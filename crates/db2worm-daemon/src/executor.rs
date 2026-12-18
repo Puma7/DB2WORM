@@ -160,11 +160,16 @@ pub fn load_observed_worm_level(
         .map_or(WormProtectionLevel::Standard, |s| s.observed_level)
 }
 
+static WORM_PROBE_STATE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn save_observed_worm_level(
     data_dir: &std::path::Path,
     target_id: &str,
     level: WormProtectionLevel,
 ) {
+    let _guard = WORM_PROBE_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let _ = std::fs::create_dir_all(data_dir);
     let path = data_dir.join("worm_probe_state.json");
     let mut map = load_worm_probe_map(&path);
