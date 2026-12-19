@@ -106,15 +106,21 @@ class BumpVersionTests(unittest.TestCase):
         )
         self.assertIn("## [1.0.0-rc.15] - 2026-12-20\n\n### Changed\n- Maintenance release.", cl_empty_out)
 
-    def test_end_to_end_cli_dry_run_on_real_repo_and_temp_write(self) -> None:
+    def test_end_to_end_cli_dry_run_and_temp_write(self) -> None:
+        # Inspect the live workspace (valid for every supported SemVer, including rc.99)
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         cur, members = bv.read_workspace_info(repo_root)
         self.assertGreaterEqual(len(members), 10)
+        self.assertTrue(cur.canonical)
         self.assertEqual(bv.main(["--repo-root", str(repo_root), "--inspect"]), 0)
-        self.assertEqual(
-            bv.main(["--repo-root", str(repo_root), "--bump", "rc", "--dry-run"]), 0
-        )
 
+        # Verify rc.99 boundary explicitly: rc.99 -> stable succeeds, rc.99 -> rc rejects
+        rc99 = bv.parse_version("1.0.0-rc.99")
+        self.assertEqual(bv.compute_next_version(rc99, "stable").canonical, "1.0.0")
+        with self.assertRaises(ValueError):
+            bv.compute_next_version(rc99, "rc")
+
+        # Exercise --bump --dry-run and real file writes against a fixed fixture
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             (root / "crates" / "demo").mkdir(parents=True)
@@ -135,6 +141,15 @@ class BumpVersionTests(unittest.TestCase):
                 "# Changelog\n\n## [Unreleased]\n\n### Added\n- Demo.\n",
                 encoding="utf-8",
             )
+            self.assertEqual(
+                bv.main(["--repo-root", str(root), "--bump", "rc", "--dry-run"]), 0
+            )
+            # Dry-run must leave fixture untouched
+            self.assertIn(
+                'version = "1.0.0-rc.14"',
+                (root / "Cargo.toml").read_text(encoding="utf-8"),
+            )
+
             gh_out = root / "gh_out.txt"
             rc = bv.main(
                 [

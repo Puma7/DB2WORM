@@ -328,6 +328,8 @@ jobs:
     needs: detect-release
     if: needs.detect-release.outputs.should_release == 'true' && needs.detect-release.outputs.should_publish == 'true'
     uses: ./.github/workflows/integration.yml
+    with:
+      release_gate: true
     permissions:
       contents: read
 
