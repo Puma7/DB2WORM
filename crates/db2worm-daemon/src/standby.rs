@@ -1352,9 +1352,12 @@ impl RestoreTestOwnershipStore {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| "-".to_string());
+        let engine_slug = match engine {
+            DatabaseEngine::MsSql => "mssql",
+            DatabaseEngine::PostgreSql => "postgresql",
+        };
         format!(
-            "{}:{}:{eff_port}:{inst}:{}",
-            engine.as_str(),
+            "{engine_slug}:{}:{eff_port}:{inst}:{}",
             host.trim().to_ascii_lowercase(),
             db2worm_core::db_name_key(engine, target_db),
         )

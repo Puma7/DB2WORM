@@ -2258,7 +2258,7 @@ pub async fn execute_automated_restore_test_with_timelines(
                     timeline
                         .manifests
                         .iter()
-                        .find(|m| m.backup_id == step.backup_id)
+                        .find(|m| m.archive_file_name == step.file_path)
                 })
                 .collect();
             ensure_restore_test_local_disk_space(

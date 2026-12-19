@@ -1700,7 +1700,7 @@ fn normalize_endpoint_host(raw: &str) -> String {
     }
 }
 
-fn same_db_endpoint(conn: &DbmsConnectionConfig, db: &DatabaseTargetConfig) -> bool {
+fn same_db_endpoint(conn: &DbmsConnectionConfig, db: &crate::config::DatabaseTargetConfig) -> bool {
     if conn.engine != db.engine {
         return false;
     }
@@ -2998,6 +2998,10 @@ mod tests {
 
     #[test]
     fn resolve_live_restore_verifier_never_silently_falls_back_to_source_server() {
+        use super::{
+            DaemonConfig, DatabaseEngine, RestoreTestTargetKind, describe_restore_test_target,
+            resolve_live_restore_verifier,
+        };
         let mut cfg = DaemonConfig::default();
         let prod_conn = crate::jobs::DbmsConnectionConfig {
             id: "prod-sql".to_string(),
