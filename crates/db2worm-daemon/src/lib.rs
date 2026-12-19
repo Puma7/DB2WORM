@@ -1,3 +1,4 @@
+pub mod benchmark;
 pub mod config;
 pub mod discovery;
 pub mod doctor;
@@ -29,6 +30,17 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+pub use benchmark::{
+    BenchmarkProfileResult, BenchmarkProfileSpec, BenchmarkRecommendation, BenchmarkSampleSource,
+    COMPRESSION_BENCHMARKS_FILE, ChosenBenchmarkSetting, CompressionBenchmarkRecord,
+    CompressionBenchmarkRequest, CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB,
+    DEFAULT_SAMPLE_MIB, MAX_BENCHMARK_HISTORY_ENTRIES, MAX_BENCHMARK_PROFILE_TIMEOUT_SECS,
+    MAX_PROJECTED_DB_GB, MAX_SAMPLE_MIB, MAX_WEB_BENCHMARK_THREADS, MAX_WEB_SAMPLE_MIB,
+    MIN_PROJECTED_DB_GB, MIN_SAMPLE_MIB, RECOMMENDATION_MAX_MINUTES, TIMEOUT_WARNING_MINUTES,
+    compute_profile_metrics, copy_sample_slice, default_benchmark_profiles, format_profile_label,
+    generate_realistic_db_sample, render_benchmark_text, run_compression_benchmark,
+    select_recommendation, validate_benchmark_request,
+};
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig, OperatingMode,
     ScheduleConfig, StorageTargetConfig, Theme, UpdateChannel, UpdateConfig,

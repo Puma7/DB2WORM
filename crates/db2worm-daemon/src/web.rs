@@ -38,6 +38,12 @@ use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_p
 use serde::{Deserialize, Serialize};
 
 use crate::JobCoordinator;
+use crate::benchmark::{
+    BenchmarkSampleSource, CompressionBenchmarkRecord, CompressionBenchmarkRequest,
+    CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB, MAX_WEB_BENCHMARK_THREADS,
+    MAX_WEB_SAMPLE_MIB, default_benchmark_profiles, run_compression_benchmark,
+    validate_benchmark_request,
+};
 use crate::config::{
     DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel,
     extract_tailscale_ip_from_storage, is_loopback_bind,
@@ -1708,6 +1714,39 @@ struct DashboardTemplate {
     csrf_token: String,
 }
 
+struct BenchmarkResultRowView {
+    format_value: String,
+    level: u8,
+    label: String,
+    ratio_pct: String,
+    savings_pct: String,
+    throughput: String,
+    projected_archive_gb: String,
+    projected_minutes: String,
+    is_recommended: bool,
+    exceeds_timeout: bool,
+    is_chosen: bool,
+}
+
+struct BenchmarkRecordView {
+    id: String,
+    created_utc: String,
+    server_name: String,
+    os: String,
+    cpu_count: usize,
+    seven_zip_version: String,
+    seven_zip_sha256_prefix: String,
+    sample_label: String,
+    sample_mib: String,
+    projected_db_gb: u64,
+    threads: u8,
+    encrypted: bool,
+    recommended_label: String,
+    recommended_reason: String,
+    chosen_label: String,
+    results: Vec<BenchmarkResultRowView>,
+}
+
 #[derive(Template)]
 #[template(path = "jobs.html")]
 struct BackupJobsTemplate {
@@ -1734,6 +1773,8 @@ struct BackupJobsTemplate {
     show_editor: bool,
     smtp_configured: bool,
     archive_pw_set: bool,
+    benchmark_history: Vec<BenchmarkRecordView>,
+    default_projected_db_gb: u64,
 }
 
 struct PlanStepView {
@@ -1989,6 +2030,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/backup-jobs/save", post(save_backup_job_handler))
         .route("/backup-jobs/delete", post(delete_backup_job_handler))
         .route("/backup-jobs/run", post(run_backup_job_handler))
+        .route(
+            "/api/benchmark/compression/history",
+            get(benchmark_history_handler),
+        )
+        .route(
+            "/api/benchmark/compression/run",
+            post(benchmark_run_handler),
+        )
+        .route(
+            "/api/benchmark/compression/choose",
+            post(benchmark_choose_handler),
+        )
         .route("/restore", get(restore_handler))
         .route("/restore/tasks/save", post(save_restore_task_handler))
         .route("/restore/tasks/toggle", post(toggle_restore_task_handler))
@@ -8022,6 +8075,113 @@ fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTa
         .collect()
 }
 
+fn archive_format_slug(fmt: ArchiveFormat) -> &'static str {
+    match fmt {
+        ArchiveFormat::SevenZip => "seven_zip",
+        ArchiveFormat::Zip => "zip",
+        ArchiveFormat::None => "none",
+    }
+}
+
+fn build_benchmark_record_views(
+    records: &[CompressionBenchmarkRecord],
+    locale: Locale,
+) -> Vec<BenchmarkRecordView> {
+    let is_de = locale == Locale::De;
+    records
+        .iter()
+        .map(|rec| {
+            let sample_label = match &rec.sample_source {
+                BenchmarkSampleSource::SyntheticDbPages => {
+                    if is_de {
+                        "Synthetische DB-Pages".to_string()
+                    } else {
+                        "Synthetic DB pages".to_string()
+                    }
+                }
+                BenchmarkSampleSource::ExistingFile { file_name } => file_name.clone(),
+            };
+            let chosen_label = rec
+                .chosen
+                .as_ref()
+                .map(|c| {
+                    let lbl = crate::benchmark::format_profile_label(c.format, c.level);
+                    match c.job_name.as_deref() {
+                        Some(jn) if !jn.is_empty() => format!("{lbl} ({jn})"),
+                        _ => lbl,
+                    }
+                })
+                .unwrap_or_default();
+            let results = rec
+                .results
+                .iter()
+                .map(|r| {
+                    let is_chosen = rec
+                        .chosen
+                        .as_ref()
+                        .is_some_and(|c| c.format == r.format && c.level == r.level);
+                    BenchmarkResultRowView {
+                        format_value: archive_format_slug(r.format).to_string(),
+                        level: r.level,
+                        label: r.label.clone(),
+                        ratio_pct: format!("{:.1}%", r.compression_ratio_percent),
+                        savings_pct: format!("{:.1}%", r.space_savings_percent),
+                        throughput: format!("{:.1} MiB/s", r.throughput_mib_per_sec),
+                        projected_archive_gb: format!("{:.1} GiB", r.projected_archive_gb),
+                        projected_minutes: format!("{:.1} min", r.projected_duration_minutes),
+                        is_recommended: r.format == rec.recommendation.format
+                            && r.level == rec.recommendation.level,
+                        exceeds_timeout: r.exceeds_timeout_budget,
+                        is_chosen,
+                    }
+                })
+                .collect();
+            BenchmarkRecordView {
+                id: rec.id.to_string(),
+                created_utc: rec.created_at_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
+                server_name: rec.server_name.clone(),
+                os: rec.os.clone(),
+                cpu_count: rec.cpu_count,
+                seven_zip_version: rec.seven_zip_version.clone(),
+                seven_zip_sha256_prefix: rec.seven_zip_sha256_prefix.clone(),
+                sample_label,
+                sample_mib: format!("{:.1}", rec.sample_size_bytes as f64 / (1024.0 * 1024.0)),
+                projected_db_gb: rec.projected_db_gb,
+                threads: rec.threads,
+                encrypted: rec.encrypted,
+                recommended_label: crate::benchmark::format_profile_label(
+                    rec.recommendation.format,
+                    rec.recommendation.level,
+                ),
+                recommended_reason: if is_de {
+                    rec.recommendation.reason_de.clone()
+                } else {
+                    rec.recommendation.reason_en.clone()
+                },
+                chosen_label,
+                results,
+            }
+        })
+        .collect()
+}
+
+fn suggested_projected_db_gb(catalog: &Mutex<CatalogStore>) -> u64 {
+    let max_bytes = catalog
+        .lock()
+        .ok()
+        .and_then(|cat| cat.list_backups(None, 200).ok())
+        .into_iter()
+        .flatten()
+        .map(|row| row.manifest.original_size_bytes)
+        .max()
+        .unwrap_or(0);
+    if max_bytes == 0 {
+        return DEFAULT_PROJECTED_DB_GB;
+    }
+    let gib = max_bytes.div_ceil(1024 * 1024 * 1024);
+    gib.max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_backup_jobs_page(
     cfg: &DaemonConfig,
@@ -8033,7 +8193,7 @@ fn render_backup_jobs_page(
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
-    render_backup_jobs_page_with_draft(
+    render_backup_jobs_page_with_draft_and_db_gb(
         cfg,
         csrf_token,
         locale,
@@ -8041,6 +8201,7 @@ fn render_backup_jobs_page(
         edit_id,
         force_new,
         None,
+        DEFAULT_PROJECTED_DB_GB,
         status_message,
         status_is_error,
     )
@@ -8055,6 +8216,33 @@ fn render_backup_jobs_page_with_draft(
     edit_id: Option<&str>,
     force_new: bool,
     draft_job: Option<BackupJobConfig>,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
+    render_backup_jobs_page_with_draft_and_db_gb(
+        cfg,
+        csrf_token,
+        locale,
+        theme,
+        edit_id,
+        force_new,
+        draft_job,
+        DEFAULT_PROJECTED_DB_GB,
+        status_message,
+        status_is_error,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_backup_jobs_page_with_draft_and_db_gb(
+    cfg: &DaemonConfig,
+    csrf_token: &str,
+    locale: Locale,
+    theme: Theme,
+    edit_id: Option<&str>,
+    force_new: bool,
+    draft_job: Option<BackupJobConfig>,
+    default_projected_db_gb: u64,
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
@@ -8081,6 +8269,7 @@ fn render_backup_jobs_page_with_draft(
     let archive_pw_set = vault_snap
         .source_for(&editing_job.compression.password_env)
         .is_configured();
+    let bench_records = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
 
     render_template(BackupJobsTemplate {
         is_de: locale == Locale::De,
@@ -8111,6 +8300,8 @@ fn render_backup_jobs_page_with_draft(
         show_editor,
         smtp_configured: cfg.notify.smtp.is_some(),
         archive_pw_set,
+        benchmark_history: build_benchmark_record_views(&bench_records, locale),
+        default_projected_db_gb,
     })
 }
 
@@ -8121,13 +8312,16 @@ async fn backup_jobs_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    render_backup_jobs_page(
+    let db_gb = suggested_projected_db_gb(&state.catalog);
+    render_backup_jobs_page_with_draft_and_db_gb(
         &cfg,
         &state.csrf_token,
         locale,
         theme,
         params.edit.as_deref(),
         params.new.is_some(),
+        None,
+        db_gb,
         String::new(),
         false,
     )
@@ -12094,4 +12288,232 @@ async fn wizard_disaster_execute_handler(
         operation_id: job_id.to_string(),
     })
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BenchmarkRunRequest {
+    csrf_token: Option<String>,
+    sample_mib: Option<u64>,
+    projected_db_gb: Option<u64>,
+    threads: Option<u8>,
+    priority: Option<String>,
+    encrypted: Option<bool>,
+    job_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BenchmarkChooseRequest {
+    csrf_token: Option<String>,
+    benchmark_id: String,
+    format: String,
+    level: u8,
+    job_id: Option<String>,
+}
+
+async fn benchmark_history_handler(State(state): State<Arc<AppState>>) -> Response {
+    let data_dir = state.config_snapshot().data_dir.clone();
+    match tokio::task::spawn_blocking(move || CompressionBenchmarkStore::load(&data_dir)).await {
+        Ok(Ok(records)) => {
+            Json(serde_json::json!({ "ok": true, "records": records })).into_response()
+        }
+        Ok(Err(err)) => Json(serde_json::json!({ "ok": false, "error": err })).into_response(),
+        Err(err) => {
+            Json(serde_json::json!({ "ok": false, "error": format!("history load failed: {err}") }))
+                .into_response()
+        }
+    }
+}
+
+async fn benchmark_run_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BenchmarkRunRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let cfg = state.config_snapshot();
+    let sample_mib = req
+        .sample_mib
+        .unwrap_or(crate::benchmark::DEFAULT_SAMPLE_MIB);
+    let projected_db_gb = req.projected_db_gb.unwrap_or(DEFAULT_PROJECTED_DB_GB);
+    let threads = req.threads.unwrap_or(2);
+    if threads > MAX_WEB_BENCHMARK_THREADS {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": format!("threads ({threads}) exceeds Web UI limit (1..={MAX_WEB_BENCHMARK_THREADS})")
+        }))
+        .into_response();
+    }
+    let priority = match req
+        .priority
+        .as_deref()
+        .unwrap_or("below_normal")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "low" => CompressionPriority::Low,
+        "below_normal" => CompressionPriority::BelowNormal,
+        "normal" => CompressionPriority::Normal,
+        "high" => CompressionPriority::High,
+        other => {
+            return Json(serde_json::json!({
+                "ok": false,
+                "error": format!("invalid priority '{other}'")
+            }))
+            .into_response();
+        }
+    };
+    let job_id = clean_opt(req.job_id);
+    let job_name = job_id
+        .as_deref()
+        .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)))
+        .map(|j| j.name.clone());
+    let bench_req = CompressionBenchmarkRequest {
+        sample_mib,
+        projected_db_gb,
+        threads,
+        priority,
+        encrypted: req.encrypted.unwrap_or(true),
+        job_id,
+        job_name,
+        server_name: cfg.server.server_name.clone(),
+        sample_file: None,
+        profiles: default_benchmark_profiles(),
+    };
+    if let Err(err) = validate_benchmark_request(&bench_req, MAX_WEB_SAMPLE_MIB) {
+        return Json(serde_json::json!({ "ok": false, "error": err })).into_response();
+    }
+    let data_dir = cfg.data_dir.clone();
+    let job_op_id = state.coordinator.spawn_serialized_task(
+        Arc::clone(&state),
+        ScheduledAction::RestoreTest,
+        "benchmark:compression".to_string(),
+        move |st, op_id| async move {
+            match run_compression_benchmark(&data_dir, &bench_req).await {
+                Ok(rec) => {
+                    let msg = format!(
+                        "Compression benchmark completed (7-Zip v{}, {} profiles, rec={} L{})",
+                        rec.seven_zip_version,
+                        rec.results.len(),
+                        archive_format_slug(rec.recommendation.format),
+                        rec.recommendation.level
+                    );
+                    if let Ok(cat) = st.catalog.lock() {
+                        let _ = cat.record_audit_event(&AuditEvent::success(
+                            op_id,
+                            "benchmark.compression",
+                            &msg,
+                        ));
+                    }
+                    ActionRunSummary {
+                        operation_id: op_id,
+                        action: ScheduledAction::RestoreTest,
+                        succeeded_dbs: vec!["benchmark:compression".to_string()],
+                        failed_dbs: Vec::new(),
+                        preflight_warnings: Vec::new(),
+                        alert_decision: "none".to_string(),
+                        dead_man_pinged: false,
+                    }
+                }
+                Err(err) => {
+                    if let Ok(cat) = st.catalog.lock() {
+                        let _ = cat.record_audit_event(&AuditEvent::failure(
+                            op_id,
+                            "benchmark.compression",
+                            "E_BENCHMARK",
+                            &err,
+                        ));
+                    }
+                    ActionRunSummary {
+                        operation_id: op_id,
+                        action: ScheduledAction::RestoreTest,
+                        succeeded_dbs: Vec::new(),
+                        failed_dbs: vec![("benchmark:compression".to_string(), err)],
+                        preflight_warnings: Vec::new(),
+                        alert_decision: "none".to_string(),
+                        dead_man_pinged: false,
+                    }
+                }
+            }
+        },
+    );
+    Json(serde_json::json!({
+        "ok": true,
+        "job_id": job_op_id.to_string(),
+        "operation_id": job_op_id.to_string(),
+        "summary": format!("Compression benchmark started in background (job {job_op_id}).")
+    }))
+    .into_response()
+}
+
+async fn benchmark_choose_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BenchmarkChooseRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let Ok(bench_id) = serde_json::from_value::<OperationId>(serde_json::Value::String(
+        req.benchmark_id.trim().to_string(),
+    )) else {
+        return Json(serde_json::json!({ "ok": false, "error": "Invalid benchmark_id" }))
+            .into_response();
+    };
+    let format = match req.format.trim().to_ascii_lowercase().as_str() {
+        "seven_zip" | "7z" => ArchiveFormat::SevenZip,
+        "zip" => ArchiveFormat::Zip,
+        "none" => ArchiveFormat::None,
+        other => {
+            return Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Unsupported format '{other}'")
+            }))
+            .into_response();
+        }
+    };
+    if req.level > 9 {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": format!("Compression level {} out of range (0..=9)", req.level)
+        }))
+        .into_response();
+    }
+    let cfg = state.config_snapshot();
+    let job_id = clean_opt(req.job_id);
+    let job_name = job_id
+        .as_deref()
+        .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)))
+        .map(|j| j.name.clone());
+    let data_dir = cfg.data_dir.clone();
+    let lvl = req.level;
+    let res = tokio::task::spawn_blocking(move || {
+        CompressionBenchmarkStore::mark_chosen(&data_dir, bench_id, format, lvl, job_id, job_name)
+    })
+    .await;
+    match res {
+        Ok(Ok(record)) => {
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "benchmark.choose",
+                    format!(
+                        "Selected {} L{lvl} from benchmark {bench_id}",
+                        archive_format_slug(format)
+                    ),
+                ));
+            }
+            Json(serde_json::json!({ "ok": true, "record": record })).into_response()
+        }
+        Ok(Err(err)) => Json(serde_json::json!({ "ok": false, "error": err })).into_response(),
+        Err(err) => {
+            Json(serde_json::json!({ "ok": false, "error": format!("choose task failed: {err}") }))
+                .into_response()
+        }
+    }
 }

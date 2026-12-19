@@ -1008,6 +1008,75 @@ mod tests {
             "overwrite without confirm_overwrite must fail closed"
         );
 
+        // 5b) Compression Benchmark card, persistent 7-Zip version history & CSRF-protected APIs.
+        let jobs_html = client
+            .get(format!("{ui}/backup-jobs?edit=job-win-prod-safe&lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for needle in [
+            "compression-benchmark-card",
+            "24.09",
+            "26.06",
+            r"NT SERVICE\MSSQLSERVER",
+        ] {
+            assert!(
+                jobs_html.contains(needle),
+                "/backup-jobs missing benchmark/staging marker '{needle}'"
+            );
+        }
+        let hist_json: serde_json::Value = client
+            .get(format!("{ui}/api/benchmark/compression/history"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hist_json["ok"], true);
+        let hist_arr = hist_json["records"].as_array().unwrap();
+        assert_eq!(hist_arr.len(), 2);
+        let first_bench_id = hist_arr[0]["id"].as_str().unwrap().to_string();
+
+        let bench_no_csrf = client
+            .post(format!("{ui}/api/benchmark/compression/run"))
+            .json(&serde_json::json!({ "sample_mib": 16, "projected_db_gb": 120 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bench_no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let choose_json: serde_json::Value = client
+            .post(format!("{ui}/api/benchmark/compression/choose"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "benchmark_id": first_bench_id,
+                "format": "zip",
+                "level": 1,
+                "job_id": "job-win-prod-safe"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(choose_json["ok"], true, "choose failed: {choose_json}");
+        let hist_after: serde_json::Value = client
+            .get(format!("{ui}/api/benchmark/compression/history"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hist_after["records"][0]["chosen"]["format"], "zip");
+        assert_eq!(hist_after["records"][0]["chosen"]["level"], 1);
+
         // 6) Live alert sink delivers Webhook + Telegram + DMS with redacted token path.
         let alert_res: serde_json::Value = client
             .post(format!("{ctl}/api/lab/inject/alert"))

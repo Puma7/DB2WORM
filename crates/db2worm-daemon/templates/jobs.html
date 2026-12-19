@@ -353,9 +353,12 @@
     <div class="sub-panel">
       <div class="sub-panel-title">
         <span>6. {% if is_de %}Kompression &amp; Verschlüsselung{% else %}Compression &amp; Encryption{% endif %}</span>
-        <span class="badge {% if archive_pw_set %}badge-ok{% else %}badge-warn{% endif %}">
-          {% if archive_pw_set %}✓ {{ editing.password_env }} OK{% else %}{{ editing.password_env }} {% if is_de %}nicht gesetzt{% else %}not set{% endif %}{% endif %}
-        </span>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="jumpToCompressionBenchmark()">{% if is_de %}Kompression benchmarken{% else %}Benchmark Compression{% endif %}</button>
+          <span class="badge {% if archive_pw_set %}badge-ok{% else %}badge-warn{% endif %}">
+            {% if archive_pw_set %}✓ {{ editing.password_env }} OK{% else %}{{ editing.password_env }} {% if is_de %}nicht gesetzt{% else %}not set{% endif %}{% endif %}
+          </span>
+        </div>
       </div>
       <div class="small muted" style="margin-bottom:10px;">
         {% if is_de %}
@@ -470,7 +473,14 @@
             {% if is_de %}Temporärer Staging-Ordner (optional){% else %}Temporary Staging Folder (optional){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zwischenspeicher auf dem Server für Backup + Komprimierung. Wird nach erfolgreichem WORM-Upload automatisch geleert, damit die Platte nicht vollläuft.{% else %}Temporary folder on the server used during backup &amp; compression; automatically cleaned up after successful WORM upload.{% endif %}">?</span>
           </label>
-          <input id="temp_staging_dir" type="text" name="temp_staging_dir" value="{{ editing.temp_staging_dir }}" placeholder="C:\SQLBackup\Staging" />
+          <input id="temp_staging_dir" type="text" name="temp_staging_dir" value="{{ editing.temp_staging_dir }}" placeholder="D:\SQLStaging" />
+          <div class="small muted" style="margin-top:4px;">
+            {% if is_de %}
+              <strong>Windows Server Hinweis:</strong> <code>C:\ProgramData\DB2WORM\data</code> ist nur für <code>SYSTEM</code>/<code>Administrators</code> les- und beschreibbar. Nutze für MS SQL daher einen eigenen Staging-Ordner (z. B. <code>D:\SQLStaging</code> mit <em>Ändern</em>-Rechten für <code>NT SERVICE\MSSQLSERVER</code> bzw. das Dienstkonto der Instanz und mind. <code>1,5× DB-Größe + 20 GiB</code> frei) oder passe die Ordner-ACLs explizit an.
+            {% else %}
+              <strong>Windows Server note:</strong> <code>C:\ProgramData\DB2WORM\data</code> is restricted to <code>SYSTEM</code>/<code>Administrators</code>. For MS SQL, configure a dedicated staging folder (e.g. <code>D:\SQLStaging</code> with Modify rights for <code>NT SERVICE\MSSQLSERVER</code> or your instance service account and at least <code>1.5× DB size + 20 GiB</code> free) or grant explicit ACLs.
+            {% endif %}
+          </div>
         </div>
         <div class="field">
           <label class="field-label" for="sql_compression">
@@ -517,6 +527,135 @@
   </form>
 </div>
 {% endif %}
+
+<!-- COMPRESSION BENCHMARK & PERSISTENT HISTORY -->
+<div class="card" id="compression-benchmark-card">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Kompressions-Benchmark &amp; Historie{% else %}Compression Benchmark &amp; History{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Vergleiche 7-Zip (Stufen 0, 1, 3, 5) und ZIP (Stufen 1, 3) mit synthetischen SQL-Pages auf diesem Host, rechne Größe &amp; Laufzeit auf deine Ziel-DB hoch und vergleiche frühere Messungen inkl. 7-Zip-Version.{% else %}Compare 7-Zip (levels 0, 1, 3, 5) and ZIP (levels 1, 3) on synthetic SQL pages on this host, project size &amp; duration for your target DB, and compare historical runs including 7-Zip version.{% endif %}
+      </div>
+    </div>
+  </div>
+
+  <input type="hidden" id="bench_job_id" value="{% if show_editor %}{{ editing.id }}{% endif %}" />
+  <div class="field-grid-4">
+    <div class="field">
+      <label class="field-label" for="bench_sample_mib">{% if is_de %}Stichprobe (MiB){% else %}Sample Size (MiB){% endif %}</label>
+      <select id="bench_sample_mib">
+        <option value="16">16 MiB</option>
+        <option value="32" selected>32 MiB</option>
+        <option value="64">64 MiB</option>
+      </select>
+    </div>
+    <div class="field">
+      <label class="field-label" for="bench_db_gb">{% if is_de %}Ziel-DB-Größe (GiB){% else %}Target DB Size (GiB){% endif %}</label>
+      <input id="bench_db_gb" type="number" min="1" max="100000" value="{{ default_projected_db_gb }}" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="bench_threads">{% if is_de %}CPU-Threads (-mmt){% else %}CPU Threads (-mmt){% endif %}</label>
+      <select id="bench_threads">
+        <option value="1">1</option>
+        <option value="2" selected>2 (Default)</option>
+        <option value="4">4</option>
+        <option value="6">6</option>
+      </select>
+    </div>
+    <div class="field">
+      <label class="field-label" for="bench_priority">{% if is_de %}Priorität{% else %}Priority{% endif %}</label>
+      <select id="bench_priority">
+        <option value="low">Low (Idle)</option>
+        <option value="below_normal" selected>Below Normal (Default)</option>
+        <option value="normal">Normal</option>
+      </select>
+    </div>
+  </div>
+
+  <div style="display:flex; gap:16px; align-items:center; flex-wrap:wrap; margin-top:12px;">
+    <label class="check-row" style="margin:0;">
+      <input type="checkbox" id="bench_encrypted" checked />
+      <span>{% if is_de %}Mit AES-256 messen (Einweg-Testschlüssel, Tresor bleibt unberührt){% else %}Include AES-256 overhead (ephemeral key, Vault untouched){% endif %}</span>
+    </label>
+    <button type="button" class="btn btn-sm" id="btn-run-bench" onclick="runCompressionBenchmark()">
+      {% if is_de %}Benchmark starten{% else %}Run Benchmark{% endif %}
+    </button>
+    <span class="small muted">{% if is_de %}Für echte .bak-Stichproben auf dem Server: <code>db2wormd benchmark-compression --sample-file &lt;pfad.bak&gt;</code>{% else %}For real .bak slicing on the host: <code>db2wormd benchmark-compression --sample-file &lt;path.bak&gt;</code>{% endif %}</span>
+  </div>
+
+  <div id="bench-status" class="inline-result" role="status" aria-live="polite" style="margin-top:10px;"></div>
+  <div id="bench-latest-wrap" class="hidden" style="margin-top:14px;"></div>
+
+  <div style="margin-top:18px;">
+    <h3 style="margin-bottom:8px;">{% if is_de %}Gespeicherte Benchmark-Historie{% else %}Saved Benchmark History{% endif %}</h3>
+    <div id="bench-history-wrap">
+      {% if benchmark_history.is_empty() %}
+      <p class="muted small">{% if is_de %}Noch keine Benchmarks gespeichert. Starte oben deinen ersten Lauf, um Format, Kompressionsstufe und 7-Zip-Version nachvollziehbar zu dokumentieren.{% else %}No benchmarks recorded yet. Run your first benchmark above to track format, level, and 7-Zip version history.{% endif %}</p>
+      {% else %}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>{% if is_de %}Zeitpunkt (UTC){% else %}Timestamp (UTC){% endif %}</th>
+              <th>7-Zip</th>
+              <th>{% if is_de %}Stichprobe / Ziel-DB{% else %}Sample / Target DB{% endif %}</th>
+              <th>{% if is_de %}Empfehlung{% else %}Recommended{% endif %}</th>
+              <th>{% if is_de %}Gewählt{% else %}Chosen{% endif %}</th>
+              <th>{% if is_de %}Details{% else %}Details{% endif %}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for rec in benchmark_history %}
+            <tr>
+              <td class="cell-nowrap small">{{ rec.created_utc }}<div class="muted">{{ rec.server_name }}</div></td>
+              <td class="cell-nowrap"><span class="badge badge-info">v{{ rec.seven_zip_version }}</span><div class="small mono muted">{{ rec.seven_zip_sha256_prefix }}</div></td>
+              <td class="cell-wrap small">{{ rec.sample_mib }} MiB · {{ rec.sample_label }}<div class="muted">{% if is_de %}Ziel:{% else %}Target:{% endif %} {{ rec.projected_db_gb }} GiB · -mmt={{ rec.threads }} · AES: {% if rec.encrypted %}{% if is_de %}ja{% else %}yes{% endif %}{% else %}{% if is_de %}nein{% else %}no{% endif %}{% endif %}</div></td>
+              <td class="cell-wrap small"><span class="badge badge-ok">{{ rec.recommended_label }}</span><div class="muted" style="margin-top:2px;">{{ rec.recommended_reason }}</div></td>
+              <td class="cell-nowrap small">{% if rec.chosen_label.is_empty() %}<span class="muted">—</span>{% else %}<span class="badge badge-info">✓ {{ rec.chosen_label }}</span>{% endif %}</td>
+              <td class="cell-wrap">
+                <details>
+                  <summary class="small" style="cursor:pointer;">{% if is_de %}Alle {{ rec.results.len() }} Stufen{% else %}All {{ rec.results.len() }} profiles{% endif %}</summary>
+                  <div class="table-wrap" style="margin-top:6px;">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>{% if is_de %}Profil{% else %}Profile{% endif %}</th>
+                          <th>Ratio</th>
+                          <th>{% if is_de %}Ersparnis{% else %}Savings{% endif %}</th>
+                          <th>MiB/s</th>
+                          <th>{% if is_de %}Prognose Archiv{% else %}Est. Size{% endif %}</th>
+                          <th>{% if is_de %}Prognose Zeit{% else %}Est. Time{% endif %}</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {% for row in rec.results %}
+                        <tr>
+                          <td class="cell-nowrap small"><strong>{{ row.label }}</strong>{% if row.is_recommended %} <span class="badge badge-ok">{% if is_de %}Empfohlen{% else %}Rec{% endif %}</span>{% endif %}{% if row.exceeds_timeout %} <span class="badge badge-warn">&gt;3.5h</span>{% endif %}{% if row.is_chosen %} <span class="badge badge-info">✓</span>{% endif %}</td>
+                          <td class="small mono">{{ row.ratio_pct }}</td>
+                          <td class="small mono">{{ row.savings_pct }}</td>
+                          <td class="small mono">{{ row.throughput }}</td>
+                          <td class="small mono">{{ row.projected_archive_gb }}</td>
+                          <td class="small mono">{{ row.projected_minutes }}</td>
+                          <td class="cell-nowrap">
+                            <button type="button" class="btn btn-secondary btn-sm" data-bench-id="{{ rec.id }}" data-bench-fmt="{{ row.format_value }}" data-bench-lvl="{{ row.level }}" onclick="applyBenchmarkRow(this)">{% if is_de %}Übernehmen{% else %}Apply{% endif %}</button>
+                          </td>
+                        </tr>
+                        {% endfor %}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
 
 <script>
   const JOB_CSRF = "{{ csrf_token }}";
@@ -640,6 +779,328 @@
     } catch (e) {
       box.className = 'inline-result show err';
       box.textContent = String(e);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function jumpToCompressionBenchmark() {
+    const prio = document.getElementById('compression_priority')?.value;
+    const enc = document.querySelector('#job-editor-form input[name="encrypt"]');
+    const jobId = document.querySelector('#job-editor-form input[name="id"]')?.value || '';
+    const bp = document.getElementById('bench_priority');
+    if (bp && prio && ['low', 'below_normal', 'normal'].includes(prio)) bp.value = prio;
+    const be = document.getElementById('bench_encrypted');
+    if (be && enc) be.checked = enc.checked;
+    const bj = document.getElementById('bench_job_id');
+    if (bj) bj.value = jobId;
+    document.getElementById('compression-benchmark-card')?.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  function formatBenchProfileLabel(fmt, lvl) {
+    const p = fmt === 'zip' ? 'zip' : (fmt === 'none' ? 'none' : '7z');
+    return p + ' L' + lvl;
+  }
+
+  function fmtBenchDate(iso) {
+    if (!iso) return '';
+    return String(iso).slice(0, 16).replace('T', ' ') + ' UTC';
+  }
+
+  function renderBenchBadge(cls, text) {
+    const s = document.createElement('span');
+    s.className = 'badge ' + cls;
+    s.textContent = text;
+    return s;
+  }
+
+  function buildBenchResultsTable(rec) {
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    wrap.style.marginTop = '6px';
+    const tbl = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    (JOB_IS_DE
+      ? ['Profil', 'Ratio', 'Ersparnis', 'MiB/s', 'Prognose Archiv', 'Prognose Zeit', '']
+      : ['Profile', 'Ratio', 'Savings', 'MiB/s', 'Est. Size', 'Est. Time', '']
+    ).forEach(function (h) {
+      const th = document.createElement('th');
+      th.textContent = h;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    (rec.results || []).forEach(function (row) {
+      const tr = document.createElement('tr');
+      const tdLbl = document.createElement('td');
+      tdLbl.className = 'cell-nowrap small';
+      const st = document.createElement('strong');
+      st.textContent = row.label;
+      tdLbl.appendChild(st);
+      if (rec.recommendation && row.format === rec.recommendation.format && row.level === rec.recommendation.level) {
+        tdLbl.appendChild(document.createTextNode(' '));
+        tdLbl.appendChild(renderBenchBadge('badge-ok', JOB_IS_DE ? 'Empfohlen' : 'Rec'));
+      }
+      if (row.exceeds_timeout_budget) {
+        tdLbl.appendChild(document.createTextNode(' '));
+        tdLbl.appendChild(renderBenchBadge('badge-warn', '>3.5h'));
+      }
+      if (rec.chosen && row.format === rec.chosen.format && row.level === rec.chosen.level) {
+        tdLbl.appendChild(document.createTextNode(' '));
+        tdLbl.appendChild(renderBenchBadge('badge-info', '✓'));
+      }
+      tr.appendChild(tdLbl);
+      [
+        row.compression_ratio_percent.toFixed(1) + '%',
+        row.space_savings_percent.toFixed(1) + '%',
+        row.throughput_mib_per_sec.toFixed(1) + ' MiB/s',
+        row.projected_archive_gb.toFixed(1) + ' GiB',
+        row.projected_duration_minutes.toFixed(1) + ' min'
+      ].forEach(function (val) {
+        const td = document.createElement('td');
+        td.className = 'small mono';
+        td.textContent = val;
+        tr.appendChild(td);
+      });
+      const tdAct = document.createElement('td');
+      tdAct.className = 'cell-nowrap';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-sm';
+      btn.dataset.benchId = rec.id;
+      btn.dataset.benchFmt = row.format;
+      btn.dataset.benchLvl = String(row.level);
+      btn.textContent = JOB_IS_DE ? 'Übernehmen' : 'Apply';
+      btn.addEventListener('click', function () { applyBenchmarkRow(btn); });
+      tdAct.appendChild(btn);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+    return wrap;
+  }
+
+  function renderBenchHistory(records) {
+    const latestWrap = document.getElementById('bench-latest-wrap');
+    const histWrap = document.getElementById('bench-history-wrap');
+    if (!histWrap) return;
+    if (latestWrap) {
+      latestWrap.textContent = '';
+      if (records.length) {
+        const top = records[0];
+        const title = document.createElement('div');
+        title.className = 'small';
+        title.style.marginBottom = '4px';
+        const strong = document.createElement('strong');
+        strong.textContent = (JOB_IS_DE ? 'Letzter Lauf: ' : 'Latest run: ') + fmtBenchDate(top.created_at_utc) + ' · 7-Zip v' + top.seven_zip_version + ' (' + top.seven_zip_sha256_prefix + ')';
+        title.appendChild(strong);
+        latestWrap.appendChild(title);
+        latestWrap.appendChild(buildBenchResultsTable(top));
+        latestWrap.classList.remove('hidden');
+      } else {
+        latestWrap.classList.add('hidden');
+      }
+    }
+    histWrap.textContent = '';
+    if (!records.length) {
+      const p = document.createElement('p');
+      p.className = 'muted small';
+      p.textContent = JOB_IS_DE ? 'Noch keine Benchmarks gespeichert.' : 'No benchmarks recorded yet.';
+      histWrap.appendChild(p);
+      return;
+    }
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    const tbl = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    (JOB_IS_DE
+      ? ['Zeitpunkt (UTC)', '7-Zip', 'Stichprobe / Ziel-DB', 'Empfehlung', 'Gewählt', 'Details']
+      : ['Timestamp (UTC)', '7-Zip', 'Sample / Target DB', 'Recommended', 'Chosen', 'Details']
+    ).forEach(function (h) {
+      const th = document.createElement('th');
+      th.textContent = h;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    records.forEach(function (rec) {
+      const tr = document.createElement('tr');
+      const tdTs = document.createElement('td');
+      tdTs.className = 'cell-nowrap small';
+      tdTs.textContent = fmtBenchDate(rec.created_at_utc);
+      const srv = document.createElement('div');
+      srv.className = 'muted';
+      srv.textContent = rec.server_name;
+      tdTs.appendChild(srv);
+      tr.appendChild(tdTs);
+
+      const tdSz = document.createElement('td');
+      tdSz.className = 'cell-nowrap';
+      tdSz.appendChild(renderBenchBadge('badge-info', 'v' + rec.seven_zip_version));
+      const hashEl = document.createElement('div');
+      hashEl.className = 'small mono muted';
+      hashEl.textContent = rec.seven_zip_sha256_prefix;
+      tdSz.appendChild(hashEl);
+      tr.appendChild(tdSz);
+
+      const tdSrc = document.createElement('td');
+      tdSrc.className = 'cell-wrap small';
+      const srcName = rec.sample_source && rec.sample_source.kind === 'existing_file'
+        ? rec.sample_source.file_name
+        : (JOB_IS_DE ? 'Synthetische DB-Pages' : 'Synthetic DB pages');
+      tdSrc.textContent = (rec.sample_size_bytes / (1024 * 1024)).toFixed(1) + ' MiB · ' + srcName;
+      const meta = document.createElement('div');
+      meta.className = 'muted';
+      meta.textContent = (JOB_IS_DE ? 'Ziel: ' : 'Target: ') + rec.projected_db_gb + ' GiB · -mmt=' + rec.threads + ' · AES: ' + (rec.encrypted ? (JOB_IS_DE ? 'ja' : 'yes') : (JOB_IS_DE ? 'nein' : 'no'));
+      tdSrc.appendChild(meta);
+      tr.appendChild(tdSrc);
+
+      const tdRec = document.createElement('td');
+      tdRec.className = 'cell-wrap small';
+      tdRec.appendChild(renderBenchBadge('badge-ok', formatBenchProfileLabel(rec.recommendation.format, rec.recommendation.level)));
+      const rsn = document.createElement('div');
+      rsn.className = 'muted';
+      rsn.style.marginTop = '2px';
+      rsn.textContent = JOB_IS_DE ? rec.recommendation.reason_de : rec.recommendation.reason_en;
+      tdRec.appendChild(rsn);
+      tr.appendChild(tdRec);
+
+      const tdCh = document.createElement('td');
+      tdCh.className = 'cell-nowrap small';
+      if (rec.chosen) {
+        const lbl = formatBenchProfileLabel(rec.chosen.format, rec.chosen.level) + (rec.chosen.job_name ? ' (' + rec.chosen.job_name + ')' : '');
+        tdCh.appendChild(renderBenchBadge('badge-info', '✓ ' + lbl));
+      } else {
+        const dash = document.createElement('span');
+        dash.className = 'muted';
+        dash.textContent = '—';
+        tdCh.appendChild(dash);
+      }
+      tr.appendChild(tdCh);
+
+      const tdDet = document.createElement('td');
+      tdDet.className = 'cell-wrap';
+      const det = document.createElement('details');
+      const sum = document.createElement('summary');
+      sum.className = 'small';
+      sum.style.cursor = 'pointer';
+      sum.textContent = JOB_IS_DE ? ('Alle ' + (rec.results || []).length + ' Stufen') : ('All ' + (rec.results || []).length + ' profiles');
+      det.appendChild(sum);
+      det.appendChild(buildBenchResultsTable(rec));
+      tdDet.appendChild(det);
+      tr.appendChild(tdDet);
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+    histWrap.appendChild(wrap);
+  }
+
+  async function refreshBenchmarkHistory() {
+    try {
+      const resp = await fetch('/api/benchmark/compression/history');
+      const data = await parseJsonResponse(resp);
+      if (data.ok && Array.isArray(data.records)) {
+        renderBenchHistory(data.records);
+      }
+    } catch (_) {}
+  }
+
+  async function applyBenchmarkRow(btn) {
+    const status = document.getElementById('bench-status');
+    const benchId = btn.dataset.benchId;
+    const fmt = btn.dataset.benchFmt;
+    const lvl = Number(btn.dataset.benchLvl);
+    const jobId = document.getElementById('bench_job_id')?.value || '';
+    const fmtSel = document.getElementById('archive_format');
+    const lvlSel = document.getElementById('compression_level');
+    if (fmtSel) fmtSel.value = fmt;
+    if (lvlSel) lvlSel.value = String(lvl);
+    try {
+      const resp = await fetch('/api/benchmark/compression/choose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
+        body: JSON.stringify({
+          csrf_token: JOB_CSRF,
+          benchmark_id: benchId,
+          format: fmt,
+          level: lvl,
+          job_id: jobId || null
+        })
+      });
+      const data = await parseJsonResponse(resp);
+      if (!data.ok) {
+        status.className = 'inline-result show err';
+        status.textContent = data.error || 'Failed to save selection';
+        return;
+      }
+      status.className = 'inline-result show ok';
+      status.textContent = (JOB_IS_DE ? 'Auswahl gespeichert: ' : 'Saved selection: ') + formatBenchProfileLabel(fmt, lvl) + (fmtSel ? (JOB_IS_DE ? ' (im Editor übernommen — jetzt Job speichern).' : ' (applied in editor — remember to save the job).') : '');
+      await refreshBenchmarkHistory();
+    } catch (e) {
+      status.className = 'inline-result show err';
+      status.textContent = String(e);
+    }
+  }
+
+  async function runCompressionBenchmark() {
+    const btn = document.getElementById('btn-run-bench');
+    const status = document.getElementById('bench-status');
+    btn.disabled = true;
+    status.className = 'inline-result show info';
+    status.textContent = JOB_IS_DE ? 'Starte Kompressions-Benchmark (7-Zip vs ZIP)…' : 'Starting compression benchmark (7-Zip vs ZIP)…';
+    try {
+      const resp = await fetch('/api/benchmark/compression/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
+        body: JSON.stringify({
+          csrf_token: JOB_CSRF,
+          sample_mib: Number(document.getElementById('bench_sample_mib').value),
+          projected_db_gb: Number(document.getElementById('bench_db_gb').value),
+          threads: Number(document.getElementById('bench_threads').value),
+          priority: document.getElementById('bench_priority').value,
+          encrypted: Boolean(document.getElementById('bench_encrypted').checked),
+          job_id: document.getElementById('bench_job_id')?.value || null
+        })
+      });
+      const data = await parseJsonResponse(resp);
+      if (!data.ok) {
+        status.className = 'inline-result show err';
+        status.textContent = data.error || 'Benchmark rejected';
+        btn.disabled = false;
+        return;
+      }
+      const jobId = data.job_id;
+      for (let i = 0; i < 180; i++) {
+        await new Promise(function (r) { setTimeout(r, 1500); });
+        const jr = await fetch('/jobs/' + encodeURIComponent(jobId));
+        const jd = await parseJsonResponse(jr);
+        if (jd.state === 'succeeded') {
+          status.className = 'inline-result show ok';
+          status.textContent = JOB_IS_DE ? 'Benchmark abgeschlossen und in der Historie gespeichert.' : 'Benchmark completed and saved to history.';
+          await refreshBenchmarkHistory();
+          btn.disabled = false;
+          return;
+        }
+        if (jd.state === 'failed' || jd.state === 'panicked') {
+          const errText = jd.summary && jd.summary.failed_dbs && jd.summary.failed_dbs[0] ? jd.summary.failed_dbs[0][1] : jd.state;
+          status.className = 'inline-result show err';
+          status.textContent = (JOB_IS_DE ? 'Benchmark fehlgeschlagen: ' : 'Benchmark failed: ') + errText;
+          btn.disabled = false;
+          return;
+        }
+        status.textContent = (JOB_IS_DE ? 'Benchmark läuft im Hintergrund (' : 'Benchmark running in background (') + jd.state + ', ' + (i + 1) + ')…';
+      }
+      status.className = 'inline-result show warn';
+      status.textContent = JOB_IS_DE ? 'Benchmark läuft weiter — Historie später aktualisieren.' : 'Benchmark still running — refresh history shortly.';
+    } catch (e) {
+      status.className = 'inline-result show err';
+      status.textContent = String(e);
     } finally {
       btn.disabled = false;
     }
