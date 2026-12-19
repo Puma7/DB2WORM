@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   schedule:
     # Weekly full mutation & coverage safety net (Sunday 03:00 UTC)
@@ -44,7 +43,6 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           INPUT_FULL_MUTATIONS: ${{ inputs.full_mutations }}
@@ -52,12 +50,21 @@ jobs:
           set -euo pipefail
 
           full_run=false
-          if [[ "$EVENT_NAME" == "schedule" ]] || [[ "$REF_TYPE" == "tag" ]]; then
+          skip_mutations=false
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
             full_run=true
           elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             if [[ "${INPUT_FULL_MUTATIONS:-true}" != "false" ]]; then
               full_run=true
+            else
+              # Fast manual run: build/lint/test + coverage without mutation matrix.
+              skip_mutations=true
             fi
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            # Pushes to main still run full cross-OS build/lint/test + >=95% coverage gate.
+            # Mutation suites run on every pull_request, weekly schedule (all 8 crates), and
+            # workflow_dispatch so squash-merging an already verified PR does not duplicate 25-45 runner-minutes.
+            skip_mutations=true
           fi
 
           diff_base=""
@@ -69,27 +76,125 @@ jobs:
 
           changed_files=""
           if [[ "$full_run" != "true" ]]; then
-            if [[ -n "$diff_base" ]] && git cat-file -e "${diff_base}^{commit}" 2>/dev/null; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              # Manual dispatch always validates the Rust workspace regardless of recent commits.
+              rust_changed_override=true
+            elif [[ -n "$diff_base" ]] && git cat-file -e "${diff_base}^{commit}" 2>/dev/null; then
               changed_files="$(git diff --name-only "${diff_base}..HEAD")"
             else
               full_run=true
             fi
           fi
 
+          is_pure_workspace_version_bump() {
+            local base_sha="$1"
+            local check_toml="$2"
+            local check_lock="$3"
+            python3 - "$base_sha" "$check_toml" "$check_lock" <<'PY'
+          import glob, subprocess, sys, tomllib
+
+          base_sha, check_toml, check_lock = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
+
+          def git_show_toml(ref_path):
+              raw = subprocess.check_output(["git", "show", ref_path])
+              return tomllib.loads(raw.decode("utf-8"))
+
+          def read_head_toml(path):
+              with open(path, "rb") as fh:
+                  return tomllib.load(fh)
+
+          try:
+              base_ws = git_show_toml(f"{base_sha}:Cargo.toml")
+              head_ws = read_head_toml("Cargo.toml")
+              base_ver = base_ws.get("workspace", {}).get("package", {}).get("version")
+              head_ver = head_ws.get("workspace", {}).get("package", {}).get("version")
+              if not isinstance(base_ver, str) or not isinstance(head_ver, str):
+                  sys.exit(1)
+
+              if check_toml:
+                  base_norm = git_show_toml(f"{base_sha}:Cargo.toml")
+                  head_norm = read_head_toml("Cargo.toml")
+                  base_norm["workspace"]["package"]["version"] = "<workspace-version>"
+                  head_norm["workspace"]["package"]["version"] = "<workspace-version>"
+                  if base_norm != head_norm:
+                      sys.exit(1)
+
+              if check_lock:
+                  if base_ver == head_ver:
+                      sys.exit(1)
+                  members = head_ws.get("workspace", {}).get("members", [])
+                  ws_names = set()
+                  for pattern in members:
+                      for member in glob.glob(pattern):
+                          m_toml = read_head_toml(f"{member}/Cargo.toml")
+                          name = m_toml.get("package", {}).get("name")
+                          if isinstance(name, str):
+                              ws_names.add(name)
+                  if not ws_names or len(ws_names) < len(members):
+                      sys.exit(1)
+
+                  def normalize_lock(lock_data, expected_ws_ver):
+                      pkgs = lock_data.get("package")
+                      if not isinstance(pkgs, list):
+                          raise ValueError("unexpected Cargo.lock structure")
+                      for pkg in pkgs:
+                          if (
+                              isinstance(pkg, dict)
+                              and pkg.get("name") in ws_names
+                              and "source" not in pkg
+                              and pkg.get("version") == expected_ws_ver
+                          ):
+                              pkg["version"] = "<workspace-version>"
+                      return lock_data
+
+                  base_lock = normalize_lock(git_show_toml(f"{base_sha}:Cargo.lock"), base_ver)
+                  head_lock = normalize_lock(read_head_toml("Cargo.lock"), head_ver)
+                  if base_lock != head_lock:
+                      sys.exit(1)
+
+              sys.exit(0)
+          except Exception as exc:
+              print(f"Pure version-bump check failed closed: {exc}", file=sys.stderr)
+              sys.exit(1)
+          PY
+          }
+
           rust_changed=false
           full_mutations=false
           if [[ "$full_run" == "true" ]]; then
             rust_changed=true
-            full_mutations=true
+            if [[ "$skip_mutations" != "true" ]]; then
+              full_mutations=true
+            fi
+          elif [[ "${rust_changed_override:-false}" == "true" ]]; then
+            rust_changed=true
           else
             # Any Rust code, Cargo manifest/lock, CI workflow, packaging or installer change triggers Rust CI.
             # Pure documentation / license / metadata PRs skip Rust builds and mutation suites cleanly.
             if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|\.github/workflows/ci\.yml$|packaging/|installer/)' <<< "$changed_files"; then
               rust_changed=true
             fi
-            # Run full mutation suite when CI workflow, workspace or crate manifest, or lockfile changes.
-            if grep -Eq '^(\.github/workflows/ci\.yml$|Cargo\.toml$|crates/[^/]+/Cargo\.toml$|Cargo\.lock$)' <<< "$changed_files"; then
-              full_mutations=true
+            if [[ "$skip_mutations" != "true" ]]; then
+              # Always run full mutation suite when CI workflow or any crate manifest changes.
+              if grep -Eq '^(\.github/workflows/ci\.yml$|crates/[^/]+/Cargo\.toml$)' <<< "$changed_files"; then
+                full_mutations=true
+              elif grep -Eq '^(Cargo\.toml|Cargo\.lock)$' <<< "$changed_files"; then
+                check_toml=0
+                check_lock=0
+                if grep -qx 'Cargo.toml' <<< "$changed_files"; then
+                  check_toml=1
+                fi
+                if grep -qx 'Cargo.lock' <<< "$changed_files"; then
+                  check_lock=1
+                fi
+                # Pure workspace version bumps (e.g. rc.12 -> rc.13) still run cross-OS build/test +
+                # coverage, but do not require the full 8-crate mutation matrix unless deps/settings changed.
+                if ! is_pure_workspace_version_bump "$diff_base" "$check_toml" "$check_lock"; then
+                  full_mutations=true
+                else
+                  echo "Detected pure workspace version bump in Cargo.toml/Cargo.lock — skipping full_mutations."
+                fi
+              fi
             fi
           fi
 
@@ -165,7 +270,9 @@ jobs:
           ]
           JSON
 
-          if [[ "$full_mutations" == "true" ]]; then
+          if [[ "$skip_mutations" == "true" ]]; then
+            selected_matrix="[]"
+          elif [[ "$full_mutations" == "true" ]]; then
             selected_matrix="$(jq -c '[.[] | del(.watch_regex)]' <<< "$ALL_TARGETS")"
           else
             selected_matrix="$(jq -c --arg files "$changed_files" '
@@ -220,6 +327,8 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: workspace-debug
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
@@ -241,7 +350,7 @@ jobs:
 
       - name: Smoke-test all 3 DB2WORM binaries
         run: |
-          cargo build --bins
+          cargo build --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
           ./target/debug/db2wormd --version
           ./target/debug/db2wormd print-systemd
           ./target/debug/db2wormd print-windows-service
