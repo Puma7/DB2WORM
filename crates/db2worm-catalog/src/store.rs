@@ -545,7 +545,7 @@ impl CatalogStore {
         lifecycle_state: &str,
     ) -> Result<usize, CatalogError> {
         let updated = self.conn.execute(
-            "UPDATE backups SET lifecycle_state = ?1 WHERE backup_id = ?2 AND target_id = ?3",
+            "UPDATE backups SET lifecycle_state = ?1 WHERE backup_id = ?2 AND LOWER(target_id) = LOWER(?3)",
             params![lifecycle_state, backup_id.to_string(), target_id],
         )?;
         Ok(updated)
@@ -562,8 +562,8 @@ impl CatalogStore {
         let mut stmt = self.conn.prepare(
             "SELECT target_id, rel_path, verified_worm_level, manifest_json
              FROM backups
-             WHERE database_name = ?1
-               AND target_id = ?2
+             WHERE ((engine = '\"mssql\"' AND LOWER(database_name) = LOWER(?1)) OR database_name = ?1)
+               AND LOWER(target_id) = LOWER(?2)
                AND lifecycle_state = 'active'
              ORDER BY created_at_epoch ASC",
         )?;
@@ -584,8 +584,8 @@ impl CatalogStore {
         let mut stmt = self.conn.prepare(
             "SELECT target_id, rel_path, verified_worm_level, manifest_json
              FROM backups
-             WHERE database_name = ?1
-               AND target_id = ?2
+             WHERE ((engine = '\"mssql\"' AND LOWER(database_name) = LOWER(?1)) OR database_name = ?1)
+               AND LOWER(target_id) = LOWER(?2)
                AND lifecycle_state = 'pending_delete'
              ORDER BY created_at_epoch ASC",
         )?;
@@ -621,7 +621,7 @@ impl CatalogStore {
     ) -> Result<usize, CatalogError> {
         let worm_json = serde_json::to_string(&level)?;
         let updated = self.conn.execute(
-            "UPDATE backups SET verified_worm_level = ?1 WHERE backup_id = ?2 AND target_id = ?3",
+            "UPDATE backups SET verified_worm_level = ?1 WHERE backup_id = ?2 AND LOWER(target_id) = LOWER(?3)",
             params![worm_json, backup_id.to_string(), target_id],
         )?;
         if updated > 0 {
@@ -643,7 +643,8 @@ impl CatalogStore {
             let mut stmt = self.conn.prepare(
                 "SELECT target_id, rel_path, verified_worm_level, manifest_json
                  FROM backups
-                 WHERE database_name = ?1 AND lifecycle_state = 'active'
+                 WHERE ((engine = '\"mssql\"' AND LOWER(database_name) = LOWER(?1)) OR database_name = ?1)
+                   AND lifecycle_state = 'active'
                  ORDER BY created_at_epoch DESC
                  LIMIT ?2",
             )?;
@@ -810,7 +811,10 @@ impl CatalogStore {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        Some(src) if src.eq_ignore_ascii_case(wanted) => {
+                        Some(src)
+                            if db2worm_core::source_id_key(m.engine, src)
+                                == db2worm_core::source_id_key(m.engine, wanted) =>
+                        {
                             return Ok(Some(m.original_size_bytes));
                         }
                         None if legacy_untagged.is_none() => {

@@ -1402,6 +1402,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     try {
       const d = await apiPost('/api/wizard/disaster/plan', {
         database: db.name,
+        engine: db.engine || null,
         source_id: typeof db.source_id === 'string' ? db.source_id : null,
         source_worm_subdir: document.getElementById('w3_subdir') ? document.getElementById('w3_subdir').value.trim() : null,
         stop_at_utc: document.getElementById('w3_stop_at').value || null,

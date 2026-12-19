@@ -342,7 +342,7 @@
           <td class="cell-nowrap">{{ db.recoverable_until }}</td>
           <td class="cell-nowrap"><span class="badge {{ db.worm_badge_class }}">{{ db.worm_label }}</span></td>
           <td class="cell-nowrap">
-            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name_url }}&lang={{ lang }}&theme={{ theme }}">
+            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name_url }}&engine={{ db.engine_url }}&lang={{ lang }}&theme={{ theme }}">
               {% if is_de %}Wiederherstellen{% else %}Restore{% endif %}
             </a>
           </td>

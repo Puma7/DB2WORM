@@ -66,6 +66,31 @@ pub fn db_names_match(engine: DatabaseEngine, a: &str, b: &str) -> bool {
     }
 }
 
+/// Returns a canonical lookup key for a database name respecting engine case sensitivity:
+/// ASCII-lowercased for MS SQL, case-preserved for PostgreSQL (#65).
+#[must_use]
+pub fn db_name_key(engine: DatabaseEngine, raw: &str) -> String {
+    match engine {
+        DatabaseEngine::MsSql => raw.trim().to_ascii_lowercase(),
+        DatabaseEngine::PostgreSql => raw.trim().to_string(),
+    }
+}
+
+/// Returns a canonical lookup key for a `source_id` (`engine:host:port:instance:db`):
+/// ASCII-lowercased entirely for MS SQL, and prefix-lowercased with case-preserved database
+/// segment for PostgreSQL (#65).
+#[must_use]
+pub fn source_id_key(engine: DatabaseEngine, raw: &str) -> String {
+    let trimmed = raw.trim();
+    match engine {
+        DatabaseEngine::MsSql => trimmed.to_ascii_lowercase(),
+        DatabaseEngine::PostgreSql => match trimmed.rsplit_once(':') {
+            Some((prefix, db_part)) => format!("{}:{db_part}", prefix.to_ascii_lowercase()),
+            None => trimmed.to_string(),
+        },
+    }
+}
+
 /// Selects the SQL Server UTC offset for `STOPAT` from the backup step bracketing `stop_at_utc`
 /// instead of blindly using `last_step`, flagging ambiguous transitions spanning any DST change (#23, #40).
 /// Each tuple is `(backup_start_utc, backup_finish_utc, server_utc_offset_minutes)`.
@@ -830,6 +855,32 @@ mod tests {
                 Some("Standby"),
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn db_name_key_and_source_id_key_respect_engine_case_rules() {
+        assert_eq!(db_name_key(DatabaseEngine::MsSql, " SalesDb "), "salesdb");
+        assert_eq!(db_name_key(DatabaseEngine::PostgreSql, " Shop "), "Shop");
+        assert_ne!(
+            db_name_key(DatabaseEngine::PostgreSql, "Shop"),
+            db_name_key(DatabaseEngine::PostgreSql, "shop")
+        );
+        assert_eq!(
+            source_id_key(DatabaseEngine::MsSql, "MSSQL:Srv1:1433:-:Sales"),
+            "mssql:srv1:1433:-:sales"
+        );
+        assert_eq!(
+            source_id_key(DatabaseEngine::PostgreSql, "Postgres:Srv1:5432:-:Shop"),
+            "postgres:srv1:5432:-:Shop"
+        );
+        assert_ne!(
+            source_id_key(DatabaseEngine::PostgreSql, "postgres:srv1:5432:-:Shop"),
+            source_id_key(DatabaseEngine::PostgreSql, "postgres:srv1:5432:-:shop")
+        );
+        assert_eq!(
+            source_id_key(DatabaseEngine::PostgreSql, " PlainPg "),
+            "PlainPg"
         );
     }
 }

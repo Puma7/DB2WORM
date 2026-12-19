@@ -1404,5 +1404,61 @@ mod tests {
             "expected stale plan coverage alert, got: {:?}",
             stale_rep.problems
         );
+
+        // Regression test for #65: fresh PostgreSQL `AppDB` MUST NOT mask missing `appdb`.
+        let pg_case_nas = tmp.path().join("pg_case_nas");
+        let pg_dir = pg_case_nas.join("AppDB").join("FULL");
+        std::fs::create_dir_all(&pg_dir).unwrap();
+        let pg_arch = pg_dir.join("appdb_full.7z");
+        std::fs::write(&pg_arch, b"pg-dump-bytes").unwrap();
+        let (pg_sha, pg_len) = sha256_file(&pg_arch).unwrap();
+        let pg_m = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "AppDB".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now - chrono::Duration::minutes(5),
+            created_at_epoch: (now - chrono::Duration::minutes(5)).timestamp(),
+            archive_file_name: "appdb_full.7z".to_string(),
+            archive_size_bytes: pg_len,
+            archive_sha256: pg_sha,
+            original_file_name: "AppDB.dump".to_string(),
+            original_size_bytes: pg_len,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 200 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.9".to_string(),
+            source_id: None,
+        };
+        std::fs::write(
+            pg_dir.join(pg_m.manifest_file_name()),
+            pg_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        let pg_case_cfg = WatchConfig {
+            backup_root: pg_case_nas,
+            state_dir: tmp.path().join("state_pg_case"),
+            required_databases: vec!["AppDB".to_string(), "appdb".to_string()],
+            check_logs: false,
+            check_diffs: false,
+            max_full_age_hours: 24,
+            ..Default::default()
+        };
+        let pg_case_rep = run_nas_audit(&pg_case_cfg, now).unwrap();
+        assert!(!pg_case_rep.healthy);
+        assert!(
+            pg_case_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("Database 'appdb': no backup manifests found")),
+            "expected missing lowercase PG 'appdb' to be reported, got: {:?}",
+            pg_case_rep.problems
+        );
     }
 }

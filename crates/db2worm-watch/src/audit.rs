@@ -159,6 +159,12 @@ struct AuditedBucket {
 }
 
 fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String) {
+    // Scope buckets by engine and respect engine case rules so MS SQL mixed-case merges while
+    // PostgreSQL `AppDB` vs `appdb` stay strictly distinct (#65, #123).
+    let engine_tag = match manifest.engine {
+        DatabaseEngine::MsSql => "mssql",
+        DatabaseEngine::PostgreSql => "postgres",
+    };
     if let Some(sid) = manifest
         .source_id
         .as_deref()
@@ -166,19 +172,17 @@ fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String) {
         .filter(|s| !s.is_empty())
     {
         (
-            sid.to_ascii_lowercase(),
+            format!(
+                "{engine_tag}:{}",
+                db2worm_core::source_id_key(manifest.engine, sid)
+            ),
             format!("{} ({sid})", manifest.database_name),
         )
     } else {
-        // Scope legacy manifests by engine so same-name MS SQL & PostgreSQL DBs never collide (#123).
-        let engine_tag = match manifest.engine {
-            DatabaseEngine::MsSql => "mssql",
-            DatabaseEngine::PostgreSql => "postgres",
-        };
         (
             format!(
                 "{engine_tag}:{}",
-                manifest.database_name.to_ascii_lowercase()
+                db2worm_core::db_name_key(manifest.engine, &manifest.database_name)
             ),
             manifest.database_name.clone(),
         )
@@ -677,10 +681,11 @@ pub fn run_nas_audit_planned_with_cancel(
                 let matched: Vec<&AuditedBucket> = by_db
                     .values()
                     .filter(|b| {
-                        (b.database_name.eq_ignore_ascii_case(&exp.name)
-                            || b.source_id
-                                .as_deref()
-                                .is_some_and(|sid| sid.eq_ignore_ascii_case(&exp.name)))
+                        (db2worm_core::db_names_match(b.engine, &b.database_name, &exp.name)
+                            || b.source_id.as_deref().is_some_and(|sid| {
+                                db2worm_core::source_id_key(b.engine, sid)
+                                    == db2worm_core::source_id_key(b.engine, &exp.name)
+                            }))
                             && exp.engine_override.is_none_or(|eng| b.engine == eng)
                     })
                     .collect();
