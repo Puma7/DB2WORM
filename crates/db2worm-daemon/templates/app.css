@@ -1154,3 +1154,78 @@ button.wiz-choice-card.selected,
   justify-content: space-between;
   gap: 14px;
 }
+/* Beginner-friendly OS x Engine setup playbooks inside /setup wizards */
+.guide-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  padding: 12px 14px;
+  margin-top: 12px;
+}
+.guide-box > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.88rem;
+  color: var(--text);
+}
+.guide-box-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.guide-os-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+button.guide-os-tab {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  padding: 4px 10px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border-radius: calc(var(--radius-sm) - 2px);
+}
+button.guide-os-tab:hover {
+  color: var(--text);
+  background: var(--surface-subtle);
+}
+button.guide-os-tab.active,
+button.guide-os-tab.active:hover {
+  color: #ffffff;
+  background: var(--btn-bg);
+  border-color: var(--btn-bg);
+}
+.guide-steps {
+  margin: 8px 0 0 20px;
+  padding: 0;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--text);
+}
+.guide-steps li {
+  margin-bottom: 5px;
+}
+.guide-warn {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--text);
+}
+@media (max-width: 680px) {
+  .guide-box-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

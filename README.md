@@ -275,7 +275,7 @@ cargo run -p db2worm-lab -- --scenario healthy-backup
   <img src="docs/assets/ui-dev-lab.png" alt="DB2WORM Interactive Dev and QA Lab Control Panel with Live Notification Sink" width="100%" />
 </p>
 
-- **7 One-Click Scenario Presets:** `fresh-install`, `healthy-backup`, `broken-chain-alert`, `hotspare-standby`, `disaster-recovery`, `remote-auth-login`, and `multi-server-enterprise` (all swapped live in ephemeral temp sandboxes with zero restart).
+- **8 One-Click Scenario Presets:** `fresh-install`, `healthy-backup`, `broken-chain-alert`, `hotspare-standby`, `disaster-recovery`, `remote-auth-login`, `multi-server-enterprise`, and `windows-prod-safe-onboarding` (safe `TEST`-mode `COPY_ONLY FULL` Windows SQL Server onboarding -> read-only WORM; all swapped live in ephemeral temp sandboxes with zero restart).
 - **Live Event Injectors & Sink:** Inject contiguous `FULL`/`DIFF`/`LOG` archives, discontinuous LSN jumps, read-only WORM `.7z.part` files, `CHECKDB` PASS/FAIL results, Warm-Standby state transitions, and real `db2worm-notify` alerts into a live Webhook/Telegram/DMS inspector alongside live `db2wormd status` CLI output (`en`/`de`).
 
 ---

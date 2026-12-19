@@ -275,7 +275,7 @@ cargo run -p db2worm-lab -- --scenario healthy-backup --lang de
   <img src="docs/assets/ui-dev-lab.png" alt="DB2WORM Interaktives Dev- und QA-Labor Steuerpult mit Live-Notification-Sink" width="100%" />
 </p>
 
-- **7 Ein-Klick-Szenario-Presets:** `fresh-install`, `healthy-backup`, `broken-chain-alert`, `hotspare-standby`, `disaster-recovery`, `remote-auth-login` und `multi-server-enterprise` (werden live in isolierten Temp-Sandboxen ohne Neustart umgeschaltet).
+- **8 Ein-Klick-Szenario-Presets:** `fresh-install`, `healthy-backup`, `broken-chain-alert`, `hotspare-standby`, `disaster-recovery`, `remote-auth-login`, `multi-server-enterprise` und `windows-prod-safe-onboarding` (sicherer `TEST`-Modus mit `COPY_ONLY FULL` für einen produktiven Windows SQL Server auf schreibgeschütztem WORM-Speicher; live in isolierten Temp-Sandboxen ohne Neustart umschaltbar).
 - **Live-Event-Simulatoren & Sink:** Injiziert konsistente `FULL`/`DIFF`/`LOG`-Archive, LSN-Sprünge, schreibgeschützte WORM-`.7z.part`-Dateien, `CHECKDB`-PASS/FAIL-Tests, Warm-Standby-Zustände und echte `db2worm-notify`-Alarme in einen Live-Webhook-/Telegram-/DMS-Inspektor samt live gerenderter `db2wormd status`-Ausgabe (`en`/`de`).
 
 ---
