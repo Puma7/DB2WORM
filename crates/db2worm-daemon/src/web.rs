@@ -13493,8 +13493,10 @@ mod tests {
         tempfile::TempDir,
     ) {
         let dir = tempdir().unwrap();
-        let mut cfg = DaemonConfig::default();
-        cfg.data_dir = dir.path().join("data");
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
         let cat = CatalogStore::open_in_memory().unwrap();
         let state = Arc::new(AppState::new_with_token(
             cfg,
@@ -13573,6 +13575,8 @@ mod tests {
             .unwrap();
         assert!(
             html.contains(
+                "/export/events.csv?q=E_DISK&#38;outcome=failure&#38;sort=action&#38;dir=asc"
+            ) || html.contains(
                 "/export/events.csv?q=E_DISK&amp;outcome=failure&amp;sort=action&amp;dir=asc"
             ),
             "export button must carry exact active filter & sort params"
@@ -13596,7 +13600,11 @@ mod tests {
             .unwrap();
         assert_eq!(fallback_resp.status(), StatusCode::OK);
         let fallback_html = fallback_resp.text().await.unwrap();
-        assert!(fallback_html.contains("Verlauf &amp; Ereignisse"));
+        assert!(
+            fallback_html.contains("Verlauf &#38; Ereignisse")
+                || fallback_html.contains("Verlauf &amp; Ereignisse"),
+            "German history heading missing"
+        );
         assert!(fallback_html.contains("gamma.backup"));
 
         // 3. Filtered + sorted CSV export matches the exact active view & neutralizes formulas
