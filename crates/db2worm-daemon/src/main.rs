@@ -4090,7 +4090,14 @@ mod tests {
         );
         assert!(
             draft_checks.iter().any(|c| c["name"] == "worm_locked_space"
-                && c["detail"].as_str().unwrap_or("").contains("136")),
+                && c["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("~476 GiB locked over 7d")
+                && c["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("estimated DB size")),
             "draft estimated_db_size_gb should feed worm_locked_space: {doc_draft}"
         );
         assert_eq!(

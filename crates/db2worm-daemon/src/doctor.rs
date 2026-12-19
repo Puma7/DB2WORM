@@ -2303,9 +2303,9 @@ mod tests {
         assert!(sec.detail.contains("DB2WORM_DB_PASSWORD"));
         assert!(!sec.detail.contains("DB2WORM_7Z_PASSWORD"));
         assert!(
-            rep.checks
-                .iter()
-                .any(|c| c.name == "worm_locked_space" && c.detail.contains("136")),
+            rep.checks.iter().any(|c| c.name == "worm_locked_space"
+                && c.detail.contains("~952 GiB locked over 14d")
+                && c.detail.contains("estimated DB size")),
             "estimated_db_size_gb should feed worm_locked_space projection: {:?}",
             rep.checks
         );
