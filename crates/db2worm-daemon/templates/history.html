@@ -9,7 +9,8 @@
       </div>
     </div>
     <div class="toolbar-right">
-      <a class="btn btn-secondary btn-sm" href="/export/backups.csv" data-tip="{% if is_de %}Alle aktiven Sicherungen als CSV-Tabelle herunterladen{% else %}Download all active backups as CSV{% endif %}">Export CSV</a>
+      <a class="btn btn-sm" href="{{ export_events_csv_url }}" data-tip="{% if is_de %}Aktuell gefilterte und sortierte Ereignisansicht als CSV herunterladen{% else %}Download the currently filtered and sorted event view as CSV{% endif %}">{% if is_de %}Ansicht CSV{% else %}Export View CSV{% endif %}</a>
+      <a class="btn btn-secondary btn-sm" href="/export/backups.csv" data-tip="{% if is_de %}Alle aktiven Sicherungen als CSV-Tabelle herunterladen{% else %}Download all active backups as CSV{% endif %}">{% if is_de %}Backups CSV{% else %}Backups CSV{% endif %}</a>
       <a class="btn btn-secondary btn-sm" href="/export/restore-tests.json" data-tip="{% if is_de %}Protokoll aller Restore-Tests als JSON exportieren{% else %}Export restore test history as JSON{% endif %}">Restore JSON</a>
       <a class="btn btn-secondary btn-sm" href="/export/config.toml" data-tip="{% if is_de %}Bereinigte Konfiguration (ohne Passwörter) als TOML exportieren{% else %}Export sanitized configuration (no passwords) as TOML{% endif %}">Config TOML</a>
     </div>
@@ -19,10 +20,26 @@
     <input type="hidden" name="lang" value="{{ lang }}" />
     <input type="hidden" name="theme" value="{{ theme }}" />
     <div class="toolbar-grow">
-      <input name="q" value="{{ search_query }}" placeholder="{% if is_de %}Nach Operation-ID, Aktion oder Detail suchen…{% else %}Search operation_id, action, detail…{% endif %}" />
+      <input name="q" value="{{ search_query }}" placeholder="{% if is_de %}Nach Operation-ID, Aktion, Fehlercode oder Detail suchen…{% else %}Search operation_id, action, error code, or detail…{% endif %}" />
     </div>
-    <button type="submit" data-tip="{% if is_de %}Ereignisliste nach Suchbegriff filtern{% else %}Filter events by search query{% endif %}">{{ btn_search }}</button>
-    {% if !search_query.is_empty() %}
+    <select name="outcome" class="toolbar-select" aria-label="{% if is_de %}Status filtern{% else %}Filter by outcome{% endif %}">
+      <option value=""{% if outcome_filter == "" %} selected{% endif %}>{% if is_de %}Alle Status{% else %}All outcomes{% endif %}</option>
+      <option value="success"{% if outcome_filter == "success" %} selected{% endif %}>{% if is_de %}Erfolg{% else %}Success{% endif %}</option>
+      <option value="warning"{% if outcome_filter == "warning" %} selected{% endif %}>{% if is_de %}Warnung{% else %}Warning{% endif %}</option>
+      <option value="failure"{% if outcome_filter == "failure" %} selected{% endif %}>{% if is_de %}Fehler{% else %}Failure{% endif %}</option>
+    </select>
+    <select name="sort" class="toolbar-select" aria-label="{% if is_de %}Sortieren nach{% else %}Sort by{% endif %}">
+      <option value="time"{% if sort_field == "time" %} selected{% endif %}>{% if is_de %}Zeitpunkt (UTC){% else %}Time (UTC){% endif %}</option>
+      <option value="action"{% if sort_field == "action" %} selected{% endif %}>{% if is_de %}Aktion{% else %}Action{% endif %}</option>
+      <option value="outcome"{% if sort_field == "outcome" %} selected{% endif %}>{% if is_de %}Status{% else %}Outcome{% endif %}</option>
+      <option value="operation_id"{% if sort_field == "operation_id" %} selected{% endif %}>Operation ID</option>
+    </select>
+    <select name="dir" class="toolbar-select" aria-label="{% if is_de %}Sortierrichtung{% else %}Sort direction{% endif %}">
+      <option value="desc"{% if sort_dir == "desc" %} selected{% endif %}>{% if is_de %}Absteigend (↓){% else %}Descending (↓){% endif %}</option>
+      <option value="asc"{% if sort_dir == "asc" %} selected{% endif %}>{% if is_de %}Aufsteigend (↑){% else %}Ascending (↑){% endif %}</option>
+    </select>
+    <button type="submit" data-tip="{% if is_de %}Ereignisliste filtern und sortieren{% else %}Filter and sort audit events{% endif %}">{{ btn_search }}</button>
+    {% if has_active_filters %}
     <a class="btn btn-secondary" href="/history?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Zurücksetzen{% else %}Clear{% endif %}</a>
     {% endif %}
   </form>
@@ -30,14 +47,17 @@
   {% if events.is_empty() %}
     <p class="muted">{{ empty_events }}</p>
   {% else %}
+  <div class="muted" style="font-size: 0.82rem; margin-bottom: 10px;">
+    {% if is_de %}{{ event_count }} Ereignis(se) angezeigt{% if event_count >= max_history_view_events %} (Ansicht auf {{ max_history_view_events }} begrenzt — „Ansicht CSV“ exportiert bis zu 10.000 passende Einträge){% endif %}.{% else %}Showing {{ event_count }} event(s){% if event_count >= max_history_view_events %} (view capped at {{ max_history_view_events }} — Export View CSV exports up to 10,000 matching rows){% endif %}.{% endif %}
+  </div>
   <div class="table-wrap">
     <table>
       <thead>
         <tr>
-          <th>{% if is_de %}Zeitpunkt (UTC){% else %}Time (UTC){% endif %}</th>
-          <th>Operation ID</th>
-          <th>{% if is_de %}Aktion{% else %}Action{% endif %}</th>
-          <th>{% if is_de %}Status{% else %}Outcome{% endif %}</th>
+          <th><a class="th-sort" href="{{ sort_url_time }}">{% if is_de %}Zeitpunkt (UTC){% else %}Time (UTC){% endif %}{{ sort_indicator_time }}</a></th>
+          <th><a class="th-sort" href="{{ sort_url_op_id }}">Operation ID{{ sort_indicator_op_id }}</a></th>
+          <th><a class="th-sort" href="{{ sort_url_action }}">{% if is_de %}Aktion{% else %}Action{% endif %}{{ sort_indicator_action }}</a></th>
+          <th><a class="th-sort" href="{{ sort_url_outcome }}">{% if is_de %}Status{% else %}Outcome{% endif %}{{ sort_indicator_outcome }}</a></th>
           <th>{% if is_de %}Details{% else %}Detail{% endif %}</th>
         </tr>
       </thead>

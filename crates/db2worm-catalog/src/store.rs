@@ -22,6 +22,105 @@ pub const LIFECYCLE_ACTIVE: &str = "active";
 pub const LIFECYCLE_PENDING_DELETE: &str = "pending_delete";
 pub const LIFECYCLE_DELETED: &str = "deleted";
 
+/// Sort column for audit event queries (strictly allowlisted for SQL `ORDER BY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditSortField {
+    #[default]
+    Time,
+    Action,
+    Outcome,
+    OperationId,
+}
+
+impl AuditSortField {
+    #[must_use]
+    pub fn parse_or_default(raw: Option<&str>) -> Self {
+        let trimmed = raw.map_or("", str::trim);
+        if trimmed.eq_ignore_ascii_case("action") {
+            Self::Action
+        } else if trimmed.eq_ignore_ascii_case("outcome") {
+            Self::Outcome
+        } else if trimmed.eq_ignore_ascii_case("operation_id") {
+            Self::OperationId
+        } else {
+            Self::Time
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Time => "time",
+            Self::Action => "action",
+            Self::Outcome => "outcome",
+            Self::OperationId => "operation_id",
+        }
+    }
+}
+
+/// Sort direction for audit event queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDirection {
+    #[default]
+    Desc,
+    Asc,
+}
+
+impl SortDirection {
+    #[must_use]
+    pub fn parse_or_default(raw: Option<&str>) -> Self {
+        if raw.map_or("", str::trim).eq_ignore_ascii_case("asc") {
+            Self::Asc
+        } else {
+            Self::Desc
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Desc => "desc",
+            Self::Asc => "asc",
+        }
+    }
+}
+
+/// Parses an optional query filter (`"success"`, `"warning"`, `"failure"`) into [`AuditOutcome`].
+/// Returns `None` for `"all"`, empty strings, or unrecognized values.
+#[must_use]
+pub fn parse_audit_outcome_filter(raw: Option<&str>) -> Option<AuditOutcome> {
+    let trimmed = raw.map_or("", str::trim);
+    if trimmed.eq_ignore_ascii_case("success") {
+        Some(AuditOutcome::Success)
+    } else if trimmed.eq_ignore_ascii_case("warning") {
+        Some(AuditOutcome::Warning)
+    } else if trimmed.eq_ignore_ascii_case("failure") {
+        Some(AuditOutcome::Failure)
+    } else {
+        None
+    }
+}
+
+/// Canonical lowercase slug matching [`AuditOutcome`] serialization and query parameters.
+#[must_use]
+pub const fn audit_outcome_as_str(outcome: AuditOutcome) -> &'static str {
+    match outcome {
+        AuditOutcome::Success => "success",
+        AuditOutcome::Warning => "warning",
+        AuditOutcome::Failure => "failure",
+    }
+}
+
+/// Filter and sort options for querying `audit_events`.
+#[derive(Debug, Clone, Default)]
+pub struct AuditEventQuery<'a> {
+    pub search_query: Option<&'a str>,
+    pub outcome: Option<AuditOutcome>,
+    pub sort_by: AuditSortField,
+    pub sort_dir: SortDirection,
+    pub limit: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvBackupRow {
     pub backup_id: String,
@@ -1140,13 +1239,89 @@ impl CatalogStore {
         Ok(())
     }
 
+    /// Inserts a batch of audit events inside a single SQLite `BEGIN IMMEDIATE` transaction.
+    pub fn record_audit_events_batch(&self, events: &[AuditEvent]) -> Result<usize, CatalogError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        struct TxRollbackGuard<'a> {
+            conn: &'a Connection,
+            committed: bool,
+        }
+        impl Drop for TxRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                }
+            }
+        }
+        retry_on_sqlite_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))?;
+        let mut guard = TxRollbackGuard {
+            conn: &self.conn,
+            committed: false,
+        };
+        {
+            let mut stmt = self.conn.prepare(
+                "INSERT INTO audit_events (timestamp_utc, operation_id, action, outcome, error_code, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for ev in events {
+                let outcome_json = serde_json::to_string(&ev.outcome)?;
+                stmt.execute(params![
+                    ev.timestamp_utc.to_rfc3339(),
+                    ev.operation_id.to_string(),
+                    ev.action,
+                    outcome_json,
+                    ev.error_code,
+                    ev.detail,
+                ])?;
+            }
+        }
+        retry_on_sqlite_busy(|| self.conn.execute_batch("COMMIT;"))?;
+        guard.committed = true;
+        Ok(events.len())
+    }
+
     pub fn list_audit_events(
         &self,
         search_query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AuditEvent>, CatalogError> {
-        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
-        let pattern = search_query
+        self.query_audit_events(&AuditEventQuery {
+            search_query,
+            outcome: None,
+            sort_by: AuditSortField::Time,
+            sort_dir: SortDirection::Desc,
+            limit,
+        })
+    }
+
+    /// Queries `audit_events` with optional search substring, outcome filter, and allowlisted sort order.
+    pub fn query_audit_events(
+        &self,
+        query: &AuditEventQuery<'_>,
+    ) -> Result<Vec<AuditEvent>, CatalogError> {
+        macro_rules! audit_query_sql {
+            ($order:literal) => {
+                concat!(
+                    "SELECT timestamp_utc, operation_id, action, outcome, error_code, detail ",
+                    "FROM audit_events ",
+                    "WHERE (?1 IS NULL ",
+                    "OR action LIKE ?1 ESCAPE '\\' ",
+                    "OR detail LIKE ?1 ESCAPE '\\' ",
+                    "OR operation_id LIKE ?1 ESCAPE '\\' ",
+                    "OR COALESCE(error_code, '') LIKE ?1 ESCAPE '\\') ",
+                    "AND (?2 IS NULL OR outcome = ?2) ",
+                    "ORDER BY ",
+                    $order,
+                    " LIMIT ?3"
+                )
+            };
+        }
+
+        let lim = i64::try_from(query.limit).unwrap_or(i64::MAX);
+        let like_pattern = query
+            .search_query
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(|q| {
@@ -1156,34 +1331,38 @@ impl CatalogStore {
                     .replace('_', "\\_");
                 format!("%{escaped}%")
             });
+        let outcome_json = match query.outcome {
+            Some(outcome) => Some(serde_json::to_string(&outcome)?),
+            None => None,
+        };
+        let sql: &'static str = match (query.sort_by, query.sort_dir) {
+            (AuditSortField::Time, SortDirection::Desc) => audit_query_sql!("id DESC"),
+            (AuditSortField::Time, SortDirection::Asc) => audit_query_sql!("id ASC"),
+            (AuditSortField::Action, SortDirection::Desc) => {
+                audit_query_sql!("LOWER(action) DESC, id DESC")
+            }
+            (AuditSortField::Action, SortDirection::Asc) => {
+                audit_query_sql!("LOWER(action) ASC, id DESC")
+            }
+            (AuditSortField::Outcome, SortDirection::Desc) => {
+                audit_query_sql!("outcome DESC, id DESC")
+            }
+            (AuditSortField::Outcome, SortDirection::Asc) => {
+                audit_query_sql!("outcome ASC, id DESC")
+            }
+            (AuditSortField::OperationId, SortDirection::Desc) => {
+                audit_query_sql!("operation_id DESC, id DESC")
+            }
+            (AuditSortField::OperationId, SortDirection::Asc) => {
+                audit_query_sql!("operation_id ASC, id DESC")
+            }
+        };
 
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![like_pattern, outcome_json, lim], parse_audit_row)?;
         let mut out = Vec::new();
-        if let Some(like) = pattern {
-            let mut stmt = self.conn.prepare(
-                "SELECT timestamp_utc, operation_id, action, outcome, error_code, detail
-                 FROM audit_events
-                 WHERE action LIKE ?1 ESCAPE '\\'
-                    OR detail LIKE ?1 ESCAPE '\\'
-                    OR operation_id LIKE ?1 ESCAPE '\\'
-                    OR COALESCE(error_code, '') LIKE ?1 ESCAPE '\\'
-                 ORDER BY id DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![like, lim], parse_audit_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT timestamp_utc, operation_id, action, outcome, error_code, detail
-                 FROM audit_events
-                 ORDER BY id DESC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![lim], parse_audit_row)?;
-            for r in rows {
-                out.push(r?);
-            }
+        for r in rows {
+            out.push(r?);
         }
         Ok(out)
     }

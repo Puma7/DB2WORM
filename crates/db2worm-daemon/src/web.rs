@@ -13,8 +13,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{
-    CatalogStore, DatabaseSummary, FORECAST_WINDOW_DAYS, WORM_LOCK_WARN_FREE_QUOTA_PERCENT,
-    compute_storage_forecast_from_samples,
+    AuditEventQuery, AuditSortField, CatalogStore, DatabaseSummary, FORECAST_WINDOW_DAYS,
+    SortDirection, WORM_LOCK_WARN_FREE_QUOTA_PERCENT, audit_outcome_as_str,
+    compute_storage_forecast_from_samples, parse_audit_outcome_filter,
 };
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId,
@@ -1230,6 +1231,9 @@ pub struct UiParams {
     pub lang: Option<String>,
     pub theme: Option<String>,
     pub q: Option<String>,
+    pub outcome: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
     pub db: Option<String>,
     pub engine: Option<String>,
     pub stop_at: Option<String>,
@@ -1870,6 +1874,11 @@ struct RestoreTemplate {
     status_is_error: bool,
 }
 
+/// Maximum rows rendered inline in the `/history` HTML view.
+const MAX_HISTORY_VIEW_EVENTS: usize = 200;
+/// Maximum rows exported in a single `/export/events.csv` download.
+const MAX_EXPORT_AUDIT_EVENTS: usize = 10_000;
+
 struct EventRowView {
     time_utc: String,
     operation_id: String,
@@ -1899,6 +1908,21 @@ struct HistoryTemplate {
     heading_history: String,
     btn_search: String,
     search_query: String,
+    outcome_filter: String,
+    sort_field: String,
+    sort_dir: String,
+    has_active_filters: bool,
+    export_events_csv_url: String,
+    sort_url_time: String,
+    sort_url_op_id: String,
+    sort_url_action: String,
+    sort_url_outcome: String,
+    sort_indicator_time: &'static str,
+    sort_indicator_op_id: &'static str,
+    sort_indicator_action: &'static str,
+    sort_indicator_outcome: &'static str,
+    event_count: usize,
+    max_history_view_events: usize,
     empty_events: String,
     events: Vec<EventRowView>,
 }
@@ -2126,6 +2150,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/actions/cutover", post(cutover_action_handler))
         .route("/jobs/{id}", get(job_status_handler))
         .route("/export/backups.csv", get(export_backups_csv))
+        .route("/export/events.csv", get(export_events_csv))
         .route("/export/config.toml", get(export_config_toml))
         .route("/export/restore-tests.json", get(export_restore_tests_json))
         .route("/health", get(health_handler))
@@ -3499,6 +3524,87 @@ async fn render_settings_page_async(
     .unwrap_or_else(|e| Html(format!("Settings render error: {e}")))
 }
 
+fn build_history_url(
+    base_path: &str,
+    lang: Option<&str>,
+    theme: Option<&str>,
+    search_query: &str,
+    outcome_filter: &str,
+    sort_by: AuditSortField,
+    sort_dir: SortDirection,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(l) = lang {
+        parts.push(format!("lang={}", percent_encode_query_value(l)));
+    }
+    if let Some(t) = theme {
+        parts.push(format!("theme={}", percent_encode_query_value(t)));
+    }
+    let trimmed_q = search_query.trim();
+    if !trimmed_q.is_empty() {
+        parts.push(format!("q={}", percent_encode_query_value(trimmed_q)));
+    }
+    if !outcome_filter.is_empty() {
+        parts.push(format!(
+            "outcome={}",
+            percent_encode_query_value(outcome_filter)
+        ));
+    }
+    if sort_by != AuditSortField::Time || sort_dir != SortDirection::Desc {
+        parts.push(format!("sort={}", sort_by.as_str()));
+        parts.push(format!("dir={}", sort_dir.as_str()));
+    }
+    if parts.is_empty() {
+        base_path.to_string()
+    } else {
+        format!("{base_path}?{}", parts.join("&"))
+    }
+}
+
+fn history_column_sort_url(
+    lang: &str,
+    theme: &str,
+    search_query: &str,
+    outcome_filter: &str,
+    target_field: AuditSortField,
+    active_field: AuditSortField,
+    active_dir: SortDirection,
+) -> String {
+    let next_dir = if target_field == active_field {
+        match active_dir {
+            SortDirection::Desc => SortDirection::Asc,
+            SortDirection::Asc => SortDirection::Desc,
+        }
+    } else if target_field == AuditSortField::Time {
+        SortDirection::Desc
+    } else {
+        SortDirection::Asc
+    };
+    build_history_url(
+        "/history",
+        Some(lang),
+        Some(theme),
+        search_query,
+        outcome_filter,
+        target_field,
+        next_dir,
+    )
+}
+
+const fn sort_indicator(
+    field: AuditSortField,
+    active_field: AuditSortField,
+    active_dir: SortDirection,
+) -> &'static str {
+    if field != active_field {
+        return "";
+    }
+    match active_dir {
+        SortDirection::Desc => " ↓",
+        SortDirection::Asc => " ↑",
+    }
+}
+
 async fn history_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3507,17 +3613,34 @@ async fn history_handler(
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let chrome = UiChrome::build(locale, theme, cfg.mode);
-    let search_query = params.q.clone().unwrap_or_default();
+    let search_query = params.q.clone().unwrap_or_default().trim().to_string();
+    let parsed_outcome = parse_audit_outcome_filter(params.outcome.as_deref());
+    let outcome_filter = parsed_outcome
+        .map(audit_outcome_as_str)
+        .unwrap_or("")
+        .to_string();
+    let sort_by = AuditSortField::parse_or_default(params.sort.as_deref());
+    let sort_dir = SortDirection::parse_or_default(params.dir.as_deref());
+    let has_active_filters = !search_query.is_empty()
+        || parsed_outcome.is_some()
+        || sort_by != AuditSortField::Time
+        || sort_dir != SortDirection::Desc;
 
     let st_bg = Arc::clone(&state);
-    let q_bg = params.q.clone();
+    let q_bg = (!search_query.is_empty()).then(|| search_query.clone());
     let raw_events = tokio::task::spawn_blocking(move || {
         st_bg
             .catalog
             .lock()
             .map(|c| {
-                c.list_audit_events(q_bg.as_deref(), 200)
-                    .unwrap_or_default()
+                c.query_audit_events(&AuditEventQuery {
+                    search_query: q_bg.as_deref(),
+                    outcome: parsed_outcome,
+                    sort_by,
+                    sort_dir,
+                    limit: MAX_HISTORY_VIEW_EVENTS,
+                })
+                .unwrap_or_default()
             })
             .unwrap_or_default()
     })
@@ -3527,36 +3650,110 @@ async fn history_handler(
     let events: Vec<EventRowView> = raw_events
         .into_iter()
         .map(|ev| {
-            let outcome = format!("{:?}", ev.outcome);
-            let outcome_badge_class = match outcome.to_ascii_lowercase().as_str() {
-                "success" => "badge-ok",
-                "failure" | "failed" | "error" => "badge-err",
-                _ => "badge-warn",
-            }
-            .to_string();
+            let (outcome, outcome_badge_class) = match ev.outcome {
+                db2worm_core::AuditOutcome::Success => (
+                    if locale == Locale::De {
+                        "Erfolg"
+                    } else {
+                        "Success"
+                    },
+                    "badge-ok",
+                ),
+                db2worm_core::AuditOutcome::Warning => (
+                    if locale == Locale::De {
+                        "Warnung"
+                    } else {
+                        "Warning"
+                    },
+                    "badge-warn",
+                ),
+                db2worm_core::AuditOutcome::Failure => (
+                    if locale == Locale::De {
+                        "Fehler"
+                    } else {
+                        "Failure"
+                    },
+                    "badge-err",
+                ),
+            };
             EventRowView {
                 time_utc: ev.timestamp_utc.format("%Y-%m-%d %H:%M:%S").to_string(),
                 operation_id: ev.operation_id.to_string(),
                 action: ev.action,
-                outcome,
-                outcome_badge_class,
+                outcome: outcome.to_string(),
+                outcome_badge_class: outcome_badge_class.to_string(),
                 detail: ev.detail,
             }
         })
         .collect();
+    let event_count = events.len();
 
     let (heading_history, btn_search, empty_events) = match locale {
         Locale::En => (
             "Audit & Backup History",
             "Filter",
-            "No audit events recorded yet.",
+            if has_active_filters {
+                "No audit events match the active filter."
+            } else {
+                "No audit events recorded yet."
+            },
         ),
         Locale::De => (
             "Verlauf & Ereignisse",
             "Filtern",
-            "Noch keine Ereignisse protokolliert.",
+            if has_active_filters {
+                "Keine Ereignisse entsprechen dem aktiven Filter."
+            } else {
+                "Noch keine Ereignisse protokolliert."
+            },
         ),
     };
+
+    let export_events_csv_url = build_history_url(
+        "/export/events.csv",
+        None,
+        None,
+        &search_query,
+        &outcome_filter,
+        sort_by,
+        sort_dir,
+    );
+    let sort_url_time = history_column_sort_url(
+        &chrome.lang,
+        &chrome.theme,
+        &search_query,
+        &outcome_filter,
+        AuditSortField::Time,
+        sort_by,
+        sort_dir,
+    );
+    let sort_url_op_id = history_column_sort_url(
+        &chrome.lang,
+        &chrome.theme,
+        &search_query,
+        &outcome_filter,
+        AuditSortField::OperationId,
+        sort_by,
+        sort_dir,
+    );
+    let sort_url_action = history_column_sort_url(
+        &chrome.lang,
+        &chrome.theme,
+        &search_query,
+        &outcome_filter,
+        AuditSortField::Action,
+        sort_by,
+        sort_dir,
+    );
+    let sort_url_outcome = history_column_sort_url(
+        &chrome.lang,
+        &chrome.theme,
+        &search_query,
+        &outcome_filter,
+        AuditSortField::Outcome,
+        sort_by,
+        sort_dir,
+    );
 
     render_template(HistoryTemplate {
         is_de: locale == Locale::De,
@@ -3581,6 +3778,21 @@ async fn history_handler(
         heading_history: heading_history.to_string(),
         btn_search: btn_search.to_string(),
         search_query,
+        outcome_filter,
+        sort_field: sort_by.as_str().to_string(),
+        sort_dir: sort_dir.as_str().to_string(),
+        has_active_filters,
+        export_events_csv_url,
+        sort_url_time,
+        sort_url_op_id,
+        sort_url_action,
+        sort_url_outcome,
+        sort_indicator_time: sort_indicator(AuditSortField::Time, sort_by, sort_dir),
+        sort_indicator_op_id: sort_indicator(AuditSortField::OperationId, sort_by, sort_dir),
+        sort_indicator_action: sort_indicator(AuditSortField::Action, sort_by, sort_dir),
+        sort_indicator_outcome: sort_indicator(AuditSortField::Outcome, sort_by, sort_dir),
+        event_count,
+        max_history_view_events: MAX_HISTORY_VIEW_EVENTS,
         empty_events: empty_events.to_string(),
         events,
     })
@@ -8126,6 +8338,75 @@ async fn export_backups_csv(State(state): State<Arc<AppState>>, headers: HeaderM
             (
                 header::CONTENT_DISPOSITION,
                 "attachment; filename=\"db2worm-backups.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
+async fn export_events_csv(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    let search_query = params.q.unwrap_or_default().trim().to_string();
+    let outcome = parse_audit_outcome_filter(params.outcome.as_deref());
+    let sort_by = AuditSortField::parse_or_default(params.sort.as_deref());
+    let sort_dir = SortDirection::parse_or_default(params.dir.as_deref());
+
+    let st = Arc::clone(&state);
+    let q_bg = (!search_query.is_empty()).then_some(search_query);
+    let csv_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        use std::fmt::Write as _;
+        let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = cat
+            .query_audit_events(&AuditEventQuery {
+                search_query: q_bg.as_deref(),
+                outcome,
+                sort_by,
+                sort_dir,
+                limit: MAX_EXPORT_AUDIT_EVENTS,
+            })
+            .map_err(|err| format!("Failed to export audit events: {err}"))?;
+        let mut csv = String::with_capacity(80 + rows.len().saturating_mul(160));
+        csv.push_str("timestamp_utc,operation_id,action,outcome,error_code,detail\n");
+        for ev in rows {
+            let ts = ev.timestamp_utc.to_rfc3339();
+            let op = ev.operation_id.to_string();
+            let outcome_str = audit_outcome_as_str(ev.outcome);
+            let err_code = ev.error_code.as_deref().unwrap_or("");
+            let _ = writeln!(
+                csv,
+                "{},{},{},{},{},{}",
+                csv_escape_field(&ts),
+                csv_escape_field(&op),
+                csv_escape_field(&ev.action),
+                csv_escape_field(outcome_str),
+                csv_escape_field(err_code),
+                csv_escape_field(&ev.detail),
+            );
+        }
+        Ok(csv)
+    })
+    .await
+    .map_err(|e| format!("Failed to export audit events: {e}"))
+    .and_then(|r| r);
+
+    let csv = match csv_res {
+        Ok(c) => c,
+        Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+    };
+
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"db2worm-events.csv\"",
             ),
         ],
         csv,
@@ -13171,5 +13452,194 @@ async fn benchmark_choose_handler(
             Json(serde_json::json!({ "ok": false, "error": format!("choose task failed: {err}") }))
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use db2worm_core::AuditOutcome;
+    use tempfile::tempdir;
+
+    async fn spawn_test_web(
+        admin_token: Option<&str>,
+    ) -> (
+        String,
+        Arc<AppState>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempdir().unwrap();
+        let mut cfg = DaemonConfig::default();
+        cfg.data_dir = dir.path().join("data");
+        cfg.temp_staging_dir = dir.path().join("staging");
+        let cat = CatalogStore::open_in_memory().unwrap();
+        let state = Arc::new(AppState::new_with_token(
+            cfg,
+            cat,
+            dir.path().join("db2worm.toml"),
+            admin_token.map(ToString::to_string),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(Arc::clone(&state));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        (format!("http://{addr}"), state, handle, dir)
+    }
+
+    #[tokio::test]
+    async fn history_filter_sort_and_filtered_csv_export_stay_in_sync_and_safe() {
+        let (base, state, handle, _dir) = spawn_test_web(None).await;
+        {
+            let cat = state.catalog.lock().unwrap();
+            let now = Utc::now();
+            cat.record_audit_events_batch(&[
+                AuditEvent {
+                    timestamp_utc: now - chrono::Duration::minutes(3),
+                    operation_id: OperationId::new(),
+                    action: "zeta.probe".to_string(),
+                    outcome: AuditOutcome::Warning,
+                    error_code: None,
+                    detail: "Auto-lock window pending".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: now - chrono::Duration::minutes(2),
+                    operation_id: OperationId::new(),
+                    action: "alpha.backup".to_string(),
+                    outcome: AuditOutcome::Failure,
+                    error_code: Some("E_DISK".to_string()),
+                    detail: "=HYPERLINK(\"http://evil.invalid\",\"click\")".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: now - chrono::Duration::minutes(1),
+                    operation_id: OperationId::new(),
+                    action: "beta.backup".to_string(),
+                    outcome: AuditOutcome::Failure,
+                    error_code: Some("E_DISK".to_string()),
+                    detail: "Disk free space below threshold".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: now,
+                    operation_id: OperationId::new(),
+                    action: "gamma.backup".to_string(),
+                    outcome: AuditOutcome::Success,
+                    error_code: None,
+                    detail: "Uploaded cleanly".to_string(),
+                },
+            ])
+            .unwrap();
+        }
+
+        let client = reqwest::Client::new();
+
+        // 1. Filtered + sorted HTML view renders matching export link & sorted rows
+        let html = client
+            .get(format!(
+                "{base}/history?q=E_DISK&outcome=failure&sort=action&dir=asc"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            html.contains(
+                "/export/events.csv?q=E_DISK&amp;outcome=failure&amp;sort=action&amp;dir=asc"
+            ),
+            "export button must carry exact active filter & sort params"
+        );
+        let pos_alpha = html.find("alpha.backup").unwrap();
+        let pos_beta = html.find("beta.backup").unwrap();
+        assert!(
+            pos_alpha < pos_beta,
+            "sort=action&dir=asc must place alpha before beta"
+        );
+        assert!(!html.contains("gamma.backup"));
+        assert!(!html.contains("zeta.probe"));
+
+        // 2. Unrecognized sort/outcome/dir params fall back cleanly without errors
+        let fallback_resp = client
+            .get(format!(
+                "{base}/history?outcome=bogus&sort=action;DROP+TABLE&dir=sideways&lang=de"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fallback_resp.status(), StatusCode::OK);
+        let fallback_html = fallback_resp.text().await.unwrap();
+        assert!(fallback_html.contains("Verlauf &amp; Ereignisse"));
+        assert!(fallback_html.contains("gamma.backup"));
+
+        // 3. Filtered + sorted CSV export matches the exact active view & neutralizes formulas
+        let csv_resp = client
+            .get(format!(
+                "{base}/export/events.csv?q=E_DISK&outcome=failure&sort=action&dir=asc"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let disp = csv_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(disp.contains("db2worm-events.csv"));
+        let csv = csv_resp.text().await.unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "header + 2 matching failure rows expected, got:\n{csv}"
+        );
+        assert_eq!(
+            lines[0],
+            "timestamp_utc,operation_id,action,outcome,error_code,detail"
+        );
+        assert!(lines[1].contains(",alpha.backup,failure,E_DISK,"));
+        assert!(
+            lines[1].contains("\"'=HYPERLINK("),
+            "spreadsheet formula injection must be neutralized in events CSV: {}",
+            lines[1]
+        );
+        assert!(lines[2].contains(",beta.backup,failure,E_DISK,"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn export_events_csv_enforces_admin_token_when_configured() {
+        let (base, _state, handle, _dir) =
+            spawn_test_web(Some("super-secret-admin-token-123")).await;
+        let client = reqwest::Client::new();
+
+        let unauth = client
+            .get(format!("{base}/export/events.csv"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = client
+            .get(format!("{base}/export/events.csv"))
+            .header(header::AUTHORIZATION, "Bearer super-secret-admin-token-123")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        let body = authed.text().await.unwrap();
+        assert!(body.starts_with("timestamp_utc,operation_id,action,outcome,error_code,detail\n"));
+
+        handle.abort();
     }
 }
