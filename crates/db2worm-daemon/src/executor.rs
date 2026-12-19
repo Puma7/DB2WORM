@@ -1786,7 +1786,8 @@ fn standby_task_matches_job_and_db(
         Some(name) => {
             src_db == "*" || src_db.is_empty() || db2worm_core::db_names_match(engine, src_db, name)
         }
-        None => true,
+        // When checking whole-job coverage (e.g. `AllNonSystem`), only a wildcard task covers every DB.
+        None => src_db == "*" || src_db.is_empty(),
     }
 }
 
@@ -1948,17 +1949,34 @@ pub fn describe_restore_test_target(
             if !cfg.schedule.restore_test_enabled {
                 return RestoreTestTargetKind::Disabled;
             }
-            for db in cfg.databases.iter().filter(|d| d.enabled) {
-                let matches = find_standby_target_matches(
-                    cfg,
-                    db.engine,
-                    &db.host,
-                    db.port,
-                    db.instance_name.as_deref(),
-                    None,
-                    Some(db.name.as_str()),
-                );
-                if let Some((target_conn, _)) = matches.dedicated {
+            let enabled_dbs: Vec<&DatabaseTargetConfig> =
+                cfg.databases.iter().filter(|d| d.enabled).collect();
+            if !enabled_dbs.is_empty() {
+                let mut first_conn = None;
+                let mut all_covered = true;
+                for db in &enabled_dbs {
+                    let matches = find_standby_target_matches(
+                        cfg,
+                        db.engine,
+                        &db.host,
+                        db.port,
+                        db.instance_name.as_deref(),
+                        None,
+                        Some(db.name.as_str()),
+                    );
+                    match matches.dedicated {
+                        Some(found) => {
+                            if first_conn.is_none() {
+                                first_conn = Some(found);
+                            }
+                        }
+                        None => {
+                            all_covered = false;
+                            break;
+                        }
+                    }
+                }
+                if all_covered && let Some((target_conn, _)) = first_conn {
                     return RestoreTestTargetKind::DedicatedStandby(format!(
                         "{} ({})",
                         target_conn.name, target_conn.host
@@ -3247,6 +3265,29 @@ mod tests {
             describe_restore_test_target(&cfg, Some(&job)),
             RestoreTestTargetKind::DedicatedStandby("Hotspare B (100.64.0.25)".to_string())
         );
+        // 4c) AllNonSystem job with a single-DB standby task MUST NOT claim full DedicatedStandby offload!
+        cfg.restore_tasks.clear();
+        cfg.restore_tasks
+            .push(crate::jobs::RestoreMirrorTaskConfig {
+                id: "rt-erp-only".to_string(),
+                name: "ERP Only Task".to_string(),
+                enabled: true,
+                source_job_id: Some("job-erp".to_string()),
+                source_database: "ERP".to_string(),
+                target_connection_id: "hotspare-sql".to_string(),
+                ..Default::default()
+            });
+        job.selection_mode = crate::jobs::DatabaseSelectionMode::AllNonSystem;
+        assert_eq!(
+            describe_restore_test_target(&cfg, Some(&job)),
+            RestoreTestTargetKind::ArchiveOnly
+        );
+        job.schedule.allow_restore_test_on_source_server = true;
+        assert_eq!(
+            describe_restore_test_target(&cfg, Some(&job)),
+            RestoreTestTargetKind::SourceServerExplicit("Prod SQL 2019 (127.0.0.1)".to_string())
+        );
+        job.schedule.allow_restore_test_on_source_server = false;
         cfg.restore_tasks.clear();
         assert_eq!(
             describe_restore_test_target(&cfg, Some(&job)),
