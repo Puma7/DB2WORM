@@ -6524,6 +6524,7 @@ mod tests {
         assert!(setup_html.contains("7-day WORM lock"));
 
         // 3b) POST /api/worm/estimate honors first_full_start_iso and matches save_backup_job_handler.
+        let saved_job_id = state_ref.config_snapshot().jobs[0].id.clone();
         let est_json: serde_json::Value = client
             .post(format!("{base}/api/worm/estimate"))
             .header("x-db2worm-csrf", &csrf)
@@ -6531,7 +6532,7 @@ mod tests {
                 "csrf_token": csrf,
                 "source": "job",
                 "lang": "en",
-                "editing_id": "erp-daily",
+                "editing_id": saved_job_id,
                 "enabled": true,
                 "connection_id": "sql-prod",
                 "selection_mode": "selected",

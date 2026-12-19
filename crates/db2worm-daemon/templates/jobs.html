@@ -1164,12 +1164,30 @@
     const confirmWrap = document.getElementById('job-worm-confirm-wrap');
     if (!box || !txt) return;
     const seq = ++JOB_WORM_EST_SEQ;
-    const selectedDbs = (document.getElementById('selected_databases_csv')?.value || '')
-      .split(/[,\n;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    const selectedDbSet = new Set();
+    const selectedDbs = [];
+    document.querySelectorAll('#job-db-checklist input[name="selected_db"]:checked').forEach(function (cb) {
+      const v = (cb.value || '').trim();
+      if (v && !selectedDbSet.has(v.toLowerCase())) {
+        selectedDbSet.add(v.toLowerCase());
+        selectedDbs.push(v);
+      }
+    });
+    (document.getElementById('selected_databases_csv')?.value || '')
+      .replaceAll('\r', ',').replaceAll('\n', ',').replaceAll(';', ',').split(',')
+      .forEach(function (raw) {
+        const v = raw.trim();
+        if (v && !selectedDbSet.has(v.toLowerCase())) {
+          selectedDbSet.add(v.toLowerCase());
+          selectedDbs.push(v);
+        }
+      });
     const runWeekdays = Array.from(document.querySelectorAll('#job-editor-form input[name="run_weekdays"]:checked'))
-      .map(function (el) { return Number(el.value); }).filter(function (n) { return n >= 1 && n <= 7; });
+      .map(function (el) { return Number(el.value); }).filter(function (n) { return Number.isInteger(n) && n >= 1 && n <= 7; });
     const daysOfMonth = (document.getElementById('days_of_month_csv')?.value || '')
-      .split(/[,\s;]+/).map(Number).filter(function (n) { return n >= 1 && n <= 31; });
+      .replaceAll(';', ',').replaceAll(' ', ',').split(',')
+      .map(function (s) { return s.trim(); }).filter(Boolean)
+      .map(Number).filter(function (n) { return Number.isInteger(n) && n >= 1 && n <= 31; });
     const numOr = function (el, fb) {
       if (!el || el.value === '') return fb;
       const n = Number(el.value);
