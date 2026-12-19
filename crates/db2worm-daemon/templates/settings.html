@@ -714,6 +714,18 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
 
+    <div class="alert {% if worm_lock_warn_current %}alert-warn{% else %}alert-ok{% endif %}" id="settings-worm-lock-estimate" style="margin-top:12px; display:block;">
+      <strong>{% if is_de %}WORM-Sperrspeicher-Prognose ({{ cfg_mode }}){% else %}WORM Locked-Space Estimate ({{ cfg_mode }}){% endif %}:</strong>
+      <div class="small" style="margin-top:4px;">{{ worm_lock_summary_current }}</div>
+      <div class="small muted" style="margin-top:4px;">
+        {% if is_de %}Tipp für die Ersteinrichtung: Starte im Testbetrieb mit einem <strong>separaten Test-Unterordner und kurzer Sperre (z. B. 7 Tage)</strong>, bevor du auf den finalen 30-Tage-WORM-Ordner wechselst.{% else %}Onboarding tip: start testing in a <strong>separate trial folder with a short WORM lock (e.g. 7 days)</strong> before switching to your final 30-day target.{% endif %}
+      </div>
+      <label class="check-row" style="margin-top:8px;">
+        <input type="checkbox" name="confirm_worm_locked_space" value="true" />
+        <span>{% if is_de %}Erhöhung der WORM-Sperre / Verkleinerung des Kontingents trotz &ge;50 % Sperrbindung bestätigen{% else %}Confirm WORM lock increase / quota reduction even if &ge;50% of free quota is locked{% endif %}</span>
+      </label>
+    </div>
+
     <div class="sub-panel">
       <div class="sub-panel-title"><span>{% if is_de %}Tägliche Vollsicherung (FULL) &amp; Transaktionsprotokoll (LOG){% else %}Daily Full Backup (FULL) &amp; Transaction Log (LOG){% endif %}</span></div>
       <div class="field-grid-4">
@@ -1332,6 +1344,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
 
+    {% if !worm_lock_summary_prod.is_empty() %}
+    <div class="alert {% if worm_lock_over_quota_prod %}alert-err{% else if worm_lock_warn_prod %}alert-warn{% else %}alert-ok{% endif %}" id="cutover-worm-lock-estimate" style="margin-bottom:12px; display:block;">
+      <strong>{% if is_de %}WORM-Sperrspeicher-Prognose für PRODUCTION (FULL + DIFF + LOG){% else %}Projected WORM Locked Space in PRODUCTION (FULL + DIFF + LOG){% endif %}:</strong>
+      <div class="small" style="margin-top:4px;">{{ worm_lock_summary_prod }}</div>
+    </div>
+    {% endif %}
+
     {% if cfg_mode == "production" %}
     <div class="alert alert-ok" style="margin-bottom:12px;">
       <strong>{% if is_de %}Produktivbetrieb ist aktiv (PRODUCTION).{% else %}Production mode is active (PRODUCTION).{% endif %}</strong>
@@ -1360,6 +1379,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <span>{% if is_de %}Bestätigt: Kein konkurrierendes Backup-Tool läuft auf diesem Server{% else %}Confirmed: No competing backup tool is active on this server{% endif %}</span>
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zwei parallele LOG-Backup-Tools auf demselben SQL Server zerreißen die Transaktionsprotokoll-Kette (LSN). Deshalb nur aktivieren, wenn kein anderes Tool LOGs sichert.{% else %}Two concurrent LOG backup tools on the same SQL Server split the transaction log chain (LSN). Only confirm if no other tool takes LOG backups here.{% endif %}">?</span>
           </label>
+          {% if worm_lock_warn_prod %}
+          <label class="check-row" style="margin-top:6px;">
+            <input type="checkbox" name="confirm_worm_locked_space" value="true" required />
+            <span><strong>{% if is_de %}Bestätigt: Produktions-Zeitplan belegt &ge;50 % des freien NAS-Kontingents während der WORM-Sperre — trotzdem umschalten{% else %}Confirmed: Production schedule locks &ge;50% of free NAS quota during WORM lock — activate anyway{% endif %}</strong></span>
+          </label>
+          {% endif %}
           <div class="btn-row">
             <button type="submit" class="btn-success">
               {% if is_de %}Direkt in Produktivbetrieb wechseln{% else %}Activate Production Directly{% endif %}
@@ -1392,6 +1417,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             </label>
             <input id="minutes_since_foreign" type="number" name="minutes_since_foreign" min="0" value="15" />
           </div>
+          {% if worm_lock_warn_prod %}
+          <label class="check-row" style="margin-top:8px;">
+            <input type="checkbox" name="confirm_worm_locked_space" value="true" required />
+            <span><strong>{% if is_de %}Bestätigt: Produktions-Zeitplan belegt &ge;50 % des freien NAS-Kontingents während der WORM-Sperre — trotzdem umstellen{% else %}Confirmed: Production schedule locks &ge;50% of free NAS quota during WORM lock — proceed anyway{% endif %}</strong></span>
+          </label>
+          {% endif %}
           <div class="btn-row">
             <button type="submit" class="btn-secondary">{{ btn_cutover }}</button>
           </div>

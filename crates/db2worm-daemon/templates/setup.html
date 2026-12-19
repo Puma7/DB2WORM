@@ -455,9 +455,23 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="field">
           <label class="field-label" for="w1_subdir">{% if is_de %}Backup-Unterordner{% else %}Backup Subdir{% endif %}</label>
-          <input id="w1_subdir" type="text" value="{{ cfg_subdir }}" placeholder="DB2WORM" autocorrect="off" autocapitalize="none" spellcheck="false" />
-          <div class="small muted">{% if is_de %}Leer lassen = Freigabe-Wurzelverzeichnis.{% else %}Leave blank = share root.{% endif %}</div>
+          <input id="w1_subdir" type="text" value="{{ cfg_subdir }}" placeholder="DB2WORM_Trial" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <div class="small muted">{% if is_de %}Empfehlung für Ersttest: eigener Testordner (z. B. <code>DB2WORM_Trial</code>) mit kurzer WORM-Sperre (7 Tage), bevor du auf den finalen 30-Tage-Ordner wechselst. Leer = Freigabe-Wurzel.{% else %}Trial tip: start in a dedicated trial folder (e.g. <code>DB2WORM_Trial</code>) with a short 7-day WORM lock before switching to your final 30-day target. Blank = share root.{% endif %}</div>
         </div>
+        <div class="field">
+          <label class="field-label" for="w1_quota_gb">{% if is_de %}NAS-Kontingent (GiB){% else %}NAS Quota (GiB){% endif %}</label>
+          <input id="w1_quota_gb" type="number" min="1" value="{{ cfg_quota_gb }}" oninput="updateW1WormEstimate()" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="w1_worm_lock_days">{% if is_de %}WORM-Sperrdauer (Tage){% else %}WORM Lock Period (Days){% endif %}</label>
+          <input id="w1_worm_lock_days" type="number" min="0" value="{{ cfg_worm_lock_days }}" oninput="updateW1WormEstimate()" />
+          <div class="small muted">{% if is_de %}Für Ersttest empfohlen: <strong>7 Tage</strong> auf separatem Test-Share, danach z. B. 30 Tage produktiv.{% else %}Recommended for initial trial: <strong>7 days</strong> on a separate trial share, then e.g. 30 days in production.{% endif %}</div>
+        </div>
+      </div>
+
+      <div class="alert alert-warn" id="w1-trial-folder-tip" style="margin-top:10px; display:block;">
+        <strong>{% if is_de %}Wichtig vor dem ersten WORM-Upload:{% else %}Important before your first WORM upload:{% endif %}</strong>
+        <span class="small">{% if is_de %}Auf WORM-Speichern sind hochgeladene Archive bis zum Ablauf der Sperre unlöschbar (z. B. 60 GiB komprimiert × 30 Tage = ~1,8 TiB). Starte die Erprobung deshalb in einem <strong>separaten Test-Ordner mit kurzer Sperrfrist (z. B. 7 Tage)</strong>, bevor du auf das endgültige 30-Tage-Ziel umstellst.{% else %}On WORM targets every uploaded archive stays undeletable until its lock expires (e.g. 60 GiB compressed × 30 days = ~1.8 TiB). Start your trial in a <strong>separate trial folder with a short lock period (e.g. 7 days)</strong> before switching to the final 30-day target.{% endif %}</span>
       </div>
 
       <div id="w1-st-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
@@ -582,6 +596,21 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           </button>
         </div>
         <input type="hidden" id="w1_preset" value="standard" />
+        <div class="field-grid-2" style="margin-top:12px;">
+          <div class="field">
+            <label class="field-label" for="w1_est_db_gb">{% if is_de %}Geschätzte DB-Größe gesamt (GiB, für WORM-Prognose){% else %}Estimated Total DB Size (GiB, for WORM Estimate){% endif %}</label>
+            <input id="w1_est_db_gb" type="number" min="0" max="1000000" placeholder="e.g. 100" oninput="updateW1WormEstimate()" />
+          </div>
+          <div class="field" style="justify-content:flex-end;">
+            <div id="w1-worm-estimate-box" class="alert alert-ok" style="margin:0; display:block;">
+              <div id="w1-worm-estimate-text" class="small">{% if is_de %}Trage die ungefähre DB-Größe ein, um die WORM-Sperrbindung vor dem ersten Upload zu prüfen.{% else %}Enter approximate DB size to preview locked WORM space before your first upload.{% endif %}</div>
+              <label id="w1-worm-confirm-wrap" class="check-row hidden" style="margin-top:6px;">
+                <input id="w1_confirm_worm_space" type="checkbox" />
+                <span><strong>{% if is_de %}Bestätigt: &ge;50 % des freien NAS-Kontingents werden gesperrt — fortfahren{% else %}Confirmed: &ge;50% of free NAS quota will be locked — continue{% endif %}</strong></span>
+              </label>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="sub-panel">
@@ -1440,7 +1469,7 @@ ELSE
     document.getElementById(prefix + '-finish')?.classList.toggle('hidden', cur < total);
   }
 
-  function setW1Step(n) { W1_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w1', W1_STEP, 5); }
+  function setW1Step(n) { W1_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w1', W1_STEP, 5); if (W1_STEP === 4) updateW1WormEstimate(); }
   function stepW1(d) { if (W1_STEP + d < 1) { showHub(); return; } setW1Step(W1_STEP + d); }
   function setW2Step(n) { W2_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w2', W2_STEP, 5); }
   function stepW2(d) { if (W2_STEP + d < 1) { showHub(); return; } setW2Step(W2_STEP + d); }
@@ -1461,6 +1490,7 @@ ELSE
     document.getElementById('w1_instance_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1_win_auth_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1_trust_wrap')?.classList.toggle('hidden', eng !== 'mssql');
+    updateW1WormEstimate();
   }
 
   function toggleW2EngineFields() {
@@ -1489,8 +1519,55 @@ ELSE
     document.getElementById('w1-selected-wrap')?.classList.toggle('hidden', mode !== 'selected');
   }
 
+  let W1_WORM_EST_TIMER = null;
+  let W1_WORM_EST_SEQ = 0;
+
+  function updateW1WormEstimate() {
+    clearTimeout(W1_WORM_EST_TIMER);
+    W1_WORM_EST_TIMER = setTimeout(fetchW1WormEstimate, 150);
+  }
+
+  async function fetchW1WormEstimate() {
+    const box = document.getElementById('w1-worm-estimate-box');
+    const txt = document.getElementById('w1-worm-estimate-text');
+    const confirmWrap = document.getElementById('w1-worm-confirm-wrap');
+    if (!box || !txt) return;
+    const seq = ++W1_WORM_EST_SEQ;
+    const selMode = document.querySelector('input[name="w1_sel_mode"]:checked')?.value || 'all_non_system';
+    const dbs = (document.getElementById('w1_selected_csv')?.value || '')
+      .split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+    const rawGb = Number(document.getElementById('w1_est_db_gb')?.value || 0);
+    const lockDays = Number(document.getElementById('w1_worm_lock_days')?.value || 0);
+    const quotaGb = Number(document.getElementById('w1_quota_gb')?.value || 0);
+    try {
+      const d = await apiPost('/api/worm/estimate', {
+        source: 'wizard',
+        lang: IS_DE ? 'de' : 'en',
+        engine: document.getElementById('w1_engine')?.value || 'mssql',
+        host: document.getElementById('w1_db_host')?.value || '127.0.0.1',
+        port: document.getElementById('w1_db_port')?.value || null,
+        instance_name: document.getElementById('w1_db_instance')?.value || null,
+        selection_mode: selMode,
+        selected_databases: dbs,
+        subdir: document.getElementById('w1_subdir')?.value || '',
+        quota_gb: quotaGb > 0 ? quotaGb : null,
+        worm_lock_days: lockDays,
+        estimated_db_size_gb: rawGb > 0 ? rawGb : null,
+        schedule_preset: document.getElementById('w1_preset')?.value || 'standard',
+        mode: document.querySelector('input[name="w1_mode"]:checked')?.value || 'test'
+      });
+      if (!d || !d.ok || seq !== W1_WORM_EST_SEQ) return;
+      const warn = !!d.exceeds_warn_threshold;
+      const over = !!d.exceeds_free_quota;
+      box.className = 'alert ' + (over ? 'alert-err' : (warn ? 'alert-warn' : 'alert-ok'));
+      txt.textContent = d.summary || '';
+      if (confirmWrap) confirmWrap.classList.toggle('hidden', !warn);
+    } catch (_) {}
+  }
+
   function selectW1Preset(p) {
     document.getElementById('w1_preset').value = p;
+    updateW1WormEstimate();
     document.querySelectorAll('[data-preset]').forEach(function (btn) {
       btn.classList.toggle('selected', btn.dataset.preset === p);
     });
@@ -1707,6 +1784,7 @@ ELSE
     const mode = document.querySelector('input[name="w1_mode"]:checked')?.value || 'test';
     const wrap = document.getElementById('w1-cutover-confirm-wrap');
     if (wrap) wrap.classList.toggle('hidden', alreadyProd || mode !== 'production');
+    updateW1WormEstimate();
   }
 
   async function wizardTestStorage(prefix) {
@@ -2047,9 +2125,17 @@ ELSE
         webhook_urls: document.getElementById('w1_webhooks').value,
         mode: document.querySelector('input[name="w1_mode"]:checked')?.value || 'test',
         confirm_no_competing_backup_tool: !!document.getElementById('w1_confirm_no_competing')?.checked,
+        worm_lock_days: Number(document.getElementById('w1_worm_lock_days')?.value || 0),
+        quota_gb: Number(document.getElementById('w1_quota_gb')?.value || 0) || null,
+        estimated_db_size_gb: Number(document.getElementById('w1_est_db_gb')?.value || 0) || null,
+        confirm_worm_locked_space: !!document.getElementById('w1_confirm_worm_space')?.checked,
         start_first_backup: !!document.getElementById('w1_start_now')?.checked
       });
       showBox('w1-apply-res', !!d.ok, d.summary || 'Done', ['server_role=' + d.server_role, 'op=' + d.operation_id]);
+      if (d.worm_confirm_required) {
+        const confirmWrap = document.getElementById('w1-worm-confirm-wrap');
+        if (confirmWrap) confirmWrap.classList.remove('hidden');
+      }
       if (d.ok) wizardVaultedPasswords.clear();
       if (d.ok && Array.isArray(d.job_ids) && d.job_ids.length) {
         pollBackgroundJob(d.job_ids[0], 'w1-apply-res');

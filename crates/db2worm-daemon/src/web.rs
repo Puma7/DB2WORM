@@ -13,7 +13,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{
-    CatalogStore, DatabaseSummary, FORECAST_WINDOW_DAYS, compute_storage_forecast_from_samples,
+    CatalogStore, DatabaseSummary, FORECAST_WINDOW_DAYS, WORM_LOCK_WARN_FREE_QUOTA_PERCENT,
+    compute_storage_forecast_from_samples,
 };
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId,
@@ -57,10 +58,11 @@ use crate::executor::{
 };
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
-    CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig, JobNotificationConfig,
-    JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode, RestoreMirrorTaskConfig, ServerRole,
-    SqlServerCompressionMode, next_job_action_after, parse_and_validate_7z_switches, slugify_id,
-    validate_db_password_env_name,
+    ConfigWormLockProjection, CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig,
+    JobNotificationConfig, JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode,
+    RestoreMirrorTaskConfig, ServerRole, SqlServerCompressionMode,
+    estimate_daemon_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
+    parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
 use crate::pipeline::{check_network_gate, open_configured_storage, upload_worm_test_file};
 use crate::scheduler::{
@@ -1279,6 +1281,7 @@ pub struct SettingsForm {
     pub telegram_chat_id: Option<String>,
     pub dead_man_switch_url: Option<String>,
     pub update_channel: Option<String>,
+    pub confirm_worm_locked_space: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1413,6 +1416,7 @@ pub struct CutoverForm {
     pub direct_fresh_server: Option<String>,
     pub fresh_server_confirmed: Option<String>,
     pub switch_to_test: Option<String>,
+    pub confirm_worm_locked_space: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1513,6 +1517,7 @@ struct JobEditorView {
     selected_databases_csv: String,
     show_system_databases: bool,
     destination_label: String,
+    estimated_db_size_gb: String,
     local_backup_copy_dir: String,
     full_interval_hours: u32,
     full_hour_utc: u32,
@@ -1697,6 +1702,9 @@ struct DashboardTemplate {
     latest_recoverable: String,
     storage_usage_pct: u8,
     days_remaining: String,
+    worm_lock_summary: String,
+    worm_lock_warn: bool,
+    worm_lock_over_quota: bool,
     last_restore_test: String,
     heading_databases: String,
     empty_databases: String,
@@ -1779,6 +1787,14 @@ struct BackupJobsTemplate {
     archive_pw_set: bool,
     benchmark_history: Vec<BenchmarkRecordView>,
     default_projected_db_gb: u64,
+    cfg_mode: String,
+    cfg_quota_gb: u64,
+    cfg_free_quota_gb: u64,
+    cfg_worm_lock_days: u32,
+    worm_lock_summary: String,
+    worm_lock_warn: bool,
+    worm_lock_over_quota: bool,
+    worm_confirm_required: bool,
 }
 
 struct PlanStepView {
@@ -1969,6 +1985,11 @@ struct SettingsTemplate {
     cfg_quota_gb: u64,
     cfg_retention_days: u32,
     cfg_worm_lock_days: u32,
+    worm_lock_summary_current: String,
+    worm_lock_warn_current: bool,
+    worm_lock_summary_prod: String,
+    worm_lock_warn_prod: bool,
+    worm_lock_over_quota_prod: bool,
     cfg_full_hour_utc: u32,
     cfg_full_minute_utc: u32,
     cfg_diff_start_hour_utc: u32,
@@ -2096,6 +2117,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(test_database_connection_handler),
         )
         .route("/api/databases/discover", post(discover_databases_handler))
+        .route("/api/worm/estimate", post(worm_estimate_api_handler))
         .route("/actions/backup-now", post(backup_now_action_handler))
         .route("/actions/restore-test", post(restore_test_action_handler))
         .route("/actions/reconstruct", post(reconstruct_action_handler))
@@ -2169,6 +2191,372 @@ async fn job_status_handler(
     }
 }
 
+fn open_catalog_if_exists(data_dir: &std::path::Path) -> Option<CatalogStore> {
+    let path = data_dir.join("catalog.db");
+    if path.exists() {
+        CatalogStore::open(&path).ok()
+    } else {
+        None
+    }
+}
+
+fn compute_worm_projection_sync(
+    cfg: &DaemonConfig,
+    mode_override: Option<OperatingMode>,
+    catalog: Option<&CatalogStore>,
+) -> ConfigWormLockProjection {
+    let benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
+    estimate_daemon_worm_locked_space(cfg, mode_override, catalog, &benchmarks)
+}
+
+fn format_worm_confirm_required_error(
+    proj: &ConfigWormLockProjection,
+    locale: Locale,
+    op_id: OperationId,
+) -> String {
+    let summary = format_worm_locked_space_summary(proj, locale);
+    match locale {
+        Locale::De => format!(
+            "WORM-Sperrspeicher-Bestätigung erforderlich (>={WORM_LOCK_WARN_FREE_QUOTA_PERCENT} % des freien NAS-Kontingents): {summary}. Bitte das Bestätigungskästchen unter der WORM-Prognose anhaken oder erst mit einem separaten 7-Tage-Testordner / angepasstem Zeitplan starten (op={op_id})."
+        ),
+        Locale::En => format!(
+            "WORM locked-space confirmation required (>={WORM_LOCK_WARN_FREE_QUOTA_PERCENT}% of free NAS quota): {summary}. Tick the confirmation checkbox under the WORM estimate, or start in a separate 7-day trial folder / adjust the schedule (op={op_id})."
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WormEstimateRequest {
+    csrf_token: Option<String>,
+    /// `"job"` (Backup Job editor) or `"wizard"` (Setup Wizard 1).
+    source: Option<String>,
+    editing_id: Option<String>,
+    enabled: Option<bool>,
+    connection_id: Option<String>,
+    engine: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+    instance_name: Option<String>,
+    selection_mode: Option<String>,
+    selected_databases: Option<Vec<String>>,
+    estimated_db_size_gb: Option<u64>,
+    full_interval_hours: Option<u32>,
+    full_hour_utc: Option<u32>,
+    full_minute_utc: Option<u32>,
+    first_full_start_iso: Option<String>,
+    diff_enabled: Option<bool>,
+    diff_interval_hours: Option<u32>,
+    diff_start_hour_utc: Option<u32>,
+    diff_end_hour_utc: Option<u32>,
+    diff_minute_utc: Option<u32>,
+    log_enabled: Option<bool>,
+    log_interval_minutes: Option<u32>,
+    log_offset_minute: Option<u32>,
+    run_weekdays: Option<Vec<u32>>,
+    days_of_month: Option<Vec<u32>>,
+    archive_format: Option<String>,
+    compression_level: Option<u8>,
+    schedule_preset: Option<String>,
+    mode: Option<String>,
+    subdir: Option<String>,
+    quota_gb: Option<u64>,
+    worm_lock_days: Option<u32>,
+    lang: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WormEstimateResponse {
+    ok: bool,
+    summary: String,
+    pct_of_free_quota: u16,
+    exceeds_warn_threshold: bool,
+    exceeds_free_quota: bool,
+    estimated_locked_gb: u64,
+    free_quota_gb: u64,
+    quota_gb: u64,
+}
+
+fn apply_wizard_schedule_preset(
+    legacy_sched: &mut crate::config::ScheduleConfig,
+    engine: DatabaseEngine,
+    preset: &str,
+) -> JobScheduleConfig {
+    let mut job_sched = JobScheduleConfig::default();
+    match preset {
+        "tight" => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            legacy_sched.diff_start_hour_utc = 3;
+            legacy_sched.diff_end_hour_utc = 23;
+            legacy_sched.diff_interval_hours = 2;
+            legacy_sched.diff_minute_utc = 5;
+            legacy_sched.log_interval_minutes = 5;
+            legacy_sched.log_offset_minute = 2;
+            job_sched.full_hour_utc = 1;
+            job_sched.full_minute_utc = 5;
+            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.diff_interval_hours = 2;
+            job_sched.diff_start_hour_utc = 3;
+            job_sched.diff_end_hour_utc = 23;
+            job_sched.diff_minute_utc = 5;
+            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.log_interval_minutes = 5;
+            job_sched.log_offset_minute = 2;
+        }
+        "daily" => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            job_sched.full_hour_utc = 1;
+            job_sched.full_minute_utc = 5;
+            job_sched.diff_enabled = false;
+            job_sched.log_enabled = false;
+        }
+        _ => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            legacy_sched.diff_start_hour_utc = 5;
+            legacy_sched.diff_end_hour_utc = 21;
+            legacy_sched.diff_interval_hours = 4;
+            legacy_sched.diff_minute_utc = 5;
+            legacy_sched.log_interval_minutes = 10;
+            legacy_sched.log_offset_minute = 5;
+            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
+        }
+    }
+    job_sched
+}
+
+/// Single Source of Truth live WORM locked-space estimator shared by the Backup Job Editor
+/// and Setup Wizard so browser previews always match backend confirmation enforcement 1:1.
+async fn worm_estimate_api_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WormEstimateRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let current = state.config_snapshot();
+    let locale = req
+        .lang
+        .as_deref()
+        .map(Locale::parse_or_default)
+        .unwrap_or_else(|| resolve_ui_prefs(&current, &headers, None).0);
+    let mut candidate = current.clone();
+    if let Some(q) = req.quota_gb.filter(|&v| v > 0) {
+        candidate.storage.quota_gb = q;
+    }
+    if let Some(d) = req.worm_lock_days {
+        candidate.storage.worm_lock_days = d;
+    }
+    if let Some(sub) = req.subdir {
+        candidate.storage.subdir = sub.trim().to_string();
+    }
+    if let Some(mode_raw) = req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        candidate.mode = if mode_raw.eq_ignore_ascii_case("production") {
+            OperatingMode::Production
+        } else {
+            OperatingMode::Test
+        };
+    }
+
+    let selected_dbs: Vec<String> = req
+        .selected_databases
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sel_mode = match req.selection_mode.as_deref() {
+        Some("all_non_system") => DatabaseSelectionMode::AllNonSystem,
+        _ => DatabaseSelectionMode::Selected,
+    };
+
+    if req
+        .source
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("wizard"))
+    {
+        let engine = if req
+            .engine
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case("postgresql"))
+        {
+            DatabaseEngine::PostgreSql
+        } else {
+            DatabaseEngine::MsSql
+        };
+        let conn_id = "wizard-primary-db".to_string();
+        let port = req
+            .port
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u16>().ok());
+        let host = req
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+        let instance_name = if engine == DatabaseEngine::MsSql {
+            req.instance_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let wiz_conn = DbmsConnectionConfig {
+            id: conn_id.clone(),
+            name: "Wizard Preview".to_string(),
+            engine,
+            host,
+            port,
+            instance_name,
+            windows_auth: false,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        candidate
+            .connections
+            .retain(|c| !c.id.eq_ignore_ascii_case(&conn_id));
+        candidate.connections.push(wiz_conn);
+
+        let job_sched = apply_wizard_schedule_preset(
+            &mut candidate.schedule,
+            engine,
+            req.schedule_preset.as_deref().unwrap_or("standard"),
+        );
+        let wiz_job = BackupJobConfig {
+            id: "wizard-backup-job".to_string(),
+            name: "Wizard Preview".to_string(),
+            enabled: true,
+            connection_id: conn_id,
+            selection_mode: sel_mode,
+            selected_databases: selected_dbs,
+            estimated_db_size_gb: req.estimated_db_size_gb.filter(|&v| v > 0),
+            schedule: job_sched,
+            ..Default::default()
+        };
+        candidate
+            .jobs
+            .retain(|j| !j.id.eq_ignore_ascii_case("wizard-backup-job"));
+        candidate.jobs.push(wiz_job);
+    } else {
+        let edit_id = req
+            .editing_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(ex) = edit_id {
+            candidate.jobs.retain(|j| !j.id.eq_ignore_ascii_case(ex));
+        }
+        if req.enabled.unwrap_or(true) {
+            let mut job = edit_id
+                .and_then(|ex| current.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(ex)))
+                .cloned()
+                .unwrap_or_default();
+            job.enabled = true;
+            if let Some(cid) = req.connection_id {
+                job.connection_id = cid.trim().to_string();
+            }
+            job.selection_mode = sel_mode;
+            job.selected_databases = selected_dbs;
+            job.estimated_db_size_gb = req.estimated_db_size_gb.filter(|&v| v > 0);
+            if let Some(v) = req.full_interval_hours {
+                job.schedule.full_interval_hours = v.max(1);
+            }
+            if let Some(v) = req.full_hour_utc {
+                job.schedule.full_hour_utc = v;
+            }
+            if let Some(v) = req.full_minute_utc {
+                job.schedule.full_minute_utc = v;
+            }
+            if let Some(raw) = req.first_full_start_iso {
+                let trimmed = raw.trim();
+                job.schedule.first_full_start_utc = if trimmed.is_empty() {
+                    None
+                } else {
+                    DateTime::parse_from_rfc3339(trimmed)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc))
+                };
+            }
+            if let Some(v) = req.diff_enabled {
+                job.schedule.diff_enabled = v;
+            }
+            if let Some(v) = req.diff_interval_hours {
+                job.schedule.diff_interval_hours = v;
+            }
+            if let Some(v) = req.diff_start_hour_utc {
+                job.schedule.diff_start_hour_utc = v;
+            }
+            if let Some(v) = req.diff_end_hour_utc {
+                job.schedule.diff_end_hour_utc = v;
+            }
+            if let Some(v) = req.diff_minute_utc {
+                job.schedule.diff_minute_utc = v;
+            }
+            if let Some(v) = req.log_enabled {
+                job.schedule.log_enabled = v;
+            }
+            if let Some(v) = req.log_interval_minutes {
+                job.schedule.log_interval_minutes = v;
+            }
+            if let Some(v) = req.log_offset_minute {
+                job.schedule.log_offset_minute = v;
+            }
+            if let Some(wds) = req.run_weekdays {
+                job.schedule.run_weekdays = wds;
+            }
+            if let Some(dom) = req.days_of_month {
+                job.schedule.days_of_month = dom;
+            }
+            if let Some(fmt) = req.archive_format.as_deref() {
+                job.compression.format = match fmt {
+                    "zip" => ArchiveFormat::Zip,
+                    "none" => ArchiveFormat::None,
+                    _ => ArchiveFormat::SevenZip,
+                };
+            }
+            if let Some(lvl) = req.compression_level {
+                job.compression.level = lvl;
+            }
+            candidate.jobs.push(job);
+        }
+    }
+
+    let st_bg = Arc::clone(&state);
+    let proj = tokio::task::spawn_blocking(move || {
+        let cat = st_bg.catalog.lock().ok();
+        compute_worm_projection_sync(&candidate, None, cat.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| compute_worm_projection_sync(&current, None, None));
+
+    let e = &proj.estimate;
+    Json(WormEstimateResponse {
+        ok: true,
+        summary: format_worm_locked_space_summary(&proj, locale),
+        pct_of_free_quota: e.pct_of_free_quota,
+        exceeds_warn_threshold: e.exceeds_warn_threshold,
+        exceeds_free_quota: e.exceeds_free_quota,
+        estimated_locked_gb: e.estimated_locked_bytes.div_ceil(GIB),
+        free_quota_gb: e.free_quota_bytes / GIB,
+        quota_gb: e.quota_bytes / GIB,
+    })
+    .into_response()
+}
+
 async fn dashboard_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2183,47 +2571,69 @@ async fn dashboard_handler(
     let st_bg = Arc::clone(&state);
     let cfg_bg = Arc::clone(&cfg);
     // Offload blocking SQLite reads, cached summaries, StandbyStateStore, Vault, & sysinfo off Tokio workers (#104).
-    let (summaries, forecast_samples, (_, used_bytes), last_test, host, sb_state, connections) =
-        tokio::task::spawn_blocking(move || {
-            let (summaries, samples, totals, last_test) = if let Ok(cat) = st_bg.catalog.lock() {
+    let (
+        summaries,
+        forecast_samples,
+        (_, used_bytes),
+        last_test,
+        worm_proj,
+        host,
+        sb_state,
+        connections,
+    ) = tokio::task::spawn_blocking(move || {
+        let benchmarks = CompressionBenchmarkStore::load(&cfg_bg.data_dir).unwrap_or_default();
+        let target_scope = (!cfg_bg.storage.target_id.trim().is_empty())
+            .then_some(cfg_bg.storage.target_id.trim());
+        let (summaries, samples, totals, last_test, worm_proj) =
+            if let Ok(cat) = st_bg.catalog.lock() {
                 (
                     st_bg.cached_database_summaries(&cat),
                     cat.list_forecast_samples_since(since_epoch)
                         .unwrap_or_default(),
-                    cat.active_storage_totals().unwrap_or((0, 0)),
+                    cat.active_storage_totals_for_target(target_scope)
+                        .unwrap_or((0, 0)),
                     cat.list_restore_tests(1)
                         .unwrap_or_default()
                         .into_iter()
                         .next(),
+                    estimate_daemon_worm_locked_space(&cfg_bg, None, Some(&cat), &benchmarks),
                 )
             } else {
-                (Vec::new(), Vec::new(), (0, 0), None)
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    (0, 0),
+                    None,
+                    estimate_daemon_worm_locked_space(&cfg_bg, None, None, &benchmarks),
+                )
             };
-            let host = st_bg.cached_host_health_snapshot(&cfg_bg);
-            let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
-            let connections = build_connection_views(&cfg_bg);
-            (
-                summaries,
-                samples,
-                totals,
-                last_test,
-                host,
-                sb_state,
-                connections,
-            )
-        })
-        .await
-        .unwrap_or_else(|_| {
-            (
-                Vec::new(),
-                Vec::new(),
-                (0, 0),
-                None,
-                state.cached_host_health_snapshot(&cfg),
-                StandbyStateStore::default(),
-                Vec::new(),
-            )
-        });
+        let host = st_bg.cached_host_health_snapshot(&cfg_bg);
+        let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
+        let connections = build_connection_views(&cfg_bg);
+        (
+            summaries,
+            samples,
+            totals,
+            last_test,
+            worm_proj,
+            host,
+            sb_state,
+            connections,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            Vec::new(),
+            Vec::new(),
+            (0, 0),
+            None,
+            estimate_daemon_worm_locked_space(&cfg, None, None, &[]),
+            state.cached_host_health_snapshot(&cfg),
+            StandbyStateStore::default(),
+            Vec::new(),
+        )
+    });
 
     let quota_bytes = cfg.storage.quota_gb.saturating_mul(GIB);
     let forecast = compute_storage_forecast_from_samples(
@@ -2609,6 +3019,9 @@ async fn dashboard_handler(
         latest_recoverable,
         storage_usage_pct: forecast.usage_percent,
         days_remaining,
+        worm_lock_summary: format_worm_locked_space_summary(&worm_proj, locale),
+        worm_lock_warn: worm_proj.estimate.exceeds_warn_threshold,
+        worm_lock_over_quota: worm_proj.estimate.exceeds_free_quota,
         last_restore_test,
         heading_databases: heading_databases.to_string(),
         empty_databases: empty_databases.to_string(),
@@ -3434,6 +3847,41 @@ async fn save_settings_handler(
     }
     if form.dead_man_switch_url.is_some() {
         candidate.notify.dead_man_switch_url = clean_opt(form.dead_man_switch_url);
+    }
+
+    let worm_tightened = candidate.storage.worm_lock_days > current.storage.worm_lock_days
+        || candidate.storage.quota_gb < current.storage.quota_gb;
+    let confirm_worm = form
+        .confirm_worm_locked_space
+        .as_deref()
+        .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    if worm_tightened && !confirm_worm {
+        let proj = {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            compute_worm_projection_sync(&candidate, None, Some(&cat))
+        };
+        if proj.estimate.exceeds_warn_threshold {
+            let msg = format_worm_confirm_required_error(&proj, ui_locale, op_id);
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "settings.worm_confirm_required",
+                    "E_WORM_SPACE_CONFIRM",
+                    msg.clone(),
+                ));
+            }
+            return render_settings_page(
+                &current,
+                &state.config_path,
+                &state.csrf_token,
+                ui_locale,
+                ui_theme,
+                msg,
+                true,
+            )
+            .into_response();
+        }
     }
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
@@ -6392,6 +6840,34 @@ async fn cutover_action_handler(
             )
             .into_response();
         }
+        if !is_flag(&form.confirm_worm_locked_space) {
+            let proj = {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                compute_worm_projection_sync(&fresh, Some(OperatingMode::Production), Some(&cat))
+            };
+            if proj.estimate.exceeds_warn_threshold {
+                let msg = format_worm_confirm_required_error(&proj, ui_locale, op_id);
+                {
+                    let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "cutover.blocked",
+                        "E_CUTOVER_WORM_SPACE",
+                        msg.clone(),
+                    ));
+                }
+                return render_settings_page(
+                    &current,
+                    &state.config_path,
+                    &state.csrf_token,
+                    ui_locale,
+                    ui_theme,
+                    msg,
+                    true,
+                )
+                .into_response();
+            }
+        }
         return match save_config_async(fresh.clone(), state.config_path.clone()).await {
             Ok(()) => {
                 state.replace_config(fresh.clone());
@@ -6534,6 +7010,34 @@ async fn cutover_action_handler(
             true,
         )
         .into_response();
+    }
+    if !is_flag(&form.confirm_worm_locked_space) {
+        let proj = {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            compute_worm_projection_sync(&candidate, Some(OperatingMode::Production), Some(&cat))
+        };
+        if proj.estimate.exceeds_warn_threshold {
+            let msg = format_worm_confirm_required_error(&proj, ui_locale, op_id);
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "cutover.blocked",
+                    "E_CUTOVER_WORM_SPACE",
+                    msg.clone(),
+                ));
+            }
+            return render_settings_page(
+                &current,
+                &state.config_path,
+                &state.csrf_token,
+                ui_locale,
+                ui_theme,
+                msg,
+                true,
+            )
+            .into_response();
+        }
     }
 
     // Dispatch Guided 3-Step Cutover (Option B) onto the daemon-owned JobCoordinator so:
@@ -7430,6 +7934,16 @@ fn render_settings_page(
     }
     .to_string();
 
+    let cat_opt = open_catalog_if_exists(&cfg.data_dir);
+    let worm_proj_current = compute_worm_projection_sync(cfg, None, cat_opt.as_ref());
+    let worm_proj_prod =
+        compute_worm_projection_sync(cfg, Some(OperatingMode::Production), cat_opt.as_ref());
+    let worm_lock_summary_current = format_worm_locked_space_summary(&worm_proj_current, locale);
+    let worm_lock_warn_current = worm_proj_current.estimate.exceeds_warn_threshold;
+    let worm_lock_summary_prod = format_worm_locked_space_summary(&worm_proj_prod, locale);
+    let worm_lock_warn_prod = worm_proj_prod.estimate.exceeds_warn_threshold;
+    let worm_lock_over_quota_prod = worm_proj_prod.estimate.exceeds_free_quota;
+
     render_template(SettingsTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -7515,6 +8029,11 @@ fn render_settings_page(
         cfg_quota_gb: cfg.storage.quota_gb,
         cfg_retention_days: cfg.storage.retention_days,
         cfg_worm_lock_days: cfg.storage.worm_lock_days,
+        worm_lock_summary_current,
+        worm_lock_warn_current,
+        worm_lock_summary_prod,
+        worm_lock_warn_prod,
+        worm_lock_over_quota_prod,
         cfg_full_hour_utc: cfg.schedule.full_hour_utc,
         cfg_full_minute_utc: cfg.schedule.full_minute_utc,
         cfg_diff_start_hour_utc: cfg.schedule.diff_start_hour_utc,
@@ -7898,6 +8417,10 @@ fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
         selected_databases_csv: job.selected_databases.join(", "),
         show_system_databases: job.show_system_databases,
         destination_label: job.destination_label.clone(),
+        estimated_db_size_gb: job
+            .estimated_db_size_gb
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
         local_backup_copy_dir: job
             .options
             .local_backup_copy_dir
@@ -8331,6 +8854,20 @@ fn render_backup_jobs_page_with_draft_and_db_gb(
         .source_for(&editing_job.compression.password_env)
         .is_configured();
     let bench_records = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
+    let cat_opt = open_catalog_if_exists(&cfg.data_dir);
+    let mut preview_cfg = cfg.clone();
+    if show_editor && editing_job.enabled {
+        preview_cfg
+            .jobs
+            .retain(|j| !j.id.eq_ignore_ascii_case(&editing_job.id));
+        preview_cfg.jobs.push(editing_job.clone());
+    }
+    let worm_proj =
+        estimate_daemon_worm_locked_space(&preview_cfg, None, cat_opt.as_ref(), &bench_records);
+    let cfg_free_quota_gb = worm_proj.estimate.free_quota_bytes / GIB;
+    let worm_lock_summary = format_worm_locked_space_summary(&worm_proj, locale);
+    let worm_lock_warn = worm_proj.estimate.exceeds_warn_threshold;
+    let worm_lock_over_quota = worm_proj.estimate.exceeds_free_quota;
 
     render_template(BackupJobsTemplate {
         is_de: locale == Locale::De,
@@ -8363,6 +8900,18 @@ fn render_backup_jobs_page_with_draft_and_db_gb(
         archive_pw_set,
         benchmark_history: build_benchmark_record_views(&bench_records, locale),
         default_projected_db_gb,
+        cfg_mode: match cfg.mode {
+            OperatingMode::Test => "test",
+            OperatingMode::Production => "production",
+        }
+        .to_string(),
+        cfg_quota_gb: cfg.storage.quota_gb,
+        cfg_free_quota_gb,
+        cfg_worm_lock_days: cfg.storage.worm_lock_days,
+        worm_lock_summary,
+        worm_lock_warn,
+        worm_lock_over_quota,
+        worm_confirm_required: worm_lock_warn,
     })
 }
 
@@ -8541,6 +9090,22 @@ async fn save_backup_job_handler(
         },
     };
 
+    let estimated_db_size_gb = match get_s("estimated_db_size_gb") {
+        None => None,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(0) => None,
+            Ok(v) => Some(v),
+            Err(_) => {
+                if numeric_err.is_none() {
+                    numeric_err = Some(format!(
+                        "Invalid integer for 'estimated_db_size_gb': '{raw}' (op={op_id})"
+                    ));
+                }
+                None
+            }
+        },
+    };
+
     let job = BackupJobConfig {
         id: id.clone(),
         name: name.clone(),
@@ -8553,6 +9118,7 @@ async fn save_backup_job_handler(
         selected_databases,
         show_system_databases: get_b("show_system_databases"),
         destination_label: get_s("destination_label").unwrap_or_else(|| "primary-nas".to_string()),
+        estimated_db_size_gb,
         schedule: JobScheduleConfig {
             full_interval_hours: parse_u32_field("full_interval_hours", 24, &mut numeric_err),
             full_hour_utc: parse_u32_field("full_hour_utc", 1, &mut numeric_err),
@@ -8742,6 +9308,36 @@ async fn save_backup_job_handler(
                     false,
                     Some(draft_for_retry(job)),
                     format!("Rejected backup job: {reason} (op={op_id})"),
+                    true,
+                )
+                .into_response();
+            }
+        }
+        if !get_b("confirm_worm_locked_space") {
+            let proj = {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                compute_worm_projection_sync(&candidate, None, Some(&cat))
+            };
+            if proj.estimate.exceeds_warn_threshold {
+                let msg = format_worm_confirm_required_error(&proj, ui_locale, op_id);
+                {
+                    let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "jobs.worm_confirm_required",
+                        "E_WORM_SPACE_CONFIRM",
+                        msg.clone(),
+                    ));
+                }
+                return render_backup_jobs_page_with_draft(
+                    &current,
+                    &state.csrf_token,
+                    ui_locale,
+                    ui_theme,
+                    Some(&id),
+                    false,
+                    Some(draft_for_retry(job)),
+                    msg,
                     true,
                 )
                 .into_response();
@@ -10080,6 +10676,8 @@ struct SetupTemplate {
     cfg_s3_bucket: String,
     cfg_local_path: String,
     cfg_subdir: String,
+    cfg_quota_gb: u64,
+    cfg_worm_lock_days: u32,
     cfg_encrypt_archives: bool,
     cfg_recovery_key_confirmed: bool,
     cfg_telegram_chat_id: String,
@@ -10341,6 +10939,8 @@ async fn setup_wizards_handler(
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
         cfg_subdir: cfg_for_bg.storage.subdir.clone(),
+        cfg_quota_gb: cfg_for_bg.storage.quota_gb,
+        cfg_worm_lock_days: cfg_for_bg.storage.worm_lock_days,
         cfg_encrypt_archives: cfg_for_bg.encrypt_archives,
         cfg_recovery_key_confirmed: cfg_for_bg.recovery_key_confirmed,
         cfg_telegram_chat_id: cfg_for_bg
@@ -10725,6 +11325,10 @@ struct WizardBackupApplyRequest {
     webhook_urls: Option<String>,
     mode: Option<String>,
     confirm_no_competing_backup_tool: Option<bool>,
+    worm_lock_days: Option<u32>,
+    quota_gb: Option<u64>,
+    estimated_db_size_gb: Option<u64>,
+    confirm_worm_locked_space: Option<bool>,
     start_first_backup: Option<bool>,
 }
 
@@ -11058,6 +11662,15 @@ async fn wizard_apply_backup_handler(
     if let Some(conf) = req.recovery_key_confirmed {
         candidate.recovery_key_confirmed = conf;
     }
+    if let Some(q) = req.quota_gb.filter(|&v| v > 0) {
+        candidate.storage.quota_gb = q;
+    }
+    if let Some(lock_d) = req.worm_lock_days {
+        candidate.storage.worm_lock_days = lock_d;
+        if candidate.storage.retention_days < lock_d {
+            candidate.storage.retention_days = lock_d;
+        }
+    }
     let mut direct_fresh_cutover_approved = false;
     if let Some(mode_raw) = clean_opt(req.mode) {
         let requested_mode = if mode_raw.eq_ignore_ascii_case("production") {
@@ -11095,49 +11708,7 @@ async fn wizard_apply_backup_handler(
     }
 
     let preset = clean_opt(req.schedule_preset).unwrap_or_else(|| "standard".to_string());
-    let mut job_sched = JobScheduleConfig::default();
-    match preset.as_str() {
-        "tight" => {
-            candidate.schedule.full_hour_utc = 1;
-            candidate.schedule.full_minute_utc = 5;
-            candidate.schedule.diff_start_hour_utc = 3;
-            candidate.schedule.diff_end_hour_utc = 23;
-            candidate.schedule.diff_interval_hours = 2;
-            candidate.schedule.diff_minute_utc = 5;
-            candidate.schedule.log_interval_minutes = 5;
-            candidate.schedule.log_offset_minute = 2;
-            job_sched.full_hour_utc = 1;
-            job_sched.full_minute_utc = 5;
-            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
-            job_sched.diff_interval_hours = 2;
-            job_sched.diff_start_hour_utc = 3;
-            job_sched.diff_end_hour_utc = 23;
-            job_sched.diff_minute_utc = 5;
-            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
-            job_sched.log_interval_minutes = 5;
-            job_sched.log_offset_minute = 2;
-        }
-        "daily" => {
-            candidate.schedule.full_hour_utc = 1;
-            candidate.schedule.full_minute_utc = 5;
-            job_sched.full_hour_utc = 1;
-            job_sched.full_minute_utc = 5;
-            job_sched.diff_enabled = false;
-            job_sched.log_enabled = false;
-        }
-        _ => {
-            candidate.schedule.full_hour_utc = 1;
-            candidate.schedule.full_minute_utc = 5;
-            candidate.schedule.diff_start_hour_utc = 5;
-            candidate.schedule.diff_end_hour_utc = 21;
-            candidate.schedule.diff_interval_hours = 4;
-            candidate.schedule.diff_minute_utc = 5;
-            candidate.schedule.log_interval_minutes = 10;
-            candidate.schedule.log_offset_minute = 5;
-            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
-            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
-        }
-    }
+    let job_sched = apply_wizard_schedule_preset(&mut candidate.schedule, engine, preset.as_str());
 
     let selection_mode = match clean_opt(req.selection_mode).as_deref() {
         Some("selected") => DatabaseSelectionMode::Selected,
@@ -11172,6 +11743,7 @@ async fn wizard_apply_backup_handler(
         selection_mode,
         selected_databases: selected_dbs,
         destination_label: candidate.storage.target_id.clone(),
+        estimated_db_size_gb: req.estimated_db_size_gb.filter(|&v| v > 0),
         show_system_databases: false,
         schedule: job_sched,
         notifications: JobNotificationConfig::default(),
@@ -11211,6 +11783,26 @@ async fn wizard_apply_backup_handler(
                 server_role: candidate.server.role.as_str().to_string(),
                 mode: format!("{:?}", candidate.mode),
             })
+            .into_response();
+        }
+    }
+
+    if !req.confirm_worm_locked_space.unwrap_or(false) {
+        let proj = {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            compute_worm_projection_sync(&candidate, None, Some(&cat))
+        };
+        if proj.estimate.exceeds_warn_threshold {
+            let msg = format_worm_confirm_required_error(&proj, candidate.locale, op_id);
+            return Json(serde_json::json!({
+                "ok": false,
+                "summary": msg,
+                "operation_id": op_id.to_string(),
+                "job_ids": [],
+                "server_role": candidate.server.role.as_str(),
+                "mode": format!("{:?}", candidate.mode),
+                "worm_confirm_required": true,
+            }))
             .into_response();
         }
     }

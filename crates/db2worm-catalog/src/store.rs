@@ -600,13 +600,31 @@ impl CatalogStore {
     /// Exact SQL aggregate of total active backup count and archive bytes without row-limit truncation (#30).
     /// Uses `TOTAL(...)` instead of `SUM(...)` so huge rows can never trigger SQLite `integer overflow` (#59).
     pub fn active_storage_totals(&self) -> Result<(usize, u64), CatalogError> {
-        let (cnt, bytes_f): (i64, f64) = self.conn.query_row(
-            "SELECT COUNT(*), TOTAL(archive_size_bytes)
-             FROM backups
-             WHERE lifecycle_state = 'active'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        self.active_storage_totals_for_target(None)
+    }
+
+    /// Returns `(count, total_archive_bytes)` of active backups scoped to `target_id` when
+    /// provided (case-insensitive), or across all targets when `None`.
+    pub fn active_storage_totals_for_target(
+        &self,
+        target_id: Option<&str>,
+    ) -> Result<(usize, u64), CatalogError> {
+        let (cnt, bytes_f): (i64, f64) = match target_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tid) => self.conn.query_row(
+                "SELECT COUNT(*), TOTAL(archive_size_bytes)
+                 FROM backups
+                 WHERE lifecycle_state = 'active' AND LOWER(target_id) = LOWER(?1)",
+                params![tid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?,
+            None => self.conn.query_row(
+                "SELECT COUNT(*), TOTAL(archive_size_bytes)
+                 FROM backups
+                 WHERE lifecycle_state = 'active'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?,
+        };
         Ok((
             usize::try_from(cnt.max(0)).unwrap_or(0),
             total_bytes_f64_to_u64(bytes_f),

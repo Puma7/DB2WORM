@@ -207,14 +207,21 @@
 
     <!-- 4. SCHEDULE BACKUPS -->
     <div class="sub-panel">
-      <div class="sub-panel-title"><span>4. {% if is_de %}Zeitplan (Schedule Backups){% else %}Schedule Backups{% endif %}</span></div>
+      <div class="sub-panel-title"><span>4. {% if is_de %}Zeitplan &amp; WORM-Sperrspeicher-Prognose{% else %}Schedule Backups &amp; WORM Locked-Space Estimate{% endif %}</span></div>
       <div class="field-grid-4">
+        <div class="field">
+          <label class="field-label" for="estimated_db_size_gb">
+            {% if is_de %}Geschätzte DB-Größe gesamt (GiB){% else %}Estimated Total DB Size (GiB){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionale Rohgröße aller gewählten Datenbanken vor dem ersten Upload (wird beim Klick auf 'Datenbanken vom Server laden' automatisch summiert). Dient der WORM-Sperrprognose vor dem ersten Lauf.{% else %}Optional total raw size of selected databases before the first upload (auto-summed when clicking 'Load Databases from Server'). Used to project WORM locked space before the first run.{% endif %}">?</span>
+          </label>
+          <input id="estimated_db_size_gb" type="number" name="estimated_db_size_gb" min="0" max="1000000" value="{{ editing.estimated_db_size_gb }}" placeholder="e.g. 100" oninput="updateJobWormLockEstimate()" />
+        </div>
         <div class="field">
           <label class="field-label" for="full_interval_hours">
             {% if is_de %}FULL alle (Std.){% else %}FULL every (hours){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Rhythmus für Vollsicherungen in Stunden (z. B. 24 = täglich, 12 = zweimal täglich, 168 = wöchentlich).{% else %}Full backup recurrence in hours (e.g. 24 = daily, 12 = twice daily, 168 = weekly).{% endif %}">?</span>
           </label>
-          <input id="full_interval_hours" type="number" name="full_interval_hours" min="1" max="744" value="{{ editing.full_interval_hours }}" />
+          <input id="full_interval_hours" type="number" name="full_interval_hours" min="1" max="744" value="{{ editing.full_interval_hours }}" oninput="updateJobWormLockEstimate()" />
         </div>
         <div class="field">
           <label class="field-label" for="full_hour_utc">{% if is_de %}FULL Stunde (UTC){% else %}FULL Hour (UTC){% endif %}</label>
@@ -224,13 +231,32 @@
           <label class="field-label" for="full_minute_utc">{% if is_de %}FULL Minute (UTC){% else %}FULL Minute (UTC){% endif %}</label>
           <input id="full_minute_utc" type="number" name="full_minute_utc" min="0" max="59" value="{{ editing.full_minute_utc }}" />
         </div>
-        <div class="field">
-          <label class="field-label" for="first_full_start_iso">
-            {% if is_de %}Erster FULL-Start (optional, UTC){% else %}First Full Backup Start (optional, UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionales Startdatum/-uhrzeit im ISO-UTC-Format (z. B. 2026-12-20T01:05:00Z). Vor diesem Zeitpunkt startet der Job nicht.{% else %}Optional earliest start timestamp in RFC3339 UTC (e.g. 2026-12-20T01:05:00Z).{% endif %}">?</span>
-          </label>
-          <input id="first_full_start_iso" type="text" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" placeholder="2026-12-20T01:05:00Z" />
+      </div>
+      <div class="field" style="max-width:320px; margin-top:10px;">
+        <label class="field-label" for="first_full_start_iso">
+          {% if is_de %}Erster FULL-Start (optional, UTC){% else %}First Full Backup Start (optional, UTC){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionales Startdatum/-uhrzeit im ISO-UTC-Format (z. B. 2026-12-20T01:05:00Z). Vor diesem Zeitpunkt startet der Job nicht.{% else %}Optional earliest start timestamp in RFC3339 UTC (e.g. 2026-12-20T01:05:00Z).{% endif %}">?</span>
+        </label>
+        <input id="first_full_start_iso" type="text" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" placeholder="2026-12-20T01:05:00Z" />
+      </div>
+
+      <div id="job-worm-estimate-box" class="alert {% if worm_lock_over_quota %}alert-err{% else if worm_lock_warn %}alert-warn{% else %}alert-ok{% endif %}" style="margin-top:12px; display:block;"
+           data-mode="{{ cfg_mode }}"
+           data-quota-gb="{{ cfg_quota_gb }}"
+           data-free-quota-gb="{{ cfg_free_quota_gb }}"
+           data-worm-days="{{ cfg_worm_lock_days }}">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <strong>{% if is_de %}WORM-Sperrspeicher-Prognose vor Upload ({{ cfg_worm_lock_days }} Tage Sperre vs. {{ cfg_quota_gb }} GiB NAS-Kontingent){% else %}Pre-Upload WORM Locked-Space Estimate ({{ cfg_worm_lock_days }}d lock vs. {{ cfg_quota_gb }} GiB NAS quota){% endif %}</strong>
+          <span id="job-worm-pct-badge" class="badge {% if worm_lock_over_quota %}badge-err{% else if worm_lock_warn %}badge-warn{% else %}badge-ok{% endif %}">{{ cfg_mode }}</span>
         </div>
+        <div id="job-worm-estimate-text" class="small" style="margin-top:6px;">{{ worm_lock_summary }}</div>
+        <div class="small muted" style="margin-top:4px;">
+          {% if is_de %}Auf WORM-Speichern bleibt jedes hochgeladene Archiv während der gesamten Sperrfrist unlöschbar. Empfehlung für den Ersttest: einen <strong>separaten Test-Ordner mit kurzer Sperre (z. B. 7 Tage)</strong> nutzen, bevor du auf den finalen 30-Tage-Ordner wechselst.{% else %}On WORM targets every uploaded archive remains undeletable until its lock expires. Onboarding recommendation: start with a <strong>dedicated trial folder using a short lock period (e.g. 7 days)</strong> before switching to your final 30-day target.{% endif %}
+        </div>
+        <label id="job-worm-confirm-wrap" class="check-row {% if !worm_confirm_required %}hidden{% endif %}" style="margin-top:8px;">
+          <input id="confirm_worm_locked_space" type="checkbox" name="confirm_worm_locked_space" value="true" />
+          <span><strong>{% if is_de %}Bestätigt: Dieser Zeitplan belegt &ge;50 % des freien NAS-Kontingents dauerhaft bis zum Ablauf der WORM-Sperre — trotzdem speichern{% else %}Confirmed: This schedule locks &ge;50% of free NAS quota until WORM expiration — save anyway{% endif %}</strong></span>
+        </label>
       </div>
 
       <div class="field-grid-4" style="margin-top:12px;">
@@ -699,14 +725,21 @@
         merged.push(name);
       }
     });
+    let sumMib = 0;
     document.querySelectorAll('#job-db-checklist input[name="selected_db"]:checked').forEach(function (cb) {
       const lower = cb.value.toLowerCase();
       if (!seen.has(lower)) {
         seen.add(lower);
         merged.push(cb.value);
       }
+      sumMib += Number(cb.getAttribute('data-size-mib') || 0);
     });
     csvInput.value = merged.join(', ');
+    const estEl = document.getElementById('estimated_db_size_gb');
+    if (estEl && sumMib > 0 && (!estEl.dataset.userEdited || !estEl.value)) {
+      estEl.value = String(Math.max(1, Math.ceil(sumMib / 1024)));
+      updateJobWormLockEstimate();
+    }
   }
 
   function toggleJobDbSelection() {
@@ -769,6 +802,7 @@
         cb.type = 'checkbox';
         cb.name = 'selected_db';
         cb.value = db.name;
+        cb.setAttribute('data-size-mib', String(db.size_mib || 0));
         cb.checked = existing.length ? existing.includes(db.name.toLowerCase()) : !db.is_system;
         cb.addEventListener('change', syncJobChecklistToCsv);
         const nameEl = document.createElement('strong');
@@ -1114,6 +1148,113 @@
       btn.disabled = false;
     }
   }
+
+  let JOB_WORM_EST_TIMER = null;
+  let JOB_WORM_EST_SEQ = 0;
+
+  function updateJobWormLockEstimate() {
+    clearTimeout(JOB_WORM_EST_TIMER);
+    JOB_WORM_EST_TIMER = setTimeout(fetchJobWormLockEstimate, 150);
+  }
+
+  async function fetchJobWormLockEstimate() {
+    const box = document.getElementById('job-worm-estimate-box');
+    const txt = document.getElementById('job-worm-estimate-text');
+    const badge = document.getElementById('job-worm-pct-badge');
+    const confirmWrap = document.getElementById('job-worm-confirm-wrap');
+    if (!box || !txt) return;
+    const seq = ++JOB_WORM_EST_SEQ;
+    const selectedDbSet = new Set();
+    const selectedDbs = [];
+    document.querySelectorAll('#job-db-checklist input[name="selected_db"]:checked').forEach(function (cb) {
+      const v = (cb.value || '').trim();
+      if (v && !selectedDbSet.has(v.toLowerCase())) {
+        selectedDbSet.add(v.toLowerCase());
+        selectedDbs.push(v);
+      }
+    });
+    (document.getElementById('selected_databases_csv')?.value || '')
+      .replaceAll('\r', ',').replaceAll('\n', ',').replaceAll(';', ',').split(',')
+      .forEach(function (raw) {
+        const v = raw.trim();
+        if (v && !selectedDbSet.has(v.toLowerCase())) {
+          selectedDbSet.add(v.toLowerCase());
+          selectedDbs.push(v);
+        }
+      });
+    const runWeekdays = Array.from(document.querySelectorAll('#job-editor-form input[name="run_weekdays"]:checked'))
+      .map(function (el) { return Number(el.value); }).filter(function (n) { return Number.isInteger(n) && n >= 1 && n <= 7; });
+    const daysOfMonth = (document.getElementById('days_of_month_csv')?.value || '')
+      .replaceAll(';', ',').replaceAll(' ', ',').split(',')
+      .map(function (s) { return s.trim(); }).filter(Boolean)
+      .map(Number).filter(function (n) { return Number.isInteger(n) && n >= 1 && n <= 31; });
+    const numOr = function (el, fb) {
+      if (!el || el.value === '') return fb;
+      const n = Number(el.value);
+      return Number.isFinite(n) ? n : fb;
+    };
+    const rawGb = numOr(document.getElementById('estimated_db_size_gb'), 0);
+    try {
+      const resp = await fetch('/api/worm/estimate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
+        body: JSON.stringify({
+          csrf_token: JOB_CSRF,
+          source: 'job',
+          lang: JOB_IS_DE ? 'de' : 'en',
+          editing_id: document.querySelector('#job-editor-form input[name="editing_id"]')?.value || null,
+          enabled: !!document.querySelector('#job-editor-form input[name="enabled"]')?.checked,
+          connection_id: document.getElementById('job_connection_id')?.value || null,
+          selection_mode: document.getElementById('selection_mode')?.value || 'selected',
+          selected_databases: selectedDbs,
+          estimated_db_size_gb: rawGb > 0 ? rawGb : null,
+          full_interval_hours: numOr(document.getElementById('full_interval_hours'), 24),
+          full_hour_utc: numOr(document.getElementById('full_hour_utc'), 1),
+          full_minute_utc: numOr(document.getElementById('full_minute_utc'), 5),
+          first_full_start_iso: document.getElementById('first_full_start_iso')?.value || '',
+          diff_enabled: !!document.querySelector('#job-editor-form input[name="diff_enabled"]')?.checked,
+          diff_interval_hours: numOr(document.getElementById('diff_interval_hours'), 4),
+          diff_start_hour_utc: numOr(document.getElementById('diff_start_hour_utc'), 5),
+          diff_end_hour_utc: numOr(document.getElementById('diff_end_hour_utc'), 21),
+          diff_minute_utc: numOr(document.querySelector('#job-editor-form input[name="diff_minute_utc"]'), 5),
+          log_enabled: !!document.querySelector('#job-editor-form input[name="log_enabled"]')?.checked,
+          log_interval_minutes: numOr(document.getElementById('log_interval_minutes'), 10),
+          log_offset_minute: numOr(document.getElementById('log_offset_minute'), 5),
+          run_weekdays: runWeekdays,
+          days_of_month: daysOfMonth,
+          archive_format: document.getElementById('archive_format')?.value || 'seven_zip',
+          compression_level: numOr(document.getElementById('compression_level'), 3)
+        })
+      });
+      if (!resp.ok || seq !== JOB_WORM_EST_SEQ) return;
+      const d = await resp.json();
+      if (!d || !d.ok || seq !== JOB_WORM_EST_SEQ) return;
+      const warn = !!d.exceeds_warn_threshold;
+      const over = !!d.exceeds_free_quota;
+      box.className = 'alert ' + (over ? 'alert-err' : (warn ? 'alert-warn' : 'alert-ok'));
+      if (badge) {
+        badge.className = 'badge ' + (over ? 'badge-err' : (warn ? 'badge-warn' : 'badge-ok'));
+        const pctLabel = d.pct_of_free_quota >= 65535 ? '>999%' : (d.pct_of_free_quota + '%');
+        badge.textContent = pctLabel + ' ' + (JOB_IS_DE ? 'vom freien Kontingent' : 'of free quota');
+      }
+      txt.textContent = d.summary || '';
+      if (confirmWrap) confirmWrap.classList.toggle('hidden', !warn);
+    } catch (_) {
+      // Keep the server-rendered state intact if the live preview request fails.
+    }
+  }
+
+  (function wireJobWormListeners() {
+    const estEl = document.getElementById('estimated_db_size_gb');
+    if (estEl) {
+      estEl.addEventListener('input', function () { estEl.dataset.userEdited = '1'; });
+    }
+    const form = document.getElementById('job-editor-form');
+    if (form) {
+      form.addEventListener('change', updateJobWormLockEstimate);
+      form.addEventListener('input', updateJobWormLockEstimate);
+    }
+  })();
 
   toggleJobDbSelection();
 </script>

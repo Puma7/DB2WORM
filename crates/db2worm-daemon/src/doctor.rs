@@ -16,11 +16,15 @@ use db2worm_db_postgres::{
 use db2worm_storage::{join_rel, normalize_rel_path};
 use serde::Serialize;
 
+use crate::benchmark::CompressionBenchmarkStore;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
 use crate::executor::{
     RestoreTestTargetKind, describe_restore_test_target, format_restore_test_target_label,
 };
-use crate::jobs::{DatabaseSelectionMode, DbmsConnectionConfig, ServerRole, next_job_action_after};
+use crate::jobs::{
+    DatabaseSelectionMode, DbmsConnectionConfig, ServerRole, estimate_daemon_worm_locked_space,
+    format_worm_locked_space_summary, next_job_action_after,
+};
 use crate::pipeline::{check_network_gate, open_configured_storage};
 use crate::producers::MsSqlBackupProducer;
 use crate::scheduler::{ScheduledAction, next_due_action_after};
@@ -649,6 +653,47 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                 status: CheckStatus::Fail,
                 detail: err.to_string(),
             }),
+        }
+    }
+
+    // 5b. Pre-upload WORM locked-space projection vs. NAS quota (offloaded off Tokio workers)
+    if !is_hotspare {
+        let cfg_est = cfg.clone();
+        let worm_proj = tokio::task::spawn_blocking(move || {
+            let cat_path = cfg_est.data_dir.join("catalog.db");
+            let cat = if cat_path.exists() {
+                db2worm_catalog::CatalogStore::open(&cat_path).ok()
+            } else {
+                None
+            };
+            let benchmarks = CompressionBenchmarkStore::load(&cfg_est.data_dir).unwrap_or_default();
+            estimate_daemon_worm_locked_space(&cfg_est, None, cat.as_ref(), &benchmarks)
+        })
+        .await
+        .ok();
+        if let Some(proj) = worm_proj {
+            let summary = format_worm_locked_space_summary(&proj, locale);
+            if proj.estimate.exceeds_warn_threshold {
+                let advice = match locale {
+                    Locale::De => {
+                        "Warnung (>=50 % des freien Kontingents): Sperrdauer prüfen (für den Ersttest separaten 7-Tage-Testordner nutzen), Zeitplan anpassen oder NAS-Kontingent erhöhen."
+                    }
+                    Locale::En => {
+                        "Warning (>=50% of free quota): verify WORM lock days (start in a separate 7-day trial folder first), adjust the schedule, or increase NAS quota."
+                    }
+                };
+                checks.push(DoctorCheck {
+                    name: "worm_locked_space".to_string(),
+                    status: CheckStatus::Warn,
+                    detail: format!("{summary} — {advice}"),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    name: "worm_locked_space".to_string(),
+                    status: CheckStatus::Ok,
+                    detail: summary,
+                });
+            }
         }
     }
 
