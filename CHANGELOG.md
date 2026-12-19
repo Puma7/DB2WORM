@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.15] - 2026-12-19
+
 ### Added
 - **Zero-Mismatch Automated Release Pipeline (`.github/workflows/prepare-release.yml`, `release.yml`, `.github/scripts/bump_version.py`):** Added a 1-click **Prepare Release** workflow (`rc`, `stable`, `patch`, `minor`, `major`, `custom`) backed by a stdlib-only, unit-tested Python helper (`bump_version.py`) that updates `Cargo.toml`, workspace entries in `Cargo.lock`, and `CHANGELOG.md` and opens a Draft release PR. Merging an untagged version bump to `main` automatically triggers **Release**, runs Windows MSI/ZIP + Linux TAR.GZ builds in parallel with the 4-job **Native Integration Gate** (`workflow_call` gate), signs `SHA256SUMS.txt.sig` with Ed25519, and publishes the tag and GitHub Release atomically — preventing `Cargo.toml`/tag mismatches, empty 0-asset releases, and accidental `Latest` hijacking by `-rc.x` pre-releases.
 - **Filterable & Sortable Audit History + Filtered CSV View Export (`db2worm-catalog::store`, `/history`, `/export/events.csv`):** Added `CatalogStore::query_audit_events`, `CatalogStore::record_audit_events_batch`, allowlisted `AuditSortField` (`time`, `action`, `outcome`, `operation_id`), `SortDirection` (`desc`, `asc`), and `parse_audit_outcome_filter` (`success`, `warning`, `failure`). Extended `/history` with outcome filtering, column-header and dropdown sorting, `SAFE_VIEW_PARAMS` persistence across language/theme toggles, and a new `/export/events.csv` endpoint exporting the exact active filtered & sorted view (up to 10,000 rows) with RFC 4180 + spreadsheet formula-injection neutralization and admin-token protection.
