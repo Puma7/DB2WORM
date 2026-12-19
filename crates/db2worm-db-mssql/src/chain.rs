@@ -320,11 +320,32 @@ pub fn resolve_restore_chain(
     let valid = filter_valid_headers(headers)?;
     let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
 
+    // When targeting latest point (`target_utc = None`), restrict evaluation to the active
+    // recovery fork (the fork of the newest valid backup) so an obsolete intact fork can never
+    // mask an LSN gap or unanchored LOGs on the current database timeline (#56).
+    let active_filtered: Vec<&BackupHeaderInfo>;
+    let candidates = if target_utc.is_none() {
+        let Some(newest) = valid.iter().max_by_key(|h| h.backup_finish_utc).copied() else {
+            return Err(MsSqlError::NoFullBackupFound);
+        };
+        active_filtered = valid
+            .iter()
+            .copied()
+            .filter(|h| {
+                h.recovery_fork_id
+                    .eq_ignore_ascii_case(&newest.recovery_fork_id)
+            })
+            .collect();
+        active_filtered.as_slice()
+    } else {
+        valid.as_slice()
+    };
+
     let mut best_intact: Option<ChainAttempt<'_>> = None;
     let mut first_gap: Option<(u128, u128, String)> = None;
     let mut best_covered = DateTime::<Utc>::MIN_UTC;
 
-    evaluate_candidate_chains(&valid, limit, target_utc, |cand| {
+    evaluate_candidate_chains(candidates, limit, target_utc, |cand| {
         if first_gap.is_none()
             && let Some(ref g) = cand.gap
         {
@@ -390,8 +411,36 @@ pub fn resolve_best_reachable_chain(
     let valid = filter_valid_headers(headers)?;
     let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
 
+    // For latest-reachable recovery, prefer the active fork when it has a base FULL; if the active
+    // fork only has unanchored LOG/DIFF backups, allow an earlier-fork fallback while emitting an
+    // explicit limitation warning (#56).
+    let active_filtered: Vec<&BackupHeaderInfo>;
+    let mut unanchored_active_fork: Option<(String, DateTime<Utc>)> = None;
+    let candidates = if target_utc.is_none()
+        && let Some(newest) = valid.iter().max_by_key(|h| h.backup_finish_utc).copied()
+    {
+        let filtered: Vec<&BackupHeaderInfo> = valid
+            .iter()
+            .copied()
+            .filter(|h| {
+                h.recovery_fork_id
+                    .eq_ignore_ascii_case(&newest.recovery_fork_id)
+            })
+            .collect();
+        if filtered.iter().any(|h| h.backup_kind == BackupKind::Full) {
+            active_filtered = filtered;
+            active_filtered.as_slice()
+        } else {
+            unanchored_active_fork =
+                Some((newest.recovery_fork_id.clone(), newest.backup_finish_utc));
+            valid.as_slice()
+        }
+    } else {
+        valid.as_slice()
+    };
+
     let mut best: Option<ChainAttempt<'_>> = None;
-    evaluate_candidate_chains(&valid, limit, target_utc, |cand| {
+    evaluate_candidate_chains(candidates, limit, target_utc, |cand| {
         let better = match &best {
             None => true,
             Some(cur) => {
@@ -411,7 +460,13 @@ pub fn resolve_best_reachable_chain(
 
     let best = best.ok_or(MsSqlError::NoFullBackupFound)?;
 
-    let limitation = if let Some((expected_lsn, next_first_lsn, next_file)) = best.gap.clone() {
+    let limitation = if let Some((fork_id, newest_finish)) = unanchored_active_fork {
+        Some(format!(
+            "Active recovery fork '{fork_id}' has newer backups up to {} without a FULL backup on that fork; best reachable fallback from an earlier fork is {}",
+            newest_finish.to_rfc3339(),
+            best.covered_until_utc.to_rfc3339()
+        ))
+    } else if let Some((expected_lsn, next_first_lsn, next_file)) = best.gap.clone() {
         Some(format!(
             "LSN gap detected after {} (expected LSN <= {expected_lsn}, next log starts at {next_first_lsn} in '{next_file}'); best reachable recovery point is {}",
             best.covered_until_utc.to_rfc3339(),
@@ -977,7 +1032,7 @@ mod tests {
             BackupKind::Log,
             120,
             200,
-            utc(1, 15),
+            utc(0, 55),
             "g-l1",
             None,
         );
@@ -1308,5 +1363,99 @@ mod tests {
         assert_eq!(p_asc.steps[1].file_path, "d_new.bak");
         let p_desc = resolve_restore_chain(&[f, d_new, d_old], None).unwrap();
         assert_eq!(p_desc.steps[1].file_path, "d_new.bak");
+    }
+
+    #[test]
+    fn latest_restore_restricts_to_active_recovery_fork_and_flags_unanchored_logs() {
+        // Obsolete intact fork-1 chain (yesterday) vs active broken fork-2 chain (today).
+        let fork1_full = hdr(
+            "f1.bak",
+            BackupKind::Full,
+            100,
+            110,
+            utc(1, 0),
+            "g-f1",
+            None,
+        );
+        let fork1_log = hdr(
+            "f1_l1.trn",
+            BackupKind::Log,
+            110,
+            120,
+            utc(3, 50),
+            "g-f1-l1",
+            None,
+        );
+
+        let mut fork2_full = hdr(
+            "f2.bak",
+            BackupKind::Full,
+            100,
+            110,
+            utc(3, 0),
+            "g-f2",
+            None,
+        );
+        fork2_full.recovery_fork_id = "fork-2".to_string();
+        let mut fork2_gap_log = hdr(
+            "f2_l2.trn",
+            BackupKind::Log,
+            150,
+            160,
+            utc(4, 20),
+            "g-f2-l2",
+            None,
+        );
+        fork2_gap_log.recovery_fork_id = "fork-2".to_string();
+
+        let gap_headers = vec![
+            fork1_full.clone(),
+            fork1_log.clone(),
+            fork2_full,
+            fork2_gap_log,
+        ];
+        // Latest restore MUST fail with LogGapDetected on fork-2 instead of silently restoring fork-1 (#56).
+        assert!(matches!(
+            resolve_restore_chain(&gap_headers, None),
+            Err(MsSqlError::LogGapDetected { .. })
+        ));
+        // Even though fork1_log (03:50) is newer than fork2_full (03:00), active fork-2 has a FULL
+        // so latest-reachable MUST stay on fork-2 (kills mutants dropping active_filtered).
+        let best_gap = resolve_best_reachable_chain(&gap_headers, None).unwrap();
+        assert_eq!(best_gap.plan.steps[0].file_path, "f2.bak");
+        assert!(best_gap.limitation.is_some());
+
+        // Explicit historical target on fork-1 MUST still succeed across forks without limitation.
+        let hist = resolve_restore_chain(&gap_headers, Some(utc(3, 50))).unwrap();
+        assert_eq!(hist.steps[0].file_path, "f1.bak");
+        assert_eq!(hist.steps.len(), 2);
+        let best_hist = resolve_best_reachable_chain(&gap_headers, Some(utc(3, 50))).unwrap();
+        assert_eq!(best_hist.plan.steps[0].file_path, "f1.bak");
+        assert!(best_hist.limitation.is_none());
+
+        // Active fork-2 with ONLY unanchored newer LOG (no FULL on fork-2 yet).
+        let mut fork2_orphan_log = hdr(
+            "f2_orphan.trn",
+            BackupKind::Log,
+            120,
+            130,
+            utc(5, 0),
+            "g-f2-orphan",
+            None,
+        );
+        fork2_orphan_log.recovery_fork_id = "fork-2".to_string();
+        let orphan_headers = vec![fork1_full, fork1_log, fork2_orphan_log];
+        assert!(matches!(
+            resolve_restore_chain(&orphan_headers, None),
+            Err(MsSqlError::NoFullBackupFound)
+        ));
+        let best_orphan = resolve_best_reachable_chain(&orphan_headers, None).unwrap();
+        assert_eq!(best_orphan.plan.steps[0].file_path, "f1.bak");
+        assert!(
+            best_orphan
+                .limitation
+                .as_deref()
+                .is_some_and(|s| s.contains("fork-2"))
+        );
     }
 }

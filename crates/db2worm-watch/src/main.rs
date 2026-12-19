@@ -1217,4 +1217,192 @@ mod tests {
             b2_rep.problems
         );
     }
+
+    #[test]
+    fn audit_detects_broken_active_fork_and_stale_plan_coverage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let full_dir = nas.join("forkdb").join("FULL");
+        let log_dir = nas.join("forkdb").join("LOG");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let now = Utc::now();
+
+        let write_m = |dir: &std::path::Path,
+                       name: &str,
+                       kind: BackupKind,
+                       ts: chrono::DateTime<Utc>,
+                       fork: &str,
+                       guid: &str,
+                       first_lsn: &str,
+                       last_lsn: &str| {
+            let payload = b"payload-bytes";
+            std::fs::write(dir.join(name), payload).unwrap();
+            let (sha, len) = db2worm_core::sha256_file(&dir.join(name)).unwrap();
+            let m = BackupManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                backup_id: BackupId::new(),
+                engine: DatabaseEngine::MsSql,
+                database_name: "forkdb".to_string(),
+                backup_kind: kind,
+                is_copy_only: false,
+                created_at_utc: ts,
+                created_at_epoch: ts.timestamp(),
+                archive_file_name: name.to_string(),
+                archive_size_bytes: len,
+                archive_sha256: sha,
+                original_file_name: format!("{name}.bak"),
+                original_size_bytes: len,
+                encrypted: false,
+                header_encrypted: false,
+                compression_level: 0,
+                server_free_bytes: 500 * GIB,
+                worm_level_at_upload: WormProtectionLevel::Configured,
+                mssql_lsn: Some(db2worm_core::MsSqlLsnMetadata {
+                    first_lsn: first_lsn.to_string(),
+                    last_lsn: last_lsn.to_string(),
+                    checkpoint_lsn: first_lsn.to_string(),
+                    database_backup_lsn: first_lsn.to_string(),
+                    backup_set_guid: guid.to_string(),
+                    differential_base_guid: None,
+                    recovery_fork_id: fork.to_string(),
+                    is_damaged: false,
+                    backup_start_utc: Some(ts),
+                    backup_finish_utc: Some(ts),
+                    server_utc_offset_minutes: Some(0),
+                    logical_files: Vec::new(),
+                    has_backup_checksums: Some(true),
+                }),
+                pg_globals_status: None,
+                tool_version: "1.0.0-rc.9".to_string(),
+                source_id: None,
+            };
+            std::fs::write(
+                dir.join(m.manifest_file_name()),
+                m.to_pretty_json().unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Recent fork-1 FULL+LOG satisfies raw FULL/LOG timestamp checks; newer fork-2 LOG is unanchored (#56).
+        write_m(
+            &full_dir,
+            "f1.7z",
+            BackupKind::Full,
+            now - chrono::Duration::hours(2),
+            "fork-1",
+            "g-f1",
+            "100",
+            "110",
+        );
+        write_m(
+            &log_dir,
+            "f1_l1.7z",
+            BackupKind::Log,
+            now - chrono::Duration::minutes(10),
+            "fork-1",
+            "g-f1-l1",
+            "110",
+            "120",
+        );
+        write_m(
+            &log_dir,
+            "f2_l1.7z",
+            BackupKind::Log,
+            now - chrono::Duration::minutes(2),
+            "fork-2",
+            "g-f2-l1",
+            "120",
+            "130",
+        );
+
+        let cfg = WatchConfig {
+            backup_root: nas.clone(),
+            state_dir: tmp.path().join("state"),
+            check_logs: true,
+            check_diffs: false,
+            max_full_age_hours: 24,
+            max_log_age_minutes: 30,
+            worm_lock_grace_minutes: 60,
+            ..Default::default()
+        };
+        let rep = run_nas_audit(&cfg, now).unwrap();
+        assert!(
+            rep.problems
+                .iter()
+                .any(|p| p.contains("broken restore chain")),
+            "expected broken restore chain on unanchored active fork-2, got: {:?}",
+            rep.problems
+        );
+
+        // Stale plan.covered_until_utc even when raw manifest created_at_utc is fresh (#56).
+        let stale_nas = tmp.path().join("stale_nas");
+        let stale_full_dir = stale_nas.join("forkdb").join("FULL");
+        std::fs::create_dir_all(&stale_full_dir).unwrap();
+        let payload = b"payload-bytes";
+        std::fs::write(stale_full_dir.join("stale.7z"), payload).unwrap();
+        let (sha, len) = db2worm_core::sha256_file(&stale_full_dir.join("stale.7z")).unwrap();
+        let old_finish = now - chrono::Duration::hours(30);
+        let stale_m = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "forkdb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now - chrono::Duration::minutes(5),
+            created_at_epoch: (now - chrono::Duration::minutes(5)).timestamp(),
+            archive_file_name: "stale.7z".to_string(),
+            archive_size_bytes: len,
+            archive_sha256: sha,
+            original_file_name: "stale.bak".to_string(),
+            original_size_bytes: len,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 500 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: Some(db2worm_core::MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "110".to_string(),
+                checkpoint_lsn: "100".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "g-stale".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-1".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(old_finish),
+                backup_finish_utc: Some(old_finish),
+                server_utc_offset_minutes: Some(0),
+                logical_files: Vec::new(),
+                has_backup_checksums: Some(true),
+            }),
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.9".to_string(),
+            source_id: None,
+        };
+        std::fs::write(
+            stale_full_dir.join(stale_m.manifest_file_name()),
+            stale_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        let stale_cfg = WatchConfig {
+            backup_root: stale_nas,
+            state_dir: tmp.path().join("state_stale"),
+            check_logs: false,
+            check_diffs: false,
+            max_full_age_hours: 24,
+            worm_lock_grace_minutes: 60,
+            ..Default::default()
+        };
+        let stale_rep = run_nas_audit(&stale_cfg, now).unwrap();
+        assert!(
+            stale_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("recoverable chain stops at") && p.contains("max FULL age")),
+            "expected stale plan coverage alert, got: {:?}",
+            stale_rep.problems
+        );
+    }
 }

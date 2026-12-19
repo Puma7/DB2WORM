@@ -444,17 +444,86 @@ pub fn build_mssql_drop_db_sql(database_name: &str) -> Result<String, MsSqlError
     ))
 }
 
-/// Disconnects active user sessions on a `STANDBY` / `ONLINE` target DB using `KILL` via
-/// `sys.dm_exec_sessions` from `[master]` — NEVER flipping `SET SINGLE_USER` so `STANDBY` and
-/// promoted production DBs are never left locked out in single-user mode (#113).
+/// Builds the `msdb.dbo.backupset` query detecting competing non-copy-only foreign backups (#35, #66).
+///
+/// Always uses `LEFT JOIN` + `ISNULL(m.physical_device_name, N'')` so third-party VDI/snapshot
+/// backups with `NULL` `physical_device_name` are never missed under SQL three-valued logic.
+/// When `chain_kind` is `Some(Diff | Log)`, filters strictly to chain-breaking backup types newer
+/// than DB2WORM's own most recent non-copy-only anchor so a single foreign backup cannot trigger
+/// 24-hour DIFF outages or repeated FULL storms after a healing FULL.
+#[must_use]
+pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static str {
+    match chain_kind {
+        None | Some(BackupKind::Full) => {
+            "SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
+             CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
+             CAST(b.is_copy_only AS bit) AS is_copy_only \
+             FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
+             LEFT JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
+             WHERE b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()) \
+               AND b.is_copy_only = 0 \
+               AND (@P3 = N'' OR b.database_name = @P3) \
+               AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
+             ORDER BY b.backup_finish_date DESC;"
+        }
+        Some(BackupKind::Diff) => {
+            "SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
+             CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
+             CAST(b.is_copy_only AS bit) AS is_copy_only \
+             FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
+             LEFT JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
+             WHERE b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()) \
+               AND b.is_copy_only = 0 \
+               AND b.type = 'D' \
+               AND b.database_name = @P3 \
+               AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
+               AND b.backup_set_id > ISNULL(( \
+                   SELECT b2.backup_set_id \
+                   FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
+                   WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type = 'D' \
+                     AND @P4 <> N'' \
+                     AND b2.backup_set_uuid = TRY_CAST(@P4 AS uniqueidentifier)), 0) \
+             ORDER BY b.backup_finish_date DESC;"
+        }
+        Some(BackupKind::Log) => {
+            "SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
+             CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
+             CAST(b.is_copy_only AS bit) AS is_copy_only \
+             FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
+             LEFT JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
+             WHERE b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()) \
+               AND b.is_copy_only = 0 \
+               AND b.type = 'L' \
+               AND b.database_name = @P3 \
+               AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
+               AND b.backup_set_id > ISNULL(( \
+                   SELECT b2.backup_set_id \
+                   FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
+                   WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type IN ('D', 'L') \
+                     AND @P4 <> N'' \
+                     AND b2.backup_set_uuid = TRY_CAST(@P4 AS uniqueidentifier)), 0) \
+             ORDER BY b.backup_finish_date DESC;"
+        }
+    }
+}
+
+/// Disconnects active user sessions (including cross-DB lock holders via `sys.dm_tran_locks`) on a
+/// `STANDBY` / `ONLINE` target DB using per-SPID `KILL` wrapped in `TRY...CATCH` ignoring transient
+/// disconnect error `Msg 6106` — NEVER flipping `SET SINGLE_USER` (#113, #71).
 pub fn build_mssql_kick_sessions_sql(database_name: &str) -> Result<String, MsSqlError> {
     let q_lit = quote_literal(database_name)?;
     Ok(format!(
         "USE [master]; IF DB_ID({q_lit}) IS NOT NULL BEGIN \
          DECLARE @kill nvarchar(max) = N''; \
-         SELECT @kill = @kill + N'KILL ' + CAST(session_id AS nvarchar(10)) + N';' \
-         FROM sys.dm_exec_sessions \
-         WHERE database_id = DB_ID({q_lit}) AND session_id <> @@SPID AND is_user_process = 1; \
+         SELECT @kill = @kill + N'BEGIN TRY KILL ' + CAST(s.session_id AS nvarchar(10)) + N'; END TRY BEGIN CATCH IF ERROR_NUMBER() <> 6106 THROW; END CATCH;' \
+         FROM ( \
+             SELECT session_id FROM sys.dm_exec_sessions \
+             WHERE database_id = DB_ID({q_lit}) AND session_id <> @@SPID AND is_user_process = 1 \
+             UNION \
+             SELECT l.request_session_id AS session_id FROM sys.dm_tran_locks AS l \
+             JOIN sys.dm_exec_sessions AS es ON es.session_id = l.request_session_id \
+             WHERE l.resource_database_id = DB_ID({q_lit}) AND l.request_session_id <> @@SPID AND es.is_user_process = 1 \
+         ) AS s; \
          IF LEN(@kill) > 0 EXEC sp_executesql @kill; END;"
     ))
 }

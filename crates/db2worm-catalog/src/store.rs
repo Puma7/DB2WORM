@@ -826,6 +826,60 @@ impl CatalogStore {
         Ok(legacy_untagged)
     }
 
+    /// Returns the `backup_set_guid` of DB2WORM's most recent *durably published* (catalog-recorded)
+    /// non-copy-only MS SQL anchor for `kind`: `FULL` for `Diff`, or `FULL`/`LOG` for `Log`.
+    /// Never falls back across servers so another server's backup cannot hide a foreign gap (#66).
+    pub fn latest_published_mssql_anchor_guid(
+        &self,
+        database_name: &str,
+        source_id: Option<&str>,
+        kind: BackupKind,
+    ) -> Result<Option<String>, CatalogError> {
+        let kind_filter = match kind {
+            BackupKind::Diff => "backup_kind = 'FULL'",
+            BackupKind::Log => "backup_kind IN ('FULL', 'LOG')",
+            BackupKind::Full => return Ok(None),
+        };
+        let exact_sql = format!(
+            "SELECT manifest_json FROM backups
+             WHERE LOWER(database_name) = LOWER(?1)
+               AND lifecycle_state = 'active'
+               AND {kind_filter}
+             ORDER BY created_at_epoch DESC"
+        );
+        let wanted_source = source_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut stmt = self.conn.prepare(&exact_sql)?;
+        let rows = stmt.query_map(params![database_name], |r| r.get::<_, String>(0))?;
+        for json_res in rows {
+            let json = json_res?;
+            let Ok(m) = serde_json::from_str::<BackupManifest>(&json) else {
+                continue;
+            };
+            if m.engine != DatabaseEngine::MsSql || m.is_copy_only {
+                continue;
+            }
+            if let Some(wanted) = wanted_source {
+                let matches_source = m
+                    .source_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|src| src.eq_ignore_ascii_case(wanted));
+                if !matches_source {
+                    continue;
+                }
+            }
+            if let Some(guid) = m
+                .mssql_lsn
+                .as_ref()
+                .map(|l| l.backup_set_guid.trim())
+                .filter(|g| !g.is_empty())
+            {
+                return Ok(Some(guid.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Computes per-database dashboard summaries ("Recoverable up to HH:MM", WORM level, totals).
     /// Streams active backups row-by-row without keeping full manifests or `logical_files` in RAM (#36),
     /// groups strictly by `(engine, catalog_identity_key)` (#36, #103), and computes honest chain recovery (#9).

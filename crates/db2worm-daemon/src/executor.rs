@@ -670,7 +670,17 @@ pub async fn execute_scheduled_action_with_job_options(
                 let (kind, copy_only) = match action {
                     ScheduledAction::FullCopyOnly => (BackupKind::Full, true),
                     ScheduledAction::FullRegular => (BackupKind::Full, job_opts.force_copy_only),
-                    ScheduledAction::Diff => (BackupKind::Diff, false),
+                    ScheduledAction::Diff => {
+                        if job_opts.force_copy_only {
+                            warn!(
+                                operation_id = %op_id,
+                                db = %db.name,
+                                "Skipping DIFF backup because copy_only = true (SQL Server has no COPY_ONLY differential backups, #66)"
+                            );
+                            continue;
+                        }
+                        (BackupKind::Diff, false)
+                    }
                     ScheduledAction::Log => (BackupKind::Log, job_opts.force_copy_only),
                     ScheduledAction::RestoreTest => unreachable!(),
                 };
@@ -698,6 +708,21 @@ pub async fn execute_scheduled_action_with_job_options(
                     continue;
                 }
 
+                let published_anchor_guid = if db.engine == DatabaseEngine::MsSql
+                    && matches!(kind, BackupKind::Diff | BackupKind::Log)
+                {
+                    catalog.lock().ok().and_then(|c| {
+                        c.latest_published_mssql_anchor_guid(
+                            &db.name,
+                            Some(source_id.as_str()),
+                            kind,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                } else {
+                    None
+                };
                 let prod_opts = ProducerExecutionOptions {
                     encrypt_connection: job_opts.encrypt_connection,
                     checksum: job_opts.mssql_checksum,
@@ -716,6 +741,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     secrets_data_dir: Some(cfg.data_dir.clone()),
                     estimated_db_bytes: estimated_bytes,
                     disk_guard,
+                    published_anchor_guid,
                 };
                 let producer = build_producer_with_options(db, prod_opts);
                 let pipe_opts = PipelineExecutionOptions {

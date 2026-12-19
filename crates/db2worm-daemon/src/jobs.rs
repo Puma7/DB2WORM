@@ -1032,6 +1032,20 @@ pub fn validate_multi_server_config(
                 )?;
             }
         }
+        if job.enabled && job.options.copy_only {
+            if job.schedule.diff_enabled {
+                return Err(format!(
+                    "Enabled backup job '{}' cannot combine copy_only = true with diff_enabled = true (SQL Server has no COPY_ONLY differential backups, #66)",
+                    job.name
+                ));
+            }
+            if job.options.broken_chain_behavior == BrokenChainBehavior::MakeFullBackup {
+                return Err(format!(
+                    "Enabled backup job '{}' cannot combine copy_only = true with broken_chain_behavior = make_full_backup (auto-upgraded FULL would clear COPY_ONLY and break competing chains, #66)",
+                    job.name
+                ));
+            }
+        }
         if job.scripts.enabled && job.scripts.timeout_secs == 0 {
             return Err(format!(
                 "Backup job '{}': scripts.timeout_secs must be >= 1",
@@ -1530,6 +1544,46 @@ mod tests {
                 &[]
             )
             .is_err()
+        );
+
+        // Regression tests for #66: enabled copy_only jobs cannot enable DIFF or MakeFullBackup.
+        let mut co_diff = job.clone();
+        co_diff.options.copy_only = true;
+        co_diff.schedule.diff_enabled = true;
+        co_diff.options.broken_chain_behavior = BrokenChainBehavior::GenerateWarning;
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[co_diff], &[])
+                .is_err()
+        );
+        let mut co_make_full = job.clone();
+        co_make_full.options.copy_only = true;
+        co_make_full.schedule.diff_enabled = false;
+        co_make_full.options.broken_chain_behavior = BrokenChainBehavior::MakeFullBackup;
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[co_make_full],
+                &[]
+            )
+            .is_err()
+        );
+        let mut co_valid = job.clone();
+        co_valid.options.copy_only = true;
+        co_valid.schedule.diff_enabled = false;
+        co_valid.options.broken_chain_behavior = BrokenChainBehavior::GenerateWarning;
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[co_valid], &[])
+                .is_ok()
+        );
+        let mut co_disabled = job.clone();
+        co_disabled.enabled = false;
+        co_disabled.options.copy_only = true;
+        co_disabled.schedule.diff_enabled = true;
+        co_disabled.options.broken_chain_behavior = BrokenChainBehavior::MakeFullBackup;
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[co_disabled], &[])
+                .is_ok()
         );
 
         // Standby CHECKDB verification defaults & hour bounds validation
