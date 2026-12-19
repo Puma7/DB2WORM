@@ -7411,5 +7411,140 @@ mod tests {
             "expected passing PG re-verify to clear last_error, got {:?}",
             pg_after.last_error
         );
+
+        // 4) Coverage for validate_mssql_disaster_relocated_moves, has_active_checkdb_failure,
+        // MS SQL LSN regression refusal, and PostgreSQL timestamp rollback refusal (#55, #63, #70).
+        let sample_lf = vec![MsSqlLogicalFile {
+            logical_name: "erp_d".to_string(),
+            physical_name: r"D:\SQL\erp_sb_0.mdf".to_string(),
+            file_type: "D".to_string(),
+        }];
+        assert!(
+            validate_mssql_disaster_relocated_moves("erp_sb", &sample_lf, "", r"E:\L", true)
+                .is_err()
+        );
+        assert!(
+            validate_mssql_disaster_relocated_moves("erp_sb", &[], r"D:\SQL", r"E:\L", true)
+                .is_err()
+        );
+        assert!(
+            validate_mssql_disaster_relocated_moves(
+                "erp_sb", &sample_lf, r"D:\SQL", r"E:\L", false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mssql_disaster_relocated_moves("erp_sb", &sample_lf, r"D:\SQL", r"E:\L", true)
+                .is_err()
+        );
+
+        let mut chk_state =
+            StandbyDbState::empty("t-chk", "erp", "erp", "erp_sb", DatabaseEngine::MsSql);
+        chk_state.last_checkdb_passed = Some(false);
+        chk_state.last_attempted_checkdb_full_guid = Some("guid-1".to_string());
+        assert!(has_active_checkdb_failure(&chk_state, "GUID-1"));
+        assert!(!has_active_checkdb_failure(&chk_state, "guid-2"));
+        chk_state.last_checkdb_passed = Some(true);
+        assert!(!has_active_checkdb_failure(&chk_state, "guid-1"));
+
+        let mut reg_prev =
+            StandbyDbState::empty("t-leg", "legdb", "legdb", "legdb_sb", DatabaseEngine::MsSql);
+        reg_prev.applied_full_guid = Some("g-f1".to_string());
+        reg_prev.applied_recovery_fork_id = Some("fork-leg".to_string());
+        reg_prev.applied_last_lsn = Some("9999".to_string());
+        let reg_res = execute_single_mssql_standby_db(
+            &leg_task,
+            &manifests,
+            &dirs,
+            "legdb",
+            "legdb",
+            "legdb_sb",
+            Some(reg_prev),
+            &mut state_store,
+            &data_dir,
+            &work_dir,
+            &backend,
+            None,
+            &catalog,
+            None,
+            &executor,
+            false,
+            Utc::now(),
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(reg_res.sync_action, "error");
+        assert!(
+            reg_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("behind applied LSN")
+        );
+
+        let older_pg_id = BackupId::new();
+        let older_ts = t0 - chrono::Duration::hours(2);
+        let older_pg = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: older_pg_id,
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "pgrec".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: older_ts,
+            created_at_epoch: older_ts.timestamp(),
+            archive_file_name: "pgrec_old.dump".to_string(),
+            archive_size_bytes: 16,
+            archive_sha256: "0".repeat(64),
+            original_file_name: "pgrec_old.dump".to_string(),
+            original_size_bytes: 16,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+        let mut pg_rb_prev = StandbyDbState::empty(
+            "t-pgrec",
+            "pgrec",
+            "pgrec",
+            "pgrec_sb",
+            DatabaseEngine::PostgreSql,
+        );
+        pg_rb_prev.applied_backup_id = Some(BackupId::new().to_string());
+        pg_rb_prev.covered_until_utc = Some(t0);
+        let pg_rb_res = execute_single_postgres_standby_db(
+            &pg_task,
+            &[older_pg],
+            &HashMap::from([(older_pg_id, "DB2WORM/pgrec/FULL".to_string())]),
+            "pgrec",
+            "pgrec",
+            "pgrec_sb",
+            Some(pg_rb_prev),
+            &mut pg_store,
+            &data_dir,
+            &work_dir,
+            &backend,
+            None,
+            &catalog,
+            None,
+            &executor,
+            false,
+            Utc::now(),
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(pg_rb_res.sync_action, "error");
+        assert!(
+            pg_rb_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("rollback")
+        );
     }
 }

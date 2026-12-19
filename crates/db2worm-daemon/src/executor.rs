@@ -1746,7 +1746,16 @@ async fn finalize_standby_alerts(
     }
 
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
-    let current_state = AlertState::load(&state_path).unwrap_or_default();
+    let loaded_state = AlertState::load(&state_path).unwrap_or_default();
+    let mut current_state = loaded_state.clone();
+    // Migrate/retire legacy unsplit `standby:<id>` scope so upgrades never strand an open incident
+    // or permanently suppress dead-man's-switch pings (#55).
+    if let Some(legacy_inc) = current_state.scoped.remove(&base_scope) {
+        current_state
+            .scoped
+            .entry(sync_scope.clone())
+            .or_insert(legacy_inc);
+    }
     let now = Utc::now();
     let (sync_decision, after_sync_state) = plan_scoped_alert_transition(
         &current_state,
@@ -1912,7 +1921,7 @@ async fn finalize_standby_alerts(
         }
     }
 
-    if state_committed && (next_state != current_state || !state_path.is_file()) {
+    if state_committed && (next_state != loaded_state || !state_path.is_file()) {
         let _ = next_state.save(&state_path);
     }
     summary
@@ -2369,5 +2378,45 @@ mod tests {
         // Run 3: Next clean CHECKDB run -> emits send_recovery!
         let r3 = finalize_standby_alerts(&cfg, &cat, mk_summary(true, Some(true), None)).await;
         assert_eq!(r3.alert_decision, "send_recovery");
+
+        // Run 4: Legacy unsplit `standby:t-corrupt` incident is migrated/retired cleanly (#55).
+        let state_path = dir.path().join("daemon_alert_state.json");
+        let mut legacy = db2worm_notify::AlertState::default();
+        legacy.scoped.insert(
+            "standby:t-corrupt".to_string(),
+            db2worm_notify::ScopedIncident {
+                active_fingerprint: Some("legacy-fp".to_string()),
+                last_notified_utc: Some(chrono::Utc::now()),
+            },
+        );
+        legacy.save(&state_path).unwrap();
+        let r4 = finalize_standby_alerts(&cfg, &cat, mk_summary(false, None, None)).await;
+        assert_eq!(r4.alert_decision, "send_recovery");
+        let after = db2worm_notify::AlertState::load(&state_path).unwrap();
+        assert!(
+            after.scoped.is_empty(),
+            "expected legacy standby scope to be cleared, got {:?}",
+            after.scoped
+        );
+
+        // Run 5: Legacy scope coexisting with an active sync incident is retired even on suppress_duplicate.
+        let r5 =
+            finalize_standby_alerts(&cfg, &cat, mk_summary(false, None, Some("sync down"))).await;
+        assert_eq!(r5.alert_decision, "send_new_alert");
+        let mut both = db2worm_notify::AlertState::load(&state_path).unwrap();
+        both.scoped.insert(
+            "standby:t-corrupt".to_string(),
+            db2worm_notify::ScopedIncident {
+                active_fingerprint: Some("legacy-fp".to_string()),
+                last_notified_utc: Some(chrono::Utc::now()),
+            },
+        );
+        both.save(&state_path).unwrap();
+        let r6 =
+            finalize_standby_alerts(&cfg, &cat, mk_summary(false, None, Some("sync down"))).await;
+        assert_eq!(r6.alert_decision, "suppress_duplicate");
+        let after_both = db2worm_notify::AlertState::load(&state_path).unwrap();
+        assert!(!after_both.scoped.contains_key("standby:t-corrupt"));
+        assert!(after_both.scoped.contains_key("standby:t-corrupt:sync"));
     }
 }
