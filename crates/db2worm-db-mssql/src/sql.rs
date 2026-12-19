@@ -79,6 +79,13 @@ impl Default for MsSqlBackupOptions {
     }
 }
 
+/// Safe column alias for `server_utc_offset_minutes()` (never use reserved T-SQL keyword `off`).
+pub const SERVER_UTC_OFFSET_COLUMN: &str = "utc_offset_minutes";
+
+/// Queries SQL Server's exact local UTC offset in minutes via `DATEPART(TZOFFSET, SYSDATETIMEOFFSET())`.
+pub const SERVER_UTC_OFFSET_QUERY: &str =
+    "SELECT CAST(DATEPART(TZOFFSET, SYSDATETIMEOFFSET()) AS int) AS utc_offset_minutes;";
+
 /// Decodes Microsoft's documented `RESTORE HEADERONLY` `BackupType` (`smallint` / `i16`) safely (#5).
 pub fn decode_backup_type_code(raw: i16, file_path: &str) -> Result<BackupKind, MsSqlError> {
     match raw {

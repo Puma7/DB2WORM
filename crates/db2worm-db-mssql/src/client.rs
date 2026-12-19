@@ -13,11 +13,11 @@ use crate::config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 use crate::error::MsSqlError;
 use crate::sql::{
     CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
-    SqlCompressionArg, SqlServiceInfo, TargetDbState, build_foreign_backups_query,
-    build_mssql_checkdb_sql, build_mssql_drop_db_sql, build_mssql_kick_sessions_sql,
-    build_mssql_promote_sql, build_sql_like_prefix_pattern, convert_backup_window_to_utc,
-    decode_backup_type_code, evaluate_checkdb_rows, is_checkdb_corruption_row, quote_ident,
-    quote_literal,
+    SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg, SqlServiceInfo,
+    TargetDbState, build_foreign_backups_query, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
+    build_mssql_kick_sessions_sql, build_mssql_promote_sql, build_sql_like_prefix_pattern,
+    convert_backup_window_to_utc, decode_backup_type_code, evaluate_checkdb_rows,
+    is_checkdb_corruption_row, quote_ident, quote_literal,
 };
 
 pub struct MsSqlClient {
@@ -210,7 +210,7 @@ impl MsSqlClient {
         let timeout_secs = self.metadata_timeout.as_secs();
         let row = match tokio::time::timeout(self.metadata_timeout, async {
             self.inner
-                .simple_query("SELECT CAST(DATEPART(TZOFFSET, SYSDATETIMEOFFSET()) AS int) AS off;")
+                .simple_query(SERVER_UTC_OFFSET_QUERY)
                 .await?
                 .into_row()
                 .await
@@ -227,7 +227,9 @@ impl MsSqlClient {
             }
         }
         .ok_or_else(|| MsSqlError::MissingBackupHeader("server_utc_offset".to_string()))?;
-        Ok(row.try_get::<i32, _>("off")?.unwrap_or(0))
+        Ok(row
+            .try_get::<i32, _>(SERVER_UTC_OFFSET_COLUMN)?
+            .unwrap_or(0))
     }
 
     /// Lists online databases with their recovery model, data size, and pseudo-simple detection
@@ -1088,24 +1090,14 @@ fn parse_header_row(
         finish_utc_offset_minutes,
     );
 
-    let has_backup_checksums = if let Ok(Some(b)) = row.try_get::<bool, _>("HasBackupChecksums") {
-        Some(b)
-    } else if let Ok(Some(v)) = row.try_get::<u8, _>("HasBackupChecksums") {
-        Some(v != 0)
-    } else if let Ok(Some(v)) = row.try_get::<i16, _>("HasBackupChecksums") {
-        Some(v != 0)
-    } else if let Ok(Some(v)) = row.try_get::<i32, _>("HasBackupChecksums") {
-        Some(v != 0)
-    } else {
-        None
-    };
+    let has_backup_checksums = extract_sql_bool(row, "HasBackupChecksums");
 
     Ok(BackupHeaderInfo {
         file_path: file_path.to_string(),
         database_name,
         backup_kind,
-        is_copy_only: row.try_get::<bool, _>("IsCopyOnly")?.unwrap_or(false),
-        is_damaged: row.try_get::<bool, _>("IsDamaged")?.unwrap_or(false),
+        is_copy_only: extract_sql_bool(row, "IsCopyOnly").unwrap_or(false),
+        is_damaged: extract_sql_bool(row, "IsDamaged").unwrap_or(false),
         first_lsn,
         last_lsn,
         checkpoint_lsn,
@@ -1119,6 +1111,20 @@ fn parse_header_row(
         logical_files: Vec::new(),
         has_backup_checksums,
     })
+}
+
+fn extract_sql_bool(row: &Row, col: &str) -> Option<bool> {
+    if let Ok(Some(b)) = row.try_get::<bool, _>(col) {
+        Some(b)
+    } else if let Ok(Some(v)) = row.try_get::<u8, _>(col) {
+        Some(v != 0)
+    } else if let Ok(Some(v)) = row.try_get::<i16, _>(col) {
+        Some(v != 0)
+    } else if let Ok(Some(v)) = row.try_get::<i32, _>(col) {
+        Some(v != 0)
+    } else {
+        None
+    }
 }
 
 /// Fail-closed integer decoder supporting SQL Server `int`, `smallint`, `tinyint`, and `bigint`
