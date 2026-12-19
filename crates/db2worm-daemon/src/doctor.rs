@@ -59,8 +59,6 @@ pub struct DoctorRunOptions {
     pub secret_overrides: HashMap<String, SecretString>,
     /// Canonical secret keys that must NOT fall back to stored Secret Vault or process env (#92).
     pub blocked_stored_keys: HashSet<String>,
-    /// Optional explicit estimated total DB size (GiB) from the wizard draft for WORM projection.
-    pub estimated_db_size_gb: Option<u64>,
     /// When set, fails `storage` immediately without opening storage (e.g. unsaved SMB/S3 target).
     pub storage_exfil_block_reason: Option<String>,
     /// When set, fails live DB checks immediately without connecting (e.g. unsaved DB target).
@@ -80,11 +78,11 @@ impl EffectiveSecrets {
             .iter()
             .filter_map(|(k, v)| {
                 let ck = k.trim().to_ascii_uppercase();
-                let raw = v.expose_secret().trim();
+                // Preserve leading/trailing whitespace in secret values while rejecting blank strings.
                 (!ck.is_empty()
-                    && !raw.is_empty()
+                    && !v.expose().trim().is_empty()
                     && !ck.eq_ignore_ascii_case(ADMIN_TOKEN_VAULT_KEY))
-                .then(|| (ck, SecretString::new(raw.to_string())))
+                .then(|| (ck, v.clone()))
             })
             .collect();
         let blocked = options
@@ -101,7 +99,8 @@ impl EffectiveSecrets {
     }
 
     fn resolve(&self, key: &str) -> Option<SecretString> {
-        let canonical = key.trim().to_ascii_uppercase();
+        let trimmed = key.trim();
+        let canonical = trimmed.to_ascii_uppercase();
         if canonical.is_empty() || canonical.eq_ignore_ascii_case(ADMIN_TOKEN_VAULT_KEY) {
             return None;
         }
@@ -111,7 +110,8 @@ impl EffectiveSecrets {
         if self.blocked.contains(&canonical) {
             return None;
         }
-        self.vault.resolve(&canonical)
+        // Pass original trimmed spelling so case-sensitive Unix env vars (e.g. `erp_password`) resolve first.
+        self.vault.resolve(trimmed)
     }
 
     fn is_configured(&self, key: &str) -> bool {
@@ -746,7 +746,6 @@ pub async fn run_doctor_with_options(
     // 5b. Pre-upload WORM locked-space projection vs. NAS quota (offloaded off Tokio workers)
     if !is_hotspare {
         let cfg_est = cfg.clone();
-        let est_override_gb = options.estimated_db_size_gb;
         let worm_proj = tokio::task::spawn_blocking(move || {
             let cat_path = cfg_est.data_dir.join("catalog.db");
             let cat = if cat_path.exists() {
@@ -755,7 +754,7 @@ pub async fn run_doctor_with_options(
                 None
             };
             let benchmarks = CompressionBenchmarkStore::load(&cfg_est.data_dir).unwrap_or_default();
-            estimate_daemon_worm_locked_space(&cfg_est, est_override_gb, cat.as_ref(), &benchmarks)
+            estimate_daemon_worm_locked_space(&cfg_est, None, cat.as_ref(), &benchmarks)
         })
         .await
         .ok();
@@ -2246,8 +2245,20 @@ mod tests {
             enabled: true,
         });
 
-        let mut opts = DoctorRunOptions {
+        let mut draft_job = crate::jobs::BackupJobConfig {
+            id: "draft-job".to_string(),
+            name: "Draft Job".to_string(),
+            connection_id: "draft-sql".to_string(),
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: vec!["eazybusiness".to_string()],
             estimated_db_size_gb: Some(136),
+            enabled: true,
+            ..Default::default()
+        };
+        draft_job.compression.encrypt = true;
+        cfg.jobs.push(draft_job);
+
+        let mut opts = DoctorRunOptions {
             storage_exfil_block_reason: Some(
                 "SMB target differs from saved configuration (#92)".to_string(),
             ),
@@ -2256,12 +2267,20 @@ mod tests {
             ),
             ..Default::default()
         };
+        // Verify transient secret override preserves leading/trailing whitespace verbatim
         opts.secret_overrides.insert(
             "DB2WORM_7Z_PASSWORD".to_string(),
-            SecretString::new("transient-wizard-key"),
+            SecretString::new("  transient-wizard-key  "),
         );
         opts.blocked_stored_keys
             .insert("DB2WORM_DB_PASSWORD".to_string());
+
+        let eff = EffectiveSecrets::new(SecretVault::default(), &opts);
+        assert_eq!(
+            eff.resolve("DB2WORM_7Z_PASSWORD").unwrap().expose(),
+            "  transient-wizard-key  "
+        );
+        assert!(eff.resolve("DB2WORM_DB_PASSWORD").is_none());
 
         let rep = run_doctor_with_options(&cfg, Locale::En, &opts).await;
         assert!(

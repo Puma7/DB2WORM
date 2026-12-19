@@ -4157,6 +4157,109 @@ mod tests {
                 .is_some_and(|a| !a.is_empty())
         );
 
+        // 2c) Same endpoint with different password_env or TLS downgrade must be refused (#20, #92)
+        let mut tls_cfg = cfg.clone();
+        tls_cfg
+            .connections
+            .push(db2worm_daemon::DbmsConnectionConfig {
+                id: "saved-tls-sql".to_string(),
+                name: "Saved TLS SQL".to_string(),
+                engine: db2worm_core::DatabaseEngine::MsSql,
+                host: "198.51.100.10".to_string(),
+                port: Some(1433),
+                instance_name: None,
+                windows_auth: false,
+                username: Some("db2worm_backup".to_string()),
+                password_env: Some("DB2WORM_DB_A".to_string()),
+                encrypt_connection: true,
+                trust_server_certificate: false,
+                ca_cert_path: None,
+                sql_server_staging_dir: None,
+                enabled: true,
+            });
+        let tls_tmp = tempfile::tempdir().unwrap();
+        let tls_cfg_path = tls_tmp.path().join("db2worm.toml");
+        tls_cfg.save(&tls_cfg_path).unwrap();
+        let tls_cat = CatalogStore::open(&tls_tmp.path().join("catalog.db")).unwrap();
+        let tls_state = Arc::new(AppState::new(tls_cfg, tls_cat, tls_cfg_path));
+        let tls_csrf = tls_state.csrf_token.clone();
+        let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let tls_srv = tokio::spawn(async move {
+            let _ = axum::serve(tls_listener, build_router(tls_state)).await;
+        });
+        let cross_secret: serde_json::Value = client
+            .post(format!("http://{tls_addr}/api/wizard/doctor"))
+            .json(&serde_json::json!({
+                "csrf_token": tls_csrf,
+                "wizard_mode": "backup",
+                "engine": "mssql",
+                "host": "198.51.100.10",
+                "port": "1433",
+                "windows_auth": false,
+                "username": "db2worm_backup",
+                "password_env": "DB2WORM_DB_B",
+                "encrypt_connection": true,
+                "trust_server_certificate": false,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "encrypt_archives": false,
+                "mode": "test"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            cross_secret["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "conn:wizard-draft-conn"
+                    && c["status"] == "fail"
+                    && c["detail"].as_str().unwrap_or("").contains("#20")),
+            "cross-secret password_env lookup on saved endpoint must be refused: {cross_secret}"
+        );
+        let tls_downgrade: serde_json::Value = client
+            .post(format!("http://{tls_addr}/api/wizard/doctor"))
+            .json(&serde_json::json!({
+                "csrf_token": tls_csrf,
+                "wizard_mode": "backup",
+                "engine": "mssql",
+                "host": "198.51.100.10",
+                "port": "1433",
+                "windows_auth": false,
+                "username": "db2worm_backup",
+                "password_env": "DB2WORM_DB_A",
+                "encrypt_connection": true,
+                "trust_server_certificate": true,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "encrypt_archives": false,
+                "mode": "test"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            tls_downgrade["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "conn:wizard-draft-conn"
+                    && c["status"] == "fail"
+                    && c["detail"].as_str().unwrap_or("").contains("#20")),
+            "TLS certificate trust downgrade on saved endpoint must be refused: {tls_downgrade}"
+        );
+        tls_srv.abort();
+
         // 3) Wizard 1: Backup Server Apply (cutover safeguard & encrypted Production gate checks)
         // Fresh server requesting PRODUCTION without confirming no competing backup tool MUST be blocked!
         let w1_no_cutover_confirm: serde_json::Value = client

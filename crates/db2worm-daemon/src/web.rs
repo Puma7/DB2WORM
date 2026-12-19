@@ -11424,14 +11424,13 @@ async fn wizard_doctor_handler(
             OperatingMode::Test
         };
     }
-    opts.estimated_db_size_gb = req.estimated_db_size_gb.filter(|&v| v > 0);
+    let draft_estimated_db_gb = req.estimated_db_size_gb.filter(|&v| v > 0);
 
-    // Archive password never leaves localhost — accept optional in-form password for Doctor pre-flight.
+    // Archive password never leaves localhost — accept optional in-form password (preserving whitespace).
     if let Some(enc_once) = req
         .archive_password_once
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
     {
         opts.secret_overrides.insert(
             "DB2WORM_7Z_PASSWORD".to_string(),
@@ -11465,8 +11464,7 @@ async fn wizard_doctor_handler(
     let smb_once = req
         .smb_password_once
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(|s| SecretString::new(s.to_string()));
     if draft.storage.local_path.is_none() {
         if draft
@@ -11572,30 +11570,39 @@ async fn wizard_doctor_handler(
     }
 
     let windows_auth = engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false);
+    let encrypt_connection = req.encrypt_connection.unwrap_or(true);
+    let trust_server_certificate =
+        engine == DatabaseEngine::MsSql && req.trust_server_certificate.unwrap_or(true);
     let draft_ep = EndpointKey {
         engine,
         host: &host,
         port,
         instance_name: eff_instance.as_deref(),
     };
-    let saved_matching_conn = saved_cfg.connections.iter().find(|c| {
-        endpoints_match(
-            EndpointKey {
-                engine: c.engine,
-                host: &c.host,
-                port: c.port,
-                instance_name: c.instance_name.as_deref(),
-            },
-            EndpointKey {
-                engine: draft_ep.engine,
-                host: draft_ep.host,
-                port: draft_ep.port,
-                instance_name: draft_ep.instance_name,
-            },
-        )
-    });
-    let same_db_endpoint = saved_matching_conn.is_some()
-        || saved_cfg.databases.iter().any(|d| {
+    let matching_conns: Vec<_> = saved_cfg
+        .connections
+        .iter()
+        .filter(|c| {
+            endpoints_match(
+                EndpointKey {
+                    engine: c.engine,
+                    host: &c.host,
+                    port: c.port,
+                    instance_name: c.instance_name.as_deref(),
+                },
+                EndpointKey {
+                    engine: draft_ep.engine,
+                    host: draft_ep.host,
+                    port: draft_ep.port,
+                    instance_name: draft_ep.instance_name,
+                },
+            )
+        })
+        .collect();
+    let matching_dbs: Vec<_> = saved_cfg
+        .databases
+        .iter()
+        .filter(|d| {
             endpoints_match(
                 EndpointKey {
                     engine: d.engine,
@@ -11610,27 +11617,63 @@ async fn wizard_doctor_handler(
                     instance_name: draft_ep.instance_name,
                 },
             )
-        });
+        })
+        .collect();
+    let same_db_endpoint = !matching_conns.is_empty() || !matching_dbs.is_empty();
 
     if !windows_auth && let Some(ref key) = pw_env {
         let db_once = req
             .db_password_once
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(|s| SecretString::new(s.to_string()));
-        if !same_db_endpoint {
+        if let Some(pw) = db_once {
             opts.blocked_stored_keys.insert(key.clone());
-            if let Some(pw) = db_once {
-                opts.secret_overrides.insert(key.clone(), pw);
-            } else {
+            opts.secret_overrides.insert(key.clone(), pw);
+        } else if !same_db_endpoint {
+            opts.blocked_stored_keys.insert(key.clone());
+            opts.db_exfil_block_reason = Some(
+                "Database target differs from saved configuration — enter the DB password in Step 2 (or save first) before running Doctor (#92)."
+                    .to_string(),
+            );
+        } else {
+            // Mirror `resolve_db_connection_request` (#20, #92): only allow reusing a stored DB secret
+            // when a matching saved connection/DB owns that `password_env` (SQL login, not Windows Auth)
+            // and neither TLS encryption nor certificate validation is downgraded.
+            let allowed_conn = matching_conns.iter().any(|c| {
+                let saved_env = c
+                    .password_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("DB2WORM_DB_PASSWORD");
+                let env_ok = saved_env.eq_ignore_ascii_case(key);
+                let tls_ok = !(c.encrypt_connection && !encrypt_connection);
+                let trust_ok = !(engine == DatabaseEngine::MsSql
+                    && !c.trust_server_certificate
+                    && trust_server_certificate);
+                !c.windows_auth && env_ok && tls_ok && trust_ok
+            });
+            let allowed_db = matching_dbs.iter().any(|d| {
+                let saved_env = d
+                    .password_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("DB2WORM_DB_PASSWORD");
+                let env_ok = saved_env.eq_ignore_ascii_case(key);
+                let trust_ok = !(engine == DatabaseEngine::MsSql
+                    && !d.trust_server_certificate
+                    && trust_server_certificate);
+                !d.windows_auth && env_ok && encrypt_connection && trust_ok
+            });
+            if !allowed_conn && !allowed_db {
+                opts.blocked_stored_keys.insert(key.clone());
                 opts.db_exfil_block_reason = Some(
-                    "Database target differs from saved configuration — enter the DB password in Step 2 (or save first) before running Doctor (#92)."
+                    "Refused reusing stored database credentials: password_env, authentication mode, TLS encryption, or certificate trust must match the saved connection without downgrading security (#20, #92)."
                         .to_string(),
                 );
             }
-        } else if let Some(pw) = db_once {
-            opts.secret_overrides.insert(key.clone(), pw);
         }
     }
 
@@ -11648,12 +11691,21 @@ async fn wizard_doctor_handler(
         windows_auth,
         username: clean_opt(req.username),
         password_env: pw_env,
-        encrypt_connection: req.encrypt_connection.unwrap_or(true),
-        trust_server_certificate: engine == DatabaseEngine::MsSql
-            && req.trust_server_certificate.unwrap_or(true),
-        ca_cert_path: saved_matching_conn.and_then(|c| c.ca_cert_path.clone()),
+        encrypt_connection,
+        trust_server_certificate,
+        ca_cert_path: matching_conns
+            .iter()
+            .find_map(|c| c.ca_cert_path.clone())
+            .or_else(|| matching_dbs.iter().find_map(|d| d.ca_cert_path.clone())),
         sql_server_staging_dir: if engine == DatabaseEngine::MsSql {
-            saved_matching_conn.and_then(|c| c.sql_server_staging_dir.clone())
+            matching_conns
+                .iter()
+                .find_map(|c| c.sql_server_staging_dir.clone())
+                .or_else(|| {
+                    matching_dbs
+                        .iter()
+                        .find_map(|d| d.sql_server_staging_dir.clone())
+                })
         } else {
             None
         },
@@ -11703,7 +11755,7 @@ async fn wizard_doctor_handler(
             selection_mode,
             selected_databases: selected_dbs,
             destination_label: draft.storage.target_id.clone(),
-            estimated_db_size_gb: opts.estimated_db_size_gb,
+            estimated_db_size_gb: draft_estimated_db_gb,
             show_system_databases: false,
             schedule: job_sched,
             notifications: JobNotificationConfig::default(),
