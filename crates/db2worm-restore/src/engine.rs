@@ -62,6 +62,9 @@ pub enum RestoreError {
 pub struct ManifestDiagnostic {
     pub rel_path: String,
     pub reason: String,
+    /// `true` when the diagnostic represents a transient/fatal storage I/O error (`list_dir` or
+    /// `read_bytes_capped` failure) rather than a malformed, ghost, or duplicate manifest file (#63).
+    pub is_storage_error: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -170,7 +173,8 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
     type GroupedTimelineBucket = (Vec<BackupManifest>, HashMap<BackupId, String>);
     let mut grouped: BTreeMap<(&'static str, String), GroupedTimelineBucket> = BTreeMap::new();
 
-    // Collect candidate tier directories: both flat `<root>/FULL|DIFF|LOG` and `<root>/<db>/FULL|DIFF|LOG` (#115).
+    // Collect candidate tier directories: scan BOTH flat `<root>/FULL|DIFF|LOG` AND nested
+    // `<root>/<db>/FULL|DIFF|LOG` so databases literally named `FULL`, `DIFF`, or `LOG` are found (#63).
     let mut tier_dirs: Vec<String> = Vec::new();
     for entry in entries {
         if !entry.is_dir || is_internal_storage_dir(&entry.name) {
@@ -178,26 +182,33 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
         }
         if matches!(entry.name.as_str(), "FULL" | "DIFF" | "LOG") {
             tier_dirs.push(join_rel(&root, &entry.name));
-        } else {
-            let db_dir = join_rel(&root, &entry.name);
-            for tier in ["FULL", "DIFF", "LOG"] {
-                tier_dirs.push(join_rel(&db_dir, tier));
-            }
+        }
+        let db_dir = join_rel(&root, &entry.name);
+        for tier in ["FULL", "DIFF", "LOG"] {
+            tier_dirs.push(join_rel(&db_dir, tier));
         }
     }
 
+    let mut seen_backup_ids: std::collections::HashSet<BackupId> = std::collections::HashSet::new();
     for tier_dir in tier_dirs {
         let tier_entries = match backend.list_dir(&tier_dir).await {
             Ok(e) => e,
+            Err(db2worm_storage::StorageError::NotFound(_)) => continue,
             Err(err) => {
                 diagnostics.push(ManifestDiagnostic {
                     rel_path: tier_dir,
                     reason: err.to_string(),
+                    is_storage_error: true,
                 });
                 continue;
             }
         };
-        for file in tier_entries {
+        let existing_archives: HashMap<&str, u64> = tier_entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.name.ends_with(MANIFEST_FILE_SUFFIX))
+            .map(|e| (e.name.as_str(), e.size_bytes))
+            .collect();
+        for file in &tier_entries {
             if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
                 continue;
             }
@@ -211,6 +222,7 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                         MAX_MANIFEST_BYTES / (1024 * 1024),
                         file.size_bytes
                     ),
+                    is_storage_error: false,
                 });
                 continue;
             }
@@ -218,6 +230,41 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                 Ok(raw) => match String::from_utf8(raw) {
                     Ok(text) => match BackupManifest::from_json(&text) {
                         Ok(parsed) => {
+                            if file.name != parsed.manifest_file_name() {
+                                diagnostics.push(ManifestDiagnostic {
+                                    rel_path: rel,
+                                    reason: format!(
+                                        "manifest filename mismatch: expected '{}', found '{}'",
+                                        parsed.manifest_file_name(),
+                                        file.name
+                                    ),
+                                    is_storage_error: false,
+                                });
+                                continue;
+                            }
+                            if existing_archives
+                                .get(parsed.archive_file_name.as_str())
+                                .copied()
+                                != Some(parsed.archive_size_bytes)
+                            {
+                                diagnostics.push(ManifestDiagnostic {
+                                    rel_path: rel,
+                                    reason: format!(
+                                        "missing or size-mismatched sibling archive '{}'",
+                                        parsed.archive_file_name
+                                    ),
+                                    is_storage_error: false,
+                                });
+                                continue;
+                            }
+                            if !seen_backup_ids.insert(parsed.backup_id) {
+                                diagnostics.push(ManifestDiagnostic {
+                                    rel_path: rel,
+                                    reason: format!("duplicate backup_id '{}'", parsed.backup_id),
+                                    is_storage_error: false,
+                                });
+                                continue;
+                            }
                             let engine_key = match parsed.engine {
                                 DatabaseEngine::MsSql => "MsSql",
                                 DatabaseEngine::PostgreSql => "PostgreSql",
@@ -241,6 +288,7 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                             diagnostics.push(ManifestDiagnostic {
                                 rel_path: rel,
                                 reason: err.to_string(),
+                                is_storage_error: false,
                             });
                         }
                     },
@@ -249,6 +297,7 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                         diagnostics.push(ManifestDiagnostic {
                             rel_path: rel,
                             reason: format!("non-UTF-8 manifest content: {err}"),
+                            is_storage_error: false,
                         });
                     }
                 },
@@ -257,6 +306,7 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                     diagnostics.push(ManifestDiagnostic {
                         rel_path: rel,
                         reason: err.to_string(),
+                        is_storage_error: true,
                     });
                 }
             }
@@ -683,12 +733,13 @@ pub fn generate_mssql_restore_script_with_options(
     });
 
     let use_per_step_files = opts.per_step_logical_files.len() == steps.len();
-    let has_any_logical = if use_per_step_files {
-        opts.per_step_logical_files.iter().any(|v| !v.is_empty())
+    let full_has_logical = if use_per_step_files {
+        !opts.per_step_logical_files[0].is_empty()
     } else {
         !opts.logical_files.is_empty()
     };
-    if !has_any_logical && !opts.allow_overwrite {
+    let effective_emit_move_clauses = emit_move_clauses && full_has_logical;
+    if !full_has_logical && !opts.allow_overwrite {
         sql.push_str("-- NOTE: Legacy manifest lacks RESTORE FILELISTONLY metadata; run `RESTORE FILELISTONLY` and add WITH MOVE if restoring side-by-side.\n");
     }
 
@@ -707,7 +758,7 @@ pub fn generate_mssql_restore_script_with_options(
             &[]
         };
         let mut step_move_clauses: Vec<String> = Vec::new();
-        if emit_move_clauses {
+        if effective_emit_move_clauses {
             for lf in step_files {
                 if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
                     let dest_phys = build_relocate_dest_path(
@@ -1171,5 +1222,131 @@ mod tests {
             source_id: None,
         };
         assert!(scoped_archiver_for_manifest(&arch, &m, 1024).is_err());
+    }
+
+    #[tokio::test]
+    async fn reconstruct_scans_db_named_full_skips_ghost_mismatch_dup_and_legacy_per_step() {
+        use db2worm_storage::{LocalStorageBackend, StorageBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path()).unwrap();
+        let now = Utc::now();
+
+        let make_m = |db: &str, arch_name: &str, size: u64| BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: db.to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: arch_name.to_string(),
+            archive_size_bytes: size,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "db.bak".to_string(),
+            original_size_bytes: size.max(1),
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 1000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.9".to_string(),
+            source_id: None,
+        };
+
+        // 1. Database literally named `FULL` under `<root>/FULL/FULL/`.
+        backend.ensure_dir("root/FULL/FULL").await.unwrap();
+        let payload = b"db-named-full";
+        backend
+            .write_bytes("root/FULL/FULL/full_db.7z", payload)
+            .await
+            .unwrap();
+        let m_full_db = make_m("FULL", "full_db.7z", payload.len() as u64);
+        backend
+            .write_bytes(
+                &format!("root/FULL/FULL/{}", m_full_db.manifest_file_name()),
+                m_full_db.to_pretty_json().unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        // 2. Ghost manifest (missing sibling archive) + filename mismatch + duplicate backup_id.
+        let m_ghost = make_m("FULL", "missing.7z", 42);
+        backend
+            .write_bytes(
+                &format!("root/FULL/FULL/{}", m_ghost.manifest_file_name()),
+                m_ghost.to_pretty_json().unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+        backend
+            .write_bytes(
+                "root/FULL/FULL/renamed.7z.manifest.json",
+                m_full_db.to_pretty_json().unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+        backend.ensure_dir("root/DUP/FULL").await.unwrap();
+        backend
+            .write_bytes("root/DUP/FULL/full_db.7z", payload)
+            .await
+            .unwrap();
+        backend
+            .write_bytes(
+                &format!("root/DUP/FULL/{}", m_full_db.manifest_file_name()),
+                m_full_db.to_pretty_json().unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let report = reconstruct_all_timelines_with_diagnostics(&backend, "root")
+            .await
+            .unwrap();
+        assert_eq!(report.timelines.len(), 1);
+        assert_eq!(report.timelines[0].database_name, "FULL");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| !d.is_storage_error && d.reason.contains("missing"))
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| !d.is_storage_error && d.reason.contains("filename mismatch"))
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| !d.is_storage_error && d.reason.contains("duplicate backup_id"))
+        );
+
+        // 3. Legacy FULL with empty per_step_logical_files[0] warns and omits broken Step 1 MOVE (#70).
+        let legacy_steps = vec![
+            (BackupKind::Full, r"C:\f.bak".to_string()),
+            (BackupKind::Log, r"C:\l.trn".to_string()),
+        ];
+        let step1_lf = vec![MsSqlLogicalFile {
+            logical_name: "PrimaryData".to_string(),
+            physical_name: r"D:\p.mdf".to_string(),
+            file_type: "D".to_string(),
+        }];
+        let script = generate_mssql_restore_script_with_options(
+            "App_RestoreTest",
+            &legacy_steps,
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: false,
+                per_step_logical_files: &[vec![], step1_lf],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(script.contains("Legacy manifest lacks RESTORE FILELISTONLY"));
+        assert!(!script.contains("MOVE N'PrimaryData'"));
     }
 }

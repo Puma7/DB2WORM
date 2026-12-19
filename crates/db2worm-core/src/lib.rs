@@ -139,7 +139,8 @@ pub fn evaluate_hotspare_source_collision(
     let trimmed_target = target_database_name
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if source_database.trim() == "*" {
+    let src_trimmed = source_database.trim();
+    if src_trimmed == "*" || src_trimmed.is_empty() {
         let Some(prefix) = trimmed_target else {
             return Some(
                 "Safety guard: Hotspare target points to the same database instance as an active backup source. Wildcard '*' mirroring without a target prefix would overwrite live production databases — point the Hotspare task at a separate Server B or set a distinct Target Database Prefix (e.g. 'Mirror').".to_string(),
@@ -802,5 +803,33 @@ mod tests {
             has_backup_checksums: Some(true),
         });
         assert!(bad_pg_lsn.validate().is_err());
+    }
+
+    #[test]
+    fn evaluate_hotspare_source_collision_treats_blank_source_as_wildcard() {
+        assert!(
+            evaluate_hotspare_source_collision(DatabaseEngine::MsSql, false, &["ERP"], "", None,)
+                .is_some()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["ERP"],
+                "   ",
+                Some("ERP_SB"),
+            )
+            .is_none()
+        );
+        assert!(
+            evaluate_hotspare_source_collision(
+                DatabaseEngine::MsSql,
+                false,
+                &["Standby_ERP"],
+                "   ",
+                Some("Standby"),
+            )
+            .is_some()
+        );
     }
 }

@@ -8,7 +8,6 @@ use thiserror::Error;
 
 use crate::jobs::{
     BackupJobConfig, DbmsConnectionConfig, RestoreMirrorTaskConfig, ServerIdentityConfig,
-    validate_multi_server_config,
 };
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8742";
@@ -511,8 +510,9 @@ impl DaemonConfig {
                 .map_err(ConfigError::Validation)?;
             validate_env_var_name("notify.telegram.bot_token_env", &tg.bot_token_env)?;
         }
-        validate_multi_server_config(
+        crate::jobs::validate_multi_server_config_with_legacy(
             &self.server,
+            &self.databases,
             &self.connections,
             &self.jobs,
             &self.restore_tasks,

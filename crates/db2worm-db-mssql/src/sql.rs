@@ -358,6 +358,10 @@ pub fn build_mssql_restore_step_sql(
 
 /// Same as `build_mssql_restore_step_sql`, allowing callers to omit `CHECKSUM` when restoring
 /// a backup taken with `checksum = false` (`HasBackupChecksums = 0`, preventing SQL Server Msg 3187, #122).
+///
+/// NOTE: `logical_files` MUST only be passed for the initial `BackupKind::Full` step (index `0`,
+/// primary `.mdf`). Passing newly added `DIFF`/`LOG` files here resets the index counter to `0`
+/// and would collide with Step 0's `.mdf` — append those with global indices via `build_relocate_dest_path` (#70).
 #[allow(clippy::too_many_arguments)]
 pub fn build_mssql_restore_step_sql_with_checksum(
     target_db: &str,
