@@ -67,13 +67,13 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
 
     #[error("Invalid TOML configuration: {0}")]
-    TomlRead(#[from] toml::de::Error),
+    TomlRead(#[from] Box<toml::de::Error>),
 
     #[error("Invalid TOML configuration in '{}': {source}", path.display())]
     TomlReadFile {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
 
     #[error("Failed to serialize TOML configuration: {0}")]
@@ -334,7 +334,7 @@ impl DaemonConfig {
         let raw = std::fs::read_to_string(path)?;
         toml::from_str(&raw).map_err(|source| ConfigError::TomlReadFile {
             path: path.to_path_buf(),
-            source,
+            source: Box::new(source),
         })
     }
 
