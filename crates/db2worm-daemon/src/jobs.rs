@@ -1,11 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
-use db2worm_core::{BackupKind, DatabaseEngine, sanitize_identifier};
+use db2worm_catalog::{
+    CatalogStore, WORM_LOCK_WARN_FREE_QUOTA_PERCENT, WormLockedSpaceEstimate, WormScheduleInput,
+    count_diff_runs_per_day, estimate_worm_locked_space,
+};
+use db2worm_core::{BackupKind, DatabaseEngine, GIB, Locale, db_name_key, sanitize_identifier};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DatabaseTargetConfig, OperatingMode};
+use crate::benchmark::CompressionBenchmarkRecord;
+use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
 use crate::scheduler::ScheduledAction;
 
 const fn default_true() -> bool {
@@ -406,6 +411,10 @@ pub struct BackupJobConfig {
     pub selected_databases: Vec<String>,
     pub show_system_databases: bool,
     pub destination_label: String,
+    /// Optional estimated total raw database size in GiB used for pre-upload WORM locked-space
+    /// projections before any backup exists in the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_db_size_gb: Option<u64>,
     pub schedule: JobScheduleConfig,
     pub compression: CompressionOptions,
     pub scripts: CustomScriptsConfig,
@@ -424,6 +433,7 @@ impl Default for BackupJobConfig {
             selected_databases: Vec::new(),
             show_system_databases: false,
             destination_label: "primary-nas".to_string(),
+            estimated_db_size_gb: None,
             schedule: JobScheduleConfig::default(),
             compression: CompressionOptions::default(),
             scripts: CustomScriptsConfig::default(),
@@ -1247,6 +1257,536 @@ fn validate_job_schedule(job_name: &str, s: &JobScheduleConfig) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// Source used to derive the compressed archive size for a pre-upload WORM locked-space estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WormEstimateBasis {
+    CatalogHistory,
+    UserEstimatedDbSize,
+    BenchmarkProjection,
+    NoneAvailable,
+}
+
+/// Combined WORM locked-space projection plus provenance metadata for UI, `doctor`, and guards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigWormLockProjection {
+    pub estimate: WormLockedSpaceEstimate,
+    pub basis: WormEstimateBasis,
+    pub basis_source_gb: u64,
+    pub compression_ratio_pct: u8,
+}
+
+/// Conservative default compressed archive ratio (percent of raw DB size) used before any
+/// real backups or compression benchmarks have been recorded.
+#[must_use]
+pub const fn default_compression_ratio_pct(format: ArchiveFormat, level: u8) -> u8 {
+    match format {
+        ArchiveFormat::None => 100,
+        ArchiveFormat::SevenZip => {
+            if level == 0 {
+                100
+            } else {
+                50
+            }
+        }
+        ArchiveFormat::Zip => {
+            if level == 0 {
+                100
+            } else {
+                60
+            }
+        }
+    }
+}
+
+/// Looks up the latest measured compression ratio (percent of raw DB size, clamped to `5..=100`)
+/// matching `format` and `level` from recorded compression benchmarks, if available.
+#[must_use]
+pub fn benchmark_compression_ratio_pct(
+    format: ArchiveFormat,
+    level: u8,
+    benchmarks: &[CompressionBenchmarkRecord],
+) -> Option<u8> {
+    for rec in benchmarks {
+        if let Some(prof) = rec
+            .results
+            .iter()
+            .find(|r| r.format == format && r.level == level && r.compression_ratio_percent > 0.0)
+        {
+            let pct = prof.compression_ratio_percent.round().clamp(5.0, 100.0) as u8;
+            return Some(pct);
+        }
+    }
+    None
+}
+
+fn catalog_archive_sizes_for_filter(
+    catalog: &CatalogStore,
+    engine_filter: Option<DatabaseEngine>,
+    allowed_db_keys: Option<&HashSet<String>>,
+) -> (u64, u64, u64, u64) {
+    let rows = catalog.list_backups(None, 500).unwrap_or_default();
+    let mut latest_full: HashMap<(String, String), (u64, u64)> = HashMap::new();
+    let mut latest_diff: HashMap<(String, String), u64> = HashMap::new();
+    let mut log_sums: HashMap<(String, String), (u64, u64)> = HashMap::new();
+    for row in rows {
+        let m = &row.manifest;
+        if let Some(eng) = engine_filter
+            && m.engine != eng
+        {
+            continue;
+        }
+        let dkey = db_name_key(m.engine, &m.database_name);
+        if let Some(allowed) = allowed_db_keys
+            && !allowed.contains(&dkey)
+        {
+            continue;
+        }
+        let map_key = (format!("{:?}", m.engine), dkey);
+        match m.backup_kind {
+            BackupKind::Full => {
+                latest_full
+                    .entry(map_key)
+                    .or_insert((m.archive_size_bytes, m.original_size_bytes));
+            }
+            BackupKind::Diff => {
+                latest_diff.entry(map_key).or_insert(m.archive_size_bytes);
+            }
+            BackupKind::Log => {
+                let entry = log_sums.entry(map_key).or_insert((0, 0));
+                if entry.1 < 24 {
+                    entry.0 = entry.0.saturating_add(m.archive_size_bytes);
+                    entry.1 += 1;
+                }
+            }
+        }
+    }
+    let full_archive = latest_full
+        .values()
+        .fold(0u64, |acc, &(arch, _)| acc.saturating_add(arch));
+    let full_raw = latest_full
+        .values()
+        .fold(0u64, |acc, &(_, raw)| acc.saturating_add(raw));
+    let diff_archive = latest_diff
+        .values()
+        .fold(0u64, |acc, &arch| acc.saturating_add(arch));
+    let log_archive = log_sums.values().fold(0u64, |acc, &(sum, cnt)| {
+        acc.saturating_add(sum / cnt.max(1))
+    });
+    (full_archive, diff_archive, log_archive, full_raw)
+}
+
+/// Estimates WORM locked storage over `cfg.storage.worm_lock_days` for a single backup job.
+#[must_use]
+pub fn estimate_job_worm_locked_space(
+    cfg: &DaemonConfig,
+    job: &BackupJobConfig,
+    mode: OperatingMode,
+    catalog: Option<&CatalogStore>,
+    used_bytes: u64,
+    benchmarks: &[CompressionBenchmarkRecord],
+) -> ConfigWormLockProjection {
+    let quota_bytes = cfg.storage.quota_gb.saturating_mul(GIB);
+    let conn = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id));
+    let engine = conn.map(|c| c.engine).unwrap_or(DatabaseEngine::MsSql);
+    let is_mssql = engine == DatabaseEngine::MsSql;
+
+    let ratio_pct =
+        benchmark_compression_ratio_pct(job.compression.format, job.compression.level, benchmarks)
+            .unwrap_or_else(|| {
+                default_compression_ratio_pct(job.compression.format, job.compression.level)
+            });
+
+    let allowed_keys: Option<HashSet<String>> = if job.selection_mode
+        == DatabaseSelectionMode::Selected
+        && !job.selected_databases.is_empty()
+    {
+        Some(
+            job.selected_databases
+                .iter()
+                .map(|s| db_name_key(engine, s))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let (cat_full, cat_diff, cat_log, cat_raw) = catalog
+        .map(|c| catalog_archive_sizes_for_filter(c, Some(engine), allowed_keys.as_ref()))
+        .unwrap_or((0, 0, 0, 0));
+
+    let (full_archive_bytes, diff_archive_bytes, log_archive_bytes, basis, basis_source_gb) =
+        if cat_full > 0 {
+            let raw_gb = cat_raw.div_ceil(GIB).max(1);
+            (
+                cat_full,
+                cat_diff,
+                cat_log,
+                WormEstimateBasis::CatalogHistory,
+                raw_gb,
+            )
+        } else if let Some(est_gb) = job.estimated_db_size_gb.filter(|&gb| gb > 0) {
+            let full_bytes = est_gb
+                .saturating_mul(GIB)
+                .saturating_mul(u64::from(ratio_pct))
+                / 100;
+            (
+                full_bytes.max(1),
+                0,
+                0,
+                WormEstimateBasis::UserEstimatedDbSize,
+                est_gb,
+            )
+        } else if let Some(bench) = benchmarks.first().filter(|b| b.projected_db_gb > 0) {
+            let full_bytes = bench
+                .projected_db_gb
+                .saturating_mul(GIB)
+                .saturating_mul(u64::from(ratio_pct))
+                / 100;
+            (
+                full_bytes.max(1),
+                0,
+                0,
+                WormEstimateBasis::BenchmarkProjection,
+                bench.projected_db_gb,
+            )
+        } else {
+            (0, 0, 0, WormEstimateBasis::NoneAvailable, 0)
+        };
+
+    let prod = mode == OperatingMode::Production;
+    let diff_enabled = prod && is_mssql && job.schedule.diff_enabled;
+    let diffs_per_day = if diff_enabled {
+        count_diff_runs_per_day(
+            job.schedule.diff_start_hour_utc,
+            job.schedule.diff_end_hour_utc,
+            job.schedule.diff_interval_hours,
+        )
+    } else {
+        0
+    };
+    let log_enabled = prod && is_mssql && job.schedule.log_enabled;
+    let logs_per_day = if log_enabled && job.schedule.log_interval_minutes > 0 {
+        1440 / job.schedule.log_interval_minutes
+    } else {
+        0
+    };
+    let unique_weekdays: HashSet<u32> = job
+        .schedule
+        .run_weekdays
+        .iter()
+        .copied()
+        .filter(|&d| (1..=7).contains(&d))
+        .collect();
+    let unique_dom: HashSet<u32> = job
+        .schedule
+        .days_of_month
+        .iter()
+        .copied()
+        .filter(|&d| (1..=31).contains(&d))
+        .collect();
+
+    let estimate = estimate_worm_locked_space(&WormScheduleInput {
+        worm_lock_days: cfg.storage.worm_lock_days,
+        quota_bytes,
+        used_bytes,
+        full_archive_bytes,
+        full_interval_hours: job.schedule.full_interval_hours,
+        active_weekdays_per_week: unique_weekdays.len() as u32,
+        days_of_month_count: unique_dom.len() as u32,
+        diff_enabled,
+        diffs_per_day,
+        diff_archive_bytes,
+        log_enabled,
+        logs_per_day,
+        log_archive_bytes,
+    });
+
+    ConfigWormLockProjection {
+        estimate,
+        basis,
+        basis_source_gb,
+        compression_ratio_pct: ratio_pct,
+    }
+}
+
+/// Estimates combined WORM locked storage across all enabled jobs (or legacy `[[databases]]` +
+/// `[schedule]`) under `mode_override.unwrap_or(cfg.mode)`.
+#[must_use]
+pub fn estimate_daemon_worm_locked_space(
+    cfg: &DaemonConfig,
+    mode_override: Option<OperatingMode>,
+    catalog: Option<&CatalogStore>,
+    benchmarks: &[CompressionBenchmarkRecord],
+) -> ConfigWormLockProjection {
+    let mode = mode_override.unwrap_or(cfg.mode);
+    let quota_bytes = cfg.storage.quota_gb.saturating_mul(GIB);
+    let used_bytes = catalog
+        .and_then(|c| c.active_storage_totals().ok())
+        .map(|(_, bytes)| bytes)
+        .unwrap_or(0);
+    let free_quota_bytes = quota_bytes.saturating_sub(used_bytes);
+
+    let enabled_jobs: Vec<&BackupJobConfig> = cfg.jobs.iter().filter(|j| j.enabled).collect();
+    if !enabled_jobs.is_empty() {
+        let mut full_count = 0u64;
+        let mut diff_count = 0u64;
+        let mut log_count = 0u64;
+        let mut full_locked_bytes = 0u64;
+        let mut diff_locked_bytes = 0u64;
+        let mut log_locked_bytes = 0u64;
+        let mut basis = WormEstimateBasis::NoneAvailable;
+        let mut basis_source_gb = 0u64;
+        let mut ratio_pct = 50u8;
+
+        for job in enabled_jobs {
+            let proj =
+                estimate_job_worm_locked_space(cfg, job, mode, catalog, used_bytes, benchmarks);
+            full_count = full_count.saturating_add(proj.estimate.full_count);
+            diff_count = diff_count.saturating_add(proj.estimate.diff_count);
+            log_count = log_count.saturating_add(proj.estimate.log_count);
+            full_locked_bytes = full_locked_bytes.saturating_add(proj.estimate.full_locked_bytes);
+            diff_locked_bytes = diff_locked_bytes.saturating_add(proj.estimate.diff_locked_bytes);
+            log_locked_bytes = log_locked_bytes.saturating_add(proj.estimate.log_locked_bytes);
+            basis_source_gb = basis_source_gb.saturating_add(proj.basis_source_gb);
+            if proj.basis != WormEstimateBasis::NoneAvailable {
+                ratio_pct = proj.compression_ratio_pct;
+                if basis == WormEstimateBasis::NoneAvailable
+                    || proj.basis == WormEstimateBasis::CatalogHistory
+                {
+                    basis = proj.basis;
+                }
+            }
+        }
+
+        let estimated_locked_bytes = full_locked_bytes
+            .saturating_add(diff_locked_bytes)
+            .saturating_add(log_locked_bytes);
+        let pct_free = if estimated_locked_bytes == 0 {
+            0
+        } else {
+            u128::from(estimated_locked_bytes)
+                .saturating_mul(100)
+                .checked_div(u128::from(free_quota_bytes))
+                .map_or(u16::MAX, |p| {
+                    u16::try_from(p.min(u128::from(u16::MAX))).unwrap_or(u16::MAX)
+                })
+        };
+        let pct_total = if estimated_locked_bytes == 0 {
+            0
+        } else {
+            u128::from(estimated_locked_bytes)
+                .saturating_mul(100)
+                .checked_div(u128::from(quota_bytes))
+                .map_or(u16::MAX, |p| {
+                    u16::try_from(p.min(u128::from(u16::MAX))).unwrap_or(u16::MAX)
+                })
+        };
+        let exceeds_warn_threshold = estimated_locked_bytes > 0
+            && u128::from(estimated_locked_bytes).saturating_mul(100)
+                >= u128::from(free_quota_bytes)
+                    .saturating_mul(u128::from(WORM_LOCK_WARN_FREE_QUOTA_PERCENT));
+
+        return ConfigWormLockProjection {
+            estimate: WormLockedSpaceEstimate {
+                worm_lock_days: cfg.storage.worm_lock_days,
+                full_count,
+                diff_count,
+                log_count,
+                full_locked_bytes,
+                diff_locked_bytes,
+                log_locked_bytes,
+                estimated_locked_bytes,
+                quota_bytes,
+                used_bytes,
+                free_quota_bytes,
+                pct_of_free_quota: pct_free,
+                pct_of_total_quota: pct_total,
+                exceeds_warn_threshold,
+                exceeds_free_quota: estimated_locked_bytes > free_quota_bytes,
+                exceeds_total_quota: estimated_locked_bytes > quota_bytes,
+            },
+            basis,
+            basis_source_gb,
+            compression_ratio_pct: ratio_pct,
+        };
+    }
+
+    // Legacy `[[databases]]` + `[schedule]` path
+    let enabled_legacy: Vec<&DatabaseTargetConfig> =
+        cfg.databases.iter().filter(|d| d.enabled).collect();
+    if enabled_legacy.is_empty() {
+        return ConfigWormLockProjection {
+            estimate: estimate_worm_locked_space(&WormScheduleInput {
+                worm_lock_days: cfg.storage.worm_lock_days,
+                quota_bytes,
+                used_bytes,
+                full_archive_bytes: 0,
+                full_interval_hours: 24,
+                active_weekdays_per_week: 7,
+                days_of_month_count: 0,
+                diff_enabled: false,
+                diffs_per_day: 0,
+                diff_archive_bytes: 0,
+                log_enabled: false,
+                logs_per_day: 0,
+                log_archive_bytes: 0,
+            }),
+            basis: WormEstimateBasis::NoneAvailable,
+            basis_source_gb: 0,
+            compression_ratio_pct: 50,
+        };
+    }
+
+    let allowed: HashSet<String> = enabled_legacy
+        .iter()
+        .map(|d| db_name_key(d.engine, &d.name))
+        .collect();
+    let has_mssql = enabled_legacy
+        .iter()
+        .any(|d| d.engine == DatabaseEngine::MsSql);
+    let ratio_pct =
+        benchmark_compression_ratio_pct(ArchiveFormat::SevenZip, 3, benchmarks).unwrap_or(50);
+    let (cat_full, cat_diff, cat_log, cat_raw) = catalog
+        .map(|c| catalog_archive_sizes_for_filter(c, None, Some(&allowed)))
+        .unwrap_or((0, 0, 0, 0));
+    let (full_archive_bytes, diff_archive_bytes, log_archive_bytes, basis, basis_source_gb) =
+        if cat_full > 0 {
+            (
+                cat_full,
+                cat_diff,
+                cat_log,
+                WormEstimateBasis::CatalogHistory,
+                cat_raw.div_ceil(GIB).max(1),
+            )
+        } else if let Some(bench) = benchmarks.first().filter(|b| b.projected_db_gb > 0) {
+            let full_bytes = bench
+                .projected_db_gb
+                .saturating_mul(GIB)
+                .saturating_mul(u64::from(ratio_pct))
+                / 100;
+            (
+                full_bytes.max(1),
+                0,
+                0,
+                WormEstimateBasis::BenchmarkProjection,
+                bench.projected_db_gb,
+            )
+        } else {
+            (0, 0, 0, WormEstimateBasis::NoneAvailable, 0)
+        };
+
+    let prod = mode == OperatingMode::Production;
+    let diff_enabled = prod && has_mssql && cfg.schedule.diff_interval_hours > 0;
+    let diffs_per_day = if diff_enabled {
+        count_diff_runs_per_day(
+            cfg.schedule.diff_start_hour_utc,
+            cfg.schedule.diff_end_hour_utc,
+            cfg.schedule.diff_interval_hours,
+        )
+    } else {
+        0
+    };
+    let log_enabled = prod && has_mssql && cfg.schedule.log_interval_minutes > 0;
+    let logs_per_day = if log_enabled {
+        1440 / cfg.schedule.log_interval_minutes
+    } else {
+        0
+    };
+    let estimate = estimate_worm_locked_space(&WormScheduleInput {
+        worm_lock_days: cfg.storage.worm_lock_days,
+        quota_bytes,
+        used_bytes,
+        full_archive_bytes,
+        full_interval_hours: 24,
+        active_weekdays_per_week: 7,
+        days_of_month_count: 0,
+        diff_enabled,
+        diffs_per_day,
+        diff_archive_bytes,
+        log_enabled,
+        logs_per_day,
+        log_archive_bytes,
+    });
+    ConfigWormLockProjection {
+        estimate,
+        basis,
+        basis_source_gb,
+        compression_ratio_pct: ratio_pct,
+    }
+}
+
+/// Formats a concise EN/DE human-readable summary of a `ConfigWormLockProjection`.
+#[must_use]
+pub fn format_worm_locked_space_summary(proj: &ConfigWormLockProjection, locale: Locale) -> String {
+    let e = &proj.estimate;
+    if e.worm_lock_days == 0 {
+        return match locale {
+            Locale::De => "WORM-Sperre = 0 Tage (keine Sperrbindung)".to_string(),
+            Locale::En => "WORM lock = 0 days (no lock-period accumulation)".to_string(),
+        };
+    }
+    if e.estimated_locked_bytes == 0 {
+        let quota_gb = e.quota_bytes / GIB;
+        return match locale {
+            Locale::De => format!(
+                "Noch keine DB-Größe/Archivhistorie (Sperre {}d, NAS-Kontingent {} GiB) — DB-Größe im Job eintragen oder erst im 7-Tage-Testordner starten",
+                e.worm_lock_days, quota_gb
+            ),
+            Locale::En => format!(
+                "No DB size or archive history yet ({}d lock, {} GiB NAS quota) — enter estimated DB size in the job or start in a 7-day trial folder",
+                e.worm_lock_days, quota_gb
+            ),
+        };
+    }
+    let locked_gb = e.estimated_locked_bytes.div_ceil(GIB);
+    let free_gb = e.free_quota_bytes / GIB;
+    let quota_gb = e.quota_bytes / GIB;
+    let pct_str = if e.pct_of_free_quota == u16::MAX {
+        ">999%".to_string()
+    } else {
+        format!("{}%", e.pct_of_free_quota)
+    };
+    let basis_label = match (proj.basis, locale) {
+        (WormEstimateBasis::CatalogHistory, Locale::De) => "Archivhistorie",
+        (WormEstimateBasis::CatalogHistory, Locale::En) => "archive history",
+        (WormEstimateBasis::UserEstimatedDbSize, Locale::De) => "geschätzte DB-Größe",
+        (WormEstimateBasis::UserEstimatedDbSize, Locale::En) => "estimated DB size",
+        (WormEstimateBasis::BenchmarkProjection, Locale::De) => "Benchmark-Prognose",
+        (WormEstimateBasis::BenchmarkProjection, Locale::En) => "benchmark projection",
+        (WormEstimateBasis::NoneAvailable, _) => "-",
+    };
+    match locale {
+        Locale::De => format!(
+            "~{} GiB über {}d gesperrt ({} FULL, {} DIFF, {} LOG; Basis: {}) vs. {} GiB frei / {} GiB Kontingent ({})",
+            locked_gb,
+            e.worm_lock_days,
+            e.full_count,
+            e.diff_count,
+            e.log_count,
+            basis_label,
+            free_gb,
+            quota_gb,
+            pct_str
+        ),
+        Locale::En => format!(
+            "~{} GiB locked over {}d ({} FULL, {} DIFF, {} LOG; basis: {}) vs. {} GiB free / {} GiB quota ({})",
+            locked_gb,
+            e.worm_lock_days,
+            e.full_count,
+            e.diff_count,
+            e.log_count,
+            basis_label,
+            free_gb,
+            quota_gb,
+            pct_str
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2272,5 +2812,227 @@ mod tests {
         assert!(validate_job_schedule("weekly-sun", &weekly_sun).is_ok());
         assert!(validate_job_schedule("biweekly-tue", &biweekly_tue).is_ok());
         assert!(validate_job_schedule("monthly-first", &monthly_first).is_ok());
+
+        // Pre-upload WORM locked-space estimator (100 GiB DB, daily FULL, 30d lock, 1 TiB quota -> warns!)
+        let mut cfg = DaemonConfig::default();
+        cfg.storage.quota_gb = 1024;
+        cfg.storage.worm_lock_days = 30;
+        cfg.storage.retention_days = 35;
+        cfg.mode = OperatingMode::Test;
+        // Empty config -> NoneAvailable
+        let empty_proj = estimate_daemon_worm_locked_space(&cfg, None, None, &[]);
+        assert_eq!(empty_proj.basis, WormEstimateBasis::NoneAvailable);
+        assert!(!empty_proj.estimate.exceeds_warn_threshold);
+        assert!(format_worm_locked_space_summary(&empty_proj, Locale::En).contains("7-day"));
+        assert!(format_worm_locked_space_summary(&empty_proj, Locale::De).contains("7-Tage"));
+
+        cfg.connections.push(DbmsConnectionConfig {
+            id: "sql-prod".to_string(),
+            name: "Prod SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("db2worm_backup".to_string()),
+            password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.jobs.push(BackupJobConfig {
+            id: "erp-daily".to_string(),
+            name: "ERP Daily".to_string(),
+            enabled: true,
+            connection_id: "sql-prod".to_string(),
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: vec!["ERP".to_string()],
+            estimated_db_size_gb: Some(100),
+            ..Default::default()
+        });
+        let proj_test = estimate_daemon_worm_locked_space(&cfg, None, None, &[]);
+        assert_eq!(proj_test.basis, WormEstimateBasis::UserEstimatedDbSize);
+        assert_eq!(proj_test.estimate.full_count, 30);
+        assert_eq!(proj_test.estimate.diff_count, 0);
+        assert_eq!(proj_test.estimate.log_count, 0);
+        assert_eq!(proj_test.estimate.estimated_locked_bytes, 1500 * GIB);
+        assert!(proj_test.estimate.exceeds_warn_threshold);
+        assert!(proj_test.estimate.exceeds_total_quota);
+        assert!(format_worm_locked_space_summary(&proj_test, Locale::En).contains("1500 GiB"));
+        assert!(format_worm_locked_space_summary(&proj_test, Locale::De).contains("1500 GiB"));
+
+        // Production mode override includes DIFF + LOG on top of FULL
+        let proj_prod =
+            estimate_daemon_worm_locked_space(&cfg, Some(OperatingMode::Production), None, &[]);
+        assert!(proj_prod.estimate.diff_count > 0);
+        assert!(proj_prod.estimate.log_count > 0);
+        assert!(
+            proj_prod.estimate.estimated_locked_bytes > proj_test.estimate.estimated_locked_bytes
+        );
+
+        // Short 7-day trial lock drops below 50% threshold (350 GiB / 1024 GiB = 34%)
+        cfg.storage.worm_lock_days = 7;
+        let proj_trial = estimate_daemon_worm_locked_space(&cfg, None, None, &[]);
+        assert!(!proj_trial.estimate.exceeds_warn_threshold);
+        assert_eq!(proj_trial.estimate.pct_of_free_quota, 34);
+
+        // Zero WORM lock summary
+        cfg.storage.worm_lock_days = 0;
+        let proj_zero = estimate_daemon_worm_locked_space(&cfg, None, None, &[]);
+        assert!(format_worm_locked_space_summary(&proj_zero, Locale::En).contains("0 days"));
+        assert!(format_worm_locked_space_summary(&proj_zero, Locale::De).contains("0 Tage"));
+
+        // Catalog history takes precedence over user estimate, and legacy [[databases]] works too
+        cfg.storage.worm_lock_days = 30;
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = CatalogStore::open(&tmp.path().join("cat.db")).unwrap();
+        let now = Utc::now();
+        for (kind, sz) in [
+            (BackupKind::Full, 40 * GIB),
+            (BackupKind::Diff, 4 * GIB),
+            (BackupKind::Log, 8 * 1024 * 1024),
+        ] {
+            let id = db2worm_core::BackupId::new();
+            let base = db2worm_core::BackupManifest::build_base_name("ERP", kind, now, id);
+            let m = db2worm_core::BackupManifest {
+                schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+                backup_id: id,
+                engine: DatabaseEngine::MsSql,
+                database_name: "ERP".to_string(),
+                backup_kind: kind,
+                is_copy_only: false,
+                created_at_utc: now,
+                created_at_epoch: now.timestamp(),
+                archive_file_name: format!("{base}.7z"),
+                archive_size_bytes: sz,
+                archive_sha256: "a".repeat(64),
+                original_file_name: "ERP.bak".to_string(),
+                original_size_bytes: sz * 2,
+                encrypted: true,
+                header_encrypted: true,
+                compression_level: 3,
+                server_free_bytes: 200 * GIB,
+                worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+                mssql_lsn: None,
+                tool_version: "1.0.0-rc.14".to_string(),
+                source_id: None,
+                pg_globals_status: None,
+            };
+            cat.record_backup(&m, "DB2WORM/ERP/test.7z").unwrap();
+        }
+        let proj_cat = estimate_daemon_worm_locked_space(
+            &cfg,
+            Some(OperatingMode::Production),
+            Some(&cat),
+            &[],
+        );
+        assert_eq!(proj_cat.basis, WormEstimateBasis::CatalogHistory);
+        assert_eq!(proj_cat.estimate.full_locked_bytes, 30 * 40 * GIB);
+        assert!(
+            format_worm_locked_space_summary(&proj_cat, Locale::En).contains("archive history")
+        );
+        assert!(format_worm_locked_space_summary(&proj_cat, Locale::De).contains("Archivhistorie"));
+
+        // Legacy [[databases]] path with catalog & benchmark projection
+        let mut legacy_cfg = DaemonConfig::default();
+        legacy_cfg.storage.quota_gb = 1024;
+        legacy_cfg.storage.worm_lock_days = 30;
+        legacy_cfg.databases.push(DatabaseTargetConfig {
+            name: "ERP".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            username: Some("db2worm_backup".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        });
+        let proj_legacy_cat = estimate_daemon_worm_locked_space(
+            &legacy_cfg,
+            Some(OperatingMode::Production),
+            Some(&cat),
+            &[],
+        );
+        assert_eq!(proj_legacy_cat.basis, WormEstimateBasis::CatalogHistory);
+        assert!(proj_legacy_cat.estimate.exceeds_warn_threshold);
+
+        let bench = CompressionBenchmarkRecord {
+            id: db2worm_core::OperationId::new(),
+            created_at_utc: now,
+            server_name: "Srv".to_string(),
+            os: "linux/x86_64".to_string(),
+            cpu_count: 4,
+            job_id: None,
+            job_name: None,
+            seven_zip_version: "26.06".to_string(),
+            seven_zip_sha256_prefix: "a".repeat(16),
+            sample_source: crate::benchmark::BenchmarkSampleSource::SyntheticSqlPages,
+            sample_size_bytes: 32 * 1024 * 1024,
+            projected_db_gb: 80,
+            threads: 2,
+            priority: CompressionPriority::BelowNormal,
+            encrypted: true,
+            results: vec![crate::benchmark::BenchmarkProfileResult {
+                format: ArchiveFormat::SevenZip,
+                level: 3,
+                label: "7z-3".to_string(),
+                archive_size_bytes: 12 * 1024 * 1024,
+                compression_ratio_percent: 40.0,
+                space_savings_percent: 60.0,
+                duration_ms: 1000,
+                throughput_mib_per_sec: 32.0,
+                projected_archive_gb: 32.0,
+                projected_duration_minutes: 40.0,
+                exceeds_timeout_budget: false,
+            }],
+            recommendation: crate::benchmark::BenchmarkRecommendation {
+                format: ArchiveFormat::SevenZip,
+                level: 3,
+                reason_en: "Best balance".to_string(),
+                reason_de: "Beste Balance".to_string(),
+            },
+            chosen: None,
+        };
+        let proj_legacy_bench = estimate_daemon_worm_locked_space(
+            &legacy_cfg,
+            Some(OperatingMode::Test),
+            None,
+            std::slice::from_ref(&bench),
+        );
+        assert_eq!(
+            proj_legacy_bench.basis,
+            WormEstimateBasis::BenchmarkProjection
+        );
+        assert_eq!(proj_legacy_bench.compression_ratio_pct, 40);
+        assert!(
+            format_worm_locked_space_summary(&proj_legacy_bench, Locale::En)
+                .contains("benchmark projection")
+        );
+        assert!(
+            format_worm_locked_space_summary(&proj_legacy_bench, Locale::De)
+                .contains("Benchmark-Prognose")
+        );
+
+        // Default compression ratio helper covers all archive formats & levels
+        assert_eq!(default_compression_ratio_pct(ArchiveFormat::None, 0), 100);
+        assert_eq!(
+            default_compression_ratio_pct(ArchiveFormat::SevenZip, 0),
+            100
+        );
+        assert_eq!(
+            default_compression_ratio_pct(ArchiveFormat::SevenZip, 3),
+            50
+        );
+        assert_eq!(default_compression_ratio_pct(ArchiveFormat::Zip, 0), 100);
+        assert_eq!(default_compression_ratio_pct(ArchiveFormat::Zip, 3), 60);
     }
 }

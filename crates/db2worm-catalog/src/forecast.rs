@@ -5,6 +5,182 @@ use serde::{Deserialize, Serialize};
 /// Rolling observation window in days used to compute daily backup growth.
 pub const FORECAST_WINDOW_DAYS: i64 = 14;
 
+/// Warn and require explicit confirmation when a schedule locks at least this percentage of free NAS quota.
+pub const WORM_LOCK_WARN_FREE_QUOTA_PERCENT: u16 = 50;
+
+/// Input parameters for estimating how much WORM storage a schedule will lock before files expire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WormScheduleInput {
+    pub worm_lock_days: u32,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub full_archive_bytes: u64,
+    pub full_interval_hours: u32,
+    pub active_weekdays_per_week: u32,
+    pub days_of_month_count: u32,
+    pub diff_enabled: bool,
+    pub diffs_per_day: u32,
+    pub diff_archive_bytes: u64,
+    pub log_enabled: bool,
+    pub logs_per_day: u32,
+    pub log_archive_bytes: u64,
+}
+
+/// Estimated bytes locked simultaneously on WORM storage across `worm_lock_days`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WormLockedSpaceEstimate {
+    pub worm_lock_days: u32,
+    pub full_count: u64,
+    pub diff_count: u64,
+    pub log_count: u64,
+    pub full_locked_bytes: u64,
+    pub diff_locked_bytes: u64,
+    pub log_locked_bytes: u64,
+    pub estimated_locked_bytes: u64,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub free_quota_bytes: u64,
+    pub pct_of_free_quota: u16,
+    pub pct_of_total_quota: u16,
+    pub exceeds_warn_threshold: bool,
+    pub exceeds_free_quota: bool,
+    pub exceeds_total_quota: bool,
+}
+
+/// Counts DIFF backup executions per active day across `[start_hour, end_hour]` (inclusive),
+/// supporting overnight wrap-around windows such as `22..=4`.
+#[must_use]
+pub fn count_diff_runs_per_day(start_hour: u32, end_hour: u32, interval_hours: u32) -> u32 {
+    if interval_hours == 0 || start_hour > 23 || end_hour > 23 {
+        return 0;
+    }
+    let span = if end_hour >= start_hour {
+        end_hour - start_hour
+    } else {
+        (24 - start_hour) + end_hour
+    };
+    (span / interval_hours) + 1
+}
+
+fn pct_u16(part: u64, whole: u64) -> u16 {
+    let Some(pct) = u128::from(part)
+        .saturating_mul(100)
+        .checked_div(u128::from(whole))
+    else {
+        return u16::MAX;
+    };
+    u16::try_from(pct.min(u128::from(u16::MAX))).unwrap_or(u16::MAX)
+}
+
+/// Estimates how many bytes a schedule will lock undeletably on WORM storage over `worm_lock_days`
+/// before the first archive unlocks. Used before saving jobs, switching modes, on the dashboard,
+/// and in `doctor` so operators never accidentally fill a WORM share during initial onboarding.
+#[must_use]
+pub fn estimate_worm_locked_space(input: &WormScheduleInput) -> WormLockedSpaceEstimate {
+    let free_quota_bytes = input.quota_bytes.saturating_sub(input.used_bytes);
+    if input.worm_lock_days == 0 || input.full_archive_bytes == 0 {
+        return WormLockedSpaceEstimate {
+            worm_lock_days: input.worm_lock_days,
+            full_count: 0,
+            diff_count: 0,
+            log_count: 0,
+            full_locked_bytes: 0,
+            diff_locked_bytes: 0,
+            log_locked_bytes: 0,
+            estimated_locked_bytes: 0,
+            quota_bytes: input.quota_bytes,
+            used_bytes: input.used_bytes,
+            free_quota_bytes,
+            pct_of_free_quota: 0,
+            pct_of_total_quota: 0,
+            exceeds_warn_threshold: false,
+            exceeds_free_quota: false,
+            exceeds_total_quota: false,
+        };
+    }
+
+    let lock_days = u64::from(input.worm_lock_days);
+    let active_days = if input.days_of_month_count >= 1 && input.days_of_month_count <= 29 {
+        lock_days
+            .saturating_mul(u64::from(input.days_of_month_count))
+            .div_ceil(30)
+    } else if input.active_weekdays_per_week >= 1 && input.active_weekdays_per_week <= 6 {
+        lock_days
+            .saturating_mul(u64::from(input.active_weekdays_per_week))
+            .div_ceil(7)
+    } else {
+        lock_days
+    };
+
+    let interval_h = if input.full_interval_hours == 0 {
+        24u64
+    } else {
+        u64::from(input.full_interval_hours)
+    };
+    let full_count = if interval_h <= 24 {
+        active_days.saturating_mul(24u64.div_ceil(interval_h))
+    } else {
+        lock_days.saturating_mul(24).div_ceil(interval_h)
+    };
+    let full_locked_bytes = full_count.saturating_mul(input.full_archive_bytes);
+
+    let (diff_count, diff_locked_bytes) = if input.diff_enabled && input.diffs_per_day > 0 {
+        let count = active_days.saturating_mul(u64::from(input.diffs_per_day));
+        let per_diff = if input.diff_archive_bytes > 0 {
+            input.diff_archive_bytes
+        } else {
+            input.full_archive_bytes / 10
+        };
+        (count, count.saturating_mul(per_diff))
+    } else {
+        (0, 0)
+    };
+
+    let (log_count, log_locked_bytes) = if input.log_enabled && input.logs_per_day > 0 {
+        let count = active_days.saturating_mul(u64::from(input.logs_per_day));
+        let per_log = if input.log_archive_bytes > 0 {
+            input.log_archive_bytes
+        } else {
+            (input.full_archive_bytes / 20)
+                .div_ceil(u64::from(input.logs_per_day))
+                .max(1024 * 1024)
+        };
+        (count, count.saturating_mul(per_log))
+    } else {
+        (0, 0)
+    };
+
+    let estimated_locked_bytes = full_locked_bytes
+        .saturating_add(diff_locked_bytes)
+        .saturating_add(log_locked_bytes);
+    let pct_of_free_quota = pct_u16(estimated_locked_bytes, free_quota_bytes);
+    let pct_of_total_quota = pct_u16(estimated_locked_bytes, input.quota_bytes);
+    let exceeds_warn_threshold = u128::from(estimated_locked_bytes).saturating_mul(100)
+        >= u128::from(free_quota_bytes)
+            .saturating_mul(u128::from(WORM_LOCK_WARN_FREE_QUOTA_PERCENT));
+    let exceeds_free_quota = estimated_locked_bytes > free_quota_bytes;
+    let exceeds_total_quota = estimated_locked_bytes > input.quota_bytes;
+
+    WormLockedSpaceEstimate {
+        worm_lock_days: input.worm_lock_days,
+        full_count,
+        diff_count,
+        log_count,
+        full_locked_bytes,
+        diff_locked_bytes,
+        log_locked_bytes,
+        estimated_locked_bytes,
+        quota_bytes: input.quota_bytes,
+        used_bytes: input.used_bytes,
+        free_quota_bytes,
+        pct_of_free_quota,
+        pct_of_total_quota,
+        exceeds_warn_threshold,
+        exceeds_free_quota,
+        exceeds_total_quota,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageForecast {
     pub used_bytes: u64,

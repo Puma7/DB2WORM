@@ -6323,4 +6323,195 @@ mod tests {
         ));
         assert!(derive_cli_next_step(missing_err.as_ref(), Locale::En).contains("init-config"));
     }
+
+    #[tokio::test]
+    async fn worm_locked_space_estimator_warns_before_first_upload_across_ui_and_doctor() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&worm_dir).unwrap();
+
+        let mut cfg = DaemonConfig::for_config_path(&cfg_path, Some(dir.path().join("data")));
+        cfg.network_profile = db2worm_core::NetworkProfile::OfflineLan;
+        cfg.storage.local_path = Some(worm_dir);
+        cfg.storage.subdir = "DB2WORM".to_string();
+        cfg.storage.quota_gb = 1024; // 1 TiB
+        cfg.storage.worm_lock_days = 30;
+        cfg.storage.retention_days = 35;
+        cfg.encrypt_archives = false;
+        cfg.recovery_key_confirmed = true;
+        cfg.connections.push(db2worm_daemon::DbmsConnectionConfig {
+            id: "sql-2019".to_string(),
+            name: "SQL Server 2019".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("db2worm_backup".to_string()),
+            password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&cfg.data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new(cfg.clone(), catalog, cfg_path.clone()));
+        let csrf = state.csrf_token.clone();
+        let state_ref = Arc::clone(&state);
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1) 100 GiB DB, daily FULL, 30-day WORM lock, 1 TiB quota -> blocked without confirmation!
+        let rejected_html = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header("x-db2worm-csrf", &csrf)
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "ERP Daily 100G"),
+                ("connection_id", "sql-2019"),
+                ("enabled", "true"),
+                ("selection_mode", "selected"),
+                ("selected_databases_csv", "ERP"),
+                ("estimated_db_size_gb", "100"),
+                ("full_interval_hours", "24"),
+                ("full_hour_utc", "1"),
+                ("full_minute_utc", "5"),
+                ("archive_format", "seven_zip"),
+                ("compression_level", "3"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            rejected_html.contains("WORM locked-space confirmation required"),
+            "expected WORM confirmation warning before first run: {rejected_html}"
+        );
+        assert!(rejected_html.contains("1500 GiB"));
+        assert!(state_ref.config_snapshot().jobs.is_empty());
+
+        // 2) Same job WITH explicit confirmation succeeds and persists estimated_db_size_gb.
+        let ok_html = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header("x-db2worm-csrf", &csrf)
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "ERP Daily 100G"),
+                ("connection_id", "sql-2019"),
+                ("enabled", "true"),
+                ("selection_mode", "selected"),
+                ("selected_databases_csv", "ERP"),
+                ("estimated_db_size_gb", "100"),
+                ("full_interval_hours", "24"),
+                ("full_hour_utc", "1"),
+                ("full_minute_utc", "5"),
+                ("archive_format", "seven_zip"),
+                ("compression_level", "3"),
+                ("confirm_worm_locked_space", "true"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(ok_html.contains("Saved backup job"));
+        assert_eq!(state_ref.config_snapshot().jobs.len(), 1);
+        assert_eq!(
+            state_ref.config_snapshot().jobs[0].estimated_db_size_gb,
+            Some(100)
+        );
+
+        // 3) Dashboard, Settings, and Setup Wizard all surface the estimate & 7-day trial tip.
+        let dash_html = client
+            .get(format!("{base}/?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(dash_html.contains("dashboard-worm-lock-estimate"));
+        assert!(dash_html.contains("1500 GiB"));
+
+        let settings_html = client
+            .get(format!("{base}/settings?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(settings_html.contains("settings-worm-lock-estimate"));
+        assert!(settings_html.contains("cutover-worm-lock-estimate"));
+        assert!(settings_html.contains("7 days"));
+
+        let setup_html = client
+            .get(format!("{base}/setup?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(setup_html.contains("w1-trial-folder-tip"));
+        assert!(setup_html.contains("7-day trial folder"));
+
+        // 4) Switching Test -> Production via Cutover Option A blocks without WORM confirmation.
+        let cutover_blocked = client
+            .post(format!("{base}/actions/cutover"))
+            .header("x-db2worm-csrf", &csrf)
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("direct_fresh_server", "true"),
+                ("fresh_server_confirmed", "true"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(cutover_blocked.contains("WORM locked-space confirmation required"));
+        assert_eq!(state_ref.config_snapshot().mode, OperatingMode::Test);
+
+        // 5) With WORM confirmation, Cutover Option A succeeds.
+        let _cutover_ok = client
+            .post(format!("{base}/actions/cutover"))
+            .header("x-db2worm-csrf", &csrf)
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("direct_fresh_server", "true"),
+                ("fresh_server_confirmed", "true"),
+                ("confirm_worm_locked_space", "true"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(state_ref.config_snapshot().mode, OperatingMode::Production);
+
+        // 6) `doctor` reports `worm_locked_space` as Warn with 7-day trial folder advice.
+        let report = db2worm_daemon::run_doctor(&state_ref.config_snapshot(), Locale::En).await;
+        let worm_chk = report
+            .checks
+            .iter()
+            .find(|c| c.name == "worm_locked_space")
+            .expect("doctor must emit worm_locked_space check");
+        assert_eq!(worm_chk.status, db2worm_daemon::CheckStatus::Warn);
+        assert!(worm_chk.detail.contains("7-day trial folder"));
+
+        server.abort();
+    }
 }

@@ -168,6 +168,18 @@
     </div>
     <div class="kpi-value">{{ storage_usage_pct }}%</div>
     <div class="kpi-sub">{{ days_remaining }}</div>
+    {% if !worm_lock_summary.is_empty() %}
+    <div class="kpi-sub" id="dashboard-worm-lock-estimate" style="margin-top:6px;">
+      {% if worm_lock_over_quota %}
+        <span class="badge badge-err">{% if is_de %}WORM &gt; Kontingent{% else %}WORM &gt; Quota{% endif %}</span>
+      {% else if worm_lock_warn %}
+        <span class="badge badge-warn">{% if is_de %}WORM &ge; 50 %{% else %}WORM &ge; 50%{% endif %}</span>
+      {% else %}
+        <span class="badge badge-info">WORM</span>
+      {% endif %}
+      <span class="small">{{ worm_lock_summary }}</span>
+    </div>
+    {% endif %}
   </div>
   <div class="kpi-card">
     <div class="kpi-label">
