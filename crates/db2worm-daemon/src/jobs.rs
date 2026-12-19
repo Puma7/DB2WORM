@@ -1398,7 +1398,7 @@ fn aggregate_per_db_catalog_sizes(
     latest_full: &HashMap<TimelineKey, (u64, u64)>,
     latest_diff: &HashMap<TimelineKey, u64>,
     log_sums: &HashMap<TimelineKey, (u64, u64)>,
-    logs_per_day: u16,
+    logs_per_day: u32,
 ) -> CatalogSizeSummary {
     let covered_full_dbs = latest_full.len();
     let full_archive = latest_full
@@ -1454,7 +1454,7 @@ fn catalog_archive_sizes_for_connection(
     target_format: ArchiveFormat,
     target_level: u8,
     target_ratio_pct: u8,
-    logs_per_day: u16,
+    logs_per_day: u32,
 ) -> CatalogSizeSummary {
     let mut latest_full: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
     let mut latest_diff: HashMap<TimelineKey, u64> = HashMap::new();
@@ -1516,7 +1516,7 @@ fn catalog_archive_sizes_for_connection(
 fn catalog_archive_sizes_for_legacy_targets(
     rows: &[db2worm_catalog::CatalogBackupRow],
     targets: &[&DatabaseTargetConfig],
-    logs_per_day: u16,
+    logs_per_day: u32,
 ) -> CatalogSizeSummary {
     let allowed_sources: HashSet<(String, String)> = targets
         .iter()
@@ -1572,6 +1572,202 @@ fn catalog_archive_sizes_for_legacy_targets(
         }
     }
     aggregate_per_db_catalog_sizes(&latest_full, &latest_diff, &log_sums, logs_per_day)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn peak_job_runs_in_window_slice(
+    sched: &JobScheduleConfig,
+    mode: OperatingMode,
+    start_date: chrono::NaiveDate,
+    window_days: usize,
+    scan_days: usize,
+    diff_enabled: bool,
+    diffs_per_day: u32,
+    log_enabled: bool,
+    logs_per_day: u32,
+    full_bytes: u64,
+    diff_bytes: u64,
+    log_bytes: u64,
+) -> (u64, u64, u64) {
+    if window_days == 0 || scan_days < window_days {
+        return (0, 0, 0);
+    }
+    let full_action = match mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    let full_hour = sched.full_hour_utc.min(23);
+    let full_min = sched.full_minute_utc.min(59);
+    let fulls_per_matching_day = if sched.full_interval_hours <= 24 {
+        24u64.div_ceil(u64::from(sched.full_interval_hours.max(1)))
+    } else {
+        1
+    };
+    let diff_hour = sched.diff_start_hour_utc.min(23);
+    let diff_min = sched.diff_minute_utc.min(59);
+    let first_log_min = if sched.log_interval_minutes > 0 {
+        sched.log_offset_minute % sched.log_interval_minutes
+    } else {
+        1440
+    };
+
+    let mut daily: Vec<(u64, u64, u64)> = Vec::with_capacity(scan_days);
+    let mut cur_f = 0u64;
+    let mut cur_d = 0u64;
+    let mut cur_l = 0u64;
+    let mut best = (0u64, 0u64, 0u64);
+    let mut best_score: u128 = 0;
+
+    for idx in 0..scan_days {
+        let Some(date) = start_date.checked_add_days(chrono::Days::new(idx as u64)) else {
+            break;
+        };
+        let f = date
+            .and_hms_opt(full_hour, full_min, 0)
+            .map(|ndt| ndt.and_utc())
+            .filter(|&dt| job_action_matches_at(sched, mode, full_action, dt))
+            .map_or(0, |_| fulls_per_matching_day);
+        let d = if diff_enabled && diffs_per_day > 0 {
+            date.and_hms_opt(diff_hour, diff_min, 0)
+                .map(|ndt| ndt.and_utc())
+                .filter(|&dt| {
+                    job_action_matches_at(
+                        sched,
+                        OperatingMode::Production,
+                        ScheduledAction::Diff,
+                        dt,
+                    )
+                })
+                .map_or(0, |_| u64::from(diffs_per_day))
+        } else {
+            0
+        };
+        let l = if log_enabled && logs_per_day > 0 && first_log_min < 1440 {
+            date.and_hms_opt(first_log_min / 60, first_log_min % 60, 0)
+                .map(|ndt| ndt.and_utc())
+                .filter(|&dt| {
+                    job_action_matches_at(
+                        sched,
+                        OperatingMode::Production,
+                        ScheduledAction::Log,
+                        dt,
+                    )
+                })
+                .map_or(0, |_| u64::from(logs_per_day))
+        } else {
+            0
+        };
+        daily.push((f, d, l));
+        cur_f = cur_f.saturating_add(f);
+        cur_d = cur_d.saturating_add(d);
+        cur_l = cur_l.saturating_add(l);
+        if idx >= window_days {
+            let (of, od, ol) = daily[idx - window_days];
+            cur_f = cur_f.saturating_sub(of);
+            cur_d = cur_d.saturating_sub(od);
+            cur_l = cur_l.saturating_sub(ol);
+        }
+        if idx + 1 >= window_days {
+            let score = u128::from(cur_f)
+                .saturating_mul(u128::from(full_bytes))
+                .saturating_add(u128::from(cur_d).saturating_mul(u128::from(diff_bytes)))
+                .saturating_add(u128::from(cur_l).saturating_mul(u128::from(log_bytes)));
+            if score > best_score
+                || (score == best_score
+                    && cur_f.saturating_add(cur_d).saturating_add(cur_l)
+                        > best.0.saturating_add(best.1).saturating_add(best.2))
+            {
+                best_score = score;
+                best = (cur_f, cur_d, cur_l);
+            }
+        }
+    }
+    best
+}
+
+/// Computes the peak simultaneous `(full_count, diff_count, log_count)` locked within any
+/// `worm_lock_days` sliding window by directly evaluating `job_action_matches_at` (Single Source
+/// of Truth — handles calendar clusters, multi-day rounding, weekday/DOM intersections, and anchors).
+#[allow(clippy::too_many_arguments)]
+fn peak_job_runs_in_worm_window(
+    sched: &JobScheduleConfig,
+    mode: OperatingMode,
+    worm_lock_days: u32,
+    diff_enabled: bool,
+    diffs_per_day: u32,
+    log_enabled: bool,
+    logs_per_day: u32,
+    full_bytes: u64,
+    diff_bytes: u64,
+    log_bytes: u64,
+) -> (u64, u64, u64) {
+    if worm_lock_days == 0 || full_bytes == 0 {
+        return (0, 0, 0);
+    }
+    let today = Utc::now().date_naive();
+    let start_date = sched
+        .first_full_start_utc
+        .map(|dt| dt.date_naive().max(today))
+        .unwrap_or(today);
+    const EXACT_SCAN_MAX_LOCK_DAYS: u32 = 3660;
+    const CALENDAR_CYCLE_DAYS: usize = 366;
+    if worm_lock_days <= EXACT_SCAN_MAX_LOCK_DAYS {
+        let w = worm_lock_days as usize;
+        peak_job_runs_in_window_slice(
+            sched,
+            mode,
+            start_date,
+            w,
+            w + CALENDAR_CYCLE_DAYS,
+            diff_enabled,
+            diffs_per_day,
+            log_enabled,
+            logs_per_day,
+            full_bytes,
+            diff_bytes,
+            log_bytes,
+        )
+    } else {
+        let cycles = u64::from(worm_lock_days / (CALENDAR_CYCLE_DAYS as u32));
+        let rem = (worm_lock_days % (CALENDAR_CYCLE_DAYS as u32)) as usize;
+        let (fy, dy, ly) = peak_job_runs_in_window_slice(
+            sched,
+            mode,
+            start_date,
+            CALENDAR_CYCLE_DAYS,
+            CALENDAR_CYCLE_DAYS * 2,
+            diff_enabled,
+            diffs_per_day,
+            log_enabled,
+            logs_per_day,
+            full_bytes,
+            diff_bytes,
+            log_bytes,
+        );
+        let (fr, dr, lr) = if rem > 0 {
+            peak_job_runs_in_window_slice(
+                sched,
+                mode,
+                start_date,
+                rem,
+                rem + CALENDAR_CYCLE_DAYS,
+                diff_enabled,
+                diffs_per_day,
+                log_enabled,
+                logs_per_day,
+                full_bytes,
+                diff_bytes,
+                log_bytes,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        (
+            fy.saturating_mul(cycles).saturating_add(fr),
+            dy.saturating_mul(cycles).saturating_add(dr),
+            ly.saturating_mul(cycles).saturating_add(lr),
+        )
+    }
 }
 
 fn estimate_job_worm_locked_space_with_rows(
@@ -1745,33 +1941,38 @@ fn estimate_job_worm_locked_space_with_rows(
     } else {
         base_log_bytes
     };
-    let unique_weekdays: HashSet<u32> = job
-        .schedule
-        .run_weekdays
-        .iter()
-        .copied()
-        .filter(|&d| (1..=7).contains(&d))
-        .collect();
-    let unique_dom: HashSet<u32> = job
-        .schedule
-        .days_of_month
-        .iter()
-        .copied()
-        .filter(|&d| (1..=31).contains(&d))
-        .collect();
+    let effective_diff_bytes = if diff_archive_bytes > 0 {
+        diff_archive_bytes
+    } else {
+        fallback_diff_archive_bytes(full_archive_bytes)
+    };
+    let effective_log_bytes = if log_archive_bytes > 0 {
+        log_archive_bytes
+    } else {
+        fallback_log_archive_bytes(full_archive_bytes, logs_per_day)
+    };
+    let (full_count, diff_count, log_count) = peak_job_runs_in_worm_window(
+        &job.schedule,
+        mode,
+        cfg.storage.worm_lock_days,
+        diff_enabled,
+        diffs_per_day,
+        log_enabled,
+        logs_per_day,
+        full_archive_bytes,
+        effective_diff_bytes,
+        effective_log_bytes,
+    );
 
     let estimate = estimate_worm_locked_space(&WormScheduleInput {
         worm_lock_days: cfg.storage.worm_lock_days,
         quota_bytes,
         used_bytes,
+        full_count,
         full_archive_bytes,
-        full_interval_hours: job.schedule.full_interval_hours,
-        active_weekdays_per_week: unique_weekdays.len() as u32,
-        days_of_month_count: unique_dom.len() as u32,
-        diff_enabled,
-        diffs_per_day,
+        diff_count,
         diff_archive_bytes,
-        log_enabled,
+        log_count,
         logs_per_day,
         log_archive_bytes,
     });
@@ -1915,18 +2116,24 @@ pub fn estimate_daemon_worm_locked_space(
                 continue;
             }
             any_legacy_catalog = true;
+            let lock_days = u64::from(cfg.storage.worm_lock_days);
             let estimate = estimate_worm_locked_space(&WormScheduleInput {
                 worm_lock_days: cfg.storage.worm_lock_days,
                 quota_bytes,
                 used_bytes,
+                full_count: lock_days,
                 full_archive_bytes: legacy_cat.full_archive,
-                full_interval_hours: 24,
-                active_weekdays_per_week: 7,
-                days_of_month_count: 0,
-                diff_enabled,
-                diffs_per_day,
+                diff_count: if diff_enabled {
+                    lock_days.saturating_mul(u64::from(diffs_per_day))
+                } else {
+                    0
+                },
                 diff_archive_bytes: legacy_cat.diff_archive,
-                log_enabled,
+                log_count: if log_enabled {
+                    lock_days.saturating_mul(u64::from(logs_per_day))
+                } else {
+                    0
+                },
                 logs_per_day,
                 log_archive_bytes: legacy_cat.log_archive,
             });
@@ -1967,18 +2174,24 @@ pub fn estimate_daemon_worm_locked_space(
             } else {
                 0
             };
+            let lock_days = u64::from(cfg.storage.worm_lock_days);
             let estimate = estimate_worm_locked_space(&WormScheduleInput {
                 worm_lock_days: cfg.storage.worm_lock_days,
                 quota_bytes,
                 used_bytes,
+                full_count: lock_days,
                 full_archive_bytes: full_bytes,
-                full_interval_hours: 24,
-                active_weekdays_per_week: 7,
-                days_of_month_count: 0,
-                diff_enabled,
-                diffs_per_day,
+                diff_count: if diff_enabled {
+                    lock_days.saturating_mul(u64::from(diffs_per_day))
+                } else {
+                    0
+                },
                 diff_archive_bytes: 0,
-                log_enabled,
+                log_count: if log_enabled {
+                    lock_days.saturating_mul(u64::from(logs_per_day))
+                } else {
+                    0
+                },
                 logs_per_day,
                 log_archive_bytes: 0,
             });
@@ -3755,6 +3968,102 @@ mod tests {
             proj_uncovered.estimate.log_locked_bytes,
             4320 * expected_uncov_log
         );
+
+        // Exact scheduler-driven calendar window tests (Single Source of Truth via job_action_matches_at):
+        // 1) 48h interval restricted to Mondays over 30-day lock fires every other Monday -> 3 FULLs (NOT 15!).
+        let mut sched_cfg = cfg.clone();
+        sched_cfg.storage.quota_gb = 1000;
+        sched_cfg.storage.worm_lock_days = 30;
+        sched_cfg.jobs[0].estimated_db_size_gb = Some(80); // 40 GiB compressed
+        sched_cfg.jobs[0].schedule.full_interval_hours = 48;
+        sched_cfg.jobs[0].schedule.run_weekdays = vec![1]; // Mondays only
+        sched_cfg.jobs[0].schedule.days_of_month.clear();
+        sched_cfg.jobs[0].schedule.diff_enabled = false;
+        sched_cfg.jobs[0].schedule.log_enabled = false;
+        let proj_48h_mon = estimate_job_worm_locked_space(
+            &sched_cfg,
+            &sched_cfg.jobs[0],
+            OperatingMode::Test,
+            None,
+            0,
+            &[],
+        );
+        assert_eq!(proj_48h_mon.estimate.full_count, 3);
+        assert_eq!(proj_48h_mon.estimate.full_locked_bytes, 120 * GIB);
+        assert!(!proj_48h_mon.estimate.exceeds_warn_threshold);
+
+        // 2) Clustered days_of_month [1..=7] with 7-day lock locks all 7 FULLs simultaneously (NOT prorated 2!).
+        sched_cfg.storage.worm_lock_days = 7;
+        sched_cfg.jobs[0].estimated_db_size_gb = Some(200); // 100 GiB compressed
+        sched_cfg.jobs[0].schedule.full_interval_hours = 24;
+        sched_cfg.jobs[0].schedule.run_weekdays = vec![1, 2, 3, 4, 5, 6, 7];
+        sched_cfg.jobs[0].schedule.days_of_month = vec![1, 2, 3, 4, 5, 6, 7];
+        let proj_clustered = estimate_job_worm_locked_space(
+            &sched_cfg,
+            &sched_cfg.jobs[0],
+            OperatingMode::Test,
+            None,
+            0,
+            &[],
+        );
+        assert_eq!(proj_clustered.estimate.full_count, 7);
+        assert_eq!(proj_clustered.estimate.full_locked_bytes, 700 * GIB);
+        assert!(proj_clustered.estimate.exceeds_warn_threshold);
+
+        // 3) 25h non-multiple-of-24 interval rounds up to 2 whole days -> 15 FULLs in 30d.
+        sched_cfg.storage.worm_lock_days = 30;
+        sched_cfg.jobs[0].estimated_db_size_gb = Some(40); // 20 GiB compressed
+        sched_cfg.jobs[0].schedule.full_interval_hours = 25;
+        sched_cfg.jobs[0].schedule.days_of_month.clear();
+        let proj_25h = estimate_job_worm_locked_space(
+            &sched_cfg,
+            &sched_cfg.jobs[0],
+            OperatingMode::Test,
+            None,
+            0,
+            &[],
+        );
+        assert_eq!(proj_25h.estimate.full_count, 15);
+        assert_eq!(proj_25h.estimate.full_locked_bytes, 300 * GIB);
+        assert!(!proj_25h.estimate.exceeds_warn_threshold);
+
+        // 4) Weekly 168h with Mon-Fri fires on every selected weekday -> 22 FULLs in 30d;
+        //    Weekly 168h with all 7 weekdays is interval-anchored -> 5 FULLs in 30d.
+        sched_cfg.jobs[0].schedule.full_interval_hours = 168;
+        sched_cfg.jobs[0].schedule.run_weekdays = vec![1, 2, 3, 4, 5];
+        let proj_168_mf = estimate_job_worm_locked_space(
+            &sched_cfg,
+            &sched_cfg.jobs[0],
+            OperatingMode::Test,
+            None,
+            0,
+            &[],
+        );
+        assert_eq!(proj_168_mf.estimate.full_count, 22);
+
+        sched_cfg.jobs[0].schedule.run_weekdays = vec![1, 2, 3, 4, 5, 6, 7];
+        let proj_168_all = estimate_job_worm_locked_space(
+            &sched_cfg,
+            &sched_cfg.jobs[0],
+            OperatingMode::Test,
+            None,
+            0,
+            &[],
+        );
+        assert_eq!(proj_168_all.estimate.full_count, 5);
+
+        // 5) Multi-year lock (>3660 days) stays fast via cycle scaling.
+        sched_cfg.storage.worm_lock_days = 4000;
+        sched_cfg.jobs[0].schedule.full_interval_hours = 24;
+        let proj_long = estimate_job_worm_locked_space(
+            &sched_cfg,
+            &sched_cfg.jobs[0],
+            OperatingMode::Test,
+            None,
+            0,
+            &[],
+        );
+        assert_eq!(proj_long.estimate.full_count, 4000);
 
         // Default compression ratio helper covers all archive formats & levels
         assert_eq!(default_compression_ratio_pct(ArchiveFormat::None, 0), 100);

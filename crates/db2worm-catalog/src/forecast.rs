@@ -14,14 +14,11 @@ pub struct WormScheduleInput {
     pub worm_lock_days: u32,
     pub quota_bytes: u64,
     pub used_bytes: u64,
+    pub full_count: u64,
     pub full_archive_bytes: u64,
-    pub full_interval_hours: u32,
-    pub active_weekdays_per_week: u32,
-    pub days_of_month_count: u32,
-    pub diff_enabled: bool,
-    pub diffs_per_day: u32,
+    pub diff_count: u64,
     pub diff_archive_bytes: u64,
-    pub log_enabled: bool,
+    pub log_count: u64,
     pub logs_per_day: u32,
     pub log_archive_bytes: u64,
 }
@@ -95,7 +92,7 @@ pub fn fallback_diff_archive_bytes(full_archive_bytes: u64) -> u64 {
 /// Default per-run LOG archive size fallback when no LOG history exists yet
 /// (`5%` of FULL spread across daily LOG runs, with a `1 MiB` per-run floor).
 #[must_use]
-pub fn fallback_log_archive_bytes(full_archive_bytes: u64, logs_per_day: u16) -> u64 {
+pub fn fallback_log_archive_bytes(full_archive_bytes: u64, logs_per_day: u32) -> u64 {
     if logs_per_day == 0 {
         0
     } else {
@@ -132,66 +129,21 @@ pub fn estimate_worm_locked_space(input: &WormScheduleInput) -> WormLockedSpaceE
         };
     }
 
-    let lock_days = u64::from(input.worm_lock_days);
-    let has_dom = input.days_of_month_count >= 1 && input.days_of_month_count <= 29;
-    let strict_weekday_subset =
-        input.active_weekdays_per_week >= 1 && input.active_weekdays_per_week <= 6;
-    let active_days = if has_dom {
-        lock_days
-            .saturating_mul(u64::from(input.days_of_month_count))
-            .div_ceil(30)
-    } else if strict_weekday_subset {
-        lock_days
-            .saturating_mul(u64::from(input.active_weekdays_per_week))
-            .div_ceil(7)
-    } else {
-        lock_days
-    };
+    let full_locked_bytes = input.full_count.saturating_mul(input.full_archive_bytes);
 
-    let interval_h = if input.full_interval_hours == 0 {
-        24u64
+    let per_diff = if input.diff_archive_bytes > 0 {
+        input.diff_archive_bytes
     } else {
-        u64::from(input.full_interval_hours)
+        fallback_diff_archive_bytes(input.full_archive_bytes)
     };
-    let use_calendar_anchor =
-        (interval_h == 168 && (strict_weekday_subset || has_dom)) || (interval_h >= 672 && has_dom);
-    let full_count = if interval_h <= 24 {
-        active_days.saturating_mul(24u64.div_ceil(interval_h))
-    } else if use_calendar_anchor {
-        // Matches `job_action_matches_at` calendar-anchor semantics: weekly (168h) with a strict
-        // weekday subset or days-of-month, and monthly (>=672h) with days-of-month fire a FULL
-        // on every matching calendar day.
-        active_days
-    } else {
-        // Matches `job_action_matches_at`, which rounds multi-day FULL intervals up to whole days.
-        let interval_days = interval_h.div_ceil(24);
-        lock_days.div_ceil(interval_days)
-    };
-    let full_locked_bytes = full_count.saturating_mul(input.full_archive_bytes);
+    let diff_locked_bytes = input.diff_count.saturating_mul(per_diff);
 
-    let (diff_count, diff_locked_bytes) = if input.diff_enabled {
-        let count = active_days.saturating_mul(u64::from(input.diffs_per_day));
-        let per_diff = if input.diff_archive_bytes > 0 {
-            input.diff_archive_bytes
-        } else {
-            fallback_diff_archive_bytes(input.full_archive_bytes)
-        };
-        (count, count.saturating_mul(per_diff))
+    let per_log = if input.log_archive_bytes > 0 {
+        input.log_archive_bytes
     } else {
-        (0, 0)
+        fallback_log_archive_bytes(input.full_archive_bytes, input.logs_per_day)
     };
-
-    let (log_count, log_locked_bytes) = if input.log_enabled && input.logs_per_day > 0 {
-        let count = active_days.saturating_mul(u64::from(input.logs_per_day));
-        let per_log = if input.log_archive_bytes > 0 {
-            input.log_archive_bytes
-        } else {
-            fallback_log_archive_bytes(input.full_archive_bytes, input.logs_per_day)
-        };
-        (count, count.saturating_mul(per_log))
-    } else {
-        (0, 0)
-    };
+    let log_locked_bytes = input.log_count.saturating_mul(per_log);
 
     let estimated_locked_bytes = full_locked_bytes
         .saturating_add(diff_locked_bytes)
@@ -206,9 +158,9 @@ pub fn estimate_worm_locked_space(input: &WormScheduleInput) -> WormLockedSpaceE
 
     WormLockedSpaceEstimate {
         worm_lock_days: input.worm_lock_days,
-        full_count,
-        diff_count,
-        log_count,
+        full_count: input.full_count,
+        diff_count: input.diff_count,
+        log_count: input.log_count,
         full_locked_bytes,
         diff_locked_bytes,
         log_locked_bytes,

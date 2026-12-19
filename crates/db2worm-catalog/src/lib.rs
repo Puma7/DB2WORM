@@ -150,19 +150,16 @@ mod tests {
         assert_eq!(count_log_runs_per_day(1500, 1439), 1);
         assert_eq!(count_log_runs_per_day(1500, 1440), 0);
 
-        // 2) Onboarding scenario: 100 GiB DB (~50 GiB compressed), daily FULL, 30-day WORM lock, 1 TiB quota.
+        // 2) Onboarding scenario: 100 GiB DB (~50 GiB compressed), 30 daily FULLs, 30-day WORM lock, 1 TiB quota.
         let trial_30d = estimate_worm_locked_space(&WormScheduleInput {
             worm_lock_days: 30,
             quota_bytes: 1024 * GIB,
             used_bytes: 0,
+            full_count: 30,
             full_archive_bytes: 50 * GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
+            diff_count: 0,
             diff_archive_bytes: 0,
-            log_enabled: false,
+            log_count: 0,
             logs_per_day: 0,
             log_archive_bytes: 0,
         });
@@ -183,14 +180,11 @@ mod tests {
             worm_lock_days: 7,
             quota_bytes: 1024 * GIB,
             used_bytes: 0,
+            full_count: 7,
             full_archive_bytes: 50 * GIB,
-            full_interval_hours: 0, // 0 defaults to 24h
-            active_weekdays_per_week: 0,
-            days_of_month_count: 31, // 31 == unrestricted
-            diff_enabled: false,
-            diffs_per_day: 5,
+            diff_count: 0,
             diff_archive_bytes: 0,
-            log_enabled: false,
+            log_count: 0,
             logs_per_day: 144,
             log_archive_bytes: 0,
         });
@@ -206,14 +200,11 @@ mod tests {
             worm_lock_days: 10,
             quota_bytes: 1000 * GIB,
             used_bytes: 400 * GIB, // free = 600 GiB; 10 * 30 = 300 GiB == exact 50% of free (30% of total)
+            full_count: 10,
             full_archive_bytes: 30 * GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
+            diff_count: 0,
             diff_archive_bytes: 0,
-            log_enabled: false,
+            log_count: 0,
             logs_per_day: 0,
             log_archive_bytes: 0,
         });
@@ -228,14 +219,11 @@ mod tests {
             worm_lock_days: 1,
             quota_bytes: 1000 * GIB,
             used_bytes: 0,
+            full_count: 1,
             full_archive_bytes: 500 * GIB - 1,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
+            diff_count: 0,
             diff_archive_bytes: 0,
-            log_enabled: false,
+            log_count: 0,
             logs_per_day: 0,
             log_archive_bytes: 0,
         });
@@ -245,14 +233,11 @@ mod tests {
             worm_lock_days: 10,
             quota_bytes: 1000 * GIB,
             used_bytes: 200 * GIB, // free = 800 GiB; locked = 800 GiB -> exact 100% of free, not exceeding
+            full_count: 10,
             full_archive_bytes: 80 * GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
+            diff_count: 0,
             diff_archive_bytes: 0,
-            log_enabled: false,
+            log_count: 0,
             logs_per_day: 0,
             log_archive_bytes: 0,
         });
@@ -264,14 +249,11 @@ mod tests {
             worm_lock_days: 10,
             quota_bytes: 1000 * GIB,
             used_bytes: 0,
+            full_count: 10,
             full_archive_bytes: 100 * GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
+            diff_count: 0,
             diff_archive_bytes: 0,
-            log_enabled: false,
+            log_count: 0,
             logs_per_day: 0,
             log_archive_bytes: 0,
         });
@@ -282,14 +264,11 @@ mod tests {
             worm_lock_days: 0,
             quota_bytes: 1024 * GIB,
             used_bytes: 100 * GIB,
+            full_count: 30,
             full_archive_bytes: 50 * GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: true,
-            diffs_per_day: 5,
+            diff_count: 150,
             diff_archive_bytes: 5 * GIB,
-            log_enabled: true,
+            log_count: 4320,
             logs_per_day: 144,
             log_archive_bytes: 1024 * 1024,
         });
@@ -301,14 +280,11 @@ mod tests {
             worm_lock_days: 30,
             quota_bytes: 1024 * GIB,
             used_bytes: 0,
+            full_count: 30,
             full_archive_bytes: 0,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: true,
-            diffs_per_day: 5,
+            diff_count: 150,
             diff_archive_bytes: 0,
-            log_enabled: true,
+            log_count: 4320,
             logs_per_day: 144,
             log_archive_bytes: 0,
         });
@@ -319,14 +295,11 @@ mod tests {
             worm_lock_days: 7,
             quota_bytes: 100 * GIB,
             used_bytes: 100 * GIB,
+            full_count: 7,
             full_archive_bytes: 10 * GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
+            diff_count: 0,
             diff_archive_bytes: 0,
-            log_enabled: false,
+            log_count: 0,
             logs_per_day: 0,
             log_archive_bytes: 0,
         });
@@ -335,21 +308,17 @@ mod tests {
         assert!(full_nas.exceeds_warn_threshold);
         assert!(full_nas.exceeds_free_quota);
 
-        // 6) Production tiers (default DIFF=10% & LOG=5%/day min 1MiB, plus explicit sizes),
-        //    weekday restriction, days-of-month restriction, sub-daily & multi-day FULL intervals.
+        // 6) Production tiers (default DIFF=10% & LOG=5%/day min 1MiB, plus explicit sizes).
         let prod_default = estimate_worm_locked_space(&WormScheduleInput {
             worm_lock_days: 10,
             quota_bytes: 2000 * GIB,
             used_bytes: 0,
+            full_count: 20,
             full_archive_bytes: 20 * GIB,
-            full_interval_hours: 12, // 2 FULL/day -> 20 FULLs
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: true,
-            diffs_per_day: 4, // 40 DIFFs * (20 GiB / 10 = 2 GiB) = 80 GiB
+            diff_count: 40, // 40 DIFFs * (20 GiB / 10 = 2 GiB) = 80 GiB
             diff_archive_bytes: 0,
-            log_enabled: true,
-            logs_per_day: 10, // 100 LOGs * ((20 GiB / 20) / 10 = 102.4 MiB) = 10 GiB
+            log_count: 100, // 100 LOGs * ((20 GiB / 20) / 10 = 102.4 MiB) = 10 GiB
+            logs_per_day: 10,
             log_archive_bytes: 0,
         });
         assert_eq!(prod_default.full_count, 20);
@@ -365,19 +334,15 @@ mod tests {
                 + prod_default.log_locked_bytes
         );
 
-        // Weekly (168h) with Mon-Fri strict weekday subset is calendar-anchored -> 22 FULLs in 30d!
         let prod_explicit = estimate_worm_locked_space(&WormScheduleInput {
             worm_lock_days: 30,
             quota_bytes: 2000 * GIB,
             used_bytes: 0,
+            full_count: 22,
             full_archive_bytes: 10 * GIB,
-            full_interval_hours: 168,
-            active_weekdays_per_week: 5, // Mon-Fri -> ceil(150 / 7) = 22 calendar-anchored FULLs
-            days_of_month_count: 0,
-            diff_enabled: true,
-            diffs_per_day: 2,
+            diff_count: 44,
             diff_archive_bytes: 3 * GIB,
-            log_enabled: true,
+            log_count: 264,
             logs_per_day: 12,
             log_archive_bytes: 2 * 1024 * 1024,
         });
@@ -387,133 +352,22 @@ mod tests {
         assert_eq!(prod_explicit.log_count, 264);
         assert_eq!(prod_explicit.log_locked_bytes, 264 * 2 * 1024 * 1024);
 
-        // Weekly (168h) with ALL 7 weekdays (no strict subset, no DOM) is interval-anchored -> 5 FULLs!
-        let weekly_all_days = estimate_worm_locked_space(&WormScheduleInput {
+        let tiny_log_floor = estimate_worm_locked_space(&WormScheduleInput {
             worm_lock_days: 30,
-            quota_bytes: 2000 * GIB,
+            quota_bytes: 500 * GIB,
             used_bytes: 0,
-            full_archive_bytes: 10 * GIB,
-            full_interval_hours: 168,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
+            full_count: 1,
+            full_archive_bytes: 1024, // tiny -> default LOG hits 1 MiB floor
+            diff_count: 0,
             diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
+            log_count: 4,
+            logs_per_day: 4,
             log_archive_bytes: 0,
         });
-        assert_eq!(weekly_all_days.full_count, 5);
-
-        // Weekly (168h) with DOM=2 (all 7 weekdays) is calendar-anchored -> 2 FULLs (kills || -> &&)!
-        let weekly_dom = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 2000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: 10 * GIB,
-            full_interval_hours: 168,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 2,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(weekly_dom.full_count, 2);
-
-        // Monthly (>=672h) with DOM=5 is calendar-anchored -> 5 FULLs; 671h is interval-anchored -> 2;
-        // 720h without DOM is interval-anchored -> 1 (kills >=672 -> >672 and && -> ||).
-        let monthly_672_dom = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 2000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: 10 * GIB,
-            full_interval_hours: 672,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 5,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(monthly_672_dom.full_count, 5);
-
-        let non_monthly_671_dom = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 2000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: 10 * GIB,
-            full_interval_hours: 671,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 5,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(non_monthly_671_dom.full_count, 2);
-
-        let monthly_no_dom = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 2000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: 10 * GIB,
-            full_interval_hours: 720,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(monthly_no_dom.full_count, 1);
-
-        // 48h with Mon-Fri (neither 168h nor >=672h) is interval-anchored -> 15 FULLs (kills ==168 -> !=168).
-        let every_48h_mon_fri = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 2000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: 10 * GIB,
-            full_interval_hours: 48,
-            active_weekdays_per_week: 5,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(every_48h_mon_fri.full_count, 15);
-
-        // Non-multiple-of-24 multi-day interval (25h) rounds up to 2 whole days -> 15 FULLs in 30d
-        // (matches `job_action_matches_at` day rounding, kills `div_ceil(24)` -> `/ 24`).
-        let every_25h = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 1000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: 20 * GIB,
-            full_interval_hours: 25,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(every_25h.full_count, 15);
-        assert_eq!(every_25h.full_locked_bytes, 300 * GIB);
-        assert!(!every_25h.exceeds_warn_threshold);
+        assert_eq!(tiny_log_floor.full_count, 1);
+        assert_eq!(tiny_log_floor.diff_locked_bytes, 0);
+        assert_eq!(tiny_log_floor.log_count, 4);
+        assert_eq!(tiny_log_floor.log_locked_bytes, 4 * 1024 * 1024);
 
         // Direct fallback helper tests (kills every mutant in fallback_diff/log_archive_bytes).
         assert_eq!(fallback_diff_archive_bytes(100 * GIB), 10 * GIB);
@@ -523,80 +377,6 @@ mod tests {
             (100 * GIB / 20).div_ceil(144)
         );
         assert_eq!(fallback_log_archive_bytes(1024, 144), 1024 * 1024);
-
-        let dom_restricted = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 500 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: 1024, // tiny -> default LOG hits 1 MiB floor!
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 1, // boundary >= 1 -> 1 active day in 30d
-            diff_enabled: true,
-            diffs_per_day: 0, // disabled by 0 runs/day
-            diff_archive_bytes: 0,
-            log_enabled: true,
-            logs_per_day: 4,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(dom_restricted.full_count, 1);
-        assert_eq!(dom_restricted.diff_count, 0);
-        assert_eq!(dom_restricted.log_count, 4);
-        assert_eq!(dom_restricted.log_locked_bytes, 4 * 1024 * 1024);
-
-        // Kill exact boundary mutants: days_of_month=29 (<=29), weekdays=1 (>=1), weekdays=6 (<=6),
-        // interval_h=24 with weekdays<7 (<=24), and log_enabled=true with logs_per_day=0.
-        let dom_29 = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 1000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 29,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: true,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(dom_29.full_count, 29);
-        assert_eq!(dom_29.log_count, 0);
-
-        let wd_1 = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 1000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 1,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(wd_1.full_count, 5); // ceil(30 / 7) = 5
-
-        let wd_6 = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: 30,
-            quota_bytes: 1000 * GIB,
-            used_bytes: 0,
-            full_archive_bytes: GIB,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 6,
-            days_of_month_count: 0,
-            diff_enabled: false,
-            diffs_per_day: 0,
-            diff_archive_bytes: 0,
-            log_enabled: false,
-            logs_per_day: 0,
-            log_archive_bytes: 0,
-        });
-        assert_eq!(wd_6.full_count, 26); // ceil(180 / 7) = 26 != 30
     }
 
     #[test]
