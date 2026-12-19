@@ -828,13 +828,10 @@ mod protocol_tests {
         assert_eq!(nested_tmp.parent(), Some(Path::new("nested/dir")));
         let bare_tmp = crate::backend::temp_download_path(Path::new("dump.7z"));
         assert_eq!(bare_tmp.parent(), Some(Path::new("")));
-        assert!(
-            bare_tmp
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".dump.7z.dl.")
-        );
+        let bare_fname = bare_tmp.file_name().unwrap().to_string_lossy();
+        assert!(bare_fname.starts_with(".db2worm_dl_"));
+        assert!(bare_fname.ends_with(".tmp"));
+        assert!(bare_fname.len() <= 64);
 
         #[derive(Clone, Copy)]
         enum FailMode {
