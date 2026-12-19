@@ -861,9 +861,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="guide-warn">
           {% if is_de %}
-          <strong>Kein <code>sysadmin</code> nötig:</strong> <code>dbcreator</code> besitzt die neu wiederhergestellten Standby- und temporären <code>*_DB2WORM_Check</code>-Datenbanken selbst und darf sie wiederherstellen, per <code>DBCC CHECKDB</code> prüfen und anschließend löschen. <strong>NIEMALS auf eine produktive Datenbank zielen!</strong>
+          <strong>Kein <code>sysadmin</code> nötig:</strong> <code>dbcreator</code> besitzt die neu wiederhergestellten Standby- und temporären <code>*_DB2WORM_Check</code>-Datenbanken selbst und darf sie wiederherstellen, per <code>DBCC CHECKDB</code> prüfen und anschließend löschen. <code>ALTER ANY CONNECTION</code> und <code>VIEW SERVER PERFORMANCE STATE</code> (2022+) bzw. <code>VIEW SERVER STATE</code> (2019) werden benötigt, um vor dem nächsten <code>STANDBY</code>-Replay offene Leseverbindungen sauber zu trennen. <strong>NIEMALS auf eine produktive Datenbank zielen!</strong>
           {% else %}
-          <strong>No <code>sysadmin</code> needed:</strong> <code>dbcreator</code> owns the restored Standby and temporary <code>*_DB2WORM_Check</code> databases so DB2WORM can run <code>RESTORE</code>, <code>DBCC CHECKDB</code>, and <code>DROP DATABASE</code>. <strong>NEVER target an active production database!</strong>
+          <strong>No <code>sysadmin</code> needed:</strong> <code>dbcreator</code> owns the restored Standby and temporary <code>*_DB2WORM_Check</code> databases so DB2WORM can run <code>RESTORE</code>, <code>DBCC CHECKDB</code>, and <code>DROP DATABASE</code>. <code>ALTER ANY CONNECTION</code> and <code>VIEW SERVER PERFORMANCE STATE</code> (2022+) or <code>VIEW SERVER STATE</code> (2019) allow cleanly disconnecting reader sessions before the next <code>STANDBY</code> replay. <strong>NEVER target an active production database!</strong>
           {% endif %}
         </div>
         <div class="sql-guide-head" style="margin-top:10px;">
@@ -872,8 +872,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <pre id="w2-sql-mssql">CREATE LOGIN [db2worm_standby] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
 ALTER SERVER ROLE [dbcreator] ADD MEMBER [db2worm_standby];
-GRANT VIEW SERVER STATE TO [db2worm_standby];
-GRANT VIEW ANY DATABASE TO [db2worm_standby];</pre>
+GRANT VIEW ANY DATABASE TO [db2worm_standby];
+GRANT ALTER ANY CONNECTION TO [db2worm_standby];
+-- SQL Server 2022+ (16.x): narrower DMV grant; SQL Server 2019 (15.x): VIEW SERVER STATE
+IF TRY_CAST(SERVERPROPERTY('ProductMajorVersion') AS int) &gt;= 16
+    EXEC(N'GRANT VIEW SERVER PERFORMANCE STATE TO [db2worm_standby];');
+ELSE
+    EXEC(N'GRANT VIEW SERVER STATE TO [db2worm_standby];');</pre>
       </div>
 
       <div class="guide-box hidden" id="w2-lp-pg-box">
@@ -1233,8 +1238,13 @@ GRANT VIEW ANY DATABASE TO [db2worm_standby];</pre>
           </div>
           <pre id="w3-sql-mssql">CREATE LOGIN [db2worm_restore] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
 ALTER SERVER ROLE [dbcreator] ADD MEMBER [db2worm_restore];
-GRANT VIEW SERVER STATE TO [db2worm_restore];
-GRANT VIEW ANY DATABASE TO [db2worm_restore];</pre>
+GRANT VIEW ANY DATABASE TO [db2worm_restore];
+-- Needed if overwriting an existing DB (disconnecting active sessions before RESTORE):
+-- GRANT ALTER ANY CONNECTION TO [db2worm_restore];
+IF TRY_CAST(SERVERPROPERTY('ProductMajorVersion') AS int) &gt;= 16
+    EXEC(N'GRANT VIEW SERVER PERFORMANCE STATE TO [db2worm_restore];');
+ELSE
+    EXEC(N'GRANT VIEW SERVER STATE TO [db2worm_restore];');</pre>
         </div>
 
         <div class="guide-box hidden" id="w3-lp-pg-box" style="margin-bottom:14px;">

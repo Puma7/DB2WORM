@@ -759,6 +759,8 @@ mod tests {
                 "db_backupoperator",
                 "pg_read_all_data",
                 "dbcreator",
+                "ALTER ANY CONNECTION",
+                "VIEW SERVER PERFORMANCE STATE",
                 "CREATEDB",
                 "sqlcmd",
                 "psql",
