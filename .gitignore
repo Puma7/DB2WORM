@@ -18,6 +18,7 @@ Thumbs.db
 *.key
 *.pfx
 *.pem
+!crates/db2worm-daemon/keys/*.pub.pem
 *.db
 *.db-shm
 *.db-wal
