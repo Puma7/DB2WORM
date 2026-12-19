@@ -785,6 +785,81 @@ pub fn validate_bind_addr_for_profile(
     Ok(())
 }
 
+const SCHEDULER_WATERMARK_FILE: &str = "scheduler_watermark.json";
+const SCHEDULER_CATCHUP_MAX_HOURS: i64 = 24;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SchedulerWatermark {
+    last_evaluated_utc: DateTime<Utc>,
+}
+
+/// Loads the persisted scheduler watermark from `<data_dir>/scheduler_watermark.json` so
+/// `run_missed_backups = true` catches up windows missed across daemon restarts (#67).
+pub(crate) fn load_scheduler_watermark(
+    data_dir: &std::path::Path,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let path = data_dir.join(SCHEDULER_WATERMARK_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "Failed to read scheduler watermark; starting fresh");
+            return None;
+        }
+    };
+    let parsed: SchedulerWatermark = match serde_json::from_str(&raw) {
+        Ok(w) => w,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "Corrupt scheduler watermark; starting fresh");
+            return None;
+        }
+    };
+    let min_allowed = now - chrono::Duration::hours(SCHEDULER_CATCHUP_MAX_HOURS);
+    if parsed.last_evaluated_utc <= now {
+        Some(parsed.last_evaluated_utc.max(min_allowed))
+    } else {
+        Some(parsed.last_evaluated_utc)
+    }
+}
+
+/// Atomically persists the scheduler UTC watermark under `<data_dir>/scheduler_watermark.json`.
+pub(crate) fn save_scheduler_watermark(
+    data_dir: &std::path::Path,
+    ts: DateTime<Utc>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(data_dir)?;
+    let target = data_dir.join(SCHEDULER_WATERMARK_FILE);
+    let tmp = data_dir.join(format!(
+        ".{SCHEDULER_WATERMARK_FILE}.{}.tmp",
+        OperationId::new()
+    ));
+    let payload = serde_json::to_vec(&SchedulerWatermark {
+        last_evaluated_utc: ts,
+    })
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    if let Err(err) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    #[cfg(windows)]
+    if target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Same as `run_daemon_server`, invoking `on_ready` only AFTER config validation, SQLite catalog
 /// open, and `TcpListener::bind` succeed (used by the Windows SCM `StartPending -> Running` transition).
 pub async fn run_daemon_server_with_ready(
@@ -870,13 +945,21 @@ pub async fn run_daemon_server_with_ready(
     });
 
     // Background minute-tick scheduler (deterministic UTC, coalesced catch-up for `[[jobs]]`,
-    // legacy `schedule`, and autonomous Warm-Standby tasks, #13, #60, #88, #124).
+    // legacy `schedule`, and autonomous Warm-Standby tasks, #13, #60, #67, #88, #124).
     let sched_state = Arc::clone(&state);
     let mut sched_shutdown = shutdown_rx.clone();
     let sched_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_evaluated: Option<DateTime<Utc>> = None;
+        let init_dir = sched_state.config_snapshot().data_dir;
+        let init_now = Utc::now();
+        let mut last_evaluated: Option<DateTime<Utc>> =
+            tokio::task::spawn_blocking(move || load_scheduler_watermark(&init_dir, init_now))
+                .await
+                .ok()
+                .flatten();
+        let mut last_persisted_minute: Option<i64> =
+            last_evaluated.map(|ts| ts.timestamp().div_euclid(60));
         let mut last_daily_maintenance = Utc::now();
         loop {
             tokio::select! {
@@ -899,6 +982,14 @@ pub async fn run_daemon_server_with_ready(
                             "Detected large backward clock reset (>6h); resetting scheduler watermark"
                         );
                         last_evaluated = Some(now);
+                        let wm_dir = sched_state.config_snapshot().data_dir;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = save_scheduler_watermark(&wm_dir, now) {
+                                warn!(error = %err, "Failed to persist reset scheduler watermark");
+                            }
+                        })
+                        .await;
+                        last_persisted_minute = Some(now.timestamp().div_euclid(60));
                         continue;
                     }
                     let cfg_snap = sched_state.config_snapshot();
@@ -924,10 +1015,9 @@ pub async fn run_daemon_server_with_ready(
                             }
                         }
 
-                        // Evaluate legacy top-level `schedule` only when legacy `[[databases]]` exist OR
-                        // neither `[[jobs]]` nor `[[restore_tasks]]` exist (dedicated standby Server B
-                        // must NOT spam E_NO_DATABASES, #88, #124).
-                        let run_legacy = !cfg_snap.databases.is_empty()
+                        // Evaluate legacy top-level `schedule` only when enabled legacy `[[databases]]`
+                        // exist OR neither `[[jobs]]` nor `[[restore_tasks]]` exist (#67, #88, #124).
+                        let run_legacy = cfg_snap.databases.iter().any(|d| d.enabled)
                             || (cfg_snap.jobs.is_empty() && cfg_snap.restore_tasks.is_empty());
                         if run_legacy {
                             let actions = match last_evaluated {
@@ -999,9 +1089,29 @@ pub async fn run_daemon_server_with_ready(
                         });
                     }
                     last_evaluated = Some(now);
+                    let now_min = now.timestamp().div_euclid(60);
+                    if last_persisted_minute != Some(now_min) {
+                        let wm_dir = cfg_snap.data_dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = save_scheduler_watermark(&wm_dir, now) {
+                                warn!(error = %err, "Failed to persist scheduler watermark");
+                            }
+                        })
+                        .await;
+                        last_persisted_minute = Some(now_min);
+                    }
                 }
                 _ = sched_shutdown.changed() => {
                     if *sched_shutdown.borrow() {
+                        if let Some(ts) = last_evaluated
+                            && last_persisted_minute != Some(ts.timestamp().div_euclid(60))
+                        {
+                            let wm_dir = sched_state.config_snapshot().data_dir;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = save_scheduler_watermark(&wm_dir, ts);
+                            })
+                            .await;
+                        }
                         break;
                     }
                 }
@@ -1015,7 +1125,11 @@ pub async fn run_daemon_server_with_ready(
     let mut http_shutdown_rx = shutdown_rx.clone();
     let http_coord = Arc::clone(&state);
     let server_fut = std::future::IntoFuture::into_future(
-        axum::serve(listener, router).with_graceful_shutdown(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             while !*http_shutdown_rx.borrow() {
                 if http_shutdown_rx.changed().await.is_err() {
                     break;
@@ -1065,4 +1179,32 @@ pub async fn run_daemon_server_with_ready(
         res?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod watermark_tests {
+    use super::*;
+
+    #[test]
+    fn scheduler_watermark_persists_caps_catchup_and_recovers_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        assert!(load_scheduler_watermark(dir.path(), now).is_none());
+
+        let two_hours_ago = now - chrono::Duration::hours(2);
+        save_scheduler_watermark(dir.path(), two_hours_ago).unwrap();
+        let loaded = load_scheduler_watermark(dir.path(), now).unwrap();
+        assert_eq!(loaded, two_hours_ago);
+
+        // Downtime longer than 24h must cap catch-up lookback to now - 24h (#67).
+        let five_days_ago = now - chrono::Duration::days(5);
+        save_scheduler_watermark(dir.path(), five_days_ago).unwrap();
+        let capped = load_scheduler_watermark(dir.path(), now).unwrap();
+        assert_eq!(capped, now - chrono::Duration::hours(24));
+
+        // Corrupt JSON recovers safely to None.
+        std::fs::write(dir.path().join(SCHEDULER_WATERMARK_FILE), b"{corrupt").unwrap();
+        assert!(load_scheduler_watermark(dir.path(), now).is_none());
+    }
 }

@@ -67,7 +67,10 @@ pub fn plan_msdb_weekly_slices(
     if keep_days <= 0 {
         return Vec::new();
     }
-    let cutoff = now_utc - Duration::days(keep_days);
+    let bounded_days = keep_days.min(365_000);
+    let Some(cutoff) = now_utc.checked_sub_signed(Duration::days(bounded_days)) else {
+        return Vec::new();
+    };
     if oldest_history_utc >= cutoff {
         return Vec::new();
     }
@@ -200,5 +203,9 @@ mod tests {
                 cutoff,
             ]
         );
+
+        // Huge keep_days values must clamp to 365_000 without panicking DateTime subtraction (#74).
+        assert!(plan_msdb_weekly_slices(now - Duration::days(100), 365_001, now).is_empty());
+        assert!(plan_msdb_weekly_slices(now - Duration::days(100), i64::MAX, now).is_empty());
     }
 }

@@ -306,10 +306,16 @@ impl DaemonConfig {
     }
 
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let raw = std::fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&raw)?;
+        let cfg = Self::load_unvalidated(path)?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Parses configuration syntax without running semantic validation so diagnostic commands
+    /// (`db2wormd doctor --json`) can still report structured `config: Fail` and audit other barriers (#74).
+    pub fn load_unvalidated(path: &Path) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path)?;
+        Ok(toml::from_str(&raw)?)
     }
 
     /// Saves configuration atomically via sibling temp file + `sync_all` + rename (#47).
@@ -409,6 +415,19 @@ impl DaemonConfig {
                 "storage.quota_gb and storage.retention_days must be >= 1".to_string(),
             ));
         }
+        const MAX_RETENTION_DAYS: u32 = 365_000;
+        if self.storage.retention_days > MAX_RETENTION_DAYS {
+            return Err(ConfigError::Validation(format!(
+                "storage.retention_days must be <= {MAX_RETENTION_DAYS} (got {})",
+                self.storage.retention_days
+            )));
+        }
+        if self.storage.worm_lock_days > MAX_RETENTION_DAYS {
+            return Err(ConfigError::Validation(format!(
+                "storage.worm_lock_days must be <= {MAX_RETENTION_DAYS} (got {})",
+                self.storage.worm_lock_days
+            )));
+        }
         if let Some(local) = self.storage.local_path.as_ref()
             && local.to_string_lossy().trim().is_empty()
         {
@@ -466,6 +485,14 @@ impl DaemonConfig {
             if let Some(pw_env) = db.password_env.as_deref() {
                 crate::jobs::validate_db_password_env_name(pw_env)
                     .map_err(ConfigError::Validation)?;
+            }
+            if let Some(days) = db.msdb_cleanup_retention_days
+                && days > MAX_RETENTION_DAYS
+            {
+                return Err(ConfigError::Validation(format!(
+                    "database '{}' msdb_cleanup_retention_days must be <= {MAX_RETENTION_DAYS} (got {days})",
+                    db.name
+                )));
             }
             if db.engine == DatabaseEngine::PostgreSql
                 && db.username.as_deref().is_none_or(|u| u.trim().is_empty())
@@ -849,5 +876,49 @@ mod tests {
                 "expected invalid s3_secret_key_env for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn validates_retention_upper_bounds_and_load_unvalidated() {
+        let mut cfg = DaemonConfig::default();
+        cfg.storage.retention_days = 365_000;
+        cfg.storage.worm_lock_days = 365_000;
+        cfg.databases.push(DatabaseTargetConfig {
+            name: "erp".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            username: Some("sa".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: Some(365_000),
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        });
+        assert!(cfg.validate().is_ok());
+
+        let mut bad_ret = cfg.clone();
+        bad_ret.storage.retention_days = 365_001;
+        assert!(bad_ret.validate().is_err());
+
+        let mut bad_worm = cfg.clone();
+        bad_worm.storage.worm_lock_days = 365_001;
+        assert!(bad_worm.validate().is_err());
+
+        let mut bad_msdb = cfg.clone();
+        bad_msdb.databases[0].msdb_cleanup_retention_days = Some(365_001);
+        assert!(bad_msdb.validate().is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.toml");
+        std::fs::write(&path, toml::to_string(&bad_ret).unwrap()).unwrap();
+        assert!(DaemonConfig::load(&path).is_err());
+        let parsed = DaemonConfig::load_unvalidated(&path).expect("syntax-valid config loads");
+        assert_eq!(parsed.storage.retention_days, 365_001);
     }
 }

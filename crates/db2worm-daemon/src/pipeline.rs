@@ -1946,9 +1946,11 @@ pub async fn cleanup_expired_worm_probes(
         cfg.storage
             .retention_days
             .max(cfg.storage.worm_lock_days)
-            .max(1),
+            .clamp(1, 365_000),
     );
-    let cutoff = now_utc - chrono::Duration::days(max_days);
+    let Some(cutoff) = now_utc.checked_sub_signed(chrono::Duration::days(max_days)) else {
+        return 0;
+    };
     let mut removed = 0usize;
     for entry in entries {
         if entry.is_dir {

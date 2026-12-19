@@ -58,6 +58,7 @@ pub struct DaemonStatusReport {
     pub last_restore_test: Option<RestoreTestRecord>,
     pub standby_synced_count: usize,
     pub standby_error_count: usize,
+    pub standby_state_error: Option<String>,
     pub next_runs: Vec<StatusNextRun>,
 }
 
@@ -92,7 +93,10 @@ where
             (Vec::new(), 0, 0, None)
         };
 
-    let sb_state = StandbyStateStore::load(&cfg.data_dir);
+    let (sb_state, standby_state_error) = match StandbyStateStore::load_checked(&cfg.data_dir) {
+        Ok(store) => (store, None),
+        Err(err) => (StandbyStateStore::default(), Some(err)),
+    };
     let standby_synced_count = sb_state
         .entries
         .values()
@@ -201,8 +205,8 @@ where
                 });
             }
         }
-        let has_legacy =
-            !cfg.databases.is_empty() || (cfg.jobs.is_empty() && cfg.restore_tasks.is_empty());
+        let has_legacy = cfg.databases.iter().any(|d| d.enabled)
+            || (cfg.jobs.is_empty() && cfg.restore_tasks.is_empty());
         if has_legacy
             && let Some((ts, act)) = candidate_actions
                 .iter()
@@ -252,6 +256,7 @@ where
         last_restore_test,
         standby_synced_count,
         standby_error_count,
+        standby_state_error,
         next_runs,
     })
 }
@@ -333,6 +338,18 @@ pub fn render_status_text(
             out,
             "{:<18} [BLOCKED] {}",
             if is_de { "Bind-Schutz:" } else { "Bind Guard:" },
+            err
+        );
+    }
+    if let Some(err) = &report.standby_state_error {
+        let _ = writeln!(
+            out,
+            "{:<18} [FAIL] {}",
+            if is_de {
+                "Standby-Status:"
+            } else {
+                "Standby State:"
+            },
             err
         );
     }
@@ -734,5 +751,55 @@ mod tests {
             collect_daemon_status_with_env(&bad_cfg, now, Locale::En, |_| None).unwrap();
         assert_eq!(uncfg_rep.storage_target, "unconfigured");
         assert_eq!(uncfg_rep.admin_auth_source, "none");
+
+        // Issue #74: corrupt standby_state.json must surface `standby_state_error` and `[FAIL]`.
+        std::fs::write(bad_cfg.data_dir.join("standby_state.json"), b"{broken-json").unwrap();
+        let corrupt_sb =
+            collect_daemon_status_with_env(&bad_cfg, now, Locale::En, |_| None).unwrap();
+        assert!(corrupt_sb.standby_state_error.is_some());
+        let corrupt_txt = render_status_text(&corrupt_sb, Path::new("db2worm.toml"), Locale::En);
+        assert!(corrupt_txt.contains("Standby State:"));
+        assert!(corrupt_txt.contains("[FAIL]"));
+
+        // Issue #67: disabled legacy [[databases]] alongside an active [[jobs]] entry must NOT schedule legacy runs.
+        let mut mig_cfg = DaemonConfig {
+            data_dir: dir.path().join("mig"),
+            mode: OperatingMode::Production,
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&mig_cfg.data_dir).unwrap();
+        mig_cfg.storage.local_path = Some(dir.path().join("worm"));
+        mig_cfg.databases.push(DatabaseTargetConfig {
+            name: "old_db".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            username: Some("sa".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            require_pg_globals: false,
+            msdb_cleanup_retention_days: None,
+            sql_compress: false,
+            sql_server_staging_dir: None,
+            enabled: false,
+        });
+        mig_cfg.jobs.push(crate::jobs::BackupJobConfig {
+            id: "j1".to_string(),
+            name: "Named Job".to_string(),
+            connection_id: "c1".to_string(),
+            enabled: true,
+            ..Default::default()
+        });
+        let mig_rep = collect_daemon_status_with_env(&mig_cfg, now, Locale::En, |_| None).unwrap();
+        assert!(
+            !mig_rep
+                .next_runs
+                .iter()
+                .any(|r| r.label.starts_with("default (")),
+            "disabled legacy databases must not schedule legacy runs when [[jobs]] exists (#67)"
+        );
     }
 }

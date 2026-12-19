@@ -206,17 +206,15 @@ pub fn save_observed_worm_level(
 /// (immune to the 32-row general history cap when frequent LOGs run, #31, #98).
 fn estimate_db_size_from_catalog(
     catalog: &Mutex<CatalogStore>,
+    engine: DatabaseEngine,
     database_name: &str,
     source_id: Option<&str>,
 ) -> u64 {
     let Ok(cat) = catalog.lock() else {
         return 0;
     };
-    if let Ok(Some(full_size)) = cat.latest_full_original_size(database_name, source_id) {
-        return full_size;
-    }
-    if source_id.is_some()
-        && let Ok(Some(full_size)) = cat.latest_full_original_size(database_name, None)
+    if let Ok(Some(full_size)) =
+        cat.latest_full_original_size_for_engine(database_name, source_id, Some(engine))
     {
         return full_size;
     }
@@ -224,6 +222,22 @@ fn estimate_db_size_from_catalog(
         return 0;
     };
     rows.iter()
+        .filter(|r| {
+            r.manifest.engine == engine
+                && match source_id {
+                    Some(wanted) => r
+                        .manifest
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|src| {
+                            db2worm_core::source_id_key(engine, src)
+                                == db2worm_core::source_id_key(engine, wanted)
+                        }),
+                    None => true,
+                }
+        })
         .map(|r| r.manifest.original_size_bytes)
         .max()
         .unwrap_or(0)
@@ -686,8 +700,12 @@ pub async fn execute_scheduled_action_with_job_options(
                 };
 
                 let observed_worm = load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
-                let estimated_bytes =
-                    estimate_db_size_from_catalog(catalog, &db.name, Some(source_id.as_str()));
+                let estimated_bytes = estimate_db_size_from_catalog(
+                    catalog,
+                    db.engine,
+                    &db.name,
+                    Some(source_id.as_str()),
+                );
                 // Replay any pending interrupted uploads for this DB/source — including `ArchiveFormat::None` (#20, #103, #115).
                 if let Err(err) = replay_pending_uploads_for_source(
                     cfg,
@@ -1244,8 +1262,36 @@ pub async fn execute_named_backup_job_with_options(
         .await;
     };
 
-    // Optional opted-in Before-Backup OS script
-    if job.scripts.enabled
+    // PostgreSQL uses full pg_dump + WAL/basebackup; skip inapplicable MS SQL Diff/Log ticks
+    // BEFORE running pre-backup scripts, discovery, or touching AlertState (#67).
+    // Self-heal any previously stuck `job:<id>:Diff`/`Log` scope left by older daemons.
+    if conn.engine == DatabaseEngine::PostgreSql
+        && matches!(
+            effective_action,
+            ScheduledAction::Diff | ScheduledAction::Log
+        )
+    {
+        let state_path = cfg.data_dir.join("daemon_alert_state.json");
+        if state_path.exists()
+            && let Ok(mut st) = AlertState::load(&state_path)
+            && st.scoped.remove(&action_scope).is_some()
+        {
+            let _ = st.save(&state_path);
+        }
+        return ActionRunSummary {
+            operation_id: op_id,
+            action: effective_action,
+            succeeded_dbs: Vec::new(),
+            failed_dbs: Vec::new(),
+            preflight_warnings: Vec::new(),
+            alert_decision: "skipped_inapplicable".to_string(),
+            dead_man_pinged: false,
+        };
+    }
+
+    // Optional opted-in Before-Backup OS script (never run on RestoreTest, #67).
+    if effective_action != ScheduledAction::RestoreTest
+        && job.scripts.enabled
         && let Some(pre_script) = job
             .scripts
             .before_backup_script
@@ -1470,18 +1516,19 @@ pub async fn execute_named_backup_job_with_options(
     )
     .await;
 
-    // Optional opted-in After-Backup OS script (runs ONLY when at least one DB succeeded, #89).
-    // Clear any previously stuck `post_script` alert scope on recovery so DMS isn't blocked forever (#118)!
+    // Optional opted-in After-Backup OS script (runs ONLY when at least one DB succeeded and
+    // never on RestoreTest, #67, #89). Clear any previously stuck `post_script` alert scope on recovery (#118)!
     let post_scope = format!("job:{}:post_script", job.id.to_ascii_lowercase());
     if !summary.succeeded_dbs.is_empty() {
-        let post_script_opt = if job.scripts.enabled {
-            job.scripts
-                .after_backup_script
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-        } else {
-            None
-        };
+        let post_script_opt =
+            if effective_action != ScheduledAction::RestoreTest && job.scripts.enabled {
+                job.scripts
+                    .after_backup_script
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
         if let Some(post_script) = post_script_opt {
             if let Err(err) =
                 crate::standby::run_custom_os_script(post_script, job.scripts.timeout_secs).await
@@ -1591,11 +1638,19 @@ pub async fn execute_named_backup_job_with_options(
                         "DB2WORM job '{}' ({effective_action:?}) succeeded",
                         job.name
                     ),
-                    body: format!(
-                        "Backed up {} database(s): {}",
-                        summary.succeeded_dbs.len(),
-                        summary.succeeded_dbs.join(", ")
-                    ),
+                    body: if effective_action == ScheduledAction::RestoreTest {
+                        format!(
+                            "Restore test verified {} database(s): {}",
+                            summary.succeeded_dbs.len(),
+                            summary.succeeded_dbs.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "Backed up {} database(s): {}",
+                            summary.succeeded_dbs.len(),
+                            summary.succeeded_dbs.join(", ")
+                        )
+                    },
                 })
                 .await;
         }
@@ -2551,5 +2606,170 @@ mod tests {
         assert_eq!(recover_a.alert_decision, "send_recovery");
         let after_recover = db2worm_notify::AlertState::load(&mixed_state_path).unwrap();
         assert!(after_recover.scoped.is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn block5_pg_diff_log_skips_prescript_and_size_estimate_is_engine_source_scoped() {
+        use std::sync::Mutex;
+
+        use chrono::Utc;
+        use db2worm_catalog::CatalogStore;
+        use db2worm_core::{
+            BackupId, BackupKind, BackupManifest, DatabaseEngine, MANIFEST_SCHEMA_VERSION,
+            MsSqlLsnMetadata, OperationId, WormProtectionLevel,
+        };
+
+        use super::{
+            ActionRunSummary, ScheduledAction, estimate_db_size_from_catalog,
+            execute_named_backup_job_with_options,
+        };
+        use crate::config::{DaemonConfig, OperatingMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            mode: OperatingMode::Production,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(dir.path().join("worm"));
+        let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let now = Utc::now();
+
+        // Insert a 500 GiB MS SQL FULL on srv-a; estimating PG `erp` or MS SQL `erp` on srv-b must return 0 (#74).
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "b-srv-a.7z".to_string(),
+            archive_size_bytes: 100 * 1024 * 1024,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "b-srv-a.bak".to_string(),
+            original_size_bytes: 500 * 1024 * 1024 * 1024,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 1024 * 1024 * 1024,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: Some(MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "150".to_string(),
+                database_backup_lsn: "0".to_string(),
+                backup_set_guid: "11111111-1111-1111-1111-111111111111".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(now),
+                backup_finish_utc: Some(now),
+                server_utc_offset_minutes: Some(0),
+                logical_files: Vec::new(),
+                has_backup_checksums: Some(true),
+            }),
+            tool_version: "1.0.0-test".to_string(),
+            source_id: Some("mssql://srv-a:1433".to_string()),
+            pg_globals_status: None,
+        };
+        cat.record_backup(&cfg.storage.target_id, "erp/FULL/b-srv-a.7z", &manifest)
+            .unwrap();
+        let cat_mutex = Mutex::new(cat);
+        assert_eq!(
+            estimate_db_size_from_catalog(
+                &cat_mutex,
+                DatabaseEngine::MsSql,
+                "erp",
+                Some("mssql://srv-a:1433")
+            ),
+            500 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            estimate_db_size_from_catalog(
+                &cat_mutex,
+                DatabaseEngine::MsSql,
+                "erp",
+                Some("mssql://srv-b:1433")
+            ),
+            0
+        );
+        assert_eq!(
+            estimate_db_size_from_catalog(
+                &cat_mutex,
+                DatabaseEngine::PostgreSql,
+                "erp",
+                Some("mssql://srv-a:1433")
+            ),
+            0
+        );
+
+        // Seed a stuck `job:pg-job:Log` alert scope and verify skipped_inapplicable self-heals it.
+        let alert_state_path = data_dir.join("daemon_alert_state.json");
+        let mut stale = db2worm_notify::AlertState::default();
+        stale.scoped.insert(
+            "job:pg-job:Log".to_string(),
+            db2worm_notify::ScopedIncident {
+                active_fingerprint: Some("stale".to_string()),
+                last_notified_utc: Some(now),
+            },
+        );
+        stale.save(&alert_state_path).unwrap();
+
+        // PG Diff & Log must return skipped_inapplicable BEFORE invoking pre-backup script (#67).
+        let marker = dir.path().join("prescript_ran");
+        let conn = crate::jobs::DbmsConnectionConfig {
+            id: "pg1".to_string(),
+            name: "PG".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let job = crate::jobs::BackupJobConfig {
+            id: "pg-job".to_string(),
+            name: "PG Job".to_string(),
+            connection_id: "pg1".to_string(),
+            selection_mode: crate::jobs::DatabaseSelectionMode::AllNonSystem,
+            scripts: crate::jobs::CustomScriptsConfig {
+                enabled: true,
+                before_backup_script: Some(marker.display().to_string()),
+                ..Default::default()
+            },
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.connections.push(conn);
+        cfg.jobs.push(job);
+        for action in [ScheduledAction::Diff, ScheduledAction::Log] {
+            let res: ActionRunSummary = execute_named_backup_job_with_options(
+                &cfg,
+                &cat_mutex,
+                "pg-job",
+                action,
+                OperationId::new(),
+                false,
+            )
+            .await;
+            assert_eq!(res.alert_decision, "skipped_inapplicable");
+        }
+        assert!(!marker.exists());
+        let healed = db2worm_notify::AlertState::load(&alert_state_path).unwrap();
+        assert!(
+            !healed.scoped.contains_key("job:pg-job:Log"),
+            "skipped_inapplicable must clear stale job:pg-job:Log scope (#67)"
+        );
     }
 }

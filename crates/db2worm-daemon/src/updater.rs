@@ -404,11 +404,24 @@ pub fn select_latest_release(
     })
 }
 
+fn current_release_arch_for(rust_arch: &str) -> Option<&'static str> {
+    match rust_arch {
+        "x86_64" => Some("x64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
+    }
+}
+
 fn pick_platform_asset(assets: &[GitHubAsset], platform: TargetPlatform) -> Option<&GitHubAsset> {
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        _ => "x64",
-    };
+    let arch = current_release_arch_for(std::env::consts::ARCH)?;
+    pick_platform_asset_for_arch(assets, platform, arch)
+}
+
+fn pick_platform_asset_for_arch<'a>(
+    assets: &'a [GitHubAsset],
+    platform: TargetPlatform,
+    arch: &str,
+) -> Option<&'a GitHubAsset> {
     let by_suffix = |suffix: &str| {
         assets
             .iter()
@@ -416,17 +429,31 @@ fn pick_platform_asset(assets: &[GitHubAsset], platform: TargetPlatform) -> Opti
     };
     match platform {
         TargetPlatform::WindowsMsi => by_suffix(&format!("-windows-{arch}.msi"))
-            .or_else(|| by_suffix("-windows-x64.msi"))
-            .or_else(|| by_suffix(".msi"))
+            .or_else(|| {
+                (arch == "x64")
+                    .then(|| by_suffix("-windows-x64.msi"))
+                    .flatten()
+            })
             .or_else(|| by_suffix(&format!("-windows-{arch}.zip")))
-            .or_else(|| by_suffix("-windows-x64.zip")),
+            .or_else(|| {
+                (arch == "x64")
+                    .then(|| by_suffix("-windows-x64.zip"))
+                    .flatten()
+            }),
         TargetPlatform::WindowsPortable => by_suffix(&format!("-windows-{arch}.zip"))
-            .or_else(|| by_suffix("-windows-x64.zip"))
+            .or_else(|| {
+                (arch == "x64")
+                    .then(|| by_suffix("-windows-x64.zip"))
+                    .flatten()
+            })
             .or_else(|| by_suffix(&format!("-windows-{arch}.msi")))
-            .or_else(|| by_suffix("-windows-x64.msi")),
-        TargetPlatform::LinuxTarGz => by_suffix(&format!("-linux-{arch}.tar.gz"))
-            .or_else(|| by_suffix("-linux-x64.tar.gz"))
-            .or_else(|| by_suffix(".tar.gz")),
+            .or_else(|| {
+                (arch == "x64")
+                    .then(|| by_suffix("-windows-x64.msi"))
+                    .flatten()
+            }),
+        // Never fall back to a different CPU architecture on Linux (avoids Exec format error, #60).
+        TargetPlatform::LinuxTarGz => by_suffix(&format!("-linux-{arch}.tar.gz")),
     }
 }
 
@@ -712,8 +739,18 @@ async fn apply_verified_update_with_options(
         .map_err(|e| UpdateError::Http(format!("SHA256SUMS.txt is not valid UTF-8: {e}")))?;
 
     let update_dir = cfg.data_dir.join("updates").join(&safe_tag);
-    tokio::fs::create_dir_all(&update_dir).await?;
-    restrict_update_path_permissions(&update_dir);
+    let update_dir_bg = update_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), UpdateError> {
+        std::fs::create_dir_all(&update_dir_bg)?;
+        restrict_update_path_permissions(&update_dir_bg, true)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        UpdateError::Io(std::io::Error::other(format!(
+            "updater staging task panicked: {e}"
+        )))
+    })??;
     let dest_path = update_dir.join(safe_asset_name);
     let tmp_path = update_dir.join(format!(".{safe_asset_name}.{}.part", OperationId::new()));
     let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
@@ -733,12 +770,27 @@ async fn apply_verified_update_with_options(
     let actual_sha256 =
         download_asset_streaming(asset_resp, &tmp_path, max_asset_bytes, safe_asset_name).await?;
     verify_sha256sums_entry(&sums_txt, safe_asset_name, &actual_sha256)?;
-    atomic_replace_file(&tmp_path, &dest_path)?;
-    tmp_guard.disarm();
-    restrict_update_path_permissions(&dest_path);
-
+    let tmp_for_swap = tmp_path.clone();
+    let dest_for_swap = dest_path.clone();
+    let dir_for_launch = update_dir.clone();
     let (installer_launched, next_step) =
-        launch_or_describe_install(platform, &dest_path, &update_dir, !allow_loopback_http)?;
+        tokio::task::spawn_blocking(move || -> Result<(bool, String), UpdateError> {
+            atomic_replace_file(&tmp_for_swap, &dest_for_swap)?;
+            restrict_update_path_permissions(&dest_for_swap, false)?;
+            launch_or_describe_install(
+                platform,
+                &dest_for_swap,
+                &dir_for_launch,
+                !allow_loopback_http,
+            )
+        })
+        .await
+        .map_err(|e| {
+            UpdateError::Io(std::io::Error::other(format!(
+                "updater finalize task panicked: {e}"
+            )))
+        })??;
+    tmp_guard.disarm();
 
     Ok(UpdateApplyResult {
         tag: sel.release.tag_name,
@@ -751,22 +803,22 @@ async fn apply_verified_update_with_options(
     })
 }
 
-fn restrict_update_path_permissions(path: &Path) {
+fn restrict_update_path_permissions(path: &Path, is_dir: bool) -> Result<(), UpdateError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = if path.is_dir() { 0o700 } else { 0o600 };
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        Ok(())
     }
     #[cfg(windows)]
     {
-        if let Err(err) = crate::secrets::restrict_windows_file_acl(path) {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "Failed to restrict Windows ACL on updater staging path"
-            );
-        }
+        crate::secrets::restrict_windows_acl(path, is_dir).map_err(|err| {
+            UpdateError::Io(std::io::Error::other(format!(
+                "failed hardening Windows ACL on updater path '{}': {err}",
+                path.display()
+            )))
+        })
     }
 }
 
@@ -838,6 +890,15 @@ async fn download_asset_streaming(
         .create_new(true)
         .open(tmp_path)
         .await?;
+    // Harden ACL on the staging file BEFORE writing or hashing downloaded bytes (closes TOCTOU, #60).
+    let acl_path = tmp_path.to_path_buf();
+    tokio::task::spawn_blocking(move || restrict_update_path_permissions(&acl_path, false))
+        .await
+        .map_err(|e| {
+            UpdateError::Io(std::io::Error::other(format!(
+                "updater ACL task panicked: {e}"
+            )))
+        })??;
 
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
@@ -885,15 +946,14 @@ fn launch_or_describe_install(
     update_dir: &Path,
     allow_spawn_installer: bool,
 ) -> Result<(bool, String), UpdateError> {
+    let ext_is_msi = asset_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
     match platform {
         TargetPlatform::WindowsMsi => {
             #[cfg(windows)]
-            if allow_spawn_installer
-                && asset_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
-            {
+            if allow_spawn_installer && ext_is_msi {
                 let abs_asset = std::fs::canonicalize(asset_path)
                     .map(|p| strip_verbatim_path(&p))
                     .unwrap_or_else(|_| strip_verbatim_path(asset_path));
@@ -917,21 +977,33 @@ fn launch_or_describe_install(
                 ));
             }
             let _ = (update_dir, allow_spawn_installer);
-            Ok((
-                false,
+            let msg = if ext_is_msi {
                 format!(
                     "Verified MSI package saved at '{}'. Run it as Administrator to complete the upgrade.",
                     asset_path.display()
-                ),
-            ))
+                )
+            } else {
+                format!(
+                    "Verified portable ZIP saved at '{}'. Stop DB2WORM, extract the updated binaries over your portable folder, and start Start-DB2WORM.cmd.",
+                    asset_path.display()
+                )
+            };
+            Ok((false, msg))
         }
-        TargetPlatform::WindowsPortable => Ok((
-            false,
-            format!(
-                "Verified portable ZIP saved at '{}'. Stop DB2WORM, extract the updated binaries over your portable folder, and start Start-DB2WORM.cmd.",
-                asset_path.display()
-            ),
-        )),
+        TargetPlatform::WindowsPortable => {
+            let msg = if ext_is_msi {
+                format!(
+                    "Verified MSI package saved at '{}'. Run it as Administrator to complete the upgrade.",
+                    asset_path.display()
+                )
+            } else {
+                format!(
+                    "Verified portable ZIP saved at '{}'. Stop DB2WORM, extract the updated binaries over your portable folder, and start Start-DB2WORM.cmd.",
+                    asset_path.display()
+                )
+            };
+            Ok((false, msg))
+        }
         TargetPlatform::LinuxTarGz => {
             let quoted = posix_shell_single_quote(&asset_path.display().to_string());
             Ok((
@@ -2035,5 +2107,65 @@ mod tests {
         assert!(non_ver_file.exists(), "non-semver file must not be touched");
 
         srv.abort();
+    }
+
+    #[test]
+    fn block5_updater_arch_selection_acl_and_extension_wording() {
+        // Exact arch mapping (no cross-arch x64 fallback on Linux/other arches, #60).
+        assert_eq!(current_release_arch_for("x86_64"), Some("x64"));
+        assert_eq!(current_release_arch_for("aarch64"), Some("arm64"));
+        assert_eq!(current_release_arch_for("riscv64"), None);
+
+        let assets = vec![
+            GitHubAsset {
+                name: "db2worm-1.0.0-linux-x64.tar.gz".to_string(),
+                browser_download_url: "https://example.invalid/linux-x64.tar.gz".to_string(),
+                size: 100,
+            },
+            GitHubAsset {
+                name: "db2worm-1.0.0-windows-x64.zip".to_string(),
+                browser_download_url: "https://example.invalid/win-x64.zip".to_string(),
+                size: 100,
+            },
+            GitHubAsset {
+                name: "db2worm-1.0.0-windows-x64.msi".to_string(),
+                browser_download_url: "https://example.invalid/win-x64.msi".to_string(),
+                size: 100,
+            },
+        ];
+        assert!(
+            pick_platform_asset_for_arch(&assets, TargetPlatform::LinuxTarGz, "arm64").is_none(),
+            "arm64 Linux must never select an x64 tarball (#60)"
+        );
+        assert_eq!(
+            pick_platform_asset_for_arch(&assets, TargetPlatform::LinuxTarGz, "x64")
+                .map(|a| a.name.as_str()),
+            Some("db2worm-1.0.0-linux-x64.tar.gz")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("upd");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(restrict_update_path_permissions(&sub, true).is_ok());
+
+        let zip_path = sub.join("pkg.zip");
+        std::fs::write(&zip_path, b"zip").unwrap();
+        assert!(restrict_update_path_permissions(&zip_path, false).is_ok());
+        let (_, zip_msg) =
+            launch_or_describe_install(TargetPlatform::WindowsMsi, &zip_path, &sub, false).unwrap();
+        assert!(
+            zip_msg.contains("portable ZIP") && !zip_msg.contains("MSI package"),
+            "fallback ZIP must describe ZIP instructions: {zip_msg}"
+        );
+
+        let msi_path = sub.join("pkg.msi");
+        std::fs::write(&msi_path, b"msi").unwrap();
+        let (_, msi_msg) =
+            launch_or_describe_install(TargetPlatform::WindowsPortable, &msi_path, &sub, false)
+                .unwrap();
+        assert!(
+            msi_msg.contains("MSI package") && !msi_msg.contains("portable ZIP"),
+            "fallback MSI must describe MSI instructions: {msi_msg}"
+        );
     }
 }

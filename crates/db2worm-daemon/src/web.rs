@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -77,6 +78,9 @@ const MAX_ACTIVE_SESSIONS: usize = 64;
 const SESSION_TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
 const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
 const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
+const LOGIN_RATE_LIMIT_MAX_BUCKETS: usize = 1024;
+const LOGIN_RATE_LIMIT_OVERFLOW_KEY: &str = "__overflow__";
+const RATE_LIMIT_AUDIT_COOLDOWN: Duration = Duration::from_secs(60);
 const HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
 const SUMMARIES_CACHE_TTL: Duration = Duration::from_secs(30);
 const SEVEN_ZIP_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -208,8 +212,10 @@ pub struct AppState {
     pub csrf_token: String,
     pub admin_token: Option<String>,
     pub session_tokens: Mutex<VecDeque<(String, Instant)>>,
-    /// Sliding-window timestamps of failed `/login` or API token attempts to throttle brute force (#119).
-    login_failures: Mutex<VecDeque<Instant>>,
+    /// Bounded per-client-IP sliding-window timestamps of failed `/login` or API token attempts (#57, #119).
+    login_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Per-client-IP cooldown timestamps throttling `auth.rate_limited` audit inserts (#57).
+    rate_limit_audit_last: Mutex<HashMap<String, Instant>>,
     /// Cooldown timestamp so repeated brute-force login failures emit at most one external alert per window.
     last_auth_alert_at: Mutex<Option<Instant>>,
     /// Active delayed WORM probe target keys to prevent duplicate grace-period tasks (#126).
@@ -251,7 +257,8 @@ impl AppState {
             csrf_token,
             admin_token,
             session_tokens: Mutex::new(VecDeque::new()),
-            login_failures: Mutex::new(VecDeque::new()),
+            login_failures: Mutex::new(HashMap::new()),
+            rate_limit_audit_last: Mutex::new(HashMap::new()),
             last_auth_alert_at: Mutex::new(None),
             active_worm_probes: Arc::new(Mutex::new(HashSet::new())),
             host_health_cache: Mutex::new(None),
@@ -358,25 +365,71 @@ impl AppState {
         sessions.retain(|(s, _)| !constant_time_eq(s.as_bytes(), candidate.as_bytes()));
     }
 
-    fn is_login_rate_limited(&self) -> bool {
-        let now = Instant::now();
-        let mut failures = self
-            .login_failures
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        failures.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
-        failures.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES
+    fn resolve_rate_limit_bucket_key(
+        buckets: &mut HashMap<String, VecDeque<Instant>>,
+        client_key: &str,
+        now: Instant,
+    ) -> String {
+        buckets.retain(|_, q| {
+            q.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+            !q.is_empty()
+        });
+        if buckets.contains_key(client_key) || buckets.len() < LOGIN_RATE_LIMIT_MAX_BUCKETS {
+            client_key.to_string()
+        } else {
+            LOGIN_RATE_LIMIT_OVERFLOW_KEY.to_string()
+        }
     }
 
-    fn record_login_failure(&self) -> usize {
+    fn is_login_rate_limited(&self, client_key: &str) -> bool {
         let now = Instant::now();
-        let mut failures = self
+        let mut buckets = self
             .login_failures
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        failures.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+        buckets.retain(|_, q| {
+            q.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+            !q.is_empty()
+        });
+        if let Some(failures) = buckets.get(client_key) {
+            return failures.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES;
+        }
+        buckets.len() >= LOGIN_RATE_LIMIT_MAX_BUCKETS
+            && buckets
+                .get(LOGIN_RATE_LIMIT_OVERFLOW_KEY)
+                .is_some_and(|q| q.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES)
+    }
+
+    fn record_login_failure(&self, client_key: &str) -> usize {
+        let now = Instant::now();
+        let mut buckets = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let key = Self::resolve_rate_limit_bucket_key(&mut buckets, client_key, now);
+        let failures = buckets.entry(key).or_default();
         failures.push_back(now);
         failures.len()
+    }
+
+    fn should_record_rate_limit_audit(&self, client_key: &str) -> bool {
+        let now = Instant::now();
+        let mut last_map = self
+            .rate_limit_audit_last
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        last_map.retain(|_, ts| now.saturating_duration_since(*ts) < RATE_LIMIT_AUDIT_COOLDOWN);
+        let key =
+            if last_map.contains_key(client_key) || last_map.len() < LOGIN_RATE_LIMIT_MAX_BUCKETS {
+                client_key.to_string()
+            } else {
+                LOGIN_RATE_LIMIT_OVERFLOW_KEY.to_string()
+            };
+        if last_map.contains_key(&key) {
+            return false;
+        }
+        last_map.insert(key, now);
+        true
     }
 
     fn try_claim_auth_alert_slot(&self) -> bool {
@@ -392,11 +445,11 @@ impl AppState {
         true
     }
 
-    fn clear_login_failures(&self) {
+    fn clear_login_failures(&self, client_key: &str) {
         self.login_failures
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clear();
+            .remove(client_key);
     }
 
     /// Returns a zero-copy shared reference (`Arc<DaemonConfig>`) to the active configuration,
@@ -552,7 +605,52 @@ fn request_is_https(headers: &HeaderMap) -> bool {
         })
 }
 
+fn canonical_ip_key(ip: IpAddr) -> String {
+    ip.to_canonical().to_string()
+}
+
+/// Derives a bounded rate-limit bucket key per client IP (`ConnectInfo<SocketAddr>`).
+/// Only trusts `X-Forwarded-For` (rightmost valid IP) or `X-Real-IP` when the immediate peer
+/// (or bind address when `ConnectInfo` is absent in unit tests) is loopback behind a trusted
+/// local reverse proxy such as `tailscale serve` (#57).
+fn extract_client_rate_limit_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> String {
+    let trust_forwarded = is_loopback_bind(&state.config_arc().bind_addr)
+        && peer_ip.is_none_or(|ip| ip.is_loopback());
+    if trust_forwarded {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(ip) = xff
+                .split(',')
+                .rev()
+                .find_map(|part| part.trim().parse::<IpAddr>().ok())
+        {
+            return canonical_ip_key(ip);
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return canonical_ip_key(real_ip);
+        }
+    }
+    peer_ip
+        .map(canonical_ip_key)
+        .unwrap_or_else(|| "local".to_string())
+}
+
 fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    verify_admin_token_with_peer(state, headers, None)
+}
+
+fn verify_admin_token_with_peer(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> Result<(), (StatusCode, String)> {
     let Some(expected) = state.admin_token.as_deref() else {
         return Ok(());
     };
@@ -570,19 +668,20 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
                 .map(str::trim)
         });
     if let Some(tok) = supplied {
-        // Check valid token BEFORE rate-limit rejection so a legitimate admin can always
-        // authenticate even while an attacker trips the global brute-force counter (#40).
-        if constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
-            state.clear_login_failures();
-            return Ok(());
-        }
-        if state.is_login_rate_limited() {
-            if let Ok(cat) = state.catalog.lock() {
+        let client_key = extract_client_rate_limit_key(state, headers, peer_ip);
+        // Enforce per-client-IP rate limit BEFORE comparing the token so attackers cannot
+        // brute-force at wire speed after tripping the lockout threshold (#57).
+        if state.is_login_rate_limited(&client_key) {
+            if state.should_record_rate_limit_audit(&client_key)
+                && let Ok(cat) = state.catalog.lock()
+            {
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     OperationId::new(),
                     "auth.rate_limited",
                     "E_RATE_LIMITED",
-                    "API token authentication blocked by brute-force rate limit",
+                    format!(
+                        "API token authentication blocked by brute-force rate limit (client={client_key})"
+                    ),
                 ));
             }
             return Err((
@@ -590,13 +689,17 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
                 "Too many failed authentication attempts. Please wait 5 minutes.".to_string(),
             ));
         }
-        let failures = state.record_login_failure();
+        if constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
+            state.clear_login_failures(&client_key);
+            return Ok(());
+        }
+        let failures = state.record_login_failure(&client_key);
         if let Ok(cat) = state.catalog.lock() {
             let _ = cat.record_audit_event(&AuditEvent::failure(
                 OperationId::new(),
                 "auth.token_rejected",
                 "E_UNAUTHORIZED",
-                "Rejected invalid API Bearer/X-DB2WORM-Token header",
+                format!("Rejected invalid API Bearer/X-DB2WORM-Token header (client={client_key})"),
             ));
         }
         maybe_dispatch_auth_brute_force_alert(state, "API token", failures);
@@ -700,6 +803,7 @@ async fn login_page_handler(
 
 async fn login_submit_handler(
     State(state): State<Arc<AppState>>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -708,35 +812,40 @@ async fn login_submit_handler(
     };
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let peer_ip = peer.map(|axum::Extension(ci)| ci.0.ip());
+    let client_key = extract_client_rate_limit_key(&state, &headers, peer_ip);
+    // Enforce per-client-IP rate limit BEFORE comparing the token (#57).
+    if state.is_login_rate_limited(&client_key) {
+        if state.should_record_rate_limit_audit(&client_key)
+            && let Ok(cat) = state.catalog.lock()
+        {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                OperationId::new(),
+                "auth.rate_limited",
+                "E_RATE_LIMITED",
+                format!("Web UI login blocked by brute-force rate limit (client={client_key})"),
+            ));
+        }
+        let msg = if locale == Locale::De {
+            "Zu viele fehlgeschlagene Anmeldeversuche. Bitte 5 Minuten warten."
+        } else {
+            "Too many failed login attempts. Please wait 5 minutes and try again."
+        };
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html(render_login_html(Some(msg), locale, theme)),
+        )
+            .into_response();
+    }
     let supplied = extract_urlencoded_field(&body, "token").unwrap_or_default();
     if !constant_time_eq(supplied.trim().as_bytes(), expected.as_bytes()) {
-        if state.is_login_rate_limited() {
-            if let Ok(cat) = state.catalog.lock() {
-                let _ = cat.record_audit_event(&AuditEvent::failure(
-                    OperationId::new(),
-                    "auth.rate_limited",
-                    "E_RATE_LIMITED",
-                    "Web UI login blocked by brute-force rate limit",
-                ));
-            }
-            let msg = if locale == Locale::De {
-                "Zu viele fehlgeschlagene Anmeldeversuche. Bitte 5 Minuten warten."
-            } else {
-                "Too many failed login attempts. Please wait 5 minutes and try again."
-            };
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Html(render_login_html(Some(msg), locale, theme)),
-            )
-                .into_response();
-        }
-        let failures = state.record_login_failure();
+        let failures = state.record_login_failure(&client_key);
         if let Ok(cat) = state.catalog.lock() {
             let _ = cat.record_audit_event(&AuditEvent::failure(
                 OperationId::new(),
                 "auth.login_failed",
                 "E_UNAUTHORIZED",
-                "Rejected invalid Web UI admin login attempt",
+                format!("Rejected invalid Web UI admin login attempt (client={client_key})"),
             ));
         }
         maybe_dispatch_auth_brute_force_alert(&state, "Web UI login", failures);
@@ -751,7 +860,7 @@ async fn login_submit_handler(
         )
             .into_response();
     }
-    state.clear_login_failures();
+    state.clear_login_failures(&client_key);
     if let Ok(cat) = state.catalog.lock() {
         let _ = cat.record_audit_event(&AuditEvent::success(
             OperationId::new(),
@@ -851,7 +960,11 @@ async fn security_and_auth_middleware(
         p == "/health" || p == "/login" || p == "/logout" || is_static_asset
     };
     let mut resp = if !is_public && state.admin_token.is_some() {
-        if let Err((status, msg)) = verify_admin_token(&state, req.headers()) {
+        let peer_ip = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        if let Err((status, msg)) = verify_admin_token_with_peer(&state, req.headers(), peer_ip) {
             let p = req.uri().path();
             let wants_html = req
                 .headers()
@@ -3653,19 +3766,90 @@ async fn add_database_handler(
         .retain(|d| !d.name.eq_ignore_ascii_case(&target.name));
     candidate.databases.push(target.clone());
 
+    if let Err(err) = candidate.validate() {
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "databases.add",
+                "E_DB_CONFIG",
+                err.to_string(),
+            ));
+        }
+        return render_settings_page_async(
+            current,
+            state.config_path.clone(),
+            state.csrf_token.clone(),
+            ui_locale,
+            ui_theme,
+            format!("Rejected database target: {err} (op={op_id})"),
+            true,
+        )
+        .await
+        .into_response();
+    }
+    // Validate & store the Vault secret BEFORE persisting config changes so broken targets
+    // never get committed when the secret key is rejected or Vault storage fails (#73).
+    if !windows_auth && let (Some(key), Some(raw_pw)) = (password_env.clone(), vault_pw_raw.clone())
+    {
+        if let Err(err) = validate_secret_key(&key) {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "databases.add",
+                    "E_SECRET_KEY",
+                    err.to_string(),
+                ));
+            }
+            return render_settings_page_async(
+                current,
+                state.config_path.clone(),
+                state.csrf_token.clone(),
+                ui_locale,
+                ui_theme,
+                format!("Rejected database target secret key: {err} (op={op_id})"),
+                true,
+            )
+            .await
+            .into_response();
+        }
+        let dd = candidate.data_dir.clone();
+        let vault_res = tokio::task::spawn_blocking(move || save_secret(&dd, &key, &raw_pw)).await;
+        let vault_err = match vault_res {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(ve) = vault_err {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "databases.add",
+                    "E_VAULT_SAVE",
+                    ve.clone(),
+                ));
+            }
+            return render_settings_page_async(
+                current,
+                state.config_path.clone(),
+                state.csrf_token.clone(),
+                ui_locale,
+                ui_theme,
+                format!(
+                    "Rejected database target '{}': storing password in Secret Vault failed: {ve} (op={op_id})",
+                    target.name
+                ),
+                true,
+            )
+            .await
+            .into_response();
+        }
+    }
+
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
-            let mut vault_err: Option<String> = None;
-            if !windows_auth
-                && let (Some(key), Some(raw_pw)) = (password_env.clone(), vault_pw_raw.clone())
-            {
-                let dd = candidate.data_dir.clone();
-                match tokio::task::spawn_blocking(move || save_secret(&dd, &key, &raw_pw)).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => vault_err = Some(e.to_string()),
-                    Err(e) => vault_err = Some(e.to_string()),
-                }
-            }
             state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -3675,20 +3859,7 @@ async fn add_database_handler(
                     format!("Configured {:?} database '{}'", target.engine, target.name),
                 ));
             }
-            let (msg, is_err) = if let Some(ve) = vault_err {
-                (
-                    format!(
-                        "Saved database target '{}', but storing password in Secret Vault failed: {ve} (op={op_id})",
-                        target.name
-                    ),
-                    true,
-                )
-            } else {
-                (
-                    format!("Saved database target '{}' (op={op_id}).", target.name),
-                    false,
-                )
-            };
+            let msg = format!("Saved database target '{}' (op={op_id}).", target.name);
             render_settings_page_async(
                 candidate,
                 state.config_path.clone(),
@@ -3696,7 +3867,7 @@ async fn add_database_handler(
                 ui_locale,
                 ui_theme,
                 msg,
-                is_err,
+                false,
             )
             .await
             .into_response()
@@ -4794,7 +4965,7 @@ fn resolve_db_connection_request(
             let trust_ok = !(engine == DatabaseEngine::MsSql
                 && !c.trust_server_certificate
                 && trust_server_certificate);
-            env_ok && tls_ok && trust_ok
+            !c.windows_auth && env_ok && tls_ok && trust_ok
         });
         let allowed_db = matching_dbs.iter().any(|d| {
             let saved_env = d
@@ -4808,7 +4979,7 @@ fn resolve_db_connection_request(
                 && !d.trust_server_certificate
                 && trust_server_certificate);
             // Legacy `[[databases]]` entries enforce TLS by default.
-            env_ok && encrypt_connection && trust_ok
+            !d.windows_auth && env_ok && encrypt_connection && trust_ok
         });
         if !allowed_conn && !allowed_db {
             return Err(
@@ -5515,6 +5686,95 @@ async fn quick_save_connection_handler(
         .retain(|c| !c.id.eq_ignore_ascii_case(&id));
     candidate.connections.push(conn);
 
+    if let Err(err) = candidate.validate() {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cat.record_audit_event(&AuditEvent::failure(
+            op_id,
+            "connections.quick_save",
+            "E_DB_CONFIG",
+            err.to_string(),
+        ));
+        return Json(QuickSaveConnectionResponse {
+            ok: false,
+            operation_id: op_id.to_string(),
+            connection_id: String::new(),
+            connection_name: String::new(),
+            engine: String::new(),
+            endpoint: String::new(),
+            summary: format!("Rejected DBMS connection: {err}"),
+        })
+        .into_response();
+    }
+
+    // Validate & persist the Vault secret BEFORE saving config so failed secret writes never
+    // leave a broken connection persisted (#73).
+    let mut vault_note = String::new();
+    if !windows_auth && let (Some(key), Some(pw)) = (password_env, raw_pw) {
+        if let Err(err) = validate_secret_key(&key) {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "connections.quick_save",
+                "E_SECRET_KEY",
+                err.to_string(),
+            ));
+            return Json(QuickSaveConnectionResponse {
+                ok: false,
+                operation_id: op_id.to_string(),
+                connection_id: String::new(),
+                connection_name: String::new(),
+                engine: String::new(),
+                endpoint: String::new(),
+                summary: format!("Rejected secret key name: {err}"),
+            })
+            .into_response();
+        }
+        let dd = candidate.data_dir.clone();
+        match tokio::task::spawn_blocking(move || save_secret(&dd, &key, &pw)).await {
+            Ok(Ok(saved_key)) => {
+                vault_note = format!(" (password encrypted in Vault under {saved_key})");
+            }
+            Ok(Err(err)) => {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "connections.quick_save",
+                    "E_VAULT_SAVE",
+                    err.to_string(),
+                ));
+                return Json(QuickSaveConnectionResponse {
+                    ok: false,
+                    operation_id: op_id.to_string(),
+                    connection_id: String::new(),
+                    connection_name: String::new(),
+                    engine: String::new(),
+                    endpoint: String::new(),
+                    summary: format!("Storing password in Vault failed (config unchanged): {err}"),
+                })
+                .into_response();
+            }
+            Err(join_err) => {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "connections.quick_save",
+                    "E_VAULT_SAVE",
+                    join_err.to_string(),
+                ));
+                return Json(QuickSaveConnectionResponse {
+                    ok: false,
+                    operation_id: op_id.to_string(),
+                    connection_id: String::new(),
+                    connection_name: String::new(),
+                    engine: String::new(),
+                    endpoint: String::new(),
+                    summary: format!("Vault worker failed (config unchanged): {join_err}"),
+                })
+                .into_response();
+            }
+        }
+    }
+
     if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
         return Json(QuickSaveConnectionResponse {
             ok: false,
@@ -5529,44 +5789,6 @@ async fn quick_save_connection_handler(
     }
 
     state.replace_config(candidate.clone());
-
-    let mut vault_note = String::new();
-    if !windows_auth && let (Some(key), Some(pw)) = (password_env, raw_pw) {
-        let dd = candidate.data_dir.clone();
-        match tokio::task::spawn_blocking(move || save_secret(&dd, &key, &pw)).await {
-            Ok(Ok(saved_key)) => {
-                vault_note = format!(" (password encrypted in Vault under {saved_key})");
-            }
-            Ok(Err(err)) => {
-                return Json(QuickSaveConnectionResponse {
-                    ok: false,
-                    operation_id: op_id.to_string(),
-                    connection_id: id,
-                    connection_name: name,
-                    engine: format!("{engine:?}"),
-                    endpoint,
-                    summary: format!(
-                        "Connection saved to config, but storing password in Vault failed: {err}"
-                    ),
-                })
-                .into_response();
-            }
-            Err(join_err) => {
-                return Json(QuickSaveConnectionResponse {
-                    ok: false,
-                    operation_id: op_id.to_string(),
-                    connection_id: id,
-                    connection_name: name,
-                    engine: format!("{engine:?}"),
-                    endpoint,
-                    summary: format!(
-                        "Connection saved to config, but vault worker failed: {join_err}"
-                    ),
-                })
-                .into_response();
-            }
-        }
-    }
     {
         let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
         let _ = cat.record_audit_event(&AuditEvent::success(

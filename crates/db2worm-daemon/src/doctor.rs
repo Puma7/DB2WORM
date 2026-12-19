@@ -53,10 +53,24 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     let now = Utc::now();
     let mut checks = Vec::new();
 
-    // 0. Load SecretVault once up front so corruption is surfaced explicitly as Fail (#125)
-    let vault_snapshot = match SecretVault::load(&cfg.data_dir) {
+    // 0. Load SecretVault once up front off Tokio workers so corruption surfaces explicitly as Fail (#74, #125)
+    let dd_vault = cfg.data_dir.clone();
+    let (vault_exists, vault_res) = tokio::task::spawn_blocking(move || {
+        let exists = vault_file_path(&dd_vault).exists();
+        (exists, SecretVault::load(&dd_vault))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            false,
+            Err(crate::secrets::VaultError::Io(std::io::Error::other(
+                format!("vault load task panicked: {e}"),
+            ))),
+        )
+    });
+    let vault_snapshot = match vault_res {
         Ok(v) => {
-            if vault_file_path(&cfg.data_dir).exists() {
+            if vault_exists {
                 checks.push(DoctorCheck {
                     name: "secret_vault".to_string(),
                     status: CheckStatus::Ok,
@@ -303,8 +317,18 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         });
     } else {
         let is_loopback = crate::config::is_loopback_bind(&cfg.bind_addr);
-        match crate::secrets::resolve_admin_token(&cfg.data_dir) {
-            Ok(Some((_, src))) => checks.push(DoctorCheck {
+        // Reuse loaded `vault_snapshot` instead of locking/loading the vault twice (#74).
+        let admin_tok_src = std::env::var(crate::secrets::ADMIN_TOKEN_VAULT_KEY)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|_| crate::secrets::SecretSource::Env)
+            .or_else(|| {
+                vault_snapshot
+                    .admin_token()
+                    .map(|_| crate::secrets::SecretSource::Vault)
+            });
+        match admin_tok_src {
+            Some(src) => checks.push(DoctorCheck {
                 name: "web_ui_bind_guard".to_string(),
                 status: CheckStatus::Ok,
                 detail: format!(
@@ -314,7 +338,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                     src.as_str()
                 ),
             }),
-            Ok(None) if is_loopback => checks.push(DoctorCheck {
+            None if is_loopback => checks.push(DoctorCheck {
                 name: "web_ui_bind_guard".to_string(),
                 status: CheckStatus::Ok,
                 detail: format!(
@@ -322,7 +346,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                     cfg.bind_addr, cfg.network_profile
                 ),
             }),
-            Ok(None) => checks.push(DoctorCheck {
+            None => checks.push(DoctorCheck {
                 name: "web_ui_bind_guard".to_string(),
                 status: CheckStatus::Fail,
                 detail: format!(
@@ -330,28 +354,43 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                     cfg.bind_addr
                 ),
             }),
-            Err(err) => checks.push(DoctorCheck {
-                name: "web_ui_bind_guard".to_string(),
-                status: CheckStatus::Fail,
-                detail: format!("Cannot verify admin auth token in Secret Vault: {err}"),
-            }),
         }
     }
 
-    // 4. Local staging DiskGuard + writability check (#64)
+    // 4. Local staging DiskGuard + writability check off Tokio worker threads (#64, #74)
     let disk_cfg = DiskGuardConfig::default();
     let min_req = required_staging_bytes(0, BackupKind::Log, &disk_cfg);
-    match check_available_space(&cfg.data_dir, min_req) {
-        Ok(res) => {
-            let staging_probe_dir = cfg.data_dir.join("staging");
-            let write_err = std::fs::create_dir_all(&staging_probe_dir)
+    let dd_disk = cfg.data_dir.clone();
+    let disk_probe = tokio::task::spawn_blocking(move || {
+        let space = check_available_space(&dd_disk, min_req);
+        let staging_probe_dir = dd_disk.join("staging");
+        let write_err = space.as_ref().ok().and_then(|_| {
+            std::fs::create_dir_all(&staging_probe_dir)
                 .err()
                 .or_else(|| {
                     let probe_file = staging_probe_dir.join(format!(".doctor_{op_id}.tmp"));
                     let r = std::fs::write(&probe_file, b"ok").err();
                     let _ = std::fs::remove_file(&probe_file);
                     r
-                });
+                })
+        });
+        (space, staging_probe_dir, write_err)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            Err(db2worm_core::CoreError::Io {
+                path: cfg.data_dir.display().to_string(),
+                source: std::io::Error::other(format!("disk probe panicked: {e}")),
+            }),
+            cfg.data_dir.join("staging"),
+            None,
+        )
+    });
+    match disk_probe.0 {
+        Ok(res) => {
+            let staging_probe_dir = disk_probe.1;
+            let write_err = disk_probe.2;
             if let Some(err) = write_err {
                 checks.push(DoctorCheck {
                     name: "disk_guard".to_string(),
@@ -395,16 +434,34 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }),
     }
 
-    // 4b. Check custom per-job `options.temp_staging_dir` writability & DiskGuard (#125)
+    // 4b. Check custom per-job `options.temp_staging_dir` writability & DiskGuard (#74, #125)
     for job in cfg.jobs.iter().filter(|j| j.enabled) {
         if let Some(ref custom_dir) = job.options.temp_staging_dir
             && !custom_dir.as_os_str().is_empty()
         {
-            let write_err = std::fs::create_dir_all(custom_dir).err().or_else(|| {
-                let probe_file = custom_dir.join(format!(".doctor_{op_id}.tmp"));
-                let r = std::fs::write(&probe_file, b"ok").err();
-                let _ = std::fs::remove_file(&probe_file);
-                r
+            let cd = custom_dir.clone();
+            let (write_err, space_res) = tokio::task::spawn_blocking(move || {
+                let w_err = std::fs::create_dir_all(&cd).err().or_else(|| {
+                    let probe_file = cd.join(format!(".doctor_{op_id}.tmp"));
+                    let r = std::fs::write(&probe_file, b"ok").err();
+                    let _ = std::fs::remove_file(&probe_file);
+                    r
+                });
+                let s_res = if w_err.is_none() {
+                    Some(check_available_space(&cd, min_req))
+                } else {
+                    None
+                };
+                (w_err, s_res)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    Some(std::io::Error::other(format!(
+                        "staging probe panicked: {e}"
+                    ))),
+                    None,
+                )
             });
             if let Some(err) = write_err {
                 checks.push(DoctorCheck {
@@ -415,8 +472,8 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                         custom_dir.display()
                     ),
                 });
-            } else {
-                match check_available_space(custom_dir, min_req) {
+            } else if let Some(space) = space_res {
+                match space {
                     Ok(res) => checks.push(DoctorCheck {
                         name: format!("job_staging:{}", job.id),
                         status: CheckStatus::Ok,
@@ -684,6 +741,19 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         else {
             continue;
         };
+        if job.selection_mode == DatabaseSelectionMode::Selected
+            && job.selected_databases.iter().all(|s| s.trim().is_empty())
+        {
+            checks.push(DoctorCheck {
+                name: format!("job_db:{}", job.id),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "Enabled backup job '{}' uses Selected mode with 0 databases selected (every run will fail with E_NO_DATABASES, #74)",
+                    job.name
+                ),
+            });
+            continue;
+        }
         if conn_status.get(&cid) != Some(&CheckStatus::Ok) {
             continue;
         }
@@ -774,6 +844,35 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                 ),
             });
         }
+    }
+
+    // 8. Verify standby_state.json integrity (matches scheduler fail-closed `load_checked`, #74).
+    let dd_sb = cfg.data_dir.clone();
+    let sb_res = tokio::task::spawn_blocking(move || {
+        crate::standby::StandbyStateStore::load_checked(&dd_sb)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("standby state check panicked: {e}")));
+    match sb_res {
+        Ok(store) => {
+            if !cfg.restore_tasks.is_empty() || !store.entries.is_empty() {
+                checks.push(DoctorCheck {
+                    name: "standby_state".to_string(),
+                    status: CheckStatus::Ok,
+                    detail: format!(
+                        "standby_state.json readable ({} tracked database(s))",
+                        store.entries.len()
+                    ),
+                });
+            }
+        }
+        Err(err) => checks.push(DoctorCheck {
+            name: "standby_state".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "standby_state.json is corrupt or unreadable (live standby mirroring is halted): {err}"
+            ),
+        }),
     }
 
     let passed = checks.iter().all(|c| c.status != CheckStatus::Fail);
@@ -1547,5 +1646,60 @@ mod tests {
                         && c.detail.contains("vault"))
             );
         }
+
+        // Issue #74: corrupt standby_state.json, empty Selected job, and invalid config via load_unvalidated.
+        let b5_dir = tempfile::tempdir().unwrap();
+        let mut b5_cfg = DaemonConfig {
+            data_dir: b5_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        b5_cfg.storage.local_path = Some(b5_dir.path().join("worm"));
+        b5_cfg.storage.retention_days = 365_001; // invalid config
+        b5_cfg.connections.push(crate::jobs::DbmsConnectionConfig {
+            id: "c1".to_string(),
+            name: "Local".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        b5_cfg.jobs.push(crate::jobs::BackupJobConfig {
+            id: "empty-sel".to_string(),
+            name: "Empty Selected".to_string(),
+            connection_id: "c1".to_string(),
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: Vec::new(),
+            enabled: true,
+            ..Default::default()
+        });
+        std::fs::write(b5_dir.path().join("standby_state.json"), b"{corrupt").unwrap();
+        let b5_rep = run_doctor(&b5_cfg, Locale::En).await;
+        assert!(!b5_rep.passed);
+        assert!(
+            b5_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "config" && c.status == CheckStatus::Fail)
+        );
+        assert!(
+            b5_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "job_db:empty-sel" && c.status == CheckStatus::Fail)
+        );
+        assert!(
+            b5_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "standby_state" && c.status == CheckStatus::Fail)
+        );
     }
 }

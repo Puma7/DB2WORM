@@ -203,8 +203,18 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ServiceLogMakeWriter {
     }
 }
 
+fn escape_systemd_working_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(['\r', '\n'], "")
+        .replace('%', "%%")
+}
+
 fn quote_systemd_path(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace(['\r', '\n'], "");
+    let raw = path
+        .to_string_lossy()
+        .replace(['\r', '\n'], "")
+        .replace('%', "%%")
+        .replace('$', "$$");
     if raw
         .chars()
         .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$'))
@@ -236,7 +246,7 @@ Wants=network-online.target
 Type=simple
 User=db2worm
 Group=db2worm
-WorkingDirectory={data}
+WorkingDirectory={work_dir}
 EnvironmentFile=-/etc/db2worm/db2worm.env
 ExecStart={bin} serve --config {cfg}
 Restart=on-failure
@@ -251,6 +261,7 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 "#,
+        work_dir = escape_systemd_working_dir(data_dir),
         bin = quote_systemd_path(binary_path),
         cfg = quote_systemd_path(config_path),
         data = quote_systemd_path(data_dir),
@@ -653,6 +664,23 @@ mod tests {
                 .join("catalog.db")
                 .is_file(),
             "relative data_dir must resolve under config parent directory"
+        );
+    }
+
+    #[test]
+    fn systemd_unit_escapes_working_dir_unquoted_and_execstart_specifiers() {
+        let unit = render_systemd_unit(
+            Path::new("/opt/db2worm 100%/$bin/db2wormd"),
+            Path::new("/etc/db2worm %cfg/$prod/db2worm.toml"),
+            Path::new("/var/lib/db2worm data/%state/$home"),
+        );
+        assert!(
+            unit.contains("WorkingDirectory=/var/lib/db2worm data/%%state/$home\n"),
+            "WorkingDirectory must be unquoted and escape % -> %% (#75):\n{unit}"
+        );
+        assert!(
+            unit.contains("ExecStart=\"/opt/db2worm 100%%/$$bin/db2wormd\" serve --config \"/etc/db2worm %%cfg/$$prod/db2worm.toml\""),
+            "ExecStart must escape % -> %% and $ -> $$ (#75):\n{unit}"
         );
     }
 }
