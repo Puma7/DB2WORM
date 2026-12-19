@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -6,8 +6,8 @@ use db2worm_archiver::{
     MIN_SAFE_SEVEN_ZIP_VERSION, SevenZipArchiver, SevenZipConfig, is_known_vulnerable_version,
 };
 use db2worm_core::{
-    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, Locale, OperationId, check_available_space,
-    required_staging_bytes,
+    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, Locale, OperationId, SecretString,
+    check_available_space, required_staging_bytes,
 };
 use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
 use db2worm_db_postgres::{
@@ -26,9 +26,8 @@ use crate::jobs::{
     format_worm_locked_space_summary, next_job_action_after,
 };
 use crate::pipeline::{check_network_gate, open_configured_storage};
-use crate::producers::MsSqlBackupProducer;
 use crate::scheduler::{ScheduledAction, next_due_action_after};
-use crate::secrets::{SecretVault, vault_file_path};
+use crate::secrets::{ADMIN_TOKEN_VAULT_KEY, SecretVault, vault_file_path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,10 +51,91 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+/// Optional transient overrides for running `doctor` against an unsaved wizard draft configuration
+/// without writing secrets to disk or exposing stored vault/env credentials to unsaved endpoints (#92).
+#[derive(Debug, Default, Clone)]
+pub struct DoctorRunOptions {
+    /// Transient in-memory one-time secrets supplied by an interactive wizard draft (never persisted).
+    pub secret_overrides: HashMap<String, SecretString>,
+    /// Canonical secret keys that must NOT fall back to stored Secret Vault or process env (#92).
+    pub blocked_stored_keys: HashSet<String>,
+    /// When set, fails `storage` immediately without opening storage (e.g. unsaved SMB/S3 target).
+    pub storage_exfil_block_reason: Option<String>,
+    /// When set, fails live DB checks immediately without connecting (e.g. unsaved DB target).
+    pub db_exfil_block_reason: Option<String>,
+}
+
+struct EffectiveSecrets {
+    vault: SecretVault,
+    overrides: HashMap<String, SecretString>,
+    blocked: HashSet<String>,
+}
+
+impl EffectiveSecrets {
+    fn new(vault: SecretVault, options: &DoctorRunOptions) -> Self {
+        let overrides = options
+            .secret_overrides
+            .iter()
+            .filter_map(|(k, v)| {
+                let ck = k.trim().to_ascii_uppercase();
+                // Preserve leading/trailing whitespace in secret values while rejecting blank strings.
+                (!ck.is_empty()
+                    && !v.expose().trim().is_empty()
+                    && !ck.eq_ignore_ascii_case(ADMIN_TOKEN_VAULT_KEY))
+                .then(|| (ck, v.clone()))
+            })
+            .collect();
+        let blocked = options
+            .blocked_stored_keys
+            .iter()
+            .map(|k| k.trim().to_ascii_uppercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        Self {
+            vault,
+            overrides,
+            blocked,
+        }
+    }
+
+    fn resolve(&self, key: &str) -> Option<SecretString> {
+        let trimmed = key.trim();
+        let canonical = trimmed.to_ascii_uppercase();
+        if canonical.is_empty() || canonical.eq_ignore_ascii_case(ADMIN_TOKEN_VAULT_KEY) {
+            return None;
+        }
+        if let Some(ov) = self.overrides.get(&canonical) {
+            return Some(ov.clone());
+        }
+        if self.blocked.contains(&canonical) {
+            return None;
+        }
+        // Pass original trimmed spelling so case-sensitive Unix env vars (e.g. `erp_password`) resolve first.
+        self.vault.resolve(trimmed)
+    }
+
+    fn is_configured(&self, key: &str) -> bool {
+        self.resolve(key).is_some()
+    }
+
+    fn admin_token(&self) -> Option<SecretString> {
+        self.vault.admin_token()
+    }
+}
+
 /// Runs a comprehensive pre-flight audit of all DB2WORM security & reliability barriers
 /// (config, next scheduled runs, 7-Zip CVE check, network gate, staging DiskGuard, storage read/write probe,
 /// required secrets, and live per-database reachability/privileges) without ever printing secret values (#64, #68, #70).
 pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
+    run_doctor_with_options(cfg, locale, &DoctorRunOptions::default()).await
+}
+
+/// Same as [`run_doctor`], additionally supporting transient wizard-draft overrides and anti-exfiltration guards (#92).
+pub async fn run_doctor_with_options(
+    cfg: &DaemonConfig,
+    locale: Locale,
+    options: &DoctorRunOptions,
+) -> DoctorReport {
     let op_id = OperationId::new();
     let now = Utc::now();
     let mut checks = Vec::new();
@@ -98,6 +178,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
             SecretVault::default()
         }
     };
+    let secrets = EffectiveSecrets::new(vault_snapshot, options);
 
     // 1. Config, role, legacy databases, multi-server jobs & standby restore tasks (#102, #125)
     let is_hotspare = cfg.server.role == ServerRole::Hotspare;
@@ -387,7 +468,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
             .filter(|v| !v.trim().is_empty())
             .map(|_| crate::secrets::SecretSource::Env)
             .or_else(|| {
-                vault_snapshot
+                secrets
                     .admin_token()
                     .map(|_| crate::secrets::SecretSource::Vault)
             });
@@ -561,9 +642,15 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     }
 
     // 5. Storage target: write + read-back small probe object under `_worm_probes` (#64, #70)
-    let smb_pw = vault_snapshot.resolve("DB2WORM_SMB_PASSWORD");
+    let smb_pw = secrets.resolve("DB2WORM_SMB_PASSWORD");
     let assessment = cfg.storage.vendor_profile.assess(locale);
-    if !network_gate_ok {
+    if let Some(ref block_reason) = options.storage_exfil_block_reason {
+        checks.push(DoctorCheck {
+            name: "storage".to_string(),
+            status: CheckStatus::Fail,
+            detail: block_reason.clone(),
+        });
+    } else if !network_gate_ok {
         checks.push(DoctorCheck {
             name: "storage".to_string(),
             status: CheckStatus::Fail,
@@ -701,7 +788,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     let mut missing_required_secrets = Vec::new();
     let check_env_missing = |env_name: &str, missing: &mut Vec<String>| {
         let trimmed = env_name.trim();
-        if !trimmed.is_empty() && !vault_snapshot.source_for(trimmed).is_configured() {
+        if !trimmed.is_empty() && !secrets.is_configured(trimmed) {
             missing.push(trimmed.to_string());
         }
     };
@@ -933,11 +1020,27 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
 
     // 7. Live per-database, multi-server connection, job DBs & standby restore-task checks (#64, #102, #125)
     for db in cfg.databases.iter().filter(|d| d.enabled) {
-        checks.push(check_database_target(db, cfg.mode, &cfg.data_dir, &vault_snapshot).await);
+        if let Some(ref block_reason) = options.db_exfil_block_reason {
+            checks.push(DoctorCheck {
+                name: format!("db:{}", db.name),
+                status: CheckStatus::Fail,
+                detail: block_reason.clone(),
+            });
+        } else {
+            checks.push(check_database_target(db, cfg.mode, &secrets).await);
+        }
     }
     let mut conn_status: HashMap<String, CheckStatus> = HashMap::new();
     for conn in cfg.connections.iter().filter(|c| c.enabled) {
-        let chk = check_connection_target(conn, &vault_snapshot).await;
+        let chk = if let Some(ref block_reason) = options.db_exfil_block_reason {
+            DoctorCheck {
+                name: format!("conn:{}", conn.id),
+                status: CheckStatus::Fail,
+                detail: block_reason.clone(),
+            }
+        } else {
+            check_connection_target(conn, &secrets).await
+        };
         conn_status.insert(conn.id.trim().to_ascii_lowercase(), chk.status.clone());
         checks.push(chk);
     }
@@ -975,8 +1078,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                     let mut db_chk = check_database_target_with_opts(
                         &target,
                         cfg.mode,
-                        &cfg.data_dir,
-                        &vault_snapshot,
+                        &secrets,
                         conn.encrypt_connection,
                         job_requires_log,
                         job.options.verify_after_backup,
@@ -990,10 +1092,9 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                 let mut chk = check_all_non_system_job_target(
                     conn,
                     job,
-                    &cfg.data_dir,
                     cfg.mode,
                     job_requires_log,
-                    &vault_snapshot,
+                    &secrets,
                 )
                 .await;
                 chk.name = format!("job_db:{}:*", job.id);
@@ -1095,17 +1196,68 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_mssql_doctor_config(
+    host: &str,
+    port: Option<u16>,
+    instance_name: Option<&str>,
+    windows_auth: bool,
+    username: Option<&str>,
+    password_env: Option<&str>,
+    encrypt_connection: bool,
+    trust_server_certificate: bool,
+    ca_cert_path: Option<std::path::PathBuf>,
+    secrets: &EffectiveSecrets,
+) -> Result<MsSqlConfig, String> {
+    let auth = if windows_auth {
+        MsSqlAuth::WindowsIntegrated
+    } else {
+        let user = username.unwrap_or("").trim().to_string();
+        if user.is_empty() {
+            return Err("SQL Login selected but username is empty".to_string());
+        }
+        let pw = match password_env.map(str::trim) {
+            Some("") => return Err("SQL Login selected but password_env is empty".to_string()),
+            Some(env_name) => secrets.resolve(env_name).ok_or_else(|| {
+                format!("Missing MS SQL password '{env_name}' (env or Secret Vault)")
+            })?,
+            None => secrets.resolve("DB2WORM_DB_PASSWORD").ok_or_else(|| {
+                "Missing password_env (and DB2WORM_DB_PASSWORD is unset)".to_string()
+            })?,
+        };
+        MsSqlAuth::SqlLogin {
+            username: user,
+            password: pw,
+        }
+    };
+    let mut ms_cfg = MsSqlConfig {
+        host: host.to_string(),
+        port,
+        instance_name: instance_name.map(str::to_string),
+        auth,
+        encrypt_connection,
+        trust_server_certificate,
+        ca_cert_path,
+        hostname_in_certificate: None,
+        connect_timeout_secs: 5,
+        metadata_timeout_secs: 10,
+        backup_timeout_secs: 30,
+    };
+    if ms_cfg.port.is_none() && ms_cfg.instance_name.is_none() {
+        ms_cfg.port = Some(db2worm_db_mssql::DEFAULT_MSSQL_PORT);
+    }
+    Ok(ms_cfg)
+}
+
 async fn check_database_target(
     db: &DatabaseTargetConfig,
     mode: OperatingMode,
-    data_dir: &std::path::Path,
-    vault: &SecretVault,
+    secrets: &EffectiveSecrets,
 ) -> DoctorCheck {
     check_database_target_with_opts(
         db,
         mode,
-        data_dir,
-        vault,
+        secrets,
         true,
         mode == OperatingMode::Production,
         false,
@@ -1116,8 +1268,7 @@ async fn check_database_target(
 async fn check_database_target_with_opts(
     db: &DatabaseTargetConfig,
     _mode: OperatingMode,
-    data_dir: &std::path::Path,
-    vault: &SecretVault,
+    secrets: &EffectiveSecrets,
     encrypt_connection: bool,
     requires_log: bool,
     verify_after_backup: bool,
@@ -1125,22 +1276,27 @@ async fn check_database_target_with_opts(
     let check_name = format!("db:{}", db.name);
     match db.engine {
         DatabaseEngine::MsSql => {
-            let mut opts = crate::producers::ProducerExecutionOptions::from_legacy_target(db);
-            opts.encrypt_connection = encrypt_connection;
-            opts.secrets_data_dir = Some(data_dir.to_path_buf());
-            let producer = MsSqlBackupProducer::with_options(db.clone(), opts);
-            let mut ms_cfg = match producer.build_client_config() {
+            let ms_cfg = match build_mssql_doctor_config(
+                &db.host,
+                db.port,
+                db.instance_name.as_deref(),
+                db.windows_auth,
+                db.username.as_deref(),
+                db.password_env.as_deref(),
+                encrypt_connection,
+                db.trust_server_certificate,
+                db.ca_cert_path.clone(),
+                secrets,
+            ) {
                 Ok(c) => c,
                 Err(err) => {
                     return DoctorCheck {
                         name: check_name,
                         status: CheckStatus::Fail,
-                        detail: err.to_string(),
+                        detail: err,
                     };
                 }
             };
-            ms_cfg.connect_timeout_secs = 5;
-            ms_cfg.metadata_timeout_secs = 10;
 
             let mut client = match MsSqlClient::connect(&ms_cfg).await {
                 Ok(c) => c,
@@ -1266,7 +1422,7 @@ async fn check_database_target_with_opts(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(env_name) => match vault.resolve(env_name) {
+                Some(env_name) => match secrets.resolve(env_name) {
                     Some(secret) => Some(secret),
                     None => {
                         return DoctorCheck {
@@ -1278,7 +1434,7 @@ async fn check_database_target_with_opts(
                         };
                     }
                 },
-                None => vault.resolve("DB2WORM_DB_PASSWORD"),
+                None => secrets.resolve("DB2WORM_DB_PASSWORD"),
             };
             let mut pg_cfg = PgConfig::new(
                 db.host.clone(),
@@ -1374,74 +1530,34 @@ async fn check_database_target_with_opts(
     }
 }
 
-async fn check_connection_target(conn: &DbmsConnectionConfig, vault: &SecretVault) -> DoctorCheck {
+async fn check_connection_target(
+    conn: &DbmsConnectionConfig,
+    secrets: &EffectiveSecrets,
+) -> DoctorCheck {
     let check_name = format!("conn:{}", conn.id);
     match conn.engine {
         DatabaseEngine::MsSql => {
-            let auth = if conn.windows_auth {
-                MsSqlAuth::WindowsIntegrated
-            } else {
-                let user = conn.username.as_deref().unwrap_or("").trim().to_string();
-                if user.is_empty() {
+            let ms_cfg = match build_mssql_doctor_config(
+                &conn.host,
+                conn.port,
+                conn.instance_name.as_deref(),
+                conn.windows_auth,
+                conn.username.as_deref(),
+                conn.password_env.as_deref(),
+                conn.encrypt_connection,
+                conn.trust_server_certificate,
+                conn.ca_cert_path.clone(),
+                secrets,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
                     return DoctorCheck {
                         name: check_name,
                         status: CheckStatus::Fail,
-                        detail: "SQL Login selected but username is empty".to_string(),
+                        detail: err,
                     };
                 }
-                let pw = match conn.password_env.as_deref().map(str::trim) {
-                    Some("") => {
-                        return DoctorCheck {
-                            name: check_name,
-                            status: CheckStatus::Fail,
-                            detail: "SQL Login selected but password_env is empty".to_string(),
-                        };
-                    }
-                    Some(env_name) => match vault.resolve(env_name) {
-                        Some(secret) => secret,
-                        None => {
-                            return DoctorCheck {
-                                name: check_name,
-                                status: CheckStatus::Fail,
-                                detail: format!(
-                                    "Missing MS SQL password '{env_name}' (env or Secret Vault)"
-                                ),
-                            };
-                        }
-                    },
-                    None => match vault.resolve("DB2WORM_DB_PASSWORD") {
-                        Some(secret) => secret,
-                        None => {
-                            return DoctorCheck {
-                                name: check_name,
-                                status: CheckStatus::Fail,
-                                detail: "Missing password_env (and DB2WORM_DB_PASSWORD is unset)"
-                                    .to_string(),
-                            };
-                        }
-                    },
-                };
-                MsSqlAuth::SqlLogin {
-                    username: user,
-                    password: pw,
-                }
             };
-            let mut ms_cfg = MsSqlConfig {
-                host: conn.host.clone(),
-                port: conn.port,
-                instance_name: conn.instance_name.clone(),
-                auth,
-                encrypt_connection: conn.encrypt_connection,
-                trust_server_certificate: conn.trust_server_certificate,
-                ca_cert_path: conn.ca_cert_path.clone(),
-                hostname_in_certificate: None,
-                connect_timeout_secs: 5,
-                metadata_timeout_secs: 10,
-                backup_timeout_secs: 30,
-            };
-            if ms_cfg.port.is_none() && ms_cfg.instance_name.is_none() {
-                ms_cfg.port = Some(db2worm_db_mssql::DEFAULT_MSSQL_PORT);
-            }
             match MsSqlClient::connect(&ms_cfg).await {
                 Ok(mut client) => match client.discover_databases().await {
                     Ok(dbs) => DoctorCheck {
@@ -1474,7 +1590,7 @@ async fn check_connection_target(conn: &DbmsConnectionConfig, vault: &SecretVaul
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(env_name) => match vault.resolve(env_name) {
+                Some(env_name) => match secrets.resolve(env_name) {
                     Some(secret) => Some(secret),
                     None => {
                         return DoctorCheck {
@@ -1486,7 +1602,7 @@ async fn check_connection_target(conn: &DbmsConnectionConfig, vault: &SecretVaul
                         };
                     }
                 },
-                None => vault.resolve("DB2WORM_DB_PASSWORD"),
+                None => secrets.resolve("DB2WORM_DB_PASSWORD"),
             };
             let mut pg_cfg = PgConfig::new(
                 conn.host.clone(),
@@ -1526,13 +1642,11 @@ async fn check_connection_target(conn: &DbmsConnectionConfig, vault: &SecretVaul
 async fn check_all_non_system_job_target(
     conn: &crate::jobs::DbmsConnectionConfig,
     job: &crate::jobs::BackupJobConfig,
-    data_dir: &std::path::Path,
     _mode: OperatingMode,
     requires_log: bool,
-    vault: &SecretVault,
+    secrets: &EffectiveSecrets,
 ) -> DoctorCheck {
     let check_name = format!("job_db:{}:*", job.id);
-    let probe_target = conn.to_database_target("master", &job.options);
     match conn.engine {
         DatabaseEngine::PostgreSql => {
             let password = match conn
@@ -1541,7 +1655,7 @@ async fn check_all_non_system_job_target(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(env_name) => match vault.resolve(env_name) {
+                Some(env_name) => match secrets.resolve(env_name) {
                     Some(secret) => Some(secret),
                     None => {
                         return DoctorCheck {
@@ -1553,7 +1667,7 @@ async fn check_all_non_system_job_target(
                         };
                     }
                 },
-                None => vault.resolve("DB2WORM_DB_PASSWORD"),
+                None => secrets.resolve("DB2WORM_DB_PASSWORD"),
             };
             let mut pg_cfg = PgConfig::new(
                 conn.host.clone(),
@@ -1619,23 +1733,27 @@ async fn check_all_non_system_job_target(
             }
         }
         DatabaseEngine::MsSql => {
-            let mut opts =
-                crate::producers::ProducerExecutionOptions::from_legacy_target(&probe_target);
-            opts.encrypt_connection = conn.encrypt_connection;
-            opts.secrets_data_dir = Some(data_dir.to_path_buf());
-            let producer = MsSqlBackupProducer::with_options(probe_target, opts);
-            let mut ms_cfg = match producer.build_client_config() {
+            let ms_cfg = match build_mssql_doctor_config(
+                &conn.host,
+                conn.port,
+                conn.instance_name.as_deref(),
+                conn.windows_auth,
+                conn.username.as_deref(),
+                conn.password_env.as_deref(),
+                conn.encrypt_connection,
+                conn.trust_server_certificate,
+                conn.ca_cert_path.clone(),
+                secrets,
+            ) {
                 Ok(c) => c,
                 Err(err) => {
                     return DoctorCheck {
                         name: check_name,
                         status: CheckStatus::Fail,
-                        detail: err.to_string(),
+                        detail: err,
                     };
                 }
             };
-            ms_cfg.connect_timeout_secs = 5;
-            ms_cfg.metadata_timeout_secs = 10;
             let mut client = match MsSqlClient::connect(&ms_cfg).await {
                 Ok(c) => c,
                 Err(err) => {
@@ -2088,6 +2206,107 @@ mod tests {
                 && c.status == CheckStatus::Fail
                 && c.detail.contains("Secret Vault")),
             "overlapping staging/data_dir must fail staging_acl: {:?}",
+            rep.checks
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_options_support_transient_overrides_and_block_unsaved_endpoint_exfiltration() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worm_dir).unwrap();
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: true,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir);
+        cfg.storage.smb_unc = None;
+        cfg.storage.quota_gb = 500;
+        cfg.storage.worm_lock_days = 14;
+        cfg.connections.push(crate::jobs::DbmsConnectionConfig {
+            id: "draft-sql".to_string(),
+            name: "Draft SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("db2worm_backup".to_string()),
+            password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: Some(std::path::PathBuf::from("/var/opt/mssql/staging")),
+            enabled: true,
+        });
+
+        let mut draft_job = crate::jobs::BackupJobConfig {
+            id: "draft-job".to_string(),
+            name: "Draft Job".to_string(),
+            connection_id: "draft-sql".to_string(),
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: vec!["eazybusiness".to_string()],
+            estimated_db_size_gb: Some(136),
+            enabled: true,
+            ..Default::default()
+        };
+        draft_job.compression.encrypt = true;
+        cfg.jobs.push(draft_job);
+
+        let mut opts = DoctorRunOptions {
+            storage_exfil_block_reason: Some(
+                "SMB target differs from saved configuration (#92)".to_string(),
+            ),
+            db_exfil_block_reason: Some(
+                "Database target differs from saved configuration (#92)".to_string(),
+            ),
+            ..Default::default()
+        };
+        // Verify transient secret override preserves leading/trailing whitespace verbatim
+        opts.secret_overrides.insert(
+            "DB2WORM_7Z_PASSWORD".to_string(),
+            SecretString::new("  transient-wizard-key  "),
+        );
+        opts.blocked_stored_keys
+            .insert("DB2WORM_DB_PASSWORD".to_string());
+
+        let eff = EffectiveSecrets::new(SecretVault::default(), &opts);
+        assert_eq!(
+            eff.resolve("DB2WORM_7Z_PASSWORD").unwrap().expose(),
+            "  transient-wizard-key  "
+        );
+        assert!(eff.resolve("DB2WORM_DB_PASSWORD").is_none());
+
+        let rep = run_doctor_with_options(&cfg, Locale::En, &opts).await;
+        assert!(
+            rep.checks.iter().any(|c| c.name == "storage"
+                && c.status == CheckStatus::Fail
+                && c.detail.contains("#92")),
+            "storage exfil guard should fail without opening backend: {:?}",
+            rep.checks
+        );
+        assert!(
+            rep.checks.iter().any(|c| c.name == "conn:draft-sql"
+                && c.status == CheckStatus::Fail
+                && c.detail.contains("#92")),
+            "db exfil guard should fail without connecting: {:?}",
+            rep.checks
+        );
+        // Transient DB2WORM_7Z_PASSWORD override satisfied 7z check, while blocked DB2WORM_DB_PASSWORD is reported missing
+        let sec = rep.checks.iter().find(|c| c.name == "secrets").unwrap();
+        assert_eq!(sec.status, CheckStatus::Fail);
+        assert!(sec.detail.contains("DB2WORM_DB_PASSWORD"));
+        assert!(!sec.detail.contains("DB2WORM_7Z_PASSWORD"));
+        assert!(
+            rep.checks.iter().any(|c| c.name == "worm_locked_space"
+                && c.detail.contains("~952 GiB locked over 14d")
+                && c.detail.contains("estimated DB size")),
+            "estimated_db_size_gb should feed worm_locked_space projection: {:?}",
             rep.checks
         );
     }

@@ -217,28 +217,27 @@ Verwende für Backups niemals `sa` / `sysadmin` / `postgres`, sondern eigene Acc
 <details>
 <summary>Copy/Paste-SQL-Vorlagen für MS SQL Server 2019+ und PostgreSQL 14+</summary>
 
-**Microsoft SQL Server 2019+ (Backup-Quelle — keine `SELECT`/`INSERT`/`UPDATE`/`DELETE`-Rechte auf Nutzertabellen):**
+**Microsoft SQL Server 2019+ (Backup-Quelle — keine Tabellenrechte, kein `CREATE DATABASE`, kein `VIEW SERVER STATE`, kein `dbcreator`):**
+
+> **SSMS-Hinweis:** **Serverrollen** unbedingt auf `public` belassen — `db_backupoperator` ist eine **Datenbankrolle** unter **Benutzerzuordnung** je Zieldatenbank. DB2WORM liest LSN-Ketten und logische Dateilisten direkt aus `msdb` (bei aktivem `WITH CHECKSUM` + 7-Zip + SHA-256) und setzt lokale Staging-Ordnerrechte (`<data_dir>/staging`) unter Windows & Linux automatisch, während der Secret-Vault-Ordner gesperrt bleibt.
 
 ```sql
 CREATE LOGIN [db2worm_backup] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
-GRANT VIEW SERVER STATE TO [db2worm_backup];
-GRANT VIEW ANY DATABASE TO [db2worm_backup];
 
--- Von SQL Server für RESTORE VERIFYONLY / HEADERONLY / FILELISTONLY verlangt:
-USE [master];
-CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
-GRANT CREATE DATABASE TO [db2worm_backup];
-
--- Fremdbackup-Erkennung (funktioniert auch bei deaktiviertem guest in msdb):
+-- Lesende Backup-Metadaten (LSN-Ketten, Dateilisten & Fremdbackup-Erkennung — kein CREATE DATABASE):
 USE [msdb];
 CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
 GRANT SELECT ON dbo.backupset TO [db2worm_backup];
 GRANT SELECT ON dbo.backupmediafamily TO [db2worm_backup];
+GRANT SELECT ON dbo.backupfile TO [db2worm_backup];
 
--- Für jede zu sichernde Datenbank wiederholen:
+-- Für jede zu sichernde Datenbank wiederholen (SSMS: Benutzerzuordnung -> db_backupoperator):
 USE [YourDatabase];
 CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
 ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];
+
+-- Optional NUR wenn du ausdrücklich RESTORE VERIFYONLY (`verify_after_backup = true`) aktivierst:
+-- USE [master]; CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup]; GRANT CREATE DATABASE TO [db2worm_backup];
 ```
 
 **PostgreSQL 14+ (Nur-Lese-Backup-Rolle):**

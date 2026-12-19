@@ -201,7 +201,7 @@
       <div class="wiz-choice-grid" style="margin-top:12px;">
         <button type="button" class="wiz-choice-card selected" id="w1-eng-mssql" onclick="selectW1Engine('mssql')">
           <strong>Microsoft SQL Server (2019+)</strong>
-          <div class="small muted" style="margin-top:4px;">{% if is_de %}Native BACKUP DATABASE/LOG, VERIFYONLY &amp; LSN-Ketten (ältere Versionen können funktionieren).{% else %}Native BACKUP DATABASE/LOG, VERIFYONLY &amp; LSN chains (older versions may work).{% endif %}</div>
+          <div class="small muted" style="margin-top:4px;">{% if is_de %}Native BACKUP DATABASE/LOG, WITH CHECKSUM &amp; msdb-LSN-Ketten (kein CREATE DATABASE nötig; ältere Versionen können funktionieren).{% else %}Native BACKUP DATABASE/LOG, WITH CHECKSUM &amp; msdb LSN chains (no CREATE DATABASE needed; older versions may work).{% endif %}</div>
         </button>
         <button type="button" class="wiz-choice-card" id="w1-eng-pg" onclick="selectW1Engine('postgresql')">
           <strong>PostgreSQL (14+)</strong>
@@ -222,14 +222,14 @@
           <ol class="guide-steps">
             {% if is_de %}
             <li>Öffne <strong>SQL Server Management Studio (SSMS)</strong> und verbinde dich als Administrator mit deiner Instanz.</li>
-            <li>Klicke oben auf <strong>Neue Abfrage (New Query)</strong> — oder navigiere im Objekt-Explorer zu <em>Sicherheit → Anmeldungen (Security → Logins)</em>.</li>
-            <li>Füge das SQL-Skript unten ein, ersetze <code>CHANGE_ME_STRONG_PASSWORD</code> durch ein starkes Passwort und <code>[YourDatabase]</code> durch jede zu sichernde Datenbank (für mehrere DBs den letzten Block wiederholen) und drücke <strong>Ausführen (F5)</strong>.</li>
-            <li>Prüfe im <strong>SQL Server Configuration Manager</strong> unter <em>SQL Server-Netzwerkkonfiguration</em>, dass <strong>TCP/IP aktiviert</strong> ist. Stelle sicher, dass der SQL-Server-Dienst in den lokalen Staging-Ordner schreiben darf (z. B. <code>C:\ProgramData\DB2WORM\data\staging</code> oder eigener <code>sql_server_staging_dir</code>).</li>
+            <li><strong>Variante A (empfohlen, 1 Klick):</strong> Klicke oben auf <strong>Neue Abfrage (New Query)</strong>, kopiere das SQL-Skript unten, ersetze <code>CHANGE_ME_STRONG_PASSWORD</code> sowie <code>[YourDatabase]</code> (für mehrere DBs den letzten Block wiederholen) und drücke <strong>Ausführen (F5)</strong>.</li>
+            <li><strong>Variante B (per Klick in SSMS):</strong> Unter <em>Sicherheit → Anmeldungen → Neue Anmeldung</em> SQL-Server-Authentifizierung wählen (z. B. <code>db2worm_backup</code>) → <strong>Serverrollen auf <code>public</code> belassen</strong> (NICHT <code>dbcreator</code>/<code>sysadmin</code>!) → links auf <strong>Benutzerzuordnung</strong> klicken → je Zieldatenbank anhaken und unten <code>db_backupoperator</code> setzen → zusätzlich <code>msdb</code> zuordnen und die 3 lesenden <code>SELECT</code>-Rechte aus dem Skript unten ausführen.</li>
+            <li>Prüfe im <strong>SQL Server Configuration Manager</strong> → <em>Netzwerkkonfiguration</em>, dass <strong>TCP/IP aktiviert</strong> ist. Die Ordnerrechte ausschließlich auf den Staging-Unterordner (<code>C:\ProgramData\DB2WORM\data\staging</code>) setzt der DB2WORM-Dienst automatisch — der Secret-Vault-Ordner bleibt gesperrt.</li>
             {% else %}
             <li>Open <strong>SQL Server Management Studio (SSMS)</strong> and connect to your SQL Server instance as an administrator.</li>
-            <li>Click <strong>New Query</strong> (or browse <em>Security → Logins</em> in Object Explorer).</li>
-            <li>Paste the SQL below, replace <code>CHANGE_ME_STRONG_PASSWORD</code> with a strong password and <code>[YourDatabase]</code> with each database to protect (repeat the last block per DB), then press <strong>Execute (F5)</strong>.</li>
-            <li>In <strong>SQL Server Configuration Manager</strong> → <em>Network Configuration</em>, verify <strong>TCP/IP is Enabled</strong>. Ensure the SQL Server service account can write to the staging directory (e.g. <code>C:\ProgramData\DB2WORM\data\staging</code> or custom <code>sql_server_staging_dir</code>).</li>
+            <li><strong>Option A (recommended, 1 click):</strong> Click <strong>New Query</strong>, paste the SQL below, replace <code>CHANGE_ME_STRONG_PASSWORD</code> and <code>[YourDatabase]</code> (repeat the last block per DB), then press <strong>Execute (F5)</strong>.</li>
+            <li><strong>Option B (SSMS UI):</strong> Under <em>Security → Logins → New Login</em> pick SQL Server Authentication (e.g. <code>db2worm_backup</code>) → <strong>keep Server Roles on <code>public</code> only</strong> (NEVER <code>dbcreator</code>/<code>sysadmin</code>!) → open <strong>User Mapping</strong> → check each target DB and tick <code>db_backupoperator</code> → also map <code>msdb</code> and execute the 3 read-only <code>SELECT</code> grants below.</li>
+            <li>In <strong>SQL Server Configuration Manager</strong> → <em>Network Configuration</em>, verify <strong>TCP/IP is Enabled</strong>. The DB2WORM service automatically grants Modify rights strictly on the staging subfolder (<code>C:\ProgramData\DB2WORM\data\staging</code>) while keeping the Secret Vault directory locked.</li>
             {% endif %}
           </ol>
         </div>
@@ -237,20 +237,20 @@
           <ol class="guide-steps">
             {% if is_de %}
             <li>Verbinde dich per Terminal mit <code>sqlcmd -S 127.0.0.1 -U sa -C</code> (oder remote über SSMS).</li>
-            <li>Führe das SQL-Skript unten aus (ersetze <code>CHANGE_ME_STRONG_PASSWORD</code> und <code>[YourDatabase]</code> für jede Datenbank; beende mit <code>GO</code>).</li>
-            <li>Erstelle einen gemeinsamen Staging-Ordner (z. B. <code>/var/opt/mssql/staging</code>), in den der User <code>mssql</code> schreiben und <code>db2worm</code> lesen darf.</li>
+            <li>Führe das minimale SQL-Skript unten aus (ersetze <code>CHANGE_ME_STRONG_PASSWORD</code> und <code>[YourDatabase]</code> für jede Datenbank; beende mit <code>GO</code>).</li>
+            <li><code>install.sh</code> und der Daemon setzen automatisch POSIX-ACLs für <code>mssql</code> + <code>db2worm</code> ausschließlich auf <code>/var/lib/db2worm/staging</code> (der Vault-Ordner <code>/var/lib/db2worm</code> bleibt für <code>mssql</code> unlesbar, nur <code>--x</code>-Traverse).</li>
             {% else %}
             <li>Connect via terminal with <code>sqlcmd -S 127.0.0.1 -U sa -C</code> (or remotely via SSMS).</li>
-            <li>Run the SQL below (replace <code>CHANGE_ME_STRONG_PASSWORD</code> and <code>[YourDatabase]</code> for each DB; finish with <code>GO</code>).</li>
-            <li>Create a shared staging folder (e.g. <code>/var/opt/mssql/staging</code>) writable by <code>mssql</code> and readable by <code>db2worm</code>.</li>
+            <li>Run the minimal SQL below (replace <code>CHANGE_ME_STRONG_PASSWORD</code> and <code>[YourDatabase]</code> for each DB; finish with <code>GO</code>).</li>
+            <li><code>install.sh</code> and the daemon automatically apply POSIX ACLs for <code>mssql</code> + <code>db2worm</code> strictly on <code>/var/lib/db2worm/staging</code> (keeping <code>/var/lib/db2worm</code> vault files 0600 and traverse-only <code>--x</code>).</li>
             {% endif %}
           </ol>
         </div>
         <div class="guide-warn">
           {% if is_de %}
-          <strong>Warum genau diese Rechte?</strong> <code>db_backupoperator</code> erlaubt Backups, aber <strong>keinerlei SELECT/INSERT/UPDATE/DELETE auf Nutzertabellen</strong>. <code>CREATE DATABASE</code> in <code>master</code> verlangt SQL Server ausschließlich für <code>RESTORE VERIFYONLY/HEADERONLY/FILELISTONLY</code>. <code>SELECT</code> in <code>msdb</code> auf <code>dbo.backupset</code>/<code>dbo.backupmediafamily</code> erkennt fremde Backup-Tools. <strong>NIEMALS <code>sysadmin</code>, <code>db_owner</code> oder <code>sa</code> verwenden!</strong>
+          <strong>Warum genau diese Minimalrechte?</strong> <code>db_backupoperator</code> (Datenbankrolle unter <em>Benutzerzuordnung</em>, <strong>nicht</strong> Serverrolle!) erlaubt Backups mit <strong>keinerlei SELECT/INSERT/UPDATE/DELETE auf Benutzertabellen</strong>. Die 3 lesenden <code>SELECT</code>-Rechte in <code>msdb</code> (<code>dbo.backupset</code>, <code>dbo.backupmediafamily</code>, <code>dbo.backupfile</code>) liefern LSN-Ketten, Dateilisten und Fremd-Backup-Erkennung — <strong>kein <code>CREATE DATABASE</code>, kein <code>VIEW SERVER STATE</code>, kein <code>dbcreator</code>, NIEMALS <code>sysadmin</code>, <code>db_owner</code> oder <code>sa</code>!</strong> (Nur bei optional aktiviertem <code>RESTORE VERIFYONLY</code> in Schritt 4 braucht SQL Server <code>GRANT CREATE DATABASE</code> in <code>master</code>.)
           {% else %}
-          <strong>Why exactly these privileges?</strong> <code>db_backupoperator</code> permits backups with <strong>zero SELECT/INSERT/UPDATE/DELETE rights on user tables</strong>. <code>CREATE DATABASE</code> in <code>master</code> is required by SQL Server solely for <code>RESTORE VERIFYONLY/HEADERONLY/FILELISTONLY</code>. <code>SELECT</code> in <code>msdb</code> on <code>dbo.backupset</code>/<code>dbo.backupmediafamily</code> detects competing backup tools. <strong>NEVER grant <code>sysadmin</code>, <code>db_owner</code>, or use <code>sa</code>!</strong>
+          <strong>Why exactly these least privileges?</strong> <code>db_backupoperator</code> (a database role under <em>User Mapping</em>, <strong>not</strong> a server role!) permits backups with <strong>zero SELECT/INSERT/UPDATE/DELETE rights on user tables</strong>. The 3 read-only <code>SELECT</code> grants in <code>msdb</code> (<code>dbo.backupset</code>, <code>dbo.backupmediafamily</code>, <code>dbo.backupfile</code>) supply LSN chains, logical filelists, and competing-tool detection — <strong>zero <code>CREATE DATABASE</code>, zero <code>VIEW SERVER STATE</code>, zero <code>dbcreator</code>, NEVER <code>sysadmin</code>, <code>db_owner</code>, or <code>sa</code>!</strong> (SQL Server only requires <code>GRANT CREATE DATABASE</code> in <code>master</code> if you explicitly opt in to <code>RESTORE VERIFYONLY</code> in Step 4.)
           {% endif %}
         </div>
         <div class="sql-guide-head" style="margin-top:10px;">
@@ -258,24 +258,21 @@
           <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w1-sql-mssql">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
         </div>
         <pre id="w1-sql-mssql">CREATE LOGIN [db2worm_backup] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
-GRANT VIEW SERVER STATE TO [db2worm_backup];
-GRANT VIEW ANY DATABASE TO [db2worm_backup];
 
--- Required by SQL Server for RESTORE VERIFYONLY / HEADERONLY / FILELISTONLY:
-USE [master];
-CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
-GRANT CREATE DATABASE TO [db2worm_backup];
-
--- Foreign backup detection (works even if guest is disabled in msdb):
+-- Read-only backup metadata (LSN chains, logical filelist &amp; foreign-tool detection — zero CREATE DATABASE):
 USE [msdb];
 CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
 GRANT SELECT ON dbo.backupset TO [db2worm_backup];
 GRANT SELECT ON dbo.backupmediafamily TO [db2worm_backup];
+GRANT SELECT ON dbo.backupfile TO [db2worm_backup];
 
--- Repeat for each database to back up (zero SELECT/INSERT/UPDATE/DELETE on user tables):
+-- Repeat for each database to back up (User Mapping database role; zero SELECT/INSERT/UPDATE/DELETE on user tables):
 USE [YourDatabase];
 CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
-ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];</pre>
+ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];
+
+-- Optional ONLY if you explicitly enable RESTORE VERIFYONLY (`verify_after_backup = true`) in Step 4:
+-- USE [master]; CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup]; GRANT CREATE DATABASE TO [db2worm_backup];</pre>
       </div>
       <div class="guide-box hidden" id="w1-lp-pg-box">
         <div class="guide-box-head">
@@ -347,7 +344,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="field">
           <label class="field-label" for="w1_db_user">{% if is_de %}Benutzername{% else %}Username{% endif %}</label>
-          <input id="w1_db_user" type="text" placeholder="db2worm_backup" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="w1_db_user" type="text" placeholder="db2worm_backup" oninput="autoUncheckWinAuth('w1')" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="w1_db_pw_env">{% if is_de %}Tresor-/Env-Schlüsselname{% else %}Vault / Env Secret Key{% endif %}</label>
@@ -440,7 +437,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="field">
           <label class="field-label" for="w1_ts_ip">{% if is_de %}Tailscale Ziel-IP (Auto-Sync){% else %}Tailscale Target IP (Auto-Sync){% endif %}</label>
-          <input id="w1_ts_ip" type="text" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.x.y" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="w1_ts_ip" type="text" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.x.y" oninput="syncWizFromTsIp('w1')" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="w1_vendor">{% if is_de %}Hardware-Profil{% else %}Hardware Profile{% endif %}</label>
@@ -477,7 +474,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div id="w1-st-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="w1_smb_unc">SMB UNC Share</label>
-          <input id="w1_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w1')" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="w1_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w1', true)" autocorrect="off" autocapitalize="none" spellcheck="false" />
           <div class="small muted">{% if is_de %}Nur <code>\\IP\Freigabename</code> — Unterordner gehören in <strong>Backup-Unterordner</strong>.{% else %}Use <code>\\IP\ShareName</code> only — put subfolders in <strong>Backup Subdir</strong>.{% endif %}</div>
         </div>
         <div class="field">
@@ -496,7 +493,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div id="w1-st-s3" class="field-grid-3 {% if active_storage_type != "s3" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="w1_s3_endpoint">S3 Endpoint</label>
-          <input id="w1_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" placeholder="https://100.64.20.10:9000" oninput="syncWizTsIp('w1')" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="w1_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" placeholder="https://100.64.20.10:9000" oninput="syncWizTsIp('w1', true)" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="w1_s3_region">S3 Region</label>
@@ -564,18 +561,27 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <h3>4. {% if is_de %}Optionale Verschlüsselung, Zeitplan &amp; Push-Alarme{% else %}Optional Encryption, Schedule &amp; Push Alerts{% endif %}</h3>
       <div class="sub-panel">
         <label class="check-row">
-          <input id="w1_encrypt" type="checkbox"{% if cfg_encrypt_archives %} checked{% endif %} />
+          <input id="w1_encrypt" type="checkbox"{% if cfg_encrypt_archives %} checked{% endif %} onchange="toggleW1EncryptUi()" />
           <span>{% if is_de %}AES-256-Archivverschlüsselung aktivieren (7-Zip -mhe=on, empfohlen — optional){% else %}Enable AES-256 Archive Encryption (7-Zip -mhe=on, recommended — optional){% endif %}</span>
         </label>
-        <div class="pw-input-row" style="margin-top:8px;">
-          <input id="w1_enc_pw" type="password" autocomplete="new-password" placeholder="{% if seven_zip_secret_ready %}{% if is_de %}Bereits im Tresor — neu zum Rotieren{% else %}Already in Vault — enter to rotate{% endif %}{% else %}{% if is_de %}Starkes Archiv-Passwort eingeben oder generieren…{% else %}Enter or generate strong archive password…{% endif %}{% endif %}" />
-          <button type="button" class="btn-secondary btn-sm" onclick="wizardGenPassword('w1_enc_pw', 'w1-enc-res')">{% if is_de %}Generieren &amp; Kopieren{% else %}Generate &amp; Copy{% endif %}</button>
-          <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_7Z_PASSWORD', 'w1_enc_pw', 'w1-enc-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+        <div id="w1-enc-fields">
+          <div class="pw-input-row" style="margin-top:8px;">
+            <input id="w1_enc_pw" type="password" autocomplete="new-password" placeholder="{% if seven_zip_secret_ready %}{% if is_de %}Bereits im Tresor — neu zum Rotieren{% else %}Already in Vault — enter to rotate{% endif %}{% else %}{% if is_de %}Starkes Archiv-Passwort eingeben oder generieren…{% else %}Enter or generate strong archive password…{% endif %}{% endif %}" />
+            <button type="button" class="btn-secondary btn-sm" onclick="wizardGenPassword('w1_enc_pw', 'w1-enc-res')">{% if is_de %}Generieren &amp; Kopieren{% else %}Generate &amp; Copy{% endif %}</button>
+            <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_7Z_PASSWORD', 'w1_enc_pw', 'w1-enc-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+          </div>
+          <div id="w1-enc-res" class="inline-result" role="status" aria-live="polite"></div>
+          <label class="check-row" style="margin-top:8px;">
+            <input id="w1_key_confirmed" type="checkbox"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
+            <span>{% if is_de %}Bestätigt: Ich habe mein Archiv-Passwort (DB2WORM_7Z_PASSWORD) sicher außerhalb dieses Servers notiert (Pflicht für verschlüsselten Produktivbetrieb){% else %}Confirmed: I saved my archive password (DB2WORM_7Z_PASSWORD) safely off-server (required for encrypted Production mode){% endif %}</span>
+          </label>
         </div>
-        <div id="w1-enc-res" class="inline-result" role="status" aria-live="polite"></div>
-        <label class="check-row" style="margin-top:8px;">
-          <input id="w1_key_confirmed" type="checkbox"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
-          <span>{% if is_de %}Bestätigt: Ich habe mein Archiv-Passwort (DB2WORM_7Z_PASSWORD) sicher außerhalb dieses Servers notiert (Pflicht für verschlüsselten Produktivbetrieb){% else %}Confirmed: I saved my archive password (DB2WORM_7Z_PASSWORD) safely off-server (required for encrypted Production mode){% endif %}</span>
+        <div id="w1-enc-off-warn" class="alert alert-warn hidden" style="margin-top:8px; margin-bottom:0;">
+          {% if is_de %}<strong>Hinweis:</strong> Archivverschlüsselung ist deaktiviert — Backups werden unverschlüsselt auf dem NAS abgelegt. Für personenbezogene/DSGVO-Daten wird AES-256-Verschlüsselung empfohlen.{% else %}<strong>Notice:</strong> Archive encryption is disabled — backups will be stored unencrypted on the NAS. AES-256 encryption is recommended for personal/GDPR data.{% endif %}
+        </div>
+        <label class="check-row" id="w1_verify_wrap" style="margin-top:10px;">
+          <input id="w1_verify_after_backup" type="checkbox" />
+          <span>{% if is_de %}Zusätzlich <code>RESTORE VERIFYONLY</code> nach jedem Backup ausführen (optional — erfordert <code>GRANT CREATE DATABASE</code> in <code>master</code>; <code>WITH CHECKSUM</code> + 7-Zip + SHA-256 sind immer aktiv){% else %}Also run <code>RESTORE VERIFYONLY</code> after each backup (optional — requires <code>GRANT CREATE DATABASE</code> in <code>master</code>; <code>WITH CHECKSUM</code> + 7-Zip + SHA-256 are always active){% endif %}</span>
         </label>
       </div>
 
@@ -598,8 +604,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <input type="hidden" id="w1_preset" value="standard" />
         <div class="field-grid-2" style="margin-top:12px;">
           <div class="field">
-            <label class="field-label" for="w1_est_db_gb">{% if is_de %}Geschätzte DB-Größe gesamt (GiB, für WORM-Prognose){% else %}Estimated Total DB Size (GiB, for WORM Estimate){% endif %}</label>
-            <input id="w1_est_db_gb" type="number" min="0" max="1000000" placeholder="e.g. 100" oninput="updateW1WormEstimate()" />
+            <label class="field-label" for="w1_est_db_gb">{% if is_de %}Geschätzte DB-Größe gesamt (GiB, automatisch aus DB-Scan oder manuell){% else %}Estimated Total DB Size (GiB, auto-filled from DB scan or manual){% endif %}</label>
+            <input id="w1_est_db_gb" type="number" min="0" max="1000000" placeholder="e.g. 100" oninput="onW1EstDbManualInput()" />
           </div>
           <div class="field" style="justify-content:flex-end;">
             <div id="w1-worm-estimate-box" class="alert alert-ok" style="margin:0; display:block;">
@@ -682,8 +688,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="sub-panel" style="margin-top:0;">
           <div class="sub-panel-title"><span>{% if is_de %}6-Barrieren-Vorprüfung (Doctor){% else %}6-Barrier Pre-Flight Doctor{% endif %}</span></div>
-          <p class="small muted">{% if is_de %}Prüft aktive Konfiguration, 7-Zip-Version &amp; Digest, Netzwerk-Gate, Speicher &amp; Tresor-Schlüssel (nicht-destruktiv).{% else %}Audits config, 7-Zip version &amp; digest, network gate, storage &amp; required vault secrets (non-destructive).{% endif %}</p>
-          <button type="button" class="btn-secondary btn-sm" style="margin-top:8px;" onclick="wizardRunDoctor('w1-doctor-res')">{% if is_de %}Doctor jetzt prüfen{% else %}Run Doctor Now{% endif %}</button>
+          <p class="small muted">{% if is_de %}Prüft deine aktuellen Wizard-Eingaben (noch ungespeichert!), 7-Zip-Version, Netzwerk-Gate, Staging-ACLs, Datenbankrechte, Speicher &amp; Tresor-Schlüssel — nicht-destruktiv.{% else %}Audits your live wizard draft (before saving!), 7-Zip version, network gate, staging ACLs, database permissions, storage &amp; required vault secrets — non-destructive.{% endif %}</p>
+          <button type="button" class="btn-secondary btn-sm" style="margin-top:8px;" onclick="wizardRunDoctor('w1-doctor-res', 'backup')">{% if is_de %}Doctor jetzt prüfen{% else %}Run Doctor Now{% endif %}</button>
           <div id="w1-doctor-res" class="inline-result" role="status" aria-live="polite"></div>
         </div>
       </div>
@@ -760,7 +766,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="field">
           <label class="field-label" for="w2_ts_ip">Tailscale Target IP</label>
-          <input id="w2_ts_ip" type="text" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.x.y" />
+          <input id="w2_ts_ip" type="text" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.x.y" oninput="syncWizFromTsIp('w2')" />
         </div>
         <div class="field">
           <label class="field-label" for="w2_subdir">WORM Subdir</label>
@@ -771,7 +777,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div id="w2-st-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="w2_smb_unc">SMB UNC Share</label>
-          <input id="w2_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w2')" />
+          <input id="w2_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w2', true)" />
           <div class="small muted">{% if is_de %}Nur <code>\\IP\Freigabename</code> — Unterordner gehören in <strong>WORM Subdir</strong>.{% else %}Use <code>\\IP\ShareName</code> only — put subfolders in <strong>WORM Subdir</strong>.{% endif %}</div>
         </div>
         <div class="field">
@@ -787,7 +793,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
       </div>
       <div id="w2-st-s3" class="field-grid-3 {% if active_storage_type != "s3" %}hidden{% endif %}" style="margin-top:10px;">
-        <div class="field"><label class="field-label" for="w2_s3_endpoint">S3 Endpoint</label><input id="w2_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" oninput="syncWizTsIp('w2')" /></div>
+        <div class="field"><label class="field-label" for="w2_s3_endpoint">S3 Endpoint</label><input id="w2_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" oninput="syncWizTsIp('w2', true)" /></div>
         <div class="field"><label class="field-label" for="w2_s3_region">S3 Region</label><input id="w2_s3_region" type="text" value="{{ cfg_s3_region }}" /></div>
         <div class="field"><label class="field-label" for="w2_s3_bucket">S3 Bucket</label><input id="w2_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" /></div>
       </div>
@@ -840,7 +846,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field"><label class="field-label" for="w2_db_host">Host</label><input id="w2_db_host" type="text" value="127.0.0.1" /></div>
         <div class="field"><label class="field-label" for="w2_db_port">Port (optional)</label><input id="w2_db_port" type="number" min="1" max="65535" placeholder="1433 / 5432" /></div>
         <div class="field" id="w2_instance_wrap"><label class="field-label" for="w2_db_instance">MS SQL Instance</label><input id="w2_db_instance" type="text" placeholder="HOTSPARE" /></div>
-        <div class="field"><label class="field-label" for="w2_db_user">{% if is_de %}Restore-Login{% else %}Restore Login{% endif %}</label><input id="w2_db_user" type="text" placeholder="db2worm_restore" /></div>
+        <div class="field"><label class="field-label" for="w2_db_user">{% if is_de %}Restore-Login{% else %}Restore Login{% endif %}</label><input id="w2_db_user" type="text" placeholder="db2worm_restore" oninput="autoUncheckWinAuth('w2')" /></div>
         <div class="field">
           <label class="field-label" for="w2_db_pw_env">{% if is_de %}Tresor-Key{% else %}Vault Key{% endif %}</label>
           <input id="w2_db_pw_env" type="text" value="DB2WORM_HOTSPARE_DB_PASSWORD" />
@@ -1209,7 +1215,7 @@ ELSE
             </div>
             <div class="field">
               <label class="field-label" for="w3_qc_user">{% if is_de %}Restore-Benutzer{% else %}Restore User{% endif %}</label>
-              <input id="w3_qc_user" type="text" placeholder="db2worm_restore" />
+              <input id="w3_qc_user" type="text" placeholder="db2worm_restore" oninput="autoUncheckWinAuth('w3_qc')" />
             </div>
           </div>
           <div class="pw-input-row" style="margin-top:10px;">
@@ -1490,7 +1496,24 @@ ELSE
     document.getElementById('w1_instance_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1_win_auth_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1_trust_wrap')?.classList.toggle('hidden', eng !== 'mssql');
+    document.getElementById('w1_verify_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     updateW1WormEstimate();
+  }
+
+  function autoUncheckWinAuth(prefix) {
+    const uId = prefix === 'w3_qc' ? 'w3_qc_user' : (prefix + '_db_user');
+    const wId = prefix === 'w3_qc' ? 'w3_qc_win_auth' : (prefix + '_win_auth');
+    const userVal = (document.getElementById(uId)?.value || '').trim();
+    const winCb = document.getElementById(wId);
+    if (userVal && winCb && winCb.checked) {
+      winCb.checked = false;
+    }
+  }
+
+  function toggleW1EncryptUi() {
+    const on = !!document.getElementById('w1_encrypt')?.checked;
+    document.getElementById('w1-enc-fields')?.classList.toggle('hidden', !on);
+    document.getElementById('w1-enc-off-warn')?.classList.toggle('hidden', on);
   }
 
   function toggleW2EngineFields() {
@@ -1514,9 +1537,37 @@ ELSE
     });
   }
 
+  let w1DiscoveredDbs = [];
+  let w1EstDbManuallyEdited = false;
+
+  function onW1EstDbManualInput() {
+    w1EstDbManuallyEdited = true;
+    updateW1WormEstimate();
+  }
+
+  function autoUpdateW1EstDbSize() {
+    if (w1EstDbManuallyEdited || !w1DiscoveredDbs.length) return;
+    const estEl = document.getElementById('w1_est_db_gb');
+    if (!estEl) return;
+    const mode = document.querySelector('input[name="w1_sel_mode"]:checked')?.value || 'all_non_system';
+    let totalMib = 0;
+    if (mode === 'selected') {
+      document.querySelectorAll('#w1-discovered-list input[type="checkbox"]:checked').forEach(function (cb) {
+        totalMib += Number(cb.dataset.sizeMib || 0);
+      });
+    } else {
+      w1DiscoveredDbs.forEach(function (db) { totalMib += Number(db.size_mib || 0); });
+    }
+    if (totalMib > 0) {
+      estEl.value = String(Math.max(1, Math.ceil(totalMib / 1024)));
+      updateW1WormEstimate();
+    }
+  }
+
   function toggleW1SelMode() {
     const mode = document.querySelector('input[name="w1_sel_mode"]:checked')?.value || 'all_non_system';
     document.getElementById('w1-selected-wrap')?.classList.toggle('hidden', mode !== 'selected');
+    autoUpdateW1EstDbSize();
   }
 
   let W1_WORM_EST_TIMER = null;
@@ -1584,10 +1635,15 @@ ELSE
     });
   }
 
-  function syncWizTsIp(prefix) {
+  const wizardAutoSmbHost = { w1: '100.64.0.10', w2: '100.64.0.10' };
+
+  function syncWizTsIp(prefix, fromUserEdit) {
     const kind = document.getElementById(prefix + '_storage_type')?.value || 'smb';
     const tsEl = document.getElementById(prefix + '_ts_ip');
     if (!tsEl) return;
+    if (fromUserEdit) {
+      wizardAutoSmbHost[prefix] = '';
+    }
     let host = '';
     if (kind === 'smb') {
       const m = /^(?:\\\\|\/\/)([^\\/]+)/.exec((document.getElementById(prefix + '_smb_unc')?.value || '').trim());
@@ -1598,6 +1654,23 @@ ELSE
     const ipm = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
     if (ipm && Number(ipm[1]) >= 64 && Number(ipm[1]) <= 127) {
       tsEl.value = host;
+    }
+  }
+
+  function syncWizFromTsIp(prefix) {
+    const ip = (document.getElementById(prefix + '_ts_ip')?.value || '').trim();
+    const ipm = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+    if (!ipm || Number(ipm[1]) < 64 || Number(ipm[1]) > 127) return;
+    const smbEl = document.getElementById(prefix + '_smb_unc');
+    const autoHost = wizardAutoSmbHost[prefix] || '';
+    if (smbEl && autoHost) {
+      const cur = smbEl.value.trim();
+      const escaped = autoHost.replace(/\./g, '\\.');
+      const re = new RegExp('^\\\\\\\\' + escaped + '(?=\\\\|$)');
+      if (re.test(cur)) {
+        smbEl.value = cur.replace(re, '\\\\' + ip);
+        wizardAutoSmbHost[prefix] = ip;
+      }
     }
   }
 
@@ -1744,22 +1817,28 @@ ELSE
 
         list.textContent = '';
         const userDbs = d.databases.filter(function (db) { return !db.is_system; });
+        w1DiscoveredDbs = userDbs;
         userDbs.forEach(function (db) {
           const lbl = document.createElement('label');
           lbl.className = 'check-row';
           const cb = document.createElement('input');
           cb.type = 'checkbox';
           cb.value = db.name;
+          cb.dataset.sizeMib = String(Number(db.size_mib) || 0);
           cb.checked = hadExistingSelection ? existingSelected.has(db.name.toLowerCase()) : true;
           cb.addEventListener('change', syncW1CsvFromChecks);
           const sp = document.createElement('span');
-          sp.textContent = db.name + (db.recovery_model ? ' (' + db.recovery_model + ')' : '');
+          const mib = Number(db.size_mib) || 0;
+          const sizeLabel = mib >= 1024 ? (' · ~' + Math.round(mib / 1024) + ' GiB') : (mib > 0 ? (' · ' + mib + ' MiB') : '');
+          sp.textContent = db.name + sizeLabel + (db.recovery_model ? ' (' + db.recovery_model + ')' : '');
           lbl.appendChild(cb);
           lbl.appendChild(sp);
           list.appendChild(lbl);
         });
         if (!hadExistingSelection) {
           syncW1CsvFromChecks();
+        } else {
+          autoUpdateW1EstDbSize();
         }
         if (userDbs.length) {
           const selRadio = document.querySelector('input[name="w1_sel_mode"][value="selected"]');
@@ -1777,6 +1856,7 @@ ELSE
     document.querySelectorAll('#w1-discovered-list input[type="checkbox"]:checked').forEach(function (cb) { names.push(cb.value); });
     const csvEl = document.getElementById('w1_selected_csv');
     if (csvEl) csvEl.value = names.join(', ');
+    autoUpdateW1EstDbSize();
   }
 
   function toggleW1CutoverConfirm() {
@@ -1829,10 +1909,55 @@ ELSE
     } catch (e) { showBox(resId, false, String(e), []); }
   }
 
-  async function wizardRunDoctor(resId) {
-    showBox(resId, null, IS_DE ? 'Führe 6-Barrieren-Doctor aus…' : 'Running 6-barrier doctor…', []);
+  async function wizardRunDoctor(resId, mode) {
+    showBox(resId, null, IS_DE ? 'Führe 6-Barrieren-Doctor gegen aktuelle Wizard-Eingaben aus…' : 'Running 6-barrier doctor against live wizard draft…', []);
     try {
-      const d = await apiPost('/api/wizard/doctor', {});
+      let payload = {};
+      if (mode === 'backup') {
+        const selMode = document.querySelector('input[name="w1_sel_mode"]:checked')?.value || 'all_non_system';
+        const dbs = (document.getElementById('w1_selected_csv')?.value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+        payload = {
+          wizard_mode: 'backup',
+          server_name: document.getElementById('w1_server_name')?.value || null,
+          timezone: document.getElementById('w1_timezone')?.value || null,
+          engine: document.getElementById('w1_engine')?.value || 'mssql',
+          host: document.getElementById('w1_db_host')?.value || null,
+          port: document.getElementById('w1_db_port')?.value || null,
+          instance_name: document.getElementById('w1_db_instance')?.value || null,
+          windows_auth: !!document.getElementById('w1_win_auth')?.checked,
+          username: document.getElementById('w1_db_user')?.value || null,
+          password_env: document.getElementById('w1_db_pw_env')?.value || null,
+          db_password_once: getWizardPasswordValue('w1_db_pw_val'),
+          encrypt_connection: !!document.getElementById('w1_encrypt_conn')?.checked,
+          trust_server_certificate: !!document.getElementById('w1_trust_cert')?.checked,
+          selection_mode: selMode,
+          selected_databases: dbs,
+          storage_type: document.getElementById('w1_storage_type')?.value || null,
+          network_profile: document.getElementById('w1_net_profile')?.value || null,
+          tailscale_target_ip: document.getElementById('w1_ts_ip')?.value || null,
+          vendor_profile: document.getElementById('w1_vendor')?.value || null,
+          smb_unc: document.getElementById('w1_smb_unc')?.value || null,
+          smb_username: document.getElementById('w1_smb_user')?.value || null,
+          smb_password_once: getWizardPasswordValue('w1_smb_pw'),
+          s3_endpoint: document.getElementById('w1_s3_endpoint')?.value || null,
+          s3_region: document.getElementById('w1_s3_region')?.value || null,
+          s3_bucket: document.getElementById('w1_s3_bucket')?.value || null,
+          local_path: document.getElementById('w1_local_path')?.value || null,
+          subdir: document.getElementById('w1_subdir')?.value.trim(),
+          quota_gb: Number(document.getElementById('w1_quota_gb')?.value || 0) || null,
+          worm_lock_days: Number(document.getElementById('w1_worm_lock_days')?.value || 0),
+          encrypt_archives: !!document.getElementById('w1_encrypt')?.checked,
+          recovery_key_confirmed: !!document.getElementById('w1_key_confirmed')?.checked,
+          archive_password_once: getWizardPasswordValue('w1_enc_pw'),
+          verify_after_backup: !!document.getElementById('w1_verify_after_backup')?.checked,
+          schedule_preset: document.getElementById('w1_preset')?.value || 'standard',
+          telegram_chat_id: document.getElementById('w1_tg_chat')?.value || null,
+          webhook_urls: document.getElementById('w1_webhooks')?.value || null,
+          mode: document.querySelector('input[name="w1_mode"]:checked')?.value || 'test',
+          estimated_db_size_gb: Number(document.getElementById('w1_est_db_gb')?.value || 0) || null
+        };
+      }
+      const d = await apiPost('/api/wizard/doctor', payload);
       const lines = (d.checks || []).map(function (c) {
         const icon = c.status === 'ok' ? '✓' : (c.status === 'warn' ? '⚠' : '✗');
         return icon + ' [' + c.name + '] ' + c.detail;
@@ -2120,6 +2245,7 @@ ELSE
         subdir: document.getElementById('w1_subdir').value.trim(),
         encrypt_archives: !!document.getElementById('w1_encrypt')?.checked,
         recovery_key_confirmed: !!document.getElementById('w1_key_confirmed')?.checked,
+        verify_after_backup: !!document.getElementById('w1_verify_after_backup')?.checked,
         schedule_preset: document.getElementById('w1_preset').value,
         telegram_chat_id: document.getElementById('w1_tg_chat').value,
         webhook_urls: document.getElementById('w1_webhooks').value,
@@ -2364,6 +2490,8 @@ ELSE
         if (csvEl) csvEl.value = '';
         const listEl = document.getElementById('w1-discovered-list');
         if (listEl) listEl.textContent = '';
+        w1DiscoveredDbs = [];
+        w1EstDbManuallyEdited = false;
       }
       selectW1Engine(srv.engine_slug || 'mssql');
       document.getElementById('w1_db_host').value = srv.host || '127.0.0.1';
@@ -2469,8 +2597,11 @@ ELSE
     selectGuideOs('w2', initialOs);
     selectGuideOs('w3', initialOs);
     loadLocalDbServers(false);
+    toggleW1EncryptUi();
     toggleW2EngineFields();
     toggleW3QcEngineFields();
+    syncWizTsIp('w1');
+    syncWizTsIp('w2');
     const qWiz = new URLSearchParams(window.location.search).get('wizard');
     const hWiz = (window.location.hash || '').replace(/^#wizard-/, '');
     const targetWiz = qWiz || (window.location.hash.startsWith('#wizard-') ? hWiz : '');

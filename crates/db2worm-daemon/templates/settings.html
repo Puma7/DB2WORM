@@ -337,7 +337,7 @@
             {% if is_de %}Benutzername{% else %}Username{% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Dedizierter Least-Privilege-Backup-Benutzer (z. B. db2worm_backup mit db_backupoperator in MS SQL bzw. pg_read_all_data in PostgreSQL — siehe SQL-Vorlage unten). Bei Windows Auth leer lassen.{% else %}Dedicated least-privilege backup login (e.g. db2worm_backup with db_backupoperator on MS SQL or pg_read_all_data on PostgreSQL — see SQL template below). Leave blank for Windows Auth.{% endif %}">?</span>
           </label>
-          <input id="conn_user" type="text" name="username" placeholder="db2worm_backup" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="conn_user" type="text" name="username" placeholder="db2worm_backup" oninput="if (this.value.trim()) { const cb = document.getElementById('conn_win_auth'); if (cb) cb.checked = false; }" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="conn_pw_env">
@@ -390,9 +390,9 @@
       <summary>{% if is_de %}Empfehlung: Minimal berechtigten Backup-Benutzer anlegen (Least-Privilege SQL-Vorlagen — MS SQL 2019+ &amp; PostgreSQL 14+){% else %}Recommended: Create a Least-Privilege Backup Login (SQL Templates — MS SQL 2019+ &amp; PostgreSQL 14+){% endif %}</summary>
       <p class="small muted" style="margin-top:8px;">
         {% if is_de %}
-          <strong>Wichtig für MS SQL:</strong> Ein rein lesender Benutzer (<code>db_datareader</code>) reicht für <code>BACKUP DATABASE/LOG</code> <strong>nicht</strong> aus — aber <code>sysadmin</code> ist auch nicht nötig! Die Rolle <code>db_backupoperator</code> darf sichern, hat aber <strong>keinerlei SELECT/INSERT/UPDATE/DELETE-Rechte auf Benutzertabellen</strong>; zusätzlich verlangt SQL Server für <code>RESTORE VERIFYONLY/HEADERONLY/FILELISTONLY</code> das Recht <code>CREATE DATABASE</code> in <code>master</code>. Offiziell getestet ab <strong>MS SQL Server 2019+</strong> und <strong>PostgreSQL 14+</strong> (ältere Versionen können funktionieren).
+          <strong>Wichtig für MS SQL:</strong> Ein rein lesender Benutzer (<code>db_datareader</code>) reicht für <code>BACKUP DATABASE/LOG</code> <strong>nicht</strong> aus — aber <code>sysadmin</code>, <code>dbcreator</code> und <code>CREATE DATABASE</code> sind ebenfalls <strong>nicht</strong> nötig! Die Datenbankrolle <code>db_backupoperator</code> (in SSMS unter <em>Benutzerzuordnung</em>, <strong>Serverrollen auf <code>public</code> belassen!</strong>) darf sichern bei <strong>null Rechten auf Benutzertabellen</strong>; 3 lesende <code>SELECT</code>-Rechte in <code>msdb</code> liefern LSN-Ketten, logische Dateilisten und Fremd-Backup-Erkennung. (<code>CREATE DATABASE</code> in <code>master</code> wird nur benötigt, wenn du optional <code>verify_after_backup</code> / <code>RESTORE VERIFYONLY</code> aktivierst.) Offiziell getestet ab <strong>MS SQL Server 2019+</strong> und <strong>PostgreSQL 14+</strong> (ältere Versionen können funktionieren).
         {% else %}
-          <strong>MS SQL note:</strong> A read-only user (<code>db_datareader</code>) cannot run <code>BACKUP DATABASE/LOG</code>, yet <code>sysadmin</code> is unnecessary! The <code>db_backupoperator</code> role allows backups with <strong>zero SELECT/INSERT/UPDATE/DELETE rights on user tables</strong>; SQL Server also requires <code>CREATE DATABASE</code> in <code>master</code> specifically to run <code>RESTORE VERIFYONLY/HEADERONLY/FILELISTONLY</code>. Officially verified on <strong>MS SQL Server 2019+</strong> and <strong>PostgreSQL 14+</strong> (older versions may work).
+          <strong>MS SQL note:</strong> A read-only user (<code>db_datareader</code>) cannot run <code>BACKUP DATABASE/LOG</code>, yet <code>sysadmin</code>, <code>dbcreator</code>, and <code>CREATE DATABASE</code> are unnecessary too! The <code>db_backupoperator</code> database role (SSMS: <em>User Mapping</em>; <strong>keep Server Roles on <code>public</code>!</strong>) permits backups with <strong>zero SELECT/INSERT/UPDATE/DELETE rights on user tables</strong>, while 3 read-only <code>SELECT</code> grants in <code>msdb</code> supply LSN chains, logical filelists, and competing-tool detection. (<code>CREATE DATABASE</code> in <code>master</code> is only required if you explicitly opt in to <code>verify_after_backup</code> / <code>RESTORE VERIFYONLY</code>.) Officially verified on <strong>MS SQL Server 2019+</strong> and <strong>PostgreSQL 14+</strong> (older versions may work).
         {% endif %}
       </p>
       <div class="sql-guide-head">
@@ -400,24 +400,21 @@
         <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="sql-lp-mssql">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
       </div>
       <pre id="sql-lp-mssql">CREATE LOGIN [db2worm_backup] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
-GRANT VIEW SERVER STATE TO [db2worm_backup];
-GRANT VIEW ANY DATABASE TO [db2worm_backup];
 
--- Required by SQL Server for RESTORE VERIFYONLY / HEADERONLY / FILELISTONLY:
-USE [master];
-CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
-GRANT CREATE DATABASE TO [db2worm_backup];
-
--- Foreign backup detection (works even if guest is disabled in msdb):
+-- Read-only backup metadata (LSN chains, logical filelist &amp; foreign-tool detection — zero CREATE DATABASE):
 USE [msdb];
 CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
 GRANT SELECT ON dbo.backupset TO [db2worm_backup];
 GRANT SELECT ON dbo.backupmediafamily TO [db2worm_backup];
+GRANT SELECT ON dbo.backupfile TO [db2worm_backup];
 
--- Repeat for each database to back up (zero SELECT/INSERT/UPDATE/DELETE on user tables):
+-- Repeat for each database to back up (User Mapping database role; zero SELECT/INSERT/UPDATE/DELETE on user tables):
 USE [YourDatabase];
 CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
-ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];</pre>
+ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];
+
+-- Optional ONLY if you explicitly enable RESTORE VERIFYONLY (`verify_after_backup = true`):
+-- USE [master]; CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup]; GRANT CREATE DATABASE TO [db2worm_backup];</pre>
       <div class="sql-guide-head">
         <strong class="small">PostgreSQL (14+) — {% if is_de %}Streng lesender Backup-Benutzer{% else %}Read-Only Backup Role{% endif %}</strong>
         <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="sql-lp-pg">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
