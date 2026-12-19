@@ -2,14 +2,20 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional version tag for dry-run packaging (e.g. v1.0.0-rc.14)"
+        description: "Optional version tag for dry-run packaging (leave blank to auto-read Cargo.toml)"
         required: false
-        default: "v1.0.0-rc.14"
+        default: ""
+      publish:
+        description: "Publish signed GitHub Release & tag if Cargo.toml version is not tagged yet (main only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,55 +33,118 @@ env:
   SEVENZIP_LINUX_SHA256: 2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e
 
 jobs:
+  detect-release:
+    name: Detect & Validate Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      should_publish: ${{ steps.check.outputs.should_publish }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      workspace_version: ${{ steps.check.outputs.workspace_version }}
+      msi_version: ${{ steps.check.outputs.msi_version }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Inspect Cargo.toml & check tag state
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          # Read authoritative version from Cargo.toml (Single Source of Truth, no eval).
+          inspect_out="$(python3 -B .github/scripts/bump_version.py --inspect)"
+          while IFS='=' read -r key val; do
+            case "${key}" in
+              version) WS_version="${val}" ;;
+              release_tag) WS_release_tag="${val}" ;;
+              msi_version) WS_msi_version="${val}" ;;
+              is_prerelease) WS_is_prerelease="${val}" ;;
+            esac
+          done <<< "${inspect_out}"
+
+          should_release="false"
+          should_publish="false"
+          release_tag="${WS_release_tag}"
+          msi_version="${WS_msi_version}"
+          is_prerelease="${WS_is_prerelease}"
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/${WS_release_tag}" >/dev/null 2>&1; then
+              echo "Tag '${WS_release_tag}' already exists on origin — Cargo.toml change was not a new release version; skipping."
+            else
+              echo "Detected untagged Cargo.toml version '${WS_version}' -> scheduling full signed release '${WS_release_tag}' (MSI ${WS_msi_version})."
+              should_release="true"
+              should_publish="true"
+            fi
+          else
+            # workflow_dispatch
+            if [[ "${INPUT_PUBLISH}" == "true" ]]; then
+              if [[ "${GITHUB_REF_FULL}" != "refs/heads/main" ]]; then
+                echo "ERROR: publish=true is only allowed from refs/heads/main (got '${GITHUB_REF_FULL}')." >&2
+                exit 1
+              fi
+              if [[ -n "${INPUT_TAG}" && "${INPUT_TAG}" != "${WS_release_tag}" ]]; then
+                echo "ERROR: publish=true requires tag '${INPUT_TAG}' to match Cargo.toml version '${WS_release_tag}'." >&2
+                exit 1
+              fi
+              if git ls-remote --exit-code --tags origin "refs/tags/${WS_release_tag}" >/dev/null 2>&1; then
+                echo "ERROR: Tag '${WS_release_tag}' already exists; refusing to overwrite published release." >&2
+                exit 1
+              fi
+              should_release="true"
+              should_publish="true"
+            else
+              # Dry-run packaging (never publishes or tags).
+              if [[ -n "${INPUT_TAG}" ]]; then
+                dry_out="$(python3 -B .github/scripts/bump_version.py --validate-tag "${INPUT_TAG}")"
+                while IFS='=' read -r key val; do
+                  case "${key}" in
+                    release_tag) release_tag="${val}" ;;
+                    msi_version) msi_version="${val}" ;;
+                    is_prerelease) is_prerelease="${val}" ;;
+                  esac
+                done <<< "${dry_out}"
+              fi
+              echo "Dry-run packaging for '${release_tag}' (MSI ${msi_version}, publish=false)."
+              should_release="true"
+              should_publish="false"
+            fi
+          fi
+
+          {
+            echo "should_release=${should_release}"
+            echo "should_publish=${should_publish}"
+            echo "release_tag=${release_tag}"
+            echo "workspace_version=${WS_version}"
+            echo "msi_version=${msi_version}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "${GITHUB_OUTPUT}"
+
   build-windows:
     name: Package Windows MSI & ZIP
+    needs: detect-release
+    if: needs.detect-release.outputs.should_release == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Validate release tag & workspace version
+      - name: Verify Cargo.toml & release metadata
         shell: pwsh
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.release_tag }}
+          WORKSPACE_VERSION: ${{ needs.detect-release.outputs.workspace_version }}
+          MSI_VERSION: ${{ needs.detect-release.outputs.msi_version }}
+          SHOULD_PUBLISH: ${{ needs.detect-release.outputs.should_publish }}
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
-          if ($tag -notmatch '\Av([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(alpha|beta|rc)\.?([0-9]+))?\z') {
-            throw "Invalid release tag format: '$tag'"
+          $tagVersion = $env:RELEASE_TAG -replace '^v', ''
+          if ($env:SHOULD_PUBLISH -eq "true" -and $env:WORKSPACE_VERSION -ne $tagVersion) {
+            throw "Cargo.toml workspace version '$($env:WORKSPACE_VERSION)' does not match release tag '$tagVersion' (#100)"
           }
-          $maj = [int]$Matches[1]
-          $min = [int]$Matches[2]
-          $pat = [int]$Matches[3]
-          $stage = $Matches[4]
-          $pre = if ($Matches[5]) { [int]$Matches[5] } else { -1 }
-          $tagVersion = $tag -replace '^v', ''
-          $cargoToml = Get-Content -Raw Cargo.toml
-          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-            throw "Could not extract workspace version from Cargo.toml"
-          }
-          $workspaceVersion = $Matches[1]
-          if ($env:GITHUB_REF_TYPE -eq "tag" -and $workspaceVersion -ne $tagVersion) {
-            throw "Cargo.toml workspace version '$workspaceVersion' does not match release tag '$tagVersion' (#100)"
-          }
-          # Encode strictly monotonic 3-part MSI ProductVersion (matching PE build.rs, #100, #125):
-          # patch*1000 + {alpha:100, beta:200, rc:300} + pre (0..99), or patch*1000 + 999 for stable.
-          # Examples: v1.0.0-alpha.1 -> 1.0.101, v1.0.0-beta.1 -> 1.0.201, v1.0.0-rc.8 -> 1.0.308 (> 0.99.7),
-          # v1.0.0 -> 1.0.999, v1.0.1-rc.1 -> 1.0.1301, v1.0.1 -> 1.0.1999.
-          if ($pre -gt 99) {
-            throw "Pre-release number '$pre' exceeds monotonic MSI cap (0..=99)"
-          }
-          $build = if ($stage) {
-            $offset = switch ($stage) { "alpha" { 100 } "beta" { 200 } "rc" { 300 } default { 0 } }
-            $pat * 1000 + $offset + $pre
-          } else {
-            $pat * 1000 + 999
-          }
-          if ($build -gt 65535) {
-            throw "Encoded MSI build number '$build' exceeds Windows Installer limit (65535)"
-          }
-          $msiVer = "$maj.$min.$build"
-          Write-Host "Validated release tag '$tag' (workspace '$workspaceVersion') -> MSI ProductVersion '$msiVer'"
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "MSI_VERSION=$msiVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Packaging Windows release '$($env:RELEASE_TAG)' (workspace '$($env:WORKSPACE_VERSION)') -> MSI ProductVersion '$($env:MSI_VERSION)'"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -147,6 +216,9 @@ jobs:
 
       - name: Build Windows MSI with WiX Toolset v4 & portable ZIP
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.detect-release.outputs.release_tag }}
+          MSI_VERSION: ${{ needs.detect-release.outputs.msi_version }}
         run: |
           $tag = $env:RELEASE_TAG
           $msiVer = $env:MSI_VERSION
@@ -185,33 +257,25 @@ jobs:
 
   build-linux:
     name: Package Linux TAR.GZ
+    needs: detect-release
+    if: needs.detect-release.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Validate release tag & workspace version
+      - name: Verify Cargo.toml & release metadata
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.release_tag }}
+          WORKSPACE_VERSION: ${{ needs.detect-release.outputs.workspace_version }}
+          SHOULD_PUBLISH: ${{ needs.detect-release.outputs.should_publish }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then TAG="${INPUT_TAG}"; fi
-          if [[ ! "${TAG}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-(alpha|beta|rc)\.?([0-9]+))?$ ]]; then
-            echo "Invalid release tag format: ${TAG}" >&2
+          TAG_VER="${RELEASE_TAG#v}"
+          if [[ "${SHOULD_PUBLISH}" == "true" && "${WORKSPACE_VERSION}" != "${TAG_VER}" ]]; then
+            echo "Cargo.toml workspace version '${WORKSPACE_VERSION}' does not match release tag '${TAG_VER}' (#100)" >&2
             exit 1
           fi
-          TAG_VER="${TAG#v}"
-          WS_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-          if [[ -z "${WS_VER}" ]]; then
-            echo "Could not extract workspace version from Cargo.toml" >&2
-            exit 1
-          fi
-          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${WS_VER}" != "${TAG_VER}" ]]; then
-            echo "Cargo.toml workspace version '${WS_VER}' does not match release tag '${TAG_VER}' (#100)" >&2
-            exit 1
-          fi
-          echo "Validated release tag '${TAG}' (workspace '${WS_VER}')"
-          echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
+          echo "Packaging Linux release '${RELEASE_TAG}' (workspace '${WORKSPACE_VERSION}')"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -231,6 +295,8 @@ jobs:
           cargo build --release --locked -p db2worm-watch
 
       - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }} Linux binary
+        env:
+          RELEASE_TAG: ${{ needs.detect-release.outputs.release_tag }}
         run: |
           set -euo pipefail
           TAG="${RELEASE_TAG}"
@@ -257,15 +323,35 @@ jobs:
           name: linux-dist
           path: db2worm-*-linux-x64.tar.gz
 
+  integration-gate:
+    name: Native Integration Gate
+    needs: detect-release
+    if: needs.detect-release.outputs.should_release == 'true' && needs.detect-release.outputs.should_publish == 'true'
+    uses: ./.github/workflows/integration.yml
+    with:
+      release_gate: true
+    permissions:
+      contents: read
+
   publish-release:
     name: Publish GitHub Release & SHA256SUMS
-    if: github.ref_type == 'tag'
-    needs: [build-windows, build-linux]
+    needs: [detect-release, build-windows, build-linux, integration-gate]
+    if: needs.detect-release.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify release tag has not been published concurrently
+        env:
+          RELEASE_TAG: ${{ needs.detect-release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: Tag '${RELEASE_TAG}' already exists on origin; refusing to overwrite." >&2
+            exit 1
+          fi
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -275,9 +361,19 @@ jobs:
       - name: Generate SHA256SUMS.txt and sign with Ed25519 (#17)
         working-directory: release-files
         env:
+          RELEASE_TAG: ${{ needs.detect-release.outputs.release_tag }}
           DB2WORM_RELEASE_SIGNING_KEY: ${{ secrets.DB2WORM_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          for req in \
+            "db2worm-${RELEASE_TAG}-windows-x64.msi" \
+            "db2worm-${RELEASE_TAG}-windows-x64.zip" \
+            "db2worm-${RELEASE_TAG}-linux-x64.tar.gz"; do
+            if [[ ! -s "${req}" ]]; then
+              echo "ERROR: Required release asset '${req}' is missing or empty." >&2
+              exit 1
+            fi
+          done
           sha256sum db2worm-* > SHA256SUMS.txt
           if [[ -z "${DB2WORM_RELEASE_SIGNING_KEY:-}" ]]; then
             echo "ERROR: DB2WORM_RELEASE_SIGNING_KEY secret is not configured; refusing to publish unsigned release (#17)." >&2
@@ -293,10 +389,14 @@ jobs:
             -inkey "${GITHUB_WORKSPACE}/crates/db2worm-daemon/keys/release-signing.pub.pem" \
             -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release & tag atomically
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          tag_name: ${{ needs.detect-release.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.detect-release.outputs.release_tag }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          prerelease: ${{ needs.detect-release.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.detect-release.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          fail_on_unmatched_files: true
           files: release-files/*

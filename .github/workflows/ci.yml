@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     # Weekly full mutation & coverage safety net (Sunday 03:00 UTC)
     - cron: "0 3 * * 0"
@@ -37,6 +38,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+
+      - name: Test release automation scripts
+        run: python3 -B -m unittest discover -s .github/scripts -p "test_*.py" -v
 
       - name: Classify changed paths and build dynamic mutation matrix
         id: filter
