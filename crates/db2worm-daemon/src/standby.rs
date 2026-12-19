@@ -1450,13 +1450,21 @@ fn normalize_volume_prefix(raw: &str, windows: bool) -> String {
     }
 }
 
+fn shared_unix_component_depth(a: &str, b: &str) -> usize {
+    a.split('/')
+        .filter(|s| !s.is_empty())
+        .zip(b.split('/').filter(|s| !s.is_empty()))
+        .take_while(|(ca, cb)| ca == cb)
+        .count()
+}
+
 fn match_mssql_volume<'a>(
     target_dir: &str,
     volumes: &'a [MsSqlVolumeInfo],
 ) -> Option<&'a MsSqlVolumeInfo> {
     let windows = is_windows_path(target_dir);
     let norm_dir = normalize_volume_prefix(target_dir, windows);
-    volumes
+    if let Some(exact_or_prefix) = volumes
         .iter()
         .filter_map(|vol| {
             let norm_mount = normalize_volume_prefix(&vol.volume_mount_point, windows);
@@ -1468,6 +1476,27 @@ fn match_mssql_volume<'a>(
         })
         .max_by_key(|(len, _)| *len)
         .map(|(_, vol)| vol)
+    {
+        return Some(exact_or_prefix);
+    }
+    // On Linux SQL Server, `sys.dm_os_volume_stats.volume_mount_point` is NULL so rows carry
+    // `mf.physical_name`'s parent directory (`is_linux_path_fallback = true`, e.g. `/var/opt/mssql/data`).
+    // Match the deepest shared Unix ancestor directory (breaking ties conservatively by lowest
+    // `available_bytes`), or conservatively pick the lowest-space Linux volume when sibling dirs share `/`.
+    if !windows {
+        let linux_vols: Vec<&MsSqlVolumeInfo> = volumes
+            .iter()
+            .filter(|v| v.is_linux_path_fallback)
+            .collect();
+        if !linux_vols.is_empty() {
+            return linux_vols.into_iter().max_by_key(|vol| {
+                let norm_v = normalize_volume_prefix(&vol.volume_mount_point, false);
+                let depth = shared_unix_component_depth(&norm_dir, &norm_v);
+                (depth, std::cmp::Reverse(vol.available_bytes))
+            });
+        }
+    }
+    None
 }
 
 /// Validates that the SQL Server target data and log volumes returned by `sys.dm_os_volume_stats`
@@ -8197,6 +8226,7 @@ mod tests {
             volume_mount_point: r"D:\".to_string(),
             available_bytes: 250 * GIB,
             total_bytes: 500 * GIB,
+            is_linux_path_fallback: false,
         }];
         let err = validate_mssql_restore_volume_space(
             &files,
@@ -8215,16 +8245,19 @@ mod tests {
                 volume_mount_point: r"D:\".to_string(),
                 available_bytes: 200 * GIB,
                 total_bytes: 400 * GIB,
+                is_linux_path_fallback: false,
             },
             MsSqlVolumeInfo {
                 volume_mount_point: r"E:\".to_string(),
                 available_bytes: 150 * GIB,
                 total_bytes: 300 * GIB,
+                is_linux_path_fallback: false,
             },
             MsSqlVolumeInfo {
                 volume_mount_point: r"D:\SQLData2\".to_string(),
-                available_bytes: 1 * GIB,
+                available_bytes: GIB,
                 total_bytes: 10 * GIB,
+                is_linux_path_fallback: false,
             },
         ];
         validate_mssql_restore_volume_space(
@@ -8242,11 +8275,13 @@ mod tests {
                 volume_mount_point: "/".to_string(),
                 available_bytes: 500 * GIB,
                 total_bytes: 1000 * GIB,
+                is_linux_path_fallback: false,
             },
             MsSqlVolumeInfo {
                 volume_mount_point: "/var/opt/mssql".to_string(),
                 available_bytes: 50 * GIB,
                 total_bytes: 100 * GIB,
+                is_linux_path_fallback: false,
             },
         ];
         assert!(
@@ -8256,6 +8291,39 @@ mod tests {
                 "/var/opt/mssql/log",
                 &linux_vols,
                 10 * GIB,
+            )
+            .is_err()
+        );
+        // Linux SQL Server NULL `volume_mount_point` fallback (`is_linux_path_fallback = true`):
+        // matches exact dir AND sibling `/var/opt/mssql/log` via shared ancestor `/var/opt/mssql`.
+        let linux_fallback_vols = vec![MsSqlVolumeInfo {
+            volume_mount_point: "/var/opt/mssql/data".to_string(),
+            available_bytes: 300 * GIB,
+            total_bytes: 500 * GIB,
+            is_linux_path_fallback: true,
+        }];
+        validate_mssql_restore_volume_space(
+            &files,
+            "/var/opt/mssql/data",
+            "/var/opt/mssql/log",
+            &linux_fallback_vols,
+            20 * GIB,
+        )
+        .expect("Linux SQL Server NULL-mount fallback must resolve data and sibling log dirs");
+        // Tight Linux fallback volume still rejects when combined Data+Log+reserve exceeds available.
+        let linux_fallback_tight = vec![MsSqlVolumeInfo {
+            volume_mount_point: "/var/opt/mssql/data".to_string(),
+            available_bytes: 200 * GIB,
+            total_bytes: 500 * GIB,
+            is_linux_path_fallback: true,
+        }];
+        assert!(
+            validate_mssql_restore_volume_space(
+                &files,
+                "/var/opt/mssql/data",
+                "/var/opt/mssql/log",
+                &linux_fallback_tight,
+                20 * GIB,
             )
             .is_err()
         );

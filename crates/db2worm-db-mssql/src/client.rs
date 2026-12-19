@@ -18,7 +18,8 @@ use crate::sql::{
     build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
     build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
     build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
-    evaluate_checkdb_rows, is_checkdb_corruption_row, quote_ident, quote_literal,
+    derive_linux_volume_dir, evaluate_checkdb_rows, is_checkdb_corruption_row, quote_ident,
+    quote_literal,
 };
 
 pub struct MsSqlClient {
@@ -844,19 +845,31 @@ impl MsSqlClient {
             }
         };
         let mut out = Vec::with_capacity(rows.len());
+        let mut seen = std::collections::HashSet::new();
         for row in rows {
-            let mount = row
+            let raw_mount = row
                 .try_get::<&str, _>("volume_mount_point")?
                 .unwrap_or_default()
                 .trim()
                 .to_string();
+            let is_linux_path_fallback = row
+                .try_get::<i32, _>("is_linux_path_fallback")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == 1);
+            let mount = if is_linux_path_fallback {
+                derive_linux_volume_dir(&raw_mount)
+            } else {
+                raw_mount
+            };
             let avail = extract_optional_u64(&row, "available_bytes").unwrap_or(0);
             let total = extract_optional_u64(&row, "total_bytes").unwrap_or(0);
-            if !mount.is_empty() {
+            if !mount.is_empty() && seen.insert((mount.clone(), is_linux_path_fallback)) {
                 out.push(MsSqlVolumeInfo {
                     volume_mount_point: mount,
                     available_bytes: avail,
                     total_bytes: total,
+                    is_linux_path_fallback,
                 });
             }
         }

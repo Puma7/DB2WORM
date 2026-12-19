@@ -1058,11 +1058,13 @@ pub(crate) async fn verify_mssql_restore_with_executor<E: StandbyTargetExecutor>
         .read_mssql_filelist(&first_server)
         .await
         .map_err(PipelineError::Producer)?;
-    // Also discover files added in subsequent DIFF/LOG steps so WITH MOVE & volume space cover the full chain (#70).
+    // Discover files added AND track maximum allocated `size_bytes` across subsequent DIFF/LOG
+    // steps so WITH MOVE and the pre-restore volume space guard account for file growth across the chain (#70).
     let mut all_logical_files = initial_logical_files.clone();
-    let mut known_logical: std::collections::HashSet<String> = all_logical_files
+    let mut known_logical: std::collections::HashMap<String, usize> = all_logical_files
         .iter()
-        .map(|lf| lf.logical_name.to_ascii_lowercase())
+        .enumerate()
+        .map(|(i, lf)| (lf.logical_name.to_ascii_lowercase(), i))
         .collect();
     let mut per_step_new: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
     for (idx, (_, local_path)) in steps.iter().enumerate().skip(1) {
@@ -1072,8 +1074,18 @@ pub(crate) async fn verify_mssql_restore_with_executor<E: StandbyTargetExecutor>
             .await
             .map_err(PipelineError::Producer)?;
         for lf in step_files {
-            if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+            let key = lf.logical_name.to_ascii_lowercase();
+            if let Some(&existing_idx) = known_logical.get(&key) {
+                let existing = &mut all_logical_files[existing_idx];
+                existing.size_bytes = match (existing.size_bytes, lf.size_bytes) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (None, Some(b)) => Some(b),
+                    (Some(a), None) => Some(a),
+                    (None, None) => None,
+                };
+            } else {
                 let new_idx = all_logical_files.len();
+                known_logical.insert(key, new_idx);
                 all_logical_files.push(lf);
                 per_step_new[idx].push(new_idx);
             }
@@ -1278,9 +1290,15 @@ pub(crate) async fn verify_postgres_restore_with_executor<E: StandbyTargetExecut
         .restore_and_verify_postgres(target_db, Path::new(dump_path), overwrite_existing, true)
         .await
         .map_err(PipelineError::Producer);
-    if res.is_ok()
-        && let Err(err) = ownership.remove_owned(data_dir_root, &owner_key)
-    {
+    // Remove ownership record whenever the temporary DB was dropped — including when `pg_restore`
+    // or integrity checks failed AFTER cleanup successfully dropped `target_db` — so a future
+    // unrelated DB with the same name can never inherit stale ownership.
+    let db_cleaned_up = res.is_ok()
+        || matches!(
+            executor.query_postgres_db_ownership(target_db).await,
+            Ok(PgTargetDbOwnership::NotFound)
+        );
+    if db_cleaned_up && let Err(err) = ownership.remove_owned(data_dir_root, &owner_key) {
         warn!(target_db, error = %err, "Failed removing PostgreSQL restore-test ownership record after DROP");
     }
     res
@@ -1388,9 +1406,12 @@ mod tests {
         struct StubExecutor {
             db_state: TargetDbState,
             mssql_managed_prop: bool,
-            pg_ownership: PgTargetDbOwnership,
+            pg_ownership: Mutex<PgTargetDbOwnership>,
+            pg_restore_fail: Option<&'static str>,
+            pg_drop_on_fail: bool,
             volumes: Vec<MsSqlVolumeInfo>,
-            files: Vec<MsSqlLogicalFile>,
+            files_by_step: Vec<Vec<MsSqlLogicalFile>>,
+            filelist_calls: Mutex<usize>,
             dropped: Mutex<Vec<String>>,
             restored_sql: Mutex<Vec<String>>,
             marked: Mutex<Vec<String>>,
@@ -1409,7 +1430,15 @@ mod tests {
                 &self,
                 _server_backup_path: &str,
             ) -> Result<Vec<MsSqlLogicalFile>, String> {
-                Ok(self.files.clone())
+                let mut idx = self.filelist_calls.lock().unwrap();
+                let current = *idx;
+                *idx += 1;
+                Ok(self
+                    .files_by_step
+                    .get(current)
+                    .or_else(|| self.files_by_step.last())
+                    .cloned()
+                    .unwrap_or_default())
             }
             async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
                 Ok(self.volumes.clone())
@@ -1448,7 +1477,7 @@ mod tests {
                 &self,
                 _db_name: &str,
             ) -> Result<PgTargetDbOwnership, String> {
-                Ok(self.pg_ownership)
+                Ok(*self.pg_ownership.lock().unwrap())
             }
             async fn restore_and_verify_postgres(
                 &self,
@@ -1461,6 +1490,12 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((target_db.to_string(), overwrite_existing));
+                if let Some(err_msg) = self.pg_restore_fail {
+                    if self.pg_drop_on_fail {
+                        *self.pg_ownership.lock().unwrap() = PgTargetDbOwnership::NotFound;
+                    }
+                    return Err(err_msg.to_string());
+                }
                 Ok("ok".to_string())
             }
         }
@@ -1486,13 +1521,17 @@ mod tests {
         let tight = StubExecutor {
             db_state: TargetDbState::NotFound,
             mssql_managed_prop: false,
-            pg_ownership: PgTargetDbOwnership::NotFound,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::NotFound),
+            pg_restore_fail: None,
+            pg_drop_on_fail: false,
             volumes: vec![MsSqlVolumeInfo {
                 volume_mount_point: r"D:\".to_string(),
                 available_bytes: 200 * GIB,
                 total_bytes: 500 * GIB,
+                is_linux_path_fallback: false,
             }],
-            files: files.clone(),
+            files_by_step: vec![files.clone()],
+            filelist_calls: Mutex::new(0),
             dropped: Mutex::new(Vec::new()),
             restored_sql: Mutex::new(Vec::new()),
             marked: Mutex::new(Vec::new()),
@@ -1517,17 +1556,94 @@ mod tests {
         assert!(tight.dropped.lock().unwrap().is_empty());
         assert!(tight.restored_sql.lock().unwrap().is_empty());
 
+        // 1b) File growth across FULL (50 GiB) -> LOG (250 GiB) MUST be caught by the volume guard!
+        let grown_files = vec![
+            MsSqlLogicalFile {
+                logical_name: "ERP".to_string(),
+                physical_name: r"D:\SQL\ERP.mdf".to_string(),
+                file_type: "D".to_string(),
+                size_bytes: Some(50 * GIB),
+            },
+            MsSqlLogicalFile {
+                logical_name: "ERP_log".to_string(),
+                physical_name: r"D:\SQL\ERP_log.ldf".to_string(),
+                file_type: "L".to_string(),
+                size_bytes: Some(250 * GIB),
+            },
+        ];
+        let small_full = vec![
+            MsSqlLogicalFile {
+                logical_name: "ERP".to_string(),
+                physical_name: r"D:\SQL\ERP.mdf".to_string(),
+                file_type: "D".to_string(),
+                size_bytes: Some(50 * GIB),
+            },
+            MsSqlLogicalFile {
+                logical_name: "ERP_log".to_string(),
+                physical_name: r"D:\SQL\ERP_log.ldf".to_string(),
+                file_type: "L".to_string(),
+                size_bytes: Some(10 * GIB),
+            },
+        ];
+        let growth_steps = vec![
+            (
+                BackupKind::Full,
+                r"C:\stage\step_0\erp_full.bak".to_string(),
+            ),
+            (BackupKind::Log, r"C:\stage\step_1\erp_log.trn".to_string()),
+        ];
+        let growth_exec = StubExecutor {
+            db_state: TargetDbState::NotFound,
+            mssql_managed_prop: false,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::NotFound),
+            pg_restore_fail: None,
+            pg_drop_on_fail: false,
+            volumes: vec![MsSqlVolumeInfo {
+                volume_mount_point: r"D:\".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: false,
+            }],
+            files_by_step: vec![small_full, grown_files],
+            filelist_calls: Mutex::new(0),
+            dropped: Mutex::new(Vec::new()),
+            restored_sql: Mutex::new(Vec::new()),
+            marked: Mutex::new(Vec::new()),
+            pg_restored: Mutex::new(Vec::new()),
+        };
+        let growth_err = verify_mssql_restore_with_executor(
+            &growth_exec,
+            "127.0.0.1",
+            Some(1433),
+            None,
+            "ProdSQL",
+            dir.path(),
+            None,
+            20 * GIB,
+            "ERP_RestoreTest",
+            &growth_steps,
+            "WITH CHECKSUM",
+        )
+        .await
+        .unwrap_err();
+        assert!(growth_err.to_string().contains("Insufficient free space"));
+        assert!(growth_exec.restored_sql.lock().unwrap().is_empty());
+
         // 2) Foreign existing `<db>_RestoreTest` is NOT dropped and aborts cleanly!
         let foreign = StubExecutor {
             db_state: TargetDbState::Online,
             mssql_managed_prop: false,
-            pg_ownership: PgTargetDbOwnership::Foreign,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::Foreign),
+            pg_restore_fail: None,
+            pg_drop_on_fail: false,
             volumes: vec![MsSqlVolumeInfo {
                 volume_mount_point: r"D:\".to_string(),
                 available_bytes: 400 * GIB,
                 total_bytes: 500 * GIB,
+                is_linux_path_fallback: false,
             }],
-            files: files.clone(),
+            files_by_step: vec![files.clone()],
+            filelist_calls: Mutex::new(0),
             dropped: Mutex::new(Vec::new()),
             restored_sql: Mutex::new(Vec::new()),
             marked: Mutex::new(Vec::new()),
@@ -1575,17 +1691,76 @@ mod tests {
         );
         assert!(foreign.pg_restored.lock().unwrap().is_empty());
 
+        // 2b) Failed PG restore that cleanly dropped its temp DB clears ownership so a subsequent
+        //     unrelated foreign DB with the same name is NOT authorized for deletion!
+        let pg_fail_cleaned = StubExecutor {
+            db_state: TargetDbState::NotFound,
+            mssql_managed_prop: false,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::NotFound),
+            pg_restore_fail: Some("pg_restore failed after cleanup dropped temp DB"),
+            pg_drop_on_fail: true,
+            volumes: Vec::new(),
+            files_by_step: Vec::new(),
+            filelist_calls: Mutex::new(0),
+            dropped: Mutex::new(Vec::new()),
+            restored_sql: Mutex::new(Vec::new()),
+            marked: Mutex::new(Vec::new()),
+            pg_restored: Mutex::new(Vec::new()),
+        };
+        assert!(
+            verify_postgres_restore_with_executor(
+                &pg_fail_cleaned,
+                "127.0.0.1",
+                Some(5432),
+                "ProdPG",
+                dir.path(),
+                "app_RestoreTest",
+                "/tmp/app.dump",
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            RestoreTestOwnershipStore::load_checked(dir.path())
+                .unwrap()
+                .owned_keys
+                .is_empty(),
+            "ownership must be cleared once cleanup drops temp PG DB even on restore failure"
+        );
+        // Subsequent foreign DB with same name must now be refused!
+        *pg_fail_cleaned.pg_ownership.lock().unwrap() = PgTargetDbOwnership::Foreign;
+        let err_pg_recreated = verify_postgres_restore_with_executor(
+            &pg_fail_cleaned,
+            "127.0.0.1",
+            Some(5432),
+            "ProdPG",
+            dir.path(),
+            "app_RestoreTest",
+            "/tmp/app.dump",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_pg_recreated
+                .to_string()
+                .contains("Refusing to drop existing PostgreSQL database")
+        );
+
         // 3) DB2WORM-managed stale MS SQL DB (extended property) IS safely cleaned, restored, stamped, and dropped!
         let owned = StubExecutor {
             db_state: TargetDbState::Online,
             mssql_managed_prop: true,
-            pg_ownership: PgTargetDbOwnership::ManagedRestoreTest,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::ManagedRestoreTest),
+            pg_restore_fail: None,
+            pg_drop_on_fail: false,
             volumes: vec![MsSqlVolumeInfo {
                 volume_mount_point: r"D:\".to_string(),
                 available_bytes: 400 * GIB,
                 total_bytes: 500 * GIB,
+                is_linux_path_fallback: false,
             }],
-            files,
+            files_by_step: vec![files],
+            filelist_calls: Mutex::new(0),
             dropped: Mutex::new(Vec::new()),
             restored_sql: Mutex::new(Vec::new()),
             marked: Mutex::new(Vec::new()),

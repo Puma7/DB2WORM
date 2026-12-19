@@ -2054,18 +2054,16 @@ pub async fn execute_automated_restore_test_for_source(
     .await
 }
 
-/// Estimates local free disk space required in the restore-test work directory BEFORE
-/// downloading archives from WORM storage (`sum(archive + original) + reserve_gb * GiB`).
+/// Estimates peak local free disk space required in the restore-test work directory BEFORE
+/// downloading archives from WORM storage by reusing `db2worm_restore::estimate_required_extract_bytes`
+/// (`sum(max(original, archive)) + max(archive)`) plus `reserve_gb * GiB`.
 #[must_use]
 pub fn estimate_restore_test_local_work_bytes(
     manifests: &[&BackupManifest],
     reserve_gb: u64,
 ) -> u64 {
-    let payload = manifests.iter().fold(0u64, |acc, m| {
-        acc.saturating_add(m.archive_size_bytes)
-            .saturating_add(m.original_size_bytes)
-    });
-    payload.saturating_add(reserve_gb.saturating_mul(db2worm_core::GIB))
+    db2worm_restore::estimate_required_extract_bytes(manifests)
+        .saturating_add(reserve_gb.saturating_mul(db2worm_core::GIB))
 }
 
 fn ensure_restore_test_local_disk_space(
