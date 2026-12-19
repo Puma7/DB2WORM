@@ -6061,6 +6061,41 @@ mod tests {
             "omitting recovery_key_confirmed must preserve existing true (#40)"
         );
 
+        // 7. Reapplying Hotspare wizard with `combined_mode` omitted while already in dedicated
+        //    Hotspare role must keep role=Hotspare even when paused backup jobs remain enabled.
+        let mut hs_cfg = state_ref.config_snapshot();
+        hs_cfg.server.role = db2worm_daemon::ServerRole::Hotspare;
+        state_ref.replace_config(hs_cfg);
+        let hs_res: serde_json::Value = client
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "engine": "postgresql",
+                "host": "127.0.0.1",
+                "port": "5433",
+                "username": "postgres",
+                "source_database": "OtherDb",
+                "target_database_name": "OtherDb_sb",
+                "start_initial_sync": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hs_res["ok"], serde_json::json!(true));
+        assert_eq!(hs_res["server_role"], serde_json::json!("hotspare"));
+        assert_eq!(
+            state_ref.config_snapshot().server.role,
+            db2worm_daemon::ServerRole::Hotspare
+        );
+
         server.abort();
     }
 }

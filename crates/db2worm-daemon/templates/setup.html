@@ -1100,14 +1100,52 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
-  // Short-lived page-local cache so clicking "Save to Vault" keeps immediate live Test/Scan working (#72, #92).
+  // Short-lived page-local cache bound to endpoint fingerprint so switching servers invalidates
+  // previously vaulted passwords and never leaks `password_once` to a new endpoint (#72, #92).
   const wizardVaultedPasswords = new Map();
   let wizardScanInFlight = false;
   let wizardScanSeq = 0;
+  function wizardEndpointFingerprint(inputId) {
+    const valOf = function (id) { return (document.getElementById(id)?.value || '').trim().toLowerCase(); };
+    const chkOf = function (id) { return document.getElementById(id)?.checked ? '1' : '0'; };
+    if (inputId === 'w1_db_pw_val' || inputId === 'w2_db_pw_val') {
+      const p = inputId.slice(0, 2);
+      return [
+        valOf(p + '_engine'),
+        valOf(p + '_db_host'),
+        valOf(p + '_db_port'),
+        valOf(p + '_db_instance'),
+        valOf(p + '_db_user'),
+        chkOf(p + '_encrypt_conn'),
+        chkOf(p + '_trust_cert')
+      ].join('|');
+    }
+    if (inputId === 'w1_smb_pw' || inputId === 'w2_smb_pw') {
+      const p = inputId.slice(0, 2);
+      return [
+        valOf(p + '_storage_type'),
+        valOf(p + '_smb_unc'),
+        valOf(p + '_smb_user'),
+        valOf(p + '_s3_endpoint'),
+        valOf(p + '_s3_bucket')
+      ].join('|');
+    }
+    if (inputId === 'w3_smb_once') {
+      return valOf('w3_subdir');
+    }
+    return inputId;
+  }
   function getWizardPasswordValue(inputId) {
     const el = document.getElementById(inputId);
     const live = el ? el.value : '';
-    return live || wizardVaultedPasswords.get(inputId) || null;
+    if (live) return live;
+    const cached = wizardVaultedPasswords.get(inputId);
+    if (!cached) return null;
+    if (cached.fp !== wizardEndpointFingerprint(inputId)) {
+      wizardVaultedPasswords.delete(inputId);
+      return null;
+    }
+    return cached.val;
   }
   document.addEventListener('input', function (ev) {
     if (ev.target && ev.target.id && wizardVaultedPasswords.has(ev.target.id)) {
@@ -1126,7 +1164,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const d = await apiPost('/api/secrets/save', { key: key, value: val });
       showBox(resId, !!d.ok, d.summary || 'Saved', ['op=' + d.operation_id]);
       if (d.ok && document.getElementById(inputId)) {
-        wizardVaultedPasswords.set(inputId, val);
+        wizardVaultedPasswords.set(inputId, { val: val, fp: wizardEndpointFingerprint(inputId) });
         document.getElementById(inputId).value = '';
       }
     } catch (e) { showBox(resId, false, String(e), []); }
@@ -1803,6 +1841,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       if (prevSig !== nextSig) {
         const pwVal = document.getElementById('w1_db_pw_val');
         if (pwVal) pwVal.value = '';
+        wizardVaultedPasswords.delete('w1_db_pw_val');
         const csvEl = document.getElementById('w1_selected_csv');
         if (csvEl) csvEl.value = '';
         const listEl = document.getElementById('w1-discovered-list');
@@ -1825,6 +1864,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     } else if (which === 'w2') {
       const pwVal = document.getElementById('w2_db_pw_val');
       if (pwVal) pwVal.value = '';
+      wizardVaultedPasswords.delete('w2_db_pw_val');
       document.getElementById('w2_engine').value = srv.engine_slug || 'mssql';
       toggleW2EngineFields();
       document.getElementById('w2_db_host').value = srv.host || '127.0.0.1';

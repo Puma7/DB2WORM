@@ -7216,16 +7216,14 @@ fn render_settings_page(
     let vault_file_display = vault_file_path(&cfg.data_dir).display().to_string();
     let has_enabled_targets =
         cfg.databases.iter().any(|d| d.enabled) || cfg.jobs.iter().any(|j| j.enabled);
-    let has_legacy_active =
-        cfg.databases.iter().any(|d| d.enabled) || !cfg.jobs.iter().any(|j| j.enabled);
-    let legacy_enc = has_legacy_active && cfg.encrypt_archives;
     let enabled_enc_jobs: Vec<_> = cfg
         .jobs
         .iter()
         .filter(|j| j.enabled && j.compression.encrypt)
         .collect();
-    let cutover_encryption_enabled = legacy_enc || !enabled_enc_jobs.is_empty();
-    let cutover_archive_passwords_ready = (!legacy_enc || seven_zip_password_env_set)
+    // Match DaemonConfig::validate() (`config.rs:364-365`) so checklist readiness never disagrees with Cutover.
+    let cutover_encryption_enabled = cfg.encrypt_archives || !enabled_enc_jobs.is_empty();
+    let cutover_archive_passwords_ready = (!cfg.encrypt_archives || seven_zip_password_env_set)
         && enabled_enc_jobs.iter().all(|j| {
             let key = j.compression.password_env.trim();
             !key.is_empty() && vault_snap.source_for(key).is_configured()
@@ -11086,8 +11084,10 @@ async fn wizard_apply_hotspare_handler(
     if let Some(name) = clean_opt(req.server_name) {
         candidate.server.server_name = name;
     }
-    let has_active_backups =
-        current.jobs.iter().any(|j| j.enabled) || current.databases.iter().any(|d| d.enabled);
+    // Preserve dedicated Hotspare role when `combined_mode` is omitted, even if paused backup
+    // jobs or legacy DB targets remain configured (scheduler pauses them while role == Hotspare).
+    let has_active_backups = current.server.role != ServerRole::Hotspare
+        && (current.jobs.iter().any(|j| j.enabled) || current.databases.iter().any(|d| d.enabled));
     candidate.server.role = match req.combined_mode {
         Some(true) => ServerRole::Combined,
         Some(false) => ServerRole::Hotspare,
