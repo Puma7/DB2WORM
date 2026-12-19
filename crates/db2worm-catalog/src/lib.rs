@@ -1571,7 +1571,10 @@ mod tests {
         pg_upper.engine = DatabaseEngine::PostgreSql;
         pg_upper.original_size_bytes = 20 * GIB;
         let flat_arch = full_tier.join(&pg_upper.archive_file_name);
-        std::fs::write(&flat_arch, b"pg-dump-content").unwrap();
+        let flat_bytes = b"pg-dump-content";
+        std::fs::write(&flat_arch, flat_bytes).unwrap();
+        pg_upper.archive_size_bytes = flat_bytes.len() as u64;
+        pg_upper.original_size_bytes = flat_bytes.len() as u64;
         std::fs::write(
             full_tier.join(pg_upper.manifest_file_name()),
             pg_upper.to_pretty_json().unwrap(),
@@ -1581,15 +1584,38 @@ mod tests {
         // Also test a nested database literally named `FULL` under `<root>/FULL/FULL/` (#36).
         let named_full_dir = full_tier.join("FULL");
         std::fs::create_dir_all(&named_full_dir).unwrap();
-        let db_named_full = mk_manifest_at("FULL", BackupKind::Full, now, 8 * GIB, false);
+        let mut db_named_full = mk_manifest_at("FULL", BackupKind::Full, now, 8 * GIB, false);
+        let named_full_bytes = b"mssql-full-db-content";
+        db_named_full.archive_size_bytes = named_full_bytes.len() as u64;
+        db_named_full.original_size_bytes = named_full_bytes.len() as u64;
         std::fs::write(
             named_full_dir.join(&db_named_full.archive_file_name),
-            b"mssql-full-db-content",
+            named_full_bytes,
         )
         .unwrap();
         std::fs::write(
             named_full_dir.join(db_named_full.manifest_file_name()),
             db_named_full.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        // Renamed manifest and size-mismatched manifest MUST be skipped during reconstruction (#59).
+        let mut renamed_m = mk_manifest_at("renamed_bad", BackupKind::Full, now, 12, false);
+        let renamed_bytes = b"twelve-bytes";
+        renamed_m.archive_size_bytes = renamed_bytes.len() as u64;
+        renamed_m.original_size_bytes = renamed_bytes.len() as u64;
+        std::fs::write(full_tier.join(&renamed_m.archive_file_name), renamed_bytes).unwrap();
+        std::fs::write(
+            full_tier.join("copy_spoof.manifest.json"),
+            renamed_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        let mut bad_size_m = mk_manifest_at("size_bad", BackupKind::Full, now, 999, false);
+        bad_size_m.original_size_bytes = 999;
+        std::fs::write(full_tier.join(&bad_size_m.archive_file_name), b"short").unwrap();
+        std::fs::write(
+            full_tier.join(bad_size_m.manifest_file_name()),
+            bad_size_m.to_pretty_json().unwrap(),
         )
         .unwrap();
 
@@ -1657,6 +1683,25 @@ mod tests {
                 .unwrap(),
             Some(10 * GIB)
         );
+
+        // Two i64::MAX rows must NOT overflow SQLite aggregates (`TOTAL()` replaces `SUM()`, #59).
+        let ov_store = CatalogStore::open_in_memory().unwrap();
+        let mut huge1 = mk_manifest_at("huge1", BackupKind::Full, now, i64::MAX as u64, false);
+        huge1.original_size_bytes = i64::MAX as u64;
+        let mut huge2 = mk_manifest_at("huge2", BackupKind::Full, now, i64::MAX as u64, false);
+        huge2.original_size_bytes = i64::MAX as u64;
+        ov_store
+            .record_backup("t", "huge1/FULL/a.7z", &huge1)
+            .unwrap();
+        ov_store
+            .record_backup("t", "huge2/FULL/b.7z", &huge2)
+            .unwrap();
+        let (cnt, bytes) = ov_store.active_storage_totals().unwrap();
+        assert_eq!(cnt, 2);
+        assert!(bytes > i64::MAX as u64);
+        let (scnt, _, sbytes) = ov_store.active_catalog_stamp().unwrap();
+        assert_eq!(scnt, 2);
+        assert!(sbytes > i64::MAX as u64);
     }
 
     trait TempHelper {

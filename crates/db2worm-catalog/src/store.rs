@@ -429,8 +429,8 @@ impl CatalogStore {
     }
 
     pub fn active_catalog_stamp(&self) -> Result<(u64, i64, u64), CatalogError> {
-        let (cnt, max_ep, bytes): (i64, i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(created_at_epoch), 0), COALESCE(SUM(archive_size_bytes), 0)
+        let (cnt, max_ep, bytes_f): (i64, i64, f64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(created_at_epoch), 0), TOTAL(archive_size_bytes)
              FROM backups
              WHERE lifecycle_state = 'active'",
             [],
@@ -439,7 +439,7 @@ impl CatalogStore {
         Ok((
             cnt.max(0).cast_unsigned(),
             max_ep,
-            bytes.max(0).cast_unsigned(),
+            total_bytes_f64_to_u64(bytes_f),
         ))
     }
 
@@ -598,9 +598,10 @@ impl CatalogStore {
     }
 
     /// Exact SQL aggregate of total active backup count and archive bytes without row-limit truncation (#30).
+    /// Uses `TOTAL(...)` instead of `SUM(...)` so huge rows can never trigger SQLite `integer overflow` (#59).
     pub fn active_storage_totals(&self) -> Result<(usize, u64), CatalogError> {
-        let (cnt, bytes): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(archive_size_bytes), 0)
+        let (cnt, bytes_f): (i64, f64) = self.conn.query_row(
+            "SELECT COUNT(*), TOTAL(archive_size_bytes)
              FROM backups
              WHERE lifecycle_state = 'active'",
             [],
@@ -608,7 +609,7 @@ impl CatalogStore {
         )?;
         Ok((
             usize::try_from(cnt.max(0)).unwrap_or(0),
-            bytes.max(0).cast_unsigned(),
+            total_bytes_f64_to_u64(bytes_f),
         ))
     }
 
@@ -1229,12 +1230,12 @@ async fn collect_tier_manifests(
             return;
         }
     };
-    // Index non-empty sibling files first so orphaned `.manifest.json` files whose
-    // archives were already deleted (`pending_delete` / pruned) are never resurrected (#121).
-    let existing_archives: std::collections::HashSet<&str> = entries
+    // Index non-empty sibling files by exact size so orphaned, truncated, or renamed manifests
+    // can never be resurrected or forge storage totals during catalog reconstruction (#59, #121).
+    let existing_archives: std::collections::HashMap<&str, u64> = entries
         .iter()
         .filter(|e| !e.is_dir && e.size_bytes > 0)
-        .map(|e| e.name.as_str())
+        .map(|e| (e.name.as_str(), e.size_bytes))
         .collect();
     for file in &entries {
         if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
@@ -1273,16 +1274,50 @@ async fn collect_tier_manifests(
                 continue;
             }
         };
-        if !existing_archives.contains(manifest.archive_file_name.as_str()) {
+        if file.name != manifest.manifest_file_name() {
             warn!(
                 path = %manifest_rel,
-                archive = %manifest.archive_file_name,
-                "Skipping orphaned manifest with missing or empty archive during catalog reconstruction (#121)"
+                expected = %manifest.manifest_file_name(),
+                "Skipping manifest whose filename does not match archive_file_name (#59)"
             );
             continue;
         }
+        match existing_archives
+            .get(manifest.archive_file_name.as_str())
+            .copied()
+        {
+            Some(actual_size) if actual_size == manifest.archive_size_bytes => {}
+            Some(actual_size) => {
+                warn!(
+                    path = %manifest_rel,
+                    archive = %manifest.archive_file_name,
+                    expected_bytes = manifest.archive_size_bytes,
+                    actual_bytes = actual_size,
+                    "Skipping manifest whose archive_size_bytes does not match sibling file size (#59)"
+                );
+                continue;
+            }
+            None => {
+                warn!(
+                    path = %manifest_rel,
+                    archive = %manifest.archive_file_name,
+                    "Skipping orphaned manifest with missing or empty archive during catalog reconstruction (#121)"
+                );
+                continue;
+            }
+        }
         let archive_rel = join_rel(tier_rel, &manifest.archive_file_name);
         collected.push((archive_rel, manifest));
+    }
+}
+
+fn total_bytes_f64_to_u64(total: f64) -> u64 {
+    if !total.is_finite() || total <= 0.0 {
+        0
+    } else if total >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        total as u64
     }
 }
 

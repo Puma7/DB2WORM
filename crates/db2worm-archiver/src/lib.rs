@@ -184,14 +184,16 @@ pub fn validate_extra_7z_switch(raw: &str) -> Result<(), ArchiverError> {
         )));
     }
     const ALLOWED_PREFIXES: &[&str] = &[
-        "-m0=", "-mfb=", "-md=", "-ms=", "-mmt=", "-myx=", "-mhc=", "-mem=",
+        "-m0=", "-m1=", "-m2=", "-mfb=", "-md=", "-ms=", "-mmt=", "-myx=", "-mhc=", "-mem=",
+        "-mqs=", "-mf=", "-mtc=", "-mta=", "-mtm=",
     ];
     if raw.eq_ignore_ascii_case("-mhe=on") {
         return Ok(());
     }
-    let Some(matched_prefix) = ALLOWED_PREFIXES.iter().find(|p| raw.starts_with(*p)) else {
+    let lower_raw = raw.to_ascii_lowercase();
+    let Some(matched_prefix) = ALLOWED_PREFIXES.iter().find(|p| lower_raw.starts_with(*p)) else {
         return Err(ArchiverError::UnsupportedConfig(format!(
-            "7-Zip switch '{raw}' is not allowed (only safe compression tuning switches like -m0=lzma2, -mmt=4, -md=64m are permitted)"
+            "7-Zip switch '{raw}' is not allowed (only safe compression tuning switches like -m0=lzma2, -mmt=4, -md=64m, -ms=off, -mfb=, -mqs=, -mf= are permitted)"
         )));
     };
     let val = &raw[matched_prefix.len()..];
@@ -214,14 +216,15 @@ pub fn validate_extra_7z_switch(raw: &str) -> Result<(), ArchiverError> {
             "7-Zip thread switch '{raw}' must be 'off' or a bounded thread count 1..=16 (avoid unbounded CPU/RAM saturation)"
         )));
     }
-    if *matched_prefix == "-m0=" {
+    if matches!(*matched_prefix, "-m0=" | "-m1=" | "-m2=") {
         validate_7z_method_params(raw, val)?;
     }
     Ok(())
 }
 
 /// Validates inline `:`-separated parameters inside `-m0=` / `-m1=` / `-m2=` switches so RAM/CPU
-/// caps cannot be bypassed via `-m0=lzma2:d=1g`, `-m0=lzma2:d1024m`, `-m0=ppmd:mem=2g`, or `mt=32` (#18).
+/// caps cannot be bypassed via `-m0=lzma2:d=1g`, `:d1024m`, `:1g`, `:30`, `:c=2g`, `:mem=2g`,
+/// `:mt=32`, or bare `:mt` (#18, #68).
 pub fn validate_7z_method_params(raw: &str, val: &str) -> Result<(), ArchiverError> {
     let mut parts = val.split(':');
     let codec = parts.next().unwrap_or_default();
@@ -232,7 +235,13 @@ pub fn validate_7z_method_params(raw: &str, val: &str) -> Result<(), ArchiverErr
     }
     for param in parts {
         let lower = param.to_ascii_lowercase();
-        if let Some(size) = lower.strip_prefix("d=") {
+        if lower.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            if !is_bounded_7z_dict_size(&lower) {
+                return Err(ArchiverError::UnsupportedConfig(format!(
+                    "7-Zip positional dictionary '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
+                )));
+            }
+        } else if let Some(size) = lower.strip_prefix("d=") {
             if !is_bounded_7z_dict_size(size) {
                 return Err(ArchiverError::UnsupportedConfig(format!(
                     "7-Zip inline dictionary '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
@@ -244,6 +253,20 @@ pub fn validate_7z_method_params(raw: &str, val: &str) -> Result<(), ArchiverErr
             if !is_bounded_7z_dict_size(size) {
                 return Err(ArchiverError::UnsupportedConfig(format!(
                     "7-Zip inline dictionary '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
+                )));
+            }
+        } else if let Some(size) = lower.strip_prefix("c=") {
+            if !is_bounded_7z_dict_size(size) {
+                return Err(ArchiverError::UnsupportedConfig(format!(
+                    "7-Zip inline chunk size '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
+                )));
+            }
+        } else if let Some(size) = lower.strip_prefix('c')
+            && size.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            if !is_bounded_7z_dict_size(size) {
+                return Err(ArchiverError::UnsupportedConfig(format!(
+                    "7-Zip inline chunk size '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
                 )));
             }
         } else if let Some(size) = lower.strip_prefix("mem=") {
@@ -260,6 +283,10 @@ pub fn validate_7z_method_params(raw: &str, val: &str) -> Result<(), ArchiverErr
                     "7-Zip inline memory '{param}' in '{raw}' exceeds safe RAM cap (max 64m / 65536k)"
                 )));
             }
+        } else if lower == "mt" {
+            return Err(ArchiverError::UnsupportedConfig(format!(
+                "7-Zip inline thread spec '{param}' in '{raw}' must be 'off' or 1..=16"
+            )));
         } else if let Some(spec) = lower.strip_prefix("mt=") {
             if !is_bounded_7z_thread_spec(spec) {
                 return Err(ArchiverError::UnsupportedConfig(format!(
@@ -1699,6 +1726,21 @@ Attributes = D
         assert!(validate_extra_7z_switch("-m0=lzma2:mton").is_err());
         assert!(validate_extra_7z_switch("-m0=:d=16m").is_err());
         assert!(validate_extra_7z_switch("-m0=lzma2:mt=off").is_ok());
+        // Single-source-of-truth & shorthand RAM/CPU bypass regressions (#68).
+        assert!(validate_extra_7z_switch("-m1=bcj").is_ok());
+        assert!(validate_extra_7z_switch("-m2=lzma2:d=16m").is_ok());
+        assert!(validate_extra_7z_switch("-M0=lzma2").is_ok());
+        assert!(validate_extra_7z_switch("-mqs=on").is_ok());
+        assert!(validate_extra_7z_switch("-mf=on").is_ok());
+        assert!(validate_extra_7z_switch("-mx=5").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:16m").is_ok());
+        assert!(validate_extra_7z_switch("-m0=lzma2:1g").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:30").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:c=32m").is_ok());
+        assert!(validate_extra_7z_switch("-m0=lzma2:c=2g").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:c2048m").is_err());
+        assert!(validate_extra_7z_switch("-m0=lzma2:mt").is_err());
+        assert!(validate_extra_7z_switch("-m1=lzma2:1g").is_err());
 
         // `SevenZipConfig::validate()` enforces `max_threads` 1..=16 (#18).
         let mut cfg = SevenZipConfig::discover().unwrap_or_else(|_| SevenZipConfig {

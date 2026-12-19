@@ -342,7 +342,8 @@ mod tests {
         // Uploader B runs in the same `Sales/FULL` directory, completes cleanly, then A resumes & finishes.
         struct PausingBackend {
             inner: LocalStorageBackend,
-            target_part_name: String,
+            target_part_prefix: String,
+            captured_part_rel: std::sync::Mutex<Option<String>>,
             entered_rename: Arc<Barrier>,
             allow_rename: Arc<Barrier>,
         }
@@ -376,7 +377,12 @@ mod tests {
                 from_rel: &str,
                 to_rel: &str,
             ) -> Result<(), StorageError> {
-                if from_rel.ends_with(&self.target_part_name) {
+                let matches_archive_part = from_rel
+                    .strip_prefix(&self.target_part_prefix)
+                    .and_then(|rest| rest.strip_suffix(".part"))
+                    .is_some_and(|nonce| !nonce.contains('.'));
+                if matches_archive_part {
+                    *self.captured_part_rel.lock().unwrap() = Some(from_rel.to_string());
                     tokio::time::timeout(Duration::from_secs(3), self.entered_rename.wait())
                         .await
                         .expect("entered_rename barrier timed out");
@@ -409,7 +415,8 @@ mod tests {
         let allow_rename = Arc::new(Barrier::new(2));
         let backend = Arc::new(PausingBackend {
             inner: LocalStorageBackend::new(nas.path()).unwrap(),
-            target_part_name: "sales_a.7z.part".to_string(),
+            target_part_prefix: "DB2WORM/Sales/FULL/sales_a.7z.".to_string(),
+            captured_part_rel: std::sync::Mutex::new(None),
             entered_rename: Arc::clone(&entered_rename),
             allow_rename: Arc::clone(&allow_rename),
         });
@@ -425,10 +432,16 @@ mod tests {
                 async move { upload_backup_atomic(b_a.as_ref(), "DB2WORM", &p_a, &m_a).await },
             );
 
-        // Wait until A has written `sales_a.7z.part` and is paused right before rename.
+        // Wait until A has written its nonce-based `sales_a.7z.<nonce>.part` and is paused right before rename.
         tokio::time::timeout(Duration::from_secs(3), entered_rename.wait())
             .await
             .expect("uploader A never reached rename barrier");
+        let active_part_rel = backend
+            .captured_part_rel
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured active .part path");
 
         // Also test an unregistered fresh external `.part` file (< stale age) is untouched under default options!
         backend
@@ -463,10 +476,7 @@ mod tests {
         .unwrap();
         assert_eq!(out_c.cleaned_part_files, 1);
         assert_eq!(
-            backend
-                .file_size("DB2WORM/Sales/FULL/sales_a.7z.part")
-                .await
-                .unwrap(),
+            backend.file_size(&active_part_rel).await.unwrap(),
             Some(manifest_a.archive_size_bytes)
         );
 
@@ -488,9 +498,9 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt.len(), 3);
 
-        // Verify `ActivePartGuard::drop` unregistered `sales_a.7z.part`: a stale file with that name is now cleaned!
+        // Verify `ActivePartGuard::drop` unregistered A's `.part`: a stale file with that exact name is now cleaned!
         backend
-            .write_bytes("DB2WORM/Sales/FULL/sales_a.7z.part", b"stale-after-drop")
+            .write_bytes(&active_part_rel, b"stale-after-drop")
             .await
             .unwrap();
         let file_d = staging.path().join("d.7z");
@@ -744,6 +754,21 @@ mod tests {
             flip_err,
             StorageError::RemoteChecksumMismatch { .. }
         ));
+        // Manifest MUST NOT be published when remote archive SHA-256 fails, and corrupt archive is deleted best-effort (#61).
+        assert_eq!(
+            flip_backend
+                .file_size("DB2WORM/eazybusiness/FULL/bitflip.7z.manifest.json")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            flip_backend
+                .file_size("DB2WORM/eazybusiness/FULL/bitflip.7z")
+                .await
+                .unwrap(),
+            None
+        );
 
         // Disabling `verify_remote_content` skips post-upload verification (kills option mutant)
         let m_skip = sample_manifest(&archive, "bitflip_skip.7z");
@@ -1051,6 +1076,102 @@ mod tests {
         assert!(matches!(
             run_worm_probe(&net_err2, "DB2Worm", Duration::ZERO).await,
             Err(StorageError::Smb(_))
+        ));
+
+        // Unreadable / missing probe file after auto-lock wait MUST fail instead of reporting Configured (#61).
+        struct UnstatProbeMock(LocalStorageBackend);
+        #[async_trait::async_trait]
+        impl StorageBackend for UnstatProbeMock {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.0.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.0.list_dir(d).await
+            }
+            async fn write_file_from_local(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+            ) -> Result<u64, StorageError> {
+                self.0.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.0.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.read_bytes(r).await
+            }
+            async fn file_size(&self, _r: &str) -> Result<Option<u64>, StorageError> {
+                Err(StorageError::S3("HEAD returned 403 Forbidden".to_string()))
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.0.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, _d: &[u8]) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "must not be reached".to_string(),
+                })
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "must not be reached".to_string(),
+                })
+            }
+        }
+        let unstat = UnstatProbeMock(LocalStorageBackend::new(net_err_dir.path()).unwrap());
+        assert!(matches!(
+            run_worm_probe(&unstat, "DB2Worm", Duration::ZERO).await,
+            Err(StorageError::S3(_))
+        ));
+
+        // Zero-byte probe file after wait MUST fail with NotFound (kills `n > 0` mutants in run_worm_probe).
+        struct ZeroSizeProbeMock(LocalStorageBackend);
+        #[async_trait::async_trait]
+        impl StorageBackend for ZeroSizeProbeMock {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.0.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.0.list_dir(d).await
+            }
+            async fn write_file_from_local(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+            ) -> Result<u64, StorageError> {
+                self.0.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.0.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.read_bytes(r).await
+            }
+            async fn file_size(&self, _r: &str) -> Result<Option<u64>, StorageError> {
+                Ok(Some(0))
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.0.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, _d: &[u8]) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "must not be reached".to_string(),
+                })
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "must not be reached".to_string(),
+                })
+            }
+        }
+        let zero_probe = ZeroSizeProbeMock(LocalStorageBackend::new(net_err_dir.path()).unwrap());
+        assert!(matches!(
+            run_worm_probe(&zero_probe, "DB2Worm", Duration::ZERO).await,
+            Err(StorageError::NotFound(_))
         ));
     }
 

@@ -307,7 +307,7 @@ impl S3ObjectLockBackend {
             .await
             .map_err(|e| StorageError::S3(format!("S3 HEAD failed: {e}")))?;
 
-        check_s3_status("S3 HEAD", rel_path, resp.status())?;
+        check_s3_head_status(rel_path, resp.status())?;
 
         let mode = resp
             .headers()
@@ -362,7 +362,7 @@ impl S3ObjectLockBackend {
             .send()
             .await
             .map_err(|e| StorageError::S3(format!("S3 HEAD failed: {e}")))?;
-        check_s3_status("S3 HEAD", key, resp.status())?;
+        check_s3_head_status(key, resp.status())?;
         Ok(resp
             .headers()
             .get("x-amz-version-id")
@@ -485,21 +485,7 @@ impl S3ObjectLockBackend {
             .send()
             .await
             .map_err(|e| StorageError::S3(format!("S3 DELETE failed: {e}")))?;
-        if resp.status() == reqwest::StatusCode::FORBIDDEN {
-            return Err(StorageError::AccessDenied {
-                path: rel_path.to_string(),
-                detail: "S3 Object Lock blocked deletion (403 Forbidden)".to_string(),
-            });
-        }
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(StorageError::NotFound(rel_path.to_string()));
-        }
-        if !resp.status().is_success() {
-            return Err(StorageError::S3(format!(
-                "S3 DELETE returned HTTP {}",
-                resp.status()
-            )));
-        }
+        map_s3_status_response("S3 DELETE", rel_path, resp, false).await?;
         Ok(())
     }
 
@@ -560,7 +546,9 @@ impl S3ObjectLockBackend {
             .await
             .map_err(|e| StorageError::S3(format!("S3 PUT failed: {e}")))?;
 
-        map_put_status(rel_dest, resp.status())
+        map_s3_status_response("S3 PUT", rel_dest, resp, true)
+            .await
+            .map(|_| ())
     }
 
     async fn upload_file_multipart(
@@ -677,7 +665,8 @@ impl S3ObjectLockBackend {
                     .map_err(|e| {
                         StorageError::S3(format!("S3 UploadPart {part_number} failed: {e}"))
                     })?;
-                map_put_status(rel_dest, part_resp.status())?;
+                let part_resp =
+                    map_s3_status_response("S3 UploadPart", rel_dest, part_resp, true).await?;
                 let etag = part_resp
                     .headers()
                     .get("etag")
@@ -800,7 +789,9 @@ impl S3ObjectLockBackend {
             } else {
                 complete_resp
             };
-            map_put_status(rel_dest, final_resp.status())?;
+            let final_resp =
+                map_s3_status_response("S3 CompleteMultipartUpload", rel_dest, final_resp, true)
+                    .await?;
             // S3 may return HTTP 200 OK with an XML `<Error>` payload on CompleteMultipartUpload (#120)!
             let complete_xml = final_resp.text().await.map_err(|e| {
                 StorageError::S3(format!("S3 CompleteMultipartUpload body read failed: {e}"))
@@ -843,6 +834,52 @@ impl S3ObjectLockBackend {
 
         upload_res
     }
+}
+
+fn check_s3_head_status(path: &str, status: reqwest::StatusCode) -> Result<(), StorageError> {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(StorageError::NotFound(path.to_string()));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        // S3 Object Lock never blocks HEAD; a 403 on HEAD indicates IAM/credential/clock failure
+        // and must NOT be classified as `AccessDenied` (which active WORM probes treat as locked, #61).
+        return Err(StorageError::S3(
+            "S3 HEAD returned 403 Forbidden (IAM policy, credentials, or clock skew)".to_string(),
+        ));
+    }
+    if !status.is_success() {
+        return Err(StorageError::S3(format!("S3 HEAD returned HTTP {status}")));
+    }
+    Ok(())
+}
+
+fn classify_s3_403_body(op: &str, path: &str, xml_body: &str) -> StorageError {
+    match extract_s3_xml_error_code(xml_body).as_deref() {
+        None | Some("AccessDenied") => StorageError::AccessDenied {
+            path: path.to_string(),
+            detail: format!("{op} returned 403 Forbidden (Object Lock / IAM policy)"),
+        },
+        Some(other) => StorageError::S3(format!("{op} returned 403 {other}")),
+    }
+}
+
+async fn map_s3_status_response(
+    op: &str,
+    path: &str,
+    resp: reqwest::Response,
+    is_put: bool,
+) -> Result<reqwest::Response, StorageError> {
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(classify_s3_403_body(op, path, &body));
+    }
+    if is_put {
+        map_put_status(path, status)?;
+    } else {
+        check_s3_status(op, path, status)?;
+    }
+    Ok(resp)
 }
 
 fn check_s3_status(op: &str, path: &str, status: reqwest::StatusCode) -> Result<(), StorageError> {
@@ -1253,7 +1290,7 @@ impl StorageBackend for S3ObjectLockBackend {
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        check_s3_status("S3 HEAD", rel_path, resp.status())?;
+        check_s3_head_status(rel_path, resp.status())?;
         let size = resp
             .headers()
             .get(CONTENT_LENGTH)
@@ -1315,7 +1352,7 @@ impl StorageBackend for S3ObjectLockBackend {
             .send()
             .await
             .map_err(|e| StorageError::S3(format!("S3 CopyObject failed: {e}")))?;
-        map_put_status(to_rel, resp.status())?;
+        let resp = map_s3_status_response("S3 CopyObject", to_rel, resp, true).await?;
         // MUST verify HTTP 200 XML contains `<CopyObjectResult><ETag>...</ETag>` and NO `<Error>`
         // BEFORE deleting source versions (#120)!
         let copy_xml = resp
@@ -2009,5 +2046,37 @@ fn parse_single_xml_text(xml: &str, target_local: &str) -> Result<Option<String>
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_403_and_xml_403_codes_do_not_spoof_worm_access_denied() {
+        assert!(matches!(
+            check_s3_head_status("obj", reqwest::StatusCode::FORBIDDEN),
+            Err(StorageError::S3(_))
+        ));
+        assert!(matches!(
+            check_s3_head_status("obj", reqwest::StatusCode::NOT_FOUND),
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(check_s3_head_status("obj", reqwest::StatusCode::OK).is_ok());
+
+        let sig_err = classify_s3_403_body(
+            "S3 DELETE",
+            "obj",
+            "<Error><Code>SignatureDoesNotMatch</Code></Error>",
+        );
+        assert!(matches!(sig_err, StorageError::S3(_)));
+
+        let denied = classify_s3_403_body(
+            "S3 DELETE",
+            "obj",
+            "<Error><Code>AccessDenied</Code></Error>",
+        );
+        assert!(matches!(denied, StorageError::AccessDenied { .. }));
     }
 }

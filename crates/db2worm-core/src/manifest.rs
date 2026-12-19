@@ -142,9 +142,26 @@ impl BackupManifest {
         }
         validate_single_filename(&self.archive_file_name, "archive_file_name")?;
         validate_single_filename(&self.original_file_name, "original_file_name")?;
-        if self.archive_size_bytes == 0 {
+        if self.archive_size_bytes == 0 || self.archive_size_bytes > i64::MAX as u64 {
             return Err(CoreError::InvalidManifest(
-                "archive_size_bytes must be greater than zero".to_string(),
+                "archive_size_bytes must be within 1..=i64::MAX".to_string(),
+            ));
+        }
+        if self.original_size_bytes == 0 || self.original_size_bytes > i64::MAX as u64 {
+            return Err(CoreError::InvalidManifest(
+                "original_size_bytes must be within 1..=i64::MAX".to_string(),
+            ));
+        }
+        if self.created_at_epoch != self.created_at_utc.timestamp() {
+            return Err(CoreError::InvalidManifest(format!(
+                "created_at_epoch ({}) does not match created_at_utc ({})",
+                self.created_at_epoch,
+                self.created_at_utc.timestamp()
+            )));
+        }
+        if self.engine == DatabaseEngine::PostgreSql && self.mssql_lsn.is_some() {
+            return Err(CoreError::InvalidManifest(
+                "PostgreSQL manifest must not carry mssql_lsn metadata".to_string(),
             ));
         }
         if self.archive_sha256.len() != 64
