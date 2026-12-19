@@ -4910,8 +4910,8 @@ mod tests {
                 && root_plan["cli_command"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("--engine mssql"),
-            "expected explicit empty --subdir '' and --engine mssql in CLI command: {}",
+                    .contains("--engine postgres"),
+            "expected explicit empty --subdir '' and --engine postgres in CLI command: {}",
             root_plan["cli_command"]
         );
 

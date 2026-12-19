@@ -962,7 +962,12 @@ impl StandbyStateStore {
         source_key: &str,
     ) -> Option<&StandbyDbState> {
         let key = Self::entry_key_for_engine(engine, task_id, source_key);
-        if let Some(found) = self.entries.get(&key) {
+        if let Some(found) = self.entries.get(&key)
+            && (engine != DatabaseEngine::PostgreSql
+                || (found.engine == DatabaseEngine::PostgreSql
+                    && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &found.source_key)
+                        == db2worm_core::source_id_key(DatabaseEngine::PostgreSql, source_key)))
+        {
             return Some(found);
         }
         // Preserve pre-upgrade lowercased PostgreSQL entries only when their stored `source_key`
@@ -984,15 +989,32 @@ impl StandbyStateStore {
     pub fn upsert(&mut self, state: StandbyDbState) {
         let key = Self::entry_key_for_engine(state.engine, &state.task_id, &state.source_key);
         if state.engine == DatabaseEngine::PostgreSql {
+            let state_src_key =
+                db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &state.source_key);
+            // If a legacy lowercased entry for a DIFFERENT-case PG DB occupies `key`, relocate it
+            // to its case-preserving key instead of overwriting its cursor or failover fence (#65).
+            let relocate = self.entries.get(&key).and_then(|e| {
+                if e.engine == DatabaseEngine::PostgreSql
+                    && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &e.source_key)
+                        != state_src_key
+                {
+                    let new_k = Self::entry_key_for_engine(e.engine, &e.task_id, &e.source_key);
+                    (new_k != key).then_some(new_k)
+                } else {
+                    None
+                }
+            });
+            if let Some(new_k) = relocate
+                && let Some(existing) = self.entries.remove(&key)
+            {
+                self.entries.insert(new_k, existing);
+            }
             let legacy_key = Self::entry_key(&state.task_id, &state.source_key);
             if legacy_key != key
                 && self.entries.get(&legacy_key).is_some_and(|e| {
                     e.engine == DatabaseEngine::PostgreSql
                         && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &e.source_key)
-                            == db2worm_core::source_id_key(
-                                DatabaseEngine::PostgreSql,
-                                &state.source_key,
-                            )
+                            == state_src_key
                 })
             {
                 self.entries.remove(&legacy_key);
@@ -1706,7 +1728,7 @@ pub async fn execute_standby_task_with_executor_opt(
     };
     let now_utc = Utc::now();
 
-    for (timeline, target_db) in matching.into_iter().zip(resolved_targets) {
+    for (timeline, mut target_db) in matching.into_iter().zip(resolved_targets) {
         let source_db = timeline.database_name.clone();
         let source_key = timeline
             .source_id
@@ -1717,6 +1739,22 @@ pub async fn execute_standby_task_with_executor_opt(
         let mut prev_state = state_store
             .get_for_engine(target_conn.engine, &task.id, &source_key)
             .cloned();
+        // Preserve pre-upgrade PostgreSQL disambiguated target DB names computed from raw mixed-case
+        // `source_id` hashes so upgrades keep syncing into the existing standby database (#65).
+        if let Some(ref prev) = prev_state {
+            let canon_key = db2worm_core::source_id_key(target_conn.engine, &source_key);
+            let raw_suffix = format!("_{:06x}", fnv1a_32(&source_key) & 0x00ff_ffff);
+            let canon_suffix = format!("_{:06x}", fnv1a_32(&canon_key) & 0x00ff_ffff);
+            if raw_suffix != canon_suffix
+                && let (Some(prev_base), Some(new_base)) = (
+                    prev.target_database.strip_suffix(&raw_suffix),
+                    target_db.strip_suffix(&canon_suffix),
+                )
+                && prev_base == new_base
+            {
+                target_db = prev.target_database.clone();
+            }
+        }
         // Also match failover fences keyed by `target_db` (created when promote ran without prior state, #70).
         if prev_state
             .as_ref()
@@ -2680,9 +2718,13 @@ async fn execute_single_postgres_standby_db(
     };
 
     let latest_id = manifest.backup_id.to_string();
-    let up_to_date = prev_state
+    let target_changed = prev_state
         .as_ref()
-        .is_some_and(|p| p.applied_backup_id.as_deref() == Some(latest_id.as_str()));
+        .is_some_and(|p| !p.target_database.trim().is_empty() && p.target_database != target_db);
+    let up_to_date = !target_changed
+        && prev_state
+            .as_ref()
+            .is_some_and(|p| p.applied_backup_id.as_deref() == Some(latest_id.as_str()));
     if !up_to_date
         && let Some(prev_ts) = prev_state.as_ref().and_then(|p| p.covered_until_utc)
         && manifest.created_at_utc < prev_ts
@@ -5808,6 +5850,47 @@ mod tests {
         ));
         assert!(!legacy_pg_store.entries.contains_key(&legacy_key));
         assert_eq!(legacy_pg_store.entries_for_task("t-mig").len(), 1);
+
+        // Upserting lowercase `shop` when legacy `Shop` occupies the lowercase key relocates `Shop`.
+        let mut legacy_collision = StandbyStateStore::default();
+        legacy_collision.entries.insert(
+            legacy_key.clone(),
+            StandbyDbState::empty(
+                "t-mig",
+                "postgres:srv1:5432:-:Shop",
+                "Shop",
+                "Shop",
+                DatabaseEngine::PostgreSql,
+            ),
+        );
+        legacy_collision.upsert(StandbyDbState::empty(
+            "t-mig",
+            "postgres:srv1:5432:-:shop",
+            "shop",
+            "shop",
+            DatabaseEngine::PostgreSql,
+        ));
+        assert_eq!(legacy_collision.entries_for_task("t-mig").len(), 2);
+        assert_eq!(
+            legacy_collision
+                .get_for_engine(
+                    DatabaseEngine::PostgreSql,
+                    "t-mig",
+                    "postgres:srv1:5432:-:Shop"
+                )
+                .map(|s| s.source_database.as_str()),
+            Some("Shop")
+        );
+        assert_eq!(
+            legacy_collision
+                .get_for_engine(
+                    DatabaseEngine::PostgreSql,
+                    "t-mig",
+                    "postgres:srv1:5432:-:shop"
+                )
+                .map(|s| s.source_database.as_str()),
+            Some("shop")
+        );
 
         // Corrupt standby_state.json fails closed via load_checked; display loader returns empty (#14)
         let bad_dir = tempdir().unwrap();

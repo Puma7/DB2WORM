@@ -2009,6 +2009,7 @@ mod tests {
                 mssql_lsn: (engine == DatabaseEngine::MsSql).then(|| {
                     db2worm_core::MsSqlLsnMetadata {
                         backup_set_guid: format!("g-{db}-{mins_ago}"),
+                        recovery_fork_id: format!("fork-{db}"),
                         first_lsn: "100".to_string(),
                         last_lsn: "200".to_string(),
                         checkpoint_lsn: "150".to_string(),
