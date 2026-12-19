@@ -1708,13 +1708,13 @@ async fn finalize_standby_alerts(
 ) -> StandbyTaskRunSummary {
     let base_scope = format!("standby:{}", summary.task_id.trim().to_ascii_lowercase());
     let sync_scope = format!("{base_scope}:sync");
-    let checkdb_scope = format!("{base_scope}:checkdb");
 
-    // Split sync vs CHECKDB scopes so skipped cooldown polls never emit a false ALL CLEAR
-    // for an active DBCC CHECKDB corruption incident (#55).
+    // Split sync vs per-database CHECKDB scopes so skipped cooldown polls — including mixed
+    // wildcard runs where DB B runs CHECKDB while DB A is in cooldown — never emit a false
+    // ALL CLEAR for an unresolved DBCC CHECKDB corruption incident (#55).
     let mut sync_keys: Vec<ProblemKey> = Vec::new();
-    let mut checkdb_keys: Vec<ProblemKey> = Vec::new();
-    let any_checkdb_ran = summary.results.iter().any(|r| r.checkdb_ran);
+    let mut checkdb_failed_count = 0usize;
+    let mut checkdb_failed_bodies: Vec<String> = Vec::new();
     if summary.results.is_empty() {
         for (db, err) in &summary.failed_dbs {
             let code = if err.contains("CHECKDB") || err.contains("CORRUPTION") {
@@ -1729,10 +1729,14 @@ async fn finalize_standby_alerts(
     } else {
         for r in &summary.results {
             if r.checkdb_ran && r.checkdb_passed == Some(false) {
-                checkdb_keys.push(ProblemKey::new(
-                    &r.source_database,
-                    &checkdb_scope,
-                    "E_CHECKDB_CORRUPTION",
+                checkdb_failed_count += 1;
+                checkdb_failed_bodies.push(format!(
+                    "[{}] {}",
+                    r.source_database,
+                    r.checkdb_summary
+                        .as_deref()
+                        .or(r.error.as_deref())
+                        .unwrap_or("CHECKDB failed")
                 ));
             } else if let Some(ref err) = r.error {
                 let code = if err.contains("Broken MS SQL") || err.contains("LSN") {
@@ -1757,24 +1761,13 @@ async fn finalize_standby_alerts(
             .or_insert(legacy_inc);
     }
     let now = Utc::now();
-    let (sync_decision, after_sync_state) = plan_scoped_alert_transition(
+    let (sync_decision, mut next_state) = plan_scoped_alert_transition(
         &current_state,
         &sync_scope,
         &sync_keys,
         cfg.notify.reminder_hours,
         now,
     );
-    let (checkdb_decision, next_state) = if any_checkdb_ran {
-        plan_scoped_alert_transition(
-            &after_sync_state,
-            &checkdb_scope,
-            &checkdb_keys,
-            cfg.notify.reminder_hours,
-            now,
-        )
-    } else {
-        (AlertDecision::HealthyNoOp, after_sync_state)
-    };
     let decision_rank = |d: &AlertDecision| match d {
         AlertDecision::SendNewAlert { .. } => 4,
         AlertDecision::SendReminder { .. } => 3,
@@ -1782,6 +1775,41 @@ async fn finalize_standby_alerts(
         AlertDecision::SuppressDuplicate => 1,
         AlertDecision::HealthyNoOp => 0,
     };
+    let mut checkdb_decision = AlertDecision::HealthyNoOp;
+    let mut checkdb_send_alert = false;
+    let mut checkdb_recovered_dbs: Vec<String> = Vec::new();
+    for r in summary.results.iter().filter(|r| r.checkdb_ran) {
+        let db_scope = format!("{base_scope}:checkdb:{}", r.target_database.trim());
+        let db_keys = if r.checkdb_passed == Some(false) {
+            vec![ProblemKey::new(
+                &r.target_database,
+                &db_scope,
+                "E_CHECKDB_CORRUPTION",
+            )]
+        } else {
+            Vec::new()
+        };
+        let (db_dec, updated_state) = plan_scoped_alert_transition(
+            &next_state,
+            &db_scope,
+            &db_keys,
+            cfg.notify.reminder_hours,
+            now,
+        );
+        next_state = updated_state;
+        match db_dec {
+            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
+                checkdb_send_alert = true;
+            }
+            AlertDecision::SendRecovery => {
+                checkdb_recovered_dbs.push(r.source_database.clone());
+            }
+            AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
+        }
+        if decision_rank(&db_dec) > decision_rank(&checkdb_decision) {
+            checkdb_decision = db_dec;
+        }
+    }
     let primary_decision = if decision_rank(&checkdb_decision) >= decision_rank(&sync_decision) {
         &checkdb_decision
     } else {
@@ -1818,7 +1846,7 @@ async fn finalize_standby_alerts(
             AuditEvent::failure(
                 summary.operation_id,
                 "standby.sync.failed",
-                if !checkdb_keys.is_empty() {
+                if checkdb_failed_count > 0 {
                     "E_CHECKDB_CORRUPTION"
                 } else {
                     "E_STANDBY_SYNC"
@@ -1853,70 +1881,84 @@ async fn finalize_standby_alerts(
         } else {
             sync_body.join("\n")
         };
-        let checkdb_body = summary
-            .results
-            .iter()
-            .filter(|r| r.checkdb_ran && r.checkdb_passed == Some(false))
-            .map(|r| {
-                format!(
-                    "[{}] {}",
-                    r.source_database,
-                    r.checkdb_summary
-                        .as_deref()
-                        .or(r.error.as_deref())
-                        .unwrap_or("CHECKDB failed")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        for (label, dec, err_count, body) in [
-            ("Sync", &sync_decision, sync_keys.len(), sync_body),
-            (
-                "CHECKDB",
-                &checkdb_decision,
-                checkdb_keys.len(),
-                checkdb_body,
-            ),
-        ] {
-            let msg = match dec {
-                AlertDecision::SendRecovery => Some(NotificationMessage {
+        let mut messages: Vec<(&str, NotificationMessage)> = Vec::new();
+        match &sync_decision {
+            AlertDecision::SendRecovery => messages.push((
+                "Sync",
+                NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "RECOVERY".to_string(),
                     title: format!(
-                        "ALL CLEAR: DB2WORM Standby {label} '{}' healthy",
+                        "ALL CLEAR: DB2WORM Standby Sync '{}' healthy",
                         summary.task_name
                     ),
                     body: format!(
-                        "Standby {label} checks passed for '{}' ({} DB(s)).",
+                        "Standby Sync checks passed for '{}' ({} DB(s)).",
                         summary.task_name,
                         summary.succeeded_dbs.len()
                     ),
-                }),
-                AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
-                    Some(NotificationMessage {
+                },
+            )),
+            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
+                messages.push((
+                    "Sync",
+                    NotificationMessage {
                         operation_id: summary.operation_id,
                         severity: "CRITICAL".to_string(),
                         title: format!(
-                            "DB2WORM Standby {label} FAILED: '{}' ({err_count} error(s))",
-                            summary.task_name
+                            "DB2WORM Standby Sync FAILED: '{}' ({} error(s))",
+                            summary.task_name,
+                            sync_keys.len()
                         ),
-                        body,
-                    })
-                }
-                AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => None,
-            };
-            if let Some(m) = msg {
-                let disp = notifier.dispatch_report(&m).await;
-                if notifier.has_alert_channels() && !disp.all_succeeded() {
-                    warn!(
-                        operation_id = %summary.operation_id,
-                        scope = label,
-                        errors = ?disp.errors,
-                        "Standby alert delivery failed; deferring AlertState commit so next run retries"
-                    );
-                    state_committed = false;
-                }
+                        body: sync_body,
+                    },
+                ));
+            }
+            AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
+        }
+        if checkdb_send_alert {
+            messages.push((
+                "CHECKDB",
+                NotificationMessage {
+                    operation_id: summary.operation_id,
+                    severity: "CRITICAL".to_string(),
+                    title: format!(
+                        "DB2WORM Standby CHECKDB FAILED: '{}' ({checkdb_failed_count} error(s))",
+                        summary.task_name
+                    ),
+                    body: checkdb_failed_bodies.join("\n"),
+                },
+            ));
+        }
+        if !checkdb_recovered_dbs.is_empty() {
+            messages.push((
+                "CHECKDB",
+                NotificationMessage {
+                    operation_id: summary.operation_id,
+                    severity: "RECOVERY".to_string(),
+                    title: format!(
+                        "ALL CLEAR: DB2WORM Standby CHECKDB '{}' healthy",
+                        summary.task_name
+                    ),
+                    body: format!(
+                        "Standby CHECKDB checks passed for '{}' ({}).",
+                        summary.task_name,
+                        checkdb_recovered_dbs.join(", ")
+                    ),
+                },
+            ));
+        }
+
+        for (label, m) in messages {
+            let disp = notifier.dispatch_report(&m).await;
+            if notifier.has_alert_channels() && !disp.all_succeeded() {
+                warn!(
+                    operation_id = %summary.operation_id,
+                    scope = label,
+                    errors = ?disp.errors,
+                    "Standby alert delivery failed; deferring AlertState commit so next run retries"
+                );
+                state_committed = false;
             }
         }
     }
@@ -2418,5 +2460,96 @@ mod tests {
         let after_both = db2worm_notify::AlertState::load(&state_path).unwrap();
         assert!(!after_both.scoped.contains_key("standby:t-corrupt"));
         assert!(after_both.scoped.contains_key("standby:t-corrupt:sync"));
+
+        // Run 7: Mixed wildcard run where DB B passes CHECKDB while DB A (previously corrupt) is in
+        // cooldown (`checkdb_ran = false`) MUST preserve DB A's unresolved CHECKDB incident (#55).
+        let mixed_state_path = dir.path().join("daemon_alert_state.json");
+        db2worm_notify::AlertState::default()
+            .save(&mixed_state_path)
+            .unwrap();
+        let mk_res = |db: &str, checkdb_ran: bool, passed: Option<bool>, err: Option<&str>| {
+            crate::standby::StandbyDbRunResult {
+                source_database: db.to_string(),
+                target_database: format!("{db}_SB"),
+                sync_action: if checkdb_ran {
+                    "full_reseed"
+                } else {
+                    "up_to_date"
+                }
+                .to_string(),
+                applied_steps: usize::from(checkdb_ran),
+                covered_until_utc: None,
+                checkdb_ran,
+                checkdb_passed: passed,
+                checkdb_summary: err.map(str::to_string),
+                error: err.map(str::to_string),
+            }
+        };
+        let fail_a = finalize_standby_alerts(
+            &cfg,
+            &cat,
+            StandbyTaskRunSummary {
+                operation_id: OperationId::new(),
+                task_id: "t-mixed".to_string(),
+                task_name: "Wildcard".to_string(),
+                results: vec![
+                    mk_res("ERP", true, Some(false), Some("DBCC CHECKDB corruption")),
+                    mk_res("CRM", true, Some(true), None),
+                ],
+                succeeded_dbs: vec!["CRM".to_string()],
+                failed_dbs: vec![("ERP".to_string(), "DBCC CHECKDB corruption".to_string())],
+                alert_decision: String::new(),
+            },
+        )
+        .await;
+        assert_eq!(fail_a.alert_decision, "send_new_alert");
+
+        let mixed_cooldown = finalize_standby_alerts(
+            &cfg,
+            &cat,
+            StandbyTaskRunSummary {
+                operation_id: OperationId::new(),
+                task_id: "t-mixed".to_string(),
+                task_name: "Wildcard".to_string(),
+                results: vec![
+                    mk_res("ERP", false, None, None),
+                    mk_res("CRM", true, Some(true), None),
+                ],
+                succeeded_dbs: vec!["ERP".to_string(), "CRM".to_string()],
+                failed_dbs: Vec::new(),
+                alert_decision: String::new(),
+            },
+        )
+        .await;
+        assert_eq!(mixed_cooldown.alert_decision, "healthy_noop");
+        let after_mixed = db2worm_notify::AlertState::load(&mixed_state_path).unwrap();
+        assert!(
+            after_mixed
+                .scoped
+                .contains_key("standby:t-mixed:checkdb:ERP_SB"),
+            "expected ERP_SB CHECKDB incident preserved across mixed run, got {:?}",
+            after_mixed.scoped
+        );
+
+        let recover_a = finalize_standby_alerts(
+            &cfg,
+            &cat,
+            StandbyTaskRunSummary {
+                operation_id: OperationId::new(),
+                task_id: "t-mixed".to_string(),
+                task_name: "Wildcard".to_string(),
+                results: vec![
+                    mk_res("ERP", true, Some(true), None),
+                    mk_res("CRM", false, None, None),
+                ],
+                succeeded_dbs: vec!["ERP".to_string(), "CRM".to_string()],
+                failed_dbs: Vec::new(),
+                alert_decision: String::new(),
+            },
+        )
+        .await;
+        assert_eq!(recover_a.alert_decision, "send_recovery");
+        let after_recover = db2worm_notify::AlertState::load(&mixed_state_path).unwrap();
+        assert!(after_recover.scoped.is_empty());
     }
 }
