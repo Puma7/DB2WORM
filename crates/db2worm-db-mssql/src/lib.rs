@@ -19,13 +19,13 @@ pub use maintenance::{
 };
 pub use sql::{
     CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
-    MsSqlStepRecovery, SqlCompressionArg, SqlServiceInfo, TargetDbState,
-    build_foreign_backups_query, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
-    build_mssql_kick_sessions_sql, build_mssql_promote_sql, build_mssql_restore_step_sql,
-    build_mssql_restore_step_sql_with_checksum, build_relocate_dest_path, build_relocate_file_stem,
-    build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
-    evaluate_checkdb_rows, is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident,
-    quote_literal,
+    MsSqlStepRecovery, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg,
+    SqlServiceInfo, TargetDbState, build_foreign_backups_query, build_mssql_checkdb_sql,
+    build_mssql_drop_db_sql, build_mssql_kick_sessions_sql, build_mssql_promote_sql,
+    build_mssql_restore_step_sql, build_mssql_restore_step_sql_with_checksum,
+    build_relocate_dest_path, build_relocate_file_stem, build_sql_like_prefix_pattern,
+    convert_backup_window_to_utc, decode_backup_type_code, evaluate_checkdb_rows,
+    is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident, quote_literal,
 };
 
 #[cfg(test)]
@@ -419,6 +419,16 @@ mod tests {
         assert_eq!(corrupt.issues.len(), 2);
         assert!(corrupt.summary.contains("8939"));
         assert!(corrupt.summary.contains("repair_allow_data_loss"));
+    }
+
+    #[test]
+    fn server_utc_offset_query_avoids_reserved_tsql_keyword_off() {
+        let lower = SERVER_UTC_OFFSET_QUERY.to_ascii_lowercase();
+        let expected_alias = format!("as {}", SERVER_UTC_OFFSET_COLUMN.to_ascii_lowercase());
+        assert!(SERVER_UTC_OFFSET_QUERY.contains(&format!("AS {SERVER_UTC_OFFSET_COLUMN}")));
+        assert!(lower.contains(&expected_alias));
+        assert!(SERVER_UTC_OFFSET_QUERY.trim_end().ends_with(';'));
+        assert!(!lower.contains("as off"));
     }
 
     #[cfg(feature = "client")]

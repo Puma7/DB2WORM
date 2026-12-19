@@ -182,7 +182,14 @@ jobs:
             -v "${WORKDIR}/restore-out:/var/opt/mssql/restore" \
             mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04
 
-          trap 'docker rm -f db2worm-ci-mssql || true' EXIT
+          trap 'docker rm -f db2worm-ci-mssql || true; sudo rm -rf "${WORKDIR}" || true' EXIT
+
+          run_db2wormd() {
+            sudo env \
+              DB2WORM_7Z_PASSWORD="${DB2WORM_7Z_PASSWORD}" \
+              DB2WORM_MSSQL_PASSWORD="${DB2WORM_MSSQL_PASSWORD}" \
+              bash -c 'umask 0000 && exec ./target/debug/db2wormd "$@"' _ "$@"
+          }
 
           for _ in $(seq 1 30); do
             if docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q "SELECT 1" >/dev/null 2>&1; then
@@ -245,18 +252,20 @@ jobs:
           EOF
 
           # Take the initial regular FULL backup first so IntegrationDB exits pseudo-simple state before doctor checks production mode (#77).
-          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action full
-          ./target/debug/db2wormd doctor --config "${WORKDIR}/db2worm.toml"
+          run_db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action full
+          run_db2wormd doctor --config "${WORKDIR}/db2worm.toml"
 
           # Row 2 -> LOG 1
           docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \
             "INSERT INTO IntegrationDB.dbo.Items VALUES (2, N'log1-row');"
-          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action log
+          run_db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action log
 
           # Row 3 -> LOG 2
           docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \
             "INSERT INTO IntegrationDB.dbo.Items VALUES (3, N'log2-row');"
-          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action log
+          run_db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action log
+
+          sudo chmod -R a+rX "${WORKDIR}/nas"
 
           # Independent NAS audit (verifies SHA-256 + unbroken FULL -> LOG1 -> LOG2 LSN chain!)
           ./target/debug/db2worm-watch \
@@ -273,10 +282,11 @@ jobs:
             --output-dir "${WORKDIR}/restore-out" \
             --relocate-data-dir /var/opt/mssql/data
 
-          # Rewrite host prefix to container mount path and execute real RESTORE + DBCC CHECKDB!
+          # Rewrite host prefix to container mount path, make 0700 step_* dirs readable by container UID 10001, and execute real RESTORE + DBCC CHECKDB!
           sed -i "s|${WORKDIR}/restore-out|/var/opt/mssql/restore|g" "${WORKDIR}/restore-out/restore.sql"
+          chmod -R a+rX "${WORKDIR}/restore-out"
           docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -i /var/opt/mssql/restore/restore.sql
 
-          COUNT="$(docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_RestoreTest.dbo.Items;")"
+          COUNT="$(docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_RestoreTest.dbo.Items;" | tr -d '[:space:]')"
           test "${COUNT}" = "3"
           echo "MS SQL 2022 FULL + 2xLOG + SQLite-free restore + DBCC CHECKDB + 3-row assertion PASSED"
