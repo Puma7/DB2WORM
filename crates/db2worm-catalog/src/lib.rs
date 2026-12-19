@@ -15,8 +15,9 @@ pub use retention::{
     plan_retention,
 };
 pub use store::{
-    CatalogBackupRow, CatalogStore, CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE,
-    LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES, RestoreTestRecord,
+    AuditEventQuery, AuditSortField, CatalogBackupRow, CatalogStore, CsvBackupRow, DatabaseSummary,
+    LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES,
+    RestoreTestRecord, SortDirection, audit_outcome_as_str, parse_audit_outcome_filter,
 };
 
 #[cfg(test)]
@@ -2348,6 +2349,441 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn audit_event_query_supports_outcome_filter_all_sort_modes_and_batch_insert() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        assert_eq!(store.record_audit_events_batch(&[]).unwrap(), 0);
+
+        let now = Utc::now();
+        let ev_warn = AuditEvent {
+            timestamp_utc: now - Duration::minutes(3),
+            operation_id: OperationId::new(),
+            action: "zeta.probe".to_string(),
+            outcome: db2worm_core::AuditOutcome::Warning,
+            error_code: None,
+            detail: "WORM auto-lock still pending".to_string(),
+        };
+        let ev_ok = AuditEvent {
+            timestamp_utc: now - Duration::minutes(2),
+            operation_id: OperationId::new(),
+            action: "alpha.backup".to_string(),
+            outcome: db2worm_core::AuditOutcome::Success,
+            error_code: None,
+            detail: "Uploaded ERP backup".to_string(),
+        };
+        let ev_fail = AuditEvent {
+            timestamp_utc: now - Duration::minutes(1),
+            operation_id: OperationId::new(),
+            action: "middle.restore".to_string(),
+            outcome: db2worm_core::AuditOutcome::Failure,
+            error_code: Some("E_DISK".to_string()),
+            detail: "Staging space low".to_string(),
+        };
+        assert_eq!(
+            store
+                .record_audit_events_batch(&[ev_warn.clone(), ev_ok.clone(), ev_fail.clone()])
+                .unwrap(),
+            3
+        );
+
+        // Parser & canonical string helpers (including unrecognized fallback)
+        assert_eq!(AuditSortField::parse_or_default(None), AuditSortField::Time);
+        assert_eq!(
+            AuditSortField::parse_or_default(Some(" ACTION ")),
+            AuditSortField::Action
+        );
+        assert_eq!(
+            AuditSortField::parse_or_default(Some("outcome")),
+            AuditSortField::Outcome
+        );
+        assert_eq!(
+            AuditSortField::parse_or_default(Some("operation_id")),
+            AuditSortField::OperationId
+        );
+        assert_eq!(
+            AuditSortField::parse_or_default(Some("invalid; DROP TABLE")),
+            AuditSortField::Time
+        );
+        assert_eq!(AuditSortField::Time.as_str(), "time");
+        assert_eq!(AuditSortField::Action.as_str(), "action");
+        assert_eq!(AuditSortField::Outcome.as_str(), "outcome");
+        assert_eq!(AuditSortField::OperationId.as_str(), "operation_id");
+
+        assert_eq!(SortDirection::parse_or_default(None), SortDirection::Desc);
+        assert_eq!(
+            SortDirection::parse_or_default(Some("ASC")),
+            SortDirection::Asc
+        );
+        assert_eq!(
+            SortDirection::parse_or_default(Some("bogus")),
+            SortDirection::Desc
+        );
+        assert_eq!(SortDirection::Desc.as_str(), "desc");
+        assert_eq!(SortDirection::Asc.as_str(), "asc");
+
+        assert_eq!(
+            parse_audit_outcome_filter(Some("success")),
+            Some(db2worm_core::AuditOutcome::Success)
+        );
+        assert_eq!(
+            parse_audit_outcome_filter(Some("WARNING")),
+            Some(db2worm_core::AuditOutcome::Warning)
+        );
+        assert_eq!(
+            parse_audit_outcome_filter(Some("failure")),
+            Some(db2worm_core::AuditOutcome::Failure)
+        );
+        assert_eq!(parse_audit_outcome_filter(Some("all")), None);
+        assert_eq!(parse_audit_outcome_filter(None), None);
+        assert_eq!(
+            audit_outcome_as_str(db2worm_core::AuditOutcome::Success),
+            "success"
+        );
+        assert_eq!(
+            audit_outcome_as_str(db2worm_core::AuditOutcome::Warning),
+            "warning"
+        );
+        assert_eq!(
+            audit_outcome_as_str(db2worm_core::AuditOutcome::Failure),
+            "failure"
+        );
+
+        // Outcome filter + combined search
+        let only_fail = store
+            .query_audit_events(&AuditEventQuery {
+                search_query: Some("E_DISK"),
+                outcome: Some(db2worm_core::AuditOutcome::Failure),
+                sort_by: AuditSortField::Time,
+                sort_dir: SortDirection::Desc,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(only_fail.len(), 1);
+        assert_eq!(only_fail[0].action, "middle.restore");
+
+        let mismatched = store
+            .query_audit_events(&AuditEventQuery {
+                search_query: Some("E_DISK"),
+                outcome: Some(db2worm_core::AuditOutcome::Success),
+                sort_by: AuditSortField::Time,
+                sort_dir: SortDirection::Desc,
+                limit: 10,
+            })
+            .unwrap();
+        assert!(mismatched.is_empty());
+
+        // Exercise every (AuditSortField, SortDirection) combination
+        let time_asc = store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Time,
+                sort_dir: SortDirection::Asc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(time_asc[0].action, "zeta.probe");
+        assert_eq!(time_asc[2].action, "middle.restore");
+
+        let action_asc = store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Action,
+                sort_dir: SortDirection::Asc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            action_asc
+                .iter()
+                .map(|e| e.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha.backup", "middle.restore", "zeta.probe"]
+        );
+
+        let action_desc = store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Action,
+                sort_dir: SortDirection::Desc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            action_desc
+                .iter()
+                .map(|e| e.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zeta.probe", "middle.restore", "alpha.backup"]
+        );
+
+        let outcome_asc = store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Outcome,
+                sort_dir: SortDirection::Asc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(outcome_asc[0].outcome, db2worm_core::AuditOutcome::Failure);
+        assert_eq!(outcome_asc[2].outcome, db2worm_core::AuditOutcome::Warning);
+
+        let outcome_desc = store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Outcome,
+                sort_dir: SortDirection::Desc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(outcome_desc[0].outcome, db2worm_core::AuditOutcome::Warning);
+        assert_eq!(outcome_desc[2].outcome, db2worm_core::AuditOutcome::Failure);
+
+        let op_asc = store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::OperationId,
+                sort_dir: SortDirection::Asc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let op_desc = store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::OperationId,
+                sort_dir: SortDirection::Desc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(op_asc.len(), 3);
+        assert_eq!(op_desc.len(), 3);
+        assert!(op_asc[0].operation_id <= op_asc[2].operation_id);
+        assert!(op_desc[0].operation_id >= op_desc[2].operation_id);
+
+        // Out-of-order batch inserts (including subsecond timestamps & identical timestamps)
+        // must sort chronologically by `timestamp_utc` rather than insertion `id`.
+        let ooo_store = CatalogStore::open_in_memory().unwrap();
+        let t_base = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_subsec = t_base + Duration::milliseconds(250);
+        let t_newer = t_base + Duration::minutes(5);
+        let t_oldest = t_base - Duration::minutes(10);
+        ooo_store
+            .record_audit_events_batch(&[
+                AuditEvent {
+                    timestamp_utc: t_newer,
+                    operation_id: OperationId::new(),
+                    action: "ev.newest".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "inserted first but newest timestamp".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: t_oldest,
+                    operation_id: OperationId::new(),
+                    action: "ev.oldest".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "inserted second but oldest timestamp".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: t_subsec,
+                    operation_id: OperationId::new(),
+                    action: "ev.subsec".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "250ms after base".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: t_base,
+                    operation_id: OperationId::new(),
+                    action: "ev.base_first".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "exact base timestamp (first)".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: t_base,
+                    operation_id: OperationId::new(),
+                    action: "ev.base_second".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "exact base timestamp (second)".to_string(),
+                },
+            ])
+            .unwrap();
+
+        let chrono_asc = ooo_store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Time,
+                sort_dir: SortDirection::Asc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            chrono_asc
+                .iter()
+                .map(|e| e.action.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "ev.oldest",
+                "ev.base_first",
+                "ev.base_second",
+                "ev.subsec",
+                "ev.newest"
+            ]
+        );
+
+        let chrono_desc_top2 = ooo_store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Time,
+                sort_dir: SortDirection::Desc,
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            chrono_desc_top2
+                .iter()
+                .map(|e| e.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ev.newest", "ev.subsec"]
+        );
+    }
+
+    #[test]
+    fn sqlite_catalog_handles_10000_backups_and_5000_audit_events_within_budget() {
+        let dir = tempdir().unwrap();
+        let store = CatalogStore::open(&dir.path().join("catalog-perf.db")).unwrap();
+
+        const BACKUP_COUNT: usize = 10_000;
+        const AUDIT_COUNT: usize = 5_000;
+        let base_time = Utc::now() - Duration::days(30);
+        let dbs = [
+            ("ERP_Prod", DatabaseEngine::MsSql),
+            ("CRM_Prod", DatabaseEngine::MsSql),
+            ("Warehouse", DatabaseEngine::MsSql),
+            ("analytics_pg", DatabaseEngine::PostgreSql),
+            ("billing_pg", DatabaseEngine::PostgreSql),
+        ];
+
+        let mut manifests = Vec::with_capacity(BACKUP_COUNT);
+        let mut rel_paths = Vec::with_capacity(BACKUP_COUNT);
+        for i in 0..BACKUP_COUNT {
+            let (db_name, engine) = dbs[i % dbs.len()];
+            let kind = if engine == DatabaseEngine::PostgreSql || i % 100 == 0 {
+                BackupKind::Full
+            } else if i % 20 == 0 {
+                BackupKind::Diff
+            } else {
+                BackupKind::Log
+            };
+            let ts = base_time + Duration::minutes(i as i64);
+            let mut m = mk_manifest_at(db_name, kind, ts, 1_048_576, false);
+            m.engine = engine;
+            if engine == DatabaseEngine::PostgreSql {
+                m.original_file_name = format!("{db_name}.dump");
+                m.mssql_lsn = None;
+            }
+            let rel = format!(
+                "DB2WORM/{db_name}/{}/{}",
+                kind.as_str(),
+                m.archive_file_name
+            );
+            rel_paths.push(rel);
+            manifests.push(m);
+        }
+        let batch_refs: Vec<(&str, &str, &BackupManifest)> = manifests
+            .iter()
+            .zip(rel_paths.iter())
+            .map(|(m, rel)| ("synology-1", rel.as_str(), m))
+            .collect();
+        assert_eq!(
+            store.record_backups_batch(&batch_refs).unwrap(),
+            BACKUP_COUNT
+        );
+
+        let mut events = Vec::with_capacity(AUDIT_COUNT);
+        for i in 0..AUDIT_COUNT {
+            let outcome = match i % 25 {
+                0 => db2worm_core::AuditOutcome::Failure,
+                1 => db2worm_core::AuditOutcome::Warning,
+                _ => db2worm_core::AuditOutcome::Success,
+            };
+            events.push(AuditEvent {
+                timestamp_utc: base_time + Duration::seconds(i as i64 * 10),
+                operation_id: OperationId::new(),
+                action: match i % 3 {
+                    0 => "backup.full".to_string(),
+                    1 => "backup.log".to_string(),
+                    _ => "worm.probe".to_string(),
+                },
+                outcome,
+                error_code: (outcome == db2worm_core::AuditOutcome::Failure)
+                    .then(|| "E_TRANSIENT".to_string()),
+                detail: format!("Synthetic event #{i} for perf verification"),
+            });
+        }
+        assert_eq!(
+            store.record_audit_events_batch(&events).unwrap(),
+            AUDIT_COUNT
+        );
+
+        // Measure critical catalog & history queries against realistic multi-month volume
+        let t_summaries = std::time::Instant::now();
+        let summaries = store.database_summaries().unwrap();
+        let summaries_elapsed = t_summaries.elapsed();
+        assert_eq!(summaries.len(), dbs.len());
+        assert_eq!(
+            summaries.iter().map(|s| s.backup_count).sum::<usize>(),
+            BACKUP_COUNT
+        );
+        assert!(
+            summaries_elapsed < std::time::Duration::from_secs(5),
+            "database_summaries() over {BACKUP_COUNT} rows took too long: {summaries_elapsed:?}"
+        );
+
+        let t_timelines = std::time::Instant::now();
+        let timelines = store
+            .list_recent_per_timeline(Some("synology-1"), None, 50)
+            .unwrap();
+        let timelines_elapsed = t_timelines.elapsed();
+        assert!(timelines.len() >= dbs.len());
+        assert!(
+            timelines_elapsed < std::time::Duration::from_secs(3),
+            "list_recent_per_timeline() over {BACKUP_COUNT} rows took too long: {timelines_elapsed:?}"
+        );
+
+        let t_retention = std::time::Instant::now();
+        let erp_rows = store
+            .list_backups_for_retention("ERP_Prod", "synology-1")
+            .unwrap();
+        let retention_elapsed = t_retention.elapsed();
+        assert_eq!(erp_rows.len(), BACKUP_COUNT / dbs.len());
+        assert!(
+            retention_elapsed < std::time::Duration::from_secs(3),
+            "list_backups_for_retention() over {BACKUP_COUNT} rows took too long: {retention_elapsed:?}"
+        );
+
+        let t_audit = std::time::Instant::now();
+        let failed_events = store
+            .query_audit_events(&AuditEventQuery {
+                search_query: Some("E_TRANSIENT"),
+                outcome: Some(db2worm_core::AuditOutcome::Failure),
+                sort_by: AuditSortField::Action,
+                sort_dir: SortDirection::Asc,
+                limit: 200,
+            })
+            .unwrap();
+        let audit_elapsed = t_audit.elapsed();
+        assert_eq!(failed_events.len(), AUDIT_COUNT / 25);
+        assert!(
+            audit_elapsed < std::time::Duration::from_secs(2),
+            "query_audit_events() over {AUDIT_COUNT} rows took too long: {audit_elapsed:?}"
         );
     }
 

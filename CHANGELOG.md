@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Filterable & Sortable Audit History + Filtered CSV View Export (`db2worm-catalog::store`, `/history`, `/export/events.csv`):** Added `CatalogStore::query_audit_events`, `CatalogStore::record_audit_events_batch`, allowlisted `AuditSortField` (`time`, `action`, `outcome`, `operation_id`), `SortDirection` (`desc`, `asc`), and `parse_audit_outcome_filter` (`success`, `warning`, `failure`). Extended `/history` with outcome filtering, column-header and dropdown sorting, `SAFE_VIEW_PARAMS` persistence across language/theme toggles, and a new `/export/events.csv` endpoint exporting the exact active filtered & sorted view (up to 10,000 rows) with RFC 4180 + spreadsheet formula-injection neutralization and admin-token protection.
+- **Realistic-Scale SQLite Catalog Performance Verification (`db2worm-catalog`):** Added an automated file-backed WAL SQLite performance test covering 10,000 backup rows across 5 MS SQL / PostgreSQL databases and 5,000 audit events, asserting query results and runtime budgets for `database_summaries()`, `list_recent_per_timeline()`, `list_backups_for_retention()`, and filtered/sorted `query_audit_events()`.
+
+### Changed
+- **Documentation Currency (`docs/MASTERPLAN.md`):** Updated `docs/MASTERPLAN.md` through Phase 9 (`1.0.0-rc.14`) to reflect Ed25519 release signing, wizard playbooks, compression benchmarking, the WORM locked-space estimator, opt-in restore-test safety barriers, the 4-job Native Integration Gate, and filterable/sortable audit history export.
+
 ## [1.0.0-rc.14] - 2026-12-19
 
 ### Added

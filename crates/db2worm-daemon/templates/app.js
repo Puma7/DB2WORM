@@ -95,7 +95,7 @@
   const currentPath = Object.prototype.hasOwnProperty.call(SAFE_UI_PATHS, rawBodyPath)
     ? SAFE_UI_PATHS[rawBodyPath]
     : '/';
-  const SAFE_VIEW_PARAMS = ['db', 'engine', 'stop_at', 'q', 'edit', 'new', 'wizard'];
+  const SAFE_VIEW_PARAMS = ['db', 'engine', 'stop_at', 'q', 'outcome', 'sort', 'dir', 'edit', 'new', 'wizard'];
 
   function activeTheme() {
     return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
