@@ -499,7 +499,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 wait_for_shutdown_signal().await;
                 let _ = shutdown_tx.send(true);
             });
-            run_daemon_server(cfg_path, op_id, shutdown_rx).await
+            Box::pin(run_daemon_server(cfg_path, op_id, shutdown_rx)).await
         }
         Commands::RunService { .. } => Ok(()),
         Commands::RunOnce {
@@ -536,9 +536,9 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 &cfg.data_dir.join("catalog.db"),
             )?);
             let summary = if let Some(job_id) = job.as_deref().filter(|s| !s.trim().is_empty()) {
-                execute_named_backup_job(&cfg, &cat, job_id, sched_action).await
+                Box::pin(execute_named_backup_job(&cfg, &cat, job_id, sched_action)).await
             } else {
-                execute_scheduled_action(&cfg, &cat, sched_action).await
+                Box::pin(execute_scheduled_action(&cfg, &cat, sched_action)).await
             };
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {
@@ -575,7 +575,10 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
-            let summary = execute_standby_mirror_task(&cfg, &cat, &task, verify_now, op_id).await;
+            let summary = Box::pin(execute_standby_mirror_task(
+                &cfg, &cat, &task, verify_now, op_id,
+            ))
+            .await;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {
                 return Err(format!(

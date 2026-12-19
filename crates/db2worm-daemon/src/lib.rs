@@ -740,6 +740,9 @@ pub fn build_daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .max_blocking_threads(16)
+        // Reserve 4 MiB per Tokio worker (committed lazily) so Windows backup/standby TLS/TDS/SMB3
+        // tasks never risk stack overflow under deep async chains.
+        .thread_stack_size(4 * 1024 * 1024)
         .thread_keep_alive(Duration::from_secs(30))
         .enable_all()
         .build()

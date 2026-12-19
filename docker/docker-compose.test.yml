@@ -52,6 +52,7 @@ services:
       - "127.0.0.1:4450:445"
     volumes:
       - nas_share:/storage
+      - ./samba-smb3.conf:/etc/samba/smb.conf:ro
 
   watcher:
     build:
