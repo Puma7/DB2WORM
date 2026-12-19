@@ -502,21 +502,27 @@ jobs:
           run_db2wormd doctor --config "${WORKDIR}/prod-smb.toml"
           run_db2wormd test-storage --config "${WORKDIR}/prod-smb.toml" --note "ci-smb3-probe-${MSSQL_LABEL}"
 
-          # 2) Row 2 -> DIFF backup over encrypted SMB3
-          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (2, N'diff-row');"
-          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action diff
-
-          # 3) Row 3 -> LOG 1 over encrypted SMB3
-          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (3, N'log1-row');"
+          # 2) Two early LOGs (skipped once DIFF supersedes them), then DIFF so the optimal restore
+          #    chain strictly selects FULL -> DIFF -> LOG1 -> LOG2 (4 files < 5 files without DIFF!).
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (2, N'pre-diff-log-a');"
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action log
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (3, N'pre-diff-log-b');"
           run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action log
 
-          # 4) Two commits inside LOG 2 separated by STOPAT_TS (captured from SQL Server's own UTC clock!)
-          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (4, N'log2-before-stopat');"
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (4, N'diff-row');"
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action diff
+
+          # 3) Two commits inside LOG 1 separated by STOPAT_TS (captured from SQL Server's own UTC clock!),
+          #    followed by LOG 2 so both intra-log STOPAT and multi-log tail replay are verified.
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (5, N'log1-before-stopat');"
           sleep 3
           STOPAT_TS="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT CONVERT(VARCHAR(19), GETUTCDATE(), 126) + 'Z';" | tr -d '[:space:]')"
-          echo "Captured intra-LOG2 STOPAT UTC timestamp: ${STOPAT_TS}"
+          echo "Captured intra-LOG1 STOPAT UTC timestamp: ${STOPAT_TS}"
           sleep 3
-          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (5, N'log2-after-stopat');"
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (6, N'log1-after-stopat');"
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action log
+
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (7, N'log2-latest');"
           run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action log
 
           # Verify archive size confirms multi-chunk SMB3 streaming (> 10 MiB encrypted archive)
@@ -546,22 +552,23 @@ jobs:
             --output-dir "${WORKDIR}/restore-pitr" \
             --relocate-data-dir /var/opt/mssql/data
 
+          grep -Fq "_DIFF." "${WORKDIR}/restore-pitr/restore.sql" || { echo "Expected DIFF-accelerated restore plan in restore-pitr/restore.sql" >&2; cat "${WORKDIR}/restore-pitr/restore.sql"; exit 1; }
           sed -i "s|${WORKDIR}/restore-pitr|/var/opt/mssql/restore-pitr|g" "${WORKDIR}/restore-pitr/restore.sql"
           chmod -R a+rX "${WORKDIR}/restore-pitr"
           run_sqlcmd -b -i /var/opt/mssql/restore-pitr/restore.sql
 
           PITR_COUNT="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.Items;" | tr -d '[:space:]')"
-          PITR_BEFORE="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.Items WHERE Val = N'log2-before-stopat';" | tr -d '[:space:]')"
-          PITR_AFTER="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.Items WHERE Val = N'log2-after-stopat';" | tr -d '[:space:]')"
+          PITR_BEFORE="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.Items WHERE Val = N'log1-before-stopat';" | tr -d '[:space:]')"
+          PITR_AFTER="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.Items WHERE Val = N'log1-after-stopat';" | tr -d '[:space:]')"
           PITR_BULK="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.BulkPayload;" | tr -d '[:space:]')"
-          test "${PITR_COUNT}" = "4"
+          test "${PITR_COUNT}" = "5"
           test "${PITR_BEFORE}" = "1"
           test "${PITR_AFTER}" = "0"
           test "${PITR_BULK}" = "2048"
           run_sqlcmd -b -Q "DROP DATABASE [IntegrationDB_PitrTest];"
-          echo "SCENARIO B1 PASSED: Intra-log STOPAT PITR over encrypted SMB3 recovered exact 4 rows (excluding post-STOPAT row 5) on SQL Server ${MSSQL_LABEL}"
+          echo "SCENARIO B1 PASSED: DIFF-accelerated intra-log STOPAT PITR over encrypted SMB3 recovered exact 5 rows (excluding post-STOPAT rows 6-7) on SQL Server ${MSSQL_LABEL}"
 
-          # Portable latest restore over encrypted SMB3 (FULL + DIFF + LOG1 + LOG2 -> all 5 rows!)
+          # Portable latest restore over encrypted SMB3 (FULL + DIFF + LOG1 + LOG2 -> all 7 rows!)
           ./target/debug/db2worm-restore prepare \
             --smb-unc '\\127.0.0.1\sqlbackup' \
             --smb-user sqlbackup \
@@ -571,14 +578,15 @@ jobs:
             --output-dir "${WORKDIR}/restore-latest" \
             --relocate-data-dir /var/opt/mssql/data
 
+          grep -Fq "_DIFF." "${WORKDIR}/restore-latest/restore.sql" || { echo "Expected DIFF-accelerated restore plan in restore-latest/restore.sql" >&2; cat "${WORKDIR}/restore-latest/restore.sql"; exit 1; }
           sed -i "s|${WORKDIR}/restore-latest|/var/opt/mssql/restore-latest|g" "${WORKDIR}/restore-latest/restore.sql"
           chmod -R a+rX "${WORKDIR}/restore-latest"
           run_sqlcmd -b -i /var/opt/mssql/restore-latest/restore.sql
 
           LATEST_COUNT="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_LatestTest.dbo.Items;" | tr -d '[:space:]')"
-          test "${LATEST_COUNT}" = "5"
+          test "${LATEST_COUNT}" = "7"
           run_sqlcmd -b -Q "DROP DATABASE [IntegrationDB_LatestTest];"
-          echo "SCENARIO B2 PASSED: Latest FULL+DIFF+2xLOG restore over encrypted SMB3 verified all 5 rows + DBCC CHECKDB"
+          echo "SCENARIO B2 PASSED: Latest FULL+DIFF+2xLOG restore over encrypted SMB3 verified all 7 rows + DBCC CHECKDB"
 
           # =====================================================================
           # SCENARIO C: Daemon's own LiveDbRestoreVerifier (foreign guard, space guard, real CHECKDB pass)
@@ -622,6 +630,7 @@ jobs:
           source_database = "IntegrationDB"
           source_worm_subdir = "DB2WORM"
           target_connection_id = "mssql-ci"
+          target_database_name = "IntegrationDB_Standby"
           restore_mode = "recovery"
           relocate_data_dir = "/var/opt/mssql/tinyvol"
           EOF
@@ -907,11 +916,20 @@ jobs:
           & $db2wormd doctor --config $cfgFile
           if ($LASTEXITCODE -ne 0) { throw "Windows doctor failed" }
 
-          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (2, N'win-diff');")
+          # Take two early LOGs before DIFF so the optimal restore plan strictly uses FULL -> DIFF -> LOG (3 files < 4 without DIFF)
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (2, N'win-pre-diff-log-a');")
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action log
+          if ($LASTEXITCODE -ne 0) { throw "Windows pre-diff LOG A failed" }
+
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (3, N'win-pre-diff-log-b');")
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action log
+          if ($LASTEXITCODE -ne 0) { throw "Windows pre-diff LOG B failed" }
+
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (4, N'win-diff');")
           & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action diff
           if ($LASTEXITCODE -ne 0) { throw "Windows DIFF backup failed" }
 
-          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (3, N'win-log');")
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (5, N'win-log');")
           & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action log
           if ($LASTEXITCODE -ne 0) { throw "Windows LOG backup failed" }
 
