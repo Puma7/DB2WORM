@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -404,10 +404,23 @@ fn classify_systemd_unit(base: &str) -> Option<DetectedDbServer> {
             false,
         ));
     }
-    if lower == "postgresql" || lower.starts_with("postgresql@") {
+    if lower == "postgresql"
+        || lower.starts_with("postgresql@")
+        || lower
+            .strip_prefix("postgresql-")
+            .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    {
         let hint = lower
             .strip_prefix("postgresql@")
             .and_then(|rest| rest.split('-').next())
+            .or_else(|| {
+                lower.strip_prefix("postgresql-").map(|rest| {
+                    let end = rest
+                        .find(|c: char| !c.is_ascii_digit())
+                        .unwrap_or(rest.len());
+                    &rest[..end]
+                })
+            })
             .filter(|v| !v.is_empty())
             .map(|v| format!("PostgreSQL {v}"));
         return Some(make_detected(
@@ -463,7 +476,13 @@ fn classify_systemd_unit(base: &str) -> Option<DetectedDbServer> {
 
 fn parse_loopback_or_wildcard_port(addr: &str) -> Option<u16> {
     let (host, port_str) = addr.rsplit_once(':')?;
-    let host_ok = matches!(host, "127.0.0.1" | "0.0.0.0" | "*" | "[::]" | "::");
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let clean_host = unbracketed.split('%').next().unwrap_or(unbracketed);
+    let host_ok = matches!(clean_host, "127.0.0.1" | "0.0.0.0" | "*" | "::" | "::1")
+        || clean_host.eq_ignore_ascii_case("::ffff:127.0.0.1");
     if !host_ok {
         return None;
     }
@@ -503,39 +522,81 @@ pub fn parse_netstat_listening_pids(stdout: &str) -> BTreeMap<u32, Vec<u16>> {
     map
 }
 
-/// Parses `systemctl show --property=Id,MainPID <units...>` output into `unit_name -> MainPID`,
-/// independent of the order in which systemd emits `Id` and `MainPID` within each record.
+/// Parsed systemd unit metadata from `systemctl show --property=Id,MainPID,ControlGroup`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SystemdUnitInfo {
+    pub main_pid: Option<u32>,
+    pub control_group: Option<String>,
+}
+
+/// Parses `systemctl show --property=Id,MainPID,ControlGroup <units...>` output into
+/// `unit_name -> SystemdUnitInfo`, independent of property order within each record (#75).
 #[must_use]
-pub fn parse_systemctl_show_pids(stdout: &str) -> BTreeMap<String, u32> {
+pub fn parse_systemctl_show_units(stdout: &str) -> BTreeMap<String, SystemdUnitInfo> {
     let mut map = BTreeMap::new();
     let mut cur_id: Option<String> = None;
-    let mut cur_pid: Option<u32> = None;
-    let flush =
-        |id: &mut Option<String>, pid: &mut Option<u32>, out: &mut BTreeMap<String, u32>| {
-            if let (Some(u), Some(p)) = (id.take(), pid.take())
-                && p > 0
-            {
-                out.insert(u, p);
+    let mut cur_info = SystemdUnitInfo::default();
+    let flush = |id: &mut Option<String>,
+                 info: &mut SystemdUnitInfo,
+                 out: &mut BTreeMap<String, SystemdUnitInfo>| {
+        if let Some(u) = id.take() {
+            let taken = std::mem::take(info);
+            if taken.main_pid.is_some() || taken.control_group.is_some() {
+                out.insert(u, taken);
             }
-        };
+        } else {
+            *info = SystemdUnitInfo::default();
+        }
+    };
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            flush(&mut cur_id, &mut cur_pid, &mut map);
+            flush(&mut cur_id, &mut cur_info, &mut map);
             continue;
         }
         if let Some(id) = trimmed.strip_prefix("Id=") {
             let id = id.trim();
             cur_id = (!id.is_empty()).then(|| id.to_string());
-        } else if let Some(pid_str) = trimmed.strip_prefix("MainPID=")
-            && let Ok(pid) = pid_str.trim().parse::<u32>()
-            && pid > 0
-        {
-            cur_pid = Some(pid);
+        } else if let Some(pid_str) = trimmed.strip_prefix("MainPID=") {
+            if let Ok(pid) = pid_str.trim().parse::<u32>()
+                && pid > 0
+            {
+                cur_info.main_pid = Some(pid);
+            }
+        } else if let Some(cg) = trimmed.strip_prefix("ControlGroup=") {
+            let cg = cg.trim();
+            if cg.starts_with('/') && !cg.contains("..") {
+                cur_info.control_group = Some(cg.to_string());
+            }
         }
     }
-    flush(&mut cur_id, &mut cur_pid, &mut map);
+    flush(&mut cur_id, &mut cur_info, &mut map);
     map
+}
+
+/// Parses newline-separated positive PIDs from a Linux `cgroup.procs` file (#75).
+#[must_use]
+pub fn parse_cgroup_procs(contents: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for line in contents.lines() {
+        if let Ok(pid) = line.trim().parse::<u32>()
+            && pid > 0
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Parses `systemctl show --property=Id,MainPID <units...>` output into `unit_name -> MainPID`,
+/// independent of the order in which systemd emits `Id` and `MainPID` within each record.
+#[must_use]
+pub fn parse_systemctl_show_pids(stdout: &str) -> BTreeMap<String, u32> {
+    parse_systemctl_show_units(stdout)
+        .into_iter()
+        .filter_map(|(u, info)| info.main_pid.map(|pid| (u, pid)))
+        .collect()
 }
 
 /// Parses `ss -H -ltnp` output into a map of `pid -> sorted deduplicated listening ports`.
@@ -624,21 +685,43 @@ pub fn bind_verified_service_endpoints(
     protocol_verified_ports: &[(DetectedEngineKind, u16)],
     browser_preferred_ports: &BTreeMap<String, u16>,
 ) -> Vec<DetectedDbServer> {
+    let multi = services
+        .into_iter()
+        .map(|(srv, pid_opt)| (srv, pid_opt.into_iter().collect()))
+        .collect();
+    bind_verified_service_endpoints_multi_pid(
+        multi,
+        pid_ports,
+        protocol_verified_ports,
+        browser_preferred_ports,
+    )
+}
+
+/// Binds discovered OS services to listening ports owned by any PID in the service's process tree
+/// or systemd cgroup (handling forked workers such as `mssql-server` on Linux, #75).
+#[must_use]
+pub fn bind_verified_service_endpoints_multi_pid(
+    services: Vec<(DetectedDbServer, Vec<u32>)>,
+    pid_ports: &BTreeMap<u32, Vec<u16>>,
+    protocol_verified_ports: &[(DetectedEngineKind, u16)],
+    browser_preferred_ports: &BTreeMap<String, u16>,
+) -> Vec<DetectedDbServer> {
     let mut out = Vec::with_capacity(services.len());
-    for (srv, pid_opt) in services {
-        let owned = pid_opt
-            .and_then(|pid| pid_ports.get(&pid))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+    for (srv, pids) in services {
+        let mut owned: Vec<u16> = pids
+            .iter()
+            .filter_map(|pid| pid_ports.get(pid))
+            .flat_map(|ports| ports.iter().copied())
+            .collect();
+        owned.sort_unstable();
+        owned.dedup();
 
         if srv.support_level == SupportLevel::Official {
-            let mut verified_owned: Vec<u16> = owned
+            let verified_owned: Vec<u16> = owned
                 .iter()
                 .copied()
                 .filter(|&p| protocol_verified_ports.contains(&(srv.engine, p)))
                 .collect();
-            verified_owned.sort_unstable();
-            verified_owned.dedup();
 
             // Prefer the SQL Browser advertised port ONLY if the service's own PID actually owns it;
             // otherwise skip MS SQL's default DAC port (1434) when another verified listener exists
@@ -844,6 +927,10 @@ pub fn merge_detected_servers(candidates: Vec<DetectedDbServer>) -> Vec<Detected
                 }
                 existing.suggested_windows_auth |= cand.suggested_windows_auth;
                 existing.service_verified |= cand.service_verified;
+                if existing.host == "127.0.0.1" && cand.host != "127.0.0.1" {
+                    existing.host = cand.host.clone();
+                }
+                let host = existing.host.clone();
                 let refreshed = make_detected(
                     existing.engine,
                     existing.port,
@@ -856,6 +943,7 @@ pub fn merge_detected_servers(candidates: Vec<DetectedDbServer>) -> Vec<Detected
                 existing.id = refreshed.id;
                 existing.display_name = refreshed.display_name;
                 existing.service_verified = refreshed.service_verified;
+                existing.host = host;
             })
             .or_insert(cand);
     }
@@ -885,27 +973,32 @@ const TDS_PRELOGIN_PACKET: [u8; 26] = [
 /// PostgreSQL wire-protocol v3 `SSLRequest` packet (`len=8`, `code=80877103`).
 const PG_SSL_REQUEST_PACKET: [u8; 8] = [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f];
 
-/// Checks if a local loopback TCP port (`127.0.0.1:<port>`) accepts a connection within 150ms.
-pub async fn probe_local_tcp_port(port: u16) -> bool {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(addr))
+async fn connect_loopback_tcp(port: u16) -> Option<(TcpStream, &'static str)> {
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    if let Ok(Ok(stream)) = timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(v4)).await {
+        return Some((stream, "127.0.0.1"));
+    }
+    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
+    timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(v6))
         .await
-        .is_ok_and(|res| res.is_ok())
+        .ok()
+        .and_then(Result::ok)
+        .map(|s| (s, "::1"))
 }
 
-/// Verifies a loopback TCP port speaks the expected database wire protocol before reporting it.
-///
-/// - `PostgreSql`: sends `SSLRequest` and requires a `'S'` or `'N'` 1-byte protocol response.
-/// - `MsSql`: sends MS-TDS `PRELOGIN` (`0x12`) and requires a `TABULAR_RESULT` (`0x04`) header
-///   with a valid length (`>= 8`).
-/// - Informational-only engines (`MySqlMariaDb`, `Oracle`, `MongoDb`, `Sqlite`): connect-only
-///   since they are never offered for 1-click credential setup.
-pub async fn probe_local_db_protocol(engine: DetectedEngineKind, port: u16) -> bool {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let Ok(Ok(mut stream)) = timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(addr)).await else {
-        return false;
-    };
-    match engine {
+/// Checks if a local loopback TCP port (`127.0.0.1:<port>` or `[::1]:<port>`) accepts a connection within 150ms.
+pub async fn probe_local_tcp_port(port: u16) -> bool {
+    connect_loopback_tcp(port).await.is_some()
+}
+
+/// Verifies a loopback TCP port speaks the expected database wire protocol and returns the
+/// loopback host (`"127.0.0.1"` or `"::1"`) that answered (#75).
+pub async fn probe_local_db_protocol_addr(
+    engine: DetectedEngineKind,
+    port: u16,
+) -> Option<&'static str> {
+    let (mut stream, host) = connect_loopback_tcp(port).await?;
+    let ok = match engine {
         DetectedEngineKind::PostgreSql => {
             let fut = async {
                 stream.write_all(&PG_SSL_REQUEST_PACKET).await?;
@@ -933,7 +1026,14 @@ pub async fn probe_local_db_protocol(engine: DetectedEngineKind, port: u16) -> b
         | DetectedEngineKind::Oracle
         | DetectedEngineKind::MongoDb
         | DetectedEngineKind::Sqlite => true,
-    }
+    };
+    ok.then_some(host)
+}
+
+/// Verifies a loopback TCP port speaks the expected database wire protocol before reporting it.
+/// Tries `127.0.0.1:<port>` first and falls back to `[::1]:<port>` for IPv6-only listeners (#75).
+pub async fn probe_local_db_protocol(engine: DetectedEngineKind, port: u16) -> bool {
+    probe_local_db_protocol_addr(engine, port).await.is_some()
 }
 
 /// Sends a single-byte `CLNT_UCAST_EX` (`0x02`) UDP probe to a local SQL Server Browser socket.
@@ -956,7 +1056,7 @@ pub async fn probe_sql_browser_addr(target: SocketAddr) -> Vec<SqlBrowserInstanc
 }
 
 type OsDiscoverySnapshot = (
-    Vec<(DetectedDbServer, Option<u32>)>,
+    Vec<(DetectedDbServer, Vec<u32>)>,
     BTreeMap<u32, Vec<u16>>,
     bool,
 );
@@ -1024,7 +1124,11 @@ async fn query_local_os_services() -> OsDiscoverySnapshot {
             BTreeMap::new()
         };
         let ((services, sql_browser), pid_ports) = tokio::join!(sc_fut, netstat_fut);
-        (services, pid_ports, sql_browser)
+        let services_multi = services
+            .into_iter()
+            .map(|(srv, pid_opt)| (srv, pid_opt.into_iter().collect()))
+            .collect();
+        (services_multi, pid_ports, sql_browser)
     }
     #[cfg(not(windows))]
     {
@@ -1068,10 +1172,10 @@ async fn query_local_os_services() -> OsDiscoverySnapshot {
             .iter()
             .filter_map(|s| s.service_name.clone())
             .collect();
-        let mut unit_pids = BTreeMap::new();
+        let mut unit_infos = BTreeMap::new();
         if !unit_names.is_empty() {
             let mut cmd = tokio::process::Command::new("systemctl");
-            cmd.arg("show").arg("--property=Id,MainPID");
+            cmd.arg("show").arg("--property=Id,MainPID,ControlGroup");
             for u in &unit_names {
                 cmd.arg(u);
             }
@@ -1082,21 +1186,52 @@ async fn query_local_os_services() -> OsDiscoverySnapshot {
             if let Ok(Ok(out)) = timeout(SERVICE_CMD_TIMEOUT, cmd.output()).await
                 && out.status.success()
             {
-                unit_pids = parse_systemctl_show_pids(&String::from_utf8_lossy(&out.stdout));
+                unit_infos = parse_systemctl_show_units(&String::from_utf8_lossy(&out.stdout));
             }
         }
         let with_pids = services
             .into_iter()
             .map(|s| {
-                let pid = s
-                    .service_name
-                    .as_deref()
-                    .and_then(|u| unit_pids.get(u).copied());
-                (s, pid)
+                let mut pids = Vec::new();
+                if let Some(info) = s.service_name.as_deref().and_then(|u| unit_infos.get(u)) {
+                    if let Some(ref cg) = info.control_group {
+                        for p in read_cgroup_pids(cg) {
+                            if !pids.contains(&p) {
+                                pids.push(p);
+                            }
+                        }
+                    }
+                    if let Some(main_pid) = info.main_pid
+                        && !pids.contains(&main_pid)
+                    {
+                        pids.push(main_pid);
+                    }
+                }
+                (s, pids)
             })
             .collect();
         (with_pids, pid_ports, false)
     }
+}
+
+#[cfg(not(windows))]
+fn read_cgroup_pids(control_group: &str) -> Vec<u32> {
+    if !control_group.starts_with('/') || control_group.contains("..") {
+        return Vec::new();
+    }
+    let trimmed = control_group.trim_start_matches('/');
+    for base in ["/sys/fs/cgroup", "/sys/fs/cgroup/systemd"] {
+        let path = std::path::Path::new(base)
+            .join(trimmed)
+            .join("cgroup.procs");
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            let pids = parse_cgroup_procs(&contents);
+            if !pids.is_empty() {
+                return pids;
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// Default TCP port for the MS SQL Dedicated Administrator Connection (DAC).
@@ -1111,34 +1246,37 @@ const DEFAULT_LOCAL_TCP_PROBES: &[(DetectedEngineKind, u16)] = &[
     (DetectedEngineKind::MongoDb, 27017),
 ];
 
-/// Returns per-service flags indicating official MS SQL services whose PID owns TCP `1434` (DAC).
-fn service_owns_mssql_dac(
-    os_services: &[(DetectedDbServer, Option<u32>)],
+/// Collects secondary non-chosen ports (default DAC `1434` and named-instance dynamic DAC ports)
+/// owned by already-bound Official MS SQL services so raw `tcp_probe` does not emit phantom cards (#75).
+fn suppressed_mssql_secondary_ports(
+    os_services: &[(DetectedDbServer, Vec<u32>)],
     pid_ports: &BTreeMap<u32, Vec<u16>>,
-) -> Vec<bool> {
-    os_services
-        .iter()
-        .map(|(srv, pid_opt)| {
-            srv.engine == DetectedEngineKind::MsSql
-                && srv.support_level == SupportLevel::Official
-                && pid_opt
-                    .and_then(|pid| pid_ports.get(&pid))
-                    .is_some_and(|ports| ports.contains(&MSSQL_DAC_TCP_PORT))
-        })
-        .collect()
-}
-
-/// Returns `true` when an active official MS SQL OS service owns TCP `1434` (DAC)
-/// alongside another verified listener that was selected as its primary endpoint.
-/// Suppressing the raw `tcp_probe` hit for `1434` prevents showing a phantom DAC card.
-fn is_mssql_dac_suppressed(
-    service_owns_dac: &[bool],
     bound_candidates: &[DetectedDbServer],
-) -> bool {
-    service_owns_dac
+) -> BTreeSet<u16> {
+    let chosen_mssql_ports: BTreeSet<u16> = bound_candidates
         .iter()
-        .zip(bound_candidates.iter())
-        .any(|(&owns_dac, bound)| owns_dac && bound.port.is_some_and(|p| p != MSSQL_DAC_TCP_PORT))
+        .filter(|c| c.engine == DetectedEngineKind::MsSql)
+        .filter_map(|c| c.port)
+        .collect();
+    let mut suppressed = BTreeSet::new();
+    for ((srv, pids), bound) in os_services.iter().zip(bound_candidates.iter()) {
+        if srv.engine != DetectedEngineKind::MsSql || srv.support_level != SupportLevel::Official {
+            continue;
+        }
+        let Some(primary_port) = bound.port else {
+            continue;
+        };
+        for pid in pids {
+            if let Some(ports) = pid_ports.get(pid) {
+                for &p in ports {
+                    if p != primary_port && !chosen_mssql_ports.contains(&p) {
+                        suppressed.insert(p);
+                    }
+                }
+            }
+        }
+    }
+    suppressed
 }
 
 /// Scans ONLY `127.0.0.1` loopback ports (with wire-protocol verification for official engines),
@@ -1167,13 +1305,15 @@ pub async fn discover_local_db_servers_with_probes(
     // Probe BOTH static defaults AND every actual listening port owned by an Official OS DB service
     // (automatically discovering non-default ports such as PostgreSQL 5433/6432 or SQL Server 51433).
     let mut probe_targets: Vec<(DetectedEngineKind, u16)> = tcp_probes.to_vec();
-    for (srv, pid_opt) in &os_services_with_pids {
-        if srv.support_level == SupportLevel::Official
-            && let Some(ports) = pid_opt.and_then(|pid| pid_ports.get(&pid))
-        {
-            for &p in ports {
-                if !probe_targets.contains(&(srv.engine, p)) {
-                    probe_targets.push((srv.engine, p));
+    for (srv, pids) in &os_services_with_pids {
+        if srv.support_level == SupportLevel::Official {
+            for pid in pids {
+                if let Some(ports) = pid_ports.get(pid) {
+                    for &p in ports {
+                        if !probe_targets.contains(&(srv.engine, p)) {
+                            probe_targets.push((srv.engine, p));
+                        }
+                    }
                 }
             }
         }
@@ -1182,7 +1322,13 @@ pub async fn discover_local_db_servers_with_probes(
     let tcp_fut = async move {
         let mut set = tokio::task::JoinSet::new();
         for (engine, port) in probe_targets {
-            set.spawn(async move { (engine, port, probe_local_db_protocol(engine, port).await) });
+            set.spawn(async move {
+                (
+                    engine,
+                    port,
+                    probe_local_db_protocol_addr(engine, port).await,
+                )
+            });
         }
         let mut out = Vec::new();
         while let Some(res) = set.join_next().await {
@@ -1203,8 +1349,12 @@ pub async fn discover_local_db_servers_with_probes(
 
     let protocol_verified_ports: Vec<(DetectedEngineKind, u16)> = tcp_results
         .iter()
-        .filter(|(_, _, ok)| *ok)
+        .filter(|(_, _, host_opt)| host_opt.is_some())
         .map(|&(eng, port, _)| (eng, port))
+        .collect();
+    let verified_hosts: BTreeMap<(DetectedEngineKind, u16), &'static str> = tcp_results
+        .iter()
+        .filter_map(|&(eng, port, host_opt)| host_opt.map(|h| ((eng, port), h)))
         .collect();
     let mut browser_preferred_ports: BTreeMap<String, u16> = BTreeMap::new();
     for inst in &browser_instances {
@@ -1213,24 +1363,22 @@ pub async fn discover_local_db_servers_with_probes(
         }
     }
 
-    let owns_mssql_dac = service_owns_mssql_dac(&os_services_with_pids, &pid_ports);
-    let mut candidates = bind_verified_service_endpoints(
-        os_services_with_pids,
+    let mut candidates = bind_verified_service_endpoints_multi_pid(
+        os_services_with_pids.clone(),
         &pid_ports,
         &protocol_verified_ports,
         &browser_preferred_ports,
     );
-    let suppress_mssql_dac = is_mssql_dac_suppressed(&owns_mssql_dac, &candidates);
+    let suppressed_mssql_ports =
+        suppressed_mssql_secondary_ports(&os_services_with_pids, &pid_ports, &candidates);
     for inst in &browser_instances {
         candidates.push(from_sql_browser_instance(inst, windows_host));
     }
-    for (engine, port, is_open) in tcp_results {
-        if is_open
-            && !(suppress_mssql_dac
-                && engine == DetectedEngineKind::MsSql
-                && port == MSSQL_DAC_TCP_PORT)
+    for (engine, port, host_opt) in tcp_results {
+        if let Some(verified_host) = host_opt
+            && !(engine == DetectedEngineKind::MsSql && suppressed_mssql_ports.contains(&port))
         {
-            candidates.push(make_detected(
+            let mut det = make_detected(
                 engine,
                 Some(port),
                 None,
@@ -1238,7 +1386,16 @@ pub async fn discover_local_db_servers_with_probes(
                 None,
                 "tcp_probe",
                 windows_host && engine == DetectedEngineKind::MsSql,
-            ));
+            );
+            det.host = verified_host.to_string();
+            candidates.push(det);
+        }
+    }
+    for cand in &mut candidates {
+        if let Some(port) = cand.port
+            && let Some(&verified_host) = verified_hosts.get(&(cand.engine, port))
+        {
+            cand.host = verified_host.to_string();
         }
     }
 
@@ -1759,7 +1916,11 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
         // Without SQL Browser, default instance owning [1434 (DAC), 1444] MUST pick 1444 and suppress raw 1434.
         let services = parse_windows_sc_queryex(&sc_output);
         assert_eq!(services.len(), 10);
-        let owns_dac = service_owns_mssql_dac(&services, &pid_ports);
+        let services_multi: Vec<_> = services
+            .iter()
+            .cloned()
+            .map(|(s, pid)| (s, pid.into_iter().collect()))
+            .collect();
         let bound = bind_verified_service_endpoints(
             services.clone(),
             &pid_ports,
@@ -1768,10 +1929,11 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
         );
         assert_eq!(bound[0].port, Some(1444));
         assert!(bound[0].service_verified);
-        assert!(is_mssql_dac_suppressed(&owns_dac, &bound));
+        let suppressed = suppressed_mssql_secondary_ports(&services_multi, &pid_ports, &bound);
+        assert!(suppressed.contains(&MSSQL_DAC_TCP_PORT));
 
         let mut merged_inputs = bound.clone();
-        // Raw tcp_probe on 1434 would be filtered by `is_mssql_dac_suppressed` in live discovery;
+        // Raw tcp_probe on 1434 is filtered by `suppressed_mssql_secondary_ports` in live discovery;
         // verify all 10 instances remain distinct after merging with tcp_probe hits on their real ports.
         for &(_, port) in &proto_ok {
             if port != MSSQL_DAC_TCP_PORT {
@@ -1795,8 +1957,12 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
         // If 1434 is the sole verified listener owned by a SQL Server PID, fall back honestly and do not suppress.
         let sole_dac_services =
             parse_windows_sc_queryex("SERVICE_NAME: MSSQLSERVER\n\tPID : 2000\n");
+        let sole_dac_multi: Vec<_> = sole_dac_services
+            .iter()
+            .cloned()
+            .map(|(s, pid)| (s, pid.into_iter().collect()))
+            .collect();
         let sole_dac_ports = BTreeMap::from([(2000, vec![MSSQL_DAC_TCP_PORT])]);
-        let sole_owns_dac = service_owns_mssql_dac(&sole_dac_services, &sole_dac_ports);
         let sole_bound = bind_verified_service_endpoints(
             sole_dac_services,
             &sole_dac_ports,
@@ -1804,13 +1970,141 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
             &BTreeMap::new(),
         );
         assert_eq!(sole_bound[0].port, Some(MSSQL_DAC_TCP_PORT));
-        assert!(!is_mssql_dac_suppressed(&sole_owns_dac, &sole_bound));
+        assert!(
+            suppressed_mssql_secondary_ports(&sole_dac_multi, &sole_dac_ports, &sole_bound)
+                .is_empty()
+        );
 
         // With SQL Browser preferring 1444 on default instance, 1444 is selected and raw 1434 is suppressed.
         let browser_pref = BTreeMap::from([("mssqlserver".to_string(), 1444)]);
         let browser_bound =
             bind_verified_service_endpoints(services, &pid_ports, &proto_ok, &browser_pref);
         assert_eq!(browser_bound[0].port, Some(1444));
-        assert!(is_mssql_dac_suppressed(&owns_dac, &browser_bound));
+        assert!(
+            suppressed_mssql_secondary_ports(&services_multi, &pid_ports, &browser_bound)
+                .contains(&MSSQL_DAC_TCP_PORT)
+        );
+    }
+
+    #[test]
+    fn block5_discovery_handles_pgdg_ipv6_forked_mssql_and_dynamic_dac() {
+        // 1. PGDG RPM units postgresql-14..18 are classified while postgresql-common is ignored.
+        let pg16 = classify_systemd_unit("postgresql-16").expect("PGDG 16");
+        assert_eq!(pg16.engine, DetectedEngineKind::PostgreSql);
+        assert_eq!(pg16.version_hint.as_deref(), Some("PostgreSQL 16"));
+        assert!(classify_systemd_unit("postgresql-18").is_some());
+        assert!(classify_systemd_unit("postgresql-common").is_none());
+
+        // 2. IPv6 loopback, zone suffixes, and v4-mapped IPv6 listeners are accepted; non-loopback rejected.
+        assert_eq!(parse_loopback_or_wildcard_port("[::1]:5432"), Some(5432));
+        assert_eq!(parse_loopback_or_wildcard_port("::1:5432"), Some(5432));
+        assert_eq!(parse_loopback_or_wildcard_port("[::1%lo]:5433"), Some(5433));
+        assert_eq!(
+            parse_loopback_or_wildcard_port("127.0.0.1%lo:1433"),
+            Some(1433)
+        );
+        assert_eq!(
+            parse_loopback_or_wildcard_port("[::ffff:127.0.0.1]:1433"),
+            Some(1433)
+        );
+        assert_eq!(parse_loopback_or_wildcard_port("[fe80::1%eth0]:1433"), None);
+        assert_eq!(parse_loopback_or_wildcard_port("10.0.0.5:1433"), None);
+
+        // 3. ControlGroup + forked cgroup.procs binds mssql-server watchdog (PID 100) to child worker (PID 101).
+        let show = "Id=mssql-server.service\nMainPID=100\nControlGroup=/system.slice/mssql-server.service\n\nId=bad.service\nMainPID=0\nControlGroup=/../escape\n";
+        let units = parse_systemctl_show_units(show);
+        let ms = units.get("mssql-server.service").expect("mssql unit");
+        assert_eq!(ms.main_pid, Some(100));
+        assert_eq!(
+            ms.control_group.as_deref(),
+            Some("/system.slice/mssql-server.service")
+        );
+        assert!(!units.contains_key("bad.service"));
+        assert_eq!(
+            parse_cgroup_procs("100\n101\n101\n0\ninvalid\n"),
+            vec![100, 101]
+        );
+
+        let mssql_srv = classify_systemd_unit("mssql-server").unwrap();
+        let pid_ports = BTreeMap::from([(101u32, vec![1434u16, 1444u16])]);
+        let multi = vec![(mssql_srv.clone(), vec![100u32, 101u32])];
+        let proto_ok = vec![
+            (DetectedEngineKind::MsSql, 1434u16),
+            (DetectedEngineKind::MsSql, 1444u16),
+        ];
+        let bound = bind_verified_service_endpoints_multi_pid(
+            multi.clone(),
+            &pid_ports,
+            &proto_ok,
+            &BTreeMap::new(),
+        );
+        assert_eq!(bound[0].port, Some(1444));
+        assert!(bound[0].service_verified);
+
+        // 4. Named MS SQL instance dynamic DAC port (49812) is suppressed when SQL Browser picks 51433.
+        let named = make_detected(
+            DetectedEngineKind::MsSql,
+            None,
+            Some("SQL2022".to_string()),
+            Some("MSSQL$SQL2022".to_string()),
+            None,
+            "windows_service",
+            true,
+        );
+        let named_multi = vec![(named, vec![500u32])];
+        let named_ports = BTreeMap::from([(500u32, vec![49812u16, 51433u16])]);
+        let named_proto = vec![
+            (DetectedEngineKind::MsSql, 49812u16),
+            (DetectedEngineKind::MsSql, 51433u16),
+        ];
+        let browser_pref = BTreeMap::from([("sql2022".to_string(), 51433u16)]);
+        let named_bound = bind_verified_service_endpoints_multi_pid(
+            named_multi.clone(),
+            &named_ports,
+            &named_proto,
+            &browser_pref,
+        );
+        assert_eq!(named_bound[0].port, Some(51433));
+        let suppressed = suppressed_mssql_secondary_ports(&named_multi, &named_ports, &named_bound);
+        assert_eq!(suppressed, BTreeSet::from([49812u16]));
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_pg_protocol_probe_succeeds() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = [0u8; 8];
+                    if sock.read_exact(&mut req).await.is_ok() {
+                        let _ = sock.write_all(b"N").await;
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            probe_local_db_protocol_addr(DetectedEngineKind::PostgreSql, port).await,
+            Some("::1")
+        );
+        let unused_browser = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        let report = discover_local_db_servers_with_probes(
+            &[(DetectedEngineKind::PostgreSql, port)],
+            unused_browser,
+            false,
+        )
+        .await;
+        assert_eq!(
+            report
+                .servers
+                .iter()
+                .find(|s| s.port == Some(port))
+                .map(|s| s.host.as_str()),
+            Some("::1"),
+            "discovered IPv6-only endpoint must preserve ::1 host"
+        );
+        srv.abort();
     }
 }

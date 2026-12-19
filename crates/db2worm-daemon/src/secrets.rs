@@ -212,6 +212,9 @@ impl SecretVault {
 
     #[must_use]
     pub fn get(&self, key: &str) -> Option<SecretString> {
+        if is_admin_token_key(key) {
+            return None;
+        }
         let canonical = key.trim().to_ascii_uppercase();
         self.entries
             .get(&canonical)
@@ -222,10 +225,24 @@ impl SecretVault {
 
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
+        if is_admin_token_key(key) {
+            return false;
+        }
         let canonical = key.trim().to_ascii_uppercase();
         self.entries
             .get(&canonical)
             .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    /// Dedicated accessor for the Web UI admin token so `doctor` and auth startup reuse a loaded
+    /// vault snapshot without opening `DB2WORM_ADMIN_TOKEN` through generic `get`/`resolve` (#73, #74).
+    #[must_use]
+    pub fn admin_token(&self) -> Option<SecretString> {
+        self.entries
+            .get(ADMIN_TOKEN_VAULT_KEY)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(|v| SecretString::new(v.to_string()))
     }
 
     #[must_use]
@@ -254,7 +271,7 @@ impl SecretVault {
         F: Fn(&str) -> Option<String>,
     {
         let trimmed = key.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_admin_token_key(trimmed) {
             return None;
         }
         if let Some(raw) = lookup_env_case_fallback(trimmed, &env_lookup) {
@@ -268,7 +285,7 @@ impl SecretVault {
         F: Fn(&str) -> Option<String>,
     {
         let trimmed = key.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_admin_token_key(trimmed) {
             return SecretSource::Missing;
         }
         if lookup_env_case_fallback(trimmed, &env_lookup).is_some() {
@@ -515,12 +532,16 @@ pub fn secret_source(data_dir: &Path, key: &str) -> SecretSource {
     secret_source_with(data_dir, key, |k| std::env::var(k).ok())
 }
 
+fn is_admin_token_key(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case(ADMIN_TOKEN_VAULT_KEY)
+}
+
 fn resolve_secret_with<F>(data_dir: &Path, key: &str, env_lookup: F) -> Option<SecretString>
 where
     F: Fn(&str) -> Option<String>,
 {
     let trimmed = key.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_admin_token_key(trimmed) {
         return None;
     }
     if let Some(raw) = lookup_env_case_fallback(trimmed, &env_lookup) {
@@ -544,7 +565,7 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let trimmed = key.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_admin_token_key(trimmed) {
         return SecretSource::Missing;
     }
     if lookup_env_case_fallback(trimmed, &env_lookup).is_some() {
@@ -613,6 +634,11 @@ fn acquire_vault_file_lock(data_dir: &Path) -> Result<std::fs::File, VaultError>
 
 #[cfg(windows)]
 pub(crate) fn restrict_windows_file_acl(path: &Path) -> Result<(), VaultError> {
+    restrict_windows_acl(path, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn restrict_windows_acl(path: &Path, reset_first: bool) -> Result<(), VaultError> {
     static CURRENT_USER_SID: Mutex<Option<String>> = Mutex::new(None);
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let sys32 = PathBuf::from(&system_root).join("System32");
@@ -654,6 +680,25 @@ pub(crate) fn restrict_windows_file_acl(path: &Path) -> Result<(), VaultError> {
             sid
         }
     };
+    if reset_first {
+        let reset_out = std::process::Command::new(sys32.join("icacls.exe"))
+            .arg(path)
+            .arg("/reset")
+            .output()
+            .map_err(|e| {
+                VaultError::Io(std::io::Error::other(format!(
+                    "unable to execute icacls.exe /reset on '{}': {e}",
+                    path.display()
+                )))
+            })?;
+        if !reset_out.status.success() {
+            return Err(VaultError::Io(std::io::Error::other(format!(
+                "icacls.exe /reset exited with {:?} on '{}'",
+                reset_out.status.code(),
+                path.display()
+            ))));
+        }
+    }
     let mut cmd = std::process::Command::new(sys32.join("icacls.exe"));
     cmd.arg(path)
         .arg("/inheritance:r")
@@ -1103,6 +1148,29 @@ mod tests {
             !list_vault_keys(admin_dir).contains(&ADMIN_TOKEN_VAULT_KEY.to_string()),
             "admin token must not be listed as a Web UI editable secret"
         );
+        // Issue #73: operational accessors must isolate DB2WORM_ADMIN_TOKEN (case-insensitive).
+        let loaded_vault = SecretVault::load(admin_dir).expect("vault load");
+        let admin_tok = loaded_vault.admin_token();
+        assert_eq!(
+            admin_tok.as_ref().map(SecretString::expose),
+            Some(generated.as_str())
+        );
+        for key in [ADMIN_TOKEN_VAULT_KEY, "db2worm_admin_token"] {
+            assert!(loaded_vault.get(key).is_none());
+            assert!(!loaded_vault.contains(key));
+            assert!(loaded_vault.resolve_with(key, |_| None).is_none());
+            assert_eq!(
+                loaded_vault.source_for_with(key, |_| None),
+                SecretSource::Missing
+            );
+            assert!(
+                resolve_secret_with(admin_dir, key, |_| Some("env-leak".to_string())).is_none()
+            );
+            assert_eq!(
+                secret_source_with(admin_dir, key, |_| Some("env-leak".to_string())),
+                SecretSource::Missing
+            );
+        }
         let (tok_vault, src_vault) = resolve_admin_token_with(admin_dir, |_| None)
             .expect("vault load")
             .expect("vault admin token");

@@ -603,21 +603,22 @@ fn job_action_matches_at(
                     }
                 }
                 let strict_weekday_subset = weekday_mask != 0 && weekday_mask != 0b0111_1111;
-                let use_calendar_anchor = sched.first_full_start_utc.is_none()
-                    && ((sched.full_interval_hours == 168
-                        && (strict_weekday_subset || !sched.days_of_month.is_empty()))
-                        || (sched.full_interval_hours >= 672 && !sched.days_of_month.is_empty()));
+                let use_calendar_anchor = (sched.full_interval_hours == 168
+                    && (strict_weekday_subset || !sched.days_of_month.is_empty()))
+                    || (sched.full_interval_hours >= 672 && !sched.days_of_month.is_empty());
                 if use_calendar_anchor {
                     // Weekly (168h) with a strict subset of weekdays (< 7 unique days) or explicit
                     // days-of-month, and Monthly (>=672h) with explicit days-of-month honor those
-                    // calendar selectors directly instead of intersecting against epoch Monday (#88, #124).
+                    // calendar selectors directly (even when `first_full_start_utc` is set, since
+                    // line 562 already gates `now_utc < first_start`, #67, #88, #124).
                     hour == sched.full_hour_utc && minute == sched.full_minute_utc
                 } else {
                     let interval_days = i64::from(sched.full_interval_hours.div_ceil(24));
                     let epoch_days = now_utc.timestamp().div_euclid(86_400);
                     // Anchor Monday (1970-01-05 = epoch day 4) normally, or the first allowed weekday
-                    // when `first_full_start_utc` is unset on multi-week intervals so e.g. 336h + [Tue]
-                    // actually fires every other Tuesday instead of silently never firing (#37, #88).
+                    // on/after `first_full_start_utc` (or epoch Monday when unset) on multi-week
+                    // intervals so e.g. 336h + [Tue] fires every other Tuesday instead of silently
+                    // never firing (#37, #67, #88).
                     let anchor_days = sched.first_full_start_utc.map_or_else(
                         || {
                             if strict_weekday_subset && interval_days > 7 && interval_days % 7 == 0
@@ -630,7 +631,22 @@ fn job_action_matches_at(
                                 4
                             }
                         },
-                        |dt| dt.timestamp().div_euclid(86_400),
+                        |dt| {
+                            let base_day = dt.timestamp().div_euclid(86_400);
+                            if strict_weekday_subset && interval_days > 7 && interval_days % 7 == 0
+                            {
+                                let start_wd = dt.weekday().number_from_monday();
+                                let offset = (0..7u32)
+                                    .find(|&d| {
+                                        let wd = ((start_wd - 1 + d) % 7) + 1;
+                                        (weekday_mask & (1 << (wd - 1))) != 0
+                                    })
+                                    .unwrap_or(0);
+                                base_day + i64::from(offset)
+                            } else {
+                                base_day
+                            }
+                        },
                     );
                     hour == sched.full_hour_utc
                         && minute == sched.full_minute_utc
@@ -829,14 +845,15 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    if trimmed.len() > 128
+    if trimmed.len() < 2
+        || trimmed.len() > 128
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
         || trimmed.starts_with(|c: char| c.is_ascii_digit())
     {
         return Err(format!(
-            "Invalid password_env name '{trimmed}': must match [A-Za-z_][A-Za-z0-9_]*"
+            "Invalid password_env name '{trimmed}': must be 2..=128 ASCII chars matching [A-Za-z_][A-Za-z0-9_]*"
         ));
     }
     let upper = trimmed.to_ascii_uppercase();
@@ -850,6 +867,12 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
         "DB2WORM_ADMIN_TOKEN",
         "DB2WORM_SCRIPTS_DIR",
         "PGPASSWORD",
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "SYSTEMROOT",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
     ];
     const FORBIDDEN_PREFIXES: &[&str] = &["AWS_", "AZURE_", "GOOGLE_", "GCP_", "GITHUB_", "SSH_"];
     if FORBIDDEN_EXACT.contains(&upper.as_str())
@@ -1197,6 +1220,25 @@ fn validate_job_schedule(job_name: &str, s: &JobScheduleConfig) -> Result<(), St
         return Err(format!(
             "Job '{job_name}': restore_test schedule out of range"
         ));
+    }
+    if s.full_interval_hours > 24 && (!s.run_weekdays.is_empty() || !s.days_of_month.is_empty()) {
+        let probe_start = s
+            .first_full_start_utc
+            .map(|first| first - chrono::Duration::minutes(1))
+            .or_else(|| DateTime::<Utc>::from_timestamp(1_767_225_600, 0))
+            .unwrap_or_else(Utc::now);
+        if next_job_action_after(
+            s,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            probe_start,
+        )
+        .is_none()
+        {
+            return Err(format!(
+                "Job '{job_name}': full backup schedule never fires within 366 days (check full_interval_hours, run_weekdays, days_of_month, and first_full_start_utc)"
+            ));
+        }
     }
     Ok(())
 }
@@ -2121,5 +2163,95 @@ mod tests {
             ScheduledAction::FullRegular,
             Utc.with_ymd_and_hms(2026, 1, 21, 2, 15, 0).unwrap(),
         ));
+
+        // Issue #67: first_full_start_utc must NOT break weekly/bi-weekly/monthly calendar selectors.
+        let weekly_sun = JobScheduleConfig {
+            full_interval_hours: 168,
+            full_hour_utc: 2,
+            full_minute_utc: 0,
+            run_weekdays: vec![7],
+            first_full_start_utc: Some(Utc.with_ymd_and_hms(2026, 12, 16, 2, 0, 0).unwrap()), // Wed
+            ..Default::default()
+        };
+        assert!(job_action_matches_at(
+            &weekly_sun,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            Utc.with_ymd_and_hms(2026, 12, 20, 2, 0, 0).unwrap(), // Sun
+        ));
+
+        let biweekly_tue = JobScheduleConfig {
+            full_interval_hours: 336,
+            full_hour_utc: 2,
+            full_minute_utc: 0,
+            run_weekdays: vec![2],
+            first_full_start_utc: Some(Utc.with_ymd_and_hms(2026, 12, 16, 2, 0, 0).unwrap()), // Wed
+            ..Default::default()
+        };
+        assert!(job_action_matches_at(
+            &biweekly_tue,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            Utc.with_ymd_and_hms(2026, 12, 22, 2, 0, 0).unwrap(), // first Tue on/after Wed Dec 16
+        ));
+        assert!(!job_action_matches_at(
+            &biweekly_tue,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            Utc.with_ymd_and_hms(2026, 12, 29, 2, 0, 0).unwrap(), // off-week Tue
+        ));
+        assert!(job_action_matches_at(
+            &biweekly_tue,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            Utc.with_ymd_and_hms(2027, 1, 5, 2, 0, 0).unwrap(), // next bi-weekly Tue
+        ));
+
+        let monthly_first = JobScheduleConfig {
+            full_interval_hours: 720,
+            full_hour_utc: 3,
+            full_minute_utc: 0,
+            days_of_month: vec![1],
+            first_full_start_utc: Some(Utc.with_ymd_and_hms(2026, 12, 16, 3, 0, 0).unwrap()),
+            ..Default::default()
+        };
+        assert!(job_action_matches_at(
+            &monthly_first,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            Utc.with_ymd_and_hms(2027, 1, 1, 3, 0, 0).unwrap(),
+        ));
+
+        // Issue #73: validate_db_password_env_name enforces min length 2 and OS-reserved blocklist.
+        for bad in [
+            "X",
+            "PATH",
+            "PATHEXT",
+            "COMSPEC",
+            "SYSTEMROOT",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+        ] {
+            assert!(
+                validate_db_password_env_name(bad).is_err(),
+                "expected validate_db_password_env_name to reject {bad:?}"
+            );
+        }
+        assert!(validate_db_password_env_name("AB").is_ok());
+
+        // Issue #67: reject impossible full-schedule filter intersections (zero Wed 31sts in 2026).
+        let impossible = JobScheduleConfig {
+            full_interval_hours: 336,
+            full_hour_utc: 2,
+            full_minute_utc: 0,
+            run_weekdays: vec![3],
+            days_of_month: vec![31],
+            first_full_start_utc: Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()),
+            ..Default::default()
+        };
+        assert!(validate_job_schedule("impossible", &impossible).is_err());
+        assert!(validate_job_schedule("weekly-sun", &weekly_sun).is_ok());
+        assert!(validate_job_schedule("biweekly-tue", &biweekly_tue).is_ok());
+        assert!(validate_job_schedule("monthly-first", &monthly_first).is_ok());
     }
 }

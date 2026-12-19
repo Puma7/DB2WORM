@@ -466,7 +466,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             lang,
             json,
         } => {
-            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            let mut cfg = DaemonConfig::load_unvalidated(&cfg_path)?;
             anchor_relative_data_dir(&mut cfg, &cfg_path);
             let locale = Locale::parse_or_default(&lang);
             let report = run_doctor(&cfg, locale).await;
@@ -5288,8 +5288,19 @@ mod tests {
             .unwrap();
         assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 
-        // Legitimate admin bearer token must still succeed while brute-force counter is tripped (#40).
-        let admin_ok = client
+        // Additional blocked guesses must throttle `auth.rate_limited` audit inserts per client (#57).
+        for _ in 0..4 {
+            let throttled = client
+                .get(format!("{base}/api/status"))
+                .header(reqwest::header::AUTHORIZATION, "Bearer wrong-token-attempt")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(throttled.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        }
+
+        // Same rate-limited client MUST receive 429 even when presenting the valid token (#57).
+        let same_ip_blocked = client
             .get(format!("{base}/"))
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -5298,9 +5309,25 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(admin_ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            same_ip_blocked.status(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        );
 
-        // Audit log must record auth events and NEVER leak the secret token!
+        // A different client IP behind the loopback reverse proxy MUST still succeed (#40, #57).
+        let other_ip_ok = client
+            .get(format!("{base}/"))
+            .header("x-forwarded-for", "100.64.0.42")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {admin_secret}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other_ip_ok.status(), reqwest::StatusCode::OK);
+
+        // Audit log must record auth events, throttle `auth.rate_limited`, and NEVER leak the secret token!
         let events = CatalogStore::open(&cfg.data_dir.join("catalog.db"))
             .unwrap()
             .list_audit_events(None, 50)
@@ -5308,7 +5335,14 @@ mod tests {
         assert!(events.iter().any(|e| e.action == "auth.login_failed"));
         assert!(events.iter().any(|e| e.action == "auth.login"));
         assert!(events.iter().any(|e| e.action == "auth.token_rejected"));
-        assert!(events.iter().any(|e| e.action == "auth.rate_limited"));
+        let rate_limited_count = events
+            .iter()
+            .filter(|e| e.action == "auth.rate_limited")
+            .count();
+        assert_eq!(
+            rate_limited_count, 1,
+            "flooded rate-limited guesses from one client must emit 1 throttled audit row (#57)"
+        );
         for ev in &events {
             assert!(!ev.detail.contains(admin_secret));
             assert!(!ev.detail.contains("WrongToken123456789"));
@@ -5643,5 +5677,166 @@ mod tests {
 
         server.abort();
         webhook_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn block5_windows_auth_guard_prevalidation_and_non_loopback_xff() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig::for_config_path(&cfg_path, Some(dir.path().join("data")));
+        // Non-loopback bind_addr: spoofed X-Forwarded-For must be ignored (#57).
+        cfg.bind_addr = "10.0.0.5:8742".to_string();
+        cfg.connections.push(db2worm_daemon::DbmsConnectionConfig {
+            id: "win-conn".to_string(),
+            name: "WinAuth SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: false,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&cfg.data_dir.join("catalog.db")).unwrap();
+        let admin_secret = "NonLoopbackAdmin!2026";
+        let state = Arc::new(AppState::new_with_token(
+            cfg.clone(),
+            catalog,
+            cfg_path.clone(),
+            Some(admin_secret.to_string()),
+        ));
+        let csrf = state.csrf_token.clone();
+        let state_ref = Arc::clone(&state);
+
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. #57: After 10 failed attempts on a non-loopback bind, spoofed X-Forwarded-For MUST NOT bypass 429.
+        for _ in 0..10 {
+            let r = client
+                .get(format!("{base}/api/status"))
+                .header(reqwest::header::AUTHORIZATION, "Bearer wrong-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+        }
+        let spoofed = client
+            .get(format!("{base}/api/status"))
+            .header("x-forwarded-for", "100.64.0.99")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {admin_secret}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoofed.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        // Authenticate via valid session on a separate test server? No: use a fresh state for #73.
+        server.abort();
+
+        let catalog2 = CatalogStore::open(&cfg.data_dir.join("catalog2.db")).unwrap();
+        let state2 = Arc::new(AppState::new(cfg.clone(), catalog2, cfg_path.clone()));
+        let csrf2 = state2.csrf_token.clone();
+        let state2_ref = Arc::clone(&state2);
+        let app2 = build_router(state2);
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            axum::serve(listener2, app2).await.unwrap();
+        });
+        let base2 = format!("http://{addr2}");
+
+        // 2. #73: Saved windows_auth=true connection must NOT authorize reusing stored SQL password.
+        let reuse_err: serde_json::Value = client
+            .post(format!("{base2}/api/databases/test"))
+            .header("x-db2worm-csrf", &csrf2)
+            .json(&serde_json::json!({
+                "csrf_token": csrf2,
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1433",
+                "username": "sa",
+                "windows_auth": false,
+                "encrypt_connection": false,
+                "trust_server_certificate": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reuse_err["ok"], serde_json::json!(false));
+        assert!(
+            reuse_err["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Refused reusing stored credentials")
+        );
+
+        // 3. #73: Invalid OS-reserved password_env ("PATH" / "COMSPEC") rejected BEFORE persisting config.
+        let before_toml = std::fs::read_to_string(&cfg_path).unwrap();
+        let _add_resp = client
+            .post(format!("{base2}/settings/databases/add"))
+            .header("x-db2worm-csrf", &csrf2)
+            .form(&[
+                ("csrf_token", csrf2.as_str()),
+                ("name", "bad-db"),
+                ("engine", "mssql"),
+                ("host", "127.0.0.1"),
+                ("port", "1433"),
+                ("username", "sa"),
+                ("password_env", "PATH"),
+                ("vault_password", "StrongPass!123"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert!(state2_ref.config_snapshot().databases.is_empty());
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before_toml);
+
+        let qs_resp: serde_json::Value = client
+            .post(format!("{base2}/api/connections/quick-save"))
+            .header("x-db2worm-csrf", &csrf2)
+            .json(&serde_json::json!({
+                "csrf_token": csrf2,
+                "name": "bad-qs",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1433",
+                "username": "sa",
+                "password_env": "COMSPEC",
+                "password_once": "StrongPass!123",
+                "windows_auth": false,
+                "encrypt_connection": true,
+                "trust_server_certificate": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(qs_resp["ok"], serde_json::json!(false));
+        assert_eq!(state2_ref.config_snapshot().connections.len(), 1);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before_toml);
+        let _ = (csrf, state_ref);
+
+        server2.abort();
     }
 }
