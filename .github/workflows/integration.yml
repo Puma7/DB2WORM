@@ -293,7 +293,8 @@ jobs:
           # /home/runner traversal permissions never interfere and 0700 restore-test staging dirs
           # remain strictly private while natively readable by SQL Server!
           run_db2wormd() {
-            sudo -u '#10001' env \
+            sudo setpriv --reuid=10001 --regid=0 --clear-groups env \
+              HOME="${WORKDIR}/data" \
               DB2WORM_7Z_PASSWORD="${DB2WORM_7Z_PASSWORD}" \
               DB2WORM_MSSQL_PASSWORD="${DB2WORM_MSSQL_PASSWORD}" \
               DB2WORM_SMB_PASSWORD="${DB2WORM_SMB_PASSWORD}" \
@@ -838,13 +839,21 @@ jobs:
           # 4) Seed WinIntegrationDB on real Windows SQL Server 2019 and run FULL + DIFF + LOG + watcher + LiveDbRestoreVerifier
           $sqlcmdHelp = (& sqlcmd -? 2>&1) -join "`n"
           $sqlcmdTrust = if ($sqlcmdHelp -match "(?m)-C\b") { @("-C") } else { @() }
-          function Invoke-WinSqlCmd([string[]]$SqlArgs) {
-            & sqlcmd -S "127.0.0.1,1433" -U sa -P $env:DB2WORM_MSSQL_PASSWORD @sqlcmdTrust @SqlArgs
+          function Invoke-WinSqlCmd {
+            param([string[]]$SqlArgs)
+            $cmdArgs = @("-S", "127.0.0.1,1433", "-U", "sa", "-P", $env:DB2WORM_MSSQL_PASSWORD) + $sqlcmdTrust + $SqlArgs
+            & sqlcmd @cmdArgs
             if ($LASTEXITCODE -ne 0) { throw "sqlcmd failed with exit code $LASTEXITCODE" }
           }
+          function Invoke-WinSqlScalar([string]$Query) {
+            $cmdArgs = @("-S", "127.0.0.1,1433", "-U", "sa", "-P", $env:DB2WORM_MSSQL_PASSWORD) + $sqlcmdTrust + @("-h", "-1", "-W", "-b", "-Q", "SET NOCOUNT ON; $Query")
+            $out = & sqlcmd @cmdArgs
+            if ($LASTEXITCODE -ne 0) { throw "sqlcmd scalar query failed with exit code $LASTEXITCODE" }
+            return (($out -join "`n").Trim())
+          }
 
-          Invoke-WinSqlCmd @("-b", "-Q", "CREATE DATABASE [WinIntegrationDB]; ALTER DATABASE [WinIntegrationDB] SET RECOVERY FULL;")
-          Invoke-WinSqlCmd @("-b", "-Q", "CREATE TABLE [WinIntegrationDB].dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64)); INSERT INTO [WinIntegrationDB].dbo.Items VALUES (1, N'win-full');")
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "CREATE DATABASE [WinIntegrationDB]; ALTER DATABASE [WinIntegrationDB] SET RECOVERY FULL;")
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "CREATE TABLE [WinIntegrationDB].dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64)); INSERT INTO [WinIntegrationDB].dbo.Items VALUES (1, N'win-full');")
 
           $db2wormd = "C:\Program Files\DB2WORM\db2wormd.exe"
           $db2watch = "C:\Program Files\DB2WORM\db2worm-watch.exe"
@@ -855,11 +864,11 @@ jobs:
           & $db2wormd doctor --config $cfgFile
           if ($LASTEXITCODE -ne 0) { throw "Windows doctor failed" }
 
-          Invoke-WinSqlCmd @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (2, N'win-diff');")
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (2, N'win-diff');")
           & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action diff
           if ($LASTEXITCODE -ne 0) { throw "Windows DIFF backup failed" }
 
-          Invoke-WinSqlCmd @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (3, N'win-log');")
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (3, N'win-log');")
           & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action log
           if ($LASTEXITCODE -ne 0) { throw "Windows LOG backup failed" }
 
@@ -867,17 +876,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows db2worm-watch audit failed" }
 
           # Foreign <db>_RestoreTest refusal on Windows SQL Server 2019
-          Invoke-WinSqlCmd @("-b", "-Q", "CREATE DATABASE [WinIntegrationDB_RestoreTest];")
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "CREATE DATABASE [WinIntegrationDB_RestoreTest];")
           & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action restore-test
           if ($LASTEXITCODE -eq 0) { throw "Windows LiveDbRestoreVerifier unexpectedly dropped foreign WinIntegrationDB_RestoreTest!" }
-          $stillThere = (& sqlcmd -S "127.0.0.1,1433" -U sa -P $env:DB2WORM_MSSQL_PASSWORD @sqlcmdTrust -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name = N'WinIntegrationDB_RestoreTest';").Trim()
+          $stillThere = Invoke-WinSqlScalar "SELECT COUNT(*) FROM sys.databases WHERE name = N'WinIntegrationDB_RestoreTest';"
           if ($stillThere -ne "1") { throw "Foreign WinIntegrationDB_RestoreTest was unexpectedly removed!" }
-          Invoke-WinSqlCmd @("-b", "-Q", "DROP DATABASE [WinIntegrationDB_RestoreTest];")
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "DROP DATABASE [WinIntegrationDB_RestoreTest];")
 
           # Real Windows LiveDbRestoreVerifier pass (drive-letter sys.dm_os_volume_stats + RESTORE WITH MOVE + DBCC CHECKDB + DROP)
           & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action restore-test
           if ($LASTEXITCODE -ne 0) { throw "Windows LiveDbRestoreVerifier failed" }
-          $leftOver = (& sqlcmd -S "127.0.0.1,1433" -U sa -P $env:DB2WORM_MSSQL_PASSWORD @sqlcmdTrust -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name = N'WinIntegrationDB_RestoreTest';").Trim()
+          $leftOver = Invoke-WinSqlScalar "SELECT COUNT(*) FROM sys.databases WHERE name = N'WinIntegrationDB_RestoreTest';"
           if ($leftOver -ne "0") { throw "WinIntegrationDB_RestoreTest was not cleaned up after live restore test" }
 
           python -c "import sqlite3; con = sqlite3.connect(r'C:\ProgramData\DB2WORM\data\catalog.db'); row = con.execute('SELECT passed, checkdb_passed, files_restored, summary FROM restore_tests ORDER BY tested_at_utc DESC LIMIT 1').fetchone(); assert row and row[0] == 1 and row[1] == 1 and row[2] == 3, f'Unexpected Windows restore_tests row: {row}'; print('Verified Windows LiveDbRestoreVerifier catalog row:', row)"
