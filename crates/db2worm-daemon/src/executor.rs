@@ -1341,7 +1341,7 @@ pub async fn execute_named_backup_job_with_options(
                     Ok((
                         found
                             .into_iter()
-                            .filter(|d| !d.name.eq_ignore_ascii_case("postgres"))
+                            .filter(|d| d.name != "postgres")
                             .map(|d| d.name)
                             .collect(),
                         false,
@@ -1643,7 +1643,7 @@ fn resolve_live_restore_verifier(
         };
         let matches_db = task.source_database.trim() == "*"
             || task.source_database.trim().is_empty()
-            || task.source_database.eq_ignore_ascii_case(&db.name);
+            || db2worm_core::db_names_match(db.engine, &task.source_database, &db.name);
         if matches_job
             && matches_db
             && let Some(conn) = cfg.connections.iter().find(|c| {

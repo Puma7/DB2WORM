@@ -1553,7 +1553,10 @@ pub async fn execute_backup_pipeline_with_options(
                     .map(str::trim)
                     .filter(|s| !s.is_empty()),
             ) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (Some(a), Some(b)) => {
+                    db2worm_core::source_id_key(manifest.engine, a)
+                        == db2worm_core::source_id_key(manifest.engine, b)
+                }
                 (None, None) => true,
                 _ => false,
             }
@@ -1561,12 +1564,12 @@ pub async fn execute_backup_pipeline_with_options(
         let rows: Vec<_> = cat
             .list_backups_for_retention(&manifest.database_name, &cfg.storage.target_id)?
             .into_iter()
-            .filter(|r| matches_source(&r.manifest))
+            .filter(|r| r.manifest.engine == manifest.engine && matches_source(&r.manifest))
             .collect();
         let pending: Vec<_> = cat
             .list_pending_deletes(&manifest.database_name, &cfg.storage.target_id)?
             .into_iter()
-            .filter(|r| matches_source(&r.manifest))
+            .filter(|r| r.manifest.engine == manifest.engine && matches_source(&r.manifest))
             .collect();
         let manifests: Vec<BackupManifest> = rows.iter().map(|r| r.manifest.clone()).collect();
         (rows, manifests, pending)

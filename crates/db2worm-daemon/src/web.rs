@@ -1520,6 +1520,7 @@ impl UiChrome {
 struct DbRowView {
     name: String,
     name_url: String,
+    engine_url: String,
     latest_full: String,
     latest_diff: String,
     latest_log: String,
@@ -2039,35 +2040,37 @@ async fn dashboard_handler(
         now_utc,
     );
 
-    // Include enabled configured databases that have zero backups yet so dashboard never hides uncovered sources (#9, #103).
-    let mut name_counts: std::collections::HashMap<String, usize> =
+    // Include enabled configured databases that have zero backups yet so dashboard never hides uncovered sources (#9, #65, #103).
+    let mut name_counts: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
     for s in &summaries {
-        *name_counts
-            .entry(s.database_name.to_ascii_lowercase())
-            .or_insert(0) += 1;
+        let eng_key = format!("{:?}", s.engine);
+        let db_key = db2worm_core::db_name_key(s.engine, &s.database_name);
+        *name_counts.entry((eng_key, db_key)).or_insert(0) += 1;
     }
     let mut summary_by_key: std::collections::BTreeMap<
-        (String, String),
+        (String, String, String),
         db2worm_catalog::DatabaseSummary,
     > = summaries
         .into_iter()
         .map(|s| {
             let key = (
-                s.database_name.to_ascii_lowercase(),
-                s.source_id
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase(),
+                format!("{:?}", s.engine),
+                db2worm_core::db_name_key(s.engine, &s.database_name),
+                db2worm_core::source_id_key(s.engine, s.source_id.as_deref().unwrap_or_default()),
             );
             (key, s)
         })
         .collect();
     for configured in cfg.databases.iter().filter(|d| d.enabled) {
-        let db_lower = configured.name.to_ascii_lowercase();
-        if !summary_by_key.keys().any(|(n, _)| n == &db_lower) {
+        let eng_key = format!("{:?}", configured.engine);
+        let db_key = db2worm_core::db_name_key(configured.engine, &configured.name);
+        if !summary_by_key
+            .keys()
+            .any(|(e, n, _)| e == &eng_key && n == &db_key)
+        {
             summary_by_key.insert(
-                (db_lower, String::new()),
+                (eng_key, db_key, String::new()),
                 db2worm_catalog::DatabaseSummary {
                     database_name: configured.name.clone(),
                     engine: configured.engine,
@@ -2129,8 +2132,12 @@ async fn dashboard_handler(
                 WormProtectionLevel::Standard => "badge-err",
             }
             .to_string();
+            let eng_str = format!("{:?}", s.engine);
             let display_name = if name_counts
-                .get(&s.database_name.to_ascii_lowercase())
+                .get(&(
+                    eng_str.clone(),
+                    db2worm_core::db_name_key(s.engine, &s.database_name),
+                ))
                 .copied()
                 .unwrap_or(0)
                 > 1
@@ -2142,6 +2149,7 @@ async fn dashboard_handler(
             };
             DbRowView {
                 name_url: percent_encode_query_value(&s.database_name),
+                engine_url: eng_str,
                 name: display_name,
                 latest_full: fmt_opt_time(s.latest_full_utc),
                 latest_diff: fmt_opt_time(s.latest_diff_utc),
@@ -4993,7 +5001,13 @@ async fn test_database_connection_handler(
                     if let Some(db_name) = &conn.database_name {
                         let found = dbs
                             .iter()
-                            .find(|d| d.name.eq_ignore_ascii_case(db_name))
+                            .find(|d| {
+                                db2worm_core::db_names_match(
+                                    DatabaseEngine::PostgreSql,
+                                    &d.name,
+                                    db_name,
+                                )
+                            })
                             .ok_or_else(|| {
                                 format!(
                                     "Database '{db_name}' not found on PostgreSQL server '{}:{port}'.",
@@ -5118,11 +5132,20 @@ async fn discover_databases_handler(
             .into_response();
         }
     };
+    let default_port = match conn.engine {
+        DatabaseEngine::MsSql => 1433,
+        DatabaseEngine::PostgreSql => DEFAULT_POSTGRES_PORT,
+    };
+    let req_port = conn.port.unwrap_or(default_port);
     let configured_names: BTreeSet<String> = cfg
         .databases
         .iter()
-        .filter(|d| d.engine == conn.engine && d.host.eq_ignore_ascii_case(&conn.host))
-        .map(|d| d.name.to_ascii_lowercase())
+        .filter(|d| {
+            d.engine == conn.engine
+                && d.host.eq_ignore_ascii_case(&conn.host)
+                && d.port.unwrap_or(default_port) == req_port
+        })
+        .map(|d| db2worm_core::db_name_key(d.engine, &d.name))
         .collect();
 
     let result: Result<(String, Vec<DiscoveredDbItem>), String> = match conn.engine {
@@ -5183,17 +5206,14 @@ async fn discover_databases_handler(
                     .map_err(|e| e.to_string())?;
                 let items = dbs
                     .into_iter()
-                    .map(|d| {
-                        let lower = d.name.to_ascii_lowercase();
-                        DiscoveredDbItem {
-                            already_configured: configured_names.contains(&lower),
-                            is_system: lower == "postgres",
-                            name: d.name,
-                            engine: "postgresql".to_string(),
-                            recovery_model: "DUMP/WAL".to_string(),
-                            state: "ONLINE".to_string(),
-                            size_mib: d.size_bytes / (1024 * 1024),
-                        }
+                    .map(|d| DiscoveredDbItem {
+                        already_configured: configured_names.contains(&d.name),
+                        is_system: d.name == "postgres",
+                        name: d.name,
+                        engine: "postgresql".to_string(),
+                        recovery_model: "DUMP/WAL".to_string(),
+                        state: "ONLINE".to_string(),
+                        size_mib: d.size_bytes / (1024 * 1024),
                     })
                     .collect();
                 Ok((ver, items))
@@ -9521,7 +9541,7 @@ fn collect_wizard_catalog_dbs(
         .list_recent_per_timeline(scope_target_id, scope_subdir, 24)
         .unwrap_or_default();
     let mut grouped: std::collections::BTreeMap<
-        (String, String),
+        (String, String, String),
         Vec<db2worm_catalog::CatalogBackupRow>,
     > = std::collections::BTreeMap::new();
     for row in rows {
@@ -9538,8 +9558,9 @@ fn collect_wizard_catalog_dbs(
         }
         let sid = row.manifest.source_id.clone().unwrap_or_default();
         let key = (
-            row.manifest.database_name.to_ascii_lowercase(),
-            sid.to_ascii_lowercase(),
+            format!("{:?}", row.manifest.engine),
+            db2worm_core::db_name_key(row.manifest.engine, &row.manifest.database_name),
+            db2worm_core::source_id_key(row.manifest.engine, &sid),
         );
         grouped.entry(key).or_default().push(row);
     }
@@ -10933,6 +10954,7 @@ async fn wizard_apply_hotspare_handler(
 struct WizardDisasterPlanRequest {
     csrf_token: Option<String>,
     database: String,
+    engine: Option<String>,
     source_id: Option<String>,
     source_worm_subdir: Option<String>,
     stop_at_utc: Option<String>,
@@ -11036,11 +11058,39 @@ async fn wizard_disaster_plan_handler(
         }
     };
 
+    let requested_engine: Option<DatabaseEngine> = match clean_opt(req.engine) {
+        Some(raw) => {
+            if raw.eq_ignore_ascii_case("mssql") {
+                Some(DatabaseEngine::MsSql)
+            } else if raw.eq_ignore_ascii_case("postgres") || raw.eq_ignore_ascii_case("postgresql")
+            {
+                Some(DatabaseEngine::PostgreSql)
+            } else {
+                return Json(WizardDisasterPlanResponse {
+                    ok: false,
+                    engine: String::new(),
+                    covered_until_utc: String::new(),
+                    steps: Vec::new(),
+                    total_archive_bytes: 0,
+                    limitation: None,
+                    restore_script: String::new(),
+                    cli_command: String::new(),
+                    error: Some(format!(
+                        "Invalid database engine '{raw}' (expected 'mssql' or 'postgresql')."
+                    )),
+                    operation_id: op_id.to_string(),
+                })
+                .into_response();
+            }
+        }
+        None => None,
+    };
+
     let st_bg = Arc::clone(&state);
     let db_for_q = db_name.clone();
     let scope_tid_q = cfg.storage.target_id.clone();
     let scope_sub_q = plan_subdir.clone();
-    // Preserve explicit `Some("")` for legacy untagged manifests vs `None` (omitted -> require unique source).
+    // Preserve explicit `Some("")` for legacy untagged manifests vs `None` (omitted -> require unique source/engine).
     let raw_source_id = req.source_id.map(|s| s.trim().to_string());
     let raw_source_id_for_cli = raw_source_id.clone();
     let (rows, ambiguity_err) = tokio::task::spawn_blocking(move || {
@@ -11052,11 +11102,17 @@ async fn wizard_disaster_plan_handler(
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        // Scope strictly to the active storage target & requested WORM subdirectory so preview
-        // matches live disaster execution and never leaks snapshots from other subdirectories.
+        // Scope strictly to active storage target, WORM subdirectory, requested engine, and
+        // engine-specific DB name equality (#65).
         all.retain(|r| {
             (scope_tid_q.trim().is_empty() || r.target_id.eq_ignore_ascii_case(scope_tid_q.trim()))
                 && rel_path_within_subdir(&r.rel_path, &scope_sub_q)
+                && requested_engine.is_none_or(|eng| r.manifest.engine == eng)
+                && db2worm_core::db_names_match(
+                    r.manifest.engine,
+                    &r.manifest.database_name,
+                    &db_for_q,
+                )
         });
         match raw_source_id.as_deref() {
             Some("") => {
@@ -11067,6 +11123,18 @@ async fn wizard_disaster_plan_handler(
                         .map(str::trim)
                         .is_none_or(str::is_empty)
                 });
+                let engines: std::collections::BTreeSet<String> =
+                    all.iter().map(|r| format!("{:?}", r.manifest.engine)).collect();
+                if engines.len() > 1 {
+                    let list: Vec<String> = engines.into_iter().collect();
+                    return (
+                        Vec::new(),
+                        Some(format!(
+                            "Ambiguous restore plan: '{db_for_q}' exists for multiple engines ({}). Pass 'engine' explicitly.",
+                            list.join(", ")
+                        )),
+                    );
+                }
                 (all, None)
             }
             Some(sid) => {
@@ -11075,22 +11143,41 @@ async fn wizard_disaster_plan_handler(
                         .source_id
                         .as_deref()
                         .map(str::trim)
-                        .is_some_and(|s| s.eq_ignore_ascii_case(sid))
+                        .is_some_and(|s| {
+                            db2worm_core::source_id_key(r.manifest.engine, s)
+                                == db2worm_core::source_id_key(r.manifest.engine, sid)
+                        })
                 });
+                let engines: std::collections::BTreeSet<String> =
+                    all.iter().map(|r| format!("{:?}", r.manifest.engine)).collect();
+                if engines.len() > 1 {
+                    let list: Vec<String> = engines.into_iter().collect();
+                    return (
+                        Vec::new(),
+                        Some(format!(
+                            "Ambiguous restore plan: '{db_for_q}' ({sid}) exists for multiple engines ({}). Pass 'engine' explicitly.",
+                            list.join(", ")
+                        )),
+                    );
+                }
                 (all, None)
             }
             None => {
                 let mut distinct_sources: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
                 for r in &all {
+                    let eng = match r.manifest.engine {
+                        DatabaseEngine::MsSql => "mssql",
+                        DatabaseEngine::PostgreSql => "postgres",
+                    };
                     let key = r
                         .manifest
                         .source_id
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_ascii_lowercase)
-                        .unwrap_or_else(|| "[legacy/untagged]".to_string());
+                        .map(|s| format!("{eng}:{}", db2worm_core::source_id_key(r.manifest.engine, s)))
+                        .unwrap_or_else(|| format!("{eng}:[legacy/untagged]"));
                     distinct_sources.insert(key);
                 }
                 if distinct_sources.len() > 1 {
@@ -11098,7 +11185,7 @@ async fn wizard_disaster_plan_handler(
                     return (
                         Vec::new(),
                         Some(format!(
-                            "Ambiguous restore plan: '{db_for_q}' exists across {} sources ({}). Select a specific source_id explicitly.",
+                            "Ambiguous restore plan: '{db_for_q}' exists across {} sources/engines ({}). Select a specific source_id and engine explicitly.",
                             list.len(),
                             list.join(", ")
                         )),
@@ -11197,8 +11284,13 @@ async fn wizard_disaster_plan_handler(
             )
         })
         .unwrap_or_default();
+    let engine_cli_flag = if is_pg {
+        " --engine postgres"
+    } else {
+        " --engine mssql"
+    };
     let cli_command = format!(
-        "db2worm-restore {storage_cli_flag} --subdir {} prepare --database {}{source_flag} --target-db {}{overwrite_flag}{stop_flag} --output-dir ./restore-kit",
+        "db2worm-restore {storage_cli_flag} --subdir {} prepare --database {}{engine_cli_flag}{source_flag} --target-db {}{overwrite_flag}{stop_flag} --output-dir ./restore-kit",
         cli_quote(&plan_subdir),
         cli_quote(&db_name),
         cli_quote(&target_db),
@@ -11208,7 +11300,9 @@ async fn wizard_disaster_plan_handler(
         target_db.to_ascii_lowercase().as_str(),
         "master" | "model" | "msdb" | "tempdb" | "postgres" | "template0" | "template1"
     );
-    let renamed_safe_target = !target_db.eq_ignore_ascii_case(&db_name) && !is_system_target;
+    let renamed_safe_target =
+        !db2worm_core::db_names_match(manifests[0].engine, &target_db, &db_name)
+            && !is_system_target;
 
     if is_pg {
         match select_latest_postgres_manifest(&manifests, target_utc) {

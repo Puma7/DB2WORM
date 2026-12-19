@@ -130,7 +130,32 @@ pub fn build_safe_verification_db_name(
 ///   removing a second database never flips existing target names.
 /// - Same-named databases from distinct servers (`source_key`) automatically get a deterministic hash
 ///   suffix so Server B never overwrites Server A's standby database.
+fn clamp_target_with_suffix(base: &str, suffix: &str, engine: DatabaseEngine) -> String {
+    match engine {
+        DatabaseEngine::PostgreSql => {
+            // PostgreSQL NAMEDATALEN - 1 = 63 UTF-8 bytes; trim base on char boundary so suffix stays intact (#65).
+            const PG_MAX_BYTES: usize = 63;
+            let budget = PG_MAX_BYTES.saturating_sub(suffix.len());
+            let mut end = 0usize;
+            for (idx, ch) in base.char_indices() {
+                if idx + ch.len_utf8() > budget {
+                    break;
+                }
+                end = idx + ch.len_utf8();
+            }
+            format!("{}{suffix}", &base[..end])
+        }
+        DatabaseEngine::MsSql => {
+            const MSSQL_MAX_CHARS: usize = 128;
+            let budget = MSSQL_MAX_CHARS.saturating_sub(suffix.chars().count());
+            let trimmed: String = base.chars().take(budget).collect();
+            format!("{trimmed}{suffix}")
+        }
+    }
+}
+
 fn disambiguate_standby_targets(
+    engine: DatabaseEngine,
     wildcard: bool,
     custom_target: Option<&str>,
     items: &[(String, String)],
@@ -145,15 +170,24 @@ fn disambiguate_standby_targets(
         .collect();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for t in &raw_targets {
-        *counts.entry(t.to_ascii_lowercase()).or_insert(0) += 1;
+        *counts
+            .entry(db2worm_core::db_name_key(engine, t))
+            .or_insert(0) += 1;
     }
     raw_targets
         .into_iter()
         .enumerate()
         .map(|(idx, t)| {
-            if counts.get(&t.to_ascii_lowercase()).copied().unwrap_or(0) > 1 {
-                let hash = fnv1a_32(&items[idx].0) & 0x00ff_ffff;
-                format!("{t}_{hash:06x}")
+            if counts
+                .get(&db2worm_core::db_name_key(engine, &t))
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                let canon_key = db2worm_core::source_id_key(engine, &items[idx].0);
+                let hash = fnv1a_32(&canon_key) & 0x00ff_ffff;
+                let suffix = format!("_{hash:06x}");
+                clamp_target_with_suffix(&t, &suffix, engine)
             } else {
                 t
             }
@@ -551,18 +585,16 @@ pub fn build_standby_restore_plan(
             continue;
         }
         if !wildcard
-            && !m
-                .database_name
-                .eq_ignore_ascii_case(task.source_database.trim())
+            && !db2worm_core::db_names_match(target_conn.engine, &m.database_name, src_trimmed)
         {
             continue;
         }
-        let key = m
+        let raw_key = m
             .source_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&m.database_name)
-            .to_ascii_lowercase();
+            .unwrap_or(&m.database_name);
+        let key = db2worm_core::source_id_key(target_conn.engine, raw_key);
         grouped.entry(key).or_default().push(m.clone());
     }
 
@@ -593,7 +625,8 @@ pub fn build_standby_restore_plan(
         .iter()
         .map(|(k, ms)| (k.clone(), ms[0].database_name.clone()))
         .collect();
-    let resolved_targets = disambiguate_standby_targets(wildcard, custom_target, &target_inputs);
+    let resolved_targets =
+        disambiguate_standby_targets(target_conn.engine, wildcard, custom_target, &target_inputs);
 
     let mut source_dbs = Vec::with_capacity(grouped_vec.len());
     let mut target_dbs = Vec::with_capacity(grouped_vec.len());
@@ -843,10 +876,15 @@ pub struct StandbyStateStore {
 impl StandbyStateStore {
     #[must_use]
     pub fn entry_key(task_id: &str, source_key: &str) -> String {
+        Self::entry_key_for_engine(DatabaseEngine::MsSql, task_id, source_key)
+    }
+
+    #[must_use]
+    pub fn entry_key_for_engine(engine: DatabaseEngine, task_id: &str, source_key: &str) -> String {
         format!(
             "{}::{}",
             task_id.trim().to_ascii_lowercase(),
-            source_key.trim().to_ascii_lowercase()
+            db2worm_core::source_id_key(engine, source_key)
         )
     }
 
@@ -916,8 +954,50 @@ impl StandbyStateStore {
         self.entries.get(&Self::entry_key(task_id, source_key))
     }
 
+    #[must_use]
+    pub fn get_for_engine(
+        &self,
+        engine: DatabaseEngine,
+        task_id: &str,
+        source_key: &str,
+    ) -> Option<&StandbyDbState> {
+        let key = Self::entry_key_for_engine(engine, task_id, source_key);
+        if let Some(found) = self.entries.get(&key) {
+            return Some(found);
+        }
+        // Preserve pre-upgrade lowercased PostgreSQL entries only when their stored `source_key`
+        // matches case-sensitively, so `Shop` and `shop` can never collide (#65).
+        if engine == DatabaseEngine::PostgreSql {
+            let legacy_key = Self::entry_key(task_id, source_key);
+            if legacy_key != key
+                && let Some(entry) = self.entries.get(&legacy_key)
+                && entry.engine == DatabaseEngine::PostgreSql
+                && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &entry.source_key)
+                    == db2worm_core::source_id_key(DatabaseEngine::PostgreSql, source_key)
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
     pub fn upsert(&mut self, state: StandbyDbState) {
-        let key = Self::entry_key(&state.task_id, &state.source_key);
+        let key = Self::entry_key_for_engine(state.engine, &state.task_id, &state.source_key);
+        if state.engine == DatabaseEngine::PostgreSql {
+            let legacy_key = Self::entry_key(&state.task_id, &state.source_key);
+            if legacy_key != key
+                && self.entries.get(&legacy_key).is_some_and(|e| {
+                    e.engine == DatabaseEngine::PostgreSql
+                        && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &e.source_key)
+                            == db2worm_core::source_id_key(
+                                DatabaseEngine::PostgreSql,
+                                &state.source_key,
+                            )
+                })
+            {
+                self.entries.remove(&legacy_key);
+            }
+        }
         self.entries.insert(key, state);
     }
 
@@ -1572,7 +1652,12 @@ pub async fn execute_standby_task_with_executor_opt(
         .into_iter()
         .filter(|t| {
             t.engine == target_conn.engine
-                && (wildcard || t.database_name.eq_ignore_ascii_case(src_trimmed))
+                && (wildcard
+                    || db2worm_core::db_names_match(
+                        target_conn.engine,
+                        &t.database_name,
+                        src_trimmed,
+                    ))
         })
         .collect();
 
@@ -1600,10 +1685,14 @@ pub async fn execute_standby_task_with_executor_opt(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| t.database_name.clone());
-            (sk, t.database_name.clone())
+            (
+                db2worm_core::source_id_key(target_conn.engine, &sk),
+                t.database_name.clone(),
+            )
         })
         .collect();
-    let resolved_targets = disambiguate_standby_targets(wildcard, custom_target, &target_inputs);
+    let resolved_targets =
+        disambiguate_standby_targets(target_conn.engine, wildcard, custom_target, &target_inputs);
     let mut state_store = match StandbyStateStore::load_checked(data_dir) {
         Ok(store) => store,
         Err(err) => {
@@ -1625,7 +1714,9 @@ pub async fn execute_standby_task_with_executor_opt(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| source_db.clone());
 
-        let mut prev_state = state_store.get(&task.id, &source_key).cloned();
+        let mut prev_state = state_store
+            .get_for_engine(target_conn.engine, &task.id, &source_key)
+            .cloned();
         // Also match failover fences keyed by `target_db` (created when promote ran without prior state, #70).
         if prev_state
             .as_ref()
@@ -1634,7 +1725,7 @@ pub async fn execute_standby_task_with_executor_opt(
                 .entries_for_task(&task.id)
                 .into_iter()
                 .filter(|e| {
-                    e.target_database.eq_ignore_ascii_case(&target_db)
+                    db2worm_core::db_names_match(target_conn.engine, &e.target_database, &target_db)
                         && e.promoted_at_utc.is_some()
                 })
                 .filter_map(|e| e.promoted_at_utc)
@@ -3180,7 +3271,9 @@ pub async fn execute_one_time_disaster_restore_with_executor(
     let matching_timelines: Vec<_> = timelines
         .into_iter()
         .filter(|t| {
-            if t.engine != target_conn.engine || !t.database_name.eq_ignore_ascii_case(source_db) {
+            if t.engine != target_conn.engine
+                || !db2worm_core::db_names_match(target_conn.engine, &t.database_name, source_db)
+            {
                 return false;
             }
             match req.source_id.as_deref().map(str::trim) {
@@ -3189,11 +3282,10 @@ pub async fn execute_one_time_disaster_restore_with_executor(
                     .as_deref()
                     .map(str::trim)
                     .is_none_or(str::is_empty),
-                Some(sid) => t
-                    .source_id
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|tsid| tsid.eq_ignore_ascii_case(sid)),
+                Some(sid) => t.source_id.as_deref().map(str::trim).is_some_and(|tsid| {
+                    db2worm_core::source_id_key(target_conn.engine, tsid)
+                        == db2worm_core::source_id_key(target_conn.engine, sid)
+                }),
                 None => true,
             }
         })
@@ -5545,6 +5637,7 @@ mod tests {
         assert!(empty_suf.len() <= 128 && !empty_suf.is_empty());
 
         let disamb = disambiguate_standby_targets(
+            DatabaseEngine::MsSql,
             true,
             None,
             &[
@@ -5558,11 +5651,163 @@ mod tests {
             disamb[1].to_ascii_lowercase()
         );
         let prefixed = disambiguate_standby_targets(
+            DatabaseEngine::MsSql,
             true,
             Some("mirror"),
             &[("srv1:erp".to_string(), "erp".to_string())],
         );
         assert_eq!(prefixed, vec!["mirror_erp".to_string()]);
+
+        // Block 4 (#65): PG preserves distinct casing without hashing, normalizes prefix case
+        // identically across preview/sync, and clamps >63-byte PG / >128-char MS SQL names while
+        // keeping the `_{hash:06x}` suffix intact.
+        let pg_distinct = disambiguate_standby_targets(
+            DatabaseEngine::PostgreSql,
+            true,
+            None,
+            &[
+                ("postgres:srv1:5432:-:Shop".to_string(), "Shop".to_string()),
+                ("postgres:srv1:5432:-:shop".to_string(), "shop".to_string()),
+            ],
+        );
+        assert_eq!(pg_distinct, vec!["Shop".to_string(), "shop".to_string()]);
+
+        let pg_upper_src = disambiguate_standby_targets(
+            DatabaseEngine::PostgreSql,
+            true,
+            None,
+            &[
+                ("postgres:SRV1:5432:-:Shop".to_string(), "Shop".to_string()),
+                ("postgres:SRV2:5432:-:Shop".to_string(), "Shop".to_string()),
+            ],
+        );
+        let pg_lower_src = disambiguate_standby_targets(
+            DatabaseEngine::PostgreSql,
+            true,
+            None,
+            &[
+                ("postgres:srv1:5432:-:Shop".to_string(), "Shop".to_string()),
+                ("postgres:srv2:5432:-:Shop".to_string(), "Shop".to_string()),
+            ],
+        );
+        assert_eq!(pg_upper_src, pg_lower_src);
+
+        let long_pg_utf8 = format!("ä{}", "b".repeat(70));
+        let clamped_pg = disambiguate_standby_targets(
+            DatabaseEngine::PostgreSql,
+            true,
+            None,
+            &[
+                (
+                    format!("postgres:s1:5432:-:{long_pg_utf8}"),
+                    long_pg_utf8.clone(),
+                ),
+                (format!("postgres:s2:5432:-:{long_pg_utf8}"), long_pg_utf8),
+            ],
+        );
+        assert!(clamped_pg[0].len() <= 63 && clamped_pg[1].len() <= 63);
+        assert_ne!(clamped_pg[0], clamped_pg[1]);
+        assert!(
+            clamped_pg[0]
+                .rsplit_once('_')
+                .is_some_and(|(_, h)| h.len() == 6)
+        );
+
+        let long_ms = "m".repeat(140);
+        let clamped_ms = disambiguate_standby_targets(
+            DatabaseEngine::MsSql,
+            true,
+            None,
+            &[
+                (format!("mssql:s1:1433:-:{long_ms}"), long_ms.clone()),
+                (format!("mssql:s2:1433:-:{long_ms}"), long_ms),
+            ],
+        );
+        assert!(clamped_ms[0].chars().count() <= 128 && clamped_ms[1].chars().count() <= 128);
+        assert_ne!(clamped_ms[0], clamped_ms[1]);
+        assert!(
+            clamped_ms[0]
+                .rsplit_once('_')
+                .is_some_and(|(_, h)| h.len() == 6)
+        );
+
+        let mut pg_case_store = StandbyStateStore::default();
+        pg_case_store.upsert(StandbyDbState::empty(
+            "t-pg",
+            "postgres:srv1:5432:-:Shop",
+            "Shop",
+            "Shop",
+            DatabaseEngine::PostgreSql,
+        ));
+        pg_case_store.upsert(StandbyDbState::empty(
+            "t-pg",
+            "postgres:srv1:5432:-:shop",
+            "shop",
+            "shop",
+            DatabaseEngine::PostgreSql,
+        ));
+        assert_eq!(pg_case_store.entries_for_task("t-pg").len(), 2);
+        assert_eq!(
+            pg_case_store
+                .get_for_engine(
+                    DatabaseEngine::PostgreSql,
+                    "t-pg",
+                    "postgres:SRV1:5432:-:Shop"
+                )
+                .map(|s| s.source_database.as_str()),
+            Some("Shop")
+        );
+        assert_eq!(
+            pg_case_store
+                .get_for_engine(
+                    DatabaseEngine::PostgreSql,
+                    "t-pg",
+                    "postgres:srv1:5432:-:shop"
+                )
+                .map(|s| s.source_database.as_str()),
+            Some("shop")
+        );
+
+        // Pre-upgrade lowercased PG key matches ONLY its exact-case source_key and migrates on upsert.
+        let mut legacy_pg_store = StandbyStateStore::default();
+        let legacy_key = StandbyStateStore::entry_key("t-mig", "postgres:srv1:5432:-:Shop");
+        legacy_pg_store.entries.insert(
+            legacy_key.clone(),
+            StandbyDbState::empty(
+                "t-mig",
+                "postgres:srv1:5432:-:Shop",
+                "Shop",
+                "Shop",
+                DatabaseEngine::PostgreSql,
+            ),
+        );
+        assert!(
+            legacy_pg_store
+                .get_for_engine(
+                    DatabaseEngine::PostgreSql,
+                    "t-mig",
+                    "postgres:srv1:5432:-:shop"
+                )
+                .is_none()
+        );
+        assert!(
+            legacy_pg_store
+                .get_for_engine(
+                    DatabaseEngine::PostgreSql,
+                    "t-mig",
+                    "postgres:srv1:5432:-:Shop"
+                )
+                .is_some()
+        );
+        legacy_pg_store.upsert(StandbyDbState::empty(
+            "t-mig",
+            "postgres:srv1:5432:-:Shop",
+            "Shop",
+            "Shop",
+            DatabaseEngine::PostgreSql,
+        ));
+        assert!(!legacy_pg_store.entries.contains_key(&legacy_key));
+        assert_eq!(legacy_pg_store.entries_for_task("t-mig").len(), 1);
 
         // Corrupt standby_state.json fails closed via load_checked; display loader returns empty (#14)
         let bad_dir = tempdir().unwrap();

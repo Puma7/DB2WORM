@@ -4906,10 +4906,32 @@ mod tests {
             root_plan["cli_command"]
                 .as_str()
                 .unwrap_or("")
-                .contains("--subdir ''"),
-            "expected explicit empty --subdir '' in CLI command: {}",
+                .contains("--subdir ''")
+                && root_plan["cli_command"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("--engine mssql"),
+            "expected explicit empty --subdir '' and --engine mssql in CLI command: {}",
             root_plan["cli_command"]
         );
+
+        let bad_eng_plan: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "RootDb",
+                "engine": "oracle",
+                "source_worm_subdir": "",
+                "target_database": "RootDb_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_eng_plan["ok"], false);
 
         let root_exec: serde_json::Value = client
             .post(format!("{base}/api/wizard/disaster/execute"))

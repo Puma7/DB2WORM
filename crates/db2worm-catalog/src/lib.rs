@@ -1981,6 +1981,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn catalog_queries_merge_mssql_case_variants_and_isolate_postgres_case() {
+        let dir = tempdir().unwrap();
+        let store = CatalogStore::open(&dir.path().join("case.db")).unwrap();
+        let now = Utc::now();
+        let mk =
+            |db: &str, engine: DatabaseEngine, kind: BackupKind, mins_ago: i64| BackupManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                backup_id: BackupId::new(),
+                engine,
+                database_name: db.to_string(),
+                backup_kind: kind,
+                is_copy_only: false,
+                created_at_utc: now - Duration::minutes(mins_ago),
+                created_at_epoch: (now - Duration::minutes(mins_ago)).timestamp(),
+                archive_file_name: format!("{db}_{mins_ago}.7z"),
+                archive_size_bytes: 128,
+                archive_sha256: "b".repeat(64),
+                original_file_name: format!("{db}.bak"),
+                original_size_bytes: 256,
+                encrypted: false,
+                header_encrypted: false,
+                compression_level: 0,
+                server_free_bytes: 100 * GIB,
+                worm_level_at_upload: WormProtectionLevel::Configured,
+                mssql_lsn: (engine == DatabaseEngine::MsSql).then(|| {
+                    db2worm_core::MsSqlLsnMetadata {
+                        backup_set_guid: format!("g-{db}-{mins_ago}"),
+                        first_lsn: "100".to_string(),
+                        last_lsn: "200".to_string(),
+                        checkpoint_lsn: "150".to_string(),
+                        database_backup_lsn: "0".to_string(),
+                        ..Default::default()
+                    }
+                }),
+                tool_version: "1.0.0-rc.9".to_string(),
+                source_id: None,
+                pg_globals_status: None,
+            };
+
+        let ms_upper = mk("Sales", DatabaseEngine::MsSql, BackupKind::Full, 60);
+        let ms_lower = mk("sales", DatabaseEngine::MsSql, BackupKind::Log, 30);
+        let ms_pending = mk("SaLeS", DatabaseEngine::MsSql, BackupKind::Diff, 15);
+        let pg_upper = mk("Shop", DatabaseEngine::PostgreSql, BackupKind::Full, 40);
+        let pg_lower = mk("shop", DatabaseEngine::PostgreSql, BackupKind::Full, 20);
+        let pg_same_name = mk("sales", DatabaseEngine::PostgreSql, BackupKind::Full, 10);
+
+        store
+            .record_backup("Synology-1", "a.7z", &ms_upper)
+            .unwrap();
+        store
+            .record_backup("synology-1", "b.7z", &ms_lower)
+            .unwrap();
+        store
+            .record_backup("SYNOLOGY-1", "c.7z", &ms_pending)
+            .unwrap();
+        store
+            .mark_backup_lifecycle(ms_pending.backup_id, "synology-1", "pending_delete")
+            .unwrap();
+        assert_eq!(
+            store
+                .update_worm_level(
+                    ms_upper.backup_id,
+                    "sYnOlOgY-1",
+                    WormProtectionLevel::Verified
+                )
+                .unwrap(),
+            1
+        );
+        store
+            .record_backup("synology-1", "d.7z", &pg_upper)
+            .unwrap();
+        store
+            .record_backup("synology-1", "e.7z", &pg_lower)
+            .unwrap();
+        store
+            .record_backup("synology-1", "f.7z", &pg_same_name)
+            .unwrap();
+
+        // MS SQL mixed-case active & pending rows merge across case-insensitive target_id,
+        // without pulling in PostgreSQL `sales` when queried as `Sales`.
+        let ret_ms = store
+            .list_backups_for_retention("Sales", "synology-1")
+            .unwrap();
+        assert_eq!(ret_ms.len(), 2);
+        assert!(
+            ret_ms
+                .iter()
+                .all(|r| r.manifest.engine == DatabaseEngine::MsSql)
+        );
+
+        let pend_ms = store.list_pending_deletes("sales", "Synology-1").unwrap();
+        assert_eq!(pend_ms.len(), 1);
+        assert_eq!(pend_ms[0].manifest.backup_id, ms_pending.backup_id);
+
+        assert_eq!(
+            store.list_all_active_for_database("SALES").unwrap().len(),
+            2
+        );
+        assert_eq!(store.list_backups(Some("Shop"), 10).unwrap().len(), 1);
+        assert_eq!(store.list_backups(Some("shop"), 10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_backups_for_retention("Shop", "synology-1")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_backups_for_retention("shop", "synology-1")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     trait TempHelper {
         fn path_join_sample(&self, name: &str) -> std::path::PathBuf;
     }

@@ -443,9 +443,11 @@
   }
   function applyCustomStopAt() {
     const db = document.getElementById('db')?.value || '';
+    const engine = document.getElementById('engine_input')?.value || '';
     const custom = (document.getElementById('stop_at_custom')?.value || '').trim();
     const url = new URL(window.location.origin + '/restore');
     url.searchParams.set('db', db);
+    if (engine) url.searchParams.set('engine', engine);
     if (custom) url.searchParams.set('stop_at', custom);
     url.searchParams.set('lang', '{{ lang }}');
     url.searchParams.set('theme', '{{ theme }}');
