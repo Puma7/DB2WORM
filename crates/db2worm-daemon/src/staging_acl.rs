@@ -5,9 +5,9 @@
 //! (which stores `secrets.enc.json` and `vault.key`) — write/modify permissions are scoped
 //! strictly to `<staging_root>` (e.g., `<data_dir>/staging` or an explicit `temp_staging_dir`).
 
-use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+#[cfg(unix)]
+use std::sync::OnceLock;
 
 /// Outcome of inspecting or provisioning staging directory permissions for a local DB service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,26 +590,9 @@ pub fn ensure_mssql_staging_acl_for_operation(
         }
     }
 
-    let canon_root =
-        resolve_canonical_path(staging_root).unwrap_or_else(|| staging_root.to_path_buf());
-    let cache_key = format!(
-        "{}|{}",
-        canon_root.display(),
-        instance_name.unwrap_or("").trim().to_ascii_lowercase()
-    );
-    static GRANTED_CACHE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let cache = GRANTED_CACHE.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(guard) = cache.lock()
-        && guard.contains(&cache_key)
-    {
-        return StagingAclStatus::Ok {
-            detail: format!(
-                "Staging ACL already verified for '{}'",
-                staging_root.display()
-            ),
-        };
-    }
-
+    // Always re-verify live OS permissions (never skip via an in-process cache): vault operations
+    // such as `save_secret()` call `chmod 0700` on `data_dir`, which masks POSIX ACLs on Linux
+    // (`user:mssql:--x` -> `#effective:---`) and must be detected and repaired before the next backup.
     if let Err(err) = std::fs::create_dir_all(staging_root) {
         return StagingAclStatus::NeedsManualFix {
             account: detect_local_mssql_service_account(instance_name)
@@ -672,9 +655,6 @@ pub fn ensure_mssql_staging_acl_for_operation(
         }
     }
 
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(cache_key);
-    }
     root_status
 }
 
