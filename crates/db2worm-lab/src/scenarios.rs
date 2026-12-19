@@ -37,6 +37,7 @@ pub enum ScenarioId {
     DisasterRecovery,
     RemoteAuthLogin,
     MultiServerEnterprise,
+    WindowsProdSafeOnboarding,
 }
 
 impl ScenarioId {
@@ -48,6 +49,7 @@ impl ScenarioId {
         Self::DisasterRecovery,
         Self::RemoteAuthLogin,
         Self::MultiServerEnterprise,
+        Self::WindowsProdSafeOnboarding,
     ];
 
     #[must_use]
@@ -60,6 +62,7 @@ impl ScenarioId {
             Self::DisasterRecovery => "disaster-recovery",
             Self::RemoteAuthLogin => "remote-auth-login",
             Self::MultiServerEnterprise => "multi-server-enterprise",
+            Self::WindowsProdSafeOnboarding => "windows-prod-safe-onboarding",
         }
     }
 
@@ -72,8 +75,11 @@ impl ScenarioId {
             "disaster-recovery" | "disaster" => Ok(Self::DisasterRecovery),
             "remote-auth-login" | "auth" => Ok(Self::RemoteAuthLogin),
             "multi-server-enterprise" | "enterprise" => Ok(Self::MultiServerEnterprise),
+            "windows-prod-safe-onboarding" | "windows-prod" | "win-prod" => {
+                Ok(Self::WindowsProdSafeOnboarding)
+            }
             other => Err(format!(
-                "Unknown scenario '{other}'. Valid values: fresh-install, healthy-backup, broken-chain-alert, hotspare-standby, disaster-recovery, remote-auth-login, multi-server-enterprise"
+                "Unknown scenario '{other}'. Valid values: fresh-install, healthy-backup, broken-chain-alert, hotspare-standby, disaster-recovery, remote-auth-login, multi-server-enterprise, windows-prod-safe-onboarding"
             )),
         }
     }
@@ -136,6 +142,14 @@ impl ScenarioId {
                 summary_en: "Combined Backup + Hotspare role with 4 DBMS connections, 3 named Jobs & mixed MS SQL/PG chains.",
                 summary_de: "Kombinierte Rolle mit 4 DBMS-Verbindungen, 3 benannten Jobs & gemischten MS SQL/PG-Ketten.",
                 recommended_path: "/backup-jobs",
+            },
+            Self::WindowsProdSafeOnboarding => ScenarioMeta {
+                id: self,
+                title_en: "Windows Prod Server (Safe WORM Test)",
+                title_de: "Windows-Produktivserver (Sicherer WORM-Test)",
+                summary_en: "Live Windows SQL Server 2022 in TEST mode (COPY_ONLY FULL only -> read-only WORM, zero log-chain impact).",
+                summary_de: "Produktiver Windows SQL Server 2022 im TEST-Modus (nur COPY_ONLY FULL -> schreibgeschützter WORM, null Auswirkung auf Log-Ketten).",
+                recommended_path: "/setup?wizard=backup",
             },
         }
     }
@@ -673,6 +687,87 @@ impl LabSandbox {
                 seed_restore_test(&catalog, "eazybusiness", now - Duration::hours(1), true, 12)?;
                 seed_restore_test(&catalog, "CentauroCRM", now - Duration::hours(3), true, 8)?;
             }
+            ScenarioId::WindowsProdSafeOnboarding => {
+                cfg.server.server_name = "WIN-SQL-PROD01".to_string();
+                cfg.server.role = ServerRole::Backup;
+                cfg.mode = OperatingMode::Test;
+                cfg.encrypt_archives = true;
+                cfg.recovery_key_confirmed = true;
+                cfg.storage.vendor_profile = NasVendorProfile::SynologyWriteOnce;
+                seed_demo_vault(&data_dir)?;
+                save_secret(
+                    &data_dir,
+                    "DB2WORM_SMB_PASSWORD",
+                    "LabDemoSmbPass!2026-NotProd",
+                )
+                .map_err(|e| format!("seed vault smb: {e}"))?;
+                save_observed_worm_level(
+                    &data_dir,
+                    &cfg.storage.target_id,
+                    WormProtectionLevel::Configured,
+                );
+                cfg.connections.push(make_mssql_conn(
+                    "mssql-win-prod",
+                    "SQL Server 2022 — Windows Prod (Port 1433)",
+                    "127.0.0.1",
+                    Some(1433),
+                    None,
+                ));
+                cfg.jobs.push(BackupJobConfig {
+                    id: "job-win-prod-safe".to_string(),
+                    name: "Windows Prod Safe Onboarding (COPY_ONLY FULL -> WORM)".to_string(),
+                    enabled: true,
+                    connection_id: "mssql-win-prod".to_string(),
+                    selection_mode: DatabaseSelectionMode::Selected,
+                    selected_databases: vec!["ERP_Prod".to_string(), "CRM_Prod".to_string()],
+                    destination_label: "Synology WriteOnce (Lab)".to_string(),
+                    schedule: JobScheduleConfig {
+                        diff_enabled: false,
+                        log_enabled: false,
+                        ..Default::default()
+                    },
+                    compression: CompressionOptions {
+                        format: ArchiveFormat::SevenZip,
+                        level: 3,
+                        encrypt: true,
+                        ..Default::default()
+                    },
+                    options: JobOptionsConfig {
+                        copy_only: true,
+                        checksum: true,
+                        verify_after_backup: true,
+                        subfolder_per_database: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                for (db, age_hours) in [("ERP_Prod", 4i64), ("CRM_Prod", 2i64)] {
+                    let source_id = format!("mssql:127.0.0.1:1433:-:{db}");
+                    let m = seed_mssql_copy_only_full(
+                        &worm_dir,
+                        &cfg.storage.subdir,
+                        Some(&catalog),
+                        db,
+                        &source_id,
+                        now - Duration::hours(age_hours),
+                    )?;
+                    let _ = catalog.record_audit_event(&AuditEvent::success(
+                        OperationId::new(),
+                        "backup.copy_only_worm",
+                        format!(
+                            "Safe TEST-mode COPY_ONLY FULL stored read-only on WORM for {db} ({} — production log chain untouched)",
+                            m.archive_file_name
+                        ),
+                    ));
+                    seed_restore_test(
+                        &catalog,
+                        db,
+                        now - Duration::hours(age_hours - 1),
+                        true,
+                        11,
+                    )?;
+                }
+            }
         }
 
         cfg.save(&cfg_path)
@@ -699,6 +794,15 @@ impl LabSandbox {
                     false,
                 ),
             ],
+            ScenarioId::WindowsProdSafeOnboarding => vec![make_detected(
+                DetectedEngineKind::MsSql,
+                Some(1433),
+                None,
+                Some("MSSQLSERVER".to_string()),
+                Some("SQL Server 2022 (16.0.4125.3)".to_string()),
+                "sql_browser+windows_service+pid_verified",
+                true,
+            )],
             ScenarioId::DisasterRecovery => vec![
                 make_detected(
                     DetectedEngineKind::MsSql,
@@ -1482,6 +1586,54 @@ fn seed_mssql_chain(
     Ok(())
 }
 
+fn seed_mssql_copy_only_full(
+    worm_dir: &Path,
+    subdir: &str,
+    catalog: Option<&CatalogStore>,
+    db_name: &str,
+    source_id: &str,
+    ts: DateTime<Utc>,
+) -> Result<BackupManifest, String> {
+    let full_guid = format!("55555555-5555-5555-5555-{:012}", db_guid_suffix(db_name, 7));
+    let fork_id = format!("BBBBBBBB-BBBB-BBBB-BBBB-{:012}", db_guid_suffix(db_name, 8));
+    let manifest = write_mssql_artifact_opts(
+        worm_dir,
+        subdir,
+        db_name,
+        source_id,
+        BackupKind::Full,
+        ts,
+        MsSqlLsnMetadata {
+            first_lsn: "30000000001000001".to_string(),
+            last_lsn: "30000000001500001".to_string(),
+            checkpoint_lsn: "30000000001000001".to_string(),
+            database_backup_lsn: "30000000001000001".to_string(),
+            backup_set_guid: full_guid,
+            differential_base_guid: None,
+            recovery_fork_id: fork_id,
+            is_damaged: false,
+            backup_start_utc: Some(ts - Duration::seconds(16)),
+            backup_finish_utc: Some(ts),
+            server_utc_offset_minutes: Some(60),
+            logical_files: default_mssql_logical_files(db_name),
+            has_backup_checksums: Some(true),
+        },
+        true,
+        WormProtectionLevel::Configured,
+        true,
+    )?;
+    if let Some(cat) = catalog {
+        let rel = format!(
+            "{subdir}/{}/FULL/{}",
+            sanitize_identifier(db_name),
+            manifest.archive_file_name
+        );
+        cat.record_backup("lab-worm-nas", &rel, &manifest)
+            .map_err(|e| format!("record copy-only backup: {e}"))?;
+    }
+    Ok(manifest)
+}
+
 fn write_mssql_artifact(
     worm_dir: &Path,
     subdir: &str,
@@ -1490,6 +1642,33 @@ fn write_mssql_artifact(
     kind: BackupKind,
     ts: DateTime<Utc>,
     lsn: MsSqlLsnMetadata,
+) -> Result<BackupManifest, String> {
+    write_mssql_artifact_opts(
+        worm_dir,
+        subdir,
+        db_name,
+        source_id,
+        kind,
+        ts,
+        lsn,
+        false,
+        WormProtectionLevel::Verified,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_mssql_artifact_opts(
+    worm_dir: &Path,
+    subdir: &str,
+    db_name: &str,
+    source_id: &str,
+    kind: BackupKind,
+    ts: DateTime<Utc>,
+    lsn: MsSqlLsnMetadata,
+    is_copy_only: bool,
+    worm_level: WormProtectionLevel,
+    make_readonly: bool,
 ) -> Result<BackupManifest, String> {
     let backup_id = BackupId::new();
     let base = BackupManifest::build_base_name(db_name, kind, ts, backup_id);
@@ -1501,7 +1680,7 @@ fn write_mssql_artifact(
     fs::create_dir_all(&tier_dir).map_err(|e| format!("create tier dir: {e}"))?;
     let archive_path = tier_dir.join(&archive_name);
     let payload = format!(
-        "DB2WORM-LAB-SIMULATED-ARCHIVE|db={db_name}|kind={}|lsn={}-{}|ts={}\n",
+        "DB2WORM-LAB-SIMULATED-ARCHIVE|db={db_name}|kind={}|copy_only={is_copy_only}|lsn={}-{}|ts={}\n",
         kind.as_str(),
         lsn.first_lsn,
         lsn.last_lsn,
@@ -1521,7 +1700,7 @@ fn write_mssql_artifact(
         engine: DatabaseEngine::MsSql,
         database_name: db_name.to_string(),
         backup_kind: kind,
-        is_copy_only: false,
+        is_copy_only,
         created_at_utc: ts,
         created_at_epoch: ts.timestamp(),
         archive_file_name: archive_name.clone(),
@@ -1540,7 +1719,7 @@ fn write_mssql_artifact(
         header_encrypted: true,
         compression_level: 3,
         server_free_bytes: 280 * GIB,
-        worm_level_at_upload: WormProtectionLevel::Verified,
+        worm_level_at_upload: worm_level,
         mssql_lsn: Some(lsn),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         source_id: Some(source_id.to_string()),
@@ -1550,6 +1729,15 @@ fn write_mssql_artifact(
     let json =
         serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
     fs::write(&manifest_path, json).map_err(|e| format!("write manifest: {e}"))?;
+    if make_readonly {
+        for p in [&archive_path, &manifest_path] {
+            if let Ok(meta) = fs::metadata(p) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(true);
+                let _ = fs::set_permissions(p, perms);
+            }
+        }
+    }
     Ok(manifest)
 }
 

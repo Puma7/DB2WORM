@@ -191,6 +191,14 @@ mod tests {
             ScenarioId::parse("enterprise").unwrap(),
             ScenarioId::MultiServerEnterprise
         );
+        assert_eq!(
+            ScenarioId::parse("win-prod").unwrap(),
+            ScenarioId::WindowsProdSafeOnboarding
+        );
+        assert_eq!(
+            ScenarioId::parse("windows-prod").unwrap(),
+            ScenarioId::WindowsProdSafeOnboarding
+        );
         assert!(ScenarioId::parse("does-not-exist").is_err());
 
         let defaults = LabOptions::default();
@@ -689,5 +697,345 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let _ = tx.send(true);
         h.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lab_windows_prod_safe_onboarding_wizards_and_security_barriers() {
+        use db2worm_daemon::{OperatingMode, ScheduledAction, validate_action_for_mode};
+
+        let lab = start_lab_servers(LabOptions {
+            scenario: ScenarioId::WindowsProdSafeOnboarding,
+            ui_port: 0,
+            lab_port: 0,
+            locale: Locale::De,
+            theme: Theme::Light,
+        })
+        .await
+        .unwrap();
+        let ui = format!("http://{}", lab.ui_addr);
+        let ctl = format!("http://{}", lab.lab_addr);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1) Verify security headers & rendered EN/DE wizard playbooks (no "sa / postgres" placeholder).
+        for path in [
+            "/",
+            "/setup",
+            "/backup-jobs",
+            "/restore",
+            "/history",
+            "/settings",
+        ] {
+            let resp = client.get(format!("{ui}{path}")).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "GET {path} failed");
+            let h = resp.headers();
+            assert_eq!(h.get("x-frame-options").unwrap(), "DENY");
+            assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
+            assert_eq!(h.get("cache-control").unwrap(), "no-store");
+            assert!(h.get("content-security-policy").is_some());
+        }
+
+        let setup_de = client
+            .get(format!("{ui}/setup?lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let setup_en = client
+            .get(format!("{ui}/setup?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for (label, html) in [("de", &setup_de), ("en", &setup_en)] {
+            for needle in [
+                "SQL Server Management Studio",
+                "db_backupoperator",
+                "pg_read_all_data",
+                "dbcreator",
+                "ALTER ANY CONNECTION",
+                "VIEW SERVER PERFORMANCE STATE",
+                "CREATEDB",
+                "sqlcmd",
+                "psql",
+                "WriteOnce",
+                "db2worm_restore",
+                "selectGuideOs",
+            ] {
+                assert!(
+                    html.contains(needle),
+                    "setup ({label}) missing playbook term '{needle}'"
+                );
+            }
+            assert!(
+                !html.contains("placeholder=\"sa / postgres\""),
+                "setup ({label}) must not suggest sa / postgres placeholder"
+            );
+        }
+
+        // 2) Non-intrusive production safety: TEST mode blocks DIFF/LOG and archives are COPY_ONLY + read-only.
+        assert!(
+            validate_action_for_mode(OperatingMode::Test, ScheduledAction::FullCopyOnly).is_ok()
+        );
+        assert!(validate_action_for_mode(OperatingMode::Test, ScheduledAction::Diff).is_err());
+        assert!(validate_action_for_mode(OperatingMode::Test, ScheduledAction::Log).is_err());
+        let (csrf, worm_dir) = {
+            let sb = lab.controller.active_sandbox();
+            let rows = sb
+                .app_state
+                .catalog
+                .lock()
+                .unwrap()
+                .list_backups(None, 20)
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| r.manifest.is_copy_only));
+            (sb.app_state.csrf_token.clone(), sb.worm_dir.clone())
+        };
+        let mut found_readonly_archive = 0usize;
+        for db in ["ERP_Prod", "CRM_Prod"] {
+            let full_dir = worm_dir.join("DB2WORM").join(db).join("FULL");
+            for entry in std::fs::read_dir(&full_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|s| s.to_str()) == Some("7z") {
+                    assert!(
+                        std::fs::metadata(&path).unwrap().permissions().readonly(),
+                        "seeded WORM archive must be read-only: {}",
+                        path.display()
+                    );
+                    found_readonly_archive += 1;
+                }
+            }
+        }
+        assert_eq!(found_readonly_archive, 2);
+
+        // 3) CSRF, Origin & Cutover safeguards block unauthorized or accidental production switch.
+        let no_csrf = client
+            .post(format!("{ui}/api/wizard/backup/apply"))
+            .json(&serde_json::json!({
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "mode": "production"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let cross_site = client
+            .post(format!("{ui}/api/wizard/backup/apply"))
+            .header("x-db2worm-csrf", &csrf)
+            .header("sec-fetch-site", "cross-site")
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "mode": "production"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let bad_origin = client
+            .post(format!("{ui}/api/wizard/backup/apply"))
+            .header("x-db2worm-csrf", &csrf)
+            .header("origin", "https://evil.example")
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "mode": "production"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let direct_prod_resp = client
+            .post(format!("{ui}/api/wizard/backup/apply"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "server_name": "WIN-SQL-PROD01",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1433",
+                "username": "db2worm_backup",
+                "password_env": "DB2WORM_DB_PASSWORD",
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM",
+                "encrypt_archives": true,
+                "recovery_key_confirmed": true,
+                "mode": "production",
+                "confirm_no_competing_backup_tool": false,
+                "start_first_backup": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        let direct_prod_json: serde_json::Value = direct_prod_resp.json().await.unwrap();
+        assert_eq!(
+            direct_prod_json["ok"], false,
+            "existing TEST server must reject direct wizard switch to PRODUCTION: {direct_prod_json}"
+        );
+        assert!(
+            direct_prod_json["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Cutover safeguard"),
+            "expected Cutover safeguard message, got: {direct_prod_json}"
+        );
+
+        // 4) Vault isolation (reject DB2WORM_ADMIN_TOKEN) & zero secret leakage across all routes.
+        let admin_tok_write = client
+            .post(format!("{ui}/api/secrets/save"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "key": "DB2WORM_ADMIN_TOKEN",
+                "value": "AttackerOverrideToken123456!"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let admin_tok_status = admin_tok_write.status();
+        let admin_tok_body = admin_tok_write.text().await.unwrap();
+        assert!(
+            !admin_tok_status.is_success() || admin_tok_body.contains("\"ok\":false"),
+            "Web UI Vault API must reject DB2WORM_ADMIN_TOKEN: {admin_tok_status} {admin_tok_body}"
+        );
+
+        let canary = "SuperSecretLabValue!999";
+        let save_canary: serde_json::Value = client
+            .post(format!("{ui}/api/secrets/save"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "key": "DB2WORM_LAB_CANARY",
+                "value": canary
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(save_canary["ok"], true);
+        for url in [
+            format!("{ui}/"),
+            format!("{ui}/setup"),
+            format!("{ui}/backup-jobs"),
+            format!("{ui}/restore"),
+            format!("{ui}/history"),
+            format!("{ui}/settings"),
+            format!("{ctl}/api/lab/state"),
+            format!("{ctl}/api/lab/status-cli?lang=en"),
+        ] {
+            let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+            assert!(!body.contains(canary), "secret leaked in {url}");
+        }
+
+        // 5) Zero-catalog WORM reconstruct & safe Disaster Recovery defaults (no accidental overwrite).
+        let recon: serde_json::Value = client
+            .post(format!("{ui}/api/wizard/reconstruct"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf, "subdir": "DB2WORM" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recon["ok"], true, "reconstruct failed: {recon}");
+        let recon_str = recon.to_string();
+        assert!(recon_str.contains("ERP_Prod") && recon_str.contains("CRM_Prod"));
+
+        let plan: serde_json::Value = client
+            .post(format!("{ui}/api/wizard/disaster/plan"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "ERP_Prod",
+                "engine": "mssql",
+                "source_worm_subdir": "DB2WORM",
+                "target_database": "ERP_Prod_Recovered",
+                "allow_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan["ok"], true, "DR plan failed: {plan}");
+        assert!(
+            !plan["restore_script"]
+                .as_str()
+                .unwrap_or("")
+                .contains("WITH REPLACE"),
+            "safe default DR restore script must not contain WITH REPLACE"
+        );
+
+        let unsafe_exec: serde_json::Value = client
+            .post(format!("{ui}/api/wizard/disaster/execute"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": "mssql-win-prod",
+                "source_database": "ERP_Prod",
+                "source_worm_subdir": "DB2WORM",
+                "target_database": "ERP_Prod",
+                "allow_overwrite": true,
+                "confirm_overwrite": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            unsafe_exec["ok"], false,
+            "overwrite without confirm_overwrite must fail closed"
+        );
+
+        // 6) Live alert sink delivers Webhook + Telegram + DMS with redacted token path.
+        let alert_res: serde_json::Value = client
+            .post(format!("{ctl}/api/lab/inject/alert"))
+            .json(&serde_json::json!({
+                "severity": "WARNING",
+                "title": "WinProd Safe Onboarding Test Alert",
+                "body": "Verifying webhook + Telegram + DMS",
+                "ping_dms": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alert_res["ok"], true);
+        assert!(alert_res["delivered"].as_u64().unwrap_or(0) >= 2);
+        assert_eq!(alert_res["dms_pinged"], true);
+        let state_str = client
+            .get(format!("{ctl}/api/lab/state"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!state_str.contains("lab-demo-token"));
+
+        lab.shutdown().await;
     }
 }

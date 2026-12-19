@@ -5,6 +5,7 @@
      data-is-de="{% if is_de %}1{% else %}0{% endif %}"
      data-lang="{{ lang }}"
      data-theme="{{ theme }}"
+     data-detected-os="{{ detected_os }}"
      data-tg-env="{{ telegram_token_env }}"
      data-catalog="{{ catalog_dbs_json }}"></div>
 
@@ -209,8 +210,50 @@
       </div>
       <input type="hidden" id="w1_engine" value="mssql" />
 
-      <div class="sub-panel" id="w1-lp-mssql-box">
-        <div class="sql-guide-head" style="margin-top:0;">
+      <div class="guide-box" id="w1-lp-mssql-box">
+        <div class="guide-box-head">
+          <strong class="small">{% if is_de %}Schritt-für-Schritt: Backup-Nutzer anlegen (MS SQL Server 2019+){% else %}Step-by-Step: Create Backup User (MS SQL Server 2019+){% endif %}</strong>
+          <div class="guide-os-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected="true" class="guide-os-tab active" data-guide-group="w1" data-guide-os="windows" onclick="selectGuideOs('w1','windows')">Windows (SSMS)</button>
+            <button type="button" role="tab" aria-selected="false" class="guide-os-tab" data-guide-group="w1" data-guide-os="linux" onclick="selectGuideOs('w1','linux')">Linux (sqlcmd)</button>
+          </div>
+        </div>
+        <div class="guide-os-panel" data-guide-group="w1" data-guide-os="windows">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Öffne <strong>SQL Server Management Studio (SSMS)</strong> und verbinde dich als Administrator mit deiner Instanz.</li>
+            <li>Klicke oben auf <strong>Neue Abfrage (New Query)</strong> — oder navigiere im Objekt-Explorer zu <em>Sicherheit → Anmeldungen (Security → Logins)</em>.</li>
+            <li>Füge das SQL-Skript unten ein, ersetze <code>CHANGE_ME_STRONG_PASSWORD</code> durch ein starkes Passwort und <code>[YourDatabase]</code> durch jede zu sichernde Datenbank (für mehrere DBs den letzten Block wiederholen) und drücke <strong>Ausführen (F5)</strong>.</li>
+            <li>Prüfe im <strong>SQL Server Configuration Manager</strong> unter <em>SQL Server-Netzwerkkonfiguration</em>, dass <strong>TCP/IP aktiviert</strong> ist. Stelle sicher, dass der SQL-Server-Dienst in den lokalen Staging-Ordner schreiben darf (z. B. <code>C:\ProgramData\DB2WORM\data\staging</code> oder eigener <code>sql_server_staging_dir</code>).</li>
+            {% else %}
+            <li>Open <strong>SQL Server Management Studio (SSMS)</strong> and connect to your SQL Server instance as an administrator.</li>
+            <li>Click <strong>New Query</strong> (or browse <em>Security → Logins</em> in Object Explorer).</li>
+            <li>Paste the SQL below, replace <code>CHANGE_ME_STRONG_PASSWORD</code> with a strong password and <code>[YourDatabase]</code> with each database to protect (repeat the last block per DB), then press <strong>Execute (F5)</strong>.</li>
+            <li>In <strong>SQL Server Configuration Manager</strong> → <em>Network Configuration</em>, verify <strong>TCP/IP is Enabled</strong>. Ensure the SQL Server service account can write to the staging directory (e.g. <code>C:\ProgramData\DB2WORM\data\staging</code> or custom <code>sql_server_staging_dir</code>).</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div class="guide-os-panel hidden" data-guide-group="w1" data-guide-os="linux">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Verbinde dich per Terminal mit <code>sqlcmd -S 127.0.0.1 -U sa -C</code> (oder remote über SSMS).</li>
+            <li>Führe das SQL-Skript unten aus (ersetze <code>CHANGE_ME_STRONG_PASSWORD</code> und <code>[YourDatabase]</code> für jede Datenbank; beende mit <code>GO</code>).</li>
+            <li>Erstelle einen gemeinsamen Staging-Ordner (z. B. <code>/var/opt/mssql/staging</code>), in den der User <code>mssql</code> schreiben und <code>db2worm</code> lesen darf.</li>
+            {% else %}
+            <li>Connect via terminal with <code>sqlcmd -S 127.0.0.1 -U sa -C</code> (or remotely via SSMS).</li>
+            <li>Run the SQL below (replace <code>CHANGE_ME_STRONG_PASSWORD</code> and <code>[YourDatabase]</code> for each DB; finish with <code>GO</code>).</li>
+            <li>Create a shared staging folder (e.g. <code>/var/opt/mssql/staging</code>) writable by <code>mssql</code> and readable by <code>db2worm</code>.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div class="guide-warn">
+          {% if is_de %}
+          <strong>Warum genau diese Rechte?</strong> <code>db_backupoperator</code> erlaubt Backups, aber <strong>keinerlei SELECT/INSERT/UPDATE/DELETE auf Nutzertabellen</strong>. <code>CREATE DATABASE</code> in <code>master</code> verlangt SQL Server ausschließlich für <code>RESTORE VERIFYONLY/HEADERONLY/FILELISTONLY</code>. <code>SELECT</code> in <code>msdb</code> auf <code>dbo.backupset</code>/<code>dbo.backupmediafamily</code> erkennt fremde Backup-Tools. <strong>NIEMALS <code>sysadmin</code>, <code>db_owner</code> oder <code>sa</code> verwenden!</strong>
+          {% else %}
+          <strong>Why exactly these privileges?</strong> <code>db_backupoperator</code> permits backups with <strong>zero SELECT/INSERT/UPDATE/DELETE rights on user tables</strong>. <code>CREATE DATABASE</code> in <code>master</code> is required by SQL Server solely for <code>RESTORE VERIFYONLY/HEADERONLY/FILELISTONLY</code>. <code>SELECT</code> in <code>msdb</code> on <code>dbo.backupset</code>/<code>dbo.backupmediafamily</code> detects competing backup tools. <strong>NEVER grant <code>sysadmin</code>, <code>db_owner</code>, or use <code>sa</code>!</strong>
+          {% endif %}
+        </div>
+        <div class="sql-guide-head" style="margin-top:10px;">
           <strong class="small">Least-Privilege SQL — MS SQL Server 2019+</strong>
           <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w1-sql-mssql">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
         </div>
@@ -234,8 +277,48 @@ USE [YourDatabase];
 CREATE USER [db2worm_backup] FOR LOGIN [db2worm_backup];
 ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_backup];</pre>
       </div>
-      <div class="sub-panel hidden" id="w1-lp-pg-box">
-        <div class="sql-guide-head" style="margin-top:0;">
+      <div class="guide-box hidden" id="w1-lp-pg-box">
+        <div class="guide-box-head">
+          <strong class="small">{% if is_de %}Schritt-für-Schritt: Backup-Rolle anlegen (PostgreSQL 14+){% else %}Step-by-Step: Create Backup Role (PostgreSQL 14+){% endif %}</strong>
+          <div class="guide-os-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected="true" class="guide-os-tab active" data-guide-group="w1" data-guide-os="windows" onclick="selectGuideOs('w1','windows')">Windows (pgAdmin / psql)</button>
+            <button type="button" role="tab" aria-selected="false" class="guide-os-tab" data-guide-group="w1" data-guide-os="linux" onclick="selectGuideOs('w1','linux')">Linux (psql)</button>
+          </div>
+        </div>
+        <div class="guide-os-panel" data-guide-group="w1" data-guide-os="windows">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Öffne <strong>SQL Shell (psql)</strong> oder <strong>pgAdmin 4 → Query Tool</strong> und melde dich als <code>postgres</code> an.</li>
+            <li>Führe das SQL-Skript unten mit einem starken Passwort aus.</li>
+            <li>Stelle sicher, dass <code>pg_dump.exe</code> und <code>pg_restore.exe</code> (PostgreSQL-Ordner <code>bin\</code>) installiert und im System-<code>PATH</code> verfügbar sind.</li>
+            {% else %}
+            <li>Open <strong>SQL Shell (psql)</strong> or <strong>pgAdmin 4 → Query Tool</strong> and sign in as <code>postgres</code>.</li>
+            <li>Run the SQL below with a strong password.</li>
+            <li>Verify <code>pg_dump.exe</code> and <code>pg_restore.exe</code> (PostgreSQL <code>bin\</code> directory) are installed and on the system <code>PATH</code>.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div class="guide-os-panel hidden" data-guide-group="w1" data-guide-os="linux">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Führe <code>sudo -u postgres psql</code> im Terminal aus und starte das SQL-Skript unten mit einem starken Passwort.</li>
+            <li>Prüfe in <code>pg_hba.conf</code>, dass lokale TCP-Anmeldungen (<code>127.0.0.1/32</code>) mit <code>scram-sha-256</code> erlaubt sind, sowie <code>ssl = on</code> in <code>postgresql.conf</code>.</li>
+            <li>Installiere das passende Client-Paket (<code>postgresql-client-&lt;major&gt;</code> passend zur Server-Version).</li>
+            {% else %}
+            <li>Run <code>sudo -u postgres psql</code> in your terminal and execute the SQL below with a strong password.</li>
+            <li>Check <code>pg_hba.conf</code> permits local TCP login (<code>127.0.0.1/32</code>) using <code>scram-sha-256</code> and <code>ssl = on</code> in <code>postgresql.conf</code>.</li>
+            <li>Install the matching client package (<code>postgresql-client-&lt;major&gt;</code> matching your server major version).</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div class="guide-warn">
+          {% if is_de %}
+          <strong>Minimalprinzip:</strong> <code>pg_read_all_data</code> erlaubt ausschließlich lesenden Zugriff für <code>pg_dump</code> — <strong>NIEMALS <code>SUPERUSER</code>, <code>CREATEDB</code> oder <code>CREATEROLE</code> vergeben!</strong>
+          {% else %}
+          <strong>Least privilege:</strong> <code>pg_read_all_data</code> grants read-only access solely for <code>pg_dump</code> — <strong>NEVER grant <code>SUPERUSER</code>, <code>CREATEDB</code>, or <code>CREATEROLE</code>!</strong>
+          {% endif %}
+        </div>
+        <div class="sql-guide-head" style="margin-top:10px;">
           <strong class="small">Least-Privilege SQL — PostgreSQL 14+</strong>
           <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w1-sql-pg">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
         </div>
@@ -298,6 +381,23 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <button type="button" class="btn-secondary" id="w1-btn-discover-db" onclick="wizardDiscoverDbs()">{% if is_de %}Datenbankliste neu laden{% else %}Refresh Database List{% endif %}</button>
       </div>
       <div id="w1-db-test-res" class="inline-result" role="status" aria-live="polite"></div>
+
+      <details class="guide-box">
+        <summary>{% if is_de %}Checkliste bei Verbindungsproblemen (für Einsteiger){% else %}Troubleshooting Checklist (Beginner Friendly){% endif %}</summary>
+        <ol class="guide-steps">
+          {% if is_de %}
+          <li><strong>Port &amp; TCP/IP:</strong> MS SQL nutzt meist <code>1433</code> (oder deinen benutzerdefinierten Port wie <code>1444</code>); PostgreSQL nutzt <code>5432</code>.</li>
+          <li><strong>TLS-Zertifikat:</strong> Bei lokalem SQL Server mit selbstsigniertem Zertifikat <em>Trust Server Certificate</em> anhaken (für entfernte Server CA-Zertifikat bevorzugen).</li>
+          <li><strong>Login-Art:</strong> <em>Windows Auth (SSPI)</em> nutzt das Dienstkonto von DB2WORM (auf Servern meist einfacher: eigenen SQL-Login <code>db2worm_backup</code> nutzen).</li>
+          <li><strong>Auswahlmodus:</strong> <em>Alle Benutzer-Datenbanken</em> schützt künftig neu angelegte Datenbanken automatisch mit — denke dann daran, auch dort <code>db_backupoperator</code> zu vergeben.</li>
+          {% else %}
+          <li><strong>Port &amp; TCP/IP:</strong> MS SQL defaults to <code>1433</code> (or your custom port e.g. <code>1444</code>); PostgreSQL defaults to <code>5432</code>.</li>
+          <li><strong>TLS Certificate:</strong> For a local SQL Server with a self-signed certificate, check <em>Trust Server Certificate</em> (prefer CA verification for remote hosts).</li>
+          <li><strong>Login Type:</strong> <em>Windows Auth (SSPI)</em> runs as the DB2WORM service account (a dedicated SQL login <code>db2worm_backup</code> is usually simpler).</li>
+          <li><strong>Selection Mode:</strong> <em>All Non-System Databases</em> automatically covers newly created databases — remember to grant <code>db_backupoperator</code> on new DBs too.</li>
+          {% endif %}
+        </ol>
+      </details>
 
       <div class="sub-panel">
         <div class="sub-panel-title">
@@ -399,6 +499,45 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <input id="w1_local_path" type="text" value="{{ cfg_local_path }}" placeholder="D:\DB2WORM_Backups" />
       </div>
 
+      <div class="guide-box">
+        <div class="guide-box-head">
+          <strong class="small">{% if is_de %}Schritt-für-Schritt: WORM-Zielspeicher sicher anlegen (Minimalrechte){% else %}Step-by-Step: Configure WORM Storage (Least Privilege){% endif %}</strong>
+        </div>
+        <div id="w1-st-guide-smb" class="{% if active_storage_type != "smb" %}hidden{% endif %}">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li><strong>Synology DSM WriteOnce:</strong> <em>Systemsteuerung → Freigegebener Ordner → Erstellen</em> (z. B. <code>sqlbackup</code>) → unter <em>Erweitert</em> <strong>WriteOnce</strong> aktivieren (<em>Compliance-Modus</em>, z. B. 30 Tage Sperre, Auto-Lock mind. 60 Sek.).</li>
+            <li><strong>Eigener NAS-Benutzer:</strong> <em>Benutzer &amp; Gruppe → Erstellen</em> → Benutzer <code>sqlbackup</code> mit Lesen/Schreiben <strong>ausschließlich</strong> auf diesen Ordner — <strong>keine Admin-Gruppe!</strong></li>
+            <li><strong>Tailscale auf Windows Server:</strong> einmalig <code>tailscale up --unattended</code> ausführen, damit der Tunnel nach einem Neustart auch ohne RDP-Sitzung aktiv bleibt.</li>
+            {% else %}
+            <li><strong>Synology DSM WriteOnce:</strong> <em>Control Panel → Shared Folder → Create</em> (e.g. <code>sqlbackup</code>) → under <em>Advanced</em> enable <strong>WriteOnce</strong> (<em>Compliance Mode</em>, e.g. 30-day lock, Auto-Lock ≥ 60s).</li>
+            <li><strong>Dedicated NAS User:</strong> <em>User &amp; Group → Create</em> → user <code>sqlbackup</code> with Read/Write <strong>only</strong> on that share — <strong>NO administrator group!</strong></li>
+            <li><strong>Tailscale on Windows Server:</strong> run <code>tailscale up --unattended</code> once so the tunnel stays up after reboots without an RDP session.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div id="w1-st-guide-s3" class="{% if active_storage_type != "s3" %}hidden{% endif %}">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Beim Anlegen des Buckets <strong>Versionierung</strong> und <strong>Object Lock (Compliance Mode)</strong> aktivieren (nachträglich oft nicht einschaltbar).</li>
+            <li>Eigenen IAM-Benutzer mit Minimalrechten erstellen, der <strong>nur</strong> auf diesen einen Bucket/Prefix zugreifen darf — niemals Root-Keys verwenden.</li>
+            {% else %}
+            <li>Enable <strong>Versioning</strong> and <strong>Object Lock (Compliance Mode)</strong> when creating the bucket.</li>
+            <li>Create a dedicated IAM user scoped strictly to this single bucket/prefix — never use root access keys.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div id="w1-st-guide-local" class="{% if active_storage_type != "local" %}hidden{% endif %}">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Wähle ein eigenes Verzeichnis oder ein externes USB-Laufwerk. Für echten Ransomware-Schutz Offline-USB-Medien nach dem Backup physisch trennen.</li>
+            {% else %}
+            <li>Pick a dedicated folder or external USB drive. For true ransomware protection, physically disconnect offline USB media after backups complete.</li>
+            {% endif %}
+          </ol>
+        </div>
+      </div>
+
       <div id="w1-st-vault-res" class="inline-result" role="status" aria-live="polite"></div>
       <div class="btn-row">
         <button type="button" class="btn-secondary" id="w1-btn-test-st" onclick="wizardTestStorage('w1')">{% if is_de %}Speicher &amp; Tailscale live testen{% else %}Test Storage &amp; Tailscale Live{% endif %}</button>
@@ -470,6 +609,21 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div id="w1-alert-res" class="inline-result" role="status" aria-live="polite"></div>
       </div>
+
+      <div class="guide-box">
+        <strong class="small">{% if is_de %}Warum produktive Datenbanken nicht gestört werden &amp; Telegram-Tipp{% else %}Why Production Stays Safe &amp; Telegram Tip{% endif %}</strong>
+        <ol class="guide-steps">
+          {% if is_de %}
+          <li><strong>Schonender Betrieb:</strong> Backups laufen über die nativen Engine-Befehle; 7-Zip läuft mit niedriger Priorität und begrenzter Thread-Zahl (<code>-mmt</code>), temporäre Staging-Dateien werden nach erfolgreichem Upload automatisch entfernt.</li>
+          <li><strong>Wiederherstellungsschlüssel:</strong> Dein <code>DB2WORM_7Z_PASSWORD</code> ist dein einziger Schlüssel zum Entpacken verschlüsselter Archive — unbedingt im Passwort-Manager außerhalb dieses Servers sichern.</li>
+          <li><strong>Telegram-Bot in 60 Sek.:</strong> In Telegram <code>@BotFather</code> öffnen → <code>/newbot</code> → Token hier in den Tresor speichern und deine Chat-ID eintragen (optional).</li>
+          {% else %}
+          <li><strong>Low impact:</strong> Backups use native engine commands; 7-Zip runs at low priority with capped threads (<code>-mmt</code>), and staging files are cleaned up automatically after verified upload.</li>
+          <li><strong>Recovery key:</strong> Your <code>DB2WORM_7Z_PASSWORD</code> is required to decrypt archives — always store a copy off-server in your password manager.</li>
+          <li><strong>Telegram bot in 60s:</strong> Message <code>@BotFather</code> → <code>/newbot</code> → save the Bot Token in Vault and enter your Chat ID (optional).</li>
+          {% endif %}
+        </ol>
+      </div>
     </div>
 
     <!-- W1 STEP 5 -->
@@ -504,6 +658,21 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div id="w1-doctor-res" class="inline-result" role="status" aria-live="polite"></div>
         </div>
       </div>
+      <div class="guide-box" style="margin-top:12px;">
+        <strong class="small">{% if is_de %}Sicher auf einem laufenden Produktivserver einführen (ohne Auswirkung!){% else %}Safe Zero-Impact Rollout on a Live Production Server{% endif %}</strong>
+        <ol class="guide-steps">
+          {% if is_de %}
+          <li><strong>Im <code>TEST</code>-Modus starten:</strong> DB2WORM erzeugt ausschließlich <code>COPY_ONLY FULL</code>-Sicherungen — Transaktionslogs werden <strong>nicht</strong> abgeschnitten, bestehende SqlBak-/Veeam-/SQL-Agent-Ketten bleiben völlig unberührt.</li>
+          <li><strong>Prüfen &amp; Testen:</strong> <em>Doctor jetzt prüfen</em> ausführen, erstes <code>COPY_ONLY FULL</code> auf den WORM-Speicher senden und einen nicht-destruktiven Restore-Test durchführen.</li>
+          <li><strong>Erst danach umstellen:</strong> Sobald Backups &amp; Restore-Test grün sind, altes Backup-Tool abschalten und über <em>Einstellungen → Geführter Cutover</em> kontrolliert auf <code>PRODUCTION</code> wechseln.</li>
+          {% else %}
+          <li><strong>Start in <code>TEST</code> mode:</strong> DB2WORM runs strictly <code>COPY_ONLY FULL</code> backups — transaction logs are <strong>never</strong> truncated and existing SqlBak / Veeam / SQL Agent chains remain untouched.</li>
+          <li><strong>Verify first:</strong> Click <em>Run Doctor Now</em>, upload the first <code>COPY_ONLY FULL</code> to WORM storage, and verify a non-destructive restore test passes.</li>
+          <li><strong>Cut over later:</strong> Only after backups and restore tests are green, disable the competing backup tool and switch to <code>PRODUCTION</code> via <em>Settings → Guided Cutover</em>.</li>
+          {% endif %}
+        </ol>
+      </div>
+
       <div class="sub-panel" style="margin-top:12px;">
         <div class="small muted">
           <strong>{% if is_de %}Optionaler NAS-Wächter (<code>db2worm-watch</code>):{% else %}Optional NAS Watcher (<code>db2worm-watch</code>):{% endif %}</strong>
@@ -602,6 +771,20 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <button type="button" id="w2-btn-scan" class="btn-secondary" onclick="wizardReconstructFrom('w2', 'w2-st-res')">{% if is_de %}NAS-Backups scannen (Reconstruct){% else %}Scan Backups from NAS (Reconstruct){% endif %}</button>
       </div>
       <div id="w2-st-res" class="inline-result" role="status" aria-live="polite"></div>
+      <div class="guide-box">
+        <strong class="small">{% if is_de %}Schritt-für-Schritt: Read-Only-Zugang für Server B (Ransomware-Isolation){% else %}Step-by-Step: Read-Only WORM Access for Server B (Ransomware Isolation){% endif %}</strong>
+        <ol class="guide-steps">
+          {% if is_de %}
+          <li>Lege auf dem NAS (z. B. Synology <em>Systemsteuerung → Benutzer &amp; Gruppe</em>) einen eigenen Benutzer <code>sqlbackup_ro</code> an.</li>
+          <li>Gib ihm auf der WORM-Freigabe ausschließlich <strong>Nur-Lesen (Read-Only)</strong> — null Schreib- und Löschrechte (bei S3: IAM-Policy nur mit <code>s3:GetObject</code> &amp; <code>s3:ListBucket</code>).</li>
+          <li>Dadurch kann selbst ein kompromittierter Hotspare-Server niemals Backups verändern oder löschen.</li>
+          {% else %}
+          <li>Create a dedicated user <code>sqlbackup_ro</code> on your NAS (e.g. Synology <em>Control Panel → User &amp; Group</em>).</li>
+          <li>Grant <strong>Read-Only</strong> permission on the WORM share — zero write/delete rights (on S3: IAM policy with only <code>s3:GetObject</code> &amp; <code>s3:ListBucket</code>).</li>
+          <li>Even a compromised Hotspare server can never alter or delete existing immutable backups.</li>
+          {% endif %}
+        </ol>
+      </div>
     </div>
 
     <!-- W2 STEP 2 -->
@@ -645,6 +828,102 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <label class="check-row" id="w2_trust_wrap"><input id="w2_trust_cert" type="checkbox" checked /><span>Trust Server Certificate</span></label>
       </div>
       <div id="w2-db-res" class="inline-result" role="status" aria-live="polite"></div>
+
+      <div class="guide-box" id="w2-lp-mssql-box">
+        <div class="guide-box-head">
+          <strong class="small">{% if is_de %}Schritt-für-Schritt: Hotspare-Restore-Login anlegen (MS SQL Server 2019+){% else %}Step-by-Step: Create Hotspare Restore Login (MS SQL Server 2019+){% endif %}</strong>
+          <div class="guide-os-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected="true" class="guide-os-tab active" data-guide-group="w2" data-guide-os="windows" onclick="selectGuideOs('w2','windows')">Windows (SSMS)</button>
+            <button type="button" role="tab" aria-selected="false" class="guide-os-tab" data-guide-group="w2" data-guide-os="linux" onclick="selectGuideOs('w2','linux')">Linux (sqlcmd)</button>
+          </div>
+        </div>
+        <div class="guide-os-panel" data-guide-group="w2" data-guide-os="windows">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Öffne <strong>SSMS</strong> auf dem Hotspare-Server B (<strong>nicht</strong> auf Server A!) → <strong>Neue Abfrage</strong> → SQL unten ausführen.</li>
+            <li>Prüfe, dass der SQL-Dienst genügend freien Platz und Lesezugriff auf das lokale Staging-Verzeichnis hat.</li>
+            {% else %}
+            <li>Open <strong>SSMS</strong> on Hotspare Server B (<strong>not</strong> Server A!) → <strong>New Query</strong> → execute the SQL below.</li>
+            <li>Verify the SQL Server service has enough disk space and read access to the staging directory.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div class="guide-os-panel hidden" data-guide-group="w2" data-guide-os="linux">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Verbinde dich auf Server B per <code>sqlcmd -S 127.0.0.1 -U sa -C</code> und führe das SQL unten aus.</li>
+            <li>Stelle sicher, dass der Staging-Ordner (z. B. <code>/var/opt/mssql/staging</code>) für <code>db2worm</code> beschreibbar und für <code>mssql</code> lesbar ist.</li>
+            {% else %}
+            <li>Connect on Server B with <code>sqlcmd -S 127.0.0.1 -U sa -C</code> and execute the SQL below.</li>
+            <li>Ensure the staging folder (e.g. <code>/var/opt/mssql/staging</code>) is writable by <code>db2worm</code> and readable by <code>mssql</code>.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div class="guide-warn">
+          {% if is_de %}
+          <strong>Kein <code>sysadmin</code> nötig:</strong> <code>dbcreator</code> besitzt die neu wiederhergestellten Standby- und temporären <code>*_DB2WORM_Check</code>-Datenbanken selbst und darf sie wiederherstellen, per <code>DBCC CHECKDB</code> prüfen und anschließend löschen. <code>ALTER ANY CONNECTION</code> und <code>VIEW SERVER PERFORMANCE STATE</code> (2022+) bzw. <code>VIEW SERVER STATE</code> (2019) werden benötigt, um vor dem nächsten <code>STANDBY</code>-Replay offene Leseverbindungen sauber zu trennen. <strong>NIEMALS auf eine produktive Datenbank zielen!</strong>
+          {% else %}
+          <strong>No <code>sysadmin</code> needed:</strong> <code>dbcreator</code> owns the restored Standby and temporary <code>*_DB2WORM_Check</code> databases so DB2WORM can run <code>RESTORE</code>, <code>DBCC CHECKDB</code>, and <code>DROP DATABASE</code>. <code>ALTER ANY CONNECTION</code> and <code>VIEW SERVER PERFORMANCE STATE</code> (2022+) or <code>VIEW SERVER STATE</code> (2019) allow cleanly disconnecting reader sessions before the next <code>STANDBY</code> replay. <strong>NEVER target an active production database!</strong>
+          {% endif %}
+        </div>
+        <div class="sql-guide-head" style="margin-top:10px;">
+          <strong class="small">Least-Privilege SQL — MS SQL Hotspare</strong>
+          <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w2-sql-mssql">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
+        </div>
+        <pre id="w2-sql-mssql">CREATE LOGIN [db2worm_standby] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
+ALTER SERVER ROLE [dbcreator] ADD MEMBER [db2worm_standby];
+GRANT VIEW ANY DATABASE TO [db2worm_standby];
+GRANT ALTER ANY CONNECTION TO [db2worm_standby];
+-- SQL Server 2022+ (16.x): narrower DMV grant; SQL Server 2019 (15.x): VIEW SERVER STATE
+IF TRY_CAST(SERVERPROPERTY('ProductMajorVersion') AS int) &gt;= 16
+    EXEC(N'GRANT VIEW SERVER PERFORMANCE STATE TO [db2worm_standby];');
+ELSE
+    EXEC(N'GRANT VIEW SERVER STATE TO [db2worm_standby];');</pre>
+      </div>
+
+      <div class="guide-box hidden" id="w2-lp-pg-box">
+        <div class="guide-box-head">
+          <strong class="small">{% if is_de %}Schritt-für-Schritt: Hotspare-Rolle anlegen (PostgreSQL 14+){% else %}Step-by-Step: Create Hotspare Role (PostgreSQL 14+){% endif %}</strong>
+          <div class="guide-os-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected="true" class="guide-os-tab active" data-guide-group="w2" data-guide-os="windows" onclick="selectGuideOs('w2','windows')">Windows (pgAdmin / psql)</button>
+            <button type="button" role="tab" aria-selected="false" class="guide-os-tab" data-guide-group="w2" data-guide-os="linux" onclick="selectGuideOs('w2','linux')">Linux (psql)</button>
+          </div>
+        </div>
+        <div class="guide-os-panel" data-guide-group="w2" data-guide-os="windows">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Öffne <strong>SQL Shell (psql)</strong> oder <strong>pgAdmin 4 → Query Tool</strong> auf Server B als <code>postgres</code> und führe das SQL unten aus.</li>
+            <li>Stelle sicher, dass <code>pg_restore.exe</code> im System-<code>PATH</code> liegt.</li>
+            {% else %}
+            <li>Open <strong>SQL Shell (psql)</strong> or <strong>pgAdmin 4 → Query Tool</strong> on Server B as <code>postgres</code> and execute the SQL below.</li>
+            <li>Ensure <code>pg_restore.exe</code> is available on the system <code>PATH</code>.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div class="guide-os-panel hidden" data-guide-group="w2" data-guide-os="linux">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Starte <code>sudo -u postgres psql</code> auf Server B und führe das SQL unten aus.</li>
+            <li>Prüfe <code>pg_hba.conf</code> (<code>scram-sha-256</code>) und <code>postgresql-client-&lt;major&gt;</code>.</li>
+            {% else %}
+            <li>Run <code>sudo -u postgres psql</code> on Server B and execute the SQL below.</li>
+            <li>Verify <code>pg_hba.conf</code> (<code>scram-sha-256</code>) and <code>postgresql-client-&lt;major&gt;</code>.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div class="guide-warn">
+          {% if is_de %}
+          <strong>Minimalprinzip:</strong> <code>CREATEDB</code> reicht aus, um isolierte Standby- und Prüfdbs anzulegen — <strong>NIEMALS <code>SUPERUSER</code> vergeben!</strong>
+          {% else %}
+          <strong>Least privilege:</strong> <code>CREATEDB</code> suffices to create isolated standby and verification databases — <strong>NEVER grant <code>SUPERUSER</code>!</strong>
+          {% endif %}
+        </div>
+        <div class="sql-guide-head" style="margin-top:10px;">
+          <strong class="small">Least-Privilege SQL — PostgreSQL Hotspare</strong>
+          <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w2-sql-pg">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
+        </div>
+        <pre id="w2-sql-pg">CREATE ROLE db2worm_standby LOGIN CREATEDB PASSWORD 'CHANGE_ME_STRONG_PASSWORD';</pre>
+      </div>
     </div>
 
     <!-- W2 STEP 3 -->
@@ -684,6 +963,20 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_7Z_PASSWORD', 'w2_enc_pw', 'w2-enc-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
         </div>
         <div id="w2-enc-res" class="inline-result" role="status" aria-live="polite"></div>
+      </div>
+      <div class="guide-box">
+        <strong class="small">{% if is_de %}Modi einfach erklärt (0 % Last auf Server A){% else %}Modes Explained Simply (0% Load on Server A){% endif %}</strong>
+        <ol class="guide-steps">
+          {% if is_de %}
+          <li><strong><code>WITH STANDBY</code>:</strong> Die Datenbank bleibt schreibgeschützt lesbar (z. B. für schnelle Stichproben) und lässt sich im Notfall per 1-Klick hochstufen.</li>
+          <li><strong><code>WITH NORECOVERY</code>:</strong> Klassischer Warm-Standby ohne Undo-Datei — schnellstes kontinuierliches Log-Replay.</li>
+          <li><strong>Nächtliches <code>*_DB2WORM_Check</code>:</strong> Baut nachts eine komplett getrennte Prüfkopie, führt <code>DBCC CHECKDB (DATA_PURITY)</code> aus und löscht sie sofort wieder — null Einfluss auf deinen Produktivserver A.</li>
+          {% else %}
+          <li><strong><code>WITH STANDBY</code>:</strong> Keeps the standby readable (e.g. for quick spot checks) with 1-click failover promotion.</li>
+          <li><strong><code>WITH NORECOVERY</code>:</strong> Classic warm standby without an undo file — fastest continuous log replay.</li>
+          <li><strong>Nightly <code>*_DB2WORM_Check</code>:</strong> Restores an isolated temporary copy nightly, runs <code>DBCC CHECKDB (DATA_PURITY)</code>, and drops it immediately — zero load on production Server A.</li>
+          {% endif %}
+        </ol>
       </div>
     </div>
 
@@ -728,6 +1021,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </label>
       </div>
       <div id="w2-apply-res" class="inline-result" role="status" aria-live="polite"></div>
+      <div class="guide-box">
+        <strong class="small">{% if is_de %}Sicherheitsgarantie für Server A &amp; WORM-Speicher{% else %}Safety Guarantee for Server A &amp; WORM Storage{% endif %}</strong>
+        <p class="small muted" style="margin:6px 0 0 0;">{% if is_de %}Dieser Hotspare-Server baut <strong>niemals</strong> eine Verbindung zu deinem Produktivserver A auf und schreibt <strong>niemals</strong> in deinen WORM-Speicher zurück. Im Katastrophenfall nutzt du <em>Restore &amp; Standby → Emergency Failover</em>.{% else %}This Hotspare server <strong>never</strong> connects to production Server A and <strong>never</strong> writes back to WORM storage. During an outage, promote cleanly via <em>Restore &amp; Standby → Emergency Failover</em>.{% endif %}</p>
+      </div>
     </div>
 
     <div class="wiz-footer" style="margin-top:18px; padding-top:14px; border-top:1px solid var(--border);">
@@ -784,6 +1081,18 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <button type="button" id="w3-btn-scan" onclick="wizardReconstructFrom('w3', 'w3-scan-res')">{% if is_de %}WORM-Speicher jetzt scannen{% else %}Scan WORM Storage Now{% endif %}</button>
       </div>
       <div id="w3-scan-res" class="inline-result" role="status" aria-live="polite"></div>
+      <div class="guide-box">
+        <strong class="small">{% if is_de %}Notfall-Checkliste (auch auf komplett neuem Server){% else %}Emergency Checklist (Even on a Brand-New Server){% endif %}</strong>
+        <ol class="guide-steps">
+          {% if is_de %}
+          <li>Kein alter SQLite-Katalog nötig — halte lediglich deine <strong>Read-Only-NAS/S3-Zugangsdaten</strong> bereit.</li>
+          <li>Falls die Backups verschlüsselt sind, trage oben dein offline gesichertes <code>DB2WORM_7Z_PASSWORD</code> ein (Tresor oder nur im RAM).</li>
+          {% else %}
+          <li>No old SQLite catalog needed — simply have your <strong>Read-Only NAS/S3 credentials</strong> ready.</li>
+          <li>If backups are encrypted, enter your off-server backup of <code>DB2WORM_7Z_PASSWORD</code> above (Vault or RAM-only).</li>
+          {% endif %}
+        </ol>
+      </div>
     </div>
 
     <!-- W3 STEP 2 -->
@@ -804,6 +1113,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div id="w3-timeline" class="wiz-timeline"></div>
       </div>
       <div id="w3-plan-res" class="inline-result" role="status" aria-live="polite"></div>
+      <div class="guide-box">
+        <strong class="small">{% if is_de %}Zeitleiste richtig wählen{% else %}Picking the Right Recovery Point{% endif %}</strong>
+        <p class="small muted" style="margin:6px 0 0 0;">{% if is_de %}DB2WORM kombiniert automatisch das passende <code>FULL</code>-Backup mit dem letzten <code>DIFF</code> und allen lückenlosen <code>LOG</code>-Dateien bis zum gewählten <code>STOPAT</code>-Zeitpunkt (bei PostgreSQL: exakter Snapshot). Sollte eine LSN-Lücke bestehen, warnt die Prüfung sofort — wähle dann einfach einen früheren Punkt vor der Lücke.{% else %}DB2WORM automatically chains the matching <code>FULL</code> backup, latest <code>DIFF</code>, and contiguous <code>LOG</code> archives up to your chosen <code>STOPAT</code> time (PostgreSQL: exact snapshot). If an LSN gap exists, verification warns immediately — simply pick an earlier point before the gap.{% endif %}</p>
+      </div>
     </div>
 
     <!-- W3 STEP 3 -->
@@ -867,7 +1180,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             </div>
             <div class="field">
               <label class="field-label" for="w3_qc_user">{% if is_de %}Restore-Benutzer{% else %}Restore User{% endif %}</label>
-              <input id="w3_qc_user" type="text" placeholder="sa / postgres" />
+              <input id="w3_qc_user" type="text" placeholder="db2worm_restore" />
             </div>
           </div>
           <div class="pw-input-row" style="margin-top:10px;">
@@ -880,6 +1193,102 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <span>{% if is_de %}Selbstsigniertem SQL-Server-Zertifikat vertrauen (Opt-in — für Remote-Server CA-Prüfung bevorzugen){% else %}Trust self-signed SQL Server certificate (opt-in — prefer CA verification for remote servers){% endif %}</span>
           </label>
           <div id="w3-qc-res" class="inline-result" role="status" aria-live="polite"></div>
+        </div>
+
+        <div class="guide-box" id="w3-lp-mssql-box" style="margin-bottom:14px;">
+          <div class="guide-box-head">
+            <strong class="small">{% if is_de %}Schritt-für-Schritt: Restore-Login anlegen (MS SQL Server 2019+){% else %}Step-by-Step: Create Restore Login (MS SQL Server 2019+){% endif %}</strong>
+            <div class="guide-os-tabs" role="tablist">
+              <button type="button" role="tab" aria-selected="true" class="guide-os-tab active" data-guide-group="w3" data-guide-os="windows" onclick="selectGuideOs('w3','windows')">Windows (SSMS)</button>
+              <button type="button" role="tab" aria-selected="false" class="guide-os-tab" data-guide-group="w3" data-guide-os="linux" onclick="selectGuideOs('w3','linux')">Linux (sqlcmd)</button>
+            </div>
+          </div>
+          <div class="guide-os-panel" data-guide-group="w3" data-guide-os="windows">
+            <ol class="guide-steps">
+              {% if is_de %}
+              <li>Öffne <strong>SSMS</strong> auf dem Wiederherstellungs-Server → <strong>Neue Abfrage</strong> → SQL unten ausführen.</li>
+              <li><strong>Empfohlener Ablauf:</strong> Immer zuerst nach <code>&lt;db&gt;_Recovered</code> wiederherstellen, Daten prüfen und erst danach die Anwendung umstellen oder umbenennen.</li>
+              {% else %}
+              <li>Open <strong>SSMS</strong> on the recovery server → <strong>New Query</strong> → execute the SQL below.</li>
+              <li><strong>Recommended workflow:</strong> Always restore to <code>&lt;db&gt;_Recovered</code> first, verify data integrity, and only then repoint apps or rename.</li>
+              {% endif %}
+            </ol>
+          </div>
+          <div class="guide-os-panel hidden" data-guide-group="w3" data-guide-os="linux">
+            <ol class="guide-steps">
+              {% if is_de %}
+              <li>Verbinde dich per <code>sqlcmd -S 127.0.0.1 -U sa -C</code> und führe das SQL unten aus.</li>
+              <li>Stelle zuerst nach <code>&lt;db&gt;_Recovered</code> wieder her, damit bestehende Datenbanken niemals versehentlich überschrieben werden.</li>
+              {% else %}
+              <li>Connect via <code>sqlcmd -S 127.0.0.1 -U sa -C</code> and execute the SQL below.</li>
+              <li>Restore to <code>&lt;db&gt;_Recovered</code> first so existing databases are never overwritten accidentally.</li>
+              {% endif %}
+            </ol>
+          </div>
+          <div class="guide-warn">
+            {% if is_de %}
+            <strong>Minimalprinzip:</strong> <code>dbcreator</code> reicht für den Restore in eine neue Datenbank plus <code>DBCC CHECKDB</code> — <strong>NIEMALS <code>sa</code> oder <code>sysadmin</code> als Dauer-Login speichern!</strong>
+            {% else %}
+            <strong>Least privilege:</strong> <code>dbcreator</code> suffices to restore into a new database and run <code>DBCC CHECKDB</code> — <strong>NEVER save <code>sa</code> or <code>sysadmin</code> as a standing login!</strong>
+            {% endif %}
+          </div>
+          <div class="sql-guide-head" style="margin-top:10px;">
+            <strong class="small">Least-Privilege SQL — MS SQL Recovery</strong>
+            <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w3-sql-mssql">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
+          </div>
+          <pre id="w3-sql-mssql">CREATE LOGIN [db2worm_restore] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
+ALTER SERVER ROLE [dbcreator] ADD MEMBER [db2worm_restore];
+GRANT VIEW ANY DATABASE TO [db2worm_restore];
+-- Needed if overwriting an existing DB (disconnecting active sessions before RESTORE):
+-- GRANT ALTER ANY CONNECTION TO [db2worm_restore];
+IF TRY_CAST(SERVERPROPERTY('ProductMajorVersion') AS int) &gt;= 16
+    EXEC(N'GRANT VIEW SERVER PERFORMANCE STATE TO [db2worm_restore];');
+ELSE
+    EXEC(N'GRANT VIEW SERVER STATE TO [db2worm_restore];');</pre>
+        </div>
+
+        <div class="guide-box hidden" id="w3-lp-pg-box" style="margin-bottom:14px;">
+          <div class="guide-box-head">
+            <strong class="small">{% if is_de %}Schritt-für-Schritt: Restore-Rolle anlegen (PostgreSQL 14+){% else %}Step-by-Step: Create Restore Role (PostgreSQL 14+){% endif %}</strong>
+            <div class="guide-os-tabs" role="tablist">
+              <button type="button" role="tab" aria-selected="true" class="guide-os-tab active" data-guide-group="w3" data-guide-os="windows" onclick="selectGuideOs('w3','windows')">Windows (pgAdmin / psql)</button>
+              <button type="button" role="tab" aria-selected="false" class="guide-os-tab" data-guide-group="w3" data-guide-os="linux" onclick="selectGuideOs('w3','linux')">Linux (psql)</button>
+            </div>
+          </div>
+          <div class="guide-os-panel" data-guide-group="w3" data-guide-os="windows">
+            <ol class="guide-steps">
+              {% if is_de %}
+              <li>Öffne <strong>SQL Shell (psql)</strong> oder <strong>pgAdmin 4 → Query Tool</strong> als <code>postgres</code> und führe das SQL unten aus.</li>
+              <li>Prüfe, dass <code>pg_restore.exe</code> im System-<code>PATH</code> verfügbar ist, und stelle zuerst nach <code>&lt;db&gt;_Recovered</code> wieder her.</li>
+              {% else %}
+              <li>Open <strong>SQL Shell (psql)</strong> or <strong>pgAdmin 4 → Query Tool</strong> as <code>postgres</code> and execute the SQL below.</li>
+              <li>Ensure <code>pg_restore.exe</code> is on the system <code>PATH</code> and restore into <code>&lt;db&gt;_Recovered</code> first.</li>
+              {% endif %}
+            </ol>
+          </div>
+          <div class="guide-os-panel hidden" data-guide-group="w3" data-guide-os="linux">
+            <ol class="guide-steps">
+              {% if is_de %}
+              <li>Starte <code>sudo -u postgres psql</code> und führe das SQL unten aus.</li>
+              <li>Stelle zuerst nach <code>&lt;db&gt;_Recovered</code> wieder her, bevor du die Anwendung umstellst.</li>
+              {% else %}
+              <li>Run <code>sudo -u postgres psql</code> and execute the SQL below.</li>
+              <li>Restore into <code>&lt;db&gt;_Recovered</code> first before repointing your application.</li>
+              {% endif %}
+            </ol>
+          </div>
+          <div class="guide-warn">
+            {% if is_de %}
+            <strong>Minimalprinzip:</strong> <code>CREATEDB</code> reicht aus — <strong>NIEMALS <code>SUPERUSER</code> als Dauer-Rolle speichern!</strong>
+            {% else %}
+            <strong>Least privilege:</strong> <code>CREATEDB</code> is sufficient — <strong>NEVER save <code>SUPERUSER</code> as a standing role!</strong>
+            {% endif %}
+          </div>
+          <div class="sql-guide-head" style="margin-top:10px;">
+            <strong class="small">Least-Privilege SQL — PostgreSQL Recovery</strong>
+            <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w3-sql-pg">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
+          </div>
+          <pre id="w3-sql-pg">CREATE ROLE db2worm_restore LOGIN CREATEDB PASSWORD 'CHANGE_ME_STRONG_PASSWORD';</pre>
         </div>
 
         <div class="field-grid-2">
@@ -1059,6 +1468,20 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     document.getElementById('w2_instance_wrap')?.classList.toggle('hidden', !isMsSql);
     document.getElementById('w2_win_auth_wrap')?.classList.toggle('hidden', !isMsSql);
     document.getElementById('w2_trust_wrap')?.classList.toggle('hidden', !isMsSql);
+    document.getElementById('w2-lp-mssql-box')?.classList.toggle('hidden', !isMsSql);
+    document.getElementById('w2-lp-pg-box')?.classList.toggle('hidden', isMsSql);
+  }
+
+  function selectGuideOs(group, os) {
+    const norm = String(os || '').toLowerCase().includes('linux') ? 'linux' : 'windows';
+    document.querySelectorAll('.guide-os-tab[data-guide-group="' + group + '"]').forEach(function (btn) {
+      const isActive = btn.dataset.guideOs === norm;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', String(isActive));
+    });
+    document.querySelectorAll('.guide-os-panel[data-guide-group="' + group + '"]').forEach(function (panel) {
+      panel.classList.toggle('hidden', panel.dataset.guideOs !== norm);
+    });
   }
 
   function toggleW1SelMode() {
@@ -1080,6 +1503,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     });
     ['smb', 's3', 'local'].forEach(function (k) {
       document.getElementById(prefix + '-st-' + k)?.classList.toggle('hidden', k !== kind);
+      document.getElementById(prefix + '-st-guide-' + k)?.classList.toggle('hidden', k !== kind);
     });
   }
 
@@ -1438,6 +1862,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     invalidateW3Plan();
     renderDetectedServersInto('w3-detected-servers', 'w3');
     const db = selectedW3Db();
+    if (db) {
+      const qcBox = document.getElementById('w3-quick-conn-box');
+      const qcEngine = document.getElementById('w3_qc_engine');
+      if (qcBox?.classList.contains('hidden') && qcEngine) {
+        qcEngine.value = canonicalEngineSlug(db.engine) || 'mssql';
+        toggleW3QcEngineFields();
+      }
+    }
     const tl = document.getElementById('w3-timeline');
     if (!tl) return;
     tl.textContent = '';
@@ -1899,6 +2331,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     document.getElementById('w3_qc_instance_wrap')?.classList.toggle('hidden', isPg);
     document.getElementById('w3_qc_win_wrap')?.classList.toggle('hidden', isPg);
     document.getElementById('w3_qc_trust_wrap')?.classList.toggle('hidden', isPg);
+    document.getElementById('w3-lp-mssql-box')?.classList.toggle('hidden', isPg);
+    document.getElementById('w3-lp-pg-box')?.classList.toggle('hidden', !isPg);
   }
 
   function toggleW3QuickConn(show) {
@@ -1944,8 +2378,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
   // Support deep links: /setup?wizard=backup|hotspare|disaster and #wizard-* hashes + initial local server auto-discovery
   (function () {
+    const initialOs = (BOOT.dataset.detectedOs || '').toLowerCase().includes('linux') ? 'linux' : 'windows';
+    selectGuideOs('w1', initialOs);
+    selectGuideOs('w2', initialOs);
+    selectGuideOs('w3', initialOs);
     loadLocalDbServers(false);
     toggleW2EngineFields();
+    toggleW3QcEngineFields();
     const qWiz = new URLSearchParams(window.location.search).get('wizard');
     const hWiz = (window.location.hash || '').replace(/^#wizard-/, '');
     const targetWiz = qWiz || (window.location.hash.startsWith('#wizard-') ? hWiz : '');
