@@ -18,8 +18,8 @@ use db2worm_catalog::{
     compute_storage_forecast_from_samples, parse_audit_outcome_filter,
 };
 use db2worm_core::{
-    AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId,
-    PgGlobalsStatus, SecretString, WormProtectionLevel, sanitize_identifier,
+    ActionableError, AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile,
+    OperationId, PgGlobalsStatus, SecretString, WormProtectionLevel, sanitize_identifier,
 };
 use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
 use db2worm_db_postgres::{
@@ -3591,7 +3591,7 @@ fn history_column_sort_url(
     )
 }
 
-const fn sort_indicator(
+fn sort_indicator(
     field: AuditSortField,
     active_field: AuditSortField,
     active_dir: SortDirection,
@@ -8345,6 +8345,16 @@ async fn export_backups_csv(State(state): State<Arc<AppState>>, headers: HeaderM
         .into_response()
 }
 
+fn format_export_events_error(op_id: OperationId, detail: &str) -> String {
+    ActionableError::new(
+        op_id,
+        "E_EXPORT_EVENTS",
+        format!("Failed to export audit events: {detail}"),
+        "Retry the export, inspect daemon logs with this operation_id, and run `db2wormd doctor` to verify catalog database health.",
+    )
+    .to_string()
+}
+
 async fn export_events_csv(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -8353,6 +8363,7 @@ async fn export_events_csv(
     if let Err(err) = verify_admin_token(&state, &headers) {
         return err.into_response();
     }
+    let op_id = OperationId::new();
     let search_query = params.q.unwrap_or_default().trim().to_string();
     let outcome = parse_audit_outcome_filter(params.outcome.as_deref());
     let sort_by = AuditSortField::parse_or_default(params.sort.as_deref());
@@ -8371,7 +8382,7 @@ async fn export_events_csv(
                 sort_dir,
                 limit: MAX_EXPORT_AUDIT_EVENTS,
             })
-            .map_err(|err| format!("Failed to export audit events: {err}"))?;
+            .map_err(|err| err.to_string())?;
         let mut csv = String::with_capacity(80 + rows.len().saturating_mul(160));
         csv.push_str("timestamp_utc,operation_id,action,outcome,error_code,detail\n");
         for ev in rows {
@@ -8393,12 +8404,23 @@ async fn export_events_csv(
         Ok(csv)
     })
     .await
-    .map_err(|e| format!("Failed to export audit events: {e}"))
+    .map_err(|e| e.to_string())
     .and_then(|r| r);
 
     let csv = match csv_res {
         Ok(c) => c,
-        Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+        Err(msg) => {
+            tracing::error!(
+                operation_id = %op_id,
+                error = %msg,
+                "Audit events CSV export failed"
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format_export_events_error(op_id, &msg),
+            )
+                .into_response();
+        }
     };
 
     (
@@ -13473,7 +13495,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut cfg = DaemonConfig::default();
         cfg.data_dir = dir.path().join("data");
-        cfg.temp_staging_dir = dir.path().join("staging");
         let cat = CatalogStore::open_in_memory().unwrap();
         let state = Arc::new(AppState::new_with_token(
             cfg,
@@ -13641,5 +13662,16 @@ mod tests {
         assert!(body.starts_with("timestamp_utc,operation_id,action,outcome,error_code,detail\n"));
 
         handle.abort();
+    }
+
+    #[test]
+    fn export_events_error_includes_code_next_step_and_operation_id() {
+        let op_id = OperationId::new();
+        let rendered = format_export_events_error(op_id, "SQLite busy");
+        assert!(rendered.contains("[E_EXPORT_EVENTS]"));
+        assert!(rendered.contains("SQLite busy"));
+        assert!(rendered.contains("Next step:"));
+        assert!(rendered.contains("db2wormd doctor"));
+        assert!(rendered.contains(&format!("operation_id={op_id}")));
     }
 }

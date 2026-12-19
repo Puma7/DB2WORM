@@ -1336,25 +1336,37 @@ impl CatalogStore {
             None => None,
         };
         let sql: &'static str = match (query.sort_by, query.sort_dir) {
-            (AuditSortField::Time, SortDirection::Desc) => audit_query_sql!("id DESC"),
-            (AuditSortField::Time, SortDirection::Asc) => audit_query_sql!("id ASC"),
+            (AuditSortField::Time, SortDirection::Desc) => {
+                audit_query_sql!("unixepoch(timestamp_utc, 'subsec') DESC, id DESC")
+            }
+            (AuditSortField::Time, SortDirection::Asc) => {
+                audit_query_sql!("unixepoch(timestamp_utc, 'subsec') ASC, id ASC")
+            }
             (AuditSortField::Action, SortDirection::Desc) => {
-                audit_query_sql!("LOWER(action) DESC, id DESC")
+                audit_query_sql!(
+                    "LOWER(action) DESC, unixepoch(timestamp_utc, 'subsec') DESC, id DESC"
+                )
             }
             (AuditSortField::Action, SortDirection::Asc) => {
-                audit_query_sql!("LOWER(action) ASC, id DESC")
+                audit_query_sql!(
+                    "LOWER(action) ASC, unixepoch(timestamp_utc, 'subsec') DESC, id DESC"
+                )
             }
             (AuditSortField::Outcome, SortDirection::Desc) => {
-                audit_query_sql!("outcome DESC, id DESC")
+                audit_query_sql!("outcome DESC, unixepoch(timestamp_utc, 'subsec') DESC, id DESC")
             }
             (AuditSortField::Outcome, SortDirection::Asc) => {
-                audit_query_sql!("outcome ASC, id DESC")
+                audit_query_sql!("outcome ASC, unixepoch(timestamp_utc, 'subsec') DESC, id DESC")
             }
             (AuditSortField::OperationId, SortDirection::Desc) => {
-                audit_query_sql!("operation_id DESC, id DESC")
+                audit_query_sql!(
+                    "operation_id DESC, unixepoch(timestamp_utc, 'subsec') DESC, id DESC"
+                )
             }
             (AuditSortField::OperationId, SortDirection::Asc) => {
-                audit_query_sql!("operation_id ASC, id DESC")
+                audit_query_sql!(
+                    "operation_id ASC, unixepoch(timestamp_utc, 'subsec') DESC, id DESC"
+                )
             }
         };
 

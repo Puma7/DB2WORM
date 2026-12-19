@@ -2561,6 +2561,98 @@ mod tests {
         assert_eq!(op_desc.len(), 3);
         assert!(op_asc[0].operation_id <= op_asc[2].operation_id);
         assert!(op_desc[0].operation_id >= op_desc[2].operation_id);
+
+        // Out-of-order batch inserts (including subsecond timestamps & identical timestamps)
+        // must sort chronologically by `timestamp_utc` rather than insertion `id`.
+        let ooo_store = CatalogStore::open_in_memory().unwrap();
+        let t_base = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_subsec = t_base + Duration::milliseconds(250);
+        let t_newer = t_base + Duration::minutes(5);
+        let t_oldest = t_base - Duration::minutes(10);
+        ooo_store
+            .record_audit_events_batch(&[
+                AuditEvent {
+                    timestamp_utc: t_newer,
+                    operation_id: OperationId::new(),
+                    action: "ev.newest".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "inserted first but newest timestamp".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: t_oldest,
+                    operation_id: OperationId::new(),
+                    action: "ev.oldest".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "inserted second but oldest timestamp".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: t_subsec,
+                    operation_id: OperationId::new(),
+                    action: "ev.subsec".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "250ms after base".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: t_base,
+                    operation_id: OperationId::new(),
+                    action: "ev.base_first".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "exact base timestamp (first)".to_string(),
+                },
+                AuditEvent {
+                    timestamp_utc: t_base,
+                    operation_id: OperationId::new(),
+                    action: "ev.base_second".to_string(),
+                    outcome: db2worm_core::AuditOutcome::Success,
+                    error_code: None,
+                    detail: "exact base timestamp (second)".to_string(),
+                },
+            ])
+            .unwrap();
+
+        let chrono_asc = ooo_store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Time,
+                sort_dir: SortDirection::Asc,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            chrono_asc
+                .iter()
+                .map(|e| e.action.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "ev.oldest",
+                "ev.base_first",
+                "ev.base_second",
+                "ev.subsec",
+                "ev.newest"
+            ]
+        );
+
+        let chrono_desc_top2 = ooo_store
+            .query_audit_events(&AuditEventQuery {
+                sort_by: AuditSortField::Time,
+                sort_dir: SortDirection::Desc,
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            chrono_desc_top2
+                .iter()
+                .map(|e| e.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ev.newest", "ev.subsec"]
+        );
     }
 
     #[test]
