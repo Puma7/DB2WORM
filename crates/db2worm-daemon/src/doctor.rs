@@ -17,6 +17,9 @@ use db2worm_storage::{join_rel, normalize_rel_path};
 use serde::Serialize;
 
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
+use crate::executor::{
+    RestoreTestTargetKind, describe_restore_test_target, format_restore_test_target_label,
+};
 use crate::jobs::{DatabaseSelectionMode, DbmsConnectionConfig, ServerRole, next_job_action_after};
 use crate::pipeline::{check_network_gate, open_configured_storage};
 use crate::producers::MsSqlBackupProducer;
@@ -186,6 +189,9 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         let jf = fmt_job_next(full_action);
         let jd = fmt_job_next(ScheduledAction::Diff);
         let jl = fmt_job_next(ScheduledAction::Log);
+        let jrt = fmt_job_next(ScheduledAction::RestoreTest);
+        let rt_target =
+            format_restore_test_target_label(&describe_restore_test_target(cfg, Some(job)), locale);
         let conn_enabled = cfg
             .connections
             .iter()
@@ -207,7 +213,61 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         checks.push(DoctorCheck {
             name: format!("job:{}", job.id),
             status,
-            detail: format!("Next runs — FULL: {jf}, DIFF: {jd}, LOG: {jl}{conn_note}"),
+            detail: format!(
+                "Next runs — FULL: {jf}, DIFF: {jd}, LOG: {jl}, RestoreTest: {jrt} ({rt_target}){conn_note}"
+            ),
+        });
+    }
+
+    // 1c. Automated Restore-Test target & safety summary (explicit opt-in; never silent prod fallback)
+    if !is_hotspare {
+        let rt_targets: Vec<RestoreTestTargetKind> = if enabled_jobs > 0 {
+            cfg.jobs
+                .iter()
+                .filter(|j| j.enabled)
+                .map(|j| describe_restore_test_target(cfg, Some(j)))
+                .collect()
+        } else {
+            vec![describe_restore_test_target(cfg, None)]
+        };
+        let (rt_status, rt_detail) = if let Some(RestoreTestTargetKind::SourceServerExplicit(
+            name,
+        )) = rt_targets
+            .iter()
+            .find(|k| matches!(k, RestoreTestTargetKind::SourceServerExplicit(_)))
+        {
+            (
+                CheckStatus::Warn,
+                format!(
+                    "Automated restore test explicitly enabled on source server '{name}' (verify free data/log volume space + DBCC CHECKDB load; pre-restore volume & ownership guards active)"
+                ),
+            )
+        } else if let Some(RestoreTestTargetKind::DedicatedStandby(name)) = rt_targets
+            .iter()
+            .find(|k| matches!(k, RestoreTestTargetKind::DedicatedStandby(_)))
+        {
+            (
+                CheckStatus::Ok,
+                format!("Automated restore tests offloaded to dedicated standby '{name}'"),
+            )
+        } else if rt_targets
+            .iter()
+            .any(|k| matches!(k, RestoreTestTargetKind::ArchiveOnly))
+        {
+            (
+                CheckStatus::Warn,
+                "Weekly restore test enabled without a dedicated standby server — runs archive verification only (source database server protected)".to_string(),
+            )
+        } else {
+            (
+                CheckStatus::Ok,
+                "Weekly live restore test disabled (opt-in; archive verification only until enabled or a dedicated standby server is configured)".to_string(),
+            )
+        };
+        checks.push(DoctorCheck {
+            name: "restore_test".to_string(),
+            status: rt_status,
+            detail: rt_detail,
         });
     }
 

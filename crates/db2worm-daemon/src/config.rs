@@ -69,6 +69,13 @@ pub enum ConfigError {
     #[error("Invalid TOML configuration: {0}")]
     TomlRead(#[from] toml::de::Error),
 
+    #[error("Invalid TOML configuration in '{}': {source}", path.display())]
+    TomlReadFile {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+
     #[error("Failed to serialize TOML configuration: {0}")]
     TomlWrite(#[from] toml::ser::Error),
 
@@ -123,6 +130,14 @@ pub struct ScheduleConfig {
     pub diff_minute_utc: u32,
     pub log_interval_minutes: u32,
     pub log_offset_minute: u32,
+    /// Explicit opt-in for automated weekly restore tests (default `false` so fresh installations
+    /// never schedule unannounced live restores onto a production database server).
+    #[serde(default)]
+    pub restore_test_enabled: bool,
+    /// Explicit opt-in permitting automated restore tests directly against the source/production
+    /// database server when no dedicated standby target exists (default `false`).
+    #[serde(default)]
+    pub allow_restore_test_on_source_server: bool,
     /// ISO weekday (1 = Mon .. 7 = Sun).
     pub restore_test_weekday: u32,
     pub restore_test_hour_utc: u32,
@@ -140,6 +155,8 @@ impl Default for ScheduleConfig {
             diff_minute_utc: 5,
             log_interval_minutes: 10,
             log_offset_minute: 5,
+            restore_test_enabled: false,
+            allow_restore_test_on_source_server: false,
             restore_test_weekday: 7, // Sunday
             restore_test_hour_utc: 6,
             restore_test_minute_utc: 5,
@@ -247,17 +264,17 @@ pub struct DaemonConfig {
     pub network_profile: NetworkProfile,
     pub tailscale_target_ip: Option<String>,
     pub storage: StorageTargetConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub databases: Vec<DatabaseTargetConfig>,
     pub schedule: ScheduleConfig,
     pub notify: NotifyConfig,
     #[serde(default)]
     pub server: ServerIdentityConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<DbmsConnectionConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<BackupJobConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
     #[serde(default)]
     pub updates: UpdateConfig,
@@ -315,7 +332,10 @@ impl DaemonConfig {
     /// (`db2wormd doctor --json`) can still report structured `config: Fail` and audit other barriers (#74).
     pub fn load_unvalidated(path: &Path) -> Result<Self, ConfigError> {
         let raw = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&raw)?)
+        toml::from_str(&raw).map_err(|source| ConfigError::TomlReadFile {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     /// Saves configuration atomically via sibling temp file + `sync_all` + rename (#47).
@@ -920,5 +940,74 @@ mod tests {
         assert!(DaemonConfig::load(&path).is_err());
         let parsed = DaemonConfig::load_unvalidated(&path).expect("syntax-valid config loads");
         assert_eq!(parsed.storage.retention_days, 365_001);
+    }
+
+    #[test]
+    fn starter_toml_omits_empty_arrays_so_documented_table_blocks_append_cleanly() {
+        let cfg = DaemonConfig::default();
+        assert!(!cfg.schedule.restore_test_enabled);
+        assert!(!cfg.schedule.allow_restore_test_on_source_server);
+
+        let rendered = cfg.to_pretty_toml().unwrap();
+        for forbidden in [
+            "databases = []",
+            "connections = []",
+            "jobs = []",
+            "restore_tasks = []",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "starter config must omit '{forbidden}' so [[...]] blocks can be appended"
+            );
+        }
+
+        // Appending the documented docker/README.md [[connections]], [[jobs]], and [[databases]] blocks
+        // directly to a fresh init-config file must parse and validate without duplicate-key errors.
+        let appended = format!(
+            "{rendered}\n\
+[[connections]]\n\
+id = \"pg-docker\"\n\
+name = \"Docker PostgreSQL 17\"\n\
+engine = \"postgresql\"\n\
+host = \"127.0.0.1\"\n\
+port = 54320\n\
+username = \"postgres\"\n\
+password_env = \"DB2WORM_PG_PASSWORD\"\n\
+encrypt_connection = false\n\
+enabled = true\n\n\
+[[jobs]]\n\
+id = \"job-pg-docker\"\n\
+name = \"Docker PostgreSQL Backup\"\n\
+enabled = true\n\
+connection_id = \"pg-docker\"\n\
+selection_mode = \"selected\"\n\
+selected_databases = [\"db2worm_test\"]\n\n\
+[[databases]]\n\
+name = \"master\"\n\
+engine = \"mssql\"\n\
+host = \"127.0.0.1\"\n\
+port = 14330\n\
+username = \"sa\"\n\
+password_env = \"DB2WORM_MSSQL_PASSWORD\"\n\
+trust_server_certificate = true\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("docker-test.toml");
+        std::fs::write(&cfg_path, appended).unwrap();
+        let loaded = DaemonConfig::load(&cfg_path).expect("appended docker blocks must load");
+        assert_eq!(loaded.connections.len(), 1);
+        assert_eq!(loaded.jobs.len(), 1);
+        assert_eq!(loaded.databases.len(), 1);
+        assert!(!loaded.jobs[0].schedule.restore_test_enabled);
+        assert!(!loaded.jobs[0].schedule.allow_restore_test_on_source_server);
+
+        // Broken TOML surfaces file path in ConfigError::TomlReadFile.
+        let bad_path = dir.path().join("dup.toml");
+        std::fs::write(&bad_path, "jobs = []\n[[jobs]]\nid = \"a\"\n").unwrap();
+        let err = DaemonConfig::load(&bad_path).unwrap_err();
+        assert!(matches!(err, ConfigError::TomlReadFile { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("dup.toml"));
+        assert!(msg.contains("duplicate key"));
     }
 }

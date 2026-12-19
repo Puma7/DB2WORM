@@ -82,7 +82,8 @@ pub fn due_actions_at(
         }
     }
 
-    if weekday == cfg.restore_test_weekday
+    if cfg.restore_test_enabled
+        && weekday == cfg.restore_test_weekday
         && hour == cfg.restore_test_hour_utc
         && minute == cfg.restore_test_minute_utc
     {
@@ -358,6 +359,41 @@ mod tests {
                 expected: CutoverPhase::TestParallel,
                 actual: CutoverPhase::ProductionActive,
             })
+        );
+
+        // Weekly restore test MUST be opt-in by default (never silently scheduled on Sunday 06:05 UTC).
+        let sun_0605 = Utc.with_ymd_and_hms(2026, 12, 20, 6, 5, 0).unwrap();
+        let default_sched = ScheduleConfig::default();
+        assert!(!default_sched.restore_test_enabled);
+        assert!(
+            !due_actions_at(&default_sched, OperatingMode::Test, sun_0605)
+                .contains(&ScheduledAction::RestoreTest)
+        );
+        assert!(
+            next_due_action_after(
+                &default_sched,
+                OperatingMode::Test,
+                ScheduledAction::RestoreTest,
+                t_0005,
+            )
+            .is_none()
+        );
+        let enabled_sched = ScheduleConfig {
+            restore_test_enabled: true,
+            ..Default::default()
+        };
+        assert!(
+            due_actions_at(&enabled_sched, OperatingMode::Test, sun_0605)
+                .contains(&ScheduledAction::RestoreTest)
+        );
+        assert_eq!(
+            next_due_action_after(
+                &enabled_sched,
+                OperatingMode::Test,
+                ScheduledAction::RestoreTest,
+                t_0005,
+            ),
+            Some(sun_0605)
         );
     }
 }

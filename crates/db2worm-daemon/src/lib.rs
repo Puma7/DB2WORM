@@ -55,11 +55,12 @@ pub use discovery::{
 };
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{
-    ActionRunSummary, JobExecutionOptions, execute_named_backup_job,
-    execute_named_backup_job_with_op_id, execute_named_backup_job_with_options,
-    execute_one_time_disaster_restore, execute_scheduled_action,
-    execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
-    execute_standby_mirror_task, load_observed_worm_level, promote_standby_mirror_task,
+    ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
+    execute_named_backup_job, execute_named_backup_job_with_op_id,
+    execute_named_backup_job_with_options, execute_one_time_disaster_restore,
+    execute_scheduled_action, execute_scheduled_action_with_job_options,
+    execute_scheduled_action_with_options, execute_standby_mirror_task,
+    format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
     save_observed_worm_level,
 };
 pub use jobs::{
@@ -74,7 +75,8 @@ pub use jobs::{
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
     PipelineExecutionOptions, ProducedBackup, StorageTestUploadReport, check_network_gate,
-    cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs, execute_automated_restore_test,
+    cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs,
+    estimate_restore_test_local_work_bytes, execute_automated_restore_test,
     execute_automated_restore_test_with_timelines, execute_backup_pipeline,
     execute_backup_pipeline_with_options, list_pending_uploads, open_configured_storage,
     replay_pending_uploads, upload_worm_test_file, upload_worm_test_file_to_backend,
@@ -100,16 +102,17 @@ pub use service::{
     rotate_service_log_if_needed, service_log_path_for_config,
 };
 pub use standby::{
-    DisasterRestoreOutcome, DisasterRestoreRequest, HostHealthSnapshot, SCRIPTS_DIR_ENV,
-    STANDBY_STATE_FILE, StandbyDbRunResult, StandbyDbState, StandbyPromoteSummary,
-    StandbyRestorePlan, StandbyStateStore, StandbySyncDecision, StandbyTargetExecutor,
-    StandbyTaskRunSummary, build_safe_verification_db_name, build_standby_restore_plan,
-    build_standby_undo_path, collect_host_health_snapshot, configured_scripts_dir,
+    DisasterRestoreOutcome, DisasterRestoreRequest, HostHealthSnapshot,
+    OWNED_RESTORE_TEST_DBS_FILE, RestoreTestOwnershipStore, SCRIPTS_DIR_ENV, STANDBY_STATE_FILE,
+    StandbyDbRunResult, StandbyDbState, StandbyPromoteSummary, StandbyRestorePlan,
+    StandbyStateStore, StandbySyncDecision, StandbyTargetExecutor, StandbyTaskRunSummary,
+    build_safe_verification_db_name, build_standby_restore_plan, build_standby_undo_path,
+    collect_host_health_snapshot, configured_scripts_dir,
     execute_one_time_disaster_restore_with_executor, execute_standby_task_with_executor,
     execute_standby_task_with_executor_opt, is_sensitive_env_key, plan_incremental_standby_sync,
     promote_standby_task_with_executor, resolve_script_invocation, run_custom_os_script,
     run_custom_os_script_in_dir, should_run_checkdb, standby_task_is_due,
-    validate_script_path_in_root,
+    validate_mssql_restore_volume_space, validate_script_path_in_root,
 };
 pub use status::{
     DaemonStatusReport, StatusDbRow, StatusNextRun, collect_daemon_status, render_status_text,

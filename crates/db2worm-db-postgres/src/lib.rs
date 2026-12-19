@@ -8,13 +8,14 @@ pub use chain::{
     resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
 };
 pub use client::{
-    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PgConfig, PgDatabaseInfo,
-    build_pg_basebackup_args, build_pg_dump_args, build_pg_dumpall_globals_args,
-    build_pg_dumpall_globals_no_passwords_args, build_pg_restore_live_args,
-    build_pg_restore_verify_args, build_psql_discover_args, check_pg_tool_version,
-    discover_postgres_databases, dump_database_and_verify, dump_globals,
-    dump_globals_with_fallback, parse_psql_discover_output, restore_database_and_verify,
-    run_basebackup_and_verify, validate_pg_database_name,
+    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_RESTORE_TEST_COMMENT_MARKER,
+    PgConfig, PgDatabaseInfo, PgTargetDbOwnership, build_pg_basebackup_args, build_pg_dump_args,
+    build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
+    build_pg_restore_live_args, build_pg_restore_verify_args, build_psql_discover_args,
+    check_pg_tool_version, discover_postgres_databases, dump_database_and_verify, dump_globals,
+    dump_globals_with_fallback, parse_pg_target_db_ownership, parse_psql_discover_output,
+    query_postgres_db_ownership, restore_database_and_verify, run_basebackup_and_verify,
+    validate_pg_database_name,
 };
 pub use error::PgError;
 
@@ -410,5 +411,22 @@ mod tests {
         assert_eq!(parsed[0].size_bytes, 8_540_219);
         assert_eq!(parsed[1].name, "shop_prod");
         assert_eq!(parsed[1].size_bytes, 104_857_600);
+
+        assert_eq!(
+            parse_pg_target_db_ownership(""),
+            PgTargetDbOwnership::NotFound
+        );
+        assert_eq!(
+            parse_pg_target_db_ownership("   \n"),
+            PgTargetDbOwnership::NotFound
+        );
+        assert_eq!(
+            parse_pg_target_db_ownership(PG_RESTORE_TEST_COMMENT_MARKER),
+            PgTargetDbOwnership::ManagedRestoreTest
+        );
+        assert_eq!(
+            parse_pg_target_db_ownership("FOREIGN\n"),
+            PgTargetDbOwnership::Foreign
+        );
     }
 }

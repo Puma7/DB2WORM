@@ -61,6 +61,9 @@ pub struct JobExecutionOptions {
     pub before_backup_sql: Option<String>,
     pub after_backup_sql: Option<String>,
     pub notify_on_failure: bool,
+    /// Explicit opt-in permitting automated restore tests directly on the source/production server
+    /// when no dedicated standby target is configured (default `false`).
+    pub allow_restore_test_on_source_server: bool,
     /// When true, suppresses the Dead-Man's-Switch ping inside `finalize_with_notify_opts` so
     /// `execute_named_backup_job_with_options` can fire it strictly AFTER `after_backup_script` (#37).
     pub defer_dms_ping: bool,
@@ -92,6 +95,7 @@ impl Default for JobExecutionOptions {
             before_backup_sql: None,
             after_backup_sql: None,
             notify_on_failure: true,
+            allow_restore_test_on_source_server: false,
             defer_dms_ping: false,
         }
     }
@@ -628,11 +632,15 @@ pub async fn execute_scheduled_action_with_job_options(
         let source_id = build_source_id(db, &db.name);
         match action {
             ScheduledAction::RestoreTest => {
+                let allow_source = job_opts.allow_restore_test_on_source_server
+                    || (job_opts.job_id_slug.is_none()
+                        && cfg.schedule.allow_restore_test_on_source_server);
                 let live_verifier = resolve_live_restore_verifier(
                     cfg,
                     db,
                     job_opts.encrypt_connection,
                     job_opts.job_id_slug.as_deref(),
+                    allow_source,
                 );
                 match execute_automated_restore_test_with_timelines(
                     cfg,
@@ -1504,6 +1512,7 @@ pub async fn execute_named_backup_job_with_options(
             None
         },
         notify_on_failure,
+        allow_restore_test_on_source_server: job.schedule.allow_restore_test_on_source_server,
         defer_dms_ping: true,
     };
 
@@ -1673,17 +1682,215 @@ pub(crate) fn filter_notify_config_for_success_confirmation(
     }
 }
 
+fn normalize_endpoint_host(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| raw.trim())
+        .to_ascii_lowercase();
+    if trimmed == "localhost"
+        || trimmed == "::1"
+        || trimmed.starts_with("127.")
+        || trimmed == "::ffff:127.0.0.1"
+    {
+        "127.0.0.1".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn same_db_endpoint(conn: &DbmsConnectionConfig, db: &DatabaseTargetConfig) -> bool {
+    if conn.engine != db.engine {
+        return false;
+    }
+    let default_port = match conn.engine {
+        DatabaseEngine::MsSql => 1433,
+        DatabaseEngine::PostgreSql => 5432,
+    };
+    let conn_inst = conn
+        .instance_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let db_inst = db
+        .instance_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    normalize_endpoint_host(&conn.host) == normalize_endpoint_host(&db.host)
+        && conn.port.unwrap_or(default_port) == db.port.unwrap_or(default_port)
+        && conn_inst == db_inst
+}
+
+fn same_conn_endpoint(a: &DbmsConnectionConfig, b: &DbmsConnectionConfig) -> bool {
+    if a.engine != b.engine {
+        return false;
+    }
+    let default_port = match a.engine {
+        DatabaseEngine::MsSql => 1433,
+        DatabaseEngine::PostgreSql => 5432,
+    };
+    let a_inst = a
+        .instance_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let b_inst = b
+        .instance_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    normalize_endpoint_host(&a.host) == normalize_endpoint_host(&b.host)
+        && a.port.unwrap_or(default_port) == b.port.unwrap_or(default_port)
+        && a_inst == b_inst
+}
+
+/// Classification of where automated restore tests will execute (Single Source of Truth for
+/// Dashboard, Backup Jobs, Settings, and `doctor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreTestTargetKind {
+    Disabled,
+    ArchiveOnly,
+    DedicatedStandby(String),
+    SourceServerExplicit(String),
+}
+
+/// Resolves the human-readable target classification for automated restore tests.
+#[must_use]
+pub fn describe_restore_test_target(
+    cfg: &DaemonConfig,
+    job: Option<&crate::jobs::BackupJobConfig>,
+) -> RestoreTestTargetKind {
+    let (enabled, allow_source, job_id, source_conn) = match job {
+        Some(j) => (
+            j.schedule.restore_test_enabled,
+            j.schedule.allow_restore_test_on_source_server,
+            Some(j.id.as_str()),
+            cfg.connections
+                .iter()
+                .find(|c| c.enabled && c.id.eq_ignore_ascii_case(&j.connection_id)),
+        ),
+        None => (
+            cfg.schedule.restore_test_enabled,
+            cfg.schedule.allow_restore_test_on_source_server,
+            None,
+            None,
+        ),
+    };
+    if !enabled {
+        return RestoreTestTargetKind::Disabled;
+    }
+    for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+        let matches_job = match (
+            task.source_job_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            job_id,
+        ) {
+            (Some(tj), Some(jj)) => tj.eq_ignore_ascii_case(jj),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if !matches_job {
+            continue;
+        }
+        if let Some(target_conn) = cfg
+            .connections
+            .iter()
+            .find(|c| c.enabled && c.id.eq_ignore_ascii_case(&task.target_connection_id))
+        {
+            let is_dedicated = match source_conn {
+                Some(src) => !same_conn_endpoint(src, target_conn),
+                None => cfg
+                    .databases
+                    .iter()
+                    .filter(|d| d.enabled)
+                    .all(|db| !same_db_endpoint(target_conn, db)),
+            };
+            if is_dedicated {
+                return RestoreTestTargetKind::DedicatedStandby(format!(
+                    "{} ({})",
+                    target_conn.name, target_conn.host
+                ));
+            }
+        }
+    }
+    if allow_source {
+        let label = source_conn
+            .map(|c| format!("{} ({})", c.name, c.host))
+            .or_else(|| {
+                cfg.databases
+                    .iter()
+                    .find(|d| d.enabled)
+                    .map(|d| d.host.clone())
+            })
+            .unwrap_or_else(|| "source host".to_string());
+        RestoreTestTargetKind::SourceServerExplicit(label)
+    } else {
+        RestoreTestTargetKind::ArchiveOnly
+    }
+}
+
+/// Formats `RestoreTestTargetKind` in English or German for Dashboard, UI hints, and `doctor`.
+#[must_use]
+pub fn format_restore_test_target_label(
+    kind: &RestoreTestTargetKind,
+    locale: db2worm_core::Locale,
+) -> String {
+    match (kind, locale) {
+        (RestoreTestTargetKind::Disabled, db2worm_core::Locale::De) => {
+            "deaktiviert (Opt-in — nur Archivprüfung bei manuellem Start)".to_string()
+        }
+        (RestoreTestTargetKind::Disabled, db2worm_core::Locale::En) => {
+            "disabled (opt-in — archive verification only until enabled)".to_string()
+        }
+        (RestoreTestTargetKind::ArchiveOnly, db2worm_core::Locale::De) => {
+            "nur Archivprüfung (kein dedizierter Standby-Server; Quellserver geschützt)".to_string()
+        }
+        (RestoreTestTargetKind::ArchiveOnly, db2worm_core::Locale::En) => {
+            "archive verification only (no dedicated standby target; source server protected)"
+                .to_string()
+        }
+        (RestoreTestTargetKind::DedicatedStandby(name), db2worm_core::Locale::De) => {
+            format!("dedizierter Standby-Server '{name}'")
+        }
+        (RestoreTestTargetKind::DedicatedStandby(name), db2worm_core::Locale::En) => {
+            format!("dedicated standby '{name}'")
+        }
+        (RestoreTestTargetKind::SourceServerExplicit(name), db2worm_core::Locale::De) => {
+            format!("Quellserver '{name}' (ausdrücklich erlaubt)")
+        }
+        (RestoreTestTargetKind::SourceServerExplicit(name), db2worm_core::Locale::En) => {
+            format!("source server '{name}' (explicitly enabled)")
+        }
+    }
+}
+
 /// Resolves a live database verifier for automated restore tests (`RestoreTest`):
-/// 1) Dedicated enabled Warm-Standby target matching this DB, engine, and optional `job_id` (offloads production server),
-/// 2) Exact matching enabled DBMS connection (same engine + host + port + instance — NEVER an unrelated server, #114!),
-/// 3) The database target itself preserving `encrypt_connection` (isolated side-by-side `<db>_RestoreTest` + guaranteed `DROP DATABASE`).
+/// 1) Dedicated enabled Warm-Standby target on a DIFFERENT host/port/instance (offloads production server),
+/// 2) ONLY when `allow_on_source_server = true` (explicit operator opt-in), allow targeting the
+///    source database host itself (`<db>_RestoreTest` with volume space + ownership guards),
+/// 3) Otherwise returns `None` (archive verification only — NEVER silently restores onto production!).
 fn resolve_live_restore_verifier(
     cfg: &DaemonConfig,
     db: &crate::config::DatabaseTargetConfig,
     encrypt_connection: bool,
     job_id_slug: Option<&str>,
+    allow_on_source_server: bool,
 ) -> Option<LiveDbRestoreVerifier> {
-    // 1) Prefer an explicitly configured standby/mirror task target matching this DB, job, and engine.
+    let reserve_bytes = cfg
+        .server
+        .min_free_disk_gb
+        .saturating_mul(db2worm_core::GIB);
+    let mut same_host_standby_match: Option<(DbmsConnectionConfig, Option<PathBuf>)> = None;
+
+    // 1) Prefer an explicitly configured standby/mirror task targeting a DEDICATED off-host server.
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
         let matches_job = match (
             task.source_job_id
@@ -1707,32 +1914,47 @@ fn resolve_live_restore_verifier(
                     && c.id.eq_ignore_ascii_case(&task.target_connection_id)
             })
         {
-            return Some(LiveDbRestoreVerifier::new(
-                conn.clone(),
-                cfg.data_dir.clone(),
-                task.relocate_data_dir.clone(),
-            ));
+            if !same_db_endpoint(conn, db) {
+                return Some(LiveDbRestoreVerifier::new_with_reserve(
+                    conn.clone(),
+                    cfg.data_dir.clone(),
+                    task.relocate_data_dir.clone(),
+                    reserve_bytes,
+                ));
+            }
+            if same_host_standby_match.is_none() {
+                same_host_standby_match = Some((conn.clone(), task.relocate_data_dir.clone()));
+            }
         }
     }
-    // 2) Fallback ONLY to an enabled connection targeting the EXACT same host/port/instance (never an unrelated server, #114!).
-    if let Some(conn) = cfg.connections.iter().find(|c| {
-        c.enabled
-            && c.engine == db.engine
-            && c.host.trim().eq_ignore_ascii_case(db.host.trim())
-            && c.port == db.port
-            && c.instance_name
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .eq_ignore_ascii_case(db.instance_name.as_deref().map(str::trim).unwrap_or(""))
-    }) {
-        return Some(LiveDbRestoreVerifier::new(
+
+    // 2) NEVER silently fall back to the production source database server!
+    if !allow_on_source_server {
+        return None;
+    }
+
+    if let Some((conn, relocate_dir)) = same_host_standby_match {
+        return Some(LiveDbRestoreVerifier::new_with_reserve(
+            conn,
+            cfg.data_dir.clone(),
+            relocate_dir,
+            reserve_bytes,
+        ));
+    }
+
+    if let Some(conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.enabled && same_db_endpoint(c, db))
+    {
+        return Some(LiveDbRestoreVerifier::new_with_reserve(
             conn.clone(),
             cfg.data_dir.clone(),
             None,
+            reserve_bytes,
         ));
     }
-    // 3) Fallback to isolated side-by-side restore test on the configured database host itself.
+
     let synthetic = DbmsConnectionConfig {
         id: format!("target-{}", db.name),
         name: db.name.clone(),
@@ -1749,10 +1971,11 @@ fn resolve_live_restore_verifier(
         sql_server_staging_dir: db.sql_server_staging_dir.clone(),
         enabled: db.enabled,
     };
-    Some(LiveDbRestoreVerifier::new(
+    Some(LiveDbRestoreVerifier::new_with_reserve(
         synthetic,
         cfg.data_dir.clone(),
         None,
+        reserve_bytes,
     ))
 }
 
@@ -2770,6 +2993,98 @@ mod tests {
         assert!(
             !healed.scoped.contains_key("job:pg-job:Log"),
             "skipped_inapplicable must clear stale job:pg-job:Log scope (#67)"
+        );
+    }
+
+    #[test]
+    fn resolve_live_restore_verifier_never_silently_falls_back_to_source_server() {
+        let mut cfg = DaemonConfig::default();
+        let prod_conn = crate::jobs::DbmsConnectionConfig {
+            id: "prod-sql".to_string(),
+            name: "Prod SQL 2019".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("db2worm".to_string()),
+            password_env: Some("DB2WORM_MSSQL_PW".to_string()),
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let db = prod_conn.to_database_target("ERP", &crate::jobs::JobOptionsConfig::default());
+        cfg.connections.push(prod_conn.clone());
+
+        // 1) Without a dedicated standby target and without explicit opt-in -> MUST return None!
+        assert!(resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), false).is_none());
+
+        // 2) Same-host standby alias (`localhost:1433` vs `127.0.0.1:1433`) without opt-in -> MUST still return None!
+        let mut alias_conn = prod_conn.clone();
+        alias_conn.id = "alias-sql".to_string();
+        alias_conn.host = "localhost".to_string();
+        cfg.connections.push(alias_conn);
+        cfg.restore_tasks
+            .push(crate::jobs::RestoreMirrorTaskConfig {
+                id: "rt-alias".to_string(),
+                name: "Alias Task".to_string(),
+                enabled: true,
+                source_job_id: Some("job-erp".to_string()),
+                source_database: "*".to_string(),
+                target_connection_id: "alias-sql".to_string(),
+                ..Default::default()
+            });
+        assert!(resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), false).is_none());
+
+        // 3) Explicit opt-in (`allow_on_source_server = true`) -> returns Some(...)
+        assert!(resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), true).is_some());
+
+        // 4) Dedicated off-host standby server -> returns Some(...) even with `allow_on_source_server = false`!
+        let mut hotspare = prod_conn;
+        hotspare.id = "hotspare-sql".to_string();
+        hotspare.name = "Hotspare B".to_string();
+        hotspare.host = "100.64.0.25".to_string();
+        cfg.connections.push(hotspare);
+        cfg.restore_tasks
+            .push(crate::jobs::RestoreMirrorTaskConfig {
+                id: "rt-hotspare".to_string(),
+                name: "Hotspare Task".to_string(),
+                enabled: true,
+                source_job_id: Some("job-erp".to_string()),
+                source_database: "*".to_string(),
+                target_connection_id: "hotspare-sql".to_string(),
+                ..Default::default()
+            });
+        assert!(resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), false).is_some());
+
+        // Target descriptor reflects Disabled / DedicatedStandby / ArchiveOnly / SourceServerExplicit cleanly
+        let mut job = crate::jobs::BackupJobConfig {
+            id: "job-erp".to_string(),
+            name: "ERP Job".to_string(),
+            connection_id: "prod-sql".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            describe_restore_test_target(&cfg, Some(&job)),
+            RestoreTestTargetKind::Disabled
+        );
+        job.schedule.restore_test_enabled = true;
+        assert_eq!(
+            describe_restore_test_target(&cfg, Some(&job)),
+            RestoreTestTargetKind::DedicatedStandby("Hotspare B (100.64.0.25)".to_string())
+        );
+        cfg.restore_tasks.clear();
+        assert_eq!(
+            describe_restore_test_target(&cfg, Some(&job)),
+            RestoreTestTargetKind::ArchiveOnly
+        );
+        job.schedule.allow_restore_test_on_source_server = true;
+        assert_eq!(
+            describe_restore_test_target(&cfg, Some(&job)),
+            RestoreTestTargetKind::SourceServerExplicit("Prod SQL 2019 (127.0.0.1)".to_string())
         );
     }
 }

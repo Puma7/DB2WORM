@@ -230,15 +230,112 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            let actionable = ActionableError::new(
-                op_id,
-                "E_DAEMON",
-                err.to_string(),
-                translate(Locale::En, MessageKey::NextStepCheckLogs),
-            );
+            let next_step = derive_cli_next_step(err.as_ref(), Locale::En);
+            let actionable = ActionableError::new(op_id, "E_DAEMON", err.to_string(), next_step);
             error!("{actionable}");
             eprintln!("{actionable}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Maps configuration, TOML, network, storage, and database CLI errors to concrete next steps
+/// instead of printing the generic `NextStepCheckLogs` fallback for every failure.
+fn derive_cli_next_step(err: &(dyn std::error::Error + 'static), locale: Locale) -> String {
+    if let Some(cfg_err) = err.downcast_ref::<db2worm_daemon::ConfigError>() {
+        return derive_config_error_next_step(cfg_err, locale);
+    }
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("db2worm_admin_token") || lower.contains("non-loopback") {
+        return "Set an admin token via `db2wormd auth set --config <path> --generate` (or env DB2WORM_ADMIN_TOKEN), or keep bind_addr on 127.0.0.1:8742.".to_string();
+    }
+    if lower.contains("not found. run `db2wormd init-config") {
+        return "Create a starter config with `db2wormd init-config --output <path>` or pass the existing file via `--config <path>`.".to_string();
+    }
+    if lower.contains("tailscale") {
+        return translate(locale, MessageKey::NextStepCheckTailscale).to_string();
+    }
+    if lower.contains("worm") || lower.contains("quota") || lower.contains("auto-lock") {
+        return translate(locale, MessageKey::NextStepCheckWormConfig).to_string();
+    }
+    if lower.contains("sql server") || lower.contains("tds") || lower.contains("mssql") {
+        return translate(locale, MessageKey::NextStepCheckMssqlAuth).to_string();
+    }
+    translate(locale, MessageKey::NextStepCheckLogs).to_string()
+}
+
+fn extract_duplicate_toml_key(raw: &str) -> Option<&str> {
+    let (_, rest) = raw.split_once("duplicate key `")?;
+    let (key, _) = rest.split_once('`')?;
+    let clean = key.trim();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn derive_config_error_next_step(err: &db2worm_daemon::ConfigError, _locale: Locale) -> String {
+    match err {
+        db2worm_daemon::ConfigError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::NotFound => {
+                "Run `db2wormd init-config --output <path>` to create a starter config, or pass the correct path via `--config`.".to_string()
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "Verify read/write permissions on db2worm.toml (Administrators/SYSTEM on Windows or the db2worm service user on Linux).".to_string()
+            }
+            _ => "Verify the configuration file path, mount availability, and permissions, then retry `db2wormd doctor`.".to_string(),
+        },
+        db2worm_daemon::ConfigError::TomlReadFile { path, source } => {
+            let detail = source.to_string();
+            if let Some(key) = extract_duplicate_toml_key(&detail) {
+                format!(
+                    "Remove the conflicting `{key} = []` line in '{}' or replace it with your `[[{key}]]` block, then re-run `db2wormd doctor --config {}`.",
+                    path.display(),
+                    path.display()
+                )
+            } else {
+                format!(
+                    "Fix the TOML syntax error in '{}' at the reported line/column (use single quotes for Windows backslashes like 'C:\\Backup'), then re-run `db2wormd doctor --config {}`.",
+                    path.display(),
+                    path.display()
+                )
+            }
+        }
+        db2worm_daemon::ConfigError::TomlRead(source) => {
+            let detail = source.to_string();
+            if let Some(key) = extract_duplicate_toml_key(&detail) {
+                format!(
+                    "Remove the conflicting `{key} = []` line in db2worm.toml or replace it with your `[[{key}]]` block."
+                )
+            } else {
+                "Fix the TOML syntax error at the reported line/column in db2worm.toml and re-run `db2wormd doctor`.".to_string()
+            }
+        }
+        db2worm_daemon::ConfigError::TomlWrite(_) => {
+            "Check that all configuration fields contain valid TOML values and re-save.".to_string()
+        }
+        db2worm_daemon::ConfigError::Validation(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("password_env") || lower.contains("env") || lower.contains("reserved") {
+                "Choose a custom non-reserved environment variable name (e.g. DB2WORM_MSSQL_PASSWORD) in db2worm.toml and store the secret via Settings or your service environment.".to_string()
+            } else if lower.contains("tailscale") || lower.contains("network_profile") {
+                "Set `tailscale_target_ip` to your NAS Tailscale IP (100.64.0.0/10) or set `network_profile = \"offline_lan\"` in db2worm.toml.".to_string()
+            } else if lower.contains("smb_unc")
+                || lower.contains("local_path")
+                || lower.contains("s3_")
+                || lower.contains("storage")
+            {
+                "Configure a single valid target under `[storage]` (`smb_unc`, `s3_endpoint` + `s3_bucket`, or `local_path`) and comment out unused target keys, then run `db2wormd doctor`.".to_string()
+            } else if lower.contains("hour")
+                || lower.contains("minute")
+                || lower.contains("weekday")
+                || lower.contains("interval")
+                || lower.contains("schedule")
+            {
+                "Correct the out-of-range schedule values in `[schedule]` / `[[jobs.schedule]]` (hours 0..=23, minutes 0..=59, weekdays 1..=7) and re-run `db2wormd doctor`.".to_string()
+            } else if lower.contains("hotspare") || lower.contains("overwrite") || lower.contains("source") {
+                "Point the standby restore task to a dedicated target instance or distinct database name so it can never overwrite a live source database.".to_string()
+            } else {
+                "Fix the reported setting in db2worm.toml and verify with `db2wormd doctor --config <path>`.".to_string()
+            }
         }
     }
 }
@@ -1044,8 +1141,14 @@ mod tests {
         );
 
         let sun_test = Utc.with_ymd_and_hms(2026, 12, 20, 6, 5, 0).unwrap();
+        // Default schedule leaves weekly restore test disabled (explicit opt-in).
+        assert!(due_actions_at(&sched, OperatingMode::Test, sun_test).is_empty());
+        let sched_rt = ScheduleConfig {
+            restore_test_enabled: true,
+            ..sched.clone()
+        };
         assert_eq!(
-            due_actions_at(&sched, OperatingMode::Test, sun_test),
+            due_actions_at(&sched_rt, OperatingMode::Test, sun_test),
             vec![ScheduledAction::RestoreTest]
         );
         // Boundary checks for diff_start_hour, diff_end_hour, log_offset_minute, weekday (kill scheduler mutants)
@@ -1287,8 +1390,17 @@ mod tests {
 
         // Next scheduled run lookup (#68)
         let sun_after_test = Utc.with_ymd_and_hms(2026, 12, 20, 6, 5, 0).unwrap();
+        assert_eq!(
+            next_due_action_after(
+                &sched,
+                OperatingMode::Test,
+                ScheduledAction::RestoreTest,
+                sun_after_test,
+            ),
+            None
+        );
         let next_restore = next_due_action_after(
-            &sched,
+            &sched_rt,
             OperatingMode::Test,
             ScheduledAction::RestoreTest,
             sun_after_test,
@@ -4335,6 +4447,7 @@ mod tests {
                     logical_name: "SalesDb".to_string(),
                     file_type: "D".to_string(),
                     physical_name: r"C:\SQL\SalesDb.mdf".to_string(),
+                    size_bytes: None,
                 }],
                 has_backup_checksums: Some(true),
             }),
@@ -6163,5 +6276,51 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn cli_next_step_maps_toml_duplicate_key_and_validation_errors_specifically() {
+        let dir = tempfile::tempdir().unwrap();
+        let dup_path = dir.path().join("dup.toml");
+        std::fs::write(&dup_path, "jobs = []\n[[jobs]]\nid = \"a\"\n").unwrap();
+        let dup_err: Box<dyn std::error::Error> =
+            Box::new(DaemonConfig::load(&dup_path).unwrap_err());
+        let dup_step = derive_cli_next_step(dup_err.as_ref(), Locale::En);
+        assert!(dup_step.contains("jobs = []"), "got: {dup_step}");
+        assert!(dup_step.contains("[[jobs]]"), "got: {dup_step}");
+        assert!(dup_step.contains("dup.toml"), "got: {dup_step}");
+
+        let syntax_path = dir.path().join("bad.toml");
+        std::fs::write(&syntax_path, "bind_addr = [unclosed").unwrap();
+        let syn_err: Box<dyn std::error::Error> =
+            Box::new(DaemonConfig::load(&syntax_path).unwrap_err());
+        let syn_step = derive_cli_next_step(syn_err.as_ref(), Locale::En);
+        assert!(syn_step.contains("bad.toml"), "got: {syn_step}");
+        assert!(syn_step.contains("TOML syntax"), "got: {syn_step}");
+
+        let pw_err: Box<dyn std::error::Error> = Box::new(db2worm_daemon::ConfigError::Validation(
+            "password_env 'PATH' is reserved".to_string(),
+        ));
+        let pw_step = derive_cli_next_step(pw_err.as_ref(), Locale::En);
+        assert!(
+            pw_step.contains("non-reserved environment variable"),
+            "got: {pw_step}"
+        );
+
+        let ts_err: Box<dyn std::error::Error> = Box::new(db2worm_daemon::ConfigError::Validation(
+            "tailscale_target_ip required under tailscale_strict".to_string(),
+        ));
+        let ts_step = derive_cli_next_step(ts_err.as_ref(), Locale::En);
+        assert!(ts_step.contains("offline_lan"), "got: {ts_step}");
+
+        let st_err: Box<dyn std::error::Error> = Box::new(db2worm_daemon::ConfigError::Validation(
+            "storage target smb_unc or local_path required".to_string(),
+        ));
+        assert!(derive_cli_next_step(st_err.as_ref(), Locale::En).contains("[storage]"));
+
+        let missing_err: Box<dyn std::error::Error> = Box::new(db2worm_daemon::ConfigError::Io(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+        ));
+        assert!(derive_cli_next_step(missing_err.as_ref(), Locale::En).contains("init-config"));
     }
 }

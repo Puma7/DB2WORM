@@ -781,11 +781,28 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
       </div>
 
-      <div class="field-grid-3" style="margin-top:14px;">
+      <div class="field-grid-2" style="margin-top:14px;">
+        <div class="field">
+          <input type="hidden" name="restore_test_enabled_present" value="1" />
+          <label class="check-row">
+            <input type="checkbox" id="restore_test_enabled" name="restore_test_enabled" value="true"{% if cfg_restore_test_enabled %} checked{% endif %} />
+            <span>{% if is_de %}Wöchentlichen Restore-Test aktivieren (Opt-in){% else %}Enable weekly automated restore test (Opt-in){% endif %}</span>
+          </label>
+        </div>
+        <div class="field">
+          <input type="hidden" name="allow_restore_test_on_source_server_present" value="1" />
+          <label class="check-row">
+            <input type="checkbox" id="allow_restore_test_on_source_server" name="allow_restore_test_on_source_server" value="true"{% if cfg_allow_restore_test_on_source_server %} checked{% endif %} />
+            <span>{% if is_de %}Live-Restore-Test auf Quell-/Produktionsserver ausdrücklich erlauben{% else %}Explicitly allow live restore test on source/production server{% endif %}</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="field-grid-3" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="restore_test_weekday">
             {% if is_de %}Restore-Test Wochentag{% else %}Restore Test Weekday{% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wochentag für die automatische wöchentliche Wiederherstellungsprüfung: lädt Archive in einen Temp-Ordner (SHA-256 + Entschlüsselung) und spielt isoliert als temporäre &lt;db&gt;_RestoreTest-DB + Konsistenzprüfung ein (bevorzugt auf separatem Standby-/Test-Server, sonst per Fallback auf derselben Instanz — überschreibt NIEMALS die Produktivdatenbank!).{% else %}Weekday for the automated weekly restore check: downloads archives into a temp dir (SHA-256 + decryption) and runs an isolated live restore + integrity check into a temporary &lt;db&gt;_RestoreTest DB (prefers a separate standby/test server, falls back to the same instance if none is configured — NEVER overwrites your production database!).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wochentag für die automatische wöchentliche Wiederherstellungsprüfung (standardmäßig deaktiviert / Opt-in). Ohne dedizierten Standby-Server und ohne ausdrückliche Freigabe für den Quellserver erfolgt ausschließlich eine Archiv-/SHA-256-Prüfung ohne Last auf dem Produktiv-SQL-Server.{% else %}Weekday for automated weekly restore verification (disabled / opt-in by default). Without a dedicated standby server and without explicit source-server opt-in, DB2WORM performs archive/SHA-256 verification only and never touches the production SQL Server.{% endif %}">?</span>
           </label>
           <select id="restore_test_weekday" name="restore_test_weekday" onchange="updateLiveSchedulePreview()">
             <option value="1"{% if cfg_restore_test_weekday == 1 %} selected{% endif %}>{% if is_de %}Montag{% else %}Monday{% endif %}</option>
@@ -813,8 +830,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
       </div>
       <div class="small muted" style="margin-top:8px;">
-        <span class="badge badge-ok" style="margin-right:6px;">✓ {% if is_de %}Überschreibt niemals Produktivdatenbanken{% else %}Never overwrites production databases{% endif %}</span>
-        {% if is_de %}Der Restore-Test lädt die neueste Kette vom NAS in einen Temp-Ordner (SHA-256 &amp; Entschlüsselung) und führt danach eine isolierte Live-Wiederherstellung + <code>DBCC CHECKDB</code> / <code>pg_restore</code> in eine temporäre <code>&lt;db&gt;_RestoreTest</code>-Datenbank mit sofortigem <code>DROP DATABASE</code> aus. Ist ein separater Standby-/Test-Server unter <em>Restore &amp; Mirror</em> eingerichtet, läuft dies komplett ausgelagert dort; <strong>ohne Standby-Ziel</strong> erfolgt der isolierte <code>_RestoreTest</code>-Fallback auf derselben Server-Instanz (benötigt dort temporär Plattenplatz &amp; CPU/I/O, überschreibt die Produktiv-DB aber niemals).{% else %}Restore verification downloads the latest chain into a temp folder (SHA-256 &amp; decryption) and then executes an isolated live restore + <code>DBCC CHECKDB</code> / <code>pg_restore</code> into a temporary <code>&lt;db&gt;_RestoreTest</code> database followed by immediate <code>DROP DATABASE</code>. When a dedicated standby/test server is configured under <em>Restore &amp; Mirror</em>, it runs offloaded there; <strong>without a standby target</strong>, it falls back to side-by-side <code>&lt;db&gt;_RestoreTest</code> on the same DB instance (incurring temporary disk &amp; CHECKDB load there, while never overwriting the production DB).{% endif %}
+        <span class="badge badge-ok" style="margin-right:6px;">✓ {% if is_de %}Schützt Produktivserver &amp; Plattenplatz{% else %}Protects production server &amp; disk space{% endif %}</span>
+        {% if is_de %}Wöchentliche Live-Restore-Tests sind standardmäßig <strong>aus (Opt-in)</strong> und fallen <strong>niemals still</strong> auf den Produktivserver zurück. Vor jedem Download und vor jedem <code>RESTORE</code> prüft DB2WORM den freien lokalen Speicher sowie die SQL-Server-Ziel-Volumes (<code>RESTORE FILELISTONLY</code> + <code>sys.dm_os_volume_stats</code>) und löscht eine bestehende <code>&lt;db&gt;_RestoreTest</code>-DB nur, wenn sie nachweislich von DB2WORM angelegt wurde.{% else %}Weekly live restore tests are <strong>off by default (opt-in)</strong> and <strong>never silently fall back</strong> to the production server. Before downloading and before <code>RESTORE</code>, DB2WORM verifies local staging free space and SQL Server target volume space (<code>RESTORE FILELISTONLY</code> + <code>sys.dm_os_volume_stats</code>) and refuses to drop any foreign <code>&lt;db&gt;_RestoreTest</code> database not owned by DB2WORM.{% endif %}
       </div>
     </div>
 

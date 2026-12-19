@@ -368,6 +368,9 @@
   {% if !next_runs_summary.is_empty() %}
   <div class="sub-panel">
     <div class="small"><strong>{% if is_de %}Geplante Läufe:{% else %}Planned Schedule:{% endif %}</strong> {{ next_runs_summary }}</div>
+    {% if !next_restore_test_summary.is_empty() %}
+    <div class="small muted" style="margin-top:4px;"><strong>{% if is_de %}Nächster Restore-Test &amp; Ziel:{% else %}Next Restore Test &amp; Target:{% endif %}</strong> {{ next_restore_test_summary }}</div>
+    {% endif %}
   </div>
   {% endif %}
 </div>

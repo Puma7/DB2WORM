@@ -1609,11 +1609,13 @@ fn default_mssql_logical_files(db_name: &str) -> Vec<MsSqlLogicalFile> {
             logical_name: db_name.to_string(),
             physical_name: format!(r"D:\SQLData\{db_name}.mdf"),
             file_type: "D".to_string(),
+            size_bytes: None,
         },
         MsSqlLogicalFile {
             logical_name: format!("{db_name}_log"),
             physical_name: format!(r"E:\SQLLog\{db_name}_log.ldf"),
             file_type: "L".to_string(),
+            size_bytes: None,
         },
     ]
 }
