@@ -1512,7 +1512,7 @@ pub fn validate_mssql_restore_volume_space(
     if files.is_empty() {
         return Ok(());
     }
-    let mut required_by_volume: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut required_by_volume: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
     for file in files {
         let target_dir = if file.file_type.eq_ignore_ascii_case("L") {
             log_dir
@@ -1524,12 +1524,25 @@ pub fn validate_mssql_restore_volume_space(
                 "Cannot verify SQL Server free space for restore target directory '{target_dir}': no matching volume returned by sys.dm_os_volume_stats (check VIEW SERVER STATE / VIEW SERVER PERFORMANCE STATE permission) — aborting before RESTORE"
             ));
         };
+        // On Linux SQL Server (`is_linux_path_fallback = true`), `sys.dm_os_volume_stats` returns
+        // NULL mount points so separate directories on the same filesystem produce distinct paths.
+        // Aggregate fallback entries conservatively by filesystem `total_bytes` (taking the lowest
+        // reported `available_bytes`) so shared-filesystem data + log allocations are ALWAYS summed!
+        let agg_key = if vol.is_linux_path_fallback {
+            format!("linux_fs:{}", vol.total_bytes)
+        } else {
+            normalize_volume_prefix(
+                &vol.volume_mount_point,
+                is_windows_path(&vol.volume_mount_point),
+            )
+        };
         let entry = required_by_volume
-            .entry(vol.volume_mount_point.clone())
-            .or_insert((0, vol.available_bytes));
-        entry.0 = entry.0.saturating_add(file.size_bytes.unwrap_or(0));
+            .entry(agg_key)
+            .or_insert_with(|| (vol.volume_mount_point.clone(), 0, vol.available_bytes));
+        entry.1 = entry.1.saturating_add(file.size_bytes.unwrap_or(0));
+        entry.2 = entry.2.min(vol.available_bytes);
     }
-    for (mount, (required_bytes, available_bytes)) in required_by_volume {
+    for (_key, (mount, required_bytes, available_bytes)) in required_by_volume {
         let total_needed = required_bytes.saturating_add(reserve_bytes);
         if total_needed > available_bytes {
             return Err(format!(
@@ -8327,6 +8340,57 @@ mod tests {
             )
             .is_err()
         );
+        // Two separate Linux fallback dirs (`/var/opt/mssql/data` and `/var/opt/mssql/log`) on the
+        // SAME 500 GiB filesystem MUST aggregate data (141 GiB) + log (105 GiB) + 20 GiB reserve
+        // against the single 200 GiB available space and REJECT before RESTORE!
+        let linux_two_dirs_same_fs = vec![
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql/data".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: true,
+            },
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql/log".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: true,
+            },
+        ];
+        assert!(
+            validate_mssql_restore_volume_space(
+                &files,
+                "/var/opt/mssql/data",
+                "/var/opt/mssql/log",
+                &linux_two_dirs_same_fs,
+                20 * GIB,
+            )
+            .is_err(),
+            "two Linux fallback dirs on the same filesystem must combine data + log allocations"
+        );
+        // Distinct Linux filesystems (different total_bytes) with ample space each pass cleanly.
+        let linux_two_distinct_fs = vec![
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql/data".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: true,
+            },
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql/log".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 300 * GIB,
+                is_linux_path_fallback: true,
+            },
+        ];
+        validate_mssql_restore_volume_space(
+            &files,
+            "/var/opt/mssql/data",
+            "/var/opt/mssql/log",
+            &linux_two_distinct_fs,
+            20 * GIB,
+        )
+        .expect("distinct Linux filesystems with sufficient space each should pass");
         // Unmatched volume fails closed
         assert!(
             validate_mssql_restore_volume_space(

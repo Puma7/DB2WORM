@@ -830,7 +830,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
       </div>
       <div class="small muted" style="margin-top:8px;">
-        <span class="badge badge-ok" style="margin-right:6px;">✓ {% if is_de %}Schützt Produktivserver &amp; Plattenplatz{% else %}Protects production server &amp; disk space{% endif %}</span>
+        <span class="badge badge-ok" style="margin-right:6px;">✓ {% if is_de %}Überschreibt niemals Produktivdatenbanken{% else %}Never overwrites production databases{% endif %}</span>
         {% if is_de %}Wöchentliche Live-Restore-Tests sind standardmäßig <strong>aus (Opt-in)</strong> und fallen <strong>niemals still</strong> auf den Produktivserver zurück. Vor jedem Download und vor jedem <code>RESTORE</code> prüft DB2WORM den freien lokalen Speicher sowie die SQL-Server-Ziel-Volumes (<code>RESTORE FILELISTONLY</code> + <code>sys.dm_os_volume_stats</code>) und löscht eine bestehende <code>&lt;db&gt;_RestoreTest</code>-DB nur, wenn sie nachweislich von DB2WORM angelegt wurde.{% else %}Weekly live restore tests are <strong>off by default (opt-in)</strong> and <strong>never silently fall back</strong> to the production server. Before downloading and before <code>RESTORE</code>, DB2WORM verifies local staging free space and SQL Server target volume space (<code>RESTORE FILELISTONLY</code> + <code>sys.dm_os_volume_stats</code>) and refuses to drop any foreign <code>&lt;db&gt;_RestoreTest</code> database not owned by DB2WORM.{% endif %}
       </div>
     </div>

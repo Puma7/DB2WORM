@@ -1790,6 +1790,13 @@ fn standby_task_matches_job_and_db(
     }
 }
 
+type StandbyTargetMatch<'a> = (&'a DbmsConnectionConfig, Option<PathBuf>);
+
+struct StandbyTargetMatches<'a> {
+    dedicated: Option<StandbyTargetMatch<'a>>,
+    same_host: Option<StandbyTargetMatch<'a>>,
+}
+
 /// Single Source of Truth matching an eligible dedicated off-host standby connection (same engine,
 /// matching job/DB scope, and distinct endpoint from the source database server).
 #[allow(clippy::too_many_arguments)]
@@ -1801,12 +1808,9 @@ fn find_standby_target_matches<'a>(
     source_instance: Option<&str>,
     job_id_slug: Option<&str>,
     db_name: Option<&str>,
-) -> (
-    Option<(&'a DbmsConnectionConfig, Option<PathBuf>)>,
-    Option<(&'a DbmsConnectionConfig, Option<PathBuf>)>,
-) {
-    let mut dedicated: Option<(&DbmsConnectionConfig, Option<PathBuf>)> = None;
-    let mut same_host: Option<(&DbmsConnectionConfig, Option<PathBuf>)> = None;
+) -> StandbyTargetMatches<'a> {
+    let mut dedicated: Option<StandbyTargetMatch<'a>> = None;
+    let mut same_host: Option<StandbyTargetMatch<'a>> = None;
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
         if !standby_task_matches_job_and_db(task, source_engine, job_id_slug, db_name) {
             continue;
@@ -1835,7 +1839,10 @@ fn find_standby_target_matches<'a>(
             same_host = Some((conn, task.relocate_data_dir.clone()));
         }
     }
-    (dedicated, same_host)
+    StandbyTargetMatches {
+        dedicated,
+        same_host,
+    }
 }
 
 /// Classification of where automated restore tests will execute (Single Source of Truth for
@@ -1884,7 +1891,7 @@ pub fn describe_restore_test_target(
                         Some(j.id.as_str()),
                         None,
                     )
-                    .0
+                    .dedicated
                 } else {
                     let mut first_conn = None;
                     let mut all_covered = true;
@@ -1898,7 +1905,7 @@ pub fn describe_restore_test_target(
                             Some(j.id.as_str()),
                             Some(db_name),
                         )
-                        .0
+                        .dedicated
                         {
                             Some(found) => {
                                 if first_conn.is_none() {
@@ -1923,7 +1930,7 @@ pub fn describe_restore_test_target(
                     Some(j.id.as_str()),
                     None,
                 )
-                .0
+                .dedicated
             };
             if let Some((target_conn, _)) = dedicated {
                 return RestoreTestTargetKind::DedicatedStandby(format!(
@@ -1942,7 +1949,7 @@ pub fn describe_restore_test_target(
                 return RestoreTestTargetKind::Disabled;
             }
             for db in cfg.databases.iter().filter(|d| d.enabled) {
-                let (dedicated, _) = find_standby_target_matches(
+                let matches = find_standby_target_matches(
                     cfg,
                     db.engine,
                     &db.host,
@@ -1951,7 +1958,7 @@ pub fn describe_restore_test_target(
                     None,
                     Some(db.name.as_str()),
                 );
-                if let Some((target_conn, _)) = dedicated {
+                if let Some((target_conn, _)) = matches.dedicated {
                     return RestoreTestTargetKind::DedicatedStandby(format!(
                         "{} ({})",
                         target_conn.name, target_conn.host
@@ -2024,7 +2031,7 @@ fn resolve_live_restore_verifier(
         .server
         .min_free_disk_gb
         .saturating_mul(db2worm_core::GIB);
-    let (dedicated, same_host_standby_match) = find_standby_target_matches(
+    let matches = find_standby_target_matches(
         cfg,
         db.engine,
         &db.host,
@@ -2035,7 +2042,7 @@ fn resolve_live_restore_verifier(
     );
 
     // 1) Prefer an explicitly configured standby/mirror task targeting a DEDICATED off-host server.
-    if let Some((conn, relocate_dir)) = dedicated {
+    if let Some((conn, relocate_dir)) = matches.dedicated {
         return Some(LiveDbRestoreVerifier::new_with_reserve(
             conn.clone(),
             cfg.data_dir.clone(),
@@ -2049,7 +2056,7 @@ fn resolve_live_restore_verifier(
         return None;
     }
 
-    if let Some((conn, relocate_dir)) = same_host_standby_match {
+    if let Some((conn, relocate_dir)) = matches.same_host {
         return Some(LiveDbRestoreVerifier::new_with_reserve(
             conn.clone(),
             cfg.data_dir.clone(),
