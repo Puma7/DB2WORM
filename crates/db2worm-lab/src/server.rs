@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use db2worm_core::{BackupKind, Locale, OperationId};
-use db2worm_daemon::{Theme, collect_daemon_status, render_status_text};
+use db2worm_daemon::{Theme, collect_daemon_status, render_status_text, resolve_secret};
 use db2worm_notify::{NotificationMessage, Notifier};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
@@ -552,15 +552,20 @@ async fn inject_alert_handler(
     if let Err(err) = check_same_origin(&headers) {
         return err.into_response();
     }
-    let notify_cfg = {
+    let (mut notify_cfg, data_dir) = {
         let sb = controller.sandbox.read().unwrap_or_else(|p| p.into_inner());
         let cfg = sb
             .app_state
             .config
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        cfg.notify.clone()
+        (cfg.notify.clone(), sb.data_dir.clone())
     };
+    if let Some(ref mut tg) = notify_cfg.telegram
+        && tg.bot_token.is_none()
+    {
+        tg.bot_token = resolve_secret(&data_dir, &tg.bot_token_env);
+    }
     let notifier = match Notifier::new(notify_cfg) {
         Ok(n) => n,
         Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),

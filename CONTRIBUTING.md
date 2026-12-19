@@ -26,7 +26,7 @@ Every change must satisfy the standards in [AGENTS.md](AGENTS.md):
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
-   cargo llvm-cov nextest --workspace --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale/src/cli\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-lab/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web\.rs|db2worm-daemon/src/pipeline\.rs|db2worm-daemon/src/producers\.rs|db2worm-daemon/src/executor\.rs|db2worm-daemon/src/doctor\.rs)$' --fail-under-lines 95 --summary-only
+   cargo llvm-cov nextest --workspace --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale[/\\]src[/\\]cli\.rs|db2worm-db-mssql[/\\]src[/\\]client\.rs|db2worm-db-postgres[/\\]src[/\\]client\.rs|db2worm-notify[/\\]src[/\\]channels\.rs|db2worm-watch[/\\]src[/\\]main\.rs|db2worm-restore[/\\]src[/\\]main\.rs|db2worm-daemon[/\\]src[/\\]main\.rs|db2worm-lab[/\\]src[/\\]main\.rs|db2worm-daemon[/\\]src[/\\]service\.rs|db2worm-daemon[/\\]src[/\\]lib\.rs|db2worm-daemon[/\\]src[/\\]web\.rs|db2worm-daemon[/\\]src[/\\]pipeline\.rs|db2worm-daemon[/\\]src[/\\]producers\.rs|db2worm-daemon[/\\]src[/\\]executor\.rs|db2worm-daemon[/\\]src[/\\]doctor\.rs)$' --fail-under-lines 95 --summary-only
    # Run the 8 scoped mutation targets defined in .github/workflows/ci.yml (example):
    cargo mutants -p db2worm-core --file crates/db2worm-core/src/manifest.rs --file crates/db2worm-core/src/hash.rs --file crates/db2worm-core/src/i18n.rs --file crates/db2worm-core/src/observability.rs --test-tool nextest
    ```

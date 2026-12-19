@@ -103,7 +103,45 @@ if systemctl is-active --quiet db2worm.service 2>/dev/null; then
   fi
 fi
 
-# 3. Install binaries & bundled 7-Zip
+# 3. Back up existing binaries/unit and install new binaries & bundled 7-Zip (#77)
+BINS=(db2wormd db2worm-restore db2worm-watch)
+if [[ -f "${SCRIPT_DIR}/7zz" ]]; then
+  BINS+=(7zz)
+fi
+for bin in db2wormd db2worm-restore db2worm-watch 7zz; do
+  rm -f "${BIN_DIR}/${bin}.prev"
+done
+rm -f "${UNIT_PATH}.prev"
+
+rollback_upgrade() {
+  for bin in "${BINS[@]}"; do
+    if [[ -f "${BIN_DIR}/${bin}.prev" ]]; then
+      echo "Rolling back binary ${BIN_DIR}/${bin} from .prev..." >&2
+      mv -f "${BIN_DIR}/${bin}.prev" "${BIN_DIR}/${bin}" || true
+    fi
+  done
+  if [[ -f "${UNIT_PATH}.prev" ]]; then
+    echo "Rolling back systemd unit from ${UNIT_PATH}.prev..." >&2
+    mv -f "${UNIT_PATH}.prev" "${UNIT_PATH}" || true
+    systemctl daemon-reload || true
+    if [[ "${WAS_ACTIVE}" -eq 1 ]]; then
+      systemctl restart db2worm.service || true
+    fi
+  else
+    echo "Cleaning up failed fresh install unit ${UNIT_PATH}..." >&2
+    systemctl stop db2worm.service 2>/dev/null || true
+    systemctl disable db2worm.service 2>/dev/null || true
+    rm -f "${UNIT_PATH}" || true
+    systemctl daemon-reload || true
+  fi
+}
+
+for bin in "${BINS[@]}"; do
+  if [[ -f "${BIN_DIR}/${bin}" ]]; then
+    cp -pf "${BIN_DIR}/${bin}" "${BIN_DIR}/${bin}.prev"
+  fi
+done
+
 install -m 0755 "${SCRIPT_DIR}/db2wormd" "${BIN_DIR}/db2wormd"
 install -m 0755 "${SCRIPT_DIR}/db2worm-restore" "${BIN_DIR}/db2worm-restore"
 install -m 0755 "${SCRIPT_DIR}/db2worm-watch" "${BIN_DIR}/db2worm-watch"
@@ -149,40 +187,29 @@ if [[ -f "${UNIT_PATH}" ]]; then
 fi
 UNIT_TMP="$(mktemp "${UNIT_PATH}.XXXXXX")"
 trap 'rm -f "${UNIT_TMP:-}"' EXIT
-"${BIN_DIR}/db2wormd" print-systemd \
+if ! "${BIN_DIR}/db2wormd" print-systemd \
   --binary "${BIN_DIR}/db2wormd" \
   --config "${ETC_DIR}/db2worm.toml" \
   --data-dir "${DATA_DIR}" \
-  > "${UNIT_TMP}"
-if [[ ! -s "${UNIT_TMP}" ]]; then
-  echo "ERROR: print-systemd produced an empty unit file; aborting upgrade." >&2
+  > "${UNIT_TMP}" || [[ ! -s "${UNIT_TMP}" ]]; then
+  echo "ERROR: print-systemd failed or produced an empty unit file; rolling back." >&2
+  rollback_upgrade
   exit 1
 fi
 chmod 0644 "${UNIT_TMP}"
 mv -f "${UNIT_TMP}" "${UNIT_PATH}"
 UNIT_TMP=""
 
-rollback_unit() {
-  if [[ -f "${UNIT_PATH}.prev" ]]; then
-    echo "Rolling back systemd unit from ${UNIT_PATH}.prev..." >&2
-    cp -f "${UNIT_PATH}.prev" "${UNIT_PATH}"
-    systemctl daemon-reload || true
-    if [[ "${WAS_ACTIVE}" -eq 1 ]]; then
-      systemctl restart db2worm.service || true
-    fi
-  fi
-}
-
 systemctl daemon-reload
 systemctl enable db2worm.service
 if [[ "${WAS_ACTIVE}" -eq 1 ]]; then
   if ! systemctl restart db2worm.service; then
-    rollback_unit
+    rollback_upgrade
     exit 1
   fi
 else
   if ! systemctl start db2worm.service; then
-    rollback_unit
+    rollback_upgrade
     exit 1
   fi
 fi
@@ -191,7 +218,7 @@ fi
 if ! systemctl is-active --quiet db2worm.service; then
   echo "ERROR: db2worm.service failed to enter active state after start/restart!" >&2
   journalctl -u db2worm.service -n 20 --no-pager >&2 || true
-  rollback_unit
+  rollback_upgrade
   exit 1
 fi
 INSTALLED_VER="$("${BIN_DIR}/db2wormd" --version | awk '{print $2}')"
@@ -207,19 +234,24 @@ if command -v curl >/dev/null 2>&1; then
   if [[ -z "${LIVE_HEALTH}" ]]; then
     echo "ERROR: db2worm.service is active but ${HEALTH_URL} did not respond within 10s!" >&2
     journalctl -u db2worm.service -n 20 --no-pager >&2 || true
-    rollback_unit
+    rollback_upgrade
     exit 1
   fi
   if [[ "${LIVE_HEALTH}" != *"\"version\":\"${INSTALLED_VER}\""* ]]; then
     echo "ERROR: Version mismatch after upgrade! Installed=${INSTALLED_VER}, live /health=${LIVE_HEALTH}" >&2
-    rollback_unit
+    rollback_upgrade
     exit 1
   fi
 elif [[ "${FORCE_RESTART}" -ne 1 ]]; then
   echo "ERROR: curl is required to verify live /health version after start/restart (install curl or pass --force)." >&2
-  rollback_unit
+  rollback_upgrade
   exit 1
 fi
+
+rm -f "${UNIT_PATH}.prev"
+for bin in db2wormd db2worm-restore db2worm-watch 7zz; do
+  rm -f "${BIN_DIR}/${bin}.prev"
+done
 
 echo "DB2WORM ${INSTALLED_VER} installed and running. Put local unit overrides in ${DROPIN_DIR}/override.conf."
 echo "Next steps (headless Linux):"

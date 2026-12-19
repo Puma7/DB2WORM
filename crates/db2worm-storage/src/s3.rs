@@ -229,6 +229,17 @@ impl S3ObjectLockBackend {
         Ok(join_rel(&norm_prefix, &norm_rel))
     }
 
+    fn non_empty_object_key(&self, rel_path: &str) -> Result<String, StorageError> {
+        let norm_rel = normalize_rel_path(rel_path)?;
+        if norm_rel.is_empty() {
+            return Err(StorageError::InvalidPath(
+                "S3 object path must not be empty".to_string(),
+            ));
+        }
+        let norm_prefix = normalize_rel_path(&self.config.prefix)?;
+        Ok(join_rel(&norm_prefix, &norm_rel))
+    }
+
     fn canonical_bucket_uri(&self) -> String {
         format!("{}/{}", self.endpoint.base_path, self.encoded_bucket)
     }
@@ -282,7 +293,7 @@ impl S3ObjectLockBackend {
         &self,
         rel_path: &str,
     ) -> Result<ObjectLockStatus, StorageError> {
-        let key = self.object_key(rel_path)?;
+        let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
         let empty_hash = sha256_hex(b"");
@@ -496,7 +507,7 @@ impl S3ObjectLockBackend {
         no_replace: bool,
         expected_sha256: Option<&str>,
     ) -> Result<(), StorageError> {
-        let key = self.object_key(rel_dest)?;
+        let key = self.non_empty_object_key(rel_dest)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
         let (payload_hash, checksum_b64) = sha256_hex_and_base64(&data);
@@ -559,7 +570,7 @@ impl S3ObjectLockBackend {
         expected_sha256: Option<&str>,
     ) -> Result<u64, StorageError> {
         let effective_part_size = compute_effective_part_size(file_len, self.part_size)?;
-        let key = self.object_key(rel_dest)?;
+        let key = self.non_empty_object_key(rel_dest)?;
         let uri = self.canonical_object_uri(&key);
         let now = Utc::now();
 
@@ -1077,7 +1088,7 @@ impl StorageBackend for S3ObjectLockBackend {
     }
 
     async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
-        let key = self.object_key(rel_path)?;
+        let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
         let headers = build_sigv4_headers(
@@ -1111,7 +1122,7 @@ impl StorageBackend for S3ObjectLockBackend {
         rel_path: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, StorageError> {
-        let key = self.object_key(rel_path)?;
+        let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
         let headers = build_sigv4_headers(
@@ -1170,7 +1181,7 @@ impl StorageBackend for S3ObjectLockBackend {
         rel_path: &str,
         local_dest: &Path,
     ) -> Result<u64, StorageError> {
-        let key = self.object_key(rel_path)?;
+        let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
         let headers = build_sigv4_headers(
@@ -1228,7 +1239,7 @@ impl StorageBackend for S3ObjectLockBackend {
     }
 
     async fn compute_remote_sha256(&self, rel_path: &str) -> Result<(String, u64), StorageError> {
-        let key = self.object_key(rel_path)?;
+        let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
         let headers = build_sigv4_headers(
@@ -1265,7 +1276,12 @@ impl StorageBackend for S3ObjectLockBackend {
     }
 
     async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
-        let key = self.object_key(rel_path)?;
+        let norm_rel = normalize_rel_path(rel_path)?;
+        if norm_rel.is_empty() {
+            return Ok(None);
+        }
+        let norm_prefix = normalize_rel_path(&self.config.prefix)?;
+        let key = join_rel(&norm_prefix, &norm_rel);
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
         let headers = build_sigv4_headers(
@@ -1305,6 +1321,8 @@ impl StorageBackend for S3ObjectLockBackend {
     }
 
     async fn rename_no_replace(&self, from_rel: &str, to_rel: &str) -> Result<(), StorageError> {
+        let from_key = self.non_empty_object_key(from_rel)?;
+        let to_key = self.non_empty_object_key(to_rel)?;
         // Server-side CopyObject avoids downloading multi-GB objects into client RAM (#27),
         // but S3 CopyObject is capped at 5 GiB and can signal errors inside HTTP 200 XML (#120).
         let Some(src_size) = self.file_size(from_rel).await? else {
@@ -1318,8 +1336,6 @@ impl StorageBackend for S3ObjectLockBackend {
         if self.file_size(to_rel).await?.is_some() {
             return Err(StorageError::AlreadyExists(to_rel.to_string()));
         }
-        let from_key = self.object_key(from_rel)?;
-        let to_key = self.object_key(to_rel)?;
         let to_uri = self.canonical_object_uri(&to_key);
         let url = self.full_url(&to_uri, "");
         let copy_source = format!(
@@ -1389,7 +1405,7 @@ impl StorageBackend for S3ObjectLockBackend {
     }
 
     async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
-        let key = self.object_key(rel_path)?;
+        let key = self.non_empty_object_key(rel_path)?;
         // On versioned buckets, include exact `versionId` so Object Lock returns 403 instead of adding a 204 delete marker (#28).
         let version_id = self.head_version_id(&key).await?;
         self.delete_key_version(rel_path, &key, version_id.as_deref())
@@ -1397,7 +1413,7 @@ impl StorageBackend for S3ObjectLockBackend {
     }
 
     async fn delete_all_versions(&self, rel_path: &str) -> Result<usize, StorageError> {
-        let key = self.object_key(rel_path)?;
+        let key = self.non_empty_object_key(rel_path)?;
         match self.list_object_versions(rel_path).await {
             Ok(versions) if !versions.is_empty() => {
                 let mut removed = 0;
@@ -1748,6 +1764,7 @@ pub fn parse_list_objects_v2_xml(
     let mut is_truncated = false;
     let mut next_token: Option<String> = None;
     let mut saw_root = false;
+    let mut root_matched = false;
     let mut open_depth: usize = 0;
 
     let mut in_common_prefixes = false;
@@ -1761,7 +1778,10 @@ pub fn parse_list_objects_v2_xml(
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                saw_root = true;
+                if !saw_root {
+                    saw_root = true;
+                    root_matched = e.local_name().as_ref() == b"ListBucketResult";
+                }
                 open_depth = open_depth.saturating_add(1);
                 text_buf.clear();
                 match e.local_name().as_ref() {
@@ -1775,8 +1795,11 @@ pub fn parse_list_objects_v2_xml(
                     _ => {}
                 }
             }
-            Ok(Event::Empty(_)) => {
-                saw_root = true;
+            Ok(Event::Empty(e)) => {
+                if !saw_root {
+                    saw_root = true;
+                    root_matched = e.local_name().as_ref() == b"ListBucketResult";
+                }
             }
             Ok(Event::Text(e)) => {
                 let decoded = e.unescape().map_err(|err| {
@@ -1857,9 +1880,10 @@ pub fn parse_list_objects_v2_xml(
         }
     }
 
-    if !saw_root || open_depth != 0 {
+    if !saw_root || !root_matched || open_depth != 0 {
         return Err(StorageError::S3(
-            "S3 ListObjectsV2 returned incomplete or truncated XML".to_string(),
+            "S3 ListObjectsV2 returned incomplete or unexpected XML root (expected ListBucketResult)"
+                .to_string(),
         ));
     }
 
@@ -1891,6 +1915,7 @@ pub(crate) fn parse_list_object_versions_page_xml(
 
     let mut out = Vec::new();
     let mut saw_root = false;
+    let mut root_matched = false;
     let mut open_depth: usize = 0;
     let mut in_block: Option<bool> = None; // Some(false) = Version, Some(true) = DeleteMarker
     let mut text_buf = String::new();
@@ -1903,7 +1928,10 @@ pub(crate) fn parse_list_object_versions_page_xml(
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                saw_root = true;
+                if !saw_root {
+                    saw_root = true;
+                    root_matched = e.local_name().as_ref() == b"ListVersionsResult";
+                }
                 open_depth = open_depth.saturating_add(1);
                 text_buf.clear();
                 match e.local_name().as_ref() {
@@ -1920,8 +1948,11 @@ pub(crate) fn parse_list_object_versions_page_xml(
                     _ => {}
                 }
             }
-            Ok(Event::Empty(_)) => {
-                saw_root = true;
+            Ok(Event::Empty(e)) => {
+                if !saw_root {
+                    saw_root = true;
+                    root_matched = e.local_name().as_ref() == b"ListVersionsResult";
+                }
             }
             Ok(Event::Text(e)) => {
                 let decoded = e.unescape().map_err(|err| {
@@ -1980,9 +2011,10 @@ pub(crate) fn parse_list_object_versions_page_xml(
         }
     }
 
-    if !saw_root || open_depth != 0 {
+    if !saw_root || !root_matched || open_depth != 0 {
         return Err(StorageError::S3(
-            "S3 ListObjectVersions returned incomplete or truncated XML".to_string(),
+            "S3 ListObjectVersions returned incomplete or unexpected XML root (expected ListVersionsResult)"
+                .to_string(),
         ));
     }
 
@@ -2050,6 +2082,7 @@ fn parse_single_xml_text(xml: &str, target_local: &str) -> Result<Option<String>
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -2078,5 +2111,78 @@ mod tests {
             "<Error><Code>AccessDenied</Code></Error>",
         );
         assert!(matches!(denied, StorageError::AccessDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn empty_rel_path_and_non_s3_xml_root_are_rejected() {
+        let cfg = S3Config {
+            endpoint: "https://s3.example.com".to_string(),
+            region: "eu-central-1".to_string(),
+            bucket: "backups".to_string(),
+            prefix: String::new(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: None,
+            retention_days: 30,
+            multipart_part_size_bytes: 0,
+            allow_insecure_http: false,
+        };
+        let backend = S3ObjectLockBackend::new(cfg).expect("s3 config");
+        assert!(matches!(backend.file_size("").await, Ok(None)));
+        assert!(matches!(
+            backend.read_bytes("").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            backend.write_bytes("", b"x").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            backend.delete_file("").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            parse_list_objects_v2_xml("<html><body/></html>", ""),
+            Err(StorageError::S3(_))
+        ));
+        assert!(matches!(
+            parse_list_object_versions_page_xml("<html><body/></html>", "k"),
+            Err(StorageError::S3(_))
+        ));
+
+        let prefixed_cfg = S3Config {
+            endpoint: "https://s3.example.com".to_string(),
+            region: "eu-central-1".to_string(),
+            bucket: "backups".to_string(),
+            prefix: "DB2WORM".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: None,
+            retention_days: 30,
+            multipart_part_size_bytes: 0,
+            allow_insecure_http: false,
+        };
+        let prefixed = S3ObjectLockBackend::new(prefixed_cfg).expect("prefixed s3 config");
+        assert!(matches!(prefixed.file_size("").await, Ok(None)));
+        assert!(matches!(
+            prefixed.read_bytes("").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            prefixed.write_bytes("", b"x").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            prefixed.delete_file("").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            prefixed.rename_no_replace("a", "").await,
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            prefixed.rename_no_replace("", "b").await,
+            Err(StorageError::InvalidPath(_))
+        ));
     }
 }

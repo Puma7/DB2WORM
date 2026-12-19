@@ -169,6 +169,44 @@ mod tests {
             fingerprint_problems(&["Log 99 min".to_string(), "Disk 500 GB".to_string()])
         );
 
+        // IP/SocketAddr literals, numeric IPv6, and punctuated error codes must remain distinct (#76).
+        for (a, b) in [
+            (
+                "Connect 10.0.0.1:1433 failed",
+                "Connect 10.0.0.2:1433 failed",
+            ),
+            (
+                "Connect 10.0.0.1:1433 failed",
+                "Connect 10.0.0.1:1434 failed",
+            ),
+            ("Reach 10.0.0.1.", "Reach 10.0.0.2."),
+            ("Reach 10.0.0.1:1433.", "Reach 10.0.0.2:1433."),
+            ("Connect ::1 failed", "Connect ::2 failed"),
+            ("Host ::1: refused", "Host ::2: refused"),
+            ("Dial [::1]:1433", "Dial [::1]:5432"),
+            ("HTTP 401.", "HTTP 403."),
+            ("HTTP 401:", "HTTP 503:"),
+            ("SQL Err 8939,", "SQL Err 8940,"),
+        ] {
+            assert_ne!(
+                fingerprint_problems(&[a.to_string()]),
+                fingerprint_problems(&[b.to_string()]),
+                "distinct literals '{a}' and '{b}' must not collapse"
+            );
+        }
+        assert_eq!(
+            fingerprint_problems(&["HTTP 401.".to_string()]),
+            fingerprint_problems(&["HTTP 401".to_string()])
+        );
+        assert_ne!(
+            fingerprint_problems(&["HTTP .".to_string()]),
+            fingerprint_problems(&["HTTP 401".to_string()])
+        );
+        assert_eq!(
+            fingerprint_problems(&["Retry 123:456".to_string()]),
+            fingerprint_problems(&["Retry 789:012".to_string()])
+        );
+
         // Exact reminder boundary: 5h59m59s suppresses, 6h00m00s reminds!
         assert_eq!(
             evaluate_alert_state(

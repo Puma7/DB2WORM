@@ -206,14 +206,11 @@ pub trait StorageBackend: Send + Sync {
     }
 }
 
-/// Builds a unique sibling `.dl.<id>.tmp` path so interrupted downloads never leave a truncated
-/// destination file behind (#120).
+/// Builds a short, fixed-length unique sibling `.db2worm_dl_<ulid>.tmp` path so interrupted
+/// downloads never leave a truncated destination file behind and valid long archive names near
+/// the 255-byte `NAME_MAX` limit never fail with `ENAMETOOLONG` (#76, #120).
 pub(crate) fn temp_download_path(local_dest: &Path) -> std::path::PathBuf {
-    let fname = local_dest
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_string());
-    let tmp_name = format!(".{fname}.dl.{}.tmp", db2worm_core::BackupId::new());
+    let tmp_name = format!(".db2worm_dl_{}.tmp", db2worm_core::BackupId::new());
     match local_dest.parent() {
         Some(parent) => parent.join(tmp_name),
         None => std::path::PathBuf::from(tmp_name),

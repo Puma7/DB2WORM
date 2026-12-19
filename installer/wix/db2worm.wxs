@@ -14,6 +14,7 @@
         AllowSameVersionUpgrades="yes"
         DowngradeErrorMessage="A newer version of DB2WORM is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="DB2WORM" />
@@ -88,6 +89,12 @@
       <Component Id="SevenZipBundled" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01004">
         <File Id="SevenZipExe" Source="$(var.DistDir)\7z.exe" KeyPath="yes" />
         <File Id="SevenZipDll" Source="$(var.DistDir)\7z.dll" />
+      </Component>
+
+      <Component Id="LicenseDocs" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01009">
+        <File Id="ProjectLicense" Source="$(var.DistDir)\LICENSE" KeyPath="yes" />
+        <File Id="CommercialLicense" Source="$(var.DistDir)\COMMERCIAL-LICENSE.md" />
+        <File Id="SevenZipLicense" Source="$(var.DistDir)\7-Zip-License.txt" />
       </Component>
     </ComponentGroup>
 

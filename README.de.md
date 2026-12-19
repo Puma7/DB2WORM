@@ -177,27 +177,29 @@ Lade **`db2worm-*-linux-x64.tar.gz`** von [GitHub Releases](https://github.com/P
 
 ```bash
 # Kompakte Terminal-Übersicht ohne Runtime-Overhead (--lang de oder --json)
-db2wormd status --config /etc/db2worm/db2worm.toml --lang de
+sudo -u db2worm db2wormd status --config /etc/db2worm/db2worm.toml --lang de
 
 # Nicht-destruktive 6-Barrieren-Vorprüfung (gibt niemals Geheimnisse aus)
-db2wormd doctor --config /etc/db2worm/db2worm.toml --lang de
+sudo -u db2worm db2wormd doctor --config /etc/db2worm/db2worm.toml --lang de
 
 # Admin-Token ausschließlich per CLI verschlüsselt im Tresor setzen (mind. 16 Zeichen, nie via argv)
-db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
+sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
 # Oder eigenes Token über stdin übergeben:
-printf '%s\n' "$TOKEN" | db2wormd auth set --config /etc/db2worm/db2worm.toml --stdin
-db2wormd auth status --config /etc/db2worm/db2worm.toml   # zeigt Quelle: env / vault / none
-db2wormd auth clear  --config /etc/db2worm/db2worm.toml   # entfernt Tresor-Token
+printf '%s\n' "$TOKEN" | sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --stdin
+sudo -u db2worm db2wormd auth status --config /etc/db2worm/db2worm.toml   # zeigt Quelle: env / vault / none
+sudo -u db2worm db2wormd auth clear  --config /etc/db2worm/db2worm.toml   # entfernt Tresor-Token
 
 # Dienst nach jeder Token-Änderung neu starten, damit die Änderung greift:
 sudo systemctl restart db2worm
 ```
 
+> **Warnung — `sudo db2wormd auth set` niemals als `root` ausführen:** Nutze immer `sudo -u db2worm`. Ein Lauf als `root` erzeugt `0600 root:root`-Tresordateien (`.vault.key`, `.vault.lock`, `secrets.enc.json`) unter `/var/lib/db2worm`, wodurch `db2worm.service` (`User=db2worm`) beim Neustart Fail-Closed verweigert.
+
 **Drei sichere Wege zur Linux-Web-UI aus der Ferne:**
 
 1. **SSH-Portweiterleitung (null offene Ports):** `ssh -L 8742:127.0.0.1:8742 user@db-server` -> lokal `http://127.0.0.1:8742` öffnen.
-2. **Tailscale Serve (automatisches Tailnet-HTTPS + Tresor-Login):** `bind_addr = "127.0.0.1:8742"` belassen, per `db2wormd auth set --generate` + Neustart schützen, dann `tailscale serve --bg 8742` ausführen (`db2wormd` erzwingt das Login auch auf Loopback sobald ein Token aktiv ist und setzt bei `X-Forwarded-Proto: https` automatisch `; Secure` auf Session-Cookies).
-3. **Direkte Tailscale-IP:** `bind_addr = "100.x.y.z:8742"` zusammen mit `db2wormd auth set` (jeder Nicht-Loopback-Bind verweigert den Start ohne Admin-Token, und `tailscale_strict` blockiert `0.0.0.0`/LAN-Binds).
+2. **Tailscale Serve (automatisches Tailnet-HTTPS + Tresor-Login):** `bind_addr = "127.0.0.1:8742"` belassen, per `sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate` + Neustart schützen, dann `tailscale serve --bg 8742` ausführen (`db2wormd` erzwingt das Login auch auf Loopback sobald ein Token aktiv ist und setzt bei `X-Forwarded-Proto: https` automatisch `; Secure` auf Session-Cookies).
+3. **Direkte Tailscale-IP:** `bind_addr = "100.x.y.z:8742"` zusammen mit `sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate` (jeder Nicht-Loopback-Bind verweigert den Start ohne Admin-Token, und `tailscale_strict` blockiert `0.0.0.0`/LAN-Binds).
 
 > **Fail-Closed-Auth & Brute-Force-Alarmierung:** `DB2WORM_ADMIN_TOKEN` (Env-Variable) hat Vorrang vor dem Tresor. Ist eine vorhandene `secrets.enc.json` unlesbar oder korrupt, verweigert `db2wormd` den Start statt die Anmeldung stillschweigend abzuschalten. `/api/secrets/*` kann `DB2WORM_ADMIN_TOKEN` niemals lesen, ändern oder löschen. Sowohl `/login` als auch API-`Authorization: Bearer`-Header erzwingen Brute-Force-Rate-Limiting (`429`), Audit-Logging und gethrottelte `CRITICAL`-Sicherheitsalarme (Webhook / Telegram / SMTP). `db2wormd doctor` prüft zusätzlich den Web-UI-Bind-Schutz (`web_ui_bind_guard`) und die Remote-Auth-Bereitschaft.
 

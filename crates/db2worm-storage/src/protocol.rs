@@ -8,7 +8,7 @@ use db2worm_core::{
     BackupId, BackupKind, BackupManifest, GIB, MANIFEST_FILE_SUFFIX, MAX_STUCK_PART_FILES,
     PART_FILE_SUFFIX, WormProtectionLevel, sanitize_identifier,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::backend::{StorageBackend, join_rel, normalize_rel_path};
 use crate::error::StorageError;
@@ -444,6 +444,9 @@ async fn cleanup_leftover_parts(
                 stuck += 1;
                 stuck_bytes = stuck_bytes.saturating_add(entry.size_bytes);
             }
+            Err(StorageError::InUse { .. }) => {
+                debug!(file = %rel, "Skipping leftover .part file currently held open by another uploader");
+            }
             Err(StorageError::NotFound(_)) => {}
             Err(other) => return Err(other),
         }
@@ -595,10 +598,12 @@ pub async fn reconstruct_manifests_in_dir(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod protocol_tests {
+    use async_trait::async_trait;
     use chrono::TimeZone;
     use tempfile::tempdir;
 
     use super::*;
+    use crate::backend::RemoteEntry;
     use crate::local::LocalStorageBackend;
 
     #[tokio::test]
@@ -823,13 +828,10 @@ mod protocol_tests {
         assert_eq!(nested_tmp.parent(), Some(Path::new("nested/dir")));
         let bare_tmp = crate::backend::temp_download_path(Path::new("dump.7z"));
         assert_eq!(bare_tmp.parent(), Some(Path::new("")));
-        assert!(
-            bare_tmp
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".dump.7z.dl.")
-        );
+        let bare_fname = bare_tmp.file_name().unwrap().to_string_lossy();
+        assert!(bare_fname.starts_with(".db2worm_dl_"));
+        assert!(bare_fname.ends_with(".tmp"));
+        assert!(bare_fname.len() <= 64);
 
         #[derive(Clone, Copy)]
         enum FailMode {
@@ -1342,5 +1344,77 @@ mod protocol_tests {
         verify_published_backup(&backend, archive_rel, manifest_rel, &m, true)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_skips_in_use_parts_and_temp_download_path_is_fixed_length() {
+        struct InUseDeleteBackend {
+            inner: LocalStorageBackend,
+        }
+
+        #[async_trait]
+        impl StorageBackend for InUseDeleteBackend {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.inner.list_dir(d).await
+            }
+            async fn write_file_from_local(&self, l: &Path, r: &str) -> Result<u64, StorageError> {
+                self.inner.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.inner.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(r).await
+            }
+            async fn read_file_to_local(&self, r: &str, l: &Path) -> Result<u64, StorageError> {
+                self.inner.read_file_to_local(r, l).await
+            }
+            async fn file_size(&self, r: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(r).await
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(r, d).await
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                Err(StorageError::InUse {
+                    path: r.to_string(),
+                    detail: "STATUS_SHARING_VIOLATION".to_string(),
+                })
+            }
+            async fn close(&self) -> Result<(), StorageError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = LocalStorageBackend::new(dir.path()).unwrap();
+        inner.ensure_dir("DB2WORM/db/FULL").await.unwrap();
+        inner
+            .write_bytes("DB2WORM/db/FULL/a.7z.part", b"active")
+            .await
+            .unwrap();
+        let backend = InUseDeleteBackend { inner };
+        let res = cleanup_leftover_parts(
+            &backend,
+            "DB2WORM/db/FULL",
+            Duration::from_secs(0),
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("InUse part must be skipped, not fail cleanup");
+        assert_eq!(res, (0, 0, 0));
+
+        let long_name = format!("{}.7z", "a".repeat(230));
+        let tmp = crate::backend::temp_download_path(&dir.path().join(long_name));
+        let tmp_fname = tmp.file_name().unwrap().to_string_lossy();
+        assert!(tmp_fname.starts_with(".db2worm_dl_"));
+        assert!(tmp_fname.ends_with(".tmp"));
+        assert!(tmp_fname.len() <= 64);
     }
 }

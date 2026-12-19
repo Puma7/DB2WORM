@@ -317,13 +317,20 @@ async fn resolve_and_validate_host(
         validate_ip_addr(ip, host_clean, allow_insecure_local)?;
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_clean, port))
-        .await
-        .map_err(|err| NotifyError::HttpTransport {
-            host: host_clean.to_string(),
-            detail: format!("DNS resolution failed: {err}"),
-        })?
-        .collect();
+    let resolved: Vec<SocketAddr> = tokio::time::timeout(
+        Duration::from_secs(HTTP_TIMEOUT_SECS),
+        tokio::net::lookup_host((host_clean, port)),
+    )
+    .await
+    .map_err(|_| NotifyError::HttpTransport {
+        host: host_clean.to_string(),
+        detail: "DNS resolution timed out".to_string(),
+    })?
+    .map_err(|err| NotifyError::HttpTransport {
+        host: host_clean.to_string(),
+        detail: format!("DNS resolution failed: {err}"),
+    })?
+    .collect();
     if resolved.is_empty() {
         return Err(NotifyError::HttpTransport {
             host: host_clean.to_string(),
@@ -650,6 +657,7 @@ async fn send_smtp(
     };
 
     let mut sent = 0usize;
+    let mut preferred_idx: usize = 0;
     for recipient in recipients {
         let to_mbox: lettre::message::Mailbox = match recipient.parse() {
             Ok(m) => m,
@@ -676,15 +684,21 @@ async fn send_smtp(
 
         let mut delivered = false;
         let mut last_err: Option<String> = None;
-        for mailer in &mailers {
-            match mailer.send(email.clone()).await {
+        for offset in 0..mailers.len() {
+            let idx = (preferred_idx + offset) % mailers.len();
+            match mailers[idx].send(email.clone()).await {
                 Ok(_) => {
+                    preferred_idx = idx;
                     sent += 1;
                     delivered = true;
                     break;
                 }
                 Err(e) => {
+                    let permanent = e.is_permanent();
                     last_err = Some(e.to_string());
+                    if permanent {
+                        break;
+                    }
                 }
             }
         }

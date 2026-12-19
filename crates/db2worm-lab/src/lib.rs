@@ -506,6 +506,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(alert_res["ok"], true);
+        assert!(
+            alert_res["delivered"].as_u64().unwrap_or(0) >= 2,
+            "expected both webhook and Telegram sink deliveries, got {alert_res}"
+        );
         assert_eq!(alert_res["dms_pinged"], true);
 
         let long_msg = format!(

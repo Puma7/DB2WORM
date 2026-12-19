@@ -45,7 +45,13 @@ jobs:
       - name: Install PostgreSQL 17 client tools & 7-Zip
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full postgresql-client curl gnupg
+          sudo apt-get install -y --no-install-recommends 7zip curl ca-certificates gnupg
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-17
           pg_dump --version
           7z i | head -n 5
 
@@ -81,14 +87,24 @@ jobs:
           retention_days = 35
           worm_lock_days = 0
 
-          [[databases]]
-          name = "db2worm_test"
+          [[connections]]
+          id = "pg-ci"
+          name = "CI PostgreSQL 17"
           engine = "postgresql"
           host = "127.0.0.1"
           port = 5432
           username = "postgres"
           password_env = "DB2WORM_PG_PASSWORD"
+          encrypt_connection = false
           enabled = true
+
+          [[jobs]]
+          id = "job-pg-ci"
+          name = "CI PostgreSQL Backup"
+          enabled = true
+          connection_id = "pg-ci"
+          selection_mode = "selected"
+          selected_databases = ["db2worm_test"]
 
           [schedule]
           full_hour_utc = 1
@@ -108,7 +124,7 @@ jobs:
           EOF
 
           ./target/debug/db2wormd doctor --config "${WORKDIR}/db2worm.toml"
-          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action full
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-ci --action full
 
           # Independent watcher audit against NAS directory (zero SQLite!)
           ./target/debug/db2worm-watch \
@@ -142,7 +158,7 @@ jobs:
       - name: Install 7-Zip
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full
+          sudo apt-get install -y --no-install-recommends 7zip
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -228,8 +244,9 @@ jobs:
           reminder_hours = 6
           EOF
 
-          ./target/debug/db2wormd doctor --config "${WORKDIR}/db2worm.toml"
+          # Take the initial regular FULL backup first so IntegrationDB exits pseudo-simple state before doctor checks production mode (#77).
           ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action full
+          ./target/debug/db2wormd doctor --config "${WORKDIR}/db2worm.toml"
 
           # Row 2 -> LOG 1
           docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \

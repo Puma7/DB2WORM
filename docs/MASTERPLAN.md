@@ -11,7 +11,7 @@
 ## 1. Core Principles (KISS, Security, Robustness, Data Sovereignty)
 
 1. **No custom backup engine, no homegrown crypto:**
-   * Native database engines handle backup & verification (MS SQL: `BACKUP DATABASE/LOG`, `CHECKSUM`, `RESTORE VERIFYONLY`, `DBCC CHECKDB`; PostgreSQL: `pg_dump` / `pg_basebackup` + WAL).
+   * Native database engines handle backup & verification (MS SQL: `BACKUP DATABASE/LOG`, `CHECKSUM`, `RESTORE VERIFYONLY`, `DBCC CHECKDB`; PostgreSQL: `pg_dump` + `pg_dumpall --globals-only` in `db2wormd`, with `pg_basebackup` + WAL PITR primitives in `db2worm-db-postgres`).
    * Official **`7zz`/`7z.exe`** (build-time SHA-256 verified in release packages; optional runtime SHA-256 pinning via `SevenZipConfig`) handles LZMA2 compression and AES-256 encryption including encrypted headers (`-mhe=on`).
 2. **Single binary, dead-simple operation:**
    * Background service (`Windows Service` / `systemd`) with a tiny embedded local Web UI (`Askama + vanilla JS`, zero Node.js build pipeline) for a handful of clear settings, live status, and guided restore. No bloated API/MCP framework required (optional read-only health/status hooks only if genuinely needed later).
@@ -81,7 +81,7 @@ flowchart TB
 2. **Zero-OS-Mount Pure-Rust SMB3 (`smb`):**
    * Eliminates `net use`, `mount.cifs`, exposed Explorer shares, Windows error `1219`, and cross-job `SYSTEM` session drops between `FULL` and `LOG`.
 3. **Honest 4-Level WORM Model & Atomic Upload Protocol:**
-   * **`Verified`**: Per-file immutability confirmed via `db2worm-watch` (Synology) or S3 `HeadObject` (V2).
+   * **`Verified`**: Per-file immutability confirmed via S3 Compliance Object Lock `HeadObject` inside `db2wormd` (while `db2worm-watch` audits Synology WriteOnce independently into `watcher_status.json`).
    * **`Configured`**: Active WORM probe passed (write -> auto-lock wait -> overwrite & delete rejected with `AccessDenied`).
    * **`SnapshotProtected`**: NAS snapshots without file-level WORM (e.g., non-ENAS UniFi UNAS, TrueNAS).
    * **`Standard`**: Mutable storage with visible risk banner.
@@ -93,7 +93,7 @@ flowchart TB
    * Completeness check against `sys.databases`, `FULL` recovery model guard, pseudo-simple detection for new DBs, foreign backup detection (`DIFF` & `LOG`), 3-step guided cutover with rollback, weekly-slice `msdb` history cleanup, dual-check local cleanup, dependency-aware NAS retention, and storage exhaustion forecasting.
 6. **Observability, Automated Restore Tests & Smart Alerting:**
    * End-to-end **`operation_id` (`ULID`)** across logs, watcher checks, and every actionable error message (problem + next step + `operation_id`), strictly redacting secrets.
-   * Scheduled automated restore tests on an isolated instance (`DBCC CHECKDB` + Top-20 table row-count comparison + optional domain SQL checks + real RTO measurement).
+   * Scheduled automated restore tests on an isolated target (`DBCC CHECKDB (DATA_PURITY)` on MS SQL / `pg_restore` validation on PostgreSQL, SHA-256 & decrypt verification, and measured duration).
    * Smart alerting with night-window awareness, deduplication, automatic recovery ("ALL CLEAR") notifications, and external Dead-Man's-Switch (`PING_URL`).
 
 ---
@@ -104,7 +104,7 @@ flowchart TB
 * **Themes:** Light mode (default) + Dark mode.
 * **Simplicity First:** Only the settings that actually matter (database connection, schedule, NAS target & WORM probe, 7-Zip encryption key, retention, alerts).
 * **History & Audit Views:** Search/filter on backup & event history plus JSON/CSV export of config & restore reports.
-* **Core Dashboard:** "Recoverable up to HH:MM", database status matrix, last verified restore test + measured duration, WORM protection level, watcher status, and storage capacity forecast.
+* **Core Dashboard:** "Recoverable up to HH:MM", database status matrix, last verified restore test + measured duration, WORM protection level, warm-standby / `CHECKDB` health, and storage capacity forecast.
 * **Point-in-Time Restore Wizard:** Choose DB + timestamp (`STOPAT`) -> automatic chain & integrity verification -> safe default "Restore as new test DB", script export, or double-confirmed production restore.
 
 ---
@@ -125,8 +125,8 @@ flowchart TB
 * **Phase 1 (Done — `1.0.0-rc.1`):** `db2wormd` (Windows Service SCM + Linux `systemd`), SQLite WAL catalog + NAS manifest reconstruction (`db2worm-catalog`), compact embedded Web UI (Askama + vanilla JS, `en`/`de`, Light default + Dark mode, Overview, Restore, searchable History, Settings with DB/Storage/Network/Alerting forms, CSV/JSON/TOML exports).
 * **Phase 2 (Done — `1.0.0-rc.1`):** MS SQL (SQL Login + Windows Auth + `SqlBrowser`) `FULL`/`DIFF`/`LOG` + `VERIFYONLY` + readiness guard + weekly-slice `msdb` cleanup + hash-verified 7-Zip + Pure-Rust SMB3 + active WORM probe + Tailscale gate + deterministic UTC scheduler & 3-step `CutoverStateMachine` with automatic rollback + `db2wormd doctor` 6-barrier CLI.
 * **Phase 3 (Done — `1.0.0-rc.1`):** Independent NAS container `db2worm-watch` (`Dockerfile`, one-shot or continuous `--interval-secs`, `watcher_status.json`, SMTP/Webhook/Dead-Man's-Switch alerts), `(path, size, mtime)`-validated SHA-256 & LSN gap auditing, storage capacity forecast, WORM- & chain-aware retention, smart alerting (`db2worm-notify`) with dedup, recovery & Dead-Man's-Switch.
-* **Phase 4 (Done — `1.0.0-rc.1`):** Graphical PITR restore assistant (`STOPAT` for MS SQL & PostgreSQL), portable zero-SQLite `db2worm-restore` (Local, SMB3 & S3 Object Lock), automated restore tests (`execute_automated_restore_test` for MS SQL & PostgreSQL + JSON report export), offline E2E & chaos test suite (`e2e_chaos.rs`), multi-system Docker test harness (`docker/docker-compose.test.yml`), and automated cross-platform Windows WiX v4 MSI + Linux `.tar.gz` release pipeline bundling SHA-256-verified official 7-Zip (upgraded to `26.06`).
-* **Phase 5 (Done — `1.0.0-rc.1`):** Hardened Linux `systemd` installer (`packaging/linux/install.sh`), PostgreSQL adapter (`db2worm-db-postgres`: `pg_dump`/`pg_dumpall --globals-only` bundled in `.7z`/`pg_basebackup`/WAL wraparound & gap-detecting PITR), and Pure-Rust AWS SigV4 `S3ObjectLockBackend` (Compliance Mode, paginated `ListObjectsV2`, `HeadObject` lock verification).
+* **Phase 4 (Done — `1.0.0-rc.1`):** Graphical restore assistant (`STOPAT` PITR for MS SQL; timestamped snapshot restore for PostgreSQL), portable zero-SQLite `db2worm-restore` (Local, SMB3 & S3 Object Lock), automated restore tests (`execute_automated_restore_test` for MS SQL `DBCC CHECKDB (DATA_PURITY)` & PostgreSQL `pg_restore` + JSON report export), offline E2E & chaos test suite (`e2e_chaos.rs`), multi-system Docker test harness (`docker/docker-compose.test.yml`), and automated cross-platform Windows WiX v4 MSI + Linux `.tar.gz` release pipeline bundling SHA-256-verified official 7-Zip (upgraded to `26.06`).
+* **Phase 5 (Done — `1.0.0-rc.1`):** Hardened Linux `systemd` installer (`packaging/linux/install.sh`), PostgreSQL adapter (`db2worm-db-postgres`: end-to-end `pg_dump`/`pg_dumpall --globals-only` bundled in `.7z`, plus `pg_basebackup`/WAL wraparound & gap-detecting PITR library primitives), and Pure-Rust AWS SigV4 `S3ObjectLockBackend` (Compliance Mode, paginated `ListObjectsV2`, `HeadObject` lock verification).
 * **Phase 6 (Done — `1.0.0-rc.1`):** Honest multi-vendor `NasVendorProfile` presets covering Synology WriteOnce, Ubiquiti UniFi Drive (ENAS WORM vs. UNAS honestly clamped to `SnapshotProtected`), TrueNAS, S3 Object Lock, Generic SMB, and Local/USB offline targets.
 * **Phase 7 (Done — `1.0.0-rc.7`):** Multi-server `[[connections]]` & named `[[jobs]]`, autonomous Warm-Standby (`WITH STANDBY`/`NORECOVERY`) + nightly isolated `*_DB2WORM_Check` `DBCC CHECKDB (DATA_PURITY)` + confirmation-gated Emergency Failover (`WITH RECOVERY`), local AES-256-GCM Secret Vault (`secrets.enc.json`), SHA-256-verified manual Software Updater (`Stable` / `Release Candidate`), native Telegram push alerts, and 3 guided setup wizards (`/setup`).
 * **Phase 8 (Done — `1.0.0-rc.9`):** Lightweight footprint optimization (bounded Tokio threads, SQLite WAL v4 auto-vacuum/pruning, `O(L)` MS SQL chain planner, `database_summaries()` cache, zero-copy `Arc<DaemonConfig>`, shared `reqwest::Client`, `opt-level = "s"` + fat LTO), headless Linux `db2wormd status [--json]` & CLI-only `db2wormd auth set/status/clear`, Tailscale-only Bind Guard + `doctor` `web_ui_bind_guard`, throttled `CRITICAL` brute-force login alerts, standalone dev-only `db2worm-lab`, and OS-PID + wire-protocol-verified local database server auto-discovery across all 3 wizards & Settings.

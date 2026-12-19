@@ -8,6 +8,9 @@ pub enum StorageError {
     #[error("Access denied / WORM-protected resource at '{path}': {detail}")]
     AccessDenied { path: String, detail: String },
 
+    #[error("Resource is currently in use at '{path}': {detail}")]
+    InUse { path: String, detail: String },
+
     #[error("Resource not found at '{0}'")]
     NotFound(String),
 
