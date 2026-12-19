@@ -1574,6 +1574,9 @@ fn catalog_archive_sizes_for_legacy_targets(
     aggregate_per_db_catalog_sizes(&latest_full, &latest_diff, &log_sums, logs_per_day)
 }
 
+/// Maximum window size scanned directly day-by-day (10 years); bounds ring-buffer memory (`<= 87 KiB`).
+const EXACT_SCAN_MAX_LOCK_DAYS: usize = 3660;
+
 #[allow(clippy::too_many_arguments)]
 fn peak_job_runs_in_window_slice(
     sched: &JobScheduleConfig,
@@ -1589,7 +1592,7 @@ fn peak_job_runs_in_window_slice(
     diff_bytes: u64,
     log_bytes: u64,
 ) -> (u64, u64, u64) {
-    if window_days == 0 || scan_days < window_days {
+    if window_days == 0 || window_days > EXACT_SCAN_MAX_LOCK_DAYS || scan_days < window_days {
         return (0, 0, 0);
     }
     let full_action = match mode {
@@ -1611,7 +1614,10 @@ fn peak_job_runs_in_window_slice(
         1440
     };
 
-    let mut daily: Vec<(u64, u64, u64)> = Vec::with_capacity(scan_days);
+    // Fixed-cap ring buffer keeps heap allocation strictly bounded (`<= 3660 * 24` bytes)
+    // regardless of how many calendar cycle days are scanned.
+    let ring_len = window_days.clamp(1, EXACT_SCAN_MAX_LOCK_DAYS);
+    let mut ring: Vec<(u64, u64, u64)> = vec![(0, 0, 0); ring_len];
     let mut cur_f = 0u64;
     let mut cur_d = 0u64;
     let mut cur_l = 0u64;
@@ -1657,17 +1663,18 @@ fn peak_job_runs_in_window_slice(
         } else {
             0
         };
-        daily.push((f, d, l));
-        cur_f = cur_f.saturating_add(f);
-        cur_d = cur_d.saturating_add(d);
-        cur_l = cur_l.saturating_add(l);
-        if idx >= window_days {
-            let (of, od, ol) = daily[idx - window_days];
+        let slot = idx % ring_len;
+        if idx >= ring_len {
+            let (of, od, ol) = ring[slot];
             cur_f = cur_f.saturating_sub(of);
             cur_d = cur_d.saturating_sub(od);
             cur_l = cur_l.saturating_sub(ol);
         }
-        if idx + 1 >= window_days {
+        ring[slot] = (f, d, l);
+        cur_f = cur_f.saturating_add(f);
+        cur_d = cur_d.saturating_add(d);
+        cur_l = cur_l.saturating_add(l);
+        if idx + 1 >= ring_len {
             let score = u128::from(cur_f)
                 .saturating_mul(u128::from(full_bytes))
                 .saturating_add(u128::from(cur_d).saturating_mul(u128::from(diff_bytes)))
@@ -1685,9 +1692,36 @@ fn peak_job_runs_in_window_slice(
     best
 }
 
+fn schedule_recurrence_days(sched: &JobScheduleConfig) -> usize {
+    if sched.days_of_month.is_empty() {
+        // Without day-of-month selectors, period is `lcm(7, interval_days) <= 7 * 31 = 217 <= 366`.
+        return 366;
+    }
+    let mut weekday_mask: u8 = 0;
+    for &w in &sched.run_weekdays {
+        if (1..=7).contains(&w) {
+            weekday_mask |= 1 << (w - 1);
+        }
+    }
+    let strict_weekday_subset = weekday_mask != 0 && weekday_mask != 0b0111_1111;
+    let interval_anchored = sched.full_interval_hours > 24
+        && sched.full_interval_hours != 168
+        && sched.full_interval_hours < 672;
+    if strict_weekday_subset {
+        // Complete Gregorian (weekday, day-of-month, leap-year) cycle is 28 years (10,227 days);
+        // double to 56 years (20,454 days) when combined with multi-day interval parity.
+        if interval_anchored { 20_454 } else { 10_227 }
+    } else if interval_anchored {
+        10_227
+    } else {
+        // 4-year leap cycle covers every month length including Feb 29.
+        1_461
+    }
+}
+
 /// Computes the peak simultaneous `(full_count, diff_count, log_count)` locked within any
 /// `worm_lock_days` sliding window by directly evaluating `job_action_matches_at` (Single Source
-/// of Truth — handles calendar clusters, multi-day rounding, weekday/DOM intersections, and anchors).
+/// of Truth — covers full Gregorian calendar cycles, cluster dates, multi-day rounding, and anchors).
 #[allow(clippy::too_many_arguments)]
 fn peak_job_runs_in_worm_window(
     sched: &JobScheduleConfig,
@@ -1709,16 +1743,15 @@ fn peak_job_runs_in_worm_window(
         .first_full_start_utc
         .map(|dt| dt.date_naive().max(today))
         .unwrap_or(today);
-    const EXACT_SCAN_MAX_LOCK_DAYS: u32 = 3660;
-    const CALENDAR_CYCLE_DAYS: usize = 366;
-    if worm_lock_days <= EXACT_SCAN_MAX_LOCK_DAYS {
+    let cycle_days = schedule_recurrence_days(sched);
+    if (worm_lock_days as usize) <= EXACT_SCAN_MAX_LOCK_DAYS {
         let w = worm_lock_days as usize;
         peak_job_runs_in_window_slice(
             sched,
             mode,
             start_date,
             w,
-            w + CALENDAR_CYCLE_DAYS,
+            w + cycle_days,
             diff_enabled,
             diffs_per_day,
             log_enabled,
@@ -1728,14 +1761,15 @@ fn peak_job_runs_in_worm_window(
             log_bytes,
         )
     } else {
-        let cycles = u64::from(worm_lock_days / (CALENDAR_CYCLE_DAYS as u32));
-        let rem = (worm_lock_days % (CALENDAR_CYCLE_DAYS as u32)) as usize;
+        const FOUR_YEAR_CHUNK: usize = 1_461;
+        let cycles = u64::from(worm_lock_days / (FOUR_YEAR_CHUNK as u32));
+        let rem = (worm_lock_days % (FOUR_YEAR_CHUNK as u32)) as usize;
         let (fy, dy, ly) = peak_job_runs_in_window_slice(
             sched,
             mode,
             start_date,
-            CALENDAR_CYCLE_DAYS,
-            CALENDAR_CYCLE_DAYS * 2,
+            FOUR_YEAR_CHUNK,
+            FOUR_YEAR_CHUNK + cycle_days,
             diff_enabled,
             diffs_per_day,
             log_enabled,
@@ -1750,7 +1784,7 @@ fn peak_job_runs_in_worm_window(
                 mode,
                 start_date,
                 rem,
-                rem + CALENDAR_CYCLE_DAYS,
+                rem + cycle_days,
                 diff_enabled,
                 diffs_per_day,
                 log_enabled,
@@ -4064,6 +4098,26 @@ mod tests {
             &[],
         );
         assert_eq!(proj_long.estimate.full_count, 4000);
+
+        // 6) Combined weekday + day-of-month recurrence (28-year Gregorian cycle):
+        //    Wednesdays on days 1..=2 over 30-day lock hits Feb 2 + Mar 1 in leap year 2028 -> 2 FULLs!
+        sched_cfg.storage.quota_gb = 1000;
+        sched_cfg.storage.worm_lock_days = 30;
+        sched_cfg.jobs[0].estimated_db_size_gb = Some(600); // 300 GiB compressed
+        sched_cfg.jobs[0].schedule.full_interval_hours = 24;
+        sched_cfg.jobs[0].schedule.run_weekdays = vec![3]; // Wednesdays
+        sched_cfg.jobs[0].schedule.days_of_month = vec![1, 2];
+        let proj_wed_dom = estimate_job_worm_locked_space(
+            &sched_cfg,
+            &sched_cfg.jobs[0],
+            OperatingMode::Test,
+            None,
+            0,
+            &[],
+        );
+        assert_eq!(proj_wed_dom.estimate.full_count, 2);
+        assert_eq!(proj_wed_dom.estimate.full_locked_bytes, 600 * GIB);
+        assert!(proj_wed_dom.estimate.exceeds_warn_threshold);
 
         // Default compression ratio helper covers all archive formats & levels
         assert_eq!(default_compression_ratio_pct(ArchiveFormat::None, 0), 100);

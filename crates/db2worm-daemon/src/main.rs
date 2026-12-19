@@ -6523,6 +6523,46 @@ mod tests {
         assert!(setup_html.contains("w1-trial-folder-tip"));
         assert!(setup_html.contains("7-day WORM lock"));
 
+        // 3b) POST /api/worm/estimate honors first_full_start_iso and matches save_backup_job_handler.
+        let est_json: serde_json::Value = client
+            .post(format!("{base}/api/worm/estimate"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "source": "job",
+                "lang": "en",
+                "editing_id": "erp-daily",
+                "enabled": true,
+                "connection_id": "sql-prod",
+                "selection_mode": "selected",
+                "selected_databases": ["ERP"],
+                "estimated_db_size_gb": 600,
+                "full_interval_hours": 48,
+                "full_hour_utc": 1,
+                "full_minute_utc": 5,
+                "first_full_start_iso": "2026-12-18T01:05:00Z",
+                "diff_enabled": false,
+                "log_enabled": false,
+                "run_weekdays": [2],
+                "days_of_month": [1, 2],
+                "archive_format": "seven_zip",
+                "compression_level": 3,
+                "quota_gb": 1000,
+                "worm_lock_days": 30
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(est_json["ok"], serde_json::Value::Bool(true));
+        assert_eq!(est_json["estimated_locked_gb"], serde_json::json!(600));
+        assert_eq!(
+            est_json["exceeds_warn_threshold"],
+            serde_json::Value::Bool(true)
+        );
+
         // 4) Switching Test -> Production via Cutover Option A blocks without WORM confirmation.
         let cutover_blocked = client
             .post(format!("{base}/actions/cutover"))

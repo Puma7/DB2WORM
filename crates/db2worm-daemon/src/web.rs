@@ -2241,10 +2241,14 @@ struct WormEstimateRequest {
     selected_databases: Option<Vec<String>>,
     estimated_db_size_gb: Option<u64>,
     full_interval_hours: Option<u32>,
+    full_hour_utc: Option<u32>,
+    full_minute_utc: Option<u32>,
+    first_full_start_iso: Option<String>,
     diff_enabled: Option<bool>,
     diff_interval_hours: Option<u32>,
     diff_start_hour_utc: Option<u32>,
     diff_end_hour_utc: Option<u32>,
+    diff_minute_utc: Option<u32>,
     log_enabled: Option<bool>,
     log_interval_minutes: Option<u32>,
     log_offset_minute: Option<u32>,
@@ -2471,6 +2475,22 @@ async fn worm_estimate_api_handler(
             if let Some(v) = req.full_interval_hours {
                 job.schedule.full_interval_hours = v.max(1);
             }
+            if let Some(v) = req.full_hour_utc {
+                job.schedule.full_hour_utc = v;
+            }
+            if let Some(v) = req.full_minute_utc {
+                job.schedule.full_minute_utc = v;
+            }
+            if let Some(raw) = req.first_full_start_iso {
+                let trimmed = raw.trim();
+                job.schedule.first_full_start_utc = if trimmed.is_empty() {
+                    None
+                } else {
+                    DateTime::parse_from_rfc3339(trimmed)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc))
+                };
+            }
             if let Some(v) = req.diff_enabled {
                 job.schedule.diff_enabled = v;
             }
@@ -2482,6 +2502,9 @@ async fn worm_estimate_api_handler(
             }
             if let Some(v) = req.diff_end_hour_utc {
                 job.schedule.diff_end_hour_utc = v;
+            }
+            if let Some(v) = req.diff_minute_utc {
+                job.schedule.diff_minute_utc = v;
             }
             if let Some(v) = req.log_enabled {
                 job.schedule.log_enabled = v;

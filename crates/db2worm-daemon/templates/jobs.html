@@ -1170,7 +1170,12 @@
       .map(function (el) { return Number(el.value); }).filter(function (n) { return n >= 1 && n <= 7; });
     const daysOfMonth = (document.getElementById('days_of_month_csv')?.value || '')
       .split(/[,\s;]+/).map(Number).filter(function (n) { return n >= 1 && n <= 31; });
-    const rawGb = Number(document.getElementById('estimated_db_size_gb')?.value || 0);
+    const numOr = function (el, fb) {
+      if (!el || el.value === '') return fb;
+      const n = Number(el.value);
+      return Number.isFinite(n) ? n : fb;
+    };
+    const rawGb = numOr(document.getElementById('estimated_db_size_gb'), 0);
     try {
       const resp = await fetch('/api/worm/estimate', {
         method: 'POST',
@@ -1185,18 +1190,22 @@
           selection_mode: document.getElementById('selection_mode')?.value || 'selected',
           selected_databases: selectedDbs,
           estimated_db_size_gb: rawGb > 0 ? rawGb : null,
-          full_interval_hours: Number(document.getElementById('full_interval_hours')?.value || 24),
+          full_interval_hours: numOr(document.getElementById('full_interval_hours'), 24),
+          full_hour_utc: numOr(document.getElementById('full_hour_utc'), 1),
+          full_minute_utc: numOr(document.getElementById('full_minute_utc'), 5),
+          first_full_start_iso: document.getElementById('first_full_start_iso')?.value || '',
           diff_enabled: !!document.querySelector('#job-editor-form input[name="diff_enabled"]')?.checked,
-          diff_interval_hours: Number(document.getElementById('diff_interval_hours')?.value || 4),
-          diff_start_hour_utc: Number(document.getElementById('diff_start_hour_utc')?.value || 5),
-          diff_end_hour_utc: Number(document.getElementById('diff_end_hour_utc')?.value || 21),
+          diff_interval_hours: numOr(document.getElementById('diff_interval_hours'), 4),
+          diff_start_hour_utc: numOr(document.getElementById('diff_start_hour_utc'), 5),
+          diff_end_hour_utc: numOr(document.getElementById('diff_end_hour_utc'), 21),
+          diff_minute_utc: numOr(document.querySelector('#job-editor-form input[name="diff_minute_utc"]'), 5),
           log_enabled: !!document.querySelector('#job-editor-form input[name="log_enabled"]')?.checked,
-          log_interval_minutes: Number(document.getElementById('log_interval_minutes')?.value || 10),
-          log_offset_minute: Number(document.getElementById('log_offset_minute')?.value || 5),
+          log_interval_minutes: numOr(document.getElementById('log_interval_minutes'), 10),
+          log_offset_minute: numOr(document.getElementById('log_offset_minute'), 5),
           run_weekdays: runWeekdays,
           days_of_month: daysOfMonth,
           archive_format: document.getElementById('archive_format')?.value || 'seven_zip',
-          compression_level: Number(document.getElementById('compression_level')?.value || 3)
+          compression_level: numOr(document.getElementById('compression_level'), 3)
         })
       });
       if (!resp.ok || seq !== JOB_WORM_EST_SEQ) return;
