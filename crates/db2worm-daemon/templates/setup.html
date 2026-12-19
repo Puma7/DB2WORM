@@ -176,13 +176,23 @@
             {% if !cfg_timezone_is_preset && !cfg_timezone.is_empty() %}
             <option value="{{ cfg_timezone }}" selected>{{ cfg_timezone }}</option>
             {% endif %}
+            <option value="UTC"{% if cfg_timezone == "UTC" || cfg_timezone.is_empty() %} selected{% endif %}>UTC</option>
             <option value="Europe/Berlin"{% if cfg_timezone == "Europe/Berlin" %} selected{% endif %}>Europe/Berlin</option>
             <option value="Europe/Vienna"{% if cfg_timezone == "Europe/Vienna" %} selected{% endif %}>Europe/Vienna</option>
             <option value="Europe/Zurich"{% if cfg_timezone == "Europe/Zurich" %} selected{% endif %}>Europe/Zurich</option>
-            <option value="UTC"{% if cfg_timezone == "UTC" || cfg_timezone.is_empty() %} selected{% endif %}>UTC</option>
             <option value="Europe/London"{% if cfg_timezone == "Europe/London" %} selected{% endif %}>Europe/London</option>
+            <option value="Europe/Paris"{% if cfg_timezone == "Europe/Paris" %} selected{% endif %}>Europe/Paris</option>
+            <option value="Europe/Amsterdam"{% if cfg_timezone == "Europe/Amsterdam" %} selected{% endif %}>Europe/Amsterdam</option>
+            <option value="Europe/Warsaw"{% if cfg_timezone == "Europe/Warsaw" %} selected{% endif %}>Europe/Warsaw</option>
+            <option value="Europe/Madrid"{% if cfg_timezone == "Europe/Madrid" %} selected{% endif %}>Europe/Madrid</option>
+            <option value="Europe/Rome"{% if cfg_timezone == "Europe/Rome" %} selected{% endif %}>Europe/Rome</option>
             <option value="America/New_York"{% if cfg_timezone == "America/New_York" %} selected{% endif %}>America/New_York</option>
+            <option value="America/Chicago"{% if cfg_timezone == "America/Chicago" %} selected{% endif %}>America/Chicago</option>
+            <option value="America/Denver"{% if cfg_timezone == "America/Denver" %} selected{% endif %}>America/Denver</option>
             <option value="America/Los_Angeles"{% if cfg_timezone == "America/Los_Angeles" %} selected{% endif %}>America/Los_Angeles</option>
+            <option value="Asia/Tokyo"{% if cfg_timezone == "Asia/Tokyo" %} selected{% endif %}>Asia/Tokyo</option>
+            <option value="Asia/Singapore"{% if cfg_timezone == "Asia/Singapore" %} selected{% endif %}>Asia/Singapore</option>
+            <option value="Australia/Sydney"{% if cfg_timezone == "Australia/Sydney" %} selected{% endif %}>Australia/Sydney</option>
           </select>
         </div>
       </div>
@@ -589,7 +599,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
       <div class="btn-row">
         <button type="button" class="btn-secondary" onclick="wizardTestStorage('w2')">{% if is_de %}Speicher testen{% else %}Test Storage{% endif %}</button>
-        <button type="button" class="btn-secondary" onclick="wizardReconstructFrom('w2', 'w2-st-res')">{% if is_de %}NAS-Backups scannen (Reconstruct){% else %}Scan Backups from NAS (Reconstruct){% endif %}</button>
+        <button type="button" id="w2-btn-scan" class="btn-secondary" onclick="wizardReconstructFrom('w2', 'w2-st-res')">{% if is_de %}NAS-Backups scannen (Reconstruct){% else %}Scan Backups from NAS (Reconstruct){% endif %}</button>
       </div>
       <div id="w2-st-res" class="inline-result" role="status" aria-live="polite"></div>
     </div>
@@ -851,7 +861,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
               <label class="field-label" for="w3_qc_port">Port (optional)</label>
               <input id="w3_qc_port" type="number" min="1" max="65535" placeholder="1433 / 5432" />
             </div>
-            <div class="field">
+            <div class="field" id="w3_qc_instance_wrap">
               <label class="field-label" for="w3_qc_instance">MS SQL Instance</label>
               <input id="w3_qc_instance" type="text" placeholder="SQLEXPRESS" />
             </div>
@@ -982,6 +992,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   function showHub() {
+    wizardVaultedPasswords.clear();
     ['setup-hub', 'wizard-backup', 'wizard-hotspare', 'wizard-disaster'].forEach(function (id) {
       document.getElementById(id)?.classList.toggle('hidden', id !== 'setup-hub');
     });
@@ -1089,6 +1100,21 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
+  // Short-lived page-local cache so clicking "Save to Vault" keeps immediate live Test/Scan working (#72, #92).
+  const wizardVaultedPasswords = new Map();
+  let wizardScanInFlight = false;
+  let wizardScanSeq = 0;
+  function getWizardPasswordValue(inputId) {
+    const el = document.getElementById(inputId);
+    const live = el ? el.value : '';
+    return live || wizardVaultedPasswords.get(inputId) || null;
+  }
+  document.addEventListener('input', function (ev) {
+    if (ev.target && ev.target.id && wizardVaultedPasswords.has(ev.target.id)) {
+      wizardVaultedPasswords.delete(ev.target.id);
+    }
+  });
+
   async function saveWizardSecretKey(key, inputId, resId) {
     const val = document.getElementById(inputId)?.value || '';
     if (!val.trim()) {
@@ -1099,7 +1125,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     try {
       const d = await apiPost('/api/secrets/save', { key: key, value: val });
       showBox(resId, !!d.ok, d.summary || 'Saved', ['op=' + d.operation_id]);
-      if (d.ok && document.getElementById(inputId)) document.getElementById(inputId).value = '';
+      if (d.ok && document.getElementById(inputId)) {
+        wizardVaultedPasswords.set(inputId, val);
+        document.getElementById(inputId).value = '';
+      }
     } catch (e) { showBox(resId, false, String(e), []); }
   }
 
@@ -1132,7 +1161,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         instance_name: document.getElementById(prefix + '_db_instance').value,
         username: document.getElementById(prefix + '_db_user').value,
         password_env: document.getElementById(prefix + '_db_pw_env').value,
-        password_once: document.getElementById(prefix + '_db_pw_val').value || null,
+        password_once: getWizardPasswordValue(prefix + '_db_pw_val'),
         windows_auth: !!document.getElementById(prefix + '_win_auth')?.checked,
         encrypt_connection: !!document.getElementById(prefix + '_encrypt_conn')?.checked,
         trust_server_certificate: !!document.getElementById(prefix + '_trust_cert')?.checked
@@ -1156,7 +1185,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         instance_name: document.getElementById('w1_db_instance').value,
         username: document.getElementById('w1_db_user').value,
         password_env: document.getElementById('w1_db_pw_env').value,
-        password_once: document.getElementById('w1_db_pw_val').value || null,
+        password_once: getWizardPasswordValue('w1_db_pw_val'),
         windows_auth: !!document.getElementById('w1_win_auth')?.checked,
         encrypt_connection: !!document.getElementById('w1_encrypt_conn')?.checked,
         trust_server_certificate: !!document.getElementById('w1_trust_cert')?.checked
@@ -1229,7 +1258,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         vendor_profile: document.getElementById(prefix + '_vendor')?.value || null,
         smb_unc: document.getElementById(prefix + '_smb_unc').value,
         smb_username: document.getElementById(prefix + '_smb_user').value,
-        smb_password_once: document.getElementById(prefix + '_smb_pw').value || null,
+        smb_password_once: getWizardPasswordValue(prefix + '_smb_pw'),
         local_path: document.getElementById(prefix + '_local_path').value,
         s3_endpoint: document.getElementById(prefix + '_s3_endpoint').value,
         s3_region: document.getElementById(prefix + '_s3_region').value,
@@ -1273,6 +1302,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   async function wizardReconstructFrom(prefix, resId) {
+    if (wizardScanInFlight) return;
+    wizardScanInFlight = true;
+    const seq = ++wizardScanSeq;
+    const scanBtns = [document.getElementById('w2-btn-scan'), document.getElementById('w3-btn-scan')].filter(Boolean);
+    scanBtns.forEach(function (b) { b.disabled = true; });
     showBox(resId, null, IS_DE ? 'Scanne WORM-Manifeste vom Zielspeicher…' : 'Scanning WORM manifests from storage…', []);
     try {
       const payload = prefix === 'w2' ? {
@@ -1281,7 +1315,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         tailscale_target_ip: document.getElementById('w2_ts_ip').value,
         smb_unc: document.getElementById('w2_smb_unc').value,
         smb_username: document.getElementById('w2_smb_user').value,
-        smb_password_once: document.getElementById('w2_smb_pw').value || null,
+        smb_password_once: getWizardPasswordValue('w2_smb_pw'),
         local_path: document.getElementById('w2_local_path').value,
         s3_endpoint: document.getElementById('w2_s3_endpoint').value,
         s3_region: document.getElementById('w2_s3_region').value,
@@ -1289,15 +1323,22 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         subdir: document.getElementById('w2_subdir').value.trim()
       } : {
         subdir: document.getElementById('w3_subdir').value.trim(),
-        smb_password_once: document.getElementById('w3_smb_once').value || null
+        smb_password_once: getWizardPasswordValue('w3_smb_once')
       };
       const d = await apiPost('/api/wizard/reconstruct', payload);
-      if (d.ok && Array.isArray(d.databases)) {
+      if (seq === wizardScanSeq && d.ok && Array.isArray(d.databases)) {
         CATALOG_DBS = d.databases;
         populateCatalogDropdowns();
       }
-      showBox(resId, !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
-    } catch (e) { showBox(resId, false, String(e), []); }
+      if (seq === wizardScanSeq) {
+        showBox(resId, !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
+      }
+    } catch (e) {
+      if (seq === wizardScanSeq) showBox(resId, false, String(e), []);
+    } finally {
+      wizardScanInFlight = false;
+      scanBtns.forEach(function (b) { b.disabled = false; });
+    }
   }
 
   function populateCatalogDropdowns() {
@@ -1458,11 +1499,25 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   async function pollBackgroundJob(jobId, resId) {
-    for (let attempt = 0; attempt < 90; attempt++) {
-      await new Promise(function (r) { setTimeout(r, 1500); });
+    const startedAt = Date.now();
+    const maxDurationMs = 20 * 60 * 1000;
+    let consecutiveErrors = 0;
+    let attempt = 0;
+    while (Date.now() - startedAt < maxDurationMs) {
+      const delayMs = attempt < 40 ? 1500 : 3000;
+      await new Promise(function (r) { setTimeout(r, delayMs); });
+      attempt += 1;
       try {
         const resp = await fetch('/jobs/' + encodeURIComponent(jobId));
-        if (!resp.ok) break;
+        if (!resp.ok) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            showBox(resId, false, (IS_DE ? 'Job-Status vorübergehend nicht abrufbar — bitte prüfen: /jobs/' : 'Job status temporarily unavailable — check /jobs/') + jobId, []);
+            return;
+          }
+          continue;
+        }
+        consecutiveErrors = 0;
         const job = await resp.json();
         if (job.state === 'completed' || job.state === 'failed' || job.state === 'panicked') {
           const sum = job.summary || {};
@@ -1474,8 +1529,15 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           showBox(resId, !failed && job.state === 'completed', (IS_DE ? 'Hintergrund-Job beendet: ' : 'Background job finished: ') + job.state + ' (op=' + jobId + ')', lines);
           return;
         }
-      } catch (_) { break; }
+      } catch (_) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          showBox(resId, false, (IS_DE ? 'Verbindung beim Polling verloren — bitte prüfen: /jobs/' : 'Connection lost while polling — check /jobs/') + jobId, []);
+          return;
+        }
+      }
     }
+    showBox(resId, null, (IS_DE ? 'Läuft noch im Hintergrund — Status unter /jobs/' : 'Still running in background — view /jobs/') + jobId, []);
   }
 
   async function applyBackupWizard() {
@@ -1499,14 +1561,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         selected_databases: dbs,
         storage_type: document.getElementById('w1_storage_type').value,
         network_profile: document.getElementById('w1_net_profile').value,
-        tailscale_target_ip: document.getElementById('w1_ts_ip').value || null,
+        tailscale_target_ip: document.getElementById('w1_ts_ip').value,
         vendor_profile: document.getElementById('w1_vendor').value,
-        smb_unc: document.getElementById('w1_smb_unc').value || null,
-        smb_username: document.getElementById('w1_smb_user').value || null,
-        s3_endpoint: document.getElementById('w1_s3_endpoint').value || null,
-        s3_region: document.getElementById('w1_s3_region').value || null,
-        s3_bucket: document.getElementById('w1_s3_bucket').value || null,
-        local_path: document.getElementById('w1_local_path').value || null,
+        smb_unc: document.getElementById('w1_smb_unc').value,
+        smb_username: document.getElementById('w1_smb_user').value,
+        s3_endpoint: document.getElementById('w1_s3_endpoint').value,
+        s3_region: document.getElementById('w1_s3_region').value,
+        s3_bucket: document.getElementById('w1_s3_bucket').value,
+        local_path: document.getElementById('w1_local_path').value,
         subdir: document.getElementById('w1_subdir').value.trim(),
         encrypt_archives: !!document.getElementById('w1_encrypt')?.checked,
         recovery_key_confirmed: !!document.getElementById('w1_key_confirmed')?.checked,
@@ -1518,6 +1580,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         start_first_backup: !!document.getElementById('w1_start_now')?.checked
       });
       showBox('w1-apply-res', !!d.ok, d.summary || 'Done', ['server_role=' + d.server_role, 'op=' + d.operation_id]);
+      if (d.ok) wizardVaultedPasswords.clear();
       if (d.ok && Array.isArray(d.job_ids) && d.job_ids.length) {
         pollBackgroundJob(d.job_ids[0], 'w1-apply-res');
       }
@@ -1531,13 +1594,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         combined_mode: !!document.getElementById('w2_combined')?.checked,
         storage_type: document.getElementById('w2_storage_type').value,
         network_profile: document.getElementById('w2_net_profile').value,
-        tailscale_target_ip: document.getElementById('w2_ts_ip').value || null,
-        smb_unc: document.getElementById('w2_smb_unc').value || null,
-        smb_username: document.getElementById('w2_smb_user').value || null,
-        s3_endpoint: document.getElementById('w2_s3_endpoint').value || null,
-        s3_region: document.getElementById('w2_s3_region').value || null,
-        s3_bucket: document.getElementById('w2_s3_bucket').value || null,
-        local_path: document.getElementById('w2_local_path').value || null,
+        tailscale_target_ip: document.getElementById('w2_ts_ip').value,
+        smb_unc: document.getElementById('w2_smb_unc').value,
+        smb_username: document.getElementById('w2_smb_user').value,
+        s3_endpoint: document.getElementById('w2_s3_endpoint').value,
+        s3_region: document.getElementById('w2_s3_region').value,
+        s3_bucket: document.getElementById('w2_s3_bucket').value,
+        local_path: document.getElementById('w2_local_path').value,
         subdir: document.getElementById('w2_subdir').value.trim(),
         engine: document.getElementById('w2_engine').value,
         host: document.getElementById('w2_db_host').value,
@@ -1558,6 +1621,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         start_initial_sync: !!document.getElementById('w2_start_now')?.checked
       });
       showBox('w2-apply-res', !!d.ok, d.summary || 'Done', ['server_role=' + d.server_role, 'op=' + d.operation_id]);
+      if (d.ok) wizardVaultedPasswords.clear();
       if (d.ok && Array.isArray(d.job_ids) && d.job_ids.length) {
         pollBackgroundJob(d.job_ids[0], 'w2-apply-res');
       }
@@ -1792,6 +1856,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
   function toggleW3QcEngineFields() {
     const isPg = document.getElementById('w3_qc_engine')?.value === 'postgresql';
+    document.getElementById('w3_qc_instance_wrap')?.classList.toggle('hidden', isPg);
     document.getElementById('w3_qc_win_wrap')?.classList.toggle('hidden', isPg);
     document.getElementById('w3_qc_trust_wrap')?.classList.toggle('hidden', isPg);
   }

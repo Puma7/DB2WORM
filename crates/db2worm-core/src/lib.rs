@@ -43,10 +43,14 @@ pub fn normalize_db_instance_key(
         "localhost" | "127.0.0.1" | "::1" | "." | "(local)" => "localhost".to_string(),
         _ => h,
     };
-    let inst = instance_name
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let inst = if engine == DatabaseEngine::MsSql {
+        instance_name
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    } else {
+        String::new()
+    };
     let eff_port = match port {
         Some(p) if p > 0 => p,
         _ if engine == DatabaseEngine::PostgreSql => 5432,
@@ -882,5 +886,24 @@ mod tests {
             source_id_key(DatabaseEngine::PostgreSql, " PlainPg "),
             "PlainPg"
         );
+    }
+
+    #[test]
+    fn normalize_db_instance_key_ignores_instance_name_for_postgres() {
+        let with_inst = normalize_db_instance_key(
+            DatabaseEngine::PostgreSql,
+            "127.0.0.1",
+            None,
+            Some("SQLEXPRESS"),
+        );
+        let without_inst =
+            normalize_db_instance_key(DatabaseEngine::PostgreSql, "localhost", Some(5432), None);
+        assert_eq!(with_inst, without_inst);
+        assert_eq!(with_inst.3, "");
+
+        let mssql_with =
+            normalize_db_instance_key(DatabaseEngine::MsSql, "127.0.0.1", None, Some("SQL2022"));
+        assert_eq!(mssql_with.2, 0);
+        assert_eq!(mssql_with.3, "sql2022");
     }
 }

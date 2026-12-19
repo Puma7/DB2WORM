@@ -5839,4 +5839,228 @@ mod tests {
 
         server2.abort();
     }
+
+    #[tokio::test]
+    async fn block6_storage_test_errors_empty_subdir_pg_instance_and_dashboard_settings() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&worm_dir).unwrap();
+        // Create a regular file where a subdirectory is expected to test NotADirectory (#69).
+        std::fs::write(worm_dir.join("notadir"), b"plain").unwrap();
+
+        let mut cfg = DaemonConfig::for_config_path(&cfg_path, Some(dir.path().join("data")));
+        cfg.network_profile = db2worm_core::NetworkProfile::OfflineLan;
+        cfg.storage.local_path = Some(worm_dir.clone());
+        cfg.storage.subdir = "DB2WORM".to_string();
+        cfg.recovery_key_confirmed = true;
+        cfg.connections.push(db2worm_daemon::DbmsConnectionConfig {
+            id: "c-pg".to_string(),
+            name: "PG".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            encrypt_connection: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.jobs.push(db2worm_daemon::BackupJobConfig {
+            id: "j-uncov".to_string(),
+            name: "Uncovered Job".to_string(),
+            connection_id: "c-pg".to_string(),
+            selection_mode: db2worm_daemon::DatabaseSelectionMode::Selected,
+            selected_databases: vec!["ShopUncovered".to_string()],
+            enabled: true,
+            ..Default::default()
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        // Seed standby_state.json for a disabled/deleted task so Dashboard KPI must ignore it (#40).
+        let mut sb = db2worm_daemon::StandbyStateStore::default();
+        sb.entries.insert(
+            "ghost-task::erp".to_string(),
+            db2worm_daemon::StandbyDbState {
+                task_id: "ghost-task".to_string(),
+                source_key: "erp".to_string(),
+                source_database: "erp".to_string(),
+                target_database: "erp_sb".to_string(),
+                engine: DatabaseEngine::MsSql,
+                applied_full_guid: None,
+                applied_recovery_fork_id: None,
+                applied_last_lsn: None,
+                applied_backup_id: None,
+                covered_until_utc: Some(Utc::now()),
+                last_sync_utc: Some(Utc::now()),
+                last_checkdb_utc: Some(Utc::now()),
+                last_checkdb_passed: Some(true),
+                last_checkdb_summary: None,
+                verified_full_guid: None,
+                last_applied_steps: 1,
+                last_error: None,
+                promoted_at_utc: None,
+                last_attempted_checkdb_full_guid: None,
+                last_attempted_checkdb_utc: None,
+                applied_restore_mode: None,
+                applied_logical_files: Vec::new(),
+            },
+        );
+        sb.save(&cfg.data_dir).unwrap();
+
+        let catalog = CatalogStore::open(&cfg.data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new(cfg.clone(), catalog, cfg_path.clone()));
+        let csrf = state.csrf_token.clone();
+        let state_ref = Arc::clone(&state);
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. #69: Local subpath pointing to a regular file must fail (not fake ok:true with 0 items).
+        let local_err: serde_json::Value = client
+            .post(format!("{base}/api/storage/test"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "notadir"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(local_err["ok"], serde_json::json!(false));
+
+        // 2. #69: Broken S3 endpoint must fail (not swallow error via no-op ensure_dir).
+        let mut s3_cfg = state_ref.config_snapshot();
+        s3_cfg.storage.local_path = None;
+        s3_cfg.storage.s3_endpoint = Some("https://127.0.0.1:1".to_string());
+        s3_cfg.storage.s3_region = Some("us-east-1".to_string());
+        s3_cfg.storage.s3_bucket = Some("nonexistent-bucket".to_string());
+        state_ref.replace_config(s3_cfg);
+        let s3_err: serde_json::Value = client
+            .post(format!("{base}/api/storage/test"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "storage_type": "s3",
+                "network_profile": "offline_lan",
+                "s3_endpoint": "https://127.0.0.1:1",
+                "s3_region": "us-east-1",
+                "s3_bucket": "nonexistent-bucket",
+                "subdir": "DB2WORM"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s3_err["ok"], serde_json::json!(false));
+        state_ref.replace_config(cfg.clone());
+
+        // 3. #72: Saving a standby task with explicit empty source_worm_subdir keeps "" (share root).
+        let _rt_resp = client
+            .post(format!("{base}/restore/tasks/save"))
+            .header("x-db2worm-csrf", &csrf)
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "Root Task"),
+                ("source_database", "*"),
+                ("source_worm_subdir", ""),
+                ("target_connection_id", "c-pg"),
+                ("target_database_name", "root_sb"),
+                ("restore_mode", "recovery"),
+                ("enabled", "true"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let saved_task = state_ref
+            .config_snapshot()
+            .restore_tasks
+            .into_iter()
+            .find(|t| t.name == "Root Task")
+            .expect("root task saved");
+        assert_eq!(saved_task.source_worm_subdir, "");
+
+        // 4. #72: Switching/saving a PostgreSQL connection clears instance_name.
+        let qs_pg: serde_json::Value = client
+            .post(format!("{base}/api/connections/quick-save"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "name": "PG No Instance",
+                "engine": "postgresql",
+                "host": "127.0.0.1",
+                "port": "5432",
+                "instance_name": "SQLEXPRESS",
+                "username": "postgres",
+                "windows_auth": false,
+                "encrypt_connection": false,
+                "trust_server_certificate": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(qs_pg["ok"], serde_json::json!(true));
+        let pg_conn = state_ref
+            .config_snapshot()
+            .connections
+            .into_iter()
+            .find(|c| c.name == "PG No Instance")
+            .unwrap();
+        assert_eq!(pg_conn.instance_name, None);
+
+        // 5. #40: Dashboard DE localizes title/next_runs, surfaces uncovered Selected job DB, and ignores deleted task KPI.
+        let dash_de = client
+            .get(format!("{base}/?lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(dash_de.contains("Übersicht"));
+        assert!(dash_de.contains("Nächste Läufe"));
+        assert!(dash_de.contains("ShopUncovered"));
+
+        // 6. #40: Omitting recovery_key_confirmed in save_settings preserves existing `true`.
+        let _set_resp = client
+            .post(format!("{base}/settings"))
+            .header("x-db2worm-csrf", &csrf)
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("quota_gb", "200"),
+                ("retention_days", "30"),
+                ("worm_lock_days", "30"),
+                ("full_hour_utc", "1"),
+                ("log_interval_minutes", "10"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            state_ref.config_snapshot().recovery_key_confirmed,
+            "omitting recovery_key_confirmed must preserve existing true (#40)"
+        );
+
+        server.abort();
+    }
 }

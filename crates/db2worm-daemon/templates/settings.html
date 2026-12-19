@@ -843,6 +843,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div id="sz-vault-result" class="inline-result" role="status" aria-live="polite"></div>
 
         <label class="check-row" style="margin-top:10px;">
+          <input type="hidden" name="recovery_key_confirmed_present" value="1" />
           <input type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
           <span>
             {% if is_de %}Bestätigt: Ich habe mein oben gewähltes Archiv-Passwort (<code>DB2WORM_7Z_PASSWORD</code>) sicher außerhalb dieses Servers notiert/gespeichert (z. B. Passwortmanager / Tresor) — Pflicht für verschlüsselten Produktivbetrieb{% else %}Confirmed: I have saved my chosen archive password (<code>DB2WORM_7Z_PASSWORD</code>) safely off-server (e.g. password manager / safe) — required for encrypted Production mode{% endif %}
@@ -1305,11 +1306,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <span>{% if is_de %}Zielspeicher-Zugangsdaten bereit{% else %}Storage credentials ready{% endif %}</span>
       </div>
       <div class="checklist-item">
-        <span class="badge {% if !cfg_encrypt_archives || seven_zip_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">{% if !cfg_encrypt_archives || seven_zip_password_env_set %}✓{% else %}!{% endif %}</span>
+        <span class="badge {% if !cutover_encryption_enabled || cutover_archive_passwords_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if !cutover_encryption_enabled || cutover_archive_passwords_ready %}✓{% else %}!{% endif %}</span>
         <span>{% if is_de %}Archiv-Passwort gesetzt (oder Verschl. aus){% else %}Archive password set (or encryption off){% endif %}</span>
       </div>
       <div class="checklist-item">
-        <span class="badge {% if !cfg_encrypt_archives || cfg_recovery_key_confirmed %}badge-ok{% else %}badge-warn{% endif %}">{% if !cfg_encrypt_archives || cfg_recovery_key_confirmed %}✓{% else %}!{% endif %}</span>
+        <span class="badge {% if !cutover_encryption_enabled || cfg_recovery_key_confirmed %}badge-ok{% else %}badge-warn{% endif %}">{% if !cutover_encryption_enabled || cfg_recovery_key_confirmed %}✓{% else %}!{% endif %}</span>
         <span>{% if is_de %}Offline-Passwort-Kopie in Abschn. 2 bestätigt{% else %}Off-server password copy confirmed in Sec. 2{% endif %}</span>
       </div>
     </div>
@@ -2089,7 +2090,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   // instead of accidentally submitting an enclosing settings <form>.
   document.addEventListener('keydown', function (ev) {
     if (ev.key !== 'Enter' || ev.isComposing) return;
-    const row = ev.target && ev.target.closest ? ev.target.closest('.pw-input-row') : null;
+    if (!ev.target || ev.target.tagName !== 'INPUT') return;
+    const row = ev.target.closest ? ev.target.closest('.pw-input-row') : null;
     if (!row) return;
     const saveBtn = row.querySelector('.js-save-vault-secret, #btn-save-custom-vault');
     if (saveBtn) {
