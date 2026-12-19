@@ -1,0 +1,147 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type (rc: rc.N->rc.N+1 or X.Y.Z->X.Y.Z+1-rc.1; stable: drop -rc.N)"
+        type: choice
+        required: true
+        default: "rc"
+        options:
+          - rc
+          - stable
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: "Explicit SemVer (only used when bump=custom, e.g. 1.0.0-rc.20 or 1.1.0)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Open Version-Bump Release PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Self-test release version helper
+        run: python3 -B -m unittest discover -s .github/scripts -p "test_*.py" -v
+
+      - name: Compute next version & update workspace files
+        id: bump
+        env:
+          BUMP_KIND: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+        run: |
+          set -euo pipefail
+          args=(--bump "${BUMP_KIND}" --github-output "${GITHUB_OUTPUT}")
+          if [[ "${BUMP_KIND}" == "custom" ]]; then
+            args+=(--custom-version "${CUSTOM_VERSION}")
+          fi
+          python3 -B .github/scripts/bump_version.py "${args[@]}"
+
+      - name: Verify target tag & branch do not already exist
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/release-${RELEASE_TAG}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: Tag '${RELEASE_TAG}' already exists on origin." >&2
+            exit 1
+          fi
+          existing_pr="$(gh pr list --head "${BRANCH}" --state open --json url --jq '.[0].url // ""')"
+          if [[ -n "${existing_pr}" ]]; then
+            echo "ERROR: An open release PR already exists for '${BRANCH}': ${existing_pr}" >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null 2>&1; then
+            echo "ERROR: Remote branch '${BRANCH}' already exists; delete or merge it before retrying." >&2
+            exit 1
+          fi
+          echo "BRANCH=${BRANCH}" >> "${GITHUB_ENV}"
+
+      - name: Commit version bump, push branch & open Draft PR
+        id: pr
+        env:
+          OLD_VERSION: ${{ steps.bump.outputs.old_version }}
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+          RELEASE_TAG: ${{ steps.bump.outputs.release_tag }}
+          MSI_VERSION: ${{ steps.bump.outputs.msi_version }}
+          IS_PRERELEASE: ${{ steps.bump.outputs.is_prerelease }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "${BRANCH}"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git diff --cached --stat
+          git commit -m "chore(release): bump workspace version to ${NEW_VERSION}"
+          git push -u origin "${BRANCH}"
+
+          RELEASE_CHANNEL="Stable (sets GitHub Latest)"
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            RELEASE_CHANNEL="Pre-release (keeps GitHub Latest untouched)"
+          fi
+
+          pr_body_file="$(mktemp)"
+          trap 'rm -f "${pr_body_file}"' EXIT
+          cat <<EOF > "${pr_body_file}"
+          ## Release Summary
+          Automated release preparation from \`${OLD_VERSION}\` to **\`${NEW_VERSION}\`** (tag \`${RELEASE_TAG}\`).
+
+          | Property | Value |
+          |---|---|
+          | **Workspace version** | \`${NEW_VERSION}\` |
+          | **Release tag** | \`${RELEASE_TAG}\` |
+          | **Windows MSI ProductVersion** | \`${MSI_VERSION}\` |
+          | **Release channel** | ${RELEASE_CHANNEL} |
+
+          ### Files updated automatically
+          - \`Cargo.toml\` (\`[workspace.package].version\`)
+          - \`Cargo.lock\` (workspace member entries only — preserves pure-version-bump CI fast path)
+          - \`CHANGELOG.md\` (promoted \`## [Unreleased]\` under \`## [${NEW_VERSION}]\`)
+
+          ### Next steps (zero-mismatch automated release)
+          1. Review the diff and \`CHANGELOG.md\` entries.
+          2. Click **Ready for review** — this automatically triggers cross-OS CI, Coverage Gate, CodeQL, and Codex review on this PR.
+          3. Once all checks pass, click **Squash and merge**. Merging to \`main\` automatically runs Windows MSI/ZIP + Linux TAR.GZ builds alongside the 4-job **Native Integration Gate**, signs \`SHA256SUMS.txt.sig\` with Ed25519, and publishes \`${RELEASE_TAG}\` atomically (never creating empty 0-asset releases).
+          EOF
+
+          PR_URL="$(gh pr create \
+            --base main \
+            --head "${BRANCH}" \
+            --draft \
+            --title "chore(release): bump workspace version to ${NEW_VERSION}" \
+            --body-file "${pr_body_file}")"
+          echo "PR_URL=${PR_URL}"
+          echo "pr_url=${PR_URL}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "### Release PR prepared for \`${RELEASE_TAG}\`"
+            echo ""
+            echo "- **Pull Request:** ${PR_URL}"
+            echo "- **Version:** \`${OLD_VERSION}\` → \`${NEW_VERSION}\` (MSI \`${MSI_VERSION}\`)"
+            echo "- **Channel:** ${RELEASE_CHANNEL}"
+            echo ""
+            echo "Click **Ready for review** on the PR to trigger CI + Codex review, then **Squash and merge** to automatically build, integration-test, sign, and publish \`${RELEASE_TAG}\`."
+          } >> "${GITHUB_STEP_SUMMARY}"

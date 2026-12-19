@@ -1,6 +1,7 @@
 name: Native Integration Gate
 
 on:
+  workflow_call:
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"
@@ -12,8 +13,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: native-integration-gate-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 env:
   CARGO_TERM_COLOR: always
