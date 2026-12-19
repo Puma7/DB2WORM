@@ -1080,7 +1080,7 @@
         await new Promise(function (r) { setTimeout(r, 1500); });
         const jr = await fetch('/jobs/' + encodeURIComponent(jobId));
         const jd = await parseJsonResponse(jr);
-        if (jd.state === 'succeeded') {
+        if (jd.state === 'completed') {
           status.className = 'inline-result show ok';
           status.textContent = JOB_IS_DE ? 'Benchmark abgeschlossen und in der Historie gespeichert.' : 'Benchmark completed and saved to history.';
           await refreshBenchmarkHistory();

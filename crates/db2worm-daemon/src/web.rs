@@ -1732,8 +1732,6 @@ struct BenchmarkRecordView {
     id: String,
     created_utc: String,
     server_name: String,
-    os: String,
-    cpu_count: usize,
     seven_zip_version: String,
     seven_zip_sha256_prefix: String,
     sample_label: String,
@@ -8140,8 +8138,6 @@ fn build_benchmark_record_views(
                 id: rec.id.to_string(),
                 created_utc: rec.created_at_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
                 server_name: rec.server_name.clone(),
-                os: rec.os.clone(),
-                cpu_count: rec.cpu_count,
                 seven_zip_version: rec.seven_zip_version.clone(),
                 seven_zip_sha256_prefix: rec.seven_zip_sha256_prefix.clone(),
                 sample_label,
@@ -12459,12 +12455,11 @@ async fn benchmark_choose_handler(
         return err.into_response();
     }
     let op_id = OperationId::new();
-    let Ok(bench_id) = serde_json::from_value::<OperationId>(serde_json::Value::String(
-        req.benchmark_id.trim().to_string(),
-    )) else {
+    let bench_id = req.benchmark_id.trim().to_string();
+    if bench_id.len() != 26 || !bench_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Json(serde_json::json!({ "ok": false, "error": "Invalid benchmark_id" }))
             .into_response();
-    };
+    }
     let format = match req.format.trim().to_ascii_lowercase().as_str() {
         "seven_zip" | "7z" => ArchiveFormat::SevenZip,
         "zip" => ArchiveFormat::Zip,
@@ -12492,8 +12487,11 @@ async fn benchmark_choose_handler(
         .map(|j| j.name.clone());
     let data_dir = cfg.data_dir.clone();
     let lvl = req.level;
+    let bench_id_audit = bench_id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        CompressionBenchmarkStore::mark_chosen(&data_dir, bench_id, format, lvl, job_id, job_name)
+        CompressionBenchmarkStore::mark_chosen_by_id(
+            &data_dir, &bench_id, format, lvl, job_id, job_name,
+        )
     })
     .await;
     match res {
@@ -12503,7 +12501,7 @@ async fn benchmark_choose_handler(
                     op_id,
                     "benchmark.choose",
                     format!(
-                        "Selected {} L{lvl} from benchmark {bench_id}",
+                        "Selected {} L{lvl} from benchmark {bench_id_audit}",
                         archive_format_slug(format)
                     ),
                 ));

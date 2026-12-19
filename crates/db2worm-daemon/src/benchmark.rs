@@ -279,7 +279,7 @@ pub fn generate_realistic_db_sample(path: &Path, size_bytes: u64) -> Result<(), 
             }
             _ => {
                 // Pseudo-random GUID / compressed attachment / encrypted column page.
-                for chunk in page.chunks_exact_mut(8) {
+                for chunk in page.as_chunks_mut::<8>().0 {
                     state = state
                         .wrapping_mul(6_364_136_223_846_793_005)
                         .wrapping_add(1_442_695_040_888_963_407);
@@ -527,13 +527,39 @@ impl CompressionBenchmarkStore {
         job_id: Option<String>,
         job_name: Option<String>,
     ) -> Result<CompressionBenchmarkRecord, String> {
+        Self::mark_chosen_by_id(
+            data_dir,
+            &benchmark_id.to_string(),
+            format,
+            level,
+            job_id,
+            job_name,
+        )
+    }
+
+    /// String-ID variant avoiding untrusted JSON deserialization in HTTP handlers.
+    pub fn mark_chosen_by_id(
+        data_dir: &Path,
+        benchmark_id: &str,
+        format: ArchiveFormat,
+        level: u8,
+        job_id: Option<String>,
+        job_name: Option<String>,
+    ) -> Result<CompressionBenchmarkRecord, String> {
+        let trimmed = benchmark_id.trim();
+        if trimmed.len() != 26 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("Invalid benchmark_id".to_string());
+        }
         if level > 9 {
             return Err(format!("compression level {level} out of range (0..=9)"));
         }
         let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut records = Self::load(data_dir)?;
-        let Some(entry) = records.iter_mut().find(|r| r.id == benchmark_id) else {
-            return Err(format!("benchmark record '{benchmark_id}' not found"));
+        let Some(entry) = records
+            .iter_mut()
+            .find(|r| r.id.to_string().eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(format!("benchmark record '{trimmed}' not found"));
         };
         entry.chosen = Some(ChosenBenchmarkSetting {
             format,
@@ -766,7 +792,7 @@ pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale
             if !note.is_empty() {
                 note.push(' ');
             }
-            note.push_str(if is_de { ">3.5h!" } else { ">3.5h!" });
+            note.push_str(">3.5h!");
         }
         out.push_str(&format!(
             "{:<8} | {:>5.1}% | {:>8.1}% | {:>7.1} MiB/s | {:>11.1} GiB | {:>9.1} min | {note}\n",
@@ -886,7 +912,7 @@ mod tests {
         assert!(!store_overhead.exceeds_timeout_budget);
 
         let fast_small =
-            compute_profile_metrics(ArchiveFormat::SevenZip, 3, 10 * MIB, 3 * MIB, 500, 120);
+            compute_profile_metrics(ArchiveFormat::SevenZip, 3, 10 * MIB, 3 * MIB, 250, 120);
         assert!((fast_small.compression_ratio_percent - 30.0).abs() < 0.1);
         assert!((fast_small.space_savings_percent - 70.0).abs() < 0.1);
         assert!((fast_small.projected_archive_gb - 36.0).abs() < 0.2);
@@ -1009,6 +1035,17 @@ mod tests {
                 last_id,
                 ArchiveFormat::Zip,
                 10,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id(
+                tmp.path(),
+                "not-a-valid-ulid",
+                ArchiveFormat::SevenZip,
+                3,
                 None,
                 None,
             )
