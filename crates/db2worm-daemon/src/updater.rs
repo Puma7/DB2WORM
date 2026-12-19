@@ -59,10 +59,14 @@ pub enum UpdateError {
     #[error("Release '{0}' is missing a compatible platform installer or SHA256SUMS.txt")]
     MissingAsset(String),
 
-    #[error("Release '{0}' is missing detached signature asset SHA256SUMS.txt.sig")]
+    #[error(
+        "Release '{0}' is missing detached signature asset SHA256SUMS.txt.sig. Do not install this release manually; wait for a signed release or report the missing signature to the release maintainer."
+    )]
     MissingSignature(String),
 
-    #[error("Ed25519 signature verification failed for SHA256SUMS.txt: {0}")]
+    #[error(
+        "Ed25519 signature verification failed for SHA256SUMS.txt: {0}. Refuse this download and verify the release URL or, for custom builds, check DB2WORM_UPDATE_PUBLIC_KEY (never bypass signature verification)."
+    )]
     SignatureInvalid(String),
 
     #[error("Update asset exceeds maximum allowed size ({0} bytes)")]
