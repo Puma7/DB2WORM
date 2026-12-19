@@ -20,11 +20,17 @@ env:
   DB2WORM_7Z_PASSWORD: "CI-Integration-Secret-2026!"
   DB2WORM_PG_PASSWORD: "Db2Worm_Pg!2026"
   DB2WORM_MSSQL_PASSWORD: "Db2Worm_Test!2026"
+  DB2WORM_SMB_PASSWORD: "Db2Worm_Smb!2026"
+  SEVENZIP_VERSION: "26.06"
+  SEVENZIP_WIN_URL: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi
+  SEVENZIP_WIN_SHA256: 6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f
 
 jobs:
   postgres-native-roundtrip:
-    name: Native PostgreSQL 17 Dump -> WORM -> Restore Gate
+    name: Native PostgreSQL 17 Dump -> WORM -> Live Restore Gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       postgres:
         image: postgres:17.2-alpine
@@ -64,16 +70,17 @@ jobs:
           shared-key: workspace-debug
           save-if: false
 
-      - name: Build daemon & restore binaries
+      - name: Build daemon, restore & watch binaries
         run: cargo build --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
 
-      - name: Seed test rows, run db2wormd full backup, SQLite-free reconstruct & pg_restore verification
+      - name: Run PostgreSQL 17 backup, watcher audit, portable restore & daemon LiveDbRestoreVerifier
         run: |
           set -euo pipefail
           PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test \
             -c "CREATE TABLE integration_check (id INT PRIMARY KEY, marker TEXT NOT NULL); INSERT INTO integration_check VALUES (1, 'db2worm-verified-row');"
 
           WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "${WORKDIR}" || true' EXIT
           cat > "${WORKDIR}/db2worm.toml" <<EOF
           bind_addr = "127.0.0.1:8742"
           locale = "en"
@@ -83,6 +90,9 @@ jobs:
           encrypt_archives = true
           recovery_key_confirmed = true
           network_profile = "offline_lan"
+
+          [server]
+          min_free_disk_gb = 1
 
           [storage]
           target_id = "ci-local"
@@ -112,6 +122,10 @@ jobs:
           selection_mode = "selected"
           selected_databases = ["db2worm_test"]
 
+          [jobs.schedule]
+          restore_test_enabled = true
+          allow_restore_test_on_source_server = true
+
           [schedule]
           full_hour_utc = 1
           full_minute_utc = 5
@@ -139,7 +153,32 @@ jobs:
             --required-dbs "db2worm_test:postgresql:full" \
             --interval-secs 0
 
-          # Portable restore prepare -> execute generated restore into fresh DB -> assert row survived!
+          # Foreign <db>_RestoreTest safety barrier: daemon must refuse to drop a pre-existing foreign DB.
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" createdb -h 127.0.0.1 -p 5432 -U postgres db2worm_test_RestoreTest
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest \
+            -c "CREATE TABLE foreign_sentinel (v INT); INSERT INTO foreign_sentinel VALUES (42);"
+          if ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-ci --action restore-test; then
+            echo "ERROR: Daemon restore-test unexpectedly succeeded despite foreign db2worm_test_RestoreTest!" >&2
+            exit 1
+          fi
+          SENTINEL="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest -tAc "SELECT v FROM foreign_sentinel;")"
+          test "${SENTINEL}" = "42"
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" dropdb -h 127.0.0.1 -p 5432 -U postgres db2worm_test_RestoreTest
+
+          # Daemon's own LiveDbRestoreVerifier must restore via pg_restore, verify, and clean up.
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-ci --action restore-test
+          EXISTS_AFTER="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COUNT(*) FROM pg_database WHERE datname = 'db2worm_test_RestoreTest';")"
+          test "${EXISTS_AFTER}" = "0"
+          python3 - "${WORKDIR}/data/catalog.db" <<'PY'
+          import sqlite3, sys
+          con = sqlite3.connect(sys.argv[1])
+          row = con.execute("SELECT passed, checkdb_passed, files_restored, summary FROM restore_tests ORDER BY tested_at_utc DESC LIMIT 1").fetchone()
+          assert row is not None, "Missing restore_tests record"
+          assert row[0] == 1 and row[1] == 1 and row[2] >= 1, f"Expected live PG restore pass, got {row}"
+          print("Verified PostgreSQL LiveDbRestoreVerifier catalog row:", row)
+          PY
+
+          # Portable zero-SQLite restore prepare -> execute into fresh DB -> assert row survived!
           ./target/debug/db2worm-restore prepare \
             --local-dir "${WORKDIR}/nas" \
             --subdir DB2WORM \
@@ -153,11 +192,21 @@ jobs:
             -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest "${DUMP_FILE}"
           ROW="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest -tAc "SELECT marker FROM integration_check WHERE id = 1;")"
           test "${ROW}" = "db2worm-verified-row"
-          echo "PostgreSQL native backup + SQLite-free restore + row assertion PASSED"
+          echo "PostgreSQL 17 native backup + LiveDbRestoreVerifier + foreign guard + portable restore PASSED"
 
   mssql-native-roundtrip:
-    name: Native MS SQL 2022 FULL+2xLOG -> WORM -> Restore Gate
+    name: Native MS SQL ${{ matrix.label }} + Encrypted SMB3 + Coexistence + PITR + Live Restore Gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "2019"
+            image: "mcr.microsoft.com/mssql/server:2019-CU28-ubuntu-20.04"
+          - label: "2022"
+            image: "mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -178,65 +227,135 @@ jobs:
       - name: Build daemon, restore & watch binaries
         run: cargo build --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
 
-      - name: Boot MS SQL 2022 container with shared staging volume and execute FULL + 2 LOG round-trip
+      - name: Run MS SQL ${{ matrix.label }} + live Samba SMB3 + Test-mode coexistence + DIFF + intra-log STOPAT PITR + LiveDbRestoreVerifier
+        env:
+          MSSQL_IMAGE: ${{ matrix.image }}
+          MSSQL_LABEL: ${{ matrix.label }}
         run: |
           set -euo pipefail
           WORKDIR="$(mktemp -d)"
-          mkdir -p "${WORKDIR}/data/staging" "${WORKDIR}/nas" "${WORKDIR}/restore-out"
-          chmod -R 0777 "${WORKDIR}"
+          mkdir -p "${WORKDIR}/bin" "${WORKDIR}/data/staging" "${WORKDIR}/nas" "${WORKDIR}/restore-pitr" "${WORKDIR}/restore-latest" "${WORKDIR}/watch-state"
+          cp ./target/debug/db2wormd "${WORKDIR}/bin/db2wormd"
+          chmod 0755 "${WORKDIR}" "${WORKDIR}/bin" "${WORKDIR}/bin/db2wormd" "${WORKDIR}/restore-pitr" "${WORKDIR}/restore-latest" "${WORKDIR}/watch-state"
+          sudo chown -R 10001:0 "${WORKDIR}/data"
 
+          # 1) Boot live Samba 4.22.6 SMB3-encrypted share on 127.0.0.1:445
+          # Match host UID/GID so db2worm-watch can audit the backing /storage directory read-only.
+          docker run -d --name db2worm-ci-samba \
+            -e NAME=sqlbackup \
+            -e USER=sqlbackup \
+            -e PASS="${DB2WORM_SMB_PASSWORD}" \
+            -e UID="$(id -u)" \
+            -e GID="$(id -g)" \
+            -p 127.0.0.1:445:445 \
+            -v "${WORKDIR}/nas:/storage" \
+            -v "${PWD}/docker/samba-smb3.conf:/etc/samba/smb.conf:ro" \
+            dockurr/samba:4.22.6
+
+          # 2) Boot pinned SQL Server container (2019 CU28 or 2022 CU16) with a dedicated 32 MiB tmpfs
+          #    mount (/var/opt/mssql/tinyvol) so Scenario C2 exercises the real SQL Server target-volume
+          #    `sys.dm_os_volume_stats` space guard independently of the host runner's local disk guard.
           docker run -d --name db2worm-ci-mssql \
             -e ACCEPT_EULA=Y \
             -e MSSQL_PID=Developer \
             -e MSSQL_SA_PASSWORD="${DB2WORM_MSSQL_PASSWORD}" \
             -p 127.0.0.1:1433:1433 \
             -v "${WORKDIR}/data/staging:/var/opt/mssql/staging" \
-            -v "${WORKDIR}/restore-out:/var/opt/mssql/restore" \
-            mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04
+            -v "${WORKDIR}/restore-pitr:/var/opt/mssql/restore-pitr" \
+            -v "${WORKDIR}/restore-latest:/var/opt/mssql/restore-latest" \
+            --mount type=tmpfs,destination=/var/opt/mssql/tinyvol,tmpfs-size=33554432 \
+            "${MSSQL_IMAGE}"
+          docker exec -u 0 db2worm-ci-mssql chown 10001:0 /var/opt/mssql/tinyvol
+          docker exec -u 0 db2worm-ci-mssql chmod 0770 /var/opt/mssql/tinyvol
 
-          trap 'docker rm -f db2worm-ci-mssql || true; sudo rm -rf "${WORKDIR}" || true' EXIT
+          trap 'docker rm -f db2worm-ci-mssql db2worm-ci-samba || true; sudo rm -rf "${WORKDIR}" || true' EXIT
 
-          run_db2wormd() {
-            sudo env \
-              DB2WORM_7Z_PASSWORD="${DB2WORM_7Z_PASSWORD}" \
-              DB2WORM_MSSQL_PASSWORD="${DB2WORM_MSSQL_PASSWORD}" \
-              bash -c 'umask 0000 && exec ./target/debug/db2wormd "$@"' _ "$@"
+          # Wait for Samba port 445
+          SAMBA_READY=0
+          for _ in $(seq 1 30); do
+            if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', 445), 1); s.close()" 2>/dev/null; then
+              SAMBA_READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${SAMBA_READY}" -ne 1 ]; then
+            docker logs db2worm-ci-samba || true
+            echo "ERROR: Samba SMB3 container failed to listen on 127.0.0.1:445" >&2
+            exit 1
+          fi
+
+          # Detect sqlcmd path (mssql-tools18 uses -C; legacy mssql-tools does not)
+          run_sqlcmd() {
+            if docker exec db2worm-ci-mssql test -x /opt/mssql-tools18/bin/sqlcmd; then
+              docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C "$@"
+            else
+              docker exec db2worm-ci-mssql /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" "$@"
+            fi
           }
 
-          for _ in $(seq 1 30); do
-            if docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q "SELECT 1" >/dev/null 2>&1; then
+          # Run db2wormd as UID 10001 (same UID as SQL Server container) from ${WORKDIR}/bin so
+          # /home/runner traversal permissions never interfere and 0700 restore-test staging dirs
+          # remain strictly private while natively readable by SQL Server!
+          run_db2wormd() {
+            sudo setpriv --reuid=10001 --regid=0 --clear-groups env \
+              HOME="${WORKDIR}/data" \
+              DB2WORM_7Z_PASSWORD="${DB2WORM_7Z_PASSWORD}" \
+              DB2WORM_MSSQL_PASSWORD="${DB2WORM_MSSQL_PASSWORD}" \
+              DB2WORM_SMB_PASSWORD="${DB2WORM_SMB_PASSWORD}" \
+              "${WORKDIR}/bin/db2wormd" "$@"
+          }
+
+          SQL_READY=0
+          for _ in $(seq 1 45); do
+            if run_sqlcmd -Q "SELECT 1" >/dev/null 2>&1; then
+              SQL_READY=1
               break
             fi
             sleep 2
           done
+          if [ "${SQL_READY}" -ne 1 ]; then
+            docker logs db2worm-ci-mssql || true
+            echo "ERROR: SQL Server ${MSSQL_LABEL} container did not become ready" >&2
+            exit 1
+          fi
+          run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT @@VERSION;"
 
-          # Create FULL-recovery DB with baseline row (separate sqlcmd batches because CREATE DATABASE must finish before CREATE TABLE)
-          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -Q \
-            "CREATE DATABASE IntegrationDB; ALTER DATABASE IntegrationDB SET RECOVERY FULL;"
-          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -Q \
-            "CREATE TABLE IntegrationDB.dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64)); INSERT INTO IntegrationDB.dbo.Items VALUES (1, N'full-row');"
+          # =====================================================================
+          # SCENARIO A: Test-mode COPY_ONLY FULL coexistence beside foreign LOG chain
+          # =====================================================================
+          run_sqlcmd -b -Q "CREATE DATABASE ForeignChainDB; ALTER DATABASE ForeignChainDB SET RECOVERY FULL;"
+          run_sqlcmd -b -Q "CREATE TABLE ForeignChainDB.dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64)); INSERT INTO ForeignChainDB.dbo.Items VALUES (1, N'foreign-full');"
+          run_sqlcmd -b -Q "BACKUP DATABASE ForeignChainDB TO DISK = N'/var/opt/mssql/staging/foreign_full.bak' WITH FORMAT, CHECKSUM;"
+          run_sqlcmd -b -Q "INSERT INTO ForeignChainDB.dbo.Items VALUES (2, N'foreign-log1');"
+          run_sqlcmd -b -Q "BACKUP LOG ForeignChainDB TO DISK = N'/var/opt/mssql/staging/foreign_log1.trn' WITH FORMAT, CHECKSUM;"
 
-          cat > "${WORKDIR}/db2worm.toml" <<EOF
+          cat > "${WORKDIR}/test-coexist.toml" <<EOF
           bind_addr = "127.0.0.1:8742"
           locale = "en"
           theme = "light"
           data_dir = "${WORKDIR}/data"
-          mode = "production"
+          mode = "test"
           encrypt_archives = true
           recovery_key_confirmed = true
           network_profile = "offline_lan"
 
+          [server]
+          min_free_disk_gb = 1
+
           [storage]
-          target_id = "ci-local"
-          vendor_profile = "local_usb_offline"
-          local_path = "${WORKDIR}/nas"
-          subdir = "DB2WORM"
+          target_id = "ci-smb3"
+          vendor_profile = "generic_smb"
+          smb_unc = '\\\\127.0.0.1\\sqlbackup'
+          smb_username = "sqlbackup"
+          subdir = "DB2WORM_TestTrial"
           quota_gb = 100
           retention_days = 35
           worm_lock_days = 0
 
-          [[databases]]
-          name = "IntegrationDB"
+          [[connections]]
+          id = "mssql-ci"
+          name = "CI MS SQL ${MSSQL_LABEL}"
           engine = "mssql"
           host = "127.0.0.1"
           port = 1433
@@ -245,6 +364,14 @@ jobs:
           trust_server_certificate = true
           sql_server_staging_dir = "/var/opt/mssql/staging"
           enabled = true
+
+          [[jobs]]
+          id = "job-test-coexist"
+          name = "Test Mode Coexistence"
+          enabled = true
+          connection_id = "mssql-ci"
+          selection_mode = "selected"
+          selected_databases = ["ForeignChainDB"]
 
           [schedule]
           full_hour_utc = 1
@@ -263,42 +390,588 @@ jobs:
           reminder_hours = 6
           EOF
 
-          # Take the initial regular FULL backup first so IntegrationDB exits pseudo-simple state before doctor checks production mode (#77).
-          run_db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action full
-          run_db2wormd doctor --config "${WORKDIR}/db2worm.toml"
+          # DB2WORM Test mode runs COPY_ONLY FULL over encrypted SMB3 right in the middle of the foreign chain!
+          run_db2wormd run-once --config "${WORKDIR}/test-coexist.toml" --job job-test-coexist --action full
 
-          # Row 2 -> LOG 1
-          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \
-            "INSERT INTO IntegrationDB.dbo.Items VALUES (2, N'log1-row');"
-          run_db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action log
+          # Verify uploaded manifest has is_copy_only = true
+          python3 - "${WORKDIR}/nas/DB2WORM_TestTrial" <<'PY'
+          import glob, json, sys
+          manifests = glob.glob(sys.argv[1] + "/**/*.manifest.json", recursive=True)
+          assert len(manifests) == 1, f"Expected 1 test manifest, found {manifests}"
+          m = json.load(open(manifests[0]))
+          assert m["is_copy_only"] is True, f"Test mode MUST produce COPY_ONLY FULL: {m}"
+          print("Verified Test-mode COPY_ONLY FULL manifest over SMB3:", manifests[0])
+          PY
 
-          # Row 3 -> LOG 2
-          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \
-            "INSERT INTO IntegrationDB.dbo.Items VALUES (3, N'log2-row');"
-          run_db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action log
+          # Foreign tool takes LOG 2 AFTER DB2WORM's COPY_ONLY FULL, then restores FULL + LOG1 + LOG2.
+          run_sqlcmd -b -Q "INSERT INTO ForeignChainDB.dbo.Items VALUES (3, N'foreign-log2');"
+          run_sqlcmd -b -Q "BACKUP LOG ForeignChainDB TO DISK = N'/var/opt/mssql/staging/foreign_log2.trn' WITH FORMAT, CHECKSUM;"
+          run_sqlcmd -b -Q "
+            RESTORE DATABASE [ForeignChainDB_Verify] FROM DISK = N'/var/opt/mssql/staging/foreign_full.bak'
+              WITH NORECOVERY, CHECKSUM,
+              MOVE N'ForeignChainDB' TO N'/var/opt/mssql/data/ForeignChainDB_Verify.mdf',
+              MOVE N'ForeignChainDB_log' TO N'/var/opt/mssql/data/ForeignChainDB_Verify_log.ldf';
+            RESTORE LOG [ForeignChainDB_Verify] FROM DISK = N'/var/opt/mssql/staging/foreign_log1.trn' WITH NORECOVERY, CHECKSUM;
+            RESTORE LOG [ForeignChainDB_Verify] FROM DISK = N'/var/opt/mssql/staging/foreign_log2.trn' WITH RECOVERY, CHECKSUM;
+          "
+          FOREIGN_COUNT="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM ForeignChainDB_Verify.dbo.Items;" | tr -d '[:space:]')"
+          test "${FOREIGN_COUNT}" = "3"
+          run_sqlcmd -b -Q "DROP DATABASE [ForeignChainDB_Verify]; DROP DATABASE [ForeignChainDB];"
+          echo "SCENARIO A PASSED: Test-mode COPY_ONLY FULL preserved foreign LOG chain on SQL Server ${MSSQL_LABEL}"
 
-          sudo chmod -R a+rX "${WORKDIR}/nas"
+          # =====================================================================
+          # SCENARIO B: Production FULL + DIFF + 2xLOG over SMB3 + 16 MiB streaming + intra-log STOPAT PITR
+          # =====================================================================
+          run_sqlcmd -b -Q "CREATE DATABASE IntegrationDB; ALTER DATABASE IntegrationDB SET RECOVERY FULL;"
+          # Seed Items row 1 + ~16 MiB incompressible random payload (exercises ~260 64-KiB SMB3 streaming chunks)
+          run_sqlcmd -b -Q "
+            CREATE TABLE IntegrationDB.dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64));
+            INSERT INTO IntegrationDB.dbo.Items VALUES (1, N'full-row');
+            CREATE TABLE IntegrationDB.dbo.BulkPayload (Id INT IDENTITY(1,1) PRIMARY KEY, Data VARBINARY(8000) NOT NULL);
+            INSERT INTO IntegrationDB.dbo.BulkPayload (Data)
+              SELECT TOP (2048) CRYPT_GEN_RANDOM(8000)
+              FROM sys.all_columns a CROSS JOIN sys.all_columns b;
+          "
 
-          # Independent NAS audit (verifies SHA-256 + unbroken FULL -> LOG1 -> LOG2 LSN chain!)
+          cat > "${WORKDIR}/prod-smb.toml" <<EOF
+          bind_addr = "127.0.0.1:8742"
+          locale = "en"
+          theme = "light"
+          data_dir = "${WORKDIR}/data"
+          mode = "production"
+          encrypt_archives = true
+          recovery_key_confirmed = true
+          network_profile = "offline_lan"
+
+          [server]
+          min_free_disk_gb = 1
+
+          [storage]
+          target_id = "ci-smb3"
+          vendor_profile = "generic_smb"
+          smb_unc = '\\\\127.0.0.1\\sqlbackup'
+          smb_username = "sqlbackup"
+          subdir = "DB2WORM"
+          quota_gb = 100
+          retention_days = 35
+          worm_lock_days = 0
+
+          [[connections]]
+          id = "mssql-ci"
+          name = "CI MS SQL ${MSSQL_LABEL}"
+          engine = "mssql"
+          host = "127.0.0.1"
+          port = 1433
+          username = "sa"
+          password_env = "DB2WORM_MSSQL_PASSWORD"
+          trust_server_certificate = true
+          sql_server_staging_dir = "/var/opt/mssql/staging"
+          enabled = true
+
+          [[jobs]]
+          id = "job-mssql-ci"
+          name = "CI MS SQL ${MSSQL_LABEL} Production"
+          enabled = true
+          connection_id = "mssql-ci"
+          selection_mode = "selected"
+          selected_databases = ["IntegrationDB"]
+
+          [jobs.schedule]
+          restore_test_enabled = true
+          allow_restore_test_on_source_server = true
+
+          [schedule]
+          full_hour_utc = 1
+          full_minute_utc = 5
+          diff_start_hour_utc = 5
+          diff_end_hour_utc = 21
+          diff_interval_hours = 4
+          diff_minute_utc = 5
+          log_interval_minutes = 10
+          log_offset_minute = 5
+          restore_test_weekday = 7
+          restore_test_hour_utc = 6
+          restore_test_minute_utc = 5
+
+          [notify]
+          reminder_hours = 6
+          EOF
+
+          # 1) Regular FULL backup over encrypted SMB3 (exits pseudo-simple state first)
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action full
+          run_db2wormd doctor --config "${WORKDIR}/prod-smb.toml"
+          run_db2wormd test-storage --config "${WORKDIR}/prod-smb.toml" --note "ci-smb3-probe-${MSSQL_LABEL}"
+
+          # 2) Two early LOGs (skipped once DIFF supersedes them), then DIFF so the optimal restore
+          #    chain strictly selects FULL -> DIFF -> LOG1 -> LOG2 (4 files < 5 files without DIFF!).
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (2, N'pre-diff-log-a');"
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action log
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (3, N'pre-diff-log-b');"
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action log
+
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (4, N'diff-row');"
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action diff
+
+          # 3) Two commits inside LOG 1 separated by STOPAT_TS (captured from SQL Server's own UTC clock!),
+          #    followed by LOG 2 so both intra-log STOPAT and multi-log tail replay are verified.
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (5, N'log1-before-stopat');"
+          sleep 3
+          STOPAT_TS="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT CONVERT(VARCHAR(19), GETUTCDATE(), 126) + 'Z';" | tr -d '[:space:]')"
+          echo "Captured intra-LOG1 STOPAT UTC timestamp: ${STOPAT_TS}"
+          sleep 3
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (6, N'log1-after-stopat');"
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action log
+
+          run_sqlcmd -b -Q "INSERT INTO IntegrationDB.dbo.Items VALUES (7, N'log2-latest');"
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action log
+
+          # Verify archive size confirms multi-chunk SMB3 streaming (> 10 MiB encrypted archive)
+          python3 - "${WORKDIR}/nas/DB2WORM" <<'PY'
+          import glob, json, sys
+          fulls = [json.load(open(p)) for p in glob.glob(sys.argv[1] + "/**/*.manifest.json", recursive=True)]
+          full_sizes = [m["archive_size_bytes"] for m in fulls if str(m["backup_kind"]).lower() == "full"]
+          assert full_sizes and max(full_sizes) >= 10 * 1024 * 1024, f"Expected >=10 MiB streaming FULL archive, got {full_sizes}"
+          print(f"Verified multi-chunk SMB3 FULL archive size: {max(full_sizes) / (1024*1024):.2f} MiB")
+          PY
+
+          # Independent watcher audit directly against Samba backing storage (FULL + DIFF + LOG chain + SHA-256!)
           ./target/debug/db2worm-watch \
             --backup-root "${WORKDIR}/nas/DB2WORM" \
             --state-dir "${WORKDIR}/watch-state" \
-            --required-dbs "IntegrationDB:mssql:full+log" \
+            --required-dbs "IntegrationDB:mssql:full+diff+log" \
             --interval-secs 0
 
-          # Portable zero-SQLite prepare -> verify 3 native files extracted in isolated step dirs
+          # Portable zero-SQLite STOPAT PITR prepare DIRECTLY over encrypted SMB3!
           ./target/debug/db2worm-restore prepare \
-            --local-dir "${WORKDIR}/nas" \
+            --smb-unc '\\127.0.0.1\sqlbackup' \
+            --smb-user sqlbackup \
             --subdir DB2WORM \
             --database IntegrationDB \
-            --output-dir "${WORKDIR}/restore-out" \
+            --target-db IntegrationDB_PitrTest \
+            --stop-at "${STOPAT_TS}" \
+            --output-dir "${WORKDIR}/restore-pitr" \
             --relocate-data-dir /var/opt/mssql/data
 
-          # Rewrite host prefix to container mount path, make 0700 step_* dirs readable by container UID 10001, and execute real RESTORE + DBCC CHECKDB!
-          sed -i "s|${WORKDIR}/restore-out|/var/opt/mssql/restore|g" "${WORKDIR}/restore-out/restore.sql"
-          chmod -R a+rX "${WORKDIR}/restore-out"
-          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -i /var/opt/mssql/restore/restore.sql
+          grep -Fq "_DIFF." "${WORKDIR}/restore-pitr/restore.sql" || { echo "Expected DIFF-accelerated restore plan in restore-pitr/restore.sql" >&2; cat "${WORKDIR}/restore-pitr/restore.sql"; exit 1; }
+          sed -i "s|${WORKDIR}/restore-pitr|/var/opt/mssql/restore-pitr|g" "${WORKDIR}/restore-pitr/restore.sql"
+          chmod -R a+rX "${WORKDIR}/restore-pitr"
+          run_sqlcmd -b -i /var/opt/mssql/restore-pitr/restore.sql
 
-          COUNT="$(docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_RestoreTest.dbo.Items;" | tr -d '[:space:]')"
-          test "${COUNT}" = "3"
-          echo "MS SQL 2022 FULL + 2xLOG + SQLite-free restore + DBCC CHECKDB + 3-row assertion PASSED"
+          PITR_COUNT="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.Items;" | tr -d '[:space:]')"
+          PITR_BEFORE="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.Items WHERE Val = N'log1-before-stopat';" | tr -d '[:space:]')"
+          PITR_AFTER="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.Items WHERE Val = N'log1-after-stopat';" | tr -d '[:space:]')"
+          PITR_BULK="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_PitrTest.dbo.BulkPayload;" | tr -d '[:space:]')"
+          test "${PITR_COUNT}" = "5"
+          test "${PITR_BEFORE}" = "1"
+          test "${PITR_AFTER}" = "0"
+          test "${PITR_BULK}" = "2048"
+          run_sqlcmd -b -Q "DROP DATABASE [IntegrationDB_PitrTest];"
+          echo "SCENARIO B1 PASSED: DIFF-accelerated intra-log STOPAT PITR over encrypted SMB3 recovered exact 5 rows (excluding post-STOPAT rows 6-7) on SQL Server ${MSSQL_LABEL}"
+
+          # Portable latest restore over encrypted SMB3 (FULL + DIFF + LOG1 + LOG2 -> all 7 rows!)
+          ./target/debug/db2worm-restore prepare \
+            --smb-unc '\\127.0.0.1\sqlbackup' \
+            --smb-user sqlbackup \
+            --subdir DB2WORM \
+            --database IntegrationDB \
+            --target-db IntegrationDB_LatestTest \
+            --output-dir "${WORKDIR}/restore-latest" \
+            --relocate-data-dir /var/opt/mssql/data
+
+          grep -Fq "_DIFF." "${WORKDIR}/restore-latest/restore.sql" || { echo "Expected DIFF-accelerated restore plan in restore-latest/restore.sql" >&2; cat "${WORKDIR}/restore-latest/restore.sql"; exit 1; }
+          sed -i "s|${WORKDIR}/restore-latest|/var/opt/mssql/restore-latest|g" "${WORKDIR}/restore-latest/restore.sql"
+          chmod -R a+rX "${WORKDIR}/restore-latest"
+          run_sqlcmd -b -i /var/opt/mssql/restore-latest/restore.sql
+
+          LATEST_COUNT="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_LatestTest.dbo.Items;" | tr -d '[:space:]')"
+          test "${LATEST_COUNT}" = "7"
+          run_sqlcmd -b -Q "DROP DATABASE [IntegrationDB_LatestTest];"
+          echo "SCENARIO B2 PASSED: Latest FULL+DIFF+2xLOG restore over encrypted SMB3 verified all 7 rows + DBCC CHECKDB"
+
+          # =====================================================================
+          # SCENARIO C: Daemon's own LiveDbRestoreVerifier (foreign guard, space guard, real CHECKDB pass)
+          # =====================================================================
+          # C1) Foreign IntegrationDB_RestoreTest must NEVER be dropped!
+          run_sqlcmd -b -Q "CREATE DATABASE [IntegrationDB_RestoreTest];"
+          run_sqlcmd -b -Q "CREATE TABLE [IntegrationDB_RestoreTest].dbo.ForeignSentinel (Id INT); INSERT INTO [IntegrationDB_RestoreTest].dbo.ForeignSentinel VALUES (99);"
+          if run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action restore-test; then
+            echo "ERROR: LiveDbRestoreVerifier unexpectedly succeeded despite foreign IntegrationDB_RestoreTest!" >&2
+            exit 1
+          fi
+          SENTINEL="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT Id FROM [IntegrationDB_RestoreTest].dbo.ForeignSentinel;" | tr -d '[:space:]')"
+          test "${SENTINEL}" = "99"
+          run_sqlcmd -b -Q "DROP DATABASE [IntegrationDB_RestoreTest];"
+
+          # C2a) Local pre-download staging disk guard (min_free_disk_gb = 999999 fails BEFORE downloading!)
+          sed 's/min_free_disk_gb = 1/min_free_disk_gb = 999999/' "${WORKDIR}/prod-smb.toml" > "${WORKDIR}/prod-lowlocal.toml"
+          set +e
+          C2A_OUT="$(run_db2wormd run-once --config "${WORKDIR}/prod-lowlocal.toml" --job job-mssql-ci --action restore-test 2>&1)"
+          C2A_RC=$?
+          set -e
+          test "${C2A_RC}" -ne 0
+          grep -Fq "Staging disk guard blocked" <<< "${C2A_OUT}" || { echo "Expected local Staging disk guard error, got: ${C2A_OUT}" >&2; exit 1; }
+
+          # C2b) SQL Server target-volume space guard (RESTORE FILELISTONLY + sys.dm_os_volume_stats):
+          # Local staging has plenty of space (min_free_disk_gb = 1 passes local check), while SQL Server's
+          # 32 MiB tmpfs target volume (/var/opt/mssql/tinyvol, ~16 MiB free) must abort BEFORE RESTORE!
+          run_sqlcmd -b -Q "
+            CREATE DATABASE [TinyVolMarker]
+              ON (NAME = N'TinyVolMarker', FILENAME = N'/var/opt/mssql/tinyvol/TinyVolMarker.mdf', SIZE = 8MB)
+              LOG ON (NAME = N'TinyVolMarker_log', FILENAME = N'/var/opt/mssql/tinyvol/TinyVolMarker_log.ldf', SIZE = 8MB);
+          "
+          cp "${WORKDIR}/prod-smb.toml" "${WORKDIR}/prod-tinyvol.toml"
+          cat >> "${WORKDIR}/prod-tinyvol.toml" <<'EOF'
+
+          [[restore_tasks]]
+          id = "tinyvol-space-guard"
+          name = "Tiny Volume Guard Test"
+          enabled = true
+          source_job_id = "job-mssql-ci"
+          source_database = "IntegrationDB"
+          source_worm_subdir = "DB2WORM"
+          target_connection_id = "mssql-ci"
+          target_database_name = "IntegrationDB_Standby"
+          restore_mode = "recovery"
+          relocate_data_dir = "/var/opt/mssql/tinyvol"
+          EOF
+          set +e
+          C2B_OUT="$(run_db2wormd run-once --config "${WORKDIR}/prod-tinyvol.toml" --job job-mssql-ci --action restore-test 2>&1)"
+          C2B_RC=$?
+          set -e
+          test "${C2B_RC}" -ne 0
+          grep -Fq "Insufficient free space on SQL Server target volume" <<< "${C2B_OUT}" || { echo "Expected SQL Server target-volume space error, got: ${C2B_OUT}" >&2; exit 1; }
+          CREATED_ON_LOWSPACE="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name = N'IntegrationDB_RestoreTest';" | tr -d '[:space:]')"
+          test "${CREATED_ON_LOWSPACE}" = "0"
+          run_sqlcmd -b -Q "DROP DATABASE [TinyVolMarker];"
+
+          # C3) Real daemon LiveDbRestoreVerifier pass over encrypted SMB3 (FILELISTONLY + volume stats + RESTORE + CHECKDB + DROP!)
+          run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action restore-test
+          LEFT_OVER="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name = N'IntegrationDB_RestoreTest';" | tr -d '[:space:]')"
+          test "${LEFT_OVER}" = "0"
+          sudo python3 - "${WORKDIR}/data/catalog.db" <<'PY'
+          import sqlite3, sys
+          con = sqlite3.connect(sys.argv[1])
+          row = con.execute("SELECT passed, checkdb_passed, files_restored, summary FROM restore_tests ORDER BY tested_at_utc DESC LIMIT 1").fetchone()
+          assert row is not None, "Missing restore_tests record"
+          assert row[0] == 1 and row[1] == 1 and row[2] == 4, f"Expected live FULL+DIFF+2xLOG CHECKDB pass (4 files), got {row}"
+          print("Verified MS SQL LiveDbRestoreVerifier catalog row:", row)
+          PY
+          echo "SCENARIO C PASSED: LiveDbRestoreVerifier (foreign guard, volume space guard, FULL+DIFF+2xLOG CHECKDB + cleanup) PASSED on SQL Server ${MSSQL_LABEL}"
+
+  windows-msi-service-sql2019-gate:
+    name: Native Windows MSI + DB2WORM Service + SQL Server 2019 Gate
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install SQL Server 2019 on Windows runner
+        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
+        with:
+          sqlserver-version: "2019"
+          sa-password: ${{ env.DB2WORM_MSSQL_PASSWORD }}
+          wait-for-ready: "true"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Restore Cargo registry and debug build cache from main
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: workspace-debug
+          save-if: false
+
+      - name: Build Windows binaries & package real WiX v4 MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked -p db2worm-daemon
+          cargo build --locked -p db2worm-restore
+          cargo build --locked -p db2worm-watch
+
+          New-Item -ItemType Directory -Force -Path dist-win, tmp-7z | Out-Null
+          Invoke-WebRequest -Uri $env:SEVENZIP_WIN_URL -OutFile tmp-7z\7z-x64.msi
+          $actual = (Get-FileHash -Algorithm SHA256 tmp-7z\7z-x64.msi).Hash.ToLowerInvariant()
+          if ($actual -ne $env:SEVENZIP_WIN_SHA256) {
+            throw "7-Zip MSI SHA-256 mismatch! Expected $env:SEVENZIP_WIN_SHA256, got $actual"
+          }
+          $proc = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/a `"$PWD\tmp-7z\7z-x64.msi`" /qn TARGETDIR=`"$PWD\tmp-7z\extracted`""
+          if ($proc.ExitCode -ne 0) {
+            throw "7-Zip administrative extraction failed with exit code $($proc.ExitCode)"
+          }
+          $szExe = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.exe | Select-Object -First 1 -ExpandProperty FullName
+          $szDll = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.dll | Select-Object -First 1 -ExpandProperty FullName
+          $szLic = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter License.txt | Select-Object -First 1 -ExpandProperty FullName
+          Copy-Item target\debug\db2wormd.exe dist-win\
+          Copy-Item target\debug\db2worm-restore.exe dist-win\
+          Copy-Item target\debug\db2worm-watch.exe dist-win\
+          Copy-Item $szExe dist-win\7z.exe
+          Copy-Item $szDll dist-win\7z.dll
+          Copy-Item LICENSE dist-win\LICENSE
+          Copy-Item COMMERCIAL-LICENSE.md dist-win\COMMERCIAL-LICENSE.md
+          Copy-Item $szLic dist-win\7-Zip-License.txt
+
+          $prevComputer = $env:COMPUTERNAME
+          $env:COMPUTERNAME = "DB2WORM-Server"
+          try {
+            .\target\debug\db2wormd.exe init-config --force --output dist-win\db2worm.toml --data-dir "C:\ProgramData\DB2WORM\data"
+          } finally {
+            $env:COMPUTERNAME = $prevComputer
+          }
+
+          dotnet tool update --global wix --version 4.0.5
+          wix extension add -g WixToolset.Util.wixext/4.0.5
+          wix extension add -g WixToolset.UI.wixext/4.0.5
+          wix build installer\wix\db2worm.wxs `
+            -arch x64 `
+            -ext WixToolset.Util.wixext `
+            -ext WixToolset.UI.wixext `
+            -d ProductVersion=1.0.399 `
+            -d DistDir=dist-win `
+            -d LicenseRtf=installer\wix\LICENSE.rtf `
+            -o "db2worm-ci-windows-x64.msi"
+
+      - name: Install MSI, verify Windows Service (run-service), run SQL Server 2019 E2E backup + LiveDbRestoreVerifier & clean uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msiPath = Join-Path $PWD "db2worm-ci-windows-x64.msi"
+          $installLog = Join-Path $PWD "msi-install.log"
+
+          # 1) Silent MSI install
+          $inst = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msiPath`" /qn /l*v `"$installLog`""
+          if ($inst.ExitCode -ne 0) {
+            Get-Content $installLog -Tail 80 | Write-Host
+            throw "MSI installation failed with exit code $($inst.ExitCode)"
+          }
+
+          foreach ($f in @(
+            "C:\Program Files\DB2WORM\db2wormd.exe",
+            "C:\Program Files\DB2WORM\db2worm-restore.exe",
+            "C:\Program Files\DB2WORM\db2worm-watch.exe",
+            "C:\Program Files\DB2WORM\7z.exe",
+            "C:\Program Files\DB2WORM\7z.dll",
+            "C:\ProgramData\DB2WORM\db2worm.toml"
+          )) {
+            if (-not (Test-Path $f)) { throw "Expected installed file missing: $f" }
+          }
+
+          # Verify hardened C:\ProgramData\DB2WORM ACL excludes BUILTIN\Users
+          $aclOut = (icacls "C:\ProgramData\DB2WORM") -join "`n"
+          Write-Host "ProgramData ACL:`n$aclOut"
+          if ($aclOut -match "BUILTIN\\Users") {
+            throw "C:\ProgramData\DB2WORM ACL must NOT grant access to BUILTIN\Users"
+          }
+
+          # 2) Verify Windows Service 'DB2WORM' (run-service) starts cleanly and serves /health = 200
+          $healthy = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            try {
+              $svc = Get-Service -Name "DB2WORM" -ErrorAction Stop
+              if ($svc.Status -eq "Running") {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8742/health" -UseBasicParsing -TimeoutSec 3
+                if ($resp.StatusCode -eq 200) {
+                  $healthy = $true
+                  break
+                }
+              }
+            } catch {
+              Start-Sleep -Seconds 1
+            }
+          }
+          if (-not $healthy) {
+            Get-Service -Name "DB2WORM" -ErrorAction SilentlyContinue | Format-List * | Out-String | Write-Host
+            if (Test-Path "C:\ProgramData\DB2WORM\db2worm-service.log") {
+              Get-Content "C:\ProgramData\DB2WORM\db2worm-service.log" -Tail 80 | Write-Host
+            }
+            throw "DB2WORM Windows Service failed to become healthy on http://127.0.0.1:8742/health"
+          }
+          Write-Host "MSI Windows Service 'DB2WORM' started cleanly and returned HTTP 200 on /health"
+
+          # 3) Configure SQL Server 2019 production job on C:\ProgramData\DB2WORM\db2worm.toml and verify service restart
+          # Use D:\db2worm-staging (separate data volume with >20 GiB free on GitHub Windows runners) for native SQL staging.
+          Stop-Service -Name "DB2WORM" -Force
+          New-Item -ItemType Directory -Force -Path "D:\db2worm-staging", "C:\ProgramData\DB2WORM\data\staging", "C:\ProgramData\DB2WORM\data\restore_tests", "C:\ProgramData\DB2WORM\nas", "C:\ProgramData\DB2WORM\watch-state" | Out-Null
+
+          # Grant SQL Server service account least-privilege ACLs: Modify on staging, Read-Only on data\restore_tests
+          # (zero access to db2worm.toml, vault.enc, or catalog.db).
+          $sqlSvc = Get-CimInstance Win32_Service -Filter "Name='MSSQLSERVER'"
+          if (-not $sqlSvc) { throw "MSSQLSERVER Windows Service not found" }
+          $sqlAcct = $sqlSvc.StartName
+          Write-Host "Granting staging (Modify) & restore_tests (Read) ACLs to SQL Server account: $sqlAcct"
+          icacls "D:\db2worm-staging" /grant "${sqlAcct}:(OI)(CI)M" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls grant on D:\db2worm-staging failed" }
+          icacls "C:\ProgramData\DB2WORM\data\staging" /grant "${sqlAcct}:(OI)(CI)M" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls grant on staging failed" }
+          icacls "C:\ProgramData\DB2WORM\data\restore_tests" /grant "${sqlAcct}:(OI)(CI)RX" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls grant on restore_tests failed" }
+
+          $winCfg = @'
+          bind_addr = "127.0.0.1:8742"
+          locale = "en"
+          theme = "light"
+          data_dir = "C:\\ProgramData\\DB2WORM\\data"
+          mode = "production"
+          encrypt_archives = true
+          recovery_key_confirmed = true
+          network_profile = "offline_lan"
+
+          [server]
+          min_free_disk_gb = 1
+
+          [storage]
+          target_id = "ci-win-local"
+          vendor_profile = "local_usb_offline"
+          local_path = "C:\\ProgramData\\DB2WORM\\nas"
+          subdir = "DB2WORM"
+          quota_gb = 100
+          retention_days = 35
+          worm_lock_days = 0
+
+          [[connections]]
+          id = "win-sql2019"
+          name = "Windows SQL Server 2019"
+          engine = "mssql"
+          host = "127.0.0.1"
+          port = 1433
+          username = "sa"
+          password_env = "DB2WORM_MSSQL_PASSWORD"
+          trust_server_certificate = true
+          enabled = true
+
+          [[jobs]]
+          id = "job-win-sql2019"
+          name = "Windows SQL 2019 Production"
+          enabled = true
+          connection_id = "win-sql2019"
+          selection_mode = "selected"
+          selected_databases = ["WinIntegrationDB"]
+
+          [jobs.schedule]
+          restore_test_enabled = true
+          allow_restore_test_on_source_server = true
+
+          [jobs.options]
+          temp_staging_dir = "D:\\db2worm-staging"
+
+          [schedule]
+          full_hour_utc = 1
+          full_minute_utc = 5
+          diff_start_hour_utc = 5
+          diff_end_hour_utc = 21
+          diff_interval_hours = 4
+          diff_minute_utc = 5
+          log_interval_minutes = 10
+          log_offset_minute = 5
+          restore_test_weekday = 7
+          restore_test_hour_utc = 6
+          restore_test_minute_utc = 5
+
+          [notify]
+          reminder_hours = 6
+          '@
+          Set-Content -Path "C:\ProgramData\DB2WORM\db2worm.toml" -Value $winCfg -Encoding UTF8
+
+          Start-Service -Name "DB2WORM"
+          $restarted = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            try {
+              $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8742/health" -UseBasicParsing -TimeoutSec 3
+              if ($resp.StatusCode -eq 200) { $restarted = $true; break }
+            } catch {
+              Start-Sleep -Seconds 1
+            }
+          }
+          if (-not $restarted) { throw "DB2WORM Windows Service failed to restart with SQL 2019 production config" }
+
+          # Stop service during deterministic CLI run-once steps to avoid scheduler tick races, then restart afterward.
+          Stop-Service -Name "DB2WORM" -Force
+
+          # 4) Seed WinIntegrationDB on real Windows SQL Server 2019 and run FULL + DIFF + LOG + watcher + LiveDbRestoreVerifier
+          $sqlcmdHelp = (& sqlcmd -? 2>&1) -join "`n"
+          $sqlcmdTrust = if ($sqlcmdHelp -match "(?m)-C\b") { @("-C") } else { @() }
+          function Invoke-WinSqlCmd {
+            param([string[]]$SqlArgs)
+            $cmdArgs = @("-S", "127.0.0.1,1433", "-U", "sa", "-P", $env:DB2WORM_MSSQL_PASSWORD) + $sqlcmdTrust + $SqlArgs
+            & sqlcmd @cmdArgs
+            if ($LASTEXITCODE -ne 0) { throw "sqlcmd failed with exit code $LASTEXITCODE" }
+          }
+          function Invoke-WinSqlScalar([string]$Query) {
+            $cmdArgs = @("-S", "127.0.0.1,1433", "-U", "sa", "-P", $env:DB2WORM_MSSQL_PASSWORD) + $sqlcmdTrust + @("-h", "-1", "-W", "-b", "-Q", "SET NOCOUNT ON; $Query")
+            $out = & sqlcmd @cmdArgs
+            if ($LASTEXITCODE -ne 0) { throw "sqlcmd scalar query failed with exit code $LASTEXITCODE" }
+            return (($out -join "`n").Trim())
+          }
+
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "CREATE DATABASE [WinIntegrationDB]; ALTER DATABASE [WinIntegrationDB] SET RECOVERY FULL;")
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "CREATE TABLE [WinIntegrationDB].dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64)); INSERT INTO [WinIntegrationDB].dbo.Items VALUES (1, N'win-full');")
+
+          $db2wormd = "C:\Program Files\DB2WORM\db2wormd.exe"
+          $db2watch = "C:\Program Files\DB2WORM\db2worm-watch.exe"
+          $cfgFile = "C:\ProgramData\DB2WORM\db2worm.toml"
+
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action full
+          if ($LASTEXITCODE -ne 0) { throw "Windows FULL backup failed" }
+          & $db2wormd doctor --config $cfgFile
+          if ($LASTEXITCODE -ne 0) { throw "Windows doctor failed" }
+
+          # Take two early LOGs before DIFF so the optimal restore plan strictly uses FULL -> DIFF -> LOG (3 files < 4 without DIFF)
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (2, N'win-pre-diff-log-a');")
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action log
+          if ($LASTEXITCODE -ne 0) { throw "Windows pre-diff LOG A failed" }
+
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (3, N'win-pre-diff-log-b');")
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action log
+          if ($LASTEXITCODE -ne 0) { throw "Windows pre-diff LOG B failed" }
+
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (4, N'win-diff');")
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action diff
+          if ($LASTEXITCODE -ne 0) { throw "Windows DIFF backup failed" }
+
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (5, N'win-log');")
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action log
+          if ($LASTEXITCODE -ne 0) { throw "Windows LOG backup failed" }
+
+          & $db2watch --backup-root "C:\ProgramData\DB2WORM\nas\DB2WORM" --state-dir "C:\ProgramData\DB2WORM\watch-state" --required-dbs "WinIntegrationDB:mssql:full+diff+log" --interval-secs 0
+          if ($LASTEXITCODE -ne 0) { throw "Windows db2worm-watch audit failed" }
+
+          # Foreign <db>_RestoreTest refusal on Windows SQL Server 2019
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "CREATE DATABASE [WinIntegrationDB_RestoreTest];")
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action restore-test
+          if ($LASTEXITCODE -eq 0) { throw "Windows LiveDbRestoreVerifier unexpectedly dropped foreign WinIntegrationDB_RestoreTest!" }
+          $stillThere = Invoke-WinSqlScalar "SELECT COUNT(*) FROM sys.databases WHERE name = N'WinIntegrationDB_RestoreTest';"
+          if ($stillThere -ne "1") { throw "Foreign WinIntegrationDB_RestoreTest was unexpectedly removed!" }
+          Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "DROP DATABASE [WinIntegrationDB_RestoreTest];")
+
+          # Real Windows LiveDbRestoreVerifier pass (drive-letter sys.dm_os_volume_stats + RESTORE WITH MOVE + DBCC CHECKDB + DROP)
+          & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action restore-test
+          if ($LASTEXITCODE -ne 0) { throw "Windows LiveDbRestoreVerifier failed" }
+          $leftOver = Invoke-WinSqlScalar "SELECT COUNT(*) FROM sys.databases WHERE name = N'WinIntegrationDB_RestoreTest';"
+          if ($leftOver -ne "0") { throw "WinIntegrationDB_RestoreTest was not cleaned up after live restore test" }
+
+          python -c "import sqlite3; con = sqlite3.connect(r'C:\ProgramData\DB2WORM\data\catalog.db'); row = con.execute('SELECT passed, checkdb_passed, files_restored, summary FROM restore_tests ORDER BY tested_at_utc DESC LIMIT 1').fetchone(); assert row and row[0] == 1 and row[1] == 1 and row[2] == 3, f'Unexpected Windows restore_tests row: {row}'; print('Verified Windows LiveDbRestoreVerifier catalog row:', row)"
+          if ($LASTEXITCODE -ne 0) { throw "Windows catalog restore_tests verification failed" }
+
+          # Verify db2wormd status --json & restart Windows Service cleanly against populated catalog
+          & $db2wormd status --config $cfgFile --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Windows db2wormd status --json failed" }
+          Start-Service -Name "DB2WORM"
+          Start-Sleep -Seconds 2
+          $healthAfter = Invoke-WebRequest -Uri "http://127.0.0.1:8742/health" -UseBasicParsing -TimeoutSec 5
+          if ($healthAfter.StatusCode -ne 200) { throw "DB2WORM service /health failed after backups" }
+
+          # 5) Clean MSI uninstall removes Windows Service while preserving C:\ProgramData\DB2WORM\db2worm.toml (Permanent=yes)
+          $uninstallLog = Join-Path $PWD "msi-uninstall.log"
+          $uninst = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/x `"$msiPath`" /qn /l*v `"$uninstallLog`""
+          if ($uninst.ExitCode -ne 0) {
+            Get-Content $uninstallLog -Tail 80 | Write-Host
+            throw "MSI uninstall failed with exit code $($uninst.ExitCode)"
+          }
+          if (Get-Service -Name "DB2WORM" -ErrorAction SilentlyContinue) {
+            throw "DB2WORM Windows Service still exists after MSI uninstall"
+          }
+          if (-not (Test-Path "C:\ProgramData\DB2WORM\db2worm.toml")) {
+            throw "C:\ProgramData\DB2WORM\db2worm.toml should be preserved across MSI uninstall (Permanent=yes)"
+          }
+          Write-Host "Windows MSI + DB2WORM Service + SQL Server 2019 FULL+DIFF+LOG + LiveDbRestoreVerifier + Uninstall Gate PASSED"

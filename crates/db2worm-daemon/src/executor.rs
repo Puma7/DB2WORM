@@ -642,7 +642,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     job_opts.job_id_slug.as_deref(),
                     allow_source,
                 );
-                match execute_automated_restore_test_with_timelines(
+                match Box::pin(execute_automated_restore_test_with_timelines(
                     cfg,
                     backend.as_ref(),
                     archiver.as_ref(),
@@ -654,7 +654,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         .as_ref()
                         .map(|v| v as &dyn LiveRestoreVerifier),
                     pre_scanned_timelines.as_deref(),
-                )
+                ))
                 .await
                 {
                     Ok(rec) if rec.passed => {
@@ -784,7 +784,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     local_backup_copy_dir: job_opts.local_backup_copy_dir.clone(),
                     preflight_already_verified: true,
                 };
-                let result = execute_backup_pipeline_with_options(
+                let result = Box::pin(execute_backup_pipeline_with_options(
                     cfg,
                     producer.as_ref(),
                     archiver.as_ref(),
@@ -798,7 +798,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     observed_worm,
                     &disk_guard,
                     &pipe_opts,
-                )
+                ))
                 .await;
 
                 match result {
@@ -1516,13 +1516,13 @@ pub async fn execute_named_backup_job_with_options(
         defer_dms_ping: true,
     };
 
-    let mut summary = execute_scheduled_action_with_job_options(
+    let mut summary = Box::pin(execute_scheduled_action_with_job_options(
         &effective_cfg,
         catalog,
         effective_action,
         allow_cutover_override,
         &job_opts,
-    )
+    ))
     .await;
 
     // Optional opted-in After-Backup OS script (runs ONLY when at least one DB succeeded and

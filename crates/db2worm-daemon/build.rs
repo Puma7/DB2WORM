@@ -42,6 +42,9 @@ fn main() {
         std::process::exit(1);
     }
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    // Reserve an 8 MiB virtual stack on Windows MSVC (matching Linux's 8 MiB default; pages commit
+    // lazily on demand) so deep async TLS/TDS/SMB3 pipelines never overflow the 1 MiB Win32 default.
+    println!("cargo:rustc-link-arg-bins=/STACK:8388608");
 }
 
 fn encode_monotonic_win32_version(pkg_ver: &str) -> (u16, u16, u16, bool) {
