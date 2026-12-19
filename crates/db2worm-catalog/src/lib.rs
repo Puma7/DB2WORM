@@ -7,7 +7,8 @@ pub use error::CatalogError;
 pub use forecast::{
     FORECAST_WINDOW_DAYS, StorageForecast, WORM_LOCK_WARN_FREE_QUOTA_PERCENT,
     WormLockedSpaceEstimate, WormScheduleInput, compute_storage_forecast,
-    compute_storage_forecast_from_samples, count_diff_runs_per_day, estimate_worm_locked_space,
+    compute_storage_forecast_from_samples, count_diff_runs_per_day, count_log_runs_per_day,
+    estimate_worm_locked_space,
 };
 pub use retention::{
     DEFAULT_FRESH_FULL_MAX_HOURS, RetentionPlan, RetentionPolicy, catalog_identity_key,
@@ -139,6 +140,15 @@ mod tests {
         assert_eq!(count_diff_runs_per_day(5, 21, 0), 0);
         assert_eq!(count_diff_runs_per_day(24, 23, 4), 0);
         assert_eq!(count_diff_runs_per_day(0, 24, 4), 0);
+
+        // 1b) LOG counter: matches scheduler's minute-of-day modulo rule for non-divisors of 1440.
+        assert_eq!(count_log_runs_per_day(0, 5), 0);
+        assert_eq!(count_log_runs_per_day(10, 5), 144);
+        assert_eq!(count_log_runs_per_day(1000, 5), 2); // minutes 5 and 1005
+        assert_eq!(count_log_runs_per_day(1000, 439), 2); // minutes 439 and 1439
+        assert_eq!(count_log_runs_per_day(1000, 440), 1); // minute 440 only
+        assert_eq!(count_log_runs_per_day(1500, 1439), 1);
+        assert_eq!(count_log_runs_per_day(1500, 1440), 0);
 
         // 2) Onboarding scenario: 100 GiB DB (~50 GiB compressed), daily FULL, 30-day WORM lock, 1 TiB quota.
         let trial_30d = estimate_worm_locked_space(&WormScheduleInput {

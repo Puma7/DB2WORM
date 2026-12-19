@@ -244,10 +244,7 @@
            data-mode="{{ cfg_mode }}"
            data-quota-gb="{{ cfg_quota_gb }}"
            data-free-quota-gb="{{ cfg_free_quota_gb }}"
-           data-worm-days="{{ cfg_worm_lock_days }}"
-           data-other-locked-gb="{{ worm_other_locked_gb }}"
-           data-server-confirm="{% if worm_confirm_required %}1{% else %}0{% endif %}"
-           data-editing-has-catalog="{% if worm_editing_uses_catalog %}1{% else %}0{% endif %}">
+           data-worm-days="{{ cfg_worm_lock_days }}">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
           <strong>{% if is_de %}WORM-Sperrspeicher-Prognose vor Upload ({{ cfg_worm_lock_days }} Tage Sperre vs. {{ cfg_quota_gb }} GiB NAS-Kontingent){% else %}Pre-Upload WORM Locked-Space Estimate ({{ cfg_worm_lock_days }}d lock vs. {{ cfg_quota_gb }} GiB NAS quota){% endif %}</strong>
           <span id="job-worm-pct-badge" class="badge {% if worm_lock_over_quota %}badge-err{% else if worm_lock_warn %}badge-warn{% else %}badge-ok{% endif %}">{{ cfg_mode }}</span>
@@ -1152,82 +1149,72 @@
     }
   }
 
+  let JOB_WORM_EST_TIMER = null;
+  let JOB_WORM_EST_SEQ = 0;
+
   function updateJobWormLockEstimate() {
+    clearTimeout(JOB_WORM_EST_TIMER);
+    JOB_WORM_EST_TIMER = setTimeout(fetchJobWormLockEstimate, 150);
+  }
+
+  async function fetchJobWormLockEstimate() {
     const box = document.getElementById('job-worm-estimate-box');
     const txt = document.getElementById('job-worm-estimate-text');
     const badge = document.getElementById('job-worm-pct-badge');
     const confirmWrap = document.getElementById('job-worm-confirm-wrap');
     if (!box || !txt) return;
-    const rawGb = Number(document.getElementById('estimated_db_size_gb')?.value || 0);
-    const lockDays = Number(box.getAttribute('data-worm-days') || 0);
-    const quotaGb = Number(box.getAttribute('data-quota-gb') || 0);
-    const freeQuotaGb = Number(box.getAttribute('data-free-quota-gb') || quotaGb);
-    const otherLockedGb = Number(box.getAttribute('data-other-locked-gb') || 0);
-    const serverConfirm = box.getAttribute('data-server-confirm') === '1';
-    const hasCatalog = box.getAttribute('data-editing-has-catalog') === '1';
-    const isEnabled = !!document.querySelector('#job-editor-form input[name="enabled"]')?.checked;
-    const mode = box.getAttribute('data-mode') || 'test';
-    if (lockDays <= 0) {
-      return;
-    }
-    // Preserve server-computed combined projection when editing a job backed by real catalog history
-    // or when no estimated raw DB size is entered yet (so multi-job warnings are never hidden!).
-    if (hasCatalog || (!rawGb || rawGb <= 0)) {
-      const otherWarn = otherLockedGb > 0 && (freeQuotaGb === 0 || (otherLockedGb * 100 >= freeQuotaGb * 50));
-      if (confirmWrap) confirmWrap.classList.toggle('hidden', !(serverConfirm || otherWarn));
-      return;
-    }
-    const fmt = document.getElementById('archive_format')?.value || 'seven_zip';
-    const lvl = Number(document.getElementById('compression_level')?.value || 3);
-    const ratio = (fmt === 'none' || lvl === 0) ? 1.0 : (fmt === 'zip' ? 0.60 : 0.50);
-    const fullGb = Math.max(0.01, rawGb * ratio);
-    const fullIv = Math.max(1, Number(document.getElementById('full_interval_hours')?.value || 24));
-    const domList = (document.getElementById('days_of_month_csv')?.value || '')
+    const seq = ++JOB_WORM_EST_SEQ;
+    const selectedDbs = (document.getElementById('selected_databases_csv')?.value || '')
+      .split(/[,\n;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    const runWeekdays = Array.from(document.querySelectorAll('#job-editor-form input[name="run_weekdays"]:checked'))
+      .map(function (el) { return Number(el.value); }).filter(function (n) { return n >= 1 && n <= 7; });
+    const daysOfMonth = (document.getElementById('days_of_month_csv')?.value || '')
       .split(/[,\s;]+/).map(Number).filter(function (n) { return n >= 1 && n <= 31; });
-    const wdCount = document.querySelectorAll('#job-editor-form input[name="run_weekdays"]:checked').length;
-    const hasDom = domList.length >= 1 && domList.length <= 29;
-    const strictWd = wdCount >= 1 && wdCount <= 6;
-    let activeDays = lockDays;
-    if (hasDom) {
-      activeDays = Math.ceil((lockDays * domList.length) / 30);
-    } else if (strictWd) {
-      activeDays = Math.ceil((lockDays * wdCount) / 7);
+    const rawGb = Number(document.getElementById('estimated_db_size_gb')?.value || 0);
+    try {
+      const resp = await fetch('/api/worm/estimate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
+        body: JSON.stringify({
+          csrf_token: JOB_CSRF,
+          source: 'job',
+          lang: JOB_IS_DE ? 'de' : 'en',
+          editing_id: document.querySelector('#job-editor-form input[name="editing_id"]')?.value || null,
+          enabled: !!document.querySelector('#job-editor-form input[name="enabled"]')?.checked,
+          connection_id: document.getElementById('job_connection_id')?.value || null,
+          selection_mode: document.getElementById('selection_mode')?.value || 'selected',
+          selected_databases: selectedDbs,
+          estimated_db_size_gb: rawGb > 0 ? rawGb : null,
+          full_interval_hours: Number(document.getElementById('full_interval_hours')?.value || 24),
+          diff_enabled: !!document.querySelector('#job-editor-form input[name="diff_enabled"]')?.checked,
+          diff_interval_hours: Number(document.getElementById('diff_interval_hours')?.value || 4),
+          diff_start_hour_utc: Number(document.getElementById('diff_start_hour_utc')?.value || 5),
+          diff_end_hour_utc: Number(document.getElementById('diff_end_hour_utc')?.value || 21),
+          log_enabled: !!document.querySelector('#job-editor-form input[name="log_enabled"]')?.checked,
+          log_interval_minutes: Number(document.getElementById('log_interval_minutes')?.value || 10),
+          log_offset_minute: Number(document.getElementById('log_offset_minute')?.value || 5),
+          run_weekdays: runWeekdays,
+          days_of_month: daysOfMonth,
+          archive_format: document.getElementById('archive_format')?.value || 'seven_zip',
+          compression_level: Number(document.getElementById('compression_level')?.value || 3)
+        })
+      });
+      if (!resp.ok || seq !== JOB_WORM_EST_SEQ) return;
+      const d = await resp.json();
+      if (!d || !d.ok || seq !== JOB_WORM_EST_SEQ) return;
+      const warn = !!d.exceeds_warn_threshold;
+      const over = !!d.exceeds_free_quota;
+      box.className = 'alert ' + (over ? 'alert-err' : (warn ? 'alert-warn' : 'alert-ok'));
+      if (badge) {
+        badge.className = 'badge ' + (over ? 'badge-err' : (warn ? 'badge-warn' : 'badge-ok'));
+        const pctLabel = d.pct_of_free_quota >= 65535 ? '>999%' : (d.pct_of_free_quota + '%');
+        badge.textContent = pctLabel + ' ' + (JOB_IS_DE ? 'vom freien Kontingent' : 'of free quota');
+      }
+      txt.textContent = d.summary || '';
+      if (confirmWrap) confirmWrap.classList.toggle('hidden', !warn);
+    } catch (_) {
+      // Keep the server-rendered state intact if the live preview request fails.
     }
-    const useCalAnchor = (fullIv === 168 && (strictWd || hasDom)) || (fullIv >= 672 && hasDom);
-    const fullCount = fullIv <= 24
-      ? activeDays * Math.ceil(24 / fullIv)
-      : (useCalAnchor ? activeDays : Math.ceil((lockDays * 24) / fullIv));
-    const isProd = mode === 'production';
-    const diffOn = isProd && !!document.querySelector('#job-editor-form input[name="diff_enabled"]')?.checked;
-    const diffStart = Number(document.getElementById('diff_start_hour_utc')?.value || 5);
-    const diffEnd = Number(document.getElementById('diff_end_hour_utc')?.value || 21);
-    const diffIv = Math.max(1, Number(document.getElementById('diff_interval_hours')?.value || 4));
-    const diffSpan = diffEnd >= diffStart ? (diffEnd - diffStart) : ((24 - diffStart) + diffEnd);
-    const diffsPerDay = diffOn ? (Math.floor(diffSpan / diffIv) + 1) : 0;
-    const diffCount = activeDays * diffsPerDay;
-    const logOn = isProd && !!document.querySelector('#job-editor-form input[name="log_enabled"]')?.checked;
-    const logIv = Math.max(1, Number(document.getElementById('log_interval_minutes')?.value || 10));
-    const logsPerDay = logOn ? Math.floor(1440 / logIv) : 0;
-    const logCount = activeDays * logsPerDay;
-    const editedGb = isEnabled
-      ? Math.ceil(fullCount * fullGb + diffCount * (fullGb * 0.10) + (logCount > 0 ? activeDays * Math.max(fullGb * 0.05, logsPerDay / 1024) : 0))
-      : 0;
-    const totalLockedGb = editedGb + otherLockedGb;
-    const pct = totalLockedGb === 0 ? 0 : (freeQuotaGb > 0 ? Math.floor((totalLockedGb * 100) / freeQuotaGb) : 999);
-    const warn = totalLockedGb > 0 && (freeQuotaGb === 0 || (totalLockedGb * 100 >= freeQuotaGb * 50));
-    const over = totalLockedGb > freeQuotaGb;
-    box.className = 'alert ' + (over ? 'alert-err' : (warn ? 'alert-warn' : 'alert-ok'));
-    if (badge) {
-      badge.className = 'badge ' + (over ? 'badge-err' : (warn ? 'badge-warn' : 'badge-ok'));
-      badge.textContent = pct + '% ' + (JOB_IS_DE ? 'vom freien Kontingent' : 'of free quota');
-    }
-    const otherNote = otherLockedGb > 0
-      ? (JOB_IS_DE ? (' inkl. +' + otherLockedGb + ' GiB anderer Jobs/Zeitpläne') : (' incl. +' + otherLockedGb + ' GiB from other jobs/schedules'))
-      : '';
-    txt.textContent = JOB_IS_DE
-      ? ('~' + totalLockedGb + ' GiB über ' + lockDays + 'd gesperrt' + otherNote + ' (' + fullCount + ' FULL, ' + diffCount + ' DIFF, ' + logCount + ' LOG; ~' + Math.round(ratio * 100) + '% Ratio auf ' + rawGb + ' GiB DB) vs. ' + freeQuotaGb + ' GiB frei / ' + quotaGb + ' GiB Kontingent (' + pct + '%)')
-      : ('~' + totalLockedGb + ' GiB locked over ' + lockDays + 'd' + otherNote + ' (' + fullCount + ' FULL, ' + diffCount + ' DIFF, ' + logCount + ' LOG; ~' + Math.round(ratio * 100) + '% ratio on ' + rawGb + ' GiB DB) vs. ' + freeQuotaGb + ' GiB free / ' + quotaGb + ' GiB quota (' + pct + '%)');
-    if (confirmWrap) confirmWrap.classList.toggle('hidden', !warn);
   }
 
   (function wireJobWormListeners() {
@@ -1240,7 +1227,6 @@
       form.addEventListener('change', updateJobWormLockEstimate);
       form.addEventListener('input', updateJobWormLockEstimate);
     }
-    updateJobWormLockEstimate();
   })();
 
   toggleJobDbSelection();

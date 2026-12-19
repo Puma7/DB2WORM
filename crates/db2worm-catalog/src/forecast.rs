@@ -62,6 +62,20 @@ pub fn count_diff_runs_per_day(start_hour: u32, end_hour: u32, interval_hours: u
     (span / interval_hours) + 1
 }
 
+/// Counts daily LOG backup executions matching the scheduler's minute-of-day modulo rule
+/// `(minute_of_day % interval_minutes) == (offset_minute % interval_minutes)` for `0..1440`.
+#[must_use]
+pub fn count_log_runs_per_day(interval_minutes: u32, offset_minute: u32) -> u32 {
+    if interval_minutes == 0 {
+        return 0;
+    }
+    let first = offset_minute % interval_minutes;
+    if first >= 1440 {
+        return 0;
+    }
+    ((1439 - first) / interval_minutes) + 1
+}
+
 fn pct_u16(part: u64, whole: u64) -> u16 {
     let Some(pct) = u128::from(part)
         .saturating_mul(100)

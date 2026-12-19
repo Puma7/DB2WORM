@@ -6371,7 +6371,61 @@ mod tests {
         let base = format!("http://{addr}");
         let client = reqwest::Client::new();
 
-        // 1) 100 GiB DB, daily FULL, 30-day WORM lock, 1 TiB quota -> blocked without confirmation!
+        // 1) Shared `/api/worm/estimate` (Single Source of Truth for Job Editor + Setup Wizard)
+        let job_est: serde_json::Value = client
+            .post(format!("{base}/api/worm/estimate"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "source": "job",
+                "lang": "en",
+                "enabled": true,
+                "connection_id": "sql-2019",
+                "selection_mode": "selected",
+                "selected_databases": ["ERP"],
+                "estimated_db_size_gb": 100,
+                "full_interval_hours": 24,
+                "archive_format": "seven_zip",
+                "compression_level": 3
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job_est["ok"], serde_json::json!(true));
+        assert_eq!(job_est["exceeds_warn_threshold"], serde_json::json!(true));
+        assert_eq!(job_est["estimated_locked_gb"], serde_json::json!(1500));
+
+        let wiz_est: serde_json::Value = client
+            .post(format!("{base}/api/worm/estimate"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "source": "wizard",
+                "lang": "en",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1433",
+                "selection_mode": "all_non_system",
+                "quota_gb": 1024,
+                "worm_lock_days": 7,
+                "estimated_db_size_gb": 100,
+                "schedule_preset": "standard",
+                "mode": "test"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wiz_est["ok"], serde_json::json!(true));
+        assert_eq!(wiz_est["exceeds_warn_threshold"], serde_json::json!(false));
+        assert_eq!(wiz_est["estimated_locked_gb"], serde_json::json!(350));
+
+        // 1b) 100 GiB DB, daily FULL, 30-day WORM lock, 1 TiB quota -> blocked without confirmation!
         let rejected_html = client
             .post(format!("{base}/backup-jobs/save"))
             .header("x-db2worm-csrf", &csrf)
