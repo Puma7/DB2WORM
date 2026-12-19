@@ -112,10 +112,16 @@ pub fn plan_retention(
 
         let has_regular_backups = db_manifests.iter().any(|m| !m.is_copy_only);
         let has_fresh_regular_full = db_manifests.iter().any(|m| {
-            m.backup_kind == BackupKind::Full && !m.is_copy_only && m.created_at_utc >= fresh_cutoff
+            m.backup_kind == BackupKind::Full
+                && !m.is_copy_only
+                && m.created_at_utc >= fresh_cutoff
+                && (m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff)
         });
         let has_fresh_copy_only_full = db_manifests.iter().any(|m| {
-            m.backup_kind == BackupKind::Full && m.is_copy_only && m.created_at_utc >= fresh_cutoff
+            m.backup_kind == BackupKind::Full
+                && m.is_copy_only
+                && m.created_at_utc >= fresh_cutoff
+                && (m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff)
         });
 
         // Self-contained copy-only FULLs may prune in Test mode once a fresh copy-only (or regular) FULL exists (#67).

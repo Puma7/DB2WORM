@@ -37,6 +37,9 @@ pub enum MsSqlError {
         timeout_secs: u64,
     },
 
+    #[error("SQL Server connection is poisoned after a failed query cancellation: {0}")]
+    ConnectionPoisoned(String),
+
     #[cfg(feature = "client")]
     #[error("SQL Server TDS driver error: {0}")]
     Tiberius(#[from] tiberius::error::Error),

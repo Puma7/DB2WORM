@@ -789,10 +789,30 @@ pub fn run_nas_audit_planned_with_cancel(
             .iter()
             .filter_map(manifest_to_mssql_header)
             .collect();
-        if !headers.is_empty()
-            && let Err(err) = resolve_restore_chain(&headers, None)
-        {
-            problems.push(format!("Database '{db}': broken restore chain: {err}"));
+        if !headers.is_empty() {
+            match resolve_restore_chain(&headers, None) {
+                Ok(plan) => {
+                    if now_utc - plan.covered_until_utc > Duration::hours(cfg.max_full_age_hours) {
+                        problems.push(format!(
+                            "Database '{db}': recoverable chain stops at {}, exceeding max FULL age ({}h)",
+                            plan.covered_until_utc.to_rfc3339(),
+                            cfg.max_full_age_hours
+                        ));
+                    } else if should_check_log
+                        && now_utc - plan.covered_until_utc
+                            > Duration::minutes(cfg.max_log_age_minutes)
+                    {
+                        problems.push(format!(
+                            "Database '{db}': recoverable chain stops at {}, exceeding max LOG age ({} min)",
+                            plan.covered_until_utc.to_rfc3339(),
+                            cfg.max_log_age_minutes
+                        ));
+                    }
+                }
+                Err(err) => {
+                    problems.push(format!("Database '{db}': broken restore chain: {err}"));
+                }
+            }
         }
     }
 

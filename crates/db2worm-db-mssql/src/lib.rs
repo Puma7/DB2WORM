@@ -19,12 +19,13 @@ pub use maintenance::{
 };
 pub use sql::{
     CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
-    MsSqlStepRecovery, SqlCompressionArg, SqlServiceInfo, TargetDbState, build_mssql_checkdb_sql,
-    build_mssql_drop_db_sql, build_mssql_kick_sessions_sql, build_mssql_promote_sql,
-    build_mssql_restore_step_sql, build_mssql_restore_step_sql_with_checksum,
-    build_relocate_dest_path, build_relocate_file_stem, build_sql_like_prefix_pattern,
-    convert_backup_window_to_utc, decode_backup_type_code, evaluate_checkdb_rows,
-    is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident, quote_literal,
+    MsSqlStepRecovery, SqlCompressionArg, SqlServiceInfo, TargetDbState,
+    build_foreign_backups_query, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
+    build_mssql_kick_sessions_sql, build_mssql_promote_sql, build_mssql_restore_step_sql,
+    build_mssql_restore_step_sql_with_checksum, build_relocate_dest_path, build_relocate_file_stem,
+    build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
+    evaluate_checkdb_rows, is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident,
+    quote_literal,
 };
 
 #[cfg(test)]
@@ -299,7 +300,19 @@ mod tests {
         let kick_sql = build_mssql_kick_sessions_sql("Shop_Mirror").unwrap();
         assert!(kick_sql.starts_with("USE [master]; "));
         assert!(kick_sql.contains("sys.dm_exec_sessions"));
+        assert!(kick_sql.contains("sys.dm_tran_locks"));
+        assert!(kick_sql.contains("ERROR_NUMBER() <> 6106"));
         assert!(!kick_sql.contains("SINGLE_USER"));
+
+        let f_all = build_foreign_backups_query(None);
+        assert!(f_all.contains("LEFT JOIN msdb.dbo.backupmediafamily"));
+        assert!(f_all.contains("ISNULL(m.physical_device_name, N'') NOT LIKE @P2"));
+        let f_diff = build_foreign_backups_query(Some(BackupKind::Diff));
+        assert!(f_diff.contains("b.type = 'D'"));
+        assert!(f_diff.contains("b2.type = 'D'"));
+        let f_log = build_foreign_backups_query(Some(BackupKind::Log));
+        assert!(f_log.contains("b.type = 'L'"));
+        assert!(f_log.contains("b2.type IN ('D', 'L')"));
         let promote_sql = build_mssql_promote_sql("Shop_Mirror").unwrap();
         assert!(
             promote_sql.starts_with("USE [master]; RESTORE DATABASE [Shop_Mirror] WITH RECOVERY;")

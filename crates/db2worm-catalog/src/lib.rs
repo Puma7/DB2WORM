@@ -244,6 +244,205 @@ mod tests {
         assert_eq!(plan_a.protected_by_worm, 1);
         assert_eq!(plan_a.protected_by_chain, 1);
 
+        // Regression tests for #64: fresh FULL must ALSO survive pruning (`>= retention || >= worm`).
+        let short_policy = RetentionPolicy {
+            retention_days: 1,
+            worm_lock_days: 0,
+            require_fresh_full_hours: 48,
+        };
+        let sole_30h_regular = vec![mk_manifest_at(
+            "db64a",
+            BackupKind::Full,
+            now - Duration::hours(30),
+            10 * GIB,
+            false,
+        )];
+        let r1 = plan_retention(&sole_30h_regular, &short_policy, now);
+        assert!(r1.aborted_no_fresh_full);
+        assert!(r1.deletable.is_empty());
+
+        let mixed_30h_plus_copy = vec![
+            mk_manifest_at(
+                "db64b",
+                BackupKind::Full,
+                now - Duration::hours(30),
+                10 * GIB,
+                false,
+            ),
+            mk_manifest_at(
+                "db64b",
+                BackupKind::Full,
+                now - Duration::hours(36),
+                10 * GIB,
+                true,
+            ),
+            mk_manifest_at(
+                "db64b",
+                BackupKind::Full,
+                now - Duration::hours(2),
+                10 * GIB,
+                true,
+            ),
+        ];
+        let r2 = plan_retention(&mixed_30h_plus_copy, &short_policy, now);
+        assert!(r2.aborted_no_fresh_full);
+        assert_eq!(r2.deletable.len(), 1);
+        assert_eq!(r2.deletable[0].backup_id, mixed_30h_plus_copy[1].backup_id);
+
+        let worm_kept_policy = RetentionPolicy {
+            retention_days: 1,
+            worm_lock_days: 7,
+            require_fresh_full_hours: 48,
+        };
+        let worm_kept_regular = vec![
+            mk_manifest_at(
+                "db64c",
+                BackupKind::Full,
+                now - Duration::days(10),
+                10 * GIB,
+                false,
+            ),
+            mk_manifest_at(
+                "db64c",
+                BackupKind::Full,
+                now - Duration::hours(30),
+                10 * GIB,
+                false,
+            ),
+        ];
+        let r3 = plan_retention(&worm_kept_regular, &worm_kept_policy, now);
+        assert!(!r3.aborted_no_fresh_full);
+        assert_eq!(r3.protected_by_worm, 1);
+        assert_eq!(r3.deletable.len(), 1);
+        assert_eq!(r3.deletable[0].backup_id, worm_kept_regular[0].backup_id);
+
+        let sole_30h_copy_only = vec![mk_manifest_at(
+            "db64d",
+            BackupKind::Full,
+            now - Duration::hours(30),
+            10 * GIB,
+            true,
+        )];
+        let r4 = plan_retention(&sole_30h_copy_only, &short_policy, now);
+        assert!(r4.aborted_no_fresh_full);
+        assert!(r4.deletable.is_empty());
+
+        let worm_kept_copy_only = vec![
+            mk_manifest_at(
+                "db64e",
+                BackupKind::Full,
+                now - Duration::days(10),
+                10 * GIB,
+                true,
+            ),
+            mk_manifest_at(
+                "db64e",
+                BackupKind::Full,
+                now - Duration::hours(30),
+                10 * GIB,
+                true,
+            ),
+        ];
+        let r5 = plan_retention(&worm_kept_copy_only, &worm_kept_policy, now);
+        assert!(!r5.aborted_no_fresh_full);
+        assert_eq!(r5.protected_by_worm, 1);
+        assert_eq!(r5.deletable.len(), 1);
+        assert_eq!(r5.deletable[0].backup_id, worm_kept_copy_only[0].backup_id);
+
+        // Exact boundary checks (`created_at_utc == retention_cutoff` and `== worm_cutoff`)
+        // for both regular and copy-only FULLs (kills `>=` -> `>` mutants in retention.rs).
+        let boundary_ret_policy = RetentionPolicy {
+            retention_days: 1,
+            worm_lock_days: 0,
+            require_fresh_full_hours: 48,
+        };
+        let boundary_reg_ret = vec![
+            mk_manifest_at(
+                "db64f",
+                BackupKind::Full,
+                now - Duration::days(10),
+                10 * GIB,
+                false,
+            ),
+            mk_manifest_at(
+                "db64f",
+                BackupKind::Full,
+                now - Duration::days(1),
+                10 * GIB,
+                false,
+            ),
+        ];
+        let rf = plan_retention(&boundary_reg_ret, &boundary_ret_policy, now);
+        assert!(!rf.aborted_no_fresh_full);
+        assert_eq!(rf.deletable.len(), 1);
+
+        let boundary_co_ret = vec![
+            mk_manifest_at(
+                "db64g",
+                BackupKind::Full,
+                now - Duration::days(10),
+                10 * GIB,
+                true,
+            ),
+            mk_manifest_at(
+                "db64g",
+                BackupKind::Full,
+                now - Duration::days(1),
+                10 * GIB,
+                true,
+            ),
+        ];
+        let rg = plan_retention(&boundary_co_ret, &boundary_ret_policy, now);
+        assert!(!rg.aborted_no_fresh_full);
+        assert_eq!(rg.deletable.len(), 1);
+
+        let boundary_worm_policy = RetentionPolicy {
+            retention_days: 1,
+            worm_lock_days: 7,
+            require_fresh_full_hours: 200,
+        };
+        let boundary_reg_worm = vec![
+            mk_manifest_at(
+                "db64h",
+                BackupKind::Full,
+                now - Duration::days(15),
+                10 * GIB,
+                false,
+            ),
+            mk_manifest_at(
+                "db64h",
+                BackupKind::Full,
+                now - Duration::days(7),
+                10 * GIB,
+                false,
+            ),
+        ];
+        let rh = plan_retention(&boundary_reg_worm, &boundary_worm_policy, now);
+        assert!(!rh.aborted_no_fresh_full);
+        assert_eq!(rh.protected_by_worm, 1);
+        assert_eq!(rh.deletable.len(), 1);
+
+        let boundary_co_worm = vec![
+            mk_manifest_at(
+                "db64i",
+                BackupKind::Full,
+                now - Duration::days(15),
+                10 * GIB,
+                true,
+            ),
+            mk_manifest_at(
+                "db64i",
+                BackupKind::Full,
+                now - Duration::days(7),
+                10 * GIB,
+                true,
+            ),
+        ];
+        let ri = plan_retention(&boundary_co_worm, &boundary_worm_policy, now);
+        assert!(!ri.aborted_no_fresh_full);
+        assert_eq!(ri.protected_by_worm, 1);
+        assert_eq!(ri.deletable.len(), 1);
+
         // Case B: LOG past WORM (10d) but STILL inside retention (35d) -> protects Day 40 FULL!
         let policy_short_worm = RetentionPolicy {
             retention_days: 35,

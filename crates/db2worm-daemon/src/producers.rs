@@ -261,18 +261,19 @@ impl BackupProducer for MsSqlBackupProducer {
             resolve_mssql_staging_paths(&self.target, staging_dir)?;
         std::fs::create_dir_all(&daemon_dir)?;
 
-        // Detect competing foreign backup tools (e.g. SqlBak) scoped to this DB & stable staging root (#35, #89)!
-        if matches!(effective_kind, BackupKind::Diff | BackupKind::Log) {
+        // Detect competing foreign backup tools (e.g. SqlBak) scoped to this DB, backup type, & stable staging root (#35, #89, #66)!
+        if !effective_copy_only && matches!(effective_kind, BackupKind::Diff | BackupKind::Log) {
             let lookback_hours = if effective_kind == BackupKind::Diff {
                 24
             } else {
                 1
             };
             match client
-                .check_foreign_backups(
-                    Some(database_name),
+                .check_chain_breaking_foreign_backups(
+                    database_name,
                     &server_staging_root.to_string_lossy(),
                     lookback_hours,
+                    effective_kind,
                 )
                 .await
             {
@@ -491,6 +492,8 @@ impl PostgresBackupProducer {
         );
         if !self.options.encrypt_connection {
             pg_cfg.ssl_mode = "disable".to_string();
+        } else if self.target.ca_cert_path.is_some() {
+            pg_cfg.ssl_mode = "verify-ca".to_string();
         }
         pg_cfg.ca_cert_path = self.target.ca_cert_path.clone();
         Ok(pg_cfg)
@@ -1060,5 +1063,50 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
             .restore_and_verify_postgres(target_db, Path::new(dump_path), true, true)
             .await
             .map_err(PipelineError::Producer)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_build_pg_config_upgrades_to_verify_ca_when_ca_cert_set() {
+        let mut target = DatabaseTargetConfig {
+            name: "app".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: Some(PathBuf::from("/etc/ssl/pg-ca.pem")),
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        };
+        let opts_enc = ProducerExecutionOptions::from_legacy_target(&target);
+        let cfg = PostgresBackupProducer::with_options(target.clone(), opts_enc.clone())
+            .build_pg_config()
+            .unwrap();
+        assert_eq!(cfg.ssl_mode, "verify-ca");
+
+        let mut opts_plain = ProducerExecutionOptions::from_legacy_target(&target);
+        opts_plain.encrypt_connection = false;
+        let cfg_plain = PostgresBackupProducer::with_options(target.clone(), opts_plain)
+            .build_pg_config()
+            .unwrap();
+        assert_eq!(cfg_plain.ssl_mode, "disable");
+
+        target.ca_cert_path = None;
+        let cfg_no_ca = PostgresBackupProducer::with_options(target, opts_enc)
+            .build_pg_config()
+            .unwrap();
+        assert_eq!(cfg_no_ca.ssl_mode, "require");
     }
 }

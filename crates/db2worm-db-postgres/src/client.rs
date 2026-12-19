@@ -289,34 +289,44 @@ pub async fn run_basebackup_and_verify(cfg: &PgConfig, output_dir: &Path) -> Res
     let manifest_path = output_dir.join("backup_manifest");
     validate_pg_backup_manifest_head_tail(&manifest_path).await?;
 
-    let verify_res = run_pg_command(
-        cfg,
-        "pg_verifybackup",
-        &[
-            "--no-parse-wal".to_string(),
-            "--".to_string(),
-            output_dir.to_string_lossy().into_owned(),
-        ],
-        false,
-    )
-    .await;
-    if let Err(PgError::CommandFailed { ref stderr, .. }) = verify_res {
-        let pg_major = check_pg_tool_version(cfg, "pg_verifybackup")
-            .await
-            .ok()
-            .and_then(|v| parse_pg_major_version(&v));
-        if should_ignore_pg_verifybackup_tar_error(stderr, pg_major) {
-            warn!(
-                output = %output_dir.display(),
-                pg_major = ?pg_major,
-                stderr = %stderr,
-                "pg_verifybackup does not support tar-format base backups on this PostgreSQL client version; backup_manifest JSON validated"
-            );
-        } else {
-            return verify_res;
-        }
+    // Check `pg_verifybackup` major version BEFORE invoking it on `--format=tar` so PG 13-17
+    // never allocates tens of MB of expected tar-format stderr lines (#71).
+    let pg_major = check_pg_tool_version(cfg, "pg_verifybackup")
+        .await
+        .ok()
+        .and_then(|v| parse_pg_major_version(&v));
+    if pg_major.is_some_and(|v| v < 18) {
+        warn!(
+            output = %output_dir.display(),
+            pg_major = ?pg_major,
+            "Skipping pg_verifybackup on tar-format base backup (requires PostgreSQL 18+); backup_manifest JSON validated"
+        );
     } else {
-        verify_res?;
+        let verify_res = run_pg_command(
+            cfg,
+            "pg_verifybackup",
+            &[
+                "--no-parse-wal".to_string(),
+                "--".to_string(),
+                output_dir.to_string_lossy().into_owned(),
+            ],
+            false,
+        )
+        .await;
+        if let Err(PgError::CommandFailed { ref stderr, .. }) = verify_res {
+            if should_ignore_pg_verifybackup_tar_error(stderr, pg_major) {
+                warn!(
+                    output = %output_dir.display(),
+                    pg_major = ?pg_major,
+                    stderr = %truncate_stderr(stderr, 512),
+                    "pg_verifybackup does not support tar-format base backups on this PostgreSQL client version; backup_manifest JSON validated"
+                );
+            } else {
+                return verify_res;
+            }
+        } else {
+            verify_res?;
+        }
     }
     info!(output = %output_dir.display(), "PostgreSQL base backup created and verified");
     Ok(())
@@ -378,6 +388,9 @@ pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabas
     let mut cmd = Command::new(&bin);
     cmd.args(&args)
         .env("PGSSLMODE", &cfg.ssl_mode)
+        .env("LC_ALL", "C")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
         .env_remove("PGPASSWORD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -424,6 +437,9 @@ pub async fn check_pg_tool_version(cfg: &PgConfig, tool: &str) -> Result<String,
         Duration::from_secs(10),
         Command::new(&bin)
             .arg("--version")
+            .env("LC_ALL", "C")
+            .env("LC_MESSAGES", "C")
+            .env("LANGUAGE", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -496,6 +512,8 @@ async fn drop_database_force(
             "postgres".to_string(),
             "-v".to_string(),
             "ON_ERROR_STOP=1".to_string(),
+            "-v".to_string(),
+            "VERBOSITY=verbose".to_string(),
             "-c".to_string(),
             sql,
         ];
@@ -548,7 +566,7 @@ fn should_ignore_pg_verifybackup_tar_error(stderr: &str, pg_major: Option<u32>) 
             .collect();
         let explicit: Vec<String> = all
             .iter()
-            .filter(|l| l.contains("error:"))
+            .filter(|l| l.contains("error:") || l.contains("fatal:"))
             .cloned()
             .collect();
         if explicit.is_empty() { all } else { explicit }
@@ -602,7 +620,8 @@ fn is_missing_drop_force_syntax_error(err: &PgError) -> bool {
         return false;
     };
     let lower = stderr.to_ascii_lowercase();
-    (lower.contains("syntax error") && (lower.contains("with") || lower.contains("force")))
+    (lower.contains("42601") && (lower.contains("with") || lower.contains("force")))
+        || (lower.contains("syntax error") && (lower.contains("with") || lower.contains("force")))
         || (lower.contains("force")
             && (lower.contains("unrecognized")
                 || lower.contains("not supported")
@@ -636,6 +655,8 @@ pub async fn restore_database_and_verify(
             "postgres".to_string(),
             "-v".to_string(),
             "ON_ERROR_STOP=1".to_string(),
+            "-v".to_string(),
+            "VERBOSITY=verbose".to_string(),
             "-c".to_string(),
             sql,
         ];
@@ -729,16 +750,35 @@ async fn validate_pg_backup_manifest_head_tail(manifest_path: &Path) -> Result<(
     Ok(())
 }
 
+const MAX_PG_STDERR_BYTES: usize = 64 * 1024;
+
+fn truncate_stderr(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &trimmed[..end])
+}
+
 async fn run_pg_command(
     cfg: &PgConfig,
     tool: &str,
     args: &[String],
     include_password: bool,
 ) -> Result<(), PgError> {
+    use tokio::io::AsyncReadExt as _;
+
     let bin = cfg.resolve_tool(tool);
     let mut cmd = Command::new(&bin);
     cmd.args(args)
         .env("PGSSLMODE", &cfg.ssl_mode)
+        .env("LC_ALL", "C")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
         .env_remove("PGPASSWORD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -757,25 +797,59 @@ async fn run_pg_command(
     }
 
     let timeout_secs = cfg.command_timeout_secs.max(1);
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .map_err(|_| PgError::Timeout {
-            tool: tool.to_string(),
-            timeout_secs,
-        })?
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                PgError::ToolNotFound(bin.display().to_string())
-            } else {
-                PgError::Io(err)
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PgError::ToolNotFound(bin.display().to_string())
+        } else {
+            PgError::Io(err)
+        }
+    })?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        if let Some(mut reader) = stderr_pipe {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let remaining = MAX_PG_STDERR_BYTES.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
             }
-        })?;
+        }
+        let mut text = String::from_utf8_lossy(&buf).trim().to_string();
+        if truncated {
+            text.push_str("...[truncated]");
+        }
+        text
+    });
 
-    if !output.status.success() {
+    let status = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait())
+        .await
+        .map_err(|_| {
+            stderr_task.abort();
+            PgError::Timeout {
+                tool: tool.to_string(),
+                timeout_secs,
+            }
+        })?
+        .map_err(PgError::Io)?;
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
         return Err(PgError::CommandFailed {
             tool: tool.to_string(),
-            code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            code: status.code(),
+            stderr,
         });
     }
     Ok(())
@@ -875,12 +949,29 @@ mod client_tests {
             );
         }
 
-        // Mixed tar line + real corruption line must fail loudly.
+        // Mixed tar line + real corruption / fatal line must fail loudly (#71).
         let mixed = format!(
             "{pg16_tar_err}\npg_verifybackup: error: checksum mismatch for file \"base/1/1259\""
         );
         assert!(!should_ignore_pg_verifybackup_tar_error(&mixed, Some(16)));
+        let mixed_fatal = format!(
+            "{pg16_tar_err}\npg_verifybackup: fatal: could not read manifest: unexpected EOF"
+        );
+        assert!(!should_ignore_pg_verifybackup_tar_error(
+            &mixed_fatal,
+            Some(16)
+        ));
 
+        assert!(is_missing_drop_force_syntax_error(
+            &PgError::CommandFailed {
+                tool: "psql".to_string(),
+                code: Some(1),
+                stderr: "ERROR:  42601: Syntaxfehler bei »WITH«".to_string(),
+            }
+        ));
+        assert_eq!(truncate_stderr("  ok  ", 10), "ok");
+        assert!(truncate_stderr("abcdefghij", 4).starts_with("abcd...[truncated]"));
+        assert!(truncate_stderr("äöü", 3).ends_with("...[truncated]"));
         assert!(is_missing_drop_force_syntax_error(
             &PgError::CommandFailed {
                 tool: "psql".to_string(),

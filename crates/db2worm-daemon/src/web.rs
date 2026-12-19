@@ -5011,10 +5011,19 @@ async fn test_database_connection_handler(
                     Ok((summary, details))
                 }
                 Err(db2worm_db_postgres::PgError::ToolNotFound(_)) => {
-                    let addr = format!("{}:{port}", conn.host);
+                    let clean_host = conn
+                        .host
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(&conn.host);
+                    let addr = if clean_host.contains(':') {
+                        format!("[{clean_host}]:{port}")
+                    } else {
+                        format!("{clean_host}:{port}")
+                    };
                     tokio::time::timeout(
                         Duration::from_secs(5),
-                        tokio::net::TcpStream::connect(&addr),
+                        tokio::net::TcpStream::connect((clean_host, port)),
                     )
                     .await
                     .map_err(|_| format!("TCP timeout connecting to {addr}"))?

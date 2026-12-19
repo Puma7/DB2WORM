@@ -670,7 +670,17 @@ pub async fn execute_scheduled_action_with_job_options(
                 let (kind, copy_only) = match action {
                     ScheduledAction::FullCopyOnly => (BackupKind::Full, true),
                     ScheduledAction::FullRegular => (BackupKind::Full, job_opts.force_copy_only),
-                    ScheduledAction::Diff => (BackupKind::Diff, false),
+                    ScheduledAction::Diff => {
+                        if job_opts.force_copy_only {
+                            warn!(
+                                operation_id = %op_id,
+                                db = %db.name,
+                                "Skipping DIFF backup because copy_only = true (SQL Server has no COPY_ONLY differential backups, #66)"
+                            );
+                            continue;
+                        }
+                        (BackupKind::Diff, false)
+                    }
                     ScheduledAction::Log => (BackupKind::Log, job_opts.force_copy_only),
                     ScheduledAction::RestoreTest => unreachable!(),
                 };
