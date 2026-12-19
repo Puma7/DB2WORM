@@ -51,9 +51,9 @@ use crate::config::{
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
 use crate::doctor::{DoctorCheck, run_doctor};
 use crate::executor::{
-    ActionRunSummary, JobExecutionOptions, execute_named_backup_job_with_options,
-    execute_scheduled_action_with_job_options, promote_standby_mirror_task,
-    save_observed_worm_level,
+    ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
+    execute_named_backup_job_with_options, execute_scheduled_action_with_job_options,
+    format_restore_test_target_label, promote_standby_mirror_task, save_observed_worm_level,
 };
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -1252,6 +1252,10 @@ pub struct SettingsForm {
     pub diff_minute_utc: Option<String>,
     pub log_interval_minutes: String,
     pub log_offset_minute: Option<String>,
+    pub restore_test_enabled_present: Option<String>,
+    pub restore_test_enabled: Option<String>,
+    pub allow_restore_test_on_source_server_present: Option<String>,
+    pub allow_restore_test_on_source_server: Option<String>,
     pub restore_test_weekday: Option<String>,
     pub restore_test_hour_utc: Option<String>,
     pub restore_test_minute_utc: Option<String>,
@@ -1532,6 +1536,7 @@ struct JobEditorView {
     first_full_start_iso: String,
     run_missed_backups: bool,
     restore_test_enabled: bool,
+    allow_restore_test_on_source_server: bool,
     restore_test_weekday: u32,
     restore_test_hour_utc: u32,
     restore_test_minute_utc: u32,
@@ -1699,6 +1704,7 @@ struct DashboardTemplate {
     nas_guidance: String,
     zero_db_warning: String,
     next_runs_summary: String,
+    next_restore_test_summary: String,
     databases: Vec<DbRowView>,
     host: HostHealthSnapshot,
     connections: Vec<DbmsConnectionView>,
@@ -1971,6 +1977,8 @@ struct SettingsTemplate {
     cfg_diff_minute_utc: u32,
     cfg_log_interval_minutes: u32,
     cfg_log_offset_minute: u32,
+    cfg_restore_test_enabled: bool,
+    cfg_allow_restore_test_on_source_server: bool,
     cfg_restore_test_weekday: u32,
     cfg_restore_test_hour_utc: u32,
     cfg_restore_test_minute_utc: u32,
@@ -2503,6 +2511,47 @@ async fn dashboard_handler(
             fmt_next(ScheduledAction::RestoreTest)
         ),
     };
+    let next_restore_test_summary = if cfg.server.role == ServerRole::Hotspare {
+        String::new()
+    } else if cfg.jobs.iter().any(|j| j.enabled) {
+        let mut earliest: Option<(chrono::DateTime<Utc>, String, RestoreTestTargetKind)> = None;
+        for job in cfg.jobs.iter().filter(|j| j.enabled) {
+            if let Some(ts) = next_job_action_after(
+                &job.schedule,
+                cfg.mode,
+                ScheduledAction::RestoreTest,
+                now_utc,
+            ) {
+                let target_kind = describe_restore_test_target(&cfg, Some(job));
+                if earliest.as_ref().is_none_or(|(prev, _, _)| ts < *prev) {
+                    earliest = Some((ts, job.name.clone(), target_kind));
+                }
+            }
+        }
+        match earliest {
+            Some((ts, job_name, kind)) => format!(
+                "{} ({job_name}) → {}",
+                ts.format("%Y-%m-%d %H:%M UTC"),
+                format_restore_test_target_label(&kind, locale),
+            ),
+            None => format_restore_test_target_label(&RestoreTestTargetKind::Disabled, locale),
+        }
+    } else {
+        let target_kind = describe_restore_test_target(&cfg, None);
+        match next_due_action_after(
+            &cfg.schedule,
+            cfg.mode,
+            ScheduledAction::RestoreTest,
+            now_utc,
+        ) {
+            Some(ts) => format!(
+                "{} → {}",
+                ts.format("%Y-%m-%d %H:%M UTC"),
+                format_restore_test_target_label(&target_kind, locale),
+            ),
+            None => format_restore_test_target_label(&target_kind, locale),
+        }
+    };
 
     let (
         kpi_recoverable,
@@ -2567,6 +2616,7 @@ async fn dashboard_handler(
         nas_guidance: nas_assessment.guidance,
         zero_db_warning,
         next_runs_summary,
+        next_restore_test_summary,
         databases,
         host,
         connections,
@@ -3254,6 +3304,18 @@ async fn save_settings_handler(
             true,
         )
         .into_response();
+    }
+    if form.restore_test_enabled_present.as_deref() == Some("1") {
+        candidate.schedule.restore_test_enabled = form
+            .restore_test_enabled
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "1" || v == "on");
+    }
+    if form.allow_restore_test_on_source_server_present.as_deref() == Some("1") {
+        candidate.schedule.allow_restore_test_on_source_server = form
+            .allow_restore_test_on_source_server
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "1" || v == "on");
     }
     if form.encrypt_archives_present.as_deref() == Some("1") {
         candidate.encrypt_archives = form
@@ -7461,6 +7523,8 @@ fn render_settings_page(
         cfg_diff_minute_utc: cfg.schedule.diff_minute_utc,
         cfg_log_interval_minutes: cfg.schedule.log_interval_minutes,
         cfg_log_offset_minute: cfg.schedule.log_offset_minute,
+        cfg_restore_test_enabled: cfg.schedule.restore_test_enabled,
+        cfg_allow_restore_test_on_source_server: cfg.schedule.allow_restore_test_on_source_server,
         cfg_restore_test_weekday: cfg.schedule.restore_test_weekday,
         cfg_restore_test_hour_utc: cfg.schedule.restore_test_hour_utc,
         cfg_restore_test_minute_utc: cfg.schedule.restore_test_minute_utc,
@@ -7872,6 +7936,7 @@ fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
             .unwrap_or_default(),
         run_missed_backups: job.schedule.run_missed_backups,
         restore_test_enabled: job.schedule.restore_test_enabled,
+        allow_restore_test_on_source_server: job.schedule.allow_restore_test_on_source_server,
         restore_test_weekday: job.schedule.restore_test_weekday,
         restore_test_hour_utc: job.schedule.restore_test_hour_utc,
         restore_test_minute_utc: job.schedule.restore_test_minute_utc,
@@ -8505,6 +8570,7 @@ async fn save_backup_job_handler(
             first_full_start_utc,
             run_missed_backups: get_b("run_missed_backups"),
             restore_test_enabled: get_b("restore_test_enabled"),
+            allow_restore_test_on_source_server: get_b("allow_restore_test_on_source_server"),
             restore_test_weekday: parse_u32_field("restore_test_weekday", 7, &mut numeric_err),
             restore_test_hour_utc: parse_u32_field("restore_test_hour_utc", 6, &mut numeric_err),
             restore_test_minute_utc: parse_u32_field(

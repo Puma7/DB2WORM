@@ -352,9 +352,18 @@ pub fn parse_psql_discover_output(stdout: &str) -> Vec<PgDatabaseInfo> {
 pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabaseInfo>, PgError> {
     cfg.validate()?;
     let args = build_psql_discover_args(cfg);
-    let bin = cfg.resolve_tool("psql");
+    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    Ok(parse_psql_discover_output(&stdout))
+}
+
+async fn run_pg_command_capture(
+    cfg: &PgConfig,
+    tool: &str,
+    args: &[String],
+) -> Result<String, PgError> {
+    let bin = cfg.resolve_tool(tool);
     let mut cmd = Command::new(&bin);
-    cmd.args(&args)
+    cmd.args(args)
         .env("PGSSLMODE", &cfg.ssl_mode)
         .env("LC_ALL", "C")
         .env("LC_MESSAGES", "C")
@@ -376,7 +385,7 @@ pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabas
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
         .map_err(|_| PgError::Timeout {
-            tool: "psql".to_string(),
+            tool: tool.to_string(),
             timeout_secs,
         })?
         .map_err(|err| {
@@ -388,14 +397,12 @@ pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabas
         })?;
     if !output.status.success() {
         return Err(PgError::CommandFailed {
-            tool: "psql".to_string(),
+            tool: tool.to_string(),
             code: output.status.code(),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    Ok(parse_psql_discover_output(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Checks that a PostgreSQL client binary (e.g. `pg_dump`, `pg_restore`) is installed and returns its version line (#64).
@@ -794,6 +801,66 @@ fn is_missing_drop_force_syntax_error(err: &PgError) -> bool {
                 || lower.contains("invalid")))
 }
 
+/// Comment marker stamped onto temporary DB2WORM PostgreSQL restore-test databases so DB2WORM
+/// never drops a foreign `<db>_RestoreTest` database.
+pub const PG_RESTORE_TEST_COMMENT_MARKER: &str = "DB2WORM_MANAGED_RESTORE_TEST";
+
+/// Ownership status of a candidate PostgreSQL verification database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgTargetDbOwnership {
+    NotFound,
+    ManagedRestoreTest,
+    Foreign,
+}
+
+/// Parses `psql -t -A` output from `query_postgres_db_ownership` (`""` -> `NotFound`,
+/// `"managed"` -> `ManagedRestoreTest`, anything else -> `Foreign`).
+#[must_use]
+pub fn parse_pg_target_db_ownership(stdout: &str) -> PgTargetDbOwnership {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        PgTargetDbOwnership::NotFound
+    } else if trimmed == PG_RESTORE_TEST_COMMENT_MARKER {
+        PgTargetDbOwnership::ManagedRestoreTest
+    } else {
+        PgTargetDbOwnership::Foreign
+    }
+}
+
+/// Queries whether `target_db` exists on PostgreSQL and whether its database comment carries
+/// DB2WORM's `DB2WORM_MANAGED_RESTORE_TEST` ownership marker.
+pub async fn query_postgres_db_ownership(
+    cfg: &PgConfig,
+    target_db: &str,
+) -> Result<PgTargetDbOwnership, PgError> {
+    cfg.validate()?;
+    validate_pg_database_name(target_db)?;
+    let escaped_lit = target_db.replace('\'', "''");
+    let sql = format!(
+        "SELECT COALESCE(NULLIF(shobj_description(oid, 'pg_database'), ''), 'FOREIGN') \
+         FROM pg_database WHERE datname = '{escaped_lit}';"
+    );
+    let args = vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        "postgres".to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "-t".to_string(),
+        "-A".to_string(),
+        "-c".to_string(),
+        sql,
+    ];
+    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    Ok(parse_pg_target_db_ownership(&stdout))
+}
+
 /// Restores a PostgreSQL Custom-format dump live into `target_db`, runs a catalog integrity sanity
 /// query (`SELECT count(*) FROM pg_class`), and cleanly drops `target_db` when `drop_after = true`.
 /// NEVER drops a pre-existing database when `overwrite_existing = false` (#114).
@@ -833,6 +900,13 @@ pub async fn restore_database_and_verify(
         drop_database_force(cfg, target_db, &quoted_ident).await?;
     }
     run_psql_admin(format!("CREATE DATABASE {quoted_ident};")).await?;
+    if drop_after {
+        // Stamp ownership comment best-effort right after creation so crash recovery knows DB2WORM owns it.
+        let _ = run_psql_admin(format!(
+            "COMMENT ON DATABASE {quoted_ident} IS '{PG_RESTORE_TEST_COMMENT_MARKER}';"
+        ))
+        .await;
+    }
 
     let restore_args = build_pg_restore_live_args(cfg, target_db, dump_file);
     let restore_res = run_pg_command(cfg, "pg_restore", &restore_args, true).await;

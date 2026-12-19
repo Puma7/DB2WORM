@@ -19,13 +19,16 @@ pub use maintenance::{
 };
 pub use sql::{
     CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
-    MsSqlStepRecovery, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg,
-    SqlServiceInfo, TargetDbState, build_foreign_backups_query, build_mssql_checkdb_sql,
-    build_mssql_drop_db_sql, build_mssql_kick_sessions_sql, build_mssql_promote_sql,
+    MsSqlStepRecovery, MsSqlVolumeInfo, RESTORE_TEST_EXTENDED_PROPERTY_NAME,
+    SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg, SqlServiceInfo,
+    TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
+    build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
+    build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
     build_mssql_restore_step_sql, build_mssql_restore_step_sql_with_checksum,
     build_relocate_dest_path, build_relocate_file_stem, build_sql_like_prefix_pattern,
-    convert_backup_window_to_utc, decode_backup_type_code, evaluate_checkdb_rows,
-    is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident, quote_literal,
+    convert_backup_window_to_utc, decode_backup_type_code, derive_linux_volume_dir,
+    evaluate_checkdb_rows, is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident,
+    quote_literal,
 };
 
 #[cfg(test)]
@@ -230,16 +233,19 @@ mod tests {
                 logical_name: "ShopData".to_string(),
                 physical_name: r"C:\Data\Shop.mdf".to_string(),
                 file_type: "D".to_string(),
+                size_bytes: None,
             },
             db2worm_core::MsSqlLogicalFile {
                 logical_name: "ShopData2".to_string(),
                 physical_name: r"C:\Data\Shop2.ndf".to_string(),
                 file_type: "D".to_string(),
+                size_bytes: None,
             },
             db2worm_core::MsSqlLogicalFile {
                 logical_name: "ShopLog".to_string(),
                 physical_name: r"L:\Log\Shop.ldf".to_string(),
                 file_type: "L".to_string(),
+                size_bytes: None,
             },
         ];
         let full_sql = build_mssql_restore_step_sql(
@@ -321,22 +327,40 @@ mod tests {
         );
         assert!(promote_sql.contains("SET MULTI_USER WITH ROLLBACK IMMEDIATE"));
 
+        let check_marker_sql =
+            build_mssql_check_restore_test_marker_sql("Shop_RestoreTest").unwrap();
+        assert!(check_marker_sql.contains("[Shop_RestoreTest].sys.extended_properties"));
+        assert!(check_marker_sql.contains(RESTORE_TEST_EXTENDED_PROPERTY_NAME));
+        let mark_sql = build_mssql_mark_restore_test_sql("Shop_RestoreTest").unwrap();
+        assert!(mark_sql.contains("[Shop_RestoreTest].sys.sp_addextendedproperty"));
+        assert!(mark_sql.contains(RESTORE_TEST_EXTENDED_PROPERTY_NAME));
+        assert!(VOLUME_FREE_SPACE_QUERY.contains("sys.dm_os_volume_stats"));
+        assert!(VOLUME_FREE_SPACE_QUERY.contains("mf.physical_name"));
+        assert_eq!(
+            derive_linux_volume_dir("/var/opt/mssql/data/master.mdf"),
+            "/var/opt/mssql/data"
+        );
+        assert_eq!(derive_linux_volume_dir("/master.mdf"), "/");
+
         // FILESTREAM (`S`), log-first `.mdf` detection, collision-free stems & conditional CHECKSUM (#122)
         let fs_logical = vec![
             db2worm_core::MsSqlLogicalFile {
                 logical_name: "LogFirst".to_string(),
                 physical_name: r"L:\Log.ldf".to_string(),
                 file_type: "L".to_string(),
+                size_bytes: None,
             },
             db2worm_core::MsSqlLogicalFile {
                 logical_name: "PrimaryData".to_string(),
                 physical_name: r"D:\Primary.mdf".to_string(),
                 file_type: "D".to_string(),
+                size_bytes: None,
             },
             db2worm_core::MsSqlLogicalFile {
                 logical_name: "FsContainer".to_string(),
                 physical_name: r"D:\FS".to_string(),
                 file_type: "S".to_string(),
+                size_bytes: None,
             },
         ];
         let fs_sql = build_mssql_restore_step_sql_with_checksum(

@@ -13,11 +13,13 @@ use crate::config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 use crate::error::MsSqlError;
 use crate::sql::{
     CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
-    SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg, SqlServiceInfo,
-    TargetDbState, build_foreign_backups_query, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
-    build_mssql_kick_sessions_sql, build_mssql_promote_sql, build_sql_like_prefix_pattern,
-    convert_backup_window_to_utc, decode_backup_type_code, evaluate_checkdb_rows,
-    is_checkdb_corruption_row, quote_ident, quote_literal,
+    MsSqlVolumeInfo, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg,
+    SqlServiceInfo, TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
+    build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
+    build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
+    build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
+    derive_linux_volume_dir, evaluate_checkdb_rows, is_checkdb_corruption_row, quote_ident,
+    quote_literal,
 };
 
 pub struct MsSqlClient {
@@ -820,6 +822,96 @@ impl MsSqlClient {
         Ok(evaluate_checkdb_rows(database_name, issues))
     }
 
+    /// Queries free and total bytes on SQL Server database volumes via `sys.dm_os_volume_stats`.
+    pub async fn query_volume_free_space(&mut self) -> Result<Vec<MsSqlVolumeInfo>, MsSqlError> {
+        self.ensure_not_poisoned("query_volume_free_space")?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let rows = match tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(VOLUME_FREE_SPACE_QUERY)
+                .await?
+                .into_first_result()
+                .await
+        })
+        .await
+        {
+            Ok(inner) => inner?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: "query_volume_free_space".to_string(),
+                    timeout_secs,
+                });
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let raw_mount = row
+                .try_get::<&str, _>("volume_mount_point")?
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let is_linux_path_fallback = row
+                .try_get::<i32, _>("is_linux_path_fallback")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == 1);
+            let mount = if is_linux_path_fallback {
+                derive_linux_volume_dir(&raw_mount)
+            } else {
+                raw_mount
+            };
+            let avail = extract_optional_u64(&row, "available_bytes").unwrap_or(0);
+            let total = extract_optional_u64(&row, "total_bytes").unwrap_or(0);
+            if !mount.is_empty() && seen.insert((mount.clone(), is_linux_path_fallback)) {
+                out.push(MsSqlVolumeInfo {
+                    volume_mount_point: mount,
+                    available_bytes: avail,
+                    total_bytes: total,
+                    is_linux_path_fallback,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` iff `database_name` carries DB2WORM's `DB2WORM_MANAGED_RESTORE_TEST` extended property.
+    pub async fn query_database_is_managed_restore_test(
+        &mut self,
+        database_name: &str,
+    ) -> Result<bool, MsSqlError> {
+        self.ensure_not_poisoned("query_database_is_managed_restore_test")?;
+        let sql = build_mssql_check_restore_test_marker_sql(database_name)?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let row = match tokio::time::timeout(self.metadata_timeout, async {
+            self.inner.simple_query(&sql).await?.into_row().await
+        })
+        .await
+        {
+            Ok(inner) => inner?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: "query_database_is_managed_restore_test".to_string(),
+                    timeout_secs,
+                });
+            }
+        };
+        Ok(row
+            .and_then(|r| r.try_get::<i32, _>("is_managed").ok().flatten())
+            .is_some_and(|v| v == 1))
+    }
+
+    /// Stamps `DB2WORM_MANAGED_RESTORE_TEST = 'true'` onto a newly restored temporary test DB.
+    pub async fn mark_database_managed_restore_test(
+        &mut self,
+        database_name: &str,
+    ) -> Result<(), MsSqlError> {
+        let sql = build_mssql_mark_restore_test_sql(database_name)?;
+        self.execute_sql_batch(&sql).await
+    }
+
     /// Drops a temporary verification database cleanly if it exists.
     pub async fn drop_database_if_exists(&mut self, database_name: &str) -> Result<(), MsSqlError> {
         let sql = build_mssql_drop_db_sql(database_name)?;
@@ -929,11 +1021,13 @@ impl MsSqlClient {
                 .unwrap_or_default()
                 .to_string();
             let file_type = row.try_get::<&str, _>("Type")?.unwrap_or("D").to_string();
+            let size_bytes = extract_optional_u64(&row, "Size");
             if !logical_name.is_empty() {
                 files.push(MsSqlLogicalFile {
                     logical_name,
                     physical_name,
                     file_type,
+                    size_bytes,
                 });
             }
         }
@@ -1145,6 +1239,22 @@ fn extract_sql_int(row: &Row, col: &str, context: &str) -> Result<i32, MsSqlErro
     Err(MsSqlError::MissingBackupHeader(format!(
         "{context}: failed to decode integer column '{col}' from DBCC CHECKDB output"
     )))
+}
+
+fn extract_optional_u64(row: &Row, col: &str) -> Option<u64> {
+    if let Ok(Some(num)) = row.try_get::<tiberius::numeric::Numeric, _>(col) {
+        return u64::try_from(num.int_part()).ok();
+    }
+    if let Ok(Some(v)) = row.try_get::<i64, _>(col) {
+        return u64::try_from(v).ok();
+    }
+    if let Ok(Some(v)) = row.try_get::<i32, _>(col) {
+        return u64::try_from(v).ok();
+    }
+    if let Ok(Some(s)) = row.try_get::<&str, _>(col) {
+        return s.trim().parse::<u64>().ok();
+    }
+    None
 }
 
 fn extract_lsn(row: &Row, col: &str, file_path: &str) -> Result<u128, MsSqlError> {

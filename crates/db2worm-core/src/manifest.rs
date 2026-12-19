@@ -27,6 +27,10 @@ pub struct MsSqlLogicalFile {
     pub physical_name: String,
     /// `"D"` for data files (`.mdf`/`.ndf`), `"L"` for transaction log files (`.ldf`), etc.
     pub file_type: String,
+    /// Allocated file size in bytes from `RESTORE FILELISTONLY` (`Size` column), used to verify
+    /// free space on SQL Server target data/log volumes before executing `RESTORE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Export status for PostgreSQL cluster globals (`pg_dumpall --globals-only`, #72).

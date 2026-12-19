@@ -1335,6 +1335,7 @@ mod tests {
             logical_name: "PrimaryData".to_string(),
             physical_name: r"D:\p.mdf".to_string(),
             file_type: "D".to_string(),
+            size_bytes: None,
         }];
         let script = generate_mssql_restore_script_with_options(
             "App_RestoreTest",

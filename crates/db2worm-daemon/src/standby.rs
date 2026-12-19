@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,10 +14,11 @@ use db2worm_core::{
     OperationId, PgGlobalsStatus, SecretString, available_space_bytes, sanitize_identifier,
 };
 use db2worm_db_mssql::{
-    BackupHeaderInfo, CheckDbReport, MsSqlStepRecovery, RestorePlan, TargetDbState,
-    build_mssql_restore_step_sql_with_checksum, build_relocate_dest_path, quote_ident,
-    quote_literal,
+    BackupHeaderInfo, CheckDbReport, MsSqlStepRecovery, MsSqlVolumeInfo, RestorePlan,
+    TargetDbState, build_mssql_restore_step_sql_with_checksum, build_relocate_dest_path,
+    quote_ident, quote_literal,
 };
+use db2worm_db_postgres::PgTargetDbOwnership;
 use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, build_mssql_best_reachable_from_manifests,
     build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
@@ -1320,6 +1321,222 @@ fn has_active_checkdb_failure(state: &StandbyDbState, current_id: &str) -> bool 
         )
 }
 
+/// Persistent ownership registry tracking temporary `<db>_RestoreTest` databases created by
+/// DB2WORM so crash recovery can clean up its own stale test DBs while refusing to drop foreign DBs.
+pub const OWNED_RESTORE_TEST_DBS_FILE: &str = "owned_restore_test_dbs.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RestoreTestOwnershipStore {
+    #[serde(default)]
+    pub owned_keys: BTreeSet<String>,
+}
+
+impl RestoreTestOwnershipStore {
+    /// Builds a canonical ownership key scoped by engine, endpoint, and database name
+    /// (case-insensitive for MS SQL, exact-case for PostgreSQL).
+    #[must_use]
+    pub fn build_key(
+        engine: DatabaseEngine,
+        host: &str,
+        port: Option<u16>,
+        instance_name: Option<&str>,
+        target_db: &str,
+    ) -> String {
+        let default_port = match engine {
+            DatabaseEngine::MsSql => 1433,
+            DatabaseEngine::PostgreSql => 5432,
+        };
+        let eff_port = port.unwrap_or(default_port);
+        let inst = instance_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "-".to_string());
+        let engine_slug = match engine {
+            DatabaseEngine::MsSql => "mssql",
+            DatabaseEngine::PostgreSql => "postgresql",
+        };
+        format!(
+            "{engine_slug}:{}:{eff_port}:{inst}:{}",
+            host.trim().to_ascii_lowercase(),
+            db2worm_core::db_name_key(engine, target_db),
+        )
+    }
+
+    /// Loads `<data_dir>/owned_restore_test_dbs.json`, failing closed on corrupt JSON or I/O errors.
+    pub fn load_checked(data_dir: &Path) -> Result<Self, String> {
+        let path = data_dir.join(OWNED_RESTORE_TEST_DBS_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
+                format!(
+                    "Failed parsing restore-test ownership registry '{}': {err}",
+                    path.display()
+                )
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(format!(
+                "Failed reading restore-test ownership registry '{}': {err}",
+                path.display()
+            )),
+        }
+    }
+
+    #[must_use]
+    pub fn is_owned(&self, key: &str) -> bool {
+        self.owned_keys.contains(key)
+    }
+
+    pub fn record_owned(&mut self, data_dir: &Path, key: String) -> Result<(), String> {
+        self.owned_keys.insert(key);
+        self.save(data_dir)
+    }
+
+    pub fn remove_owned(&mut self, data_dir: &Path, key: &str) -> Result<(), String> {
+        if self.owned_keys.remove(key) {
+            self.save(data_dir)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self, data_dir: &Path) -> Result<(), String> {
+        use std::io::Write as _;
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let target = data_dir.join(OWNED_RESTORE_TEST_DBS_FILE);
+        let tmp = data_dir.join(format!(
+            ".{OWNED_RESTORE_TEST_DBS_FILE}.{}.tmp",
+            OperationId::new()
+        ));
+        let payload = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = f.write_all(&payload).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
+        drop(f);
+        db2worm_core::atomic_replace_file(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+    }
+}
+
+fn is_windows_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':') || raw.contains('\\')
+}
+
+fn normalize_volume_prefix(raw: &str, windows: bool) -> String {
+    let trimmed = raw.trim();
+    if windows {
+        let mut s = trimmed.replace('/', "\\").to_ascii_lowercase();
+        if !s.ends_with('\\') {
+            s.push('\\');
+        }
+        s
+    } else {
+        let mut s = trimmed.replace('\\', "/");
+        if !s.starts_with('/') {
+            s.insert(0, '/');
+        }
+        if s.len() > 1 && !s.ends_with('/') {
+            s.push('/');
+        }
+        s
+    }
+}
+
+fn match_mssql_volume<'a>(
+    target_dir: &str,
+    volumes: &'a [MsSqlVolumeInfo],
+) -> Option<&'a MsSqlVolumeInfo> {
+    let windows = is_windows_path(target_dir);
+    let norm_dir = normalize_volume_prefix(target_dir, windows);
+    // Only accept volumes whose verified mount point (or, on Linux SQL Server where
+    // `volume_mount_point` is NULL, an existing SQL Server database directory) is an exact or
+    // ancestor prefix of `target_dir`. Never guess space from an unrelated sibling mount such as
+    // `/var/opt/mssql/data` when restoring to `/mnt/restore`!
+    volumes
+        .iter()
+        .filter_map(|vol| {
+            let norm_mount = normalize_volume_prefix(&vol.volume_mount_point, windows);
+            let matched = if vol.is_linux_path_fallback && norm_mount == "/" {
+                norm_dir == "/"
+            } else {
+                norm_dir.starts_with(&norm_mount)
+            };
+            if matched {
+                Some((norm_mount.len(), vol))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, vol)| vol)
+}
+
+/// Validates that the SQL Server target data and log volumes returned by `sys.dm_os_volume_stats`
+/// have enough free space for every file's allocated `Size` from `RESTORE FILELISTONLY` plus
+/// `reserve_bytes`. Combines data + log sizes whenever both resolve to the same volume mount.
+pub fn validate_mssql_restore_volume_space(
+    files: &[MsSqlLogicalFile],
+    data_dir: &str,
+    log_dir: &str,
+    volumes: &[MsSqlVolumeInfo],
+    reserve_bytes: u64,
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut required_by_volume: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
+    for file in files {
+        let target_dir = if file.file_type.eq_ignore_ascii_case("L") {
+            log_dir
+        } else {
+            data_dir
+        };
+        let Some(vol) = match_mssql_volume(target_dir, volumes) else {
+            return Err(format!(
+                "Cannot verify SQL Server free space for restore target directory '{target_dir}': no matching volume returned by sys.dm_os_volume_stats (check VIEW SERVER STATE / VIEW SERVER PERFORMANCE STATE permission) — aborting before RESTORE"
+            ));
+        };
+        // On Linux SQL Server (`is_linux_path_fallback = true`), `sys.dm_os_volume_stats` returns
+        // NULL mount points so separate directories on the same filesystem produce distinct paths.
+        // Aggregate fallback entries conservatively by filesystem `total_bytes` (taking the lowest
+        // reported `available_bytes`) so shared-filesystem data + log allocations are ALWAYS summed!
+        let agg_key = if vol.is_linux_path_fallback {
+            format!("linux_fs:{}", vol.total_bytes)
+        } else {
+            normalize_volume_prefix(
+                &vol.volume_mount_point,
+                is_windows_path(&vol.volume_mount_point),
+            )
+        };
+        let entry = required_by_volume
+            .entry(agg_key)
+            .or_insert_with(|| (vol.volume_mount_point.clone(), 0, vol.available_bytes));
+        entry.1 = entry.1.saturating_add(file.size_bytes.unwrap_or(0));
+        entry.2 = entry.2.min(vol.available_bytes);
+    }
+    for (_key, (mount, required_bytes, available_bytes)) in required_by_volume {
+        let total_needed = required_bytes.saturating_add(reserve_bytes);
+        if total_needed > available_bytes {
+            return Err(format!(
+                "Insufficient free space on SQL Server target volume '{mount}': restore requires {:.2} GiB + {:.2} GiB reserve ({:.2} GiB total), only {:.2} GiB available — aborting before RESTORE",
+                required_bytes as f64 / GIB as f64,
+                reserve_bytes as f64 / GIB as f64,
+                total_needed as f64 / GIB as f64,
+                available_bytes as f64 / GIB as f64,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Pluggable execution layer for live MS SQL & PostgreSQL warm-standby targets (production or test double).
 #[async_trait]
 pub trait StandbyTargetExecutor: Send + Sync {
@@ -1329,6 +1546,15 @@ pub trait StandbyTargetExecutor: Send + Sync {
         &self,
         server_backup_path: &str,
     ) -> Result<Vec<MsSqlLogicalFile>, String>;
+    async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
+        Err("SQL Server volume free-space check unavailable on this executor".to_string())
+    }
+    async fn query_mssql_db_is_managed_restore_test(&self, _db_name: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    async fn mark_mssql_db_managed_restore_test(&self, _db_name: &str) -> Result<(), String> {
+        Ok(())
+    }
     async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String>;
     async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String>;
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String>;
@@ -1336,6 +1562,12 @@ pub trait StandbyTargetExecutor: Send + Sync {
     async fn promote_mssql_database(&self, db_name: &str) -> Result<(), String>;
     fn translate_mssql_backup_path(&self, daemon_local_path: &Path, _work_dir: &Path) -> String {
         daemon_local_path.to_string_lossy().into_owned()
+    }
+    async fn query_postgres_db_ownership(
+        &self,
+        _db_name: &str,
+    ) -> Result<PgTargetDbOwnership, String> {
+        Ok(PgTargetDbOwnership::Foreign)
     }
     async fn restore_and_verify_postgres(
         &self,
@@ -4276,11 +4508,13 @@ mod tests {
                     logical_name: "eazy_Data".to_string(),
                     physical_name: r"C:\Old\eazy.mdf".to_string(),
                     file_type: "D".to_string(),
+                    size_bytes: None,
                 },
                 MsSqlLogicalFile {
                     logical_name: "eazy_Log".to_string(),
                     physical_name: r"C:\Old\eazy_log.ldf".to_string(),
                     file_type: "L".to_string(),
+                    size_bytes: None,
                 },
             ])
         }
@@ -5674,6 +5908,7 @@ mod tests {
             logical_name: "prod_Data".to_string(),
             physical_name: r"D:\Data\db_check_0.mdf".to_string(),
             file_type: "D".to_string(),
+            size_bytes: None,
         }];
         assert!(validate_mssql_relocated_moves("db_check", &lf, "", r"D:\Log").is_err());
         assert!(
@@ -5970,11 +6205,13 @@ mod tests {
                 logical_name: "prod_Data".to_string(),
                 physical_name: r"C:\OldData\prod.mdf".to_string(),
                 file_type: "D".to_string(),
+                size_bytes: None,
             },
             MsSqlLogicalFile {
                 logical_name: "prod_Log".to_string(),
                 physical_name: r"C:\OldLog\prod_log.ldf".to_string(),
                 file_type: "L".to_string(),
+                size_bytes: None,
             },
         ];
         assert!(
@@ -6415,6 +6652,7 @@ mod tests {
                     logical_name: "eazy_Data2".to_string(),
                     physical_name: r"C:\Old\eazy_2.ndf".to_string(),
                     file_type: "D".to_string(),
+                    size_bytes: None,
                 }],
                 has_backup_checksums: Some(true),
             }),
@@ -6902,6 +7140,7 @@ mod tests {
                     logical_name: "clean_repl".to_string(),
                     physical_name: r"D:\SQLDefault\Data\clean_repl_0.mdf".to_string(),
                     file_type: "D".to_string(),
+                    size_bytes: None,
                 }],
                 has_backup_checksums: Some(true),
             }),
@@ -6950,11 +7189,13 @@ mod tests {
                 logical_name: "erp_data".to_string(),
                 physical_name: r"D:\SQL\erp.mdf".to_string(),
                 file_type: "D".to_string(),
+                size_bytes: None,
             },
             MsSqlLogicalFile {
                 logical_name: "erp_log".to_string(),
                 physical_name: r"E:\SQL\erp.ldf".to_string(),
                 file_type: "L".to_string(),
+                size_bytes: None,
             },
         ];
         let mut diff_files = base_files.clone();
@@ -6962,6 +7203,7 @@ mod tests {
             logical_name: "erp_ndf2".to_string(),
             physical_name: r"F:\SQL\erp_2.ndf".to_string(),
             file_type: "D".to_string(),
+            size_bytes: None,
         });
 
         let full_id = BackupId::new();
@@ -7144,11 +7386,13 @@ mod tests {
             logical_name: "erp_ndf2".to_string(),
             physical_name: r"F:\SQL\erp_2.ndf".to_string(),
             file_type: "D".to_string(),
+            size_bytes: None,
         });
         log_files.push(MsSqlLogicalFile {
             logical_name: "erp_ndf3".to_string(),
             physical_name: r"F:\SQL\erp_3.ndf".to_string(),
             file_type: "D".to_string(),
+            size_bytes: None,
         });
         let (log_m, log_f) = make_m(
             log_id,
@@ -7590,16 +7834,19 @@ mod tests {
                     logical_name: "eazy_Data".to_string(),
                     physical_name: r"C:\Old\eazy.mdf".to_string(),
                     file_type: "D".to_string(),
+                    size_bytes: None,
                 },
                 MsSqlLogicalFile {
                     logical_name: "eazy_Log".to_string(),
                     physical_name: r"C:\Old\eazy_log.ldf".to_string(),
                     file_type: "L".to_string(),
+                    size_bytes: None,
                 },
                 MsSqlLogicalFile {
                     logical_name: "eazy_Data2".to_string(),
                     physical_name: r"C:\Old\eazy_2.ndf".to_string(),
                     file_type: "D".to_string(),
+                    size_bytes: None,
                 },
             ],
         );
@@ -7820,6 +8067,7 @@ mod tests {
             logical_name: "erp_d".to_string(),
             physical_name: r"D:\SQL\erp_sb_0.mdf".to_string(),
             file_type: "D".to_string(),
+            size_bytes: None,
         }];
         assert!(
             validate_mssql_disaster_relocated_moves("erp_sb", &sample_lf, "", r"E:\L", true)
@@ -7948,5 +8196,238 @@ mod tests {
                 .unwrap_or("")
                 .contains("rollback")
         );
+    }
+
+    #[test]
+    fn restore_test_volume_space_and_ownership_registry_enforced() {
+        // 1) Shared volume combines Data (141 GiB) + Log (105 GiB) + 20 GiB reserve = 266 GiB
+        let files = vec![
+            MsSqlLogicalFile {
+                logical_name: "ProdData".to_string(),
+                physical_name: r"D:\SQL\Prod.mdf".to_string(),
+                file_type: "D".to_string(),
+                size_bytes: Some(141 * GIB),
+            },
+            MsSqlLogicalFile {
+                logical_name: "ProdLog".to_string(),
+                physical_name: r"D:\SQL\Prod_log.ldf".to_string(),
+                file_type: "L".to_string(),
+                size_bytes: Some(105 * GIB),
+            },
+        ];
+        let tight_volumes = vec![MsSqlVolumeInfo {
+            volume_mount_point: r"D:\".to_string(),
+            available_bytes: 250 * GIB,
+            total_bytes: 500 * GIB,
+            is_linux_path_fallback: false,
+        }];
+        let err = validate_mssql_restore_volume_space(
+            &files,
+            r"D:\SQLData",
+            r"D:\SQLLog",
+            &tight_volumes,
+            20 * GIB,
+        )
+        .unwrap_err();
+        assert!(err.contains("Insufficient free space"), "unexpected: {err}");
+        assert!(err.contains(r"D:\"));
+
+        // Separate data & log drives with ample space pass cleanly, respecting mount prefix boundaries.
+        let split_volumes = vec![
+            MsSqlVolumeInfo {
+                volume_mount_point: r"D:\".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 400 * GIB,
+                is_linux_path_fallback: false,
+            },
+            MsSqlVolumeInfo {
+                volume_mount_point: r"E:\".to_string(),
+                available_bytes: 150 * GIB,
+                total_bytes: 300 * GIB,
+                is_linux_path_fallback: false,
+            },
+            MsSqlVolumeInfo {
+                volume_mount_point: r"D:\SQLData2\".to_string(),
+                available_bytes: GIB,
+                total_bytes: 10 * GIB,
+                is_linux_path_fallback: false,
+            },
+        ];
+        validate_mssql_restore_volume_space(
+            &files,
+            r"D:\SQLData",
+            r"E:\SQLLog",
+            &split_volumes,
+            20 * GIB,
+        )
+        .expect("split volumes with sufficient free space must pass");
+
+        // Linux longest-prefix mount match (`/var/opt/mssql` wins over `/` and does not match `/var/opt/mssql2`)
+        let linux_vols = vec![
+            MsSqlVolumeInfo {
+                volume_mount_point: "/".to_string(),
+                available_bytes: 500 * GIB,
+                total_bytes: 1000 * GIB,
+                is_linux_path_fallback: false,
+            },
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql".to_string(),
+                available_bytes: 50 * GIB,
+                total_bytes: 100 * GIB,
+                is_linux_path_fallback: false,
+            },
+        ];
+        assert!(
+            validate_mssql_restore_volume_space(
+                &files,
+                "/var/opt/mssql/data",
+                "/var/opt/mssql/log",
+                &linux_vols,
+                10 * GIB,
+            )
+            .is_err()
+        );
+        // Linux SQL Server NULL `volume_mount_point` fallback (`is_linux_path_fallback = true`):
+        // matches exact dir (`/var/opt/mssql/data`) and subdirectories (`/var/opt/mssql/data/restore`),
+        // and REJECTS unverified separate mounts like `/mnt/restore` or sibling `/var/opt/mssql/log`
+        // that have no existing SQL Server file reported by `sys.dm_os_volume_stats`.
+        let linux_fallback_vols = vec![MsSqlVolumeInfo {
+            volume_mount_point: "/var/opt/mssql/data".to_string(),
+            available_bytes: 300 * GIB,
+            total_bytes: 500 * GIB,
+            is_linux_path_fallback: true,
+        }];
+        validate_mssql_restore_volume_space(
+            &files,
+            "/var/opt/mssql/data",
+            "/var/opt/mssql/data/sub",
+            &linux_fallback_vols,
+            20 * GIB,
+        )
+        .expect("Linux SQL Server NULL-mount fallback must resolve exact dir and subdirectories");
+        assert!(
+            validate_mssql_restore_volume_space(
+                &files,
+                "/mnt/restore",
+                "/var/opt/mssql/data",
+                &linux_fallback_vols,
+                20 * GIB,
+            )
+            .is_err(),
+            "unverified Linux target directory `/mnt/restore` must fail closed instead of borrowing `/var/opt/mssql/data`"
+        );
+        assert!(
+            validate_mssql_restore_volume_space(
+                &files,
+                "/var/opt/mssql/data",
+                "/var/opt/mssql/log",
+                &linux_fallback_vols,
+                20 * GIB,
+            )
+            .is_err(),
+            "sibling Linux dir `/var/opt/mssql/log` without a reported dm_os_volume_stats row must fail closed"
+        );
+        // Tight Linux fallback volume still rejects when combined Data+Log+reserve exceeds available.
+        let linux_fallback_tight = vec![MsSqlVolumeInfo {
+            volume_mount_point: "/var/opt/mssql/data".to_string(),
+            available_bytes: 200 * GIB,
+            total_bytes: 500 * GIB,
+            is_linux_path_fallback: true,
+        }];
+        assert!(
+            validate_mssql_restore_volume_space(
+                &files,
+                "/var/opt/mssql/data",
+                "/var/opt/mssql/data",
+                &linux_fallback_tight,
+                20 * GIB,
+            )
+            .is_err()
+        );
+        // Two separate Linux fallback dirs (`/var/opt/mssql/data` and `/var/opt/mssql/log`) on the
+        // SAME 500 GiB filesystem MUST aggregate data (141 GiB) + log (105 GiB) + 20 GiB reserve
+        // against the single 200 GiB available space and REJECT before RESTORE!
+        let linux_two_dirs_same_fs = vec![
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql/data".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: true,
+            },
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql/log".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: true,
+            },
+        ];
+        assert!(
+            validate_mssql_restore_volume_space(
+                &files,
+                "/var/opt/mssql/data",
+                "/var/opt/mssql/log",
+                &linux_two_dirs_same_fs,
+                20 * GIB,
+            )
+            .is_err(),
+            "two Linux fallback dirs on the same filesystem must combine data + log allocations"
+        );
+        // Distinct Linux filesystems (different total_bytes) with ample space each pass cleanly.
+        let linux_two_distinct_fs = vec![
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql/data".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: true,
+            },
+            MsSqlVolumeInfo {
+                volume_mount_point: "/var/opt/mssql/log".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 300 * GIB,
+                is_linux_path_fallback: true,
+            },
+        ];
+        validate_mssql_restore_volume_space(
+            &files,
+            "/var/opt/mssql/data",
+            "/var/opt/mssql/log",
+            &linux_two_distinct_fs,
+            20 * GIB,
+        )
+        .expect("distinct Linux filesystems with sufficient space each should pass");
+        // Unmatched volume fails closed
+        assert!(
+            validate_mssql_restore_volume_space(
+                &files,
+                r"Z:\UnknownMount",
+                r"Z:\UnknownMount",
+                &split_volumes,
+                0,
+            )
+            .is_err()
+        );
+
+        // 2) Ownership registry round-trip + corrupt fail-closed
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RestoreTestOwnershipStore::load_checked(dir.path()).unwrap();
+        let k = RestoreTestOwnershipStore::build_key(
+            DatabaseEngine::MsSql,
+            "127.0.0.1",
+            Some(1433),
+            None,
+            "ERP_RestoreTest",
+        );
+        assert!(!store.is_owned(&k));
+        store.record_owned(dir.path(), k.clone()).unwrap();
+        let reloaded = RestoreTestOwnershipStore::load_checked(dir.path()).unwrap();
+        assert!(reloaded.is_owned(&k));
+        store.remove_owned(dir.path(), &k).unwrap();
+        assert!(
+            !RestoreTestOwnershipStore::load_checked(dir.path())
+                .unwrap()
+                .is_owned(&k)
+        );
+        std::fs::write(dir.path().join(OWNED_RESTORE_TEST_DBS_FILE), b"{corrupt").unwrap();
+        assert!(RestoreTestOwnershipStore::load_checked(dir.path()).is_err());
     }
 }

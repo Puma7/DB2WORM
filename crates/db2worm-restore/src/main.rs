@@ -553,11 +553,13 @@ mod tests {
                 logical_name: "eazybusiness".to_string(),
                 physical_name: r"D:\SQL\eazybusiness.mdf".to_string(),
                 file_type: "D".to_string(),
+                size_bytes: None,
             },
             MsSqlLogicalFile {
                 logical_name: "eazybusiness_log".to_string(),
                 physical_name: r"E:\Logs\eazybusiness_log.ldf".to_string(),
                 file_type: "L".to_string(),
+                size_bytes: None,
             },
         ];
         let sql = generate_mssql_restore_script_with_options(
@@ -655,22 +657,26 @@ mod tests {
                     logical_name: "eazy_Data".to_string(),
                     physical_name: r"C:\SQL\eazy.mdf".to_string(),
                     file_type: "D".to_string(),
+                    size_bytes: None,
                 },
                 MsSqlLogicalFile {
                     logical_name: "eazy_Log".to_string(),
                     physical_name: r"C:\SQL\eazy_log.ldf".to_string(),
                     file_type: "L".to_string(),
+                    size_bytes: None,
                 },
             ],
             vec![MsSqlLogicalFile {
                 logical_name: "eazy_Data2".to_string(),
                 physical_name: r"C:\SQL\eazy_2.ndf".to_string(),
                 file_type: "D".to_string(),
+                size_bytes: None,
             }],
             vec![MsSqlLogicalFile {
                 logical_name: "eazy_Data3".to_string(),
                 physical_name: r"C:\SQL\eazy_3.ndf".to_string(),
                 file_type: "D".to_string(),
+                size_bytes: None,
             }],
         ];
         let sql_per_step = generate_mssql_restore_script_with_options(
@@ -1472,6 +1478,7 @@ mod tests {
             logical_name: "db".to_string(),
             physical_name: "/var/opt/mssql/data/db.mdf".to_string(),
             file_type: "D".to_string(),
+            size_bytes: None,
         }];
         let root_sql = generate_mssql_restore_script_with_options(
             "db_RestoreTest",

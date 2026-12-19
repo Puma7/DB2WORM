@@ -79,6 +79,50 @@ impl Default for MsSqlBackupOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsSqlVolumeInfo {
+    pub volume_mount_point: String,
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    /// `true` on Linux SQL Server where `sys.dm_os_volume_stats.volume_mount_point` is `NULL`
+    /// and `volume_mount_point` was derived from `sys.master_files.physical_name`'s parent dir.
+    #[serde(default)]
+    pub is_linux_path_fallback: bool,
+}
+
+/// Derives a parent directory path from a Linux SQL Server `sys.master_files.physical_name`
+/// (e.g. `"/var/opt/mssql/data/master.mdf"` -> `"/var/opt/mssql/data"`) when
+/// `sys.dm_os_volume_stats.volume_mount_point` is `NULL`.
+#[must_use]
+pub fn derive_linux_volume_dir(physical_name: &str) -> String {
+    let trimmed = physical_name.trim().replace('\\', "/");
+    match trimmed.rsplit_once('/') {
+        Some(("", _)) => "/".to_string(),
+        Some((dir, _)) if !dir.is_empty() => dir.to_string(),
+        _ => trimmed,
+    }
+}
+
+/// Extended property stamped on temporary DB2WORM restore-test databases so DB2WORM can prove
+/// ownership and refuses to ever drop a foreign `<db>_RestoreTest` database.
+pub const RESTORE_TEST_EXTENDED_PROPERTY_NAME: &str = "DB2WORM_MANAGED_RESTORE_TEST";
+
+/// Queries SQL Server volume free space via `sys.dm_os_volume_stats` across all attached database
+/// volumes (requires `VIEW SERVER STATE` on SQL 2019 / `VIEW SERVER PERFORMANCE STATE` on SQL 2022+).
+/// Falls back to `mf.physical_name` on Linux SQL Server where `vs.volume_mount_point` is `NULL`.
+pub const VOLUME_FREE_SPACE_QUERY: &str = "SELECT DISTINCT \
+    COALESCE( \
+        NULLIF(LTRIM(RTRIM(CAST(vs.volume_mount_point AS nvarchar(256)))), N''), \
+        CAST(mf.physical_name AS nvarchar(4000)) \
+    ) AS volume_mount_point, \
+    CAST(vs.available_bytes AS bigint) AS available_bytes, \
+    CAST(vs.total_bytes AS bigint) AS total_bytes, \
+    CASE WHEN vs.volume_mount_point IS NULL \
+      OR LTRIM(RTRIM(CAST(vs.volume_mount_point AS nvarchar(256)))) = N'' \
+      THEN 1 ELSE 0 END AS is_linux_path_fallback \
+    FROM sys.master_files AS mf \
+    CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS vs;";
+
 /// Safe column alias for `server_utc_offset_minutes()` (never use reserved T-SQL keyword `off`).
 pub const SERVER_UTC_OFFSET_COLUMN: &str = "utc_offset_minutes";
 
@@ -548,5 +592,33 @@ pub fn build_mssql_promote_sql(database_name: &str) -> Result<String, MsSqlError
         "USE [master]; RESTORE DATABASE {q_db} WITH RECOVERY; \
          IF DATABASEPROPERTYEX({q_lit}, 'UserAccess') <> 'MULTI_USER' \
          ALTER DATABASE {q_db} SET MULTI_USER WITH ROLLBACK IMMEDIATE;"
+    ))
+}
+
+/// Builds a T-SQL query returning `is_managed = 1` iff `database_name` carries DB2WORM's
+/// `DB2WORM_MANAGED_RESTORE_TEST = 'true'` extended property.
+pub fn build_mssql_check_restore_test_marker_sql(
+    database_name: &str,
+) -> Result<String, MsSqlError> {
+    let q_db = quote_ident(database_name)?;
+    let q_prop = quote_literal(RESTORE_TEST_EXTENDED_PROPERTY_NAME)?;
+    Ok(format!(
+        "SELECT CASE WHEN EXISTS ( \
+         SELECT 1 FROM {q_db}.sys.extended_properties \
+         WHERE class = 0 AND name = {q_prop} AND CAST(value AS nvarchar(32)) = N'true' \
+         ) THEN 1 ELSE 0 END AS is_managed;"
+    ))
+}
+
+/// Builds an idempotent T-SQL statement stamping `DB2WORM_MANAGED_RESTORE_TEST = 'true'` onto a
+/// DB2WORM-created temporary restore-test database.
+pub fn build_mssql_mark_restore_test_sql(database_name: &str) -> Result<String, MsSqlError> {
+    let q_db = quote_ident(database_name)?;
+    let q_prop = quote_literal(RESTORE_TEST_EXTENDED_PROPERTY_NAME)?;
+    Ok(format!(
+        "IF NOT EXISTS ( \
+         SELECT 1 FROM {q_db}.sys.extended_properties \
+         WHERE class = 0 AND name = {q_prop} \
+         ) EXEC {q_db}.sys.sp_addextendedproperty @name = {q_prop}, @value = N'true';"
     ))
 }

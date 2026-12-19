@@ -301,7 +301,7 @@
         <div class="field" style="justify-content:flex-end;">
           <label class="check-row">
             <input type="checkbox" name="restore_test_enabled" value="true"{% if editing.restore_test_enabled %} checked{% endif %} />
-            <span>{% if is_de %}Wöchentlicher Restore-Test aktiv{% else %}Weekly Restore Test Enabled{% endif %}</span>
+            <span>{% if is_de %}Wöchentlicher Restore-Test aktiv (Opt-in){% else %}Weekly Restore Test Enabled (Opt-in){% endif %}</span>
           </label>
         </div>
         <div class="field">
@@ -321,6 +321,15 @@
           <input id="job_rt_hour" type="number" name="restore_test_hour_utc" min="0" max="23" value="{{ editing.restore_test_hour_utc }}" />
           <input type="hidden" name="restore_test_minute_utc" value="{{ editing.restore_test_minute_utc }}" />
           <input type="hidden" name="diff_minute_utc" value="{{ editing.diff_minute_utc }}" />
+        </div>
+      </div>
+      <div class="sub-panel" style="margin-top:10px;border-color:var(--warn-border, #d97706);">
+        <label class="check-row">
+          <input type="checkbox" name="allow_restore_test_on_source_server" value="true"{% if editing.allow_restore_test_on_source_server %} checked{% endif %} />
+          <span><strong>{% if is_de %}Live-Restore-Test direkt auf dem Quell-/Produktionsserver erlauben (nur wenn kein dedizierter Standby-Server existiert){% else %}Allow live restore test directly on source/production database server (only if no dedicated standby exists){% endif %}</strong></span>
+        </label>
+        <div class="small muted" style="margin-top:4px;">
+          {% if is_de %}Ohne dedizierten Standby-Server (unter <em>Restore &amp; Mirror</em>) und ohne diesen Haken führt DB2WORM <strong>niemals</strong> ein Live-<code>RESTORE</code> auf dem Produktivserver aus (nur Archiv-/SHA-256-Prüfung). Bei Aktivierung stellt DB2WORM eine temporäre Kopie <code>&lt;db&gt;_RestoreTest</code> in voller allokierter Daten-+Log-Größe wieder her (mit vorherigem Speicherplatz- und Ownership-Check) und führt <code>DBCC CHECKDB</code> aus — dies erzeugt spürbare Platten-, I/O- und <code>tempdb</code>-Last.{% else %}Without a dedicated standby server (under <em>Restore &amp; Mirror</em>) and without this checkbox, DB2WORM <strong>never</strong> runs a live <code>RESTORE</code> on the production server (archive/SHA-256 verification only). When enabled, DB2WORM restores a temporary <code>&lt;db&gt;_RestoreTest</code> copy at full allocated data+log size (guarded by pre-restore volume space &amp; ownership checks) and runs <code>DBCC CHECKDB</code> — incurring significant disk, I/O, and <code>tempdb</code> load.{% endif %}
         </div>
       </div>
     </div>

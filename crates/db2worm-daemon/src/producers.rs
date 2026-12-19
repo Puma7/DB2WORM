@@ -2,17 +2,17 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use db2worm_core::{
-    BackupKind, DatabaseEngine, DiskGuardConfig, MsSqlLogicalFile, PgGlobalsStatus, SecretString,
-    check_available_space, required_staging_bytes, sanitize_identifier,
+    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, MsSqlLogicalFile, PgGlobalsStatus,
+    SecretString, check_available_space, required_staging_bytes, sanitize_identifier,
 };
 use db2worm_db_mssql::{
     CheckDbReport, MsSqlBackupOptions, MsSqlClient, MsSqlConfig, MsSqlStepRecovery,
-    SqlCompressionArg, TargetDbState, build_mssql_restore_step_sql_with_checksum,
+    MsSqlVolumeInfo, SqlCompressionArg, TargetDbState, build_mssql_restore_step_sql_with_checksum,
     evaluate_database_readiness,
 };
 use db2worm_db_postgres::{
-    DEFAULT_POSTGRES_PORT, PgConfig, dump_database_and_verify, dump_globals_with_fallback,
-    restore_database_and_verify,
+    DEFAULT_POSTGRES_PORT, PgConfig, PgTargetDbOwnership, dump_database_and_verify,
+    dump_globals_with_fallback, query_postgres_db_ownership, restore_database_and_verify,
 };
 use tracing::{info, warn};
 
@@ -21,7 +21,9 @@ use crate::jobs::{
     BrokenChainBehavior, DbmsConnectionConfig, JobOptionsConfig, SqlServerCompressionMode,
 };
 use crate::pipeline::{BackupProducer, LiveRestoreVerifier, PipelineError, ProducedBackup};
-use crate::standby::StandbyTargetExecutor;
+use crate::standby::{
+    RestoreTestOwnershipStore, StandbyTargetExecutor, validate_mssql_restore_volume_space,
+};
 
 /// Runtime per-job execution overrides passed to database backup producers (#89).
 #[derive(Debug, Clone)]
@@ -779,6 +781,62 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
         }
     }
 
+    async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.query_volume_free_space().await {
+            Ok(vols) => {
+                self.return_mssql(client).await;
+                Ok(vols)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .query_volume_free_space()
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn query_mssql_db_is_managed_restore_test(&self, db_name: &str) -> Result<bool, String> {
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.query_database_is_managed_restore_test(db_name).await {
+            Ok(managed) => {
+                self.return_mssql(client).await;
+                Ok(managed)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .query_database_is_managed_restore_test(db_name)
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn mark_mssql_db_managed_restore_test(&self, db_name: &str) -> Result<(), String> {
+        let (mut client, _) = self.take_or_connect_mssql().await?;
+        let res = client
+            .mark_database_managed_restore_test(db_name)
+            .await
+            .map_err(|e| e.to_string());
+        if res.is_ok() {
+            self.return_mssql(client).await;
+        }
+        res
+    }
+
     async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
         let (mut client, _) = self.take_or_connect_mssql().await?;
         let res = client
@@ -883,6 +941,16 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
         }
     }
 
+    async fn query_postgres_db_ownership(
+        &self,
+        db_name: &str,
+    ) -> Result<PgTargetDbOwnership, String> {
+        let pg_cfg = self.build_pg_config()?;
+        query_postgres_db_ownership(&pg_cfg, db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn restore_and_verify_postgres(
         &self,
         target_db: &str,
@@ -904,10 +972,12 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
 }
 
 /// Live `LiveRestoreVerifier` executing real isolated `RESTORE` + `DBCC CHECKDB` (MS SQL)
-/// or `pg_restore` (PostgreSQL) with guaranteed cleanup for automated restore tests.
+/// or `pg_restore` (PostgreSQL) with pre-restore volume space checks, ownership verification
+/// (never dropping a foreign `<db>_RestoreTest` DB), and guaranteed cleanup.
 pub struct LiveDbRestoreVerifier {
     executor: LiveStandbyExecutor,
     relocate_data_dir: Option<PathBuf>,
+    reserve_bytes: u64,
 }
 
 impl LiveDbRestoreVerifier {
@@ -917,11 +987,321 @@ impl LiveDbRestoreVerifier {
         data_dir: PathBuf,
         relocate_data_dir: Option<PathBuf>,
     ) -> Self {
+        Self::new_with_reserve(conn, data_dir, relocate_data_dir, 20 * GIB)
+    }
+
+    #[must_use]
+    pub fn new_with_reserve(
+        conn: DbmsConnectionConfig,
+        data_dir: PathBuf,
+        relocate_data_dir: Option<PathBuf>,
+        reserve_bytes: u64,
+    ) -> Self {
         Self {
             executor: LiveStandbyExecutor::new(conn, data_dir),
             relocate_data_dir,
+            reserve_bytes,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_mssql_restore_with_executor<E: StandbyTargetExecutor>(
+    executor: &E,
+    conn_host: &str,
+    conn_port: Option<u16>,
+    conn_instance: Option<&str>,
+    conn_label: &str,
+    data_dir_root: &Path,
+    relocate_data_dir: Option<&Path>,
+    reserve_bytes: u64,
+    target_db: &str,
+    steps: &[(BackupKind, String)],
+    script_sql: &str,
+) -> Result<String, PipelineError> {
+    if steps.is_empty() {
+        return Err(PipelineError::Producer(
+            "No backup files provided for live MS SQL restore verification".to_string(),
+        ));
+    }
+    let work_root = Path::new(&steps[0].1)
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    let (data_dir, log_dir) = if let Some(reloc) = relocate_data_dir
+        && !reloc.to_string_lossy().trim().is_empty()
+    {
+        let s = reloc.to_string_lossy().trim().to_string();
+        (s.clone(), s)
+    } else {
+        let (d, l) = executor.query_mssql_default_dirs().await.map_err(|e| {
+            PipelineError::Producer(format!(
+                "Cannot run live MS SQL restore test: failed querying InstanceDefaultDataPath (configure relocate_data_dir): {e}"
+            ))
+        })?;
+        let d_clean = d.trim().to_string();
+        if d_clean.is_empty() {
+            return Err(PipelineError::Producer(
+                "Cannot run live MS SQL restore test: target SQL Server InstanceDefaultDataPath is empty and relocate_data_dir is not configured — refusing restore without WITH MOVE (#114)"
+                    .to_string(),
+            ));
+        }
+        let l_clean = if l.trim().is_empty() {
+            d_clean.clone()
+        } else {
+            l.trim().to_string()
+        };
+        (d_clean, l_clean)
+    };
+    let first_server = executor.translate_mssql_backup_path(Path::new(&steps[0].1), work_root);
+    let initial_logical_files = executor
+        .read_mssql_filelist(&first_server)
+        .await
+        .map_err(PipelineError::Producer)?;
+    // Discover files added AND track maximum allocated `size_bytes` across subsequent DIFF/LOG
+    // steps so WITH MOVE and the pre-restore volume space guard account for file growth across the chain (#70).
+    let mut all_logical_files = initial_logical_files.clone();
+    let mut known_logical: std::collections::HashMap<String, usize> = all_logical_files
+        .iter()
+        .enumerate()
+        .map(|(i, lf)| (lf.logical_name.to_ascii_lowercase(), i))
+        .collect();
+    let mut per_step_new: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
+    for (idx, (_, local_path)) in steps.iter().enumerate().skip(1) {
+        let sp = executor.translate_mssql_backup_path(Path::new(local_path), work_root);
+        let step_files = executor
+            .read_mssql_filelist(&sp)
+            .await
+            .map_err(PipelineError::Producer)?;
+        for lf in step_files {
+            let key = lf.logical_name.to_ascii_lowercase();
+            if let Some(&existing_idx) = known_logical.get(&key) {
+                let existing = &mut all_logical_files[existing_idx];
+                existing.size_bytes = match (existing.size_bytes, lf.size_bytes) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (None, Some(b)) => Some(b),
+                    (Some(a), None) => Some(a),
+                    (None, None) => None,
+                };
+            } else {
+                let new_idx = all_logical_files.len();
+                known_logical.insert(key, new_idx);
+                all_logical_files.push(lf);
+                per_step_new[idx].push(new_idx);
+            }
+        }
+    }
+    crate::standby::validate_mssql_relocated_moves(
+        target_db,
+        &all_logical_files,
+        &data_dir,
+        &log_dir,
+    )
+    .map_err(PipelineError::Producer)?;
+
+    // Barrier 1: Verify SQL Server target data/log volumes have sufficient free space BEFORE
+    // dropping or creating any database (protects production volumes from log-growth outage).
+    let volumes = executor
+        .query_mssql_volume_stats()
+        .await
+        .map_err(|e| {
+            PipelineError::Producer(format!(
+                "Cannot verify SQL Server volume free space via sys.dm_os_volume_stats before RESTORE: {e}"
+            ))
+        })?;
+    validate_mssql_restore_volume_space(
+        &all_logical_files,
+        &data_dir,
+        &log_dir,
+        &volumes,
+        reserve_bytes,
+    )
+    .map_err(PipelineError::Producer)?;
+
+    let mut saw_primary = false;
+    let relocated_dests: Vec<String> = all_logical_files
+        .iter()
+        .enumerate()
+        .map(|(i, lf)| {
+            db2worm_db_mssql::build_relocate_dest_path(
+                target_db,
+                i,
+                lf,
+                &data_dir,
+                &log_dir,
+                &mut saw_primary,
+            )
+        })
+        .collect();
+
+    // Barrier 2: Never drop a foreign `<db>_RestoreTest` database — only drop when owned by
+    // DB2WORM (recorded in `owned_restore_test_dbs.json` or stamped with DB2WORM_MANAGED_RESTORE_TEST).
+    let owner_key = RestoreTestOwnershipStore::build_key(
+        DatabaseEngine::MsSql,
+        conn_host,
+        conn_port,
+        conn_instance,
+        target_db,
+    );
+    let mut ownership =
+        RestoreTestOwnershipStore::load_checked(data_dir_root).map_err(PipelineError::Producer)?;
+    let existing_state = executor
+        .query_mssql_db_state(target_db)
+        .await
+        .map_err(PipelineError::Producer)?;
+    if existing_state != TargetDbState::NotFound {
+        let is_owned = ownership.is_owned(&owner_key)
+            || (existing_state == TargetDbState::Online
+                && executor
+                    .query_mssql_db_is_managed_restore_test(target_db)
+                    .await
+                    .unwrap_or(false));
+        if !is_owned {
+            return Err(PipelineError::Producer(format!(
+                "Refusing to drop existing database '{target_db}' on '{conn_label}': it was not created by DB2WORM (missing local ownership record and DB2WORM_MANAGED_RESTORE_TEST extended property). Rename or drop it manually if it is obsolete."
+            )));
+        }
+        executor
+            .drop_mssql_database(target_db)
+            .await
+            .map_err(PipelineError::Producer)?;
+    }
+
+    // Record ownership atomically BEFORE Step 0 RESTORE so crash recovery can clean up stale DB2WORM DBs.
+    ownership
+        .record_owned(data_dir_root, owner_key.clone())
+        .map_err(PipelineError::Producer)?;
+
+    let use_checksum = script_sql.contains(", CHECKSUM") || script_sql.contains("WITH CHECKSUM");
+    let inner = async {
+        for (idx, (kind, local_path)) in steps.iter().enumerate() {
+            let is_first = idx == 0;
+            let is_last = idx + 1 == steps.len();
+            let recovery = if is_last {
+                MsSqlStepRecovery::Recovery
+            } else {
+                MsSqlStepRecovery::NoRecovery
+            };
+            let server_path = executor.translate_mssql_backup_path(Path::new(local_path), work_root);
+            let mut sql = build_mssql_restore_step_sql_with_checksum(
+                target_db,
+                *kind,
+                &server_path,
+                &recovery,
+                false,
+                use_checksum,
+                if is_first {
+                    initial_logical_files.as_slice()
+                } else {
+                    &[]
+                },
+                Some(&data_dir),
+                Some(&log_dir),
+            )
+            .map_err(|e| PipelineError::Producer(e.to_string()))?;
+            if !is_first && !per_step_new[idx].is_empty() {
+                sql = crate::standby::append_mssql_move_clauses(
+                    &sql,
+                    &per_step_new[idx],
+                    &all_logical_files,
+                    &relocated_dests,
+                )
+                .map_err(PipelineError::Producer)?;
+            }
+            executor
+                .execute_mssql_sql(&sql)
+                .await
+                .map_err(PipelineError::Producer)?;
+        }
+        if let Err(err) = executor.mark_mssql_db_managed_restore_test(target_db).await {
+            warn!(target_db, error = %err, "Failed stamping DB2WORM_MANAGED_RESTORE_TEST extended property (local ownership registry still active)");
+        }
+        executor
+            .run_mssql_checkdb(target_db)
+            .await
+            .map_err(PipelineError::Producer)
+    }
+    .await;
+
+    // Always drop temporary restore-test DB even if restore or CHECKDB failed; remove ownership
+    // entry ONLY after DROP DATABASE succeeds so failed drops remain marked as DB2WORM-owned.
+    match executor.drop_mssql_database(target_db).await {
+        Ok(()) => {
+            if let Err(err) = ownership.remove_owned(data_dir_root, &owner_key) {
+                warn!(target_db, error = %err, "Failed removing restore-test ownership record after DROP");
+            }
+        }
+        Err(err) => {
+            warn!(target_db, error = %err, "Failed dropping temporary restore-test database");
+        }
+    }
+
+    let report = inner?;
+    if !report.passed {
+        return Err(PipelineError::Producer(format!(
+            "DBCC CHECKDB corruption detected on '{target_db}' ({} issue(s)): {}",
+            report.issues.len(),
+            report.summary
+        )));
+    }
+    Ok(report.summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_postgres_restore_with_executor<E: StandbyTargetExecutor>(
+    executor: &E,
+    conn_host: &str,
+    conn_port: Option<u16>,
+    conn_label: &str,
+    data_dir_root: &Path,
+    target_db: &str,
+    dump_path: &str,
+) -> Result<String, PipelineError> {
+    let owner_key = RestoreTestOwnershipStore::build_key(
+        DatabaseEngine::PostgreSql,
+        conn_host,
+        conn_port,
+        None,
+        target_db,
+    );
+    let mut ownership =
+        RestoreTestOwnershipStore::load_checked(data_dir_root).map_err(PipelineError::Producer)?;
+    let existing = executor
+        .query_postgres_db_ownership(target_db)
+        .await
+        .map_err(PipelineError::Producer)?;
+    let overwrite_existing = match existing {
+        PgTargetDbOwnership::NotFound => false,
+        PgTargetDbOwnership::ManagedRestoreTest => true,
+        PgTargetDbOwnership::Foreign => {
+            if ownership.is_owned(&owner_key) {
+                true
+            } else {
+                return Err(PipelineError::Producer(format!(
+                    "Refusing to drop existing PostgreSQL database '{target_db}' on '{conn_label}': it was not created by DB2WORM (missing local ownership record and DB2WORM_MANAGED_RESTORE_TEST database comment). Rename or drop it manually if it is obsolete."
+                )));
+            }
+        }
+    };
+    ownership
+        .record_owned(data_dir_root, owner_key.clone())
+        .map_err(PipelineError::Producer)?;
+    let res = executor
+        .restore_and_verify_postgres(target_db, Path::new(dump_path), overwrite_existing, true)
+        .await
+        .map_err(PipelineError::Producer);
+    // Remove ownership record whenever the temporary DB was dropped — including when `pg_restore`
+    // or integrity checks failed AFTER cleanup successfully dropped `target_db` — so a future
+    // unrelated DB with the same name can never inherit stale ownership.
+    let db_cleaned_up = res.is_ok()
+        || matches!(
+            executor.query_postgres_db_ownership(target_db).await,
+            Ok(PgTargetDbOwnership::NotFound)
+        );
+    if db_cleaned_up && let Err(err) = ownership.remove_owned(data_dir_root, &owner_key) {
+        warn!(target_db, error = %err, "Failed removing PostgreSQL restore-test ownership record after DROP");
+    }
+    res
 }
 
 #[async_trait]
@@ -940,178 +1320,20 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
         steps: &[(BackupKind, String)],
         script_sql: &str,
     ) -> Result<String, PipelineError> {
-        if steps.is_empty() {
-            return Err(PipelineError::Producer(
-                "No backup files provided for live MS SQL restore verification".to_string(),
-            ));
-        }
-        let work_root = Path::new(&steps[0].1)
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or_else(|| Path::new("."));
-        let (data_dir, log_dir) = if let Some(ref reloc) = self.relocate_data_dir
-            && !reloc.to_string_lossy().trim().is_empty()
-        {
-            let s = reloc.to_string_lossy().trim().to_string();
-            (s.clone(), s)
-        } else {
-            let (d, l) = self
-                .executor
-                .query_mssql_default_dirs()
-                .await
-                .map_err(|e| {
-                    PipelineError::Producer(format!(
-                        "Cannot run live MS SQL restore test: failed querying InstanceDefaultDataPath (configure relocate_data_dir): {e}"
-                    ))
-                })?;
-            let d_clean = d.trim().to_string();
-            if d_clean.is_empty() {
-                return Err(PipelineError::Producer(
-                    "Cannot run live MS SQL restore test: target SQL Server InstanceDefaultDataPath is empty and relocate_data_dir is not configured — refusing restore without WITH MOVE (#114)"
-                        .to_string(),
-                ));
-            }
-            let l_clean = if l.trim().is_empty() {
-                d_clean.clone()
-            } else {
-                l.trim().to_string()
-            };
-            (d_clean, l_clean)
-        };
-        let first_server = self
-            .executor
-            .translate_mssql_backup_path(Path::new(&steps[0].1), work_root);
-        let initial_logical_files = self
-            .executor
-            .read_mssql_filelist(&first_server)
-            .await
-            .map_err(PipelineError::Producer)?;
-        // Also discover files added in subsequent DIFF/LOG steps so WITH MOVE covers the full chain (#70).
-        let mut all_logical_files = initial_logical_files.clone();
-        let mut known_logical: std::collections::HashSet<String> = all_logical_files
-            .iter()
-            .map(|lf| lf.logical_name.to_ascii_lowercase())
-            .collect();
-        let mut per_step_new: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
-        for (idx, (_, local_path)) in steps.iter().enumerate().skip(1) {
-            let sp = self
-                .executor
-                .translate_mssql_backup_path(Path::new(local_path), work_root);
-            let step_files = self
-                .executor
-                .read_mssql_filelist(&sp)
-                .await
-                .map_err(PipelineError::Producer)?;
-            for lf in step_files {
-                if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
-                    let new_idx = all_logical_files.len();
-                    all_logical_files.push(lf);
-                    per_step_new[idx].push(new_idx);
-                }
-            }
-        }
-        crate::standby::validate_mssql_relocated_moves(
+        verify_mssql_restore_with_executor(
+            &self.executor,
+            &self.executor.conn.host,
+            self.executor.conn.port,
+            self.executor.conn.instance_name.as_deref(),
+            &self.executor.conn.name,
+            &self.executor.data_dir,
+            self.relocate_data_dir.as_deref(),
+            self.reserve_bytes,
             target_db,
-            &all_logical_files,
-            &data_dir,
-            &log_dir,
+            steps,
+            script_sql,
         )
-        .map_err(PipelineError::Producer)?;
-        let mut saw_primary = false;
-        let relocated_dests: Vec<String> = all_logical_files
-            .iter()
-            .enumerate()
-            .map(|(i, lf)| {
-                db2worm_db_mssql::build_relocate_dest_path(
-                    target_db,
-                    i,
-                    lf,
-                    &data_dir,
-                    &log_dir,
-                    &mut saw_primary,
-                )
-            })
-            .collect();
-
-        // Drop any stale test DB before restoring (propagating errors) and pass `allow_replace = false` (#114).
-        if self
-            .executor
-            .query_mssql_db_state(target_db)
-            .await
-            .map_err(PipelineError::Producer)?
-            != TargetDbState::NotFound
-        {
-            self.executor
-                .drop_mssql_database(target_db)
-                .await
-                .map_err(PipelineError::Producer)?;
-        }
-
-        let use_checksum =
-            script_sql.contains(", CHECKSUM") || script_sql.contains("WITH CHECKSUM");
-        let inner = async {
-            for (idx, (kind, local_path)) in steps.iter().enumerate() {
-                let is_first = idx == 0;
-                let is_last = idx + 1 == steps.len();
-                let recovery = if is_last {
-                    MsSqlStepRecovery::Recovery
-                } else {
-                    MsSqlStepRecovery::NoRecovery
-                };
-                let server_path = self
-                    .executor
-                    .translate_mssql_backup_path(Path::new(local_path), work_root);
-                let mut sql = build_mssql_restore_step_sql_with_checksum(
-                    target_db,
-                    *kind,
-                    &server_path,
-                    &recovery,
-                    false,
-                    use_checksum,
-                    if is_first {
-                        initial_logical_files.as_slice()
-                    } else {
-                        &[]
-                    },
-                    Some(&data_dir),
-                    Some(&log_dir),
-                )
-                .map_err(|e| PipelineError::Producer(e.to_string()))?;
-                if !is_first && !per_step_new[idx].is_empty() {
-                    sql = crate::standby::append_mssql_move_clauses(
-                        &sql,
-                        &per_step_new[idx],
-                        &all_logical_files,
-                        &relocated_dests,
-                    )
-                    .map_err(PipelineError::Producer)?;
-                }
-                self.executor
-                    .execute_mssql_sql(&sql)
-                    .await
-                    .map_err(PipelineError::Producer)?;
-            }
-            self.executor
-                .run_mssql_checkdb(target_db)
-                .await
-                .map_err(PipelineError::Producer)
-        }
-        .await;
-
-        // Always drop temporary restore-test DB even if restore or CHECKDB failed.
-        if let Err(err) = self.executor.drop_mssql_database(target_db).await {
-            warn!(target_db, error = %err, "Failed dropping temporary restore-test database");
-        }
-
-        let report = inner?;
-        if !report.passed {
-            return Err(PipelineError::Producer(format!(
-                "DBCC CHECKDB corruption detected on '{target_db}' ({} issue(s)): {}",
-                report.issues.len(),
-                report.summary
-            )));
-        }
-        Ok(report.summary)
+        .await
     }
 
     async fn verify_postgres_restore(
@@ -1120,10 +1342,16 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
         dump_path: &str,
         _globals_path: Option<&str>,
     ) -> Result<String, PipelineError> {
-        self.executor
-            .restore_and_verify_postgres(target_db, Path::new(dump_path), true, true)
-            .await
-            .map_err(PipelineError::Producer)
+        verify_postgres_restore_with_executor(
+            &self.executor,
+            &self.executor.conn.host,
+            self.executor.conn.port,
+            &self.executor.conn.name,
+            &self.executor.data_dir,
+            target_db,
+            dump_path,
+        )
+        .await
     }
 }
 
@@ -1169,5 +1397,396 @@ mod tests {
             .build_pg_config()
             .unwrap();
         assert_eq!(cfg_no_ca.ssl_mode, "require");
+    }
+
+    #[tokio::test]
+    async fn live_restore_verifier_blocks_insufficient_volume_and_foreign_databases() {
+        use std::sync::Mutex;
+
+        struct StubExecutor {
+            db_state: TargetDbState,
+            mssql_managed_prop: bool,
+            pg_ownership: Mutex<PgTargetDbOwnership>,
+            pg_restore_fail: Option<&'static str>,
+            pg_drop_on_fail: bool,
+            volumes: Vec<MsSqlVolumeInfo>,
+            files_by_step: Vec<Vec<MsSqlLogicalFile>>,
+            filelist_calls: Mutex<usize>,
+            dropped: Mutex<Vec<String>>,
+            restored_sql: Mutex<Vec<String>>,
+            marked: Mutex<Vec<String>>,
+            pg_restored: Mutex<Vec<(String, bool)>>,
+        }
+
+        #[async_trait]
+        impl StandbyTargetExecutor for StubExecutor {
+            async fn query_mssql_db_state(&self, _db_name: &str) -> Result<TargetDbState, String> {
+                Ok(self.db_state.clone())
+            }
+            async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
+                Ok((r"D:\SQLData".to_string(), r"D:\SQLLog".to_string()))
+            }
+            async fn read_mssql_filelist(
+                &self,
+                _server_backup_path: &str,
+            ) -> Result<Vec<MsSqlLogicalFile>, String> {
+                let mut idx = self.filelist_calls.lock().unwrap();
+                let current = *idx;
+                *idx += 1;
+                Ok(self
+                    .files_by_step
+                    .get(current)
+                    .or_else(|| self.files_by_step.last())
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
+                Ok(self.volumes.clone())
+            }
+            async fn query_mssql_db_is_managed_restore_test(
+                &self,
+                _db_name: &str,
+            ) -> Result<bool, String> {
+                Ok(self.mssql_managed_prop)
+            }
+            async fn mark_mssql_db_managed_restore_test(
+                &self,
+                db_name: &str,
+            ) -> Result<(), String> {
+                self.marked.lock().unwrap().push(db_name.to_string());
+                Ok(())
+            }
+            async fn disconnect_mssql_sessions(&self, _db_name: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
+                self.restored_sql.lock().unwrap().push(sql.to_string());
+                Ok(())
+            }
+            async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
+                Ok(db2worm_db_mssql::evaluate_checkdb_rows(db_name, Vec::new()))
+            }
+            async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String> {
+                self.dropped.lock().unwrap().push(db_name.to_string());
+                Ok(())
+            }
+            async fn promote_mssql_database(&self, _db_name: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn query_postgres_db_ownership(
+                &self,
+                _db_name: &str,
+            ) -> Result<PgTargetDbOwnership, String> {
+                Ok(*self.pg_ownership.lock().unwrap())
+            }
+            async fn restore_and_verify_postgres(
+                &self,
+                target_db: &str,
+                _dump_path: &Path,
+                overwrite_existing: bool,
+                _drop_after: bool,
+            ) -> Result<String, String> {
+                self.pg_restored
+                    .lock()
+                    .unwrap()
+                    .push((target_db.to_string(), overwrite_existing));
+                if let Some(err_msg) = self.pg_restore_fail {
+                    if self.pg_drop_on_fail {
+                        *self.pg_ownership.lock().unwrap() = PgTargetDbOwnership::NotFound;
+                    }
+                    return Err(err_msg.to_string());
+                }
+                Ok("ok".to_string())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec![
+            MsSqlLogicalFile {
+                logical_name: "ERP".to_string(),
+                physical_name: r"D:\SQL\ERP.mdf".to_string(),
+                file_type: "D".to_string(),
+                size_bytes: Some(141 * GIB),
+            },
+            MsSqlLogicalFile {
+                logical_name: "ERP_log".to_string(),
+                physical_name: r"D:\SQL\ERP_log.ldf".to_string(),
+                file_type: "L".to_string(),
+                size_bytes: Some(105 * GIB),
+            },
+        ];
+        let steps = vec![(BackupKind::Full, r"C:\stage\step_0\erp.bak".to_string())];
+
+        // 1) Insufficient target SQL Server volume space aborts BEFORE drop and BEFORE RESTORE!
+        let tight = StubExecutor {
+            db_state: TargetDbState::NotFound,
+            mssql_managed_prop: false,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::NotFound),
+            pg_restore_fail: None,
+            pg_drop_on_fail: false,
+            volumes: vec![MsSqlVolumeInfo {
+                volume_mount_point: r"D:\".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: false,
+            }],
+            files_by_step: vec![files.clone()],
+            filelist_calls: Mutex::new(0),
+            dropped: Mutex::new(Vec::new()),
+            restored_sql: Mutex::new(Vec::new()),
+            marked: Mutex::new(Vec::new()),
+            pg_restored: Mutex::new(Vec::new()),
+        };
+        let err = verify_mssql_restore_with_executor(
+            &tight,
+            "127.0.0.1",
+            Some(1433),
+            None,
+            "ProdSQL",
+            dir.path(),
+            None,
+            20 * GIB,
+            "ERP_RestoreTest",
+            &steps,
+            "WITH CHECKSUM",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Insufficient free space"));
+        assert!(tight.dropped.lock().unwrap().is_empty());
+        assert!(tight.restored_sql.lock().unwrap().is_empty());
+
+        // 1b) File growth across FULL (50 GiB) -> LOG (250 GiB) MUST be caught by the volume guard!
+        let grown_files = vec![
+            MsSqlLogicalFile {
+                logical_name: "ERP".to_string(),
+                physical_name: r"D:\SQL\ERP.mdf".to_string(),
+                file_type: "D".to_string(),
+                size_bytes: Some(50 * GIB),
+            },
+            MsSqlLogicalFile {
+                logical_name: "ERP_log".to_string(),
+                physical_name: r"D:\SQL\ERP_log.ldf".to_string(),
+                file_type: "L".to_string(),
+                size_bytes: Some(250 * GIB),
+            },
+        ];
+        let small_full = vec![
+            MsSqlLogicalFile {
+                logical_name: "ERP".to_string(),
+                physical_name: r"D:\SQL\ERP.mdf".to_string(),
+                file_type: "D".to_string(),
+                size_bytes: Some(50 * GIB),
+            },
+            MsSqlLogicalFile {
+                logical_name: "ERP_log".to_string(),
+                physical_name: r"D:\SQL\ERP_log.ldf".to_string(),
+                file_type: "L".to_string(),
+                size_bytes: Some(10 * GIB),
+            },
+        ];
+        let growth_steps = vec![
+            (
+                BackupKind::Full,
+                r"C:\stage\step_0\erp_full.bak".to_string(),
+            ),
+            (BackupKind::Log, r"C:\stage\step_1\erp_log.trn".to_string()),
+        ];
+        let growth_exec = StubExecutor {
+            db_state: TargetDbState::NotFound,
+            mssql_managed_prop: false,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::NotFound),
+            pg_restore_fail: None,
+            pg_drop_on_fail: false,
+            volumes: vec![MsSqlVolumeInfo {
+                volume_mount_point: r"D:\".to_string(),
+                available_bytes: 200 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: false,
+            }],
+            files_by_step: vec![small_full, grown_files],
+            filelist_calls: Mutex::new(0),
+            dropped: Mutex::new(Vec::new()),
+            restored_sql: Mutex::new(Vec::new()),
+            marked: Mutex::new(Vec::new()),
+            pg_restored: Mutex::new(Vec::new()),
+        };
+        let growth_err = verify_mssql_restore_with_executor(
+            &growth_exec,
+            "127.0.0.1",
+            Some(1433),
+            None,
+            "ProdSQL",
+            dir.path(),
+            None,
+            20 * GIB,
+            "ERP_RestoreTest",
+            &growth_steps,
+            "WITH CHECKSUM",
+        )
+        .await
+        .unwrap_err();
+        assert!(growth_err.to_string().contains("Insufficient free space"));
+        assert!(growth_exec.restored_sql.lock().unwrap().is_empty());
+
+        // 2) Foreign existing `<db>_RestoreTest` is NOT dropped and aborts cleanly!
+        let foreign = StubExecutor {
+            db_state: TargetDbState::Online,
+            mssql_managed_prop: false,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::Foreign),
+            pg_restore_fail: None,
+            pg_drop_on_fail: false,
+            volumes: vec![MsSqlVolumeInfo {
+                volume_mount_point: r"D:\".to_string(),
+                available_bytes: 400 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: false,
+            }],
+            files_by_step: vec![files.clone()],
+            filelist_calls: Mutex::new(0),
+            dropped: Mutex::new(Vec::new()),
+            restored_sql: Mutex::new(Vec::new()),
+            marked: Mutex::new(Vec::new()),
+            pg_restored: Mutex::new(Vec::new()),
+        };
+        let err_foreign = verify_mssql_restore_with_executor(
+            &foreign,
+            "127.0.0.1",
+            Some(1433),
+            None,
+            "ProdSQL",
+            dir.path(),
+            None,
+            20 * GIB,
+            "ERP_RestoreTest",
+            &steps,
+            "WITH CHECKSUM",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_foreign
+                .to_string()
+                .contains("Refusing to drop existing database")
+        );
+        assert!(foreign.dropped.lock().unwrap().is_empty());
+        assert!(foreign.restored_sql.lock().unwrap().is_empty());
+
+        // Same foreign protection for PostgreSQL `<db>_RestoreTest`:
+        let err_pg_foreign = verify_postgres_restore_with_executor(
+            &foreign,
+            "127.0.0.1",
+            Some(5432),
+            "ProdPG",
+            dir.path(),
+            "app_RestoreTest",
+            "/tmp/app.dump",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_pg_foreign
+                .to_string()
+                .contains("Refusing to drop existing PostgreSQL database")
+        );
+        assert!(foreign.pg_restored.lock().unwrap().is_empty());
+
+        // 2b) Failed PG restore that cleanly dropped its temp DB clears ownership so a subsequent
+        //     unrelated foreign DB with the same name is NOT authorized for deletion!
+        let pg_fail_cleaned = StubExecutor {
+            db_state: TargetDbState::NotFound,
+            mssql_managed_prop: false,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::NotFound),
+            pg_restore_fail: Some("pg_restore failed after cleanup dropped temp DB"),
+            pg_drop_on_fail: true,
+            volumes: Vec::new(),
+            files_by_step: Vec::new(),
+            filelist_calls: Mutex::new(0),
+            dropped: Mutex::new(Vec::new()),
+            restored_sql: Mutex::new(Vec::new()),
+            marked: Mutex::new(Vec::new()),
+            pg_restored: Mutex::new(Vec::new()),
+        };
+        assert!(
+            verify_postgres_restore_with_executor(
+                &pg_fail_cleaned,
+                "127.0.0.1",
+                Some(5432),
+                "ProdPG",
+                dir.path(),
+                "app_RestoreTest",
+                "/tmp/app.dump",
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            RestoreTestOwnershipStore::load_checked(dir.path())
+                .unwrap()
+                .owned_keys
+                .is_empty(),
+            "ownership must be cleared once cleanup drops temp PG DB even on restore failure"
+        );
+        // Subsequent foreign DB with same name must now be refused!
+        *pg_fail_cleaned.pg_ownership.lock().unwrap() = PgTargetDbOwnership::Foreign;
+        let err_pg_recreated = verify_postgres_restore_with_executor(
+            &pg_fail_cleaned,
+            "127.0.0.1",
+            Some(5432),
+            "ProdPG",
+            dir.path(),
+            "app_RestoreTest",
+            "/tmp/app.dump",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_pg_recreated
+                .to_string()
+                .contains("Refusing to drop existing PostgreSQL database")
+        );
+
+        // 3) DB2WORM-managed stale MS SQL DB (extended property) IS safely cleaned, restored, stamped, and dropped!
+        let owned = StubExecutor {
+            db_state: TargetDbState::Online,
+            mssql_managed_prop: true,
+            pg_ownership: Mutex::new(PgTargetDbOwnership::ManagedRestoreTest),
+            pg_restore_fail: None,
+            pg_drop_on_fail: false,
+            volumes: vec![MsSqlVolumeInfo {
+                volume_mount_point: r"D:\".to_string(),
+                available_bytes: 400 * GIB,
+                total_bytes: 500 * GIB,
+                is_linux_path_fallback: false,
+            }],
+            files_by_step: vec![files],
+            filelist_calls: Mutex::new(0),
+            dropped: Mutex::new(Vec::new()),
+            restored_sql: Mutex::new(Vec::new()),
+            marked: Mutex::new(Vec::new()),
+            pg_restored: Mutex::new(Vec::new()),
+        };
+        let ok = verify_mssql_restore_with_executor(
+            &owned,
+            "127.0.0.1",
+            Some(1433),
+            None,
+            "HotspareSQL",
+            dir.path(),
+            None,
+            20 * GIB,
+            "ERP_RestoreTest",
+            &steps,
+            "WITH CHECKSUM",
+        )
+        .await
+        .unwrap();
+        assert!(ok.contains("0 allocation") || ok.contains("passed") || !ok.is_empty());
+        assert_eq!(owned.dropped.lock().unwrap().len(), 2); // pre-drop + cleanup drop
+        assert_eq!(owned.restored_sql.lock().unwrap().len(), 1);
+        assert_eq!(owned.marked.lock().unwrap().len(), 1);
+        // Ownership entry removed after successful cleanup DROP
+        let store = RestoreTestOwnershipStore::load_checked(dir.path()).unwrap();
+        assert!(store.owned_keys.is_empty());
     }
 }

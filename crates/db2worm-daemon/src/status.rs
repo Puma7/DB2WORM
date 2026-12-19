@@ -658,8 +658,8 @@ mod tests {
         assert!(blocked_txt.contains("[BLOCKED]"));
         assert!(blocked_txt.contains("no cataloged backups yet."));
 
-        // Test mode must include scheduled RestoreTest when it precedes the next COPY_ONLY FULL!
-        // 2026-03-29 is Sunday; default restore_test_weekday = Sun at 03:00 UTC, full at 01:05 UTC.
+        // Test mode leaves RestoreTest opt-in by default; once enabled, surfaces it before next FULL!
+        // 2026-03-29 is Sunday; restore_test_weekday = Sun at 03:00 UTC, full at 01:05 UTC.
         let sun_02 = Utc.with_ymd_and_hms(2026, 3, 29, 2, 0, 0).unwrap();
         let mut test_mode_cfg = DaemonConfig {
             data_dir: dir.path().join("test_mode_data"),
@@ -670,6 +670,17 @@ mod tests {
         test_mode_cfg.schedule.restore_test_hour_utc = 3;
         test_mode_cfg.schedule.full_hour_utc = 1;
         test_mode_cfg.schedule.full_minute_utc = 5;
+        let tm_default_rep =
+            collect_daemon_status_with_env(&test_mode_cfg, sun_02, Locale::En, |_| None).unwrap();
+        assert!(
+            tm_default_rep
+                .next_runs
+                .iter()
+                .all(|r| !r.label.contains("RestoreTest")),
+            "Default opt-in config must NOT schedule RestoreTest: {:?}",
+            tm_default_rep.next_runs
+        );
+        test_mode_cfg.schedule.restore_test_enabled = true;
         let tm_rep =
             collect_daemon_status_with_env(&test_mode_cfg, sun_02, Locale::En, |_| None).unwrap();
         assert_eq!(tm_rep.next_runs.len(), 1);

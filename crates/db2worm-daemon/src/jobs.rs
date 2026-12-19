@@ -299,7 +299,12 @@ pub struct JobScheduleConfig {
     pub first_full_start_utc: Option<DateTime<Utc>>,
     /// Coalesced catch-up when a scheduled window was missed during downtime.
     pub run_missed_backups: bool,
+    /// Explicit opt-in for automated weekly restore tests (default `false` so fresh jobs never
+    /// schedule live restores unannounced).
     pub restore_test_enabled: bool,
+    /// Explicit opt-in allowing restore tests to run directly on the source/production server when
+    /// no dedicated standby target exists (default `false`).
+    pub allow_restore_test_on_source_server: bool,
     pub restore_test_weekday: u32,
     pub restore_test_hour_utc: u32,
     pub restore_test_minute_utc: u32,
@@ -323,7 +328,8 @@ impl Default for JobScheduleConfig {
             days_of_month: Vec::new(),
             first_full_start_utc: None,
             run_missed_backups: true,
-            restore_test_enabled: true,
+            restore_test_enabled: false,
+            allow_restore_test_on_source_server: false,
             restore_test_weekday: 7,
             restore_test_hour_utc: 6,
             restore_test_minute_utc: 5,
@@ -1469,6 +1475,19 @@ mod tests {
             next_job_action_after(
                 &no_rt,
                 OperatingMode::Production,
+                ScheduledAction::RestoreTest,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        // Default new job schedule leaves weekly restore tests opt-in (disabled).
+        let default_job_sched = JobScheduleConfig::default();
+        assert!(!default_job_sched.restore_test_enabled);
+        assert!(!default_job_sched.allow_restore_test_on_source_server);
+        assert_eq!(
+            next_job_action_after(
+                &default_job_sched,
+                OperatingMode::Test,
                 ScheduledAction::RestoreTest,
                 utc(2026, 12, 16, 0, 0),
             ),

@@ -2054,6 +2054,39 @@ pub async fn execute_automated_restore_test_for_source(
     .await
 }
 
+/// Estimates peak local free disk space required in the restore-test work directory BEFORE
+/// downloading archives from WORM storage by reusing `db2worm_restore::estimate_required_extract_bytes`
+/// (`sum(max(original, archive)) + max(archive)`) plus `reserve_gb * GiB`.
+#[must_use]
+pub fn estimate_restore_test_local_work_bytes(
+    manifests: &[&BackupManifest],
+    reserve_gb: u64,
+) -> u64 {
+    db2worm_restore::estimate_required_extract_bytes(manifests)
+        .saturating_add(reserve_gb.saturating_mul(db2worm_core::GIB))
+}
+
+fn ensure_restore_test_local_disk_space(
+    work_dir: &Path,
+    manifests: &[&BackupManifest],
+    reserve_gb: u64,
+) -> Result<(), PipelineError> {
+    let required = estimate_restore_test_local_work_bytes(manifests, reserve_gb);
+    match check_available_space(work_dir, required) {
+        Ok(_) => Ok(()),
+        Err(db2worm_core::CoreError::InsufficientDiskSpace {
+            mount,
+            available_bytes,
+            required_bytes,
+        }) => Err(PipelineError::InsufficientStagingDisk {
+            mount,
+            available: available_bytes,
+            required: required_bytes,
+        }),
+        Err(err) => Err(PipelineError::Core(err)),
+    }
+}
+
 /// Automated Restore-Test runner supporting optional pre-scanned timelines (single NAS scan per batch, #126),
 /// optional 7-Zip (`ArchiveFormat::None` raw `.bak`/`.trn`/`.dump`, #115), bounded verification DB names (#114),
 /// and strict `source_id` scoping (#114).
@@ -2122,6 +2155,11 @@ pub async fn execute_automated_restore_test_with_timelines(
 
         if is_pg {
             let manifest = select_latest_postgres_manifest(&timeline.manifests, None)?;
+            ensure_restore_test_local_disk_space(
+                &work_dir,
+                &[manifest],
+                cfg.server.min_free_disk_gb,
+            )?;
             let (dump_path, globals_path) = stage_and_decrypt_postgres_dump_with_options(
                 backend,
                 &cfg.storage.subdir,
@@ -2211,6 +2249,21 @@ pub async fn execute_automated_restore_test_with_timelines(
             })
         } else {
             let plan = build_mssql_plan_from_manifests(&timeline.manifests, None)?;
+            let plan_manifests: Vec<&BackupManifest> = plan
+                .steps
+                .iter()
+                .filter_map(|step| {
+                    timeline
+                        .manifests
+                        .iter()
+                        .find(|m| m.archive_file_name == step.file_path)
+                })
+                .collect();
+            ensure_restore_test_local_disk_space(
+                &work_dir,
+                &plan_manifests,
+                cfg.server.min_free_disk_gb,
+            )?;
             let extracted = stage_and_decrypt_chain_with_options(
                 backend,
                 &cfg.storage.subdir,
@@ -2419,6 +2472,7 @@ mod tests {
         };
         cfg.storage.local_path = Some(nas_dir.clone());
         cfg.storage.smb_unc = None;
+        cfg.server.min_free_disk_gb = 0;
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas_dir).unwrap();
         let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
@@ -3137,6 +3191,7 @@ mod tests {
         };
         cfg.storage.local_path = Some(nas_dir.clone());
         cfg.storage.smb_unc = None;
+        cfg.server.min_free_disk_gb = 0;
 
         let backend = FailOnceUploadBackend {
             inner: LocalStorageBackend::new(&nas_dir).unwrap(),
@@ -3237,6 +3292,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rt.files_restored, 1);
+
+        // 4b) Local work-directory space check aborts BEFORE downloading when insufficient!
+        let mut tight_cfg = cfg.clone();
+        tight_cfg.server.min_free_disk_gb = 10_000_000; // 10 PB
+        let disk_err = execute_automated_restore_test_with_timelines(
+            &tight_cfg, &backend, None, &catalog, "db_two", None, None, None, None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            disk_err,
+            PipelineError::InsufficientStagingDisk { .. }
+        ));
 
         // 5) Failing `after_backup_sql` hook runs AFTER WORM upload & cataloging (never deletes .trn, #114)!
         let hook_err = execute_backup_pipeline_with_options(
