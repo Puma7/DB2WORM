@@ -87,7 +87,13 @@ jobs:
 
       - name: Build release binaries
         shell: pwsh
-        run: cargo build --release --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+        run: |
+          # Build each package separately to prevent Cargo feature unification from pulling
+          # daemon-only features (e.g. db2worm-db-mssql/client, tokio/rt-multi-thread) into
+          # the lightweight restore and watch binaries.
+          cargo build --release --locked -p db2worm-daemon
+          cargo build --release --locked -p db2worm-restore
+          cargo build --release --locked -p db2worm-watch
 
       - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }}
         shell: pwsh
@@ -216,7 +222,13 @@ jobs:
           shared-key: workspace-release
 
       - name: Build release binaries
-        run: cargo build --release --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+        run: |
+          # Build each package separately to prevent Cargo feature unification from pulling
+          # daemon-only features (e.g. db2worm-db-mssql/client, tokio/rt-multi-thread) into
+          # the lightweight restore and watch binaries.
+          cargo build --release --locked -p db2worm-daemon
+          cargo build --release --locked -p db2worm-restore
+          cargo build --release --locked -p db2worm-watch
 
       - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }} Linux binary
         run: |
