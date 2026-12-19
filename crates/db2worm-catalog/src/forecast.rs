@@ -86,6 +86,25 @@ fn pct_u16(part: u64, whole: u64) -> u16 {
     u16::try_from(pct.min(u128::from(u16::MAX))).unwrap_or(u16::MAX)
 }
 
+/// Default per-run DIFF archive size fallback when no DIFF history exists yet (`10%` of FULL).
+#[must_use]
+pub fn fallback_diff_archive_bytes(full_archive_bytes: u64) -> u64 {
+    full_archive_bytes / 10
+}
+
+/// Default per-run LOG archive size fallback when no LOG history exists yet
+/// (`5%` of FULL spread across daily LOG runs, with a `1 MiB` per-run floor).
+#[must_use]
+pub fn fallback_log_archive_bytes(full_archive_bytes: u64, logs_per_day: u16) -> u64 {
+    if logs_per_day == 0 {
+        0
+    } else {
+        (full_archive_bytes / 20)
+            .div_ceil(u64::from(logs_per_day))
+            .max(1024 * 1024)
+    }
+}
+
 /// Estimates how many bytes a schedule will lock undeletably on WORM storage over `worm_lock_days`
 /// before the first archive unlocks. Used before saving jobs, switching modes, on the dashboard,
 /// and in `doctor` so operators never accidentally fill a WORM share during initial onboarding.
@@ -144,7 +163,9 @@ pub fn estimate_worm_locked_space(input: &WormScheduleInput) -> WormLockedSpaceE
         // on every matching calendar day.
         active_days
     } else {
-        lock_days.saturating_mul(24).div_ceil(interval_h)
+        // Matches `job_action_matches_at`, which rounds multi-day FULL intervals up to whole days.
+        let interval_days = interval_h.div_ceil(24);
+        lock_days.div_ceil(interval_days)
     };
     let full_locked_bytes = full_count.saturating_mul(input.full_archive_bytes);
 
@@ -153,7 +174,7 @@ pub fn estimate_worm_locked_space(input: &WormScheduleInput) -> WormLockedSpaceE
         let per_diff = if input.diff_archive_bytes > 0 {
             input.diff_archive_bytes
         } else {
-            input.full_archive_bytes / 10
+            fallback_diff_archive_bytes(input.full_archive_bytes)
         };
         (count, count.saturating_mul(per_diff))
     } else {
@@ -165,9 +186,7 @@ pub fn estimate_worm_locked_space(input: &WormScheduleInput) -> WormLockedSpaceE
         let per_log = if input.log_archive_bytes > 0 {
             input.log_archive_bytes
         } else {
-            (input.full_archive_bytes / 20)
-                .div_ceil(u64::from(input.logs_per_day))
-                .max(1024 * 1024)
+            fallback_log_archive_bytes(input.full_archive_bytes, input.logs_per_day)
         };
         (count, count.saturating_mul(per_log))
     } else {

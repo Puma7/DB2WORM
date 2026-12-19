@@ -8,7 +8,7 @@ pub use forecast::{
     FORECAST_WINDOW_DAYS, StorageForecast, WORM_LOCK_WARN_FREE_QUOTA_PERCENT,
     WormLockedSpaceEstimate, WormScheduleInput, compute_storage_forecast,
     compute_storage_forecast_from_samples, count_diff_runs_per_day, count_log_runs_per_day,
-    estimate_worm_locked_space,
+    estimate_worm_locked_space, fallback_diff_archive_bytes, fallback_log_archive_bytes,
 };
 pub use retention::{
     DEFAULT_FRESH_FULL_MAX_HOURS, RetentionPlan, RetentionPolicy, catalog_identity_key,
@@ -493,6 +493,36 @@ mod tests {
             log_archive_bytes: 0,
         });
         assert_eq!(every_48h_mon_fri.full_count, 15);
+
+        // Non-multiple-of-24 multi-day interval (25h) rounds up to 2 whole days -> 15 FULLs in 30d
+        // (matches `job_action_matches_at` day rounding, kills `div_ceil(24)` -> `/ 24`).
+        let every_25h = estimate_worm_locked_space(&WormScheduleInput {
+            worm_lock_days: 30,
+            quota_bytes: 1000 * GIB,
+            used_bytes: 0,
+            full_archive_bytes: 20 * GIB,
+            full_interval_hours: 25,
+            active_weekdays_per_week: 7,
+            days_of_month_count: 0,
+            diff_enabled: false,
+            diffs_per_day: 0,
+            diff_archive_bytes: 0,
+            log_enabled: false,
+            logs_per_day: 0,
+            log_archive_bytes: 0,
+        });
+        assert_eq!(every_25h.full_count, 15);
+        assert_eq!(every_25h.full_locked_bytes, 300 * GIB);
+        assert!(!every_25h.exceeds_warn_threshold);
+
+        // Direct fallback helper tests (kills every mutant in fallback_diff/log_archive_bytes).
+        assert_eq!(fallback_diff_archive_bytes(100 * GIB), 10 * GIB);
+        assert_eq!(fallback_log_archive_bytes(100 * GIB, 0), 0);
+        assert_eq!(
+            fallback_log_archive_bytes(100 * GIB, 144),
+            (100 * GIB / 20).div_ceil(144)
+        );
+        assert_eq!(fallback_log_archive_bytes(1024, 144), 1024 * 1024);
 
         let dom_restricted = estimate_worm_locked_space(&WormScheduleInput {
             worm_lock_days: 30,

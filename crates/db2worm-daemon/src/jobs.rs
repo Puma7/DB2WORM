@@ -5,6 +5,7 @@ use chrono::{DateTime, Datelike, Timelike, Utc};
 use db2worm_catalog::{
     CatalogStore, WORM_LOCK_WARN_FREE_QUOTA_PERCENT, WormLockedSpaceEstimate, WormScheduleInput,
     count_diff_runs_per_day, count_log_runs_per_day, estimate_worm_locked_space,
+    fallback_diff_archive_bytes, fallback_log_archive_bytes,
 };
 use db2worm_core::{BackupKind, DatabaseEngine, GIB, Locale, db_name_key, sanitize_identifier};
 use serde::{Deserialize, Serialize};
@@ -1383,6 +1384,69 @@ fn projected_archive_bytes_for_manifest(
     }
 }
 
+type TimelineKey = (String, String, String);
+
+struct CatalogSizeSummary {
+    full_archive: u64,
+    diff_archive: u64,
+    log_archive: u64,
+    full_raw: u64,
+    covered_full_dbs: usize,
+}
+
+fn aggregate_per_db_catalog_sizes(
+    latest_full: &HashMap<TimelineKey, (u64, u64)>,
+    latest_diff: &HashMap<TimelineKey, u64>,
+    log_sums: &HashMap<TimelineKey, (u64, u64)>,
+    logs_per_day: u16,
+) -> CatalogSizeSummary {
+    let covered_full_dbs = latest_full.len();
+    let full_archive = latest_full
+        .values()
+        .fold(0u64, |acc, &(arch, _)| acc.saturating_add(arch));
+    let full_raw = latest_full
+        .values()
+        .fold(0u64, |acc, &(_, raw)| acc.saturating_add(raw));
+
+    // Fill missing per-database DIFF/LOG history from each uncovered database's FULL archive
+    // before aggregating so partial DIFF/LOG history never drops newly added databases.
+    let diff_archive = if latest_diff.is_empty() {
+        0
+    } else {
+        let mut total = latest_diff
+            .values()
+            .fold(0u64, |acc, &arch| acc.saturating_add(arch));
+        for (key, &(full_arch, _)) in latest_full {
+            if !latest_diff.contains_key(key) {
+                total = total.saturating_add(fallback_diff_archive_bytes(full_arch));
+            }
+        }
+        total
+    };
+
+    let log_archive = if log_sums.is_empty() {
+        0
+    } else {
+        let mut total = log_sums.values().fold(0u64, |acc, &(sum, cnt)| {
+            acc.saturating_add(sum / cnt.max(1))
+        });
+        for (key, &(full_arch, _)) in latest_full {
+            if !log_sums.contains_key(key) {
+                total = total.saturating_add(fallback_log_archive_bytes(full_arch, logs_per_day));
+            }
+        }
+        total
+    };
+
+    CatalogSizeSummary {
+        full_archive,
+        diff_archive,
+        log_archive,
+        full_raw,
+        covered_full_dbs,
+    }
+}
+
 fn catalog_archive_sizes_for_connection(
     rows: &[db2worm_catalog::CatalogBackupRow],
     conn: &DbmsConnectionConfig,
@@ -1390,10 +1454,11 @@ fn catalog_archive_sizes_for_connection(
     target_format: ArchiveFormat,
     target_level: u8,
     target_ratio_pct: u8,
-) -> (u64, u64, u64, u64, usize) {
-    let mut latest_full: HashMap<(String, String, String), (u64, u64)> = HashMap::new();
-    let mut latest_diff: HashMap<(String, String, String), u64> = HashMap::new();
-    let mut log_sums: HashMap<(String, String, String), (u64, u64)> = HashMap::new();
+    logs_per_day: u16,
+) -> CatalogSizeSummary {
+    let mut latest_full: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
+    let mut latest_diff: HashMap<TimelineKey, u64> = HashMap::new();
+    let mut log_sums: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
     for row in rows {
         let m = &row.manifest;
         if m.engine != conn.engine {
@@ -1445,32 +1510,14 @@ fn catalog_archive_sizes_for_connection(
             }
         }
     }
-    let covered_full_dbs = latest_full.len();
-    let full_archive = latest_full
-        .values()
-        .fold(0u64, |acc, &(arch, _)| acc.saturating_add(arch));
-    let full_raw = latest_full
-        .values()
-        .fold(0u64, |acc, &(_, raw)| acc.saturating_add(raw));
-    let diff_archive = latest_diff
-        .values()
-        .fold(0u64, |acc, &arch| acc.saturating_add(arch));
-    let log_archive = log_sums.values().fold(0u64, |acc, &(sum, cnt)| {
-        acc.saturating_add(sum / cnt.max(1))
-    });
-    (
-        full_archive,
-        diff_archive,
-        log_archive,
-        full_raw,
-        covered_full_dbs,
-    )
+    aggregate_per_db_catalog_sizes(&latest_full, &latest_diff, &log_sums, logs_per_day)
 }
 
 fn catalog_archive_sizes_for_legacy_targets(
     rows: &[db2worm_catalog::CatalogBackupRow],
     targets: &[&DatabaseTargetConfig],
-) -> (u64, u64, u64, u64) {
+    logs_per_day: u16,
+) -> CatalogSizeSummary {
     let allowed_sources: HashSet<(String, String)> = targets
         .iter()
         .map(|db| {
@@ -1486,9 +1533,9 @@ fn catalog_archive_sizes_for_legacy_targets(
             )
         })
         .collect();
-    let mut latest_full: HashMap<(String, String, String), (u64, u64)> = HashMap::new();
-    let mut latest_diff: HashMap<(String, String, String), u64> = HashMap::new();
-    let mut log_sums: HashMap<(String, String, String), (u64, u64)> = HashMap::new();
+    let mut latest_full: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
+    let mut latest_diff: HashMap<TimelineKey, u64> = HashMap::new();
+    let mut log_sums: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
     for row in rows {
         let m = &row.manifest;
         let Some(src_raw) = m
@@ -1524,19 +1571,7 @@ fn catalog_archive_sizes_for_legacy_targets(
             }
         }
     }
-    let full_archive = latest_full
-        .values()
-        .fold(0u64, |acc, &(arch, _)| acc.saturating_add(arch));
-    let full_raw = latest_full
-        .values()
-        .fold(0u64, |acc, &(_, raw)| acc.saturating_add(raw));
-    let diff_archive = latest_diff
-        .values()
-        .fold(0u64, |acc, &arch| acc.saturating_add(arch));
-    let log_archive = log_sums.values().fold(0u64, |acc, &(sum, cnt)| {
-        acc.saturating_add(sum / cnt.max(1))
-    });
-    (full_archive, diff_archive, log_archive, full_raw)
+    aggregate_per_db_catalog_sizes(&latest_full, &latest_diff, &log_sums, logs_per_day)
 }
 
 fn estimate_job_worm_locked_space_with_rows(
@@ -1554,6 +1589,27 @@ fn estimate_job_worm_locked_space_with_rows(
         .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id));
     let engine = conn.map(|c| c.engine).unwrap_or(DatabaseEngine::MsSql);
     let is_mssql = engine == DatabaseEngine::MsSql;
+
+    let prod = mode == OperatingMode::Production;
+    let diff_enabled = prod && is_mssql && job.schedule.diff_enabled;
+    let diffs_per_day = if diff_enabled {
+        count_diff_runs_per_day(
+            job.schedule.diff_start_hour_utc,
+            job.schedule.diff_end_hour_utc,
+            job.schedule.diff_interval_hours,
+        )
+    } else {
+        0
+    };
+    let log_enabled = prod && is_mssql && job.schedule.log_enabled;
+    let logs_per_day = if log_enabled {
+        count_log_runs_per_day(
+            job.schedule.log_interval_minutes,
+            job.schedule.log_offset_minute,
+        )
+    } else {
+        0
+    };
 
     let ratio_pct =
         benchmark_compression_ratio_pct(job.compression.format, job.compression.level, benchmarks)
@@ -1575,7 +1631,7 @@ fn estimate_job_worm_locked_space_with_rows(
         None
     };
 
-    let (cat_full, cat_diff, cat_log, cat_raw, covered_full_dbs) = conn
+    let cat = conn
         .map(|c| {
             catalog_archive_sizes_for_connection(
                 recent_rows,
@@ -1584,13 +1640,20 @@ fn estimate_job_worm_locked_space_with_rows(
                 job.compression.format,
                 job.compression.level,
                 ratio_pct,
+                logs_per_day,
             )
         })
-        .unwrap_or((0, 0, 0, 0, 0));
+        .unwrap_or(CatalogSizeSummary {
+            full_archive: 0,
+            diff_archive: 0,
+            log_archive: 0,
+            full_raw: 0,
+            covered_full_dbs: 0,
+        });
 
     let all_selected_covered = allowed_keys
         .as_ref()
-        .is_none_or(|keys| covered_full_dbs >= keys.len());
+        .is_none_or(|keys| cat.covered_full_dbs >= keys.len());
     let user_full_bytes = job.estimated_db_size_gb.filter(|&gb| gb > 0).map(|est_gb| {
         let b = est_gb
             .saturating_mul(GIB)
@@ -1610,46 +1673,46 @@ fn estimate_job_worm_locked_space_with_rows(
             (b.max(1), bench.projected_db_gb)
         });
 
-    let (full_archive_bytes, diff_archive_bytes, log_archive_bytes, basis, basis_source_gb) =
-        if cat_full > 0 && all_selected_covered {
-            let raw_gb = cat_raw.div_ceil(GIB).max(1);
+    let (full_archive_bytes, base_diff_bytes, base_log_bytes, basis, basis_source_gb) =
+        if cat.full_archive > 0 && all_selected_covered {
+            let raw_gb = cat.full_raw.div_ceil(GIB).max(1);
             (
-                cat_full,
-                cat_diff,
-                cat_log,
+                cat.full_archive,
+                cat.diff_archive,
+                cat.log_archive,
                 WormEstimateBasis::CatalogHistory,
                 raw_gb,
             )
-        } else if cat_full > 0 {
+        } else if cat.full_archive > 0 {
             // Partial catalog history (e.g. a large new DB was added alongside a small backed-up DB):
             // never drop the operator's total size estimate or benchmark fallback below what it projects!
             if let Some((u_bytes, est_gb)) = user_full_bytes
-                && u_bytes > cat_full
+                && u_bytes > cat.full_archive
             {
                 (
                     u_bytes,
-                    cat_diff,
-                    cat_log,
+                    cat.diff_archive,
+                    cat.log_archive,
                     WormEstimateBasis::UserEstimatedDbSize,
                     est_gb,
                 )
             } else if user_full_bytes.is_none()
                 && let Some((b_bytes, b_gb)) = bench_full_bytes
-                && b_bytes > cat_full
+                && b_bytes > cat.full_archive
             {
                 (
                     b_bytes,
-                    cat_diff,
-                    cat_log,
+                    cat.diff_archive,
+                    cat.log_archive,
                     WormEstimateBasis::BenchmarkProjection,
                     b_gb,
                 )
             } else {
-                let raw_gb = cat_raw.div_ceil(GIB).max(1);
+                let raw_gb = cat.full_raw.div_ceil(GIB).max(1);
                 (
-                    cat_full,
-                    cat_diff,
-                    cat_log,
+                    cat.full_archive,
+                    cat.diff_archive,
+                    cat.log_archive,
                     WormEstimateBasis::CatalogHistory,
                     raw_gb,
                 )
@@ -1668,25 +1731,19 @@ fn estimate_job_worm_locked_space_with_rows(
             (0, 0, 0, WormEstimateBasis::NoneAvailable, 0)
         };
 
-    let prod = mode == OperatingMode::Production;
-    let diff_enabled = prod && is_mssql && job.schedule.diff_enabled;
-    let diffs_per_day = if diff_enabled {
-        count_diff_runs_per_day(
-            job.schedule.diff_start_hour_utc,
-            job.schedule.diff_end_hour_utc,
-            job.schedule.diff_interval_hours,
-        )
+    // When total FULL bytes exceed catalog-covered FULL bytes (e.g. a newly selected DB with no
+    // FULL yet), also add FULL-based DIFF/LOG fallbacks for the uncovered portion whenever partial
+    // catalog DIFF/LOG history is present.
+    let uncovered_full = full_archive_bytes.saturating_sub(cat.full_archive);
+    let diff_archive_bytes = if base_diff_bytes > 0 && uncovered_full > 0 {
+        base_diff_bytes.saturating_add(fallback_diff_archive_bytes(uncovered_full))
     } else {
-        0
+        base_diff_bytes
     };
-    let log_enabled = prod && is_mssql && job.schedule.log_enabled;
-    let logs_per_day = if log_enabled {
-        count_log_runs_per_day(
-            job.schedule.log_interval_minutes,
-            job.schedule.log_offset_minute,
-        )
+    let log_archive_bytes = if base_log_bytes > 0 && uncovered_full > 0 {
+        base_log_bytes.saturating_add(fallback_log_archive_bytes(uncovered_full, logs_per_day))
     } else {
-        0
+        base_log_bytes
     };
     let unique_weekdays: HashSet<u32> = job
         .schedule
@@ -1830,12 +1887,6 @@ pub fn estimate_daemon_worm_locked_space(
             if engine_targets.is_empty() {
                 continue;
             }
-            let (cat_full, cat_diff, cat_log, cat_raw) =
-                catalog_archive_sizes_for_legacy_targets(&recent_rows, engine_targets);
-            if cat_full == 0 {
-                continue;
-            }
-            any_legacy_catalog = true;
             let diff_enabled = prod && is_mssql_group && cfg.schedule.diff_interval_hours > 0;
             let diffs_per_day = if diff_enabled {
                 count_diff_runs_per_day(
@@ -1855,25 +1906,34 @@ pub fn estimate_daemon_worm_locked_space(
             } else {
                 0
             };
+            let legacy_cat = catalog_archive_sizes_for_legacy_targets(
+                &recent_rows,
+                engine_targets,
+                logs_per_day,
+            );
+            if legacy_cat.full_archive == 0 {
+                continue;
+            }
+            any_legacy_catalog = true;
             let estimate = estimate_worm_locked_space(&WormScheduleInput {
                 worm_lock_days: cfg.storage.worm_lock_days,
                 quota_bytes,
                 used_bytes,
-                full_archive_bytes: cat_full,
+                full_archive_bytes: legacy_cat.full_archive,
                 full_interval_hours: 24,
                 active_weekdays_per_week: 7,
                 days_of_month_count: 0,
                 diff_enabled,
                 diffs_per_day,
-                diff_archive_bytes: cat_diff,
+                diff_archive_bytes: legacy_cat.diff_archive,
                 log_enabled,
                 logs_per_day,
-                log_archive_bytes: cat_log,
+                log_archive_bytes: legacy_cat.log_archive,
             });
             merge_proj(ConfigWormLockProjection {
                 estimate,
                 basis: WormEstimateBasis::CatalogHistory,
-                basis_source_gb: cat_raw.div_ceil(GIB).max(1),
+                basis_source_gb: legacy_cat.full_raw.div_ceil(GIB).max(1),
                 compression_ratio_pct: legacy_ratio,
             });
         }
@@ -3581,6 +3641,119 @@ mod tests {
         assert!(
             format_worm_locked_space_summary(&proj_legacy_bench, Locale::De)
                 .contains("Benchmark-Prognose")
+        );
+
+        // Multi-DB job with partial DIFF/LOG history: SmallDB has FULL (1 GiB) + DIFF (100 MiB) +
+        // LOG (1 MiB), while BigDB has FULL (100 GiB) ONLY. Uncovered BigDB must receive its
+        // FULL-based DIFF/LOG fallback instead of being dropped when summing.
+        let mib = 1024 * 1024;
+        let partial_cat_dir = tempfile::tempdir().unwrap();
+        let partial_cat = CatalogStore::open(&partial_cat_dir.path().join("p.db")).unwrap();
+        let mk_ms = |db: &str, kind: BackupKind, arch: u64, raw: u64| {
+            let id = db2worm_core::BackupId::new();
+            let base = db2worm_core::BackupManifest::build_base_name(db, kind, now, id);
+            db2worm_core::BackupManifest {
+                schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+                backup_id: id,
+                engine: DatabaseEngine::MsSql,
+                database_name: db.to_string(),
+                backup_kind: kind,
+                is_copy_only: false,
+                created_at_utc: now,
+                created_at_epoch: now.timestamp(),
+                archive_file_name: format!("{base}.7z"),
+                archive_size_bytes: arch,
+                archive_sha256: "e".repeat(64),
+                original_file_name: format!("{db}.bak"),
+                original_size_bytes: raw,
+                encrypted: true,
+                header_encrypted: true,
+                compression_level: 3,
+                server_free_bytes: 500 * GIB,
+                worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+                mssql_lsn: None,
+                tool_version: "1.0.0-rc.14".to_string(),
+                source_id: Some(format!("mssql:127.0.0.1:1433:-:{db}")),
+                pg_globals_status: None,
+            }
+        };
+        partial_cat
+            .record_backup(
+                &cfg.storage.target_id,
+                "DB2WORM/SmallDB/f.7z",
+                &mk_ms("SmallDB", BackupKind::Full, GIB, 2 * GIB),
+            )
+            .unwrap();
+        partial_cat
+            .record_backup(
+                &cfg.storage.target_id,
+                "DB2WORM/SmallDB/d.7z",
+                &mk_ms("SmallDB", BackupKind::Diff, 100 * mib, 200 * mib),
+            )
+            .unwrap();
+        partial_cat
+            .record_backup(
+                &cfg.storage.target_id,
+                "DB2WORM/SmallDB/l.7z",
+                &mk_ms("SmallDB", BackupKind::Log, mib, 2 * mib),
+            )
+            .unwrap();
+        partial_cat
+            .record_backup(
+                &cfg.storage.target_id,
+                "DB2WORM/BigDB/f.7z",
+                &mk_ms("BigDB", BackupKind::Full, 100 * GIB, 200 * GIB),
+            )
+            .unwrap();
+
+        let mut partial_cfg = cfg.clone();
+        partial_cfg.storage.quota_gb = 10_000;
+        partial_cfg.storage.worm_lock_days = 30;
+        partial_cfg.jobs[0].selection_mode = DatabaseSelectionMode::Selected;
+        partial_cfg.jobs[0].selected_databases = vec!["SmallDB".to_string(), "BigDB".to_string()];
+        partial_cfg.jobs[0].estimated_db_size_gb = None;
+        let proj_partial = estimate_job_worm_locked_space(
+            &partial_cfg,
+            &partial_cfg.jobs[0],
+            OperatingMode::Production,
+            Some(&partial_cat),
+            0,
+            &[],
+        );
+        // Expected per-DIFF = 100 MiB (SmallDB) + 10 GiB (BigDB fallback); 30d * 5/day = 150 runs
+        let expected_per_diff = 100 * mib + fallback_diff_archive_bytes(100 * GIB);
+        assert_eq!(
+            proj_partial.estimate.diff_locked_bytes,
+            150 * expected_per_diff
+        );
+        // Expected per-LOG = 1 MiB (SmallDB) + fallback(100 GiB, 144); 30d * 144/day = 4320 runs
+        let expected_per_log = mib + fallback_log_archive_bytes(100 * GIB, 144);
+        assert_eq!(
+            proj_partial.estimate.log_locked_bytes,
+            4320 * expected_per_log
+        );
+
+        // Also test newly added 3rd DB with NO FULL/DIFF/LOG history yet + user estimated total size:
+        partial_cfg.jobs[0].selected_databases =
+            vec!["SmallDB".to_string(), "BrandNewDB".to_string()];
+        partial_cfg.jobs[0].estimated_db_size_gb = Some(200); // 100 GiB compressed -> 99 GiB uncovered
+        let proj_uncovered = estimate_job_worm_locked_space(
+            &partial_cfg,
+            &partial_cfg.jobs[0],
+            OperatingMode::Production,
+            Some(&partial_cat),
+            0,
+            &[],
+        );
+        let expected_uncov_diff = 100 * mib + fallback_diff_archive_bytes(99 * GIB);
+        let expected_uncov_log = mib + fallback_log_archive_bytes(99 * GIB, 144);
+        assert_eq!(
+            proj_uncovered.estimate.diff_locked_bytes,
+            150 * expected_uncov_diff
+        );
+        assert_eq!(
+            proj_uncovered.estimate.log_locked_bytes,
+            4320 * expected_uncov_log
         );
 
         // Default compression ratio helper covers all archive formats & levels
