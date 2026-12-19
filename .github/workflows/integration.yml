@@ -252,7 +252,9 @@ jobs:
             -v "${PWD}/docker/samba-smb3.conf:/etc/samba/smb.conf:ro" \
             dockurr/samba:4.22.6
 
-          # 2) Boot pinned SQL Server container (2019 CU28 or 2022 CU16)
+          # 2) Boot pinned SQL Server container (2019 CU28 or 2022 CU16) with a dedicated 32 MiB tmpfs
+          #    mount (/var/opt/mssql/tinyvol) so Scenario C2 exercises the real SQL Server target-volume
+          #    `sys.dm_os_volume_stats` space guard independently of the host runner's local disk guard.
           docker run -d --name db2worm-ci-mssql \
             -e ACCEPT_EULA=Y \
             -e MSSQL_PID=Developer \
@@ -261,7 +263,10 @@ jobs:
             -v "${WORKDIR}/data/staging:/var/opt/mssql/staging" \
             -v "${WORKDIR}/restore-pitr:/var/opt/mssql/restore-pitr" \
             -v "${WORKDIR}/restore-latest:/var/opt/mssql/restore-latest" \
+            --mount type=tmpfs,destination=/var/opt/mssql/tinyvol,tmpfs-size=33554432 \
             "${MSSQL_IMAGE}"
+          docker exec -u 0 db2worm-ci-mssql chown 10001:0 /var/opt/mssql/tinyvol
+          docker exec -u 0 db2worm-ci-mssql chmod 0770 /var/opt/mssql/tinyvol
 
           trap 'docker rm -f db2worm-ci-mssql db2worm-ci-samba || true; sudo rm -rf "${WORKDIR}" || true' EXIT
 
@@ -341,7 +346,7 @@ jobs:
           [storage]
           target_id = "ci-smb3"
           vendor_profile = "generic_smb"
-          smb_unc = "\\\\127.0.0.1\\sqlbackup"
+          smb_unc = '\\\\127.0.0.1\\sqlbackup'
           smb_username = "sqlbackup"
           subdir = "DB2WORM_TestTrial"
           quota_gb = 100
@@ -444,7 +449,7 @@ jobs:
           [storage]
           target_id = "ci-smb3"
           vendor_profile = "generic_smb"
-          smb_unc = "\\\\127.0.0.1\\sqlbackup"
+          smb_unc = '\\\\127.0.0.1\\sqlbackup'
           smb_username = "sqlbackup"
           subdir = "DB2WORM"
           quota_gb = 100
@@ -589,14 +594,46 @@ jobs:
           test "${SENTINEL}" = "99"
           run_sqlcmd -b -Q "DROP DATABASE [IntegrationDB_RestoreTest];"
 
-          # C2) Pre-restore SQL Server volume space barrier (min_free_disk_gb = 999999 must abort BEFORE RESTORE!)
-          sed 's/min_free_disk_gb = 1/min_free_disk_gb = 999999/' "${WORKDIR}/prod-smb.toml" > "${WORKDIR}/prod-lowspace.toml"
-          if run_db2wormd run-once --config "${WORKDIR}/prod-lowspace.toml" --job job-mssql-ci --action restore-test; then
-            echo "ERROR: LiveDbRestoreVerifier unexpectedly ignored impossible 999999 GiB reserve!" >&2
-            exit 1
-          fi
+          # C2a) Local pre-download staging disk guard (min_free_disk_gb = 999999 fails BEFORE downloading!)
+          sed 's/min_free_disk_gb = 1/min_free_disk_gb = 999999/' "${WORKDIR}/prod-smb.toml" > "${WORKDIR}/prod-lowlocal.toml"
+          set +e
+          C2A_OUT="$(run_db2wormd run-once --config "${WORKDIR}/prod-lowlocal.toml" --job job-mssql-ci --action restore-test 2>&1)"
+          C2A_RC=$?
+          set -e
+          test "${C2A_RC}" -ne 0
+          grep -Fq "Staging disk guard blocked" <<< "${C2A_OUT}" || { echo "Expected local Staging disk guard error, got: ${C2A_OUT}" >&2; exit 1; }
+
+          # C2b) SQL Server target-volume space guard (RESTORE FILELISTONLY + sys.dm_os_volume_stats):
+          # Local staging has plenty of space (min_free_disk_gb = 1 passes local check), while SQL Server's
+          # 32 MiB tmpfs target volume (/var/opt/mssql/tinyvol, ~16 MiB free) must abort BEFORE RESTORE!
+          run_sqlcmd -b -Q "
+            CREATE DATABASE [TinyVolMarker]
+              ON (NAME = N'TinyVolMarker', FILENAME = N'/var/opt/mssql/tinyvol/TinyVolMarker.mdf', SIZE = 8MB)
+              LOG ON (NAME = N'TinyVolMarker_log', FILENAME = N'/var/opt/mssql/tinyvol/TinyVolMarker_log.ldf', SIZE = 8MB);
+          "
+          cp "${WORKDIR}/prod-smb.toml" "${WORKDIR}/prod-tinyvol.toml"
+          cat >> "${WORKDIR}/prod-tinyvol.toml" <<'EOF'
+
+          [[restore_tasks]]
+          id = "tinyvol-space-guard"
+          name = "Tiny Volume Guard Test"
+          enabled = true
+          source_job_id = "job-mssql-ci"
+          source_database = "IntegrationDB"
+          source_worm_subdir = "DB2WORM"
+          target_connection_id = "mssql-ci"
+          restore_mode = "recovery"
+          relocate_data_dir = "/var/opt/mssql/tinyvol"
+          EOF
+          set +e
+          C2B_OUT="$(run_db2wormd run-once --config "${WORKDIR}/prod-tinyvol.toml" --job job-mssql-ci --action restore-test 2>&1)"
+          C2B_RC=$?
+          set -e
+          test "${C2B_RC}" -ne 0
+          grep -Fq "Insufficient free space on SQL Server target volume" <<< "${C2B_OUT}" || { echo "Expected SQL Server target-volume space error, got: ${C2B_OUT}" >&2; exit 1; }
           CREATED_ON_LOWSPACE="$(run_sqlcmd -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name = N'IntegrationDB_RestoreTest';" | tr -d '[:space:]')"
           test "${CREATED_ON_LOWSPACE}" = "0"
+          run_sqlcmd -b -Q "DROP DATABASE [TinyVolMarker];"
 
           # C3) Real daemon LiveDbRestoreVerifier pass over encrypted SMB3 (FILELISTONLY + volume stats + RESTORE + CHECKDB + DROP!)
           run_db2wormd run-once --config "${WORKDIR}/prod-smb.toml" --job job-mssql-ci --action restore-test
@@ -744,15 +781,18 @@ jobs:
           Write-Host "MSI Windows Service 'DB2WORM' started cleanly and returned HTTP 200 on /health"
 
           # 3) Configure SQL Server 2019 production job on C:\ProgramData\DB2WORM\db2worm.toml and verify service restart
+          # Use D:\db2worm-staging (separate data volume with >20 GiB free on GitHub Windows runners) for native SQL staging.
           Stop-Service -Name "DB2WORM" -Force
-          New-Item -ItemType Directory -Force -Path "C:\ProgramData\DB2WORM\data\staging", "C:\ProgramData\DB2WORM\data\restore_tests", "C:\ProgramData\DB2WORM\nas", "C:\ProgramData\DB2WORM\watch-state" | Out-Null
+          New-Item -ItemType Directory -Force -Path "D:\db2worm-staging", "C:\ProgramData\DB2WORM\data\staging", "C:\ProgramData\DB2WORM\data\restore_tests", "C:\ProgramData\DB2WORM\nas", "C:\ProgramData\DB2WORM\watch-state" | Out-Null
 
-          # Grant SQL Server service account least-privilege ACLs: Modify on data\staging, Read-Only on data\restore_tests
+          # Grant SQL Server service account least-privilege ACLs: Modify on staging, Read-Only on data\restore_tests
           # (zero access to db2worm.toml, vault.enc, or catalog.db).
           $sqlSvc = Get-CimInstance Win32_Service -Filter "Name='MSSQLSERVER'"
           if (-not $sqlSvc) { throw "MSSQLSERVER Windows Service not found" }
           $sqlAcct = $sqlSvc.StartName
           Write-Host "Granting staging (Modify) & restore_tests (Read) ACLs to SQL Server account: $sqlAcct"
+          icacls "D:\db2worm-staging" /grant "${sqlAcct}:(OI)(CI)M" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls grant on D:\db2worm-staging failed" }
           icacls "C:\ProgramData\DB2WORM\data\staging" /grant "${sqlAcct}:(OI)(CI)M" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "icacls grant on staging failed" }
           icacls "C:\ProgramData\DB2WORM\data\restore_tests" /grant "${sqlAcct}:(OI)(CI)RX" | Out-Null
@@ -802,6 +842,9 @@ jobs:
           [jobs.schedule]
           restore_test_enabled = true
           allow_restore_test_on_source_server = true
+
+          [jobs.options]
+          temp_staging_dir = "D:\\db2worm-staging"
 
           [schedule]
           full_hour_utc = 1
