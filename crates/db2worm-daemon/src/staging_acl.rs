@@ -6,7 +6,7 @@
 //! strictly to `<staging_root>` (e.g., `<data_dir>/staging` or an explicit `temp_staging_dir`).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Outcome of inspecting or provisioning staging directory permissions for a local DB service.
@@ -144,6 +144,14 @@ pub fn parse_icacls_has_modify_for_account(icacls_stdout: &str, account: &str) -
     saw_allow && !saw_deny
 }
 
+fn effective_acl_perm(entry_rest: &str) -> &str {
+    if let Some((_, eff)) = entry_rest.split_once("#effective:") {
+        eff.trim()
+    } else {
+        entry_rest.split_whitespace().next().unwrap_or("").trim()
+    }
+}
+
 /// Parses Linux `getfacl` output and returns `true` when `user` has effective `rwx` access AND
 /// default `rwx` inheritance on a staging directory (or owns it with `user::rwx`).
 #[must_use]
@@ -169,38 +177,71 @@ pub fn parse_linux_getfacl_has_rwx_for_user(getfacl_stdout: &str, user: &str) ->
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
-        let effective_perm = |entry_rest: &str| -> String {
-            if let Some((_, eff)) = entry_rest.split_once("#effective:") {
-                eff.trim().to_string()
-            } else {
-                entry_rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
-            }
-        };
         if let Some(rest) = line.strip_prefix("user::") {
-            if effective_perm(rest) == "rwx" {
+            if effective_acl_perm(rest) == "rwx" {
                 owner_rwx = true;
             }
         } else if let Some(rest) = line.strip_prefix(&user_prefix) {
-            if effective_perm(rest) == "rwx" {
+            if effective_acl_perm(rest) == "rwx" {
                 access_rwx = true;
             }
         } else if let Some(rest) = line.strip_prefix(&default_prefix) {
-            if effective_perm(rest) == "rwx" {
+            if effective_acl_perm(rest) == "rwx" {
                 default_rwx = true;
             }
         } else if let Some(rest) = line.strip_prefix("other::")
-            && effective_perm(rest) == "rwx"
+            && effective_acl_perm(rest) == "rwx"
         {
             other_rwx = true;
         }
     }
 
     (owner_is_user && owner_rwx) || (access_rwx && default_rwx) || other_rwx
+}
+
+/// Parses Linux `getfacl` output and returns `true` when newly created files (e.g. `.bak`/`.trn`
+/// owned by `mssql:mssql`) will inherit read access for `daemon_user` via a default ACL entry.
+#[must_use]
+pub fn parse_linux_getfacl_has_default_read_for_user(
+    getfacl_stdout: &str,
+    daemon_user: &str,
+) -> bool {
+    let target = daemon_user.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let default_user_prefix = format!("default:user:{target}:");
+    for raw_line in getfacl_stdout.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(&default_user_prefix) {
+            if effective_acl_perm(rest).starts_with('r') {
+                return true;
+            }
+        } else if let Some(rest) = line.strip_prefix("default:other::")
+            && effective_acl_perm(rest).starts_with('r')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds the Linux `setfacl` entry list granting `rwx` + mask to SQL Server AND preserving
+/// read/cleanup access for a separate non-root daemon user (e.g. `db2worm`).
+#[must_use]
+pub fn linux_staging_acl_spec(account: &str, daemon_user: Option<&str>) -> String {
+    let acct = account.trim();
+    if let Some(du) = daemon_user
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != acct && *d != "root")
+    {
+        format!("u:{du}:rwx,u:{acct}:rwx,m::rwx")
+    } else {
+        format!("u:{acct}:rwx,m::rwx")
+    }
 }
 
 /// Parses Linux `getfacl` output on a parent directory (e.g. `/var/lib/db2worm`) and checks
@@ -226,24 +267,16 @@ pub fn parse_linux_getfacl_has_traverse_for_user(getfacl_stdout: &str, user: &st
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
-        let has_x = |entry_rest: &str| -> bool {
-            let perm = if let Some((_, eff)) = entry_rest.split_once("#effective:") {
-                eff.trim()
-            } else {
-                entry_rest.split_whitespace().next().unwrap_or("").trim()
-            };
-            perm.ends_with('x')
-        };
         if let Some(rest) = line.strip_prefix("user::") {
-            if has_x(rest) {
+            if effective_acl_perm(rest).ends_with('x') {
                 owner_x = true;
             }
         } else if let Some(rest) = line.strip_prefix(&user_prefix) {
-            if has_x(rest) {
+            if effective_acl_perm(rest).ends_with('x') {
                 user_x = true;
             }
         } else if let Some(rest) = line.strip_prefix("other::")
-            && has_x(rest)
+            && effective_acl_perm(rest).ends_with('x')
         {
             other_x = true;
         }
@@ -252,30 +285,105 @@ pub fn parse_linux_getfacl_has_traverse_for_user(getfacl_stdout: &str, user: &st
     (owner_is_user && owner_x) || user_x || other_x
 }
 
+#[cfg(windows)]
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Resolves `path` to an absolute canonical filesystem path using its deepest existing ancestor
+/// when the leaf does not exist yet. Fails closed (`None`) on empty paths, dangling symlinks,
+/// unresolvable roots, or `..` traversal in a non-existent tail.
+fn resolve_canonical_path(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Some(strip_windows_verbatim(canon));
+    }
+
+    let comps: Vec<Component<'_>> = abs.components().collect();
+    for i in (1..=comps.len()).rev() {
+        let prefix: PathBuf = comps[..i].iter().collect();
+        if std::fs::symlink_metadata(&prefix).is_ok() {
+            let tail = &comps[i..];
+            if tail
+                .iter()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            {
+                return None;
+            }
+            let mut resolved = strip_windows_verbatim(std::fs::canonicalize(&prefix).ok()?);
+            for comp in tail {
+                if let Component::Normal(seg) = comp {
+                    resolved.push(seg);
+                }
+            }
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn normalized_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let raw = c.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                raw.to_ascii_lowercase()
+            } else {
+                raw.into_owned()
+            }
+        })
+        .collect()
+}
+
+fn path_eq_or_ancestor(candidate_ancestor: &Path, descendant: &Path) -> bool {
+    let anc = normalized_components(candidate_ancestor);
+    let desc = normalized_components(descendant);
+    !anc.is_empty() && desc.len() >= anc.len() && desc[..anc.len()] == anc[..]
+}
+
+fn is_strict_descendant_of(child: &Path, parent: &Path) -> bool {
+    let (Some(c), Some(p)) = (
+        resolve_canonical_path(child),
+        resolve_canonical_path(parent),
+    ) else {
+        return false;
+    };
+    let c_parts = normalized_components(&c);
+    let p_parts = normalized_components(&p);
+    !p_parts.is_empty() && c_parts.len() > p_parts.len() && c_parts[..p_parts.len()] == p_parts[..]
+}
+
 /// Enforces that `staging_root` is NEVER `data_dir` itself or an ancestor of `data_dir`
-/// so granting SQL Server write permissions on staging can never expose `secrets.enc.json` / `vault.key`.
+/// after resolving symlinks/junctions and `..` segments, so granting SQL Server write
+/// permissions on staging can never expose `secrets.enc.json` / `vault.key`.
 #[must_use]
 pub fn is_safe_staging_grant_target(staging_root: &Path, data_dir: &Path) -> bool {
-    let norm = |p: &Path| -> String {
-        p.to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
+    let (Some(s), Some(d)) = (
+        resolve_canonical_path(staging_root),
+        resolve_canonical_path(data_dir),
+    ) else {
+        return false;
     };
-    let s = norm(staging_root);
-    let d = norm(data_dir);
-    if s.is_empty() || d.is_empty() {
-        return false;
-    }
-    if s == d {
-        return false;
-    }
-    // Reject if `staging_root` is a parent/ancestor of `data_dir` (e.g. `C:\ProgramData\DB2WORM`).
-    let s_prefix = format!("{s}/");
-    if d.starts_with(&s_prefix) {
-        return false;
-    }
-    true
+    !path_eq_or_ancestor(&s, &d)
 }
 
 /// Builds the exact copy/paste OS command to grant a local SQL Server service account access
@@ -299,14 +407,16 @@ pub fn format_staging_acl_fix_command(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("mssql");
-        let inside_data = staging_root.starts_with(data_dir) && staging_root != data_dir;
+        let spec = linux_staging_acl_spec(acct, (acct != "db2worm").then_some("db2worm"));
+        let inside_data = is_strict_descendant_of(staging_root, data_dir)
+            || (staging_root.starts_with(data_dir) && staging_root != data_dir);
         if inside_data {
             format!(
-                "sudo setfacl -m u:{acct}:--x '{}' && sudo setfacl -m u:{acct}:rwx -d -m u:{acct}:rwx '{staging_str}'",
+                "sudo setfacl -m u:{acct}:--x '{}' && sudo setfacl -m {spec} -d -m {spec} '{staging_str}'",
                 data_dir.display()
             )
         } else {
-            format!("sudo setfacl -m u:{acct}:rwx -d -m u:{acct}:rwx '{staging_str}'")
+            format!("sudo setfacl -m {spec} -d -m {spec} '{staging_str}'")
         }
     }
 }
@@ -376,6 +486,21 @@ fn detect_local_mssql_service_account_windows(instance_name: Option<&str>) -> Op
 }
 
 #[cfg(unix)]
+fn current_unix_username() -> Option<String> {
+    static CUR_USER: OnceLock<Option<String>> = OnceLock::new();
+    CUR_USER
+        .get_or_init(|| {
+            let out = std::process::Command::new("id").arg("-un").output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!name.is_empty()).then_some(name)
+        })
+        .clone()
+}
+
+#[cfg(unix)]
 fn detect_local_mssql_service_account_unix() -> Option<String> {
     let out = std::process::Command::new("id")
         .args(["-u", "mssql"])
@@ -425,6 +550,19 @@ pub fn ensure_mssql_staging_acl(
     data_dir: &Path,
     instance_name: Option<&str>,
 ) -> StagingAclStatus {
+    ensure_mssql_staging_acl_for_operation(staging_root, None, data_dir, instance_name)
+}
+
+/// Provisions `staging_root` AND, when an already-created per-operation directory (`operation_dir`)
+/// exists prior to provisioning default ACLs (e.g. Linux first run on a fresh staging root),
+/// grants the required ACL on `operation_dir` as well.
+#[must_use]
+pub fn ensure_mssql_staging_acl_for_operation(
+    staging_root: &Path,
+    operation_dir: Option<&Path>,
+    data_dir: &Path,
+    instance_name: Option<&str>,
+) -> StagingAclStatus {
     if !is_safe_staging_grant_target(staging_root, data_dir) {
         return StagingAclStatus::UnsafeTarget {
             reason: format!(
@@ -434,10 +572,29 @@ pub fn ensure_mssql_staging_acl(
             ),
         };
     }
+    if let Some(op_dir) = operation_dir {
+        let same_as_root = resolve_canonical_path(op_dir)
+            .zip(resolve_canonical_path(staging_root))
+            .is_some_and(|(o, r)| normalized_components(&o) == normalized_components(&r));
+        if !is_safe_staging_grant_target(op_dir, data_dir)
+            || (!same_as_root && !is_strict_descendant_of(op_dir, staging_root))
+        {
+            return StagingAclStatus::UnsafeTarget {
+                reason: format!(
+                    "Operation staging path '{}' is outside staging_root '{}' or overlaps data_dir '{}'",
+                    op_dir.display(),
+                    staging_root.display(),
+                    data_dir.display()
+                ),
+            };
+        }
+    }
 
+    let canon_root =
+        resolve_canonical_path(staging_root).unwrap_or_else(|| staging_root.to_path_buf());
     let cache_key = format!(
         "{}|{}",
-        staging_root.display(),
+        canon_root.display(),
         instance_name.unwrap_or("").trim().to_ascii_lowercase()
     );
     static GRANTED_CACHE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -470,31 +627,55 @@ pub fn ensure_mssql_staging_acl(
         };
     }
 
-    let initial = inspect_mssql_staging_acl(staging_root, data_dir, instance_name);
-    match initial {
-        StagingAclStatus::Ok { .. } => {
-            if let Ok(mut guard) = cache.lock() {
-                guard.insert(cache_key);
-            }
-            return initial;
-        }
-        StagingAclStatus::NotApplicable { .. } | StagingAclStatus::UnsafeTarget { .. } => {
-            return initial;
-        }
-        StagingAclStatus::NeedsManualFix { account, .. } => {
-            #[cfg(windows)]
-            let res = apply_mssql_staging_acl_windows(staging_root, data_dir, &account);
-            #[cfg(unix)]
-            let res = apply_mssql_staging_acl_unix(staging_root, data_dir, &account);
+    let Some(account) = detect_local_mssql_service_account(instance_name) else {
+        return StagingAclStatus::NotApplicable {
+            detail: "No local SQL Server OS service account detected on this host".to_string(),
+        };
+    };
 
-            if matches!(res, StagingAclStatus::Ok { .. })
-                && let Ok(mut guard) = cache.lock()
-            {
-                guard.insert(cache_key);
+    #[cfg(windows)]
+    let root_status = match inspect_mssql_staging_acl_windows(staging_root, data_dir, &account) {
+        StagingAclStatus::NeedsManualFix { .. } => {
+            apply_mssql_staging_acl_windows(staging_root, data_dir, &account)
+        }
+        other => other,
+    };
+    #[cfg(unix)]
+    let root_status = match inspect_mssql_staging_acl_unix(staging_root, data_dir, &account) {
+        StagingAclStatus::NeedsManualFix { .. } => {
+            apply_mssql_staging_acl_unix(staging_root, data_dir, &account)
+        }
+        other => other,
+    };
+
+    if !matches!(root_status, StagingAclStatus::Ok { .. }) {
+        return root_status;
+    }
+
+    // If `pipeline.rs` already created the per-operation directory before default ACLs were set on
+    // `staging_root`, ensure the operation directory itself grants access immediately too.
+    if let Some(op_dir) = operation_dir
+        && op_dir.exists()
+        && is_strict_descendant_of(op_dir, staging_root)
+    {
+        #[cfg(windows)]
+        let op_status = match inspect_mssql_staging_acl_windows(op_dir, data_dir, &account) {
+            StagingAclStatus::NeedsManualFix { .. } => {
+                apply_mssql_staging_acl_windows(op_dir, data_dir, &account)
             }
-            res
+            other => other,
+        };
+        #[cfg(unix)]
+        let op_status = ensure_operation_dir_acl_unix(op_dir, data_dir, &account);
+        if !matches!(op_status, StagingAclStatus::Ok { .. }) {
+            return op_status;
         }
     }
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key);
+    }
+    root_status
 }
 
 #[cfg(windows)]
@@ -632,17 +813,24 @@ fn inspect_mssql_staging_acl_unix(
 
     if let Some(staging_acl) = getfacl(staging_root) {
         let staging_ok = parse_linux_getfacl_has_rwx_for_user(&staging_acl, account);
-        let parent_ok = if staging_root.starts_with(data_dir) && staging_root != data_dir {
+        let daemon_user = current_unix_username();
+        let daemon_read_ok = match daemon_user.as_deref() {
+            Some(du) if du != account && du != "root" => {
+                parse_linux_getfacl_has_default_read_for_user(&staging_acl, du)
+            }
+            _ => true,
+        };
+        let parent_ok = if is_strict_descendant_of(staging_root, data_dir) {
             getfacl(data_dir)
                 .map(|p_acl| parse_linux_getfacl_has_traverse_for_user(&p_acl, account))
                 .unwrap_or(false)
         } else {
             true
         };
-        if staging_ok && parent_ok {
+        if staging_ok && daemon_read_ok && parent_ok {
             return StagingAclStatus::Ok {
                 detail: format!(
-                    "Staging '{}' grants rwx + default inheritance to local '{}' user",
+                    "Staging '{}' grants rwx + default inheritance to local '{}' user and preserves daemon read access",
                     staging_root.display(),
                     account
                 ),
@@ -652,7 +840,7 @@ fn inspect_mssql_staging_acl_unix(
             account: account.to_string(),
             fix_command: fix_cmd,
             reason: format!(
-                "Local '{}' user lacks rwx/traverse ACL on staging '{}'",
+                "Local '{}' user or daemon read-inheritance ACL missing on staging '{}'",
                 account,
                 staging_root.display()
             ),
@@ -689,21 +877,15 @@ fn apply_mssql_staging_acl_unix(
     account: &str,
 ) -> StagingAclStatus {
     let fix_cmd = format_staging_acl_fix_command(staging_root, data_dir, Some(account), false);
-    if staging_root.starts_with(data_dir) && staging_root != data_dir {
+    if is_strict_descendant_of(staging_root, data_dir) {
         let _ = std::process::Command::new("setfacl")
             .args(["-m", &format!("u:{account}:--x"), "--"])
             .arg(data_dir)
             .output();
     }
+    let spec = linux_staging_acl_spec(account, current_unix_username().as_deref());
     let out = match std::process::Command::new("setfacl")
-        .args([
-            "-m",
-            &format!("u:{account}:rwx"),
-            "-d",
-            "-m",
-            &format!("u:{account}:rwx"),
-            "--",
-        ])
+        .args(["-m", &spec, "-d", "-m", &spec, "--"])
         .arg(staging_root)
         .output()
     {
@@ -725,6 +907,18 @@ fn apply_mssql_staging_acl_unix(
         };
     }
     inspect_mssql_staging_acl_unix(staging_root, data_dir, account)
+}
+
+#[cfg(unix)]
+fn ensure_operation_dir_acl_unix(
+    op_dir: &Path,
+    data_dir: &Path,
+    account: &str,
+) -> StagingAclStatus {
+    match inspect_mssql_staging_acl_unix(op_dir, data_dir, account) {
+        StagingAclStatus::Ok { detail } => StagingAclStatus::Ok { detail },
+        _ => apply_mssql_staging_acl_unix(op_dir, data_dir, account),
+    }
 }
 
 #[cfg(test)]
@@ -786,27 +980,64 @@ mod tests {
         );
         assert!(parse_sc_qc_service_start_name("NO_MATCH_HERE").is_none());
 
-        // Security invariant: NEVER allow granting on data_dir itself or an ancestor
-        assert!(is_safe_staging_grant_target(
-            Path::new(r"C:\ProgramData\DB2WORM\data\staging"),
-            Path::new(r"C:\ProgramData\DB2WORM\data"),
-        ));
-        assert!(is_safe_staging_grant_target(
-            Path::new(r"D:\DB2WORM-Staging"),
-            Path::new(r"C:\ProgramData\DB2WORM\data"),
+        // Security invariant: NEVER allow granting on data_dir itself, an ancestor, `..` traversal,
+        // or symlinks/junctions aliasing data_dir or its parent.
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let staging_existing = data_dir.join("staging");
+        std::fs::create_dir_all(&staging_existing).unwrap();
+        let staging_future = data_dir.join("future_staging");
+        let external_staging = dir.path().join("external_staging");
+
+        assert!(is_safe_staging_grant_target(&staging_existing, &data_dir));
+        assert!(is_safe_staging_grant_target(&staging_future, &data_dir));
+        assert!(is_safe_staging_grant_target(&external_staging, &data_dir));
+        assert!(!is_safe_staging_grant_target(&data_dir, &data_dir));
+        assert!(!is_safe_staging_grant_target(dir.path(), &data_dir));
+        assert!(!is_safe_staging_grant_target(
+            &staging_existing.join(".."),
+            &data_dir
         ));
         assert!(!is_safe_staging_grant_target(
-            Path::new(r"C:\ProgramData\DB2WORM\data"),
-            Path::new(r"C:\ProgramData\DB2WORM\data"),
+            &data_dir.join("nonexistent").join(".."),
+            &data_dir
         ));
+        assert!(!is_safe_staging_grant_target(Path::new(""), &data_dir));
         assert!(!is_safe_staging_grant_target(
-            Path::new(r"C:\ProgramData\DB2WORM"),
-            Path::new(r"C:\ProgramData\DB2WORM\data"),
+            &staging_existing,
+            Path::new("")
         ));
-        assert!(!is_safe_staging_grant_target(
-            Path::new(""),
-            Path::new("/data")
-        ));
+
+        #[cfg(unix)]
+        {
+            let link_to_vault = data_dir.join("link_vault");
+            std::os::unix::fs::symlink(&data_dir, &link_to_vault).unwrap();
+            assert!(!is_safe_staging_grant_target(&link_to_vault, &data_dir));
+
+            let link_to_parent = data_dir.join("link_parent");
+            std::os::unix::fs::symlink(dir.path(), &link_to_parent).unwrap();
+            assert!(!is_safe_staging_grant_target(&link_to_parent, &data_dir));
+
+            let dangling = data_dir.join("dangling_link");
+            std::os::unix::fs::symlink(data_dir.join("does_not_exist"), &dangling).unwrap();
+            assert!(!is_safe_staging_grant_target(&dangling, &data_dir));
+        }
+
+        // Linux ACL spec helper preserves daemon read access for separate non-root daemon users
+        assert_eq!(
+            linux_staging_acl_spec("mssql", Some("db2worm")),
+            "u:db2worm:rwx,u:mssql:rwx,m::rwx"
+        );
+        assert_eq!(
+            linux_staging_acl_spec("mssql", Some("root")),
+            "u:mssql:rwx,m::rwx"
+        );
+        assert_eq!(
+            linux_staging_acl_spec("mssql", Some("mssql")),
+            "u:mssql:rwx,m::rwx"
+        );
+        assert_eq!(linux_staging_acl_spec("mssql", None), "u:mssql:rwx,m::rwx");
     }
 
     #[test]
@@ -845,30 +1076,49 @@ C:\\staging NT SERVICE\\MSSQL$WAWISERVER:(OI)(CI)(M)
             r"NT SERVICE\MSSQL$WAWISERVER"
         ));
 
-        // Linux getfacl: allow with default inheritance vs masked #effective:r-x
+        // Linux getfacl: allow with default inheritance vs masked #effective:r-x & daemon read inheritance
         let ok_facl = "\
 # file: /var/lib/db2worm/staging
 # owner: db2worm
 # group: db2worm
 user::rwx
+user:db2worm:rwx
 user:mssql:rwx
 group::r-x
 mask::rwx
 other::---
 default:user::rwx
+default:user:db2worm:rwx
 default:user:mssql:rwx
+default:mask::rwx
 ";
         assert!(parse_linux_getfacl_has_rwx_for_user(ok_facl, "mssql"));
         assert!(parse_linux_getfacl_has_rwx_for_user(ok_facl, "db2worm"));
         assert!(!parse_linux_getfacl_has_rwx_for_user(ok_facl, "nobody"));
+        assert!(parse_linux_getfacl_has_default_read_for_user(
+            ok_facl, "db2worm"
+        ));
+        assert!(!parse_linux_getfacl_has_default_read_for_user(
+            ok_facl, "nobody"
+        ));
+        assert!(!parse_linux_getfacl_has_default_read_for_user(ok_facl, ""));
 
         let masked_facl = "\
 # owner: db2worm
 user::rwx
 user:mssql:rwx\t\t#effective:r-x
+default:user:db2worm:rwx\t\t#effective:---
 default:user:mssql:rwx
 ";
         assert!(!parse_linux_getfacl_has_rwx_for_user(masked_facl, "mssql"));
+        assert!(!parse_linux_getfacl_has_default_read_for_user(
+            masked_facl,
+            "db2worm"
+        ));
+        assert!(parse_linux_getfacl_has_default_read_for_user(
+            "default:other::r-x\n",
+            "db2worm"
+        ));
 
         let parent_facl = "\
 # owner: db2worm
@@ -906,10 +1156,9 @@ other::---
             false,
         );
         assert!(linux_nested.contains("setfacl -m u:mssql:--x '/var/lib/db2worm'"));
-        assert!(
-            linux_nested
-                .contains("setfacl -m u:mssql:rwx -d -m u:mssql:rwx '/var/lib/db2worm/staging'")
-        );
+        assert!(linux_nested.contains(
+            "setfacl -m u:db2worm:rwx,u:mssql:rwx,m::rwx -d -m u:db2worm:rwx,u:mssql:rwx,m::rwx '/var/lib/db2worm/staging'"
+        ));
         let linux_ext = format_staging_acl_fix_command(
             Path::new("/mnt/staging"),
             Path::new("/var/lib/db2worm"),
@@ -918,7 +1167,7 @@ other::---
         );
         assert_eq!(
             linux_ext,
-            "sudo setfacl -m u:mssql:rwx -d -m u:mssql:rwx '/mnt/staging'"
+            "sudo setfacl -m u:db2worm:rwx,u:mssql:rwx,m::rwx -d -m u:db2worm:rwx,u:mssql:rwx,m::rwx '/mnt/staging'"
         );
     }
 
@@ -928,8 +1177,10 @@ other::---
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let staging = data_dir.join("staging");
+        let op_dir = staging.join("op_01");
+        let outside_op = dir.path().join("outside");
 
-        // Refuse granting on data_dir itself
+        // Refuse granting on data_dir itself or an op_dir outside staging_root
         assert!(matches!(
             inspect_mssql_staging_acl(&data_dir, &data_dir, None),
             StagingAclStatus::UnsafeTarget { .. }
@@ -938,10 +1189,20 @@ other::---
             ensure_mssql_staging_acl(&data_dir, &data_dir, None),
             StagingAclStatus::UnsafeTarget { .. }
         ));
+        assert!(matches!(
+            ensure_mssql_staging_acl_for_operation(&staging, Some(&outside_op), &data_dir, None),
+            StagingAclStatus::UnsafeTarget { .. }
+        ));
+        assert!(matches!(
+            ensure_mssql_staging_acl_for_operation(&staging, Some(&data_dir), &data_dir, None),
+            StagingAclStatus::UnsafeTarget { .. }
+        ));
 
         // On non-MSSQL CI hosts this returns NotApplicable; on hosts with local mssql/SQL Server
         // it creates staging and checks/grants cleanly without panicking.
-        let status = ensure_mssql_staging_acl(&staging, &data_dir, None);
+        std::fs::create_dir_all(&op_dir).unwrap();
+        let status =
+            ensure_mssql_staging_acl_for_operation(&staging, Some(&op_dir), &data_dir, None);
         assert!(!matches!(status, StagingAclStatus::UnsafeTarget { .. }));
     }
 
@@ -952,22 +1213,16 @@ other::---
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let staging = data_dir.join("staging");
+        let op_dir = staging.join("op_precreated");
 
-        let cur_user = std::process::Command::new("id")
-            .arg("-un")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "root".to_string());
+        let cur_user = current_unix_username().unwrap_or_else(|| "root".to_string());
 
         // Missing staging dir reports NeedsManualFix
         let missing = inspect_mssql_staging_acl_unix(&staging, &data_dir, &cur_user);
         assert!(matches!(missing, StagingAclStatus::NeedsManualFix { .. }));
 
-        // Existing owned dir passes inspect_mssql_staging_acl_unix and apply handles gracefully
-        std::fs::create_dir_all(&staging).unwrap();
+        // Existing owned dir + pre-created operation dir cover both root & op ACL helpers
+        std::fs::create_dir_all(&op_dir).unwrap();
         let existing = inspect_mssql_staging_acl_unix(&staging, &data_dir, &cur_user);
         assert!(matches!(
             existing,
@@ -975,5 +1230,7 @@ other::---
         ));
         let applied = apply_mssql_staging_acl_unix(&staging, &data_dir, &cur_user);
         assert!(!matches!(applied, StagingAclStatus::UnsafeTarget { .. }));
+        let op_applied = ensure_operation_dir_acl_unix(&op_dir, &data_dir, &cur_user);
+        assert!(!matches!(op_applied, StagingAclStatus::UnsafeTarget { .. }));
     }
 }

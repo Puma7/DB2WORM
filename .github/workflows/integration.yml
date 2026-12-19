@@ -309,6 +309,7 @@ jobs:
               HOME="${WORKDIR}/data" \
               DB2WORM_7Z_PASSWORD="${DB2WORM_7Z_PASSWORD}" \
               DB2WORM_MSSQL_PASSWORD="${DB2WORM_MSSQL_PASSWORD}" \
+              DB2WORM_LP_PASSWORD="${DB2WORM_LP_PASSWORD:-}" \
               DB2WORM_SMB_PASSWORD="${DB2WORM_SMB_PASSWORD}" \
               "${WORKDIR}/bin/db2wormd" "$@"
           }
@@ -723,7 +724,7 @@ jobs:
           selected_databases = ["IntegrationDB"]
 
           [jobs.options]
-          temp_staging_dir = "${WORKDIR}/staging"
+          temp_staging_dir = "${WORKDIR}/data/staging"
           checksum = true
           verify_after_backup = false
 
@@ -736,7 +737,7 @@ jobs:
           EOF
           mkdir -p "${WORKDIR}/data-lp"
           sudo chown -R 10001:0 "${WORKDIR}/data-lp"
-          chmod 0770 "${WORKDIR}/data-lp"
+          sudo chmod 0770 "${WORKDIR}/data-lp"
 
           # D1) doctor must pass cleanly with msdb-least-privilege metadata (zero CREATE DATABASE)
           LP_DOC="$(DB2WORM_LP_PASSWORD='Db2Worm_Lp!2026' run_db2wormd doctor --config "${WORKDIR}/lp-smb.toml" --json)"

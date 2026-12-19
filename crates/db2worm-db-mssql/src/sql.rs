@@ -127,7 +127,7 @@ pub const MSDB_BACKUP_HEADER_QUERY: &str = "SELECT TOP (1) \
     bs.database_backup_lsn, \
     bs.backup_set_uuid, \
     bs.differential_base_guid, \
-    bs.recovery_fork_id, \
+    bs.last_recovery_fork_guid AS recovery_fork_id, \
     bs.backup_start_date, \
     bs.backup_finish_date, \
     bs.has_backup_checksums \
@@ -261,7 +261,7 @@ pub fn format_mssql_actionable_error(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("mssql");
             format!(
-                "Grant traverse (+x) on parent and rwx on staging ONLY (keep vault files 0600): sudo setfacl -m u:{acct}:rwx -d -m u:{acct}:rwx '{staging_root}'"
+                "Grant traverse (+x) on parent and shared rwx + default ACL on staging ONLY (keep vault files 0600): sudo setfacl -m u:db2worm:rwx,u:{acct}:rwx,m::rwx -d -m u:db2worm:rwx,u:{acct}:rwx,m::rwx '{staging_root}'"
             )
         };
         return Some(format!(

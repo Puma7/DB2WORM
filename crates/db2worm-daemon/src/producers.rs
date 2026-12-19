@@ -269,6 +269,7 @@ impl BackupProducer for MsSqlBackupProducer {
             && crate::staging_acl::is_local_host(&self.target.host);
         if is_local_mssql {
             let acl_staging_root = server_staging_root.clone();
+            let acl_op_dir = daemon_dir.clone();
             let acl_data_dir = self.options.secrets_data_dir.clone().unwrap_or_else(|| {
                 server_staging_root
                     .parent()
@@ -277,8 +278,9 @@ impl BackupProducer for MsSqlBackupProducer {
             });
             let acl_instance = self.target.instance_name.clone();
             let acl_status = tokio::task::spawn_blocking(move || {
-                crate::staging_acl::ensure_mssql_staging_acl(
+                crate::staging_acl::ensure_mssql_staging_acl_for_operation(
                     &acl_staging_root,
+                    Some(&acl_op_dir),
                     &acl_data_dir,
                     acl_instance.as_deref(),
                 )

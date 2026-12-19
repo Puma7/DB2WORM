@@ -227,6 +227,8 @@ mod tests {
             .can_read_msdb_metadata()
         );
         assert!(MSDB_BACKUP_HEADER_QUERY.contains("msdb.dbo.backupset"));
+        assert!(MSDB_BACKUP_HEADER_QUERY.contains("last_recovery_fork_guid AS recovery_fork_id"));
+        assert!(!MSDB_BACKUP_HEADER_QUERY.contains("bs.recovery_fork_id"));
         assert!(MSDB_BACKUP_FILELIST_QUERY.contains("msdb.dbo.backupfile"));
         assert!(MSDB_METADATA_PERMS_QUERY.contains("CREATE ANY DATABASE"));
 
@@ -249,9 +251,9 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(
-            lin_acl.contains("setfacl -m u:mssql:rwx -d -m u:mssql:rwx '/var/lib/db2worm/staging'")
-        );
+        assert!(lin_acl.contains(
+            "setfacl -m u:db2worm:rwx,u:mssql:rwx,m::rwx -d -m u:db2worm:rwx,u:mssql:rwx,m::rwx '/var/lib/db2worm/staging'"
+        ));
 
         let create_db = format_mssql_actionable_error(
             "Token error: 'CREATE DATABASE permission denied in database 'master'.' (code: 262)",
