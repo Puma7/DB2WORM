@@ -157,6 +157,16 @@ fi
 if [[ ! -d "${DATA_DIR}" ]]; then
   install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${DATA_DIR}"
 fi
+# Provision dedicated staging directory so local MS SQL Server (`mssql`) can write .bak/.trn
+# without ever exposing `secrets.enc.json` or `vault.key` inside `${DATA_DIR}`.
+if [[ ! -d "${DATA_DIR}/staging" ]]; then
+  install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${DATA_DIR}/staging"
+fi
+if id -u mssql >/dev/null 2>&1 && command -v setfacl >/dev/null 2>&1; then
+  # Traverse-only (--x) on ${DATA_DIR} (no read/list!), full rwx + default inheritance on staging ONLY.
+  setfacl -m u:mssql:--x "${DATA_DIR}" || true
+  setfacl -m u:mssql:rwx -d -m u:mssql:rwx "${DATA_DIR}/staging" || true
+fi
 install -d -m 0755 "${DROPIN_DIR}"
 
 if [[ ! -f "${ETC_DIR}/db2worm.env" ]]; then

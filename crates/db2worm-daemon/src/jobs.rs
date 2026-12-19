@@ -369,7 +369,10 @@ impl Default for JobOptionsConfig {
             subfolder_per_database: true,
             one_db_at_a_time: true,
             checksum: true,
-            verify_after_backup: true,
+            // Off by default so pure backup logins need ONLY `db_backupoperator` + read-only `msdb`
+            // metadata (no `CREATE DATABASE` in `master`). `WITH CHECKSUM` + 7-Zip + SHA-256 +
+            // Hotspare `DBCC CHECKDB` verify integrity without extra SQL Server grants.
+            verify_after_backup: false,
             copy_only: false,
             ignore_offline_databases: false,
             sql_compression: SqlServerCompressionMode::DoNotCompress,

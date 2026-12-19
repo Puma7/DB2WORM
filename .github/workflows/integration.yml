@@ -665,6 +665,108 @@ jobs:
           PY
           echo "SCENARIO C PASSED: LiveDbRestoreVerifier (foreign guard, volume space guard, FULL+DIFF+2xLOG CHECKDB + cleanup) PASSED on SQL Server ${MSSQL_LABEL}"
 
+          # =====================================================================
+          # SCENARIO D: Ultra-Least-Privilege Backup Login (ZERO CREATE DATABASE, ZERO VIEW SERVER STATE)
+          # =====================================================================
+          run_sqlcmd -b -Q "
+            CREATE LOGIN [db2worm_lp] WITH PASSWORD = N'Db2Worm_Lp!2026';
+            USE [IntegrationDB];
+            CREATE USER [db2worm_lp] FOR LOGIN [db2worm_lp];
+            ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_lp];
+            USE [msdb];
+            CREATE USER [db2worm_lp] FOR LOGIN [db2worm_lp];
+            GRANT SELECT ON dbo.backupset TO [db2worm_lp];
+            GRANT SELECT ON dbo.backupmediafamily TO [db2worm_lp];
+            GRANT SELECT ON dbo.backupfile TO [db2worm_lp];
+          "
+          cat <<EOF > "${WORKDIR}/lp-smb.toml"
+          bind_addr = "127.0.0.1:8742"
+          locale = "en"
+          theme = "light"
+          data_dir = "${WORKDIR}/data-lp"
+          mode = "test"
+          encrypt_archives = true
+          recovery_key_confirmed = true
+          network_profile = "offline_lan"
+
+          [server]
+          min_free_disk_gb = 1
+
+          [storage]
+          target_id = "ci-samba-lp"
+          vendor_profile = "generic_smb"
+          smb_unc = '\\\\127.0.0.1\\sqlbackup'
+          smb_username = "sqlbackup"
+          subdir = "DB2WORM_LP"
+          quota_gb = 100
+          retention_days = 35
+          worm_lock_days = 0
+
+          [[connections]]
+          id = "mssql-lp"
+          name = "SQL ${MSSQL_LABEL} Least-Privilege"
+          engine = "mssql"
+          host = "127.0.0.1"
+          port = 1433
+          username = "db2worm_lp"
+          password_env = "DB2WORM_LP_PASSWORD"
+          trust_server_certificate = true
+          sql_server_staging_dir = "/var/opt/mssql/staging"
+          enabled = true
+
+          [[jobs]]
+          id = "job-mssql-lp"
+          name = "Least-Privilege FULL"
+          enabled = true
+          connection_id = "mssql-lp"
+          selection_mode = "selected"
+          selected_databases = ["IntegrationDB"]
+
+          [jobs.options]
+          temp_staging_dir = "${WORKDIR}/staging"
+          checksum = true
+          verify_after_backup = false
+
+          [jobs.compression]
+          encrypt = true
+          level = 1
+
+          [notify]
+          reminder_hours = 6
+          EOF
+          mkdir -p "${WORKDIR}/data-lp"
+          sudo chown -R 10001:0 "${WORKDIR}/data-lp"
+          chmod 0770 "${WORKDIR}/data-lp"
+
+          # D1) doctor must pass cleanly with msdb-least-privilege metadata (zero CREATE DATABASE)
+          LP_DOC="$(DB2WORM_LP_PASSWORD='Db2Worm_Lp!2026' run_db2wormd doctor --config "${WORKDIR}/lp-smb.toml" --json)"
+          echo "${LP_DOC}"
+          grep -Fq "metadata=msdb-least-privilege" <<< "${LP_DOC}" || { echo "Expected msdb-least-privilege in doctor output" >&2; exit 1; }
+
+          # D2) doctor must fail pre-flight when verify_after_backup = true without CREATE DATABASE
+          sed 's/verify_after_backup = false/verify_after_backup = true/' "${WORKDIR}/lp-smb.toml" > "${WORKDIR}/lp-verify-fail.toml"
+          set +e
+          LP_VER_OUT="$(DB2WORM_LP_PASSWORD='Db2Worm_Lp!2026' run_db2wormd doctor --config "${WORKDIR}/lp-verify-fail.toml" 2>&1)"
+          LP_VER_RC=$?
+          set -e
+          test "${LP_VER_RC}" -ne 0
+          grep -Fq "CREATE DATABASE" <<< "${LP_VER_OUT}" || { echo "Expected CREATE DATABASE pre-flight failure in doctor: ${LP_VER_OUT}" >&2; exit 1; }
+
+          # D3) Live COPY_ONLY FULL backup with db2worm_lp succeeds and populates LSNs + logical_files via msdb!
+          DB2WORM_LP_PASSWORD='Db2Worm_Lp!2026' run_db2wormd run-once --config "${WORKDIR}/lp-smb.toml" --job job-mssql-lp --action full
+          python3 - "${WORKDIR}/nas/DB2WORM_LP" <<'PY'
+          import glob, json, os, sys
+          manifests = glob.glob(os.path.join(sys.argv[1], "**", "*.manifest.json"), recursive=True)
+          assert len(manifests) == 1, f"Expected 1 least-privilege manifest, found {len(manifests)}"
+          m = json.load(open(manifests[0]))
+          lsn = m.get("mssql_lsn") or {}
+          assert lsn.get("first_lsn") and lsn.get("last_lsn") and lsn.get("backup_set_guid"), f"Missing LSN metadata from msdb: {lsn}"
+          assert lsn.get("logical_files"), f"Missing logical_files from msdb.dbo.backupfile: {lsn}"
+          assert m.get("is_copy_only") is True, f"Expected COPY_ONLY in test mode: {m}"
+          print("Verified ultra-least-privilege msdb manifest:", lsn.get("backup_set_guid"), "files=", len(lsn.get("logical_files")))
+          PY
+          echo "SCENARIO D PASSED: Ultra-least-privilege login (db_backupoperator + 3 msdb SELECTs; ZERO CREATE DATABASE / VIEW SERVER STATE) passed doctor + FULL backup on SQL Server ${MSSQL_LABEL}"
+
   windows-msi-service-sql2019-gate:
     name: Native Windows MSI + DB2WORM Service + SQL Server 2019 Gate
     runs-on: windows-latest
@@ -801,16 +903,15 @@ jobs:
           Stop-Service -Name "DB2WORM" -Force
           New-Item -ItemType Directory -Force -Path "D:\db2worm-staging", "C:\ProgramData\DB2WORM\data\staging", "C:\ProgramData\DB2WORM\data\restore_tests", "C:\ProgramData\DB2WORM\nas", "C:\ProgramData\DB2WORM\watch-state" | Out-Null
 
-          # Grant SQL Server service account least-privilege ACLs: Modify on staging, Read-Only on data\restore_tests
-          # (zero access to db2worm.toml, vault.enc, or catalog.db).
+          # Harden D:\db2worm-staging to SYSTEM + Administrators ONLY (mirroring real Windows Server
+          # ProgramData ACLs) so we prove live that DB2WORM's automatic `ensure_mssql_staging_acl`
+          # provisions Modify rights for SQL Server without any manual `icacls` command!
           $sqlSvc = Get-CimInstance Win32_Service -Filter "Name='MSSQLSERVER'"
           if (-not $sqlSvc) { throw "MSSQLSERVER Windows Service not found" }
           $sqlAcct = $sqlSvc.StartName
-          Write-Host "Granting staging (Modify) & restore_tests (Read) ACLs to SQL Server account: $sqlAcct"
-          icacls "D:\db2worm-staging" /grant "${sqlAcct}:(OI)(CI)M" | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "icacls grant on D:\db2worm-staging failed" }
-          icacls "C:\ProgramData\DB2WORM\data\staging" /grant "${sqlAcct}:(OI)(CI)M" | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "icacls grant on staging failed" }
+          Write-Host "Hardening D:\db2worm-staging (excluding $sqlAcct) to test automatic staging ACL provisioning + doctor check"
+          icacls "D:\db2worm-staging" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls harden on D:\db2worm-staging failed" }
           icacls "C:\ProgramData\DB2WORM\data\restore_tests" /grant "${sqlAcct}:(OI)(CI)RX" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "icacls grant on restore_tests failed" }
 
@@ -918,10 +1019,26 @@ jobs:
           $db2watch = "C:\Program Files\DB2WORM\db2worm-watch.exe"
           $cfgFile = "C:\ProgramData\DB2WORM\db2worm.toml"
 
+          # Verify doctor detects missing staging_acl BEFORE first backup and prints the exact icacls fix!
+          $preDocOut = (& $db2wormd doctor --config $cfgFile 2>&1) -join "`n"
+          $preDocRc = $LASTEXITCODE
+          Write-Host "Pre-backup doctor (expecting staging_acl Fail):`n$preDocOut"
+          if ($preDocRc -eq 0 -or $preDocOut -notmatch "staging_acl" -or $preDocOut -notmatch "icacls") {
+            throw "Expected doctor to report missing staging_acl with icacls fix hint before first backup!"
+          }
+
+          # First FULL backup runs as elevated runner (same privileges as DB2WORM LocalSystem service)
+          # and MUST auto-grant (OI)(CI)M ONLY on D:\db2worm-staging without exposing C:\ProgramData\DB2WORM!
           & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action full
-          if ($LASTEXITCODE -ne 0) { throw "Windows FULL backup failed" }
+          if ($LASTEXITCODE -ne 0) { throw "Windows FULL backup failed (automatic staging ACL grant did not work)" }
           & $db2wormd doctor --config $cfgFile
-          if ($LASTEXITCODE -ne 0) { throw "Windows doctor failed" }
+          if ($LASTEXITCODE -ne 0) { throw "Windows doctor failed after automatic staging ACL grant" }
+
+          # Re-verify C:\ProgramData\DB2WORM still excludes SQL Server & BUILTIN\Users (Vault stays locked!)
+          $postDataAcl = (icacls "C:\ProgramData\DB2WORM") -join "`n"
+          if ($postDataAcl -match "BUILTIN\\Users" -or $postDataAcl -match "MSSQLSERVER") {
+            throw "C:\ProgramData\DB2WORM ACL must NEVER expose Vault folder to SQL Server or Users:`n$postDataAcl"
+          }
 
           # Take two early LOGs before DIFF so the optimal restore plan strictly uses FULL -> DIFF -> LOG (3 files < 4 without DIFF)
           Invoke-WinSqlCmd -SqlArgs @("-b", "-Q", "INSERT INTO [WinIntegrationDB].dbo.Items VALUES (2, N'win-pre-diff-log-a');")

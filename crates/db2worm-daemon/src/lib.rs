@@ -9,6 +9,7 @@ pub mod producers;
 pub mod scheduler;
 pub mod secrets;
 pub mod service;
+pub mod staging_acl;
 pub mod standby;
 pub mod status;
 pub mod updater;
@@ -103,6 +104,11 @@ pub use service::{
     MAX_SERVICE_LOG_BYTES, ServiceLogMakeWriter, WINDOWS_SERVICE_NAME, append_service_log,
     classify_service_error_win32, render_systemd_unit, render_windows_service_commands,
     rotate_service_log_if_needed, service_log_path_for_config,
+};
+pub use staging_acl::{
+    StagingAclStatus, detect_local_mssql_service_account, ensure_mssql_staging_acl,
+    format_staging_acl_fix_command, inspect_mssql_staging_acl, is_local_host,
+    is_safe_staging_grant_target, mssql_windows_service_name,
 };
 pub use standby::{
     DisasterRestoreOutcome, DisasterRestoreRequest, HostHealthSnapshot,

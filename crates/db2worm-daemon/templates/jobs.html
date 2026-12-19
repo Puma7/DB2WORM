@@ -548,7 +548,7 @@
           <label class="check-row"><input type="checkbox" name="checksum" value="true"{% if editing.checksum %} checked{% endif %} /> <span>{% if is_de %}CHECKSUM aktivieren (Standard){% else %}Enable CHECKSUM (default){% endif %}</span></label>
         </div>
         <div>
-          <label class="check-row"><input type="checkbox" name="verify_after_backup" value="true"{% if editing.verify_after_backup %} checked{% endif %} /> <span>{% if is_de %}Verify after Backup ausführen (RESTORE VERIFYONLY / pg_restore, Standard){% else %}Verify after Backup (RESTORE VERIFYONLY / pg_restore, default){% endif %}</span></label>
+          <label class="check-row"><input type="checkbox" name="verify_after_backup" value="true"{% if editing.verify_after_backup %} checked{% endif %} /> <span>{% if is_de %}Zusätzliches MS SQL RESTORE VERIFYONLY nach Backup ausführen (optional — erfordert CREATE DATABASE in master; WITH CHECKSUM, 7-Zip-Test &amp; SHA-256 laufen immer){% else %}Run extra MS SQL RESTORE VERIFYONLY after backup (optional — requires CREATE DATABASE in master; WITH CHECKSUM, 7-Zip test &amp; SHA-256 always run){% endif %}</span></label>
           <label class="check-row"><input type="checkbox" name="copy_only" value="true"{% if editing.copy_only %} checked{% endif %} /> <span>COPY_ONLY {% if is_de %}(unterbricht bestehende Fremd-Ketten nicht){% else %}(never disrupts competing backup chains){% endif %}</span></label>
           <label class="check-row"><input type="checkbox" name="ignore_offline_databases" value="true"{% if editing.ignore_offline_databases %} checked{% endif %} /> <span>{% if is_de %}Offline-Datenbanken ignorieren (mit Warnung überspringen){% else %}Ignore Offline Databases (skip with warning){% endif %}</span></label>
         </div>

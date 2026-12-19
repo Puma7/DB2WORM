@@ -74,10 +74,80 @@ impl Default for MsSqlBackupOptions {
             copy_only: false,
             compression: SqlCompressionArg::DoNotCompress,
             checksum: true,
-            verify_after_backup: true,
+            // Off by default so pure backup logins need ONLY `db_backupoperator` + read-only `msdb`
+            // metadata (no `CREATE DATABASE` in `master`). `BACKUP ... WITH CHECKSUM` + 7-Zip test
+            // + SHA-256 + dedicated Hotspare `DBCC CHECKDB` verify recoverability without extra grants.
+            verify_after_backup: false,
         }
     }
 }
+
+/// Permissions probed on MS SQL Server to determine whether least-privilege `msdb` metadata reading
+/// and/or optional `RESTORE VERIFYONLY` (`CREATE DATABASE`) are available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MsSqlMetadataPermissions {
+    pub can_read_backupset: bool,
+    pub can_read_mediafamily: bool,
+    pub can_read_backupfile: bool,
+    pub can_create_db: bool,
+}
+
+impl MsSqlMetadataPermissions {
+    /// Returns `true` when the login can read LSN headers and logical filelists via read-only
+    /// `SELECT` on `msdb` without requiring `CREATE DATABASE` in `master`.
+    #[must_use]
+    pub const fn can_read_msdb_metadata(&self) -> bool {
+        self.can_read_backupset && self.can_read_mediafamily && self.can_read_backupfile
+    }
+}
+
+/// Queries read-only `msdb` metadata permissions and `CREATE DATABASE` / `CREATE ANY DATABASE`
+/// status in a single round-trip without requiring `VIEW SERVER STATE`.
+pub const MSDB_METADATA_PERMS_QUERY: &str = "SELECT \
+    CAST(ISNULL(HAS_PERMS_BY_NAME(N'msdb.dbo.backupset', 'OBJECT', 'SELECT'), 0) AS int) AS can_read_backupset, \
+    CAST(ISNULL(HAS_PERMS_BY_NAME(N'msdb.dbo.backupmediafamily', 'OBJECT', 'SELECT'), 0) AS int) AS can_read_mediafamily, \
+    CAST(ISNULL(HAS_PERMS_BY_NAME(N'msdb.dbo.backupfile', 'OBJECT', 'SELECT'), 0) AS int) AS can_read_backupfile, \
+    CAST(CASE \
+        WHEN ISNULL(HAS_PERMS_BY_NAME(N'master', 'DATABASE', 'CREATE DATABASE'), 0) = 1 \
+          OR ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE'), 0) = 1 \
+        THEN 1 ELSE 0 \
+    END AS int) AS can_create_db;";
+
+/// Reads the backup header for a just-completed backup from `msdb.dbo.backupset` joined to
+/// `msdb.dbo.backupmediafamily` (requires only read-only `SELECT`, zero `CREATE DATABASE`).
+pub const MSDB_BACKUP_HEADER_QUERY: &str = "SELECT TOP (1) \
+    CAST(bs.backup_set_id AS int) AS backup_set_id, \
+    CAST(bs.database_name AS nvarchar(128)) AS database_name, \
+    CAST(bs.type AS nvarchar(4)) AS backup_type, \
+    bs.is_copy_only, \
+    bs.is_damaged, \
+    bs.first_lsn, \
+    bs.last_lsn, \
+    bs.checkpoint_lsn, \
+    bs.database_backup_lsn, \
+    bs.backup_set_uuid, \
+    bs.differential_base_guid, \
+    bs.recovery_fork_id, \
+    bs.backup_start_date, \
+    bs.backup_finish_date, \
+    bs.has_backup_checksums \
+FROM msdb.dbo.backupset AS bs WITH (NOLOCK) \
+INNER JOIN msdb.dbo.backupmediafamily AS bmf WITH (NOLOCK) \
+    ON bmf.media_set_id = bs.media_set_id \
+WHERE bs.database_name = @P1 \
+  AND bmf.physical_device_name = @P2 \
+ORDER BY bs.backup_set_id DESC;";
+
+/// Reads logical/physical file metadata for a backup set from `msdb.dbo.backupfile`
+/// (requires only read-only `SELECT`, zero `CREATE DATABASE`).
+pub const MSDB_BACKUP_FILELIST_QUERY: &str = "SELECT \
+    CAST(bf.logical_name AS nvarchar(128)) AS logical_name, \
+    CAST(bf.physical_name AS nvarchar(260)) AS physical_name, \
+    CAST(bf.file_type AS nvarchar(4)) AS file_type, \
+    bf.file_size \
+FROM msdb.dbo.backupfile AS bf WITH (NOLOCK) \
+WHERE bf.backup_set_id = @P1 \
+ORDER BY bf.file_number ASC;";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MsSqlVolumeInfo {
@@ -140,6 +210,82 @@ pub fn decode_backup_type_code(raw: i16, file_path: &str) -> Result<BackupKind, 
             "{file_path}: unsupported BackupType={other}"
         ))),
     }
+}
+
+/// Decodes Microsoft's documented `msdb.dbo.backupset.type` (`D` = FULL, `I` = DIFF, `L` = LOG).
+pub fn decode_msdb_backup_type_char(raw: &str, file_path: &str) -> Result<BackupKind, MsSqlError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "D" => Ok(BackupKind::Full),
+        "I" => Ok(BackupKind::Diff),
+        "L" => Ok(BackupKind::Log),
+        other => Err(MsSqlError::MissingBackupHeader(format!(
+            "{file_path}: unsupported msdb backupset.type='{other}'"
+        ))),
+    }
+}
+
+/// Translates common raw SQL Server TDS permission / staging-ACL errors into concise,
+/// actionable operator messages with concrete Windows or Linux fix commands.
+#[must_use]
+pub fn format_mssql_actionable_error(
+    raw_error: &str,
+    database_name: &str,
+    staging_root: &str,
+    detected_service_account: Option<&str>,
+    is_windows_target: bool,
+) -> Option<String> {
+    let lower = raw_error.to_ascii_lowercase();
+
+    // 1. OS Error 5 (Windows Access Denied / Zugriff verweigert) or OS Error 13 (Linux EACCES)
+    //    on BACKUP device open (SQL Server error 3201).
+    let is_device_open_err =
+        lower.contains("cannot open backup device") || lower.contains("code: 3201");
+    let is_access_denied = lower.contains("error 5(")
+        || lower.contains("error 5 ")
+        || lower.contains("access is denied")
+        || lower.contains("zugriff verweigert")
+        || lower.contains("error 13(")
+        || lower.contains("permission denied");
+    if is_device_open_err && is_access_denied {
+        let fix_hint = if is_windows_target {
+            let acct = detected_service_account
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(r"NT SERVICE\MSSQLSERVER");
+            format!(
+                "Grant Modify rights ONLY on the staging folder (keep the parent data/vault folder restricted): icacls '{staging_root}' /grant '{acct}:(OI)(CI)M'"
+            )
+        } else {
+            let acct = detected_service_account
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mssql");
+            format!(
+                "Grant traverse (+x) on parent and rwx on staging ONLY (keep vault files 0600): sudo setfacl -m u:{acct}:rwx -d -m u:{acct}:rwx '{staging_root}'"
+            )
+        };
+        return Some(format!(
+            "SQL Server service account cannot write backup file for '{database_name}' into staging folder '{staging_root}' (OS access denied, SQL error 3201). {fix_hint} [raw: {raw_error}]"
+        ));
+    }
+
+    // 2. CREATE DATABASE permission denied in master (SQL error 262) from RESTORE *ONLY.
+    if lower.contains("create database permission denied") {
+        return Some(format!(
+            "SQL login lacks `CREATE DATABASE` in `master` required by `RESTORE VERIFYONLY`/`HEADERONLY`/`FILELISTONLY` (SQL error 262). Recommended least-privilege fix: disable `verify_after_backup` on this job (keeps `WITH CHECKSUM` + 7-Zip + SHA-256) and grant read-only `SELECT` on `msdb.dbo.backupset`, `msdb.dbo.backupmediafamily`, and `msdb.dbo.backupfile`. Alternatively, if you explicitly require `RESTORE VERIFYONLY`, run `USE [master]; GRANT CREATE DATABASE TO [<login>];` (never grant `dbcreator` or `sysadmin`). [raw: {raw_error}]"
+        ));
+    }
+
+    // 3. BACKUP DATABASE / BACKUP LOG permission denied (SQL error 262 / 229).
+    if lower.contains("backup database permission denied")
+        || lower.contains("backup log permission denied")
+    {
+        return Some(format!(
+            "SQL login lacks backup permission on database '{database_name}'. Grant the database role `db_backupoperator` on [{database_name}] (SSMS: User Mapping / Benutzerzuordnung; keep server role on `public`). [raw: {raw_error}]"
+        ));
+    }
+
+    None
 }
 
 /// Converts a SQL Server naive local `DATETIME` into UTC using the server's UTC offset in minutes (#22).

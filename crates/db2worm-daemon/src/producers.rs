@@ -8,7 +8,7 @@ use db2worm_core::{
 use db2worm_db_mssql::{
     CheckDbReport, MsSqlBackupOptions, MsSqlClient, MsSqlConfig, MsSqlStepRecovery,
     MsSqlVolumeInfo, SqlCompressionArg, TargetDbState, build_mssql_restore_step_sql_with_checksum,
-    evaluate_database_readiness,
+    evaluate_database_readiness, format_mssql_actionable_error,
 };
 use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, PgTargetDbOwnership, dump_database_and_verify,
@@ -50,7 +50,7 @@ impl ProducerExecutionOptions {
         Self {
             encrypt_connection: true,
             checksum: true,
-            verify_after_backup: true,
+            verify_after_backup: false,
             sql_compression: if target.sql_compress {
                 SqlServerCompressionMode::Compress
             } else {
@@ -265,6 +265,48 @@ impl BackupProducer for MsSqlBackupProducer {
 
         let (daemon_dir, server_dir, server_staging_root) =
             resolve_mssql_staging_paths(&self.target, staging_dir)?;
+        let is_local_mssql = self.target.sql_server_staging_dir.is_none()
+            && crate::staging_acl::is_local_host(&self.target.host);
+        if is_local_mssql {
+            let acl_staging_root = server_staging_root.clone();
+            let acl_data_dir = self.options.secrets_data_dir.clone().unwrap_or_else(|| {
+                server_staging_root
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| server_staging_root.clone())
+            });
+            let acl_instance = self.target.instance_name.clone();
+            let acl_status = tokio::task::spawn_blocking(move || {
+                crate::staging_acl::ensure_mssql_staging_acl(
+                    &acl_staging_root,
+                    &acl_data_dir,
+                    acl_instance.as_deref(),
+                )
+            })
+            .await
+            .ok();
+            match acl_status {
+                Some(crate::staging_acl::StagingAclStatus::Ok { detail }) => {
+                    info!(database = database_name, detail = %detail, "Verified local MS SQL staging ACL");
+                }
+                Some(crate::staging_acl::StagingAclStatus::NeedsManualFix {
+                    fix_command,
+                    reason,
+                    ..
+                }) => {
+                    warn!(
+                        database = database_name,
+                        reason = %reason,
+                        fix_command = %fix_command,
+                        "Local MS SQL staging ACL could not be provisioned automatically"
+                    );
+                }
+                Some(crate::staging_acl::StagingAclStatus::UnsafeTarget { reason }) => {
+                    warn!(database = database_name, reason = %reason, "Skipped automatic staging ACL grant");
+                }
+                _ => {}
+            }
+        }
         std::fs::create_dir_all(&daemon_dir)?;
 
         // Detect competing foreign backup tools (e.g. SqlBak) scoped to this DB, backup type, & stable staging root (#35, #89, #66)!
@@ -401,7 +443,28 @@ impl BackupProducer for MsSqlBackupProducer {
                 },
             )
             .await
-            .map_err(|e| PipelineError::Producer(format!("MS SQL backup/verify failed: {e}")))?;
+            .map_err(|e| {
+                let raw = e.to_string();
+                let is_windows_target = !server_staging_root.to_string_lossy().starts_with('/');
+                let detected_acct = if is_local_mssql {
+                    crate::staging_acl::detect_local_mssql_service_account(
+                        self.target.instance_name.as_deref(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(translated) = format_mssql_actionable_error(
+                    &raw,
+                    database_name,
+                    &server_staging_root.to_string_lossy(),
+                    detected_acct.as_deref(),
+                    is_windows_target,
+                ) {
+                    PipelineError::Producer(translated)
+                } else {
+                    PipelineError::Producer(format!("MS SQL backup/verify failed: {raw}"))
+                }
+            })?;
 
         let original_size_bytes = std::fs::metadata(&daemon_file_path)
             .map_err(|e| {

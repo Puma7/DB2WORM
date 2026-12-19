@@ -87,7 +87,7 @@ impl Default for JobExecutionOptions {
             subfolder_per_database: true,
             encrypt_connection: true,
             mssql_checksum: true,
-            mssql_verify_after_backup: true,
+            mssql_verify_after_backup: false,
             mssql_sql_compression: None,
             force_copy_only: false,
             ignore_offline_databases: false,

@@ -826,6 +826,111 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         });
     }
 
+    // 6b. Explicit encryption hygiene notice when backups run unencrypted (never a false secret Fail).
+    let any_job_encrypts = cfg.jobs.iter().any(|j| j.enabled && j.compression.encrypt);
+    let legacy_encrypts = cfg.encrypt_archives && (enabled_legacy_dbs > 0 || enabled_jobs == 0);
+    if !is_hotspare && !any_job_encrypts && !legacy_encrypts {
+        checks.push(DoctorCheck {
+            name: "encryption_policy".to_string(),
+            status: CheckStatus::Warn,
+            detail: "Archive encryption is disabled — backups will be stored unencrypted on the NAS (enable 7-Zip AES-256 encryption + recovery key before storing personal/GDPR data)".to_string(),
+        });
+    }
+
+    // 6c. Cross-OS local MS SQL staging ACL check (verifies SQL Server service account can write
+    //     to staging ONLY without exposing `<data_dir>` / Secret Vault).
+    if !is_hotspare {
+        let mut seen_acl_targets: std::collections::HashSet<(std::path::PathBuf, String)> =
+            std::collections::HashSet::new();
+        let mut local_mssql_staging_targets: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
+        for db in cfg.databases.iter().filter(|d| {
+            d.enabled
+                && d.engine == DatabaseEngine::MsSql
+                && d.sql_server_staging_dir.is_none()
+                && crate::staging_acl::is_local_host(&d.host)
+        }) {
+            let root = cfg.data_dir.join("staging");
+            let inst_key = db
+                .instance_name
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if seen_acl_targets.insert((root.clone(), inst_key)) {
+                local_mssql_staging_targets.push((root, db.instance_name.clone()));
+            }
+        }
+        for job in cfg.jobs.iter().filter(|j| j.enabled) {
+            let cid = job.connection_id.trim().to_ascii_lowercase();
+            let Some(conn) = cfg.connections.iter().find(|c| {
+                c.enabled
+                    && c.id.trim().to_ascii_lowercase() == cid
+                    && c.engine == DatabaseEngine::MsSql
+                    && c.sql_server_staging_dir.is_none()
+                    && crate::staging_acl::is_local_host(&c.host)
+            }) else {
+                continue;
+            };
+            let root = job
+                .options
+                .temp_staging_dir
+                .clone()
+                .unwrap_or_else(|| cfg.data_dir.join("staging"));
+            let inst_key = conn
+                .instance_name
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if seen_acl_targets.insert((root.clone(), inst_key)) {
+                local_mssql_staging_targets.push((root, conn.instance_name.clone()));
+            }
+        }
+        for (idx, (staging_root, inst)) in local_mssql_staging_targets.into_iter().enumerate() {
+            let check_name = if idx == 0 {
+                "staging_acl".to_string()
+            } else {
+                format!("staging_acl:{}", idx + 1)
+            };
+            let dd = cfg.data_dir.clone();
+            let status = tokio::task::spawn_blocking(move || {
+                crate::staging_acl::inspect_mssql_staging_acl(&staging_root, &dd, inst.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| crate::staging_acl::StagingAclStatus::NotApplicable {
+                detail: format!("staging ACL check panicked: {e}"),
+            });
+            match status {
+                crate::staging_acl::StagingAclStatus::Ok { detail }
+                | crate::staging_acl::StagingAclStatus::NotApplicable { detail } => {
+                    checks.push(DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Ok,
+                        detail,
+                    });
+                }
+                crate::staging_acl::StagingAclStatus::NeedsManualFix {
+                    fix_command,
+                    reason,
+                    ..
+                } => {
+                    checks.push(DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: format!("{reason}. Fix: {fix_command}"),
+                    });
+                }
+                crate::staging_acl::StagingAclStatus::UnsafeTarget { reason } => {
+                    checks.push(DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: reason,
+                    });
+                }
+            }
+        }
+    }
+
     // 7. Live per-database, multi-server connection, job DBs & standby restore-task checks (#64, #102, #125)
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         checks.push(check_database_target(db, cfg.mode, &cfg.data_dir, &vault_snapshot).await);
@@ -874,6 +979,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                         &vault_snapshot,
                         conn.encrypt_connection,
                         job_requires_log,
+                        job.options.verify_after_backup,
                     )
                     .await;
                     db_chk.name = format!("job_db:{}:{}", job.id, db_name);
@@ -887,6 +993,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                     &cfg.data_dir,
                     cfg.mode,
                     job_requires_log,
+                    &vault_snapshot,
                 )
                 .await;
                 chk.name = format!("job_db:{}:*", job.id);
@@ -1001,6 +1108,7 @@ async fn check_database_target(
         vault,
         true,
         mode == OperatingMode::Production,
+        false,
     )
     .await
 }
@@ -1012,6 +1120,7 @@ async fn check_database_target_with_opts(
     vault: &SecretVault,
     encrypt_connection: bool,
     requires_log: bool,
+    verify_after_backup: bool,
 ) -> DoctorCheck {
     let check_name = format!("db:{}", db.name);
     match db.engine {
@@ -1082,8 +1191,8 @@ async fn check_database_target_with_opts(
                         name: check_name,
                         status: CheckStatus::Fail,
                         detail: format!(
-                            "SQL login lacks BACKUP DATABASE permission on '{}'",
-                            db.name
+                            "SQL login lacks BACKUP DATABASE/LOG permission on '{}' (grant database role `db_backupoperator` on [{}]; keep server role on `public`)",
+                            db.name, db.name
                         ),
                     };
                 }
@@ -1095,6 +1204,40 @@ async fn check_database_target_with_opts(
                     };
                 }
             }
+            let meta_note = match client.check_metadata_permissions().await {
+                Ok(perms) => {
+                    if verify_after_backup && !perms.can_create_db {
+                        return DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "Job has `verify_after_backup = true` (RESTORE VERIFYONLY), which requires `CREATE DATABASE` in `master` for '{}'. Recommended least-privilege fix: disable `verify_after_backup` (keeps WITH CHECKSUM + msdb metadata + 7-Zip/SHA-256), or run `USE [master]; GRANT CREATE DATABASE TO [<login>];` (never `dbcreator`).",
+                                db.name
+                            ),
+                        };
+                    }
+                    if !perms.can_read_msdb_metadata() && !perms.can_create_db {
+                        return DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "SQL login lacks read-only `SELECT` on `msdb.dbo.backupset`, `msdb.dbo.backupmediafamily`, and `msdb.dbo.backupfile` (and has no `CREATE DATABASE` fallback) for '{}'. Grant read-only `SELECT` on those 3 `msdb` tables.",
+                                db.name
+                            ),
+                        };
+                    }
+                    if perms.can_read_msdb_metadata() {
+                        if verify_after_backup {
+                            ", metadata=msdb+VERIFYONLY"
+                        } else {
+                            ", metadata=msdb-least-privilege"
+                        }
+                    } else {
+                        ", metadata=RESTORE-HEADERONLY"
+                    }
+                }
+                Err(_) => "",
+            };
             let svc_note = client
                 .inspect_server_services()
                 .await
@@ -1109,7 +1252,7 @@ async fn check_database_target_with_opts(
                 name: check_name,
                 status: CheckStatus::Ok,
                 detail: format!(
-                    "MS SQL online (recovery={}, size={} MiB{svc_note})",
+                    "MS SQL online (recovery={}, size={} MiB{meta_note}{svc_note})",
                     info.recovery_model,
                     info.data_size_bytes / (1024 * 1024)
                 ),
@@ -1386,18 +1529,39 @@ async fn check_all_non_system_job_target(
     data_dir: &std::path::Path,
     _mode: OperatingMode,
     requires_log: bool,
+    vault: &SecretVault,
 ) -> DoctorCheck {
     let check_name = format!("job_db:{}:*", job.id);
     let probe_target = conn.to_database_target("master", &job.options);
     match conn.engine {
         DatabaseEngine::PostgreSql => {
+            let password = match conn
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(env_name) => match vault.resolve(env_name) {
+                    Some(secret) => Some(secret),
+                    None => {
+                        return DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "Missing PostgreSQL password '{env_name}' (env or Secret Vault)"
+                            ),
+                        };
+                    }
+                },
+                None => vault.resolve("DB2WORM_DB_PASSWORD"),
+            };
             let mut pg_cfg = PgConfig::new(
                 conn.host.clone(),
                 conn.port.unwrap_or(DEFAULT_POSTGRES_PORT),
                 conn.username
                     .clone()
                     .unwrap_or_else(|| "postgres".to_string()),
-                None,
+                password,
             );
             pg_cfg.command_timeout_secs = 10;
             pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
@@ -1406,16 +1570,51 @@ async fn check_all_non_system_job_target(
             } else if pg_cfg.ca_cert_path.is_some() {
                 pg_cfg.ssl_mode = "verify-ca".to_string();
             }
-            match check_pg_tool_version(&pg_cfg, "pg_dump").await {
-                Ok(ver) => DoctorCheck {
+            let ver = match check_pg_tool_version(&pg_cfg, "pg_dump").await {
+                Ok(ver) => ver,
+                Err(err) => {
+                    return DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "PostgreSQL AllNonSystem tool `pg_dump` unavailable: {err}"
+                        ),
+                    };
+                }
+            };
+            if let Err(err) = check_pg_tool_version(&pg_cfg, "pg_restore").await {
+                return DoctorCheck {
                     name: check_name,
-                    status: CheckStatus::Ok,
-                    detail: format!("PostgreSQL AllNonSystem tool `pg_dump` ready ({ver})"),
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "PostgreSQL AllNonSystem tool `pg_restore` unavailable for dump verification: {err}"
+                    ),
+                };
+            }
+            match discover_postgres_databases(&pg_cfg).await {
+                Ok(dbs) => {
+                    let user_count = dbs.iter().filter(|d| d.name != "postgres").count();
+                    DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Ok,
+                        detail: format!(
+                            "PostgreSQL AllNonSystem authenticated ({user_count} user database(s), {ver})"
+                        ),
+                    }
+                }
+                Err(PgError::ToolNotFound(_)) => DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Warn,
+                    detail: format!(
+                        "PostgreSQL AllNonSystem `pg_dump` & `pg_restore` ready ({ver}), but `psql` is not installed to verify credentials"
+                    ),
                 },
                 Err(err) => DoctorCheck {
                     name: check_name,
                     status: CheckStatus::Fail,
-                    detail: format!("PostgreSQL AllNonSystem tool `pg_dump` unavailable: {err}"),
+                    detail: format!(
+                        "PostgreSQL AllNonSystem authentication/discovery failed: {err}"
+                    ),
                 },
             }
         }
@@ -1477,7 +1676,21 @@ async fn check_all_non_system_job_target(
                     continue;
                 }
                 if !matches!(client.check_backup_privileges(&info.name).await, Ok(true)) {
-                    issues.push(format!("{}: lacks BACKUP DATABASE privilege", info.name));
+                    issues.push(format!(
+                        "{}: lacks BACKUP DATABASE/LOG privilege (grant `db_backupoperator` or switch job to Selected databases)",
+                        info.name
+                    ));
+                }
+            }
+            if let Ok(perms) = client.check_metadata_permissions().await {
+                if job.options.verify_after_backup && !perms.can_create_db {
+                    issues.push(
+                        "verify_after_backup=true (RESTORE VERIFYONLY) requires CREATE DATABASE in master (disable verify_after_backup for least-privilege msdb mode)".to_string(),
+                    );
+                } else if !perms.can_read_msdb_metadata() && !perms.can_create_db {
+                    issues.push(
+                        "SQL login lacks read-only SELECT on msdb.dbo.backupset/backupmediafamily/backupfile (and has no CREATE DATABASE fallback)".to_string(),
+                    );
                 }
             }
             if !issues.is_empty() {
@@ -1805,6 +2018,77 @@ mod tests {
                 .checks
                 .iter()
                 .any(|c| c.name == "standby_state" && c.status == CheckStatus::Fail)
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_warns_on_unencrypted_policy_and_rejects_unsafe_staging_acl_overlap() {
+        let dir = tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(worm_dir.join("DB2WORM")).unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir);
+        cfg.storage.smb_unc = None;
+        cfg.connections.push(crate::jobs::DbmsConnectionConfig {
+            id: "local-sql".to_string(),
+            name: "Local SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: Some("WAWISERVER".to_string()),
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        let mut job = crate::jobs::BackupJobConfig {
+            id: "job-unsafe-stage".to_string(),
+            name: "Unsafe Staging".to_string(),
+            connection_id: "local-sql".to_string(),
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: vec!["eazybusiness".to_string()],
+            enabled: true,
+            ..Default::default()
+        };
+        job.compression.encrypt = false;
+        // Deliberately point temp_staging_dir at data_dir itself -> staging_acl MUST Fail!
+        job.options.temp_staging_dir = Some(data_dir);
+        cfg.jobs.push(job);
+
+        let rep = run_doctor(&cfg, Locale::En).await;
+        // Missing DB2WORM_7Z_PASSWORD must NOT fail `secrets` when encryption is off
+        assert!(
+            rep.checks
+                .iter()
+                .any(|c| c.name == "secrets" && c.status == CheckStatus::Ok),
+            "unencrypted job should not fail secrets check: {:?}",
+            rep.checks
+        );
+        assert!(
+            rep.checks
+                .iter()
+                .any(|c| c.name == "encryption_policy" && c.status == CheckStatus::Warn),
+            "unencrypted policy should emit Warn check: {:?}",
+            rep.checks
+        );
+        assert!(
+            rep.checks.iter().any(|c| c.name == "staging_acl"
+                && c.status == CheckStatus::Fail
+                && c.detail.contains("Secret Vault")),
+            "overlapping staging/data_dir must fail staging_acl: {:?}",
+            rep.checks
         );
     }
 }

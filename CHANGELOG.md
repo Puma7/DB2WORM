@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Cross-OS Automatic Staging ACLs, `staging_acl` Doctor Check & Actionable SQL Error Translation (`staging_acl.rs`, `producers.rs`, `doctor.rs`, `packaging/linux/install.sh`):** Automatically detects local MS SQL Server service accounts via OS tools (`sc.exe qc` on Windows — no SQL `VIEW SERVER STATE` required — and `id -u mssql` on Linux) and provisions inherited Modify/RWX permissions strictly on the staging directory while keeping `<data_dir>` and the Secret Vault locked down. Added a read-only `staging_acl` check and `encryption_policy` hygiene warning in `db2wormd doctor`, enhanced PostgreSQL `AllNonSystem` doctor verification (`psql` authentication + `pg_restore` check), and translated raw SQL Server errors (`3201` / OS Error 5 / EACCES, `262` `CREATE DATABASE`, and `BACKUP` denied) into concise actionable messages with exact `icacls` / `setfacl` / SQL fix commands.
+
+### Changed
+- **Ultra-Least-Privilege MS SQL Backup Metadata (`db2worm-db-mssql`, `jobs.rs`, `doctor.rs`):** Read post-backup LSN headers and logical filelists directly from `msdb.dbo.backupset`, `msdb.dbo.backupmediafamily`, and `msdb.dbo.backupfile` via read-only `SELECT` (falling back to `RESTORE HEADERONLY`/`FILELISTONLY` for legacy logins) and made optional `RESTORE VERIFYONLY` (`verify_after_backup`) opt-in by default (`false`, while keeping `BACKUP ... WITH CHECKSUM`, 7-Zip integrity checks, SHA-256 verification, and Hotspare `DBCC CHECKDB` active). Pure MS SQL backup logins now need **only** `db_backupoperator` per target database + read-only `SELECT` on those 3 `msdb` tables — zero `CREATE DATABASE`, zero `dbcreator`, and zero `VIEW SERVER STATE`.
+
 ## [1.0.0-rc.15] - 2026-12-19
 
 ### Added
