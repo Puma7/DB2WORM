@@ -18,17 +18,19 @@ pub use maintenance::{
     MSDB_SLICE_DAYS, MsSqlReadinessIssue, evaluate_database_readiness, plan_msdb_weekly_slices,
 };
 pub use sql::{
-    CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
-    MsSqlStepRecovery, MsSqlVolumeInfo, RESTORE_TEST_EXTENDED_PROPERTY_NAME,
-    SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg, SqlServiceInfo,
-    TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
-    build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
-    build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
-    build_mssql_restore_step_sql, build_mssql_restore_step_sql_with_checksum,
-    build_relocate_dest_path, build_relocate_file_stem, build_sql_like_prefix_pattern,
-    convert_backup_window_to_utc, decode_backup_type_code, derive_linux_volume_dir,
-    evaluate_checkdb_rows, is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident,
-    quote_literal,
+    CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MSDB_BACKUP_FILELIST_QUERY,
+    MSDB_BACKUP_HEADER_QUERY, MSDB_METADATA_PERMS_QUERY, MsSqlBackupOptions,
+    MsSqlMetadataPermissions, MsSqlStepRecovery, MsSqlVolumeInfo,
+    RESTORE_TEST_EXTENDED_PROPERTY_NAME, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY,
+    SqlCompressionArg, SqlServiceInfo, TargetDbState, VOLUME_FREE_SPACE_QUERY,
+    build_foreign_backups_query, build_mssql_check_restore_test_marker_sql,
+    build_mssql_checkdb_sql, build_mssql_drop_db_sql, build_mssql_kick_sessions_sql,
+    build_mssql_mark_restore_test_sql, build_mssql_promote_sql, build_mssql_restore_step_sql,
+    build_mssql_restore_step_sql_with_checksum, build_relocate_dest_path, build_relocate_file_stem,
+    build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
+    decode_msdb_backup_type_char, derive_linux_volume_dir, evaluate_checkdb_rows,
+    format_mssql_actionable_error, is_checkdb_corruption_row, naive_server_local_to_utc,
+    quote_ident, quote_literal,
 };
 
 #[cfg(test)]
@@ -193,7 +195,98 @@ mod tests {
         assert!(!def_opts.copy_only);
         assert_eq!(def_opts.compression, SqlCompressionArg::DoNotCompress);
         assert!(def_opts.checksum);
-        assert!(def_opts.verify_after_backup);
+        assert!(!def_opts.verify_after_backup);
+
+        // msdb backup type decoder & metadata permissions helper
+        assert_eq!(
+            decode_msdb_backup_type_char("D", "full.bak").unwrap(),
+            BackupKind::Full
+        );
+        assert_eq!(
+            decode_msdb_backup_type_char(" i ", "diff.bak").unwrap(),
+            BackupKind::Diff
+        );
+        assert_eq!(
+            decode_msdb_backup_type_char("L", "log.trn").unwrap(),
+            BackupKind::Log
+        );
+        assert!(decode_msdb_backup_type_char("X", "bad.bak").is_err());
+
+        let lp_perms = MsSqlMetadataPermissions {
+            can_read_backupset: true,
+            can_read_mediafamily: true,
+            can_read_backupfile: true,
+            can_create_db: false,
+        };
+        assert!(lp_perms.can_read_msdb_metadata());
+        assert!(
+            !MsSqlMetadataPermissions {
+                can_read_backupfile: false,
+                ..lp_perms
+            }
+            .can_read_msdb_metadata()
+        );
+        assert!(MSDB_BACKUP_HEADER_QUERY.contains("msdb.dbo.backupset"));
+        assert!(MSDB_BACKUP_HEADER_QUERY.contains("last_recovery_fork_guid AS recovery_fork_id"));
+        assert!(!MSDB_BACKUP_HEADER_QUERY.contains("bs.recovery_fork_id"));
+        assert!(MSDB_BACKUP_FILELIST_QUERY.contains("msdb.dbo.backupfile"));
+        assert!(MSDB_METADATA_PERMS_QUERY.contains("CREATE ANY DATABASE"));
+
+        // Actionable error translation (Windows OS Error 5, Linux EACCES, CREATE DATABASE 262, BACKUP denied)
+        let win_acl = format_mssql_actionable_error(
+            "Token error: 'Cannot open backup device 'C:\\ProgramData\\DB2WORM\\data\\staging\\x.bak'. Operating system error 5(Zugriff verweigert).' (code: 3201)",
+            "eazybusiness",
+            r"C:\ProgramData\DB2WORM\data\staging",
+            Some(r"NT SERVICE\MSSQL$WAWISERVER"),
+            true,
+        )
+        .unwrap();
+        assert!(win_acl.contains("icacls 'C:\\ProgramData\\DB2WORM\\data\\staging' /grant 'NT SERVICE\\MSSQL$WAWISERVER:(OI)(CI)M'"));
+
+        let lin_acl = format_mssql_actionable_error(
+            "Cannot open backup device '/var/lib/db2worm/staging/x.bak'. Operating system error 13(Permission denied).",
+            "ERP",
+            "/var/lib/db2worm/staging",
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(lin_acl.contains(
+            "setfacl -m u:db2worm:rwx,u:mssql:rwx,m::rwx -d -m u:db2worm:rwx,u:mssql:rwx,m::rwx '/var/lib/db2worm/staging'"
+        ));
+
+        let create_db = format_mssql_actionable_error(
+            "Token error: 'CREATE DATABASE permission denied in database 'master'.' (code: 262)",
+            "eazybusiness",
+            r"C:\ProgramData\DB2WORM\data\staging",
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(create_db.contains("msdb.dbo.backupfile"));
+        assert!(create_db.contains("never grant `dbcreator`"));
+
+        let backup_denied = format_mssql_actionable_error(
+            "BACKUP DATABASE permission denied in database 'UNICORN2'.",
+            "UNICORN2",
+            r"C:\ProgramData\DB2WORM\data\staging",
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(backup_denied.contains("db_backupoperator"));
+        assert!(backup_denied.contains("[UNICORN2]"));
+
+        assert!(
+            format_mssql_actionable_error(
+                "Some unrelated network timeout",
+                "db",
+                "/s",
+                None,
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]

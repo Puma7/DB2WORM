@@ -12,12 +12,14 @@ use crate::chain::BackupHeaderInfo;
 use crate::config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 use crate::error::MsSqlError;
 use crate::sql::{
-    CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
-    MsSqlVolumeInfo, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg,
-    SqlServiceInfo, TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
-    build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
-    build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
-    build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
+    CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MSDB_BACKUP_FILELIST_QUERY,
+    MSDB_BACKUP_HEADER_QUERY, MSDB_METADATA_PERMS_QUERY, MsSqlBackupOptions,
+    MsSqlMetadataPermissions, MsSqlVolumeInfo, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY,
+    SqlCompressionArg, SqlServiceInfo, TargetDbState, VOLUME_FREE_SPACE_QUERY,
+    build_foreign_backups_query, build_mssql_check_restore_test_marker_sql,
+    build_mssql_checkdb_sql, build_mssql_drop_db_sql, build_mssql_kick_sessions_sql,
+    build_mssql_mark_restore_test_sql, build_mssql_promote_sql, build_sql_like_prefix_pattern,
+    convert_backup_window_to_utc, decode_backup_type_code, decode_msdb_backup_type_char,
     derive_linux_volume_dir, evaluate_checkdb_rows, is_checkdb_corruption_row, quote_ident,
     quote_literal,
 };
@@ -163,6 +165,41 @@ impl MsSqlClient {
         }
         .ok_or_else(|| MsSqlError::MissingBackupHeader("check_backup_privileges".to_string()))?;
         Ok(row.try_get::<i32, _>("can_backup")?.unwrap_or(0) == 1)
+    }
+
+    /// Checks read-only `msdb` metadata permissions (`backupset`/`backupmediafamily`/`backupfile`)
+    /// and `CREATE DATABASE` / `CREATE ANY DATABASE` availability in one query.
+    pub async fn check_metadata_permissions(
+        &mut self,
+    ) -> Result<MsSqlMetadataPermissions, MsSqlError> {
+        self.ensure_not_poisoned("check_metadata_permissions")?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let row = match tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(MSDB_METADATA_PERMS_QUERY)
+                .await?
+                .into_row()
+                .await
+        })
+        .await
+        {
+            Ok(inner) => inner?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: "check_metadata_permissions".to_string(),
+                    timeout_secs,
+                });
+            }
+        }
+        .ok_or_else(|| MsSqlError::MissingBackupHeader("check_metadata_permissions".to_string()))?;
+
+        Ok(MsSqlMetadataPermissions {
+            can_read_backupset: row.try_get::<i32, _>("can_read_backupset")?.unwrap_or(0) == 1,
+            can_read_mediafamily: row.try_get::<i32, _>("can_read_mediafamily")?.unwrap_or(0) == 1,
+            can_read_backupfile: row.try_get::<i32, _>("can_read_backupfile")?.unwrap_or(0) == 1,
+            can_create_db: row.try_get::<i32, _>("can_create_db")?.unwrap_or(0) == 1,
+        })
     }
 
     /// Queries SQL Server version string and current login info.
@@ -613,12 +650,142 @@ impl MsSqlClient {
             };
         }
 
-        let mut header = self
-            .read_backup_header_with_offsets(target_file_path, pre_offset_mins, post_offset_mins)
-            .await?;
-        // Capture logical filelist for FULL, DIFF, and LOG so newly added `.ndf`/`.ldf` files
-        // are always available for `WITH MOVE` relocation (#122).
-        header.logical_files = self.read_backup_filelist(target_file_path).await?;
+        // Primary least-privilege path: read LSN header & logical filelist directly from `msdb`
+        // (requires only read-only `SELECT` on `msdb`, zero `CREATE DATABASE` in `master`).
+        // Fall back to `RESTORE HEADERONLY` + `RESTORE FILELISTONLY` for legacy logins that have
+        // `CREATE DATABASE` without `msdb` `SELECT`.
+        match self
+            .read_backup_header_and_filelist_from_msdb(
+                database_name,
+                target_file_path,
+                pre_offset_mins,
+                post_offset_mins,
+            )
+            .await
+        {
+            Ok(header) => Ok(header),
+            Err(msdb_err) => {
+                tracing::warn!(
+                    db = database_name,
+                    target = target_file_path,
+                    error = %msdb_err,
+                    "msdb backup metadata lookup unavailable; falling back to RESTORE HEADERONLY/FILELISTONLY"
+                );
+                let mut header = self
+                    .read_backup_header_with_offsets(
+                        target_file_path,
+                        pre_offset_mins,
+                        post_offset_mins,
+                    )
+                    .await?;
+                // Capture logical filelist for FULL, DIFF, and LOG so newly added `.ndf`/`.ldf` files
+                // are always available for `WITH MOVE` relocation (#122).
+                header.logical_files = self.read_backup_filelist(target_file_path).await?;
+                Ok(header)
+            }
+        }
+    }
+
+    async fn read_backup_header_and_filelist_from_msdb(
+        &mut self,
+        database_name: &str,
+        target_file_path: &str,
+        start_utc_offset_minutes: i32,
+        finish_utc_offset_minutes: i32,
+    ) -> Result<BackupHeaderInfo, MsSqlError> {
+        self.ensure_not_poisoned("msdb backup header lookup")?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let row = match tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .query(
+                    MSDB_BACKUP_HEADER_QUERY,
+                    &[&database_name, &target_file_path],
+                )
+                .await?
+                .into_row()
+                .await
+        })
+        .await
+        {
+            Ok(inner) => inner?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: "msdb backup header lookup".to_string(),
+                    timeout_secs,
+                });
+            }
+        }
+        .ok_or_else(|| {
+            MsSqlError::MissingBackupHeader(format!(
+                "{target_file_path}: no matching msdb.dbo.backupset row found for '{database_name}'"
+            ))
+        })?;
+
+        let backup_set_id = row.try_get::<i32, _>("backup_set_id")?.ok_or_else(|| {
+            MsSqlError::MissingBackupHeader(format!(
+                "{target_file_path}: msdb backup_set_id missing"
+            ))
+        })?;
+        let mut header = parse_msdb_header_row(
+            target_file_path,
+            &row,
+            start_utc_offset_minutes,
+            finish_utc_offset_minutes,
+        )?;
+
+        let file_rows = match tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .query(MSDB_BACKUP_FILELIST_QUERY, &[&backup_set_id])
+                .await?
+                .into_first_result()
+                .await
+        })
+        .await
+        {
+            Ok(inner) => inner?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: "msdb backup filelist lookup".to_string(),
+                    timeout_secs,
+                });
+            }
+        };
+
+        let mut files = Vec::with_capacity(file_rows.len());
+        for frow in file_rows {
+            let logical_name = frow
+                .try_get::<&str, _>("logical_name")?
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let physical_name = frow
+                .try_get::<&str, _>("physical_name")?
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let file_type = frow
+                .try_get::<&str, _>("file_type")?
+                .unwrap_or("D")
+                .trim()
+                .to_string();
+            let size_bytes = extract_optional_u64(&frow, "file_size");
+            if !logical_name.is_empty() {
+                files.push(MsSqlLogicalFile {
+                    logical_name,
+                    physical_name,
+                    file_type,
+                    size_bytes,
+                });
+            }
+        }
+        if files.is_empty() {
+            return Err(MsSqlError::MissingBackupHeader(format!(
+                "{target_file_path}: msdb.dbo.backupfile returned no logical files for backup_set_id={backup_set_id}"
+            )));
+        }
+        header.logical_files = files;
         Ok(header)
     }
 
@@ -1122,6 +1289,78 @@ async fn connect_tcp(
     }
     // Dial via `(host, port)` tuple so bare and bracketed IPv6 literals connect cleanly (#71).
     Ok(TcpStream::connect((host_clean, port)).await?)
+}
+
+fn parse_msdb_header_row(
+    file_path: &str,
+    row: &Row,
+    start_utc_offset_minutes: i32,
+    finish_utc_offset_minutes: i32,
+) -> Result<BackupHeaderInfo, MsSqlError> {
+    let raw_type = row.try_get::<&str, _>("backup_type")?.ok_or_else(|| {
+        MsSqlError::MissingBackupHeader(format!("{file_path}: msdb backup_type missing"))
+    })?;
+    let backup_kind = decode_msdb_backup_type_char(raw_type, file_path)?;
+
+    let database_name = row
+        .try_get::<&str, _>("database_name")?
+        .unwrap_or_default()
+        .to_string();
+    if database_name.trim().is_empty() {
+        return Err(MsSqlError::MissingBackupHeader(format!(
+            "{file_path}: msdb database_name is empty"
+        )));
+    }
+
+    let first_lsn = extract_lsn(row, "first_lsn", file_path)?;
+    let last_lsn = extract_lsn(row, "last_lsn", file_path)?;
+    let checkpoint_lsn = extract_lsn(row, "checkpoint_lsn", file_path)?;
+    let database_backup_lsn = extract_lsn(row, "database_backup_lsn", file_path)?;
+
+    let backup_set_guid = row
+        .try_get::<Uuid, _>("backup_set_uuid")?
+        .map(|u| u.to_string())
+        .ok_or_else(|| {
+            MsSqlError::MissingBackupHeader(format!("{file_path}: msdb backup_set_uuid missing"))
+        })?;
+    let differential_base_guid = row
+        .try_get::<Uuid, _>("differential_base_guid")?
+        .map(|u| u.to_string());
+    let recovery_fork_id = row
+        .try_get::<Uuid, _>("recovery_fork_id")?
+        .map(|u| u.to_string())
+        .ok_or_else(|| {
+            MsSqlError::MissingBackupHeader(format!("{file_path}: msdb recovery_fork_id missing"))
+        })?;
+
+    let start_local = extract_naive_datetime(row, "backup_start_date", file_path)?;
+    let finish_local = extract_naive_datetime(row, "backup_finish_date", file_path)?;
+    let (backup_start_utc, backup_finish_utc) = convert_backup_window_to_utc(
+        start_local,
+        finish_local,
+        start_utc_offset_minutes,
+        finish_utc_offset_minutes,
+    );
+
+    Ok(BackupHeaderInfo {
+        file_path: file_path.to_string(),
+        database_name,
+        backup_kind,
+        is_copy_only: extract_sql_bool(row, "is_copy_only").unwrap_or(false),
+        is_damaged: extract_sql_bool(row, "is_damaged").unwrap_or(false),
+        first_lsn,
+        last_lsn,
+        checkpoint_lsn,
+        database_backup_lsn,
+        backup_set_guid,
+        differential_base_guid,
+        recovery_fork_id,
+        backup_start_utc,
+        backup_finish_utc,
+        server_utc_offset_minutes: Some(finish_utc_offset_minutes),
+        logical_files: Vec::new(),
+        has_backup_checksums: extract_sql_bool(row, "has_backup_checksums"),
+    })
 }
 
 fn parse_header_row(
