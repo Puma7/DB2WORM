@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use base64::Engine as _;
 use db2worm_core::{OperationId, atomic_replace_file, sanitize_identifier};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -14,7 +16,13 @@ use crate::config::{DaemonConfig, UpdateChannel, UpdateConfig};
 pub const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const MAX_UPDATE_ASSET_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_SUMS_BYTES: u64 = 1024 * 1024;
+const MAX_SIG_BYTES: u64 = 1024;
 const MAX_RELEASES_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Official DB2WORM Ed25519 release-signing public key pinned at compile time (#17).
+pub const OFFICIAL_RELEASE_PUBLIC_KEY_PEM: &str = include_str!("../keys/release-signing.pub.pem");
+const ED25519_SPKI_DER_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
 const MAX_REDIRECTS: usize = 5;
 const MAX_RELEASE_NOTES_CHARS: usize = 4_000;
 const HTTP_TIMEOUT_SECS: u64 = 30;
@@ -50,6 +58,12 @@ pub enum UpdateError {
 
     #[error("Release '{0}' is missing a compatible platform installer or SHA256SUMS.txt")]
     MissingAsset(String),
+
+    #[error("Release '{0}' is missing detached signature asset SHA256SUMS.txt.sig")]
+    MissingSignature(String),
+
+    #[error("Ed25519 signature verification failed for SHA256SUMS.txt: {0}")]
+    SignatureInvalid(String),
 
     #[error("Update asset exceeds maximum allowed size ({0} bytes)")]
     AssetTooLarge(u64),
@@ -244,6 +258,7 @@ pub struct SelectedRelease {
     pub version: SemVer,
     pub asset: Option<GitHubAsset>,
     pub sha256sums_asset: Option<GitHubAsset>,
+    pub sha256sums_sig_asset: Option<GitHubAsset>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -261,6 +276,7 @@ pub struct UpdateCheckResult {
     pub asset_name: Option<String>,
     pub asset_size_bytes: Option<u64>,
     pub sha256sums_available: bool,
+    pub signature_available: bool,
     pub can_auto_install: bool,
     pub install_mode: String,
     pub summary: String,
@@ -396,11 +412,17 @@ pub fn select_latest_release(
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
         .cloned();
+    let sha256sums_sig_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
+        .cloned();
     Some(SelectedRelease {
         release: rel.clone(),
         version: ver,
         asset,
         sha256sums_asset,
+        sha256sums_sig_asset,
     })
 }
 
@@ -455,6 +477,111 @@ fn pick_platform_asset_for_arch<'a>(
         // Never fall back to a different CPU architecture on Linux (avoids Exec format error, #60).
         TargetPlatform::LinuxTarGz => by_suffix(&format!("-linux-{arch}.tar.gz")),
     }
+}
+
+/// Parses an Ed25519 verifying key from either standard SPKI PEM (`-----BEGIN PUBLIC KEY-----`)
+/// or raw 32-byte Base64 (#17). Fails closed on any unexpected format or length.
+pub fn parse_ed25519_public_key(raw: &str) -> Result<[u8; 32], UpdateError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UpdateError::SignatureInvalid(
+            "public key is empty".to_string(),
+        ));
+    }
+    let decoded = if trimmed.contains("-----BEGIN PUBLIC KEY-----") {
+        let Some(after_begin) = trimmed.split("-----BEGIN PUBLIC KEY-----").nth(1) else {
+            return Err(UpdateError::SignatureInvalid(
+                "malformed PEM public key header".to_string(),
+            ));
+        };
+        let Some((pem_body, _)) = after_begin.split_once("-----END PUBLIC KEY-----") else {
+            return Err(UpdateError::SignatureInvalid(
+                "missing PEM public key footer".to_string(),
+            ));
+        };
+        let compact: String = pem_body
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .map_err(|e| {
+                UpdateError::SignatureInvalid(format!("invalid PEM Base64 encoding: {e}"))
+            })?;
+        if der.len() != 44 || der[..12] != ED25519_SPKI_DER_PREFIX {
+            return Err(UpdateError::SignatureInvalid(
+                "PEM public key is not a valid Ed25519 SubjectPublicKeyInfo".to_string(),
+            ));
+        }
+        der[12..44].to_vec()
+    } else {
+        let compact: String = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .map_err(|e| UpdateError::SignatureInvalid(format!("invalid Base64 public key: {e}")))?
+    };
+    decoded.try_into().map_err(|v: Vec<u8>| {
+        UpdateError::SignatureInvalid(format!(
+            "expected 32-byte raw Ed25519 public key, got {} bytes",
+            v.len()
+        ))
+    })
+}
+
+fn resolve_release_public_key(override_key: Option<&[u8; 32]>) -> Result<[u8; 32], UpdateError> {
+    if let Some(key) = override_key {
+        return Ok(*key);
+    }
+    if let Ok(env_key) = std::env::var("DB2WORM_UPDATE_PUBLIC_KEY")
+        && !env_key.trim().is_empty()
+    {
+        return parse_ed25519_public_key(&env_key);
+    }
+    parse_ed25519_public_key(OFFICIAL_RELEASE_PUBLIC_KEY_PEM)
+}
+
+/// Verifies a detached Ed25519 signature (`SHA256SUMS.txt.sig`) over raw `SHA256SUMS.txt` bytes (#17).
+/// Accepts raw 64-byte binary signatures (OpenSSL `-rawin`) or Base64-encoded 64-byte signatures.
+pub fn verify_sha256sums_signature(
+    sums_bytes: &[u8],
+    sig_bytes: &[u8],
+    public_key_raw: &[u8; 32],
+) -> Result<(), UpdateError> {
+    let raw_sig: [u8; 64] = if sig_bytes.len() == 64 {
+        sig_bytes.try_into().map_err(|_| {
+            UpdateError::SignatureInvalid("invalid 64-byte signature slice".to_string())
+        })?
+    } else {
+        let text = std::str::from_utf8(sig_bytes).map_err(|_| {
+            UpdateError::SignatureInvalid(format!(
+                "expected 64-byte raw or Base64 Ed25519 signature, got {} binary bytes",
+                sig_bytes.len()
+            ))
+        })?;
+        let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .map_err(|e| {
+                UpdateError::SignatureInvalid(format!("invalid Base64 signature encoding: {e}"))
+            })?;
+        decoded.try_into().map_err(|v: Vec<u8>| {
+            UpdateError::SignatureInvalid(format!(
+                "expected 64-byte Ed25519 signature, got {} bytes",
+                v.len()
+            ))
+        })?
+    };
+    UnparsedPublicKey::new(&ED25519, public_key_raw)
+        .verify(sums_bytes, &raw_sig)
+        .map_err(|_| {
+            UpdateError::SignatureInvalid(
+                "detached Ed25519 signature does not match SHA256SUMS.txt and pinned key"
+                    .to_string(),
+            )
+        })
 }
 
 /// Verifies `actual_sha256_hex` against a standard `sha256sum` manifest (`SHA256SUMS.txt`).
@@ -586,6 +713,7 @@ async fn check_for_updates_with_base_url(
             asset_name: None,
             asset_size_bytes: None,
             sha256sums_available: false,
+            signature_available: false,
             can_auto_install: false,
             install_mode: platform.as_str().to_string(),
             summary: format!("No published {} release found yet.", channel.as_str()),
@@ -596,8 +724,9 @@ async fn check_for_updates_with_base_url(
     let is_pre = sel.release.prerelease || sel.version.is_prerelease();
     let notes = truncate_notes(sel.release.body.as_deref().unwrap_or(""));
     let sha_ok = sel.sha256sums_asset.is_some();
+    let sig_ok = sel.sha256sums_sig_asset.is_some();
     let asset_ok = sel.asset.is_some();
-    let can_auto_install = update_available && sha_ok && asset_ok;
+    let can_auto_install = update_available && sha_ok && sig_ok && asset_ok;
     let summary = if update_available {
         format!(
             "Update available: {} (current: v{})",
@@ -628,13 +757,15 @@ async fn check_for_updates_with_base_url(
         asset_name: sel.asset.as_ref().map(|a| a.name.clone()),
         asset_size_bytes: sel.asset.as_ref().map(|a| a.size),
         sha256sums_available: sha_ok,
+        signature_available: sig_ok,
         can_auto_install,
         install_mode: platform.as_str().to_string(),
         summary,
     })
 }
 
-/// Downloads, SHA-256 verifies against `SHA256SUMS.txt`, and stages/applies an update.
+/// Downloads, Ed25519-signature-verifies `SHA256SUMS.txt`, SHA-256 verifies the installer,
+/// and stages/applies an update (#17).
 pub async fn apply_verified_update(
     cfg: &DaemonConfig,
     config_path: &Path,
@@ -653,6 +784,7 @@ pub async fn apply_verified_update(
         GITHUB_API_BASE_URL,
         false,
         MAX_UPDATE_ASSET_BYTES,
+        None,
     )
     .await
 }
@@ -668,10 +800,12 @@ async fn apply_verified_update_with_options(
     api_base: &str,
     allow_loopback_http: bool,
     max_asset_bytes: u64,
+    verifying_key_override: Option<&[u8; 32]>,
 ) -> Result<UpdateApplyResult, UpdateError> {
     if running_jobs > 0 {
         return Err(UpdateError::BackupInProgress(running_jobs));
     }
+    let verifying_key = resolve_release_public_key(verifying_key_override)?;
     let channel = channel_override.unwrap_or(cfg.updates.channel);
     let repo = validate_github_repo(&cfg.updates.repo)?;
     let sel = fetch_and_select_release(api_base, &repo, channel, platform, allow_loopback_http)
@@ -702,13 +836,38 @@ async fn apply_verified_update_with_options(
     let sums_asset = sel
         .sha256sums_asset
         .ok_or_else(|| UpdateError::MissingAsset(sel.release.tag_name.clone()))?;
+    let sig_asset = sel
+        .sha256sums_sig_asset
+        .ok_or_else(|| UpdateError::MissingSignature(sel.release.tag_name.clone()))?;
 
     if asset.size > max_asset_bytes {
         return Err(UpdateError::AssetTooLarge(asset.size));
     }
 
+    let safe_asset_name = validate_asset_name(&asset.name)?;
+    // Bind asset filename to the selected release tag so a signed SHA256SUMS.txt from an older
+    // release cannot be replayed against a newer release tag (#17).
+    let expected_prefix = format!(
+        "db2worm-{}-",
+        sel.release.tag_name.trim().to_ascii_lowercase()
+    );
+    if !safe_asset_name
+        .to_ascii_lowercase()
+        .starts_with(&expected_prefix)
+    {
+        return Err(UpdateError::SignatureInvalid(format!(
+            "asset filename '{safe_asset_name}' does not match release tag '{}'",
+            sel.release.tag_name
+        )));
+    }
+
     validate_download_url_for_repo(
         &sums_asset.browser_download_url,
+        Some(&repo),
+        allow_loopback_http,
+    )?;
+    validate_download_url_for_repo(
+        &sig_asset.browser_download_url,
         Some(&repo),
         allow_loopback_http,
     )?;
@@ -719,7 +878,6 @@ async fn apply_verified_update_with_options(
     )?;
 
     let safe_tag = sanitize_identifier(&sel.release.tag_name);
-    let safe_asset_name = validate_asset_name(&asset.name)?;
 
     let client = build_http_client(DOWNLOAD_TIMEOUT_SECS, allow_loopback_http)?;
     let sums_resp = client
@@ -735,6 +893,24 @@ async fn apply_verified_update_with_options(
     }
     let sums_bytes =
         read_response_bytes_capped(sums_resp, MAX_SUMS_BYTES, "SHA256SUMS.txt").await?;
+
+    let sig_resp = client
+        .get(&sig_asset.browser_download_url)
+        .send()
+        .await
+        .map_err(|e| UpdateError::Http(format!("downloading SHA256SUMS.txt.sig failed: {e}")))?;
+    if !sig_resp.status().is_success() {
+        return Err(UpdateError::Http(format!(
+            "SHA256SUMS.txt.sig HTTP {}",
+            sig_resp.status()
+        )));
+    }
+    let sig_bytes =
+        read_response_bytes_capped(sig_resp, MAX_SIG_BYTES, "SHA256SUMS.txt.sig").await?;
+
+    // Verify detached Ed25519 signature BEFORE creating staging dirs or downloading the installer!
+    verify_sha256sums_signature(&sums_bytes, &sig_bytes, &verifying_key)?;
+
     let sums_txt = String::from_utf8(sums_bytes)
         .map_err(|e| UpdateError::Http(format!("SHA256SUMS.txt is not valid UTF-8: {e}")))?;
 
@@ -1483,6 +1659,21 @@ mod tests {
         let payload = b"db2worm-verified-update-payload-v1.0.0-rc.9";
         let good_sha = hex::encode(Sha256::digest(payload));
         let bad_sha = "0".repeat(64);
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("kp");
+        let test_pub_key: [u8; 32] = ring::signature::KeyPair::public_key(&kp)
+            .as_ref()
+            .try_into()
+            .expect("32-byte pubkey");
+        let wrong_pkcs8 =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).expect("wrong keygen");
+        let wrong_kp =
+            ring::signature::Ed25519KeyPair::from_pkcs8(wrong_pkcs8.as_ref()).expect("wrong kp");
+        let wrong_pub_key: [u8; 32] = ring::signature::KeyPair::public_key(&wrong_kp)
+            .as_ref()
+            .try_into()
+            .expect("32-byte wrong pubkey");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1519,17 +1710,30 @@ mod tests {
                         "name": "SHA256SUMS.txt",
                         "browser_download_url": format!("{base}/dl/SHA256SUMS.txt"),
                         "size": 200
+                    },
+                    {
+                        "name": "SHA256SUMS.txt.sig",
+                        "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.sig"),
+                        "size": 64
                     }
                 ]
             }
         ])
         .to_string();
-        let bad_rel_json = rel_json.replace("/dl/SHA256SUMS.txt", "/dl/SHA256SUMS_BAD.txt");
+        let bad_rel_json = rel_json
+            .replace("/dl/SHA256SUMS.txt.sig", "/dl/SHA256SUMS_BAD.txt.sig")
+            .replace("/dl/SHA256SUMS.txt\"", "/dl/SHA256SUMS_BAD.txt\"");
 
         let good_sums = format!(
             "{good_sha}  db2worm-v1.0.0-rc.9-linux-x64.tar.gz\n{good_sha}  db2worm-v1.0.0-rc.9-windows-x64.msi\n{good_sha}  db2worm-v1.0.0-rc.9-windows-x64.zip\n"
         );
+        let good_sig = kp.sign(good_sums.as_bytes()).as_ref().to_vec();
         let bad_sums = format!("{bad_sha}  db2worm-v1.0.0-rc.9-linux-x64.tar.gz\n");
+        let bad_sig = kp.sign(bad_sums.as_bytes()).as_ref().to_vec();
+        let mut tampered_sums = good_sums.clone();
+        tampered_sums.push('#');
+        let tampered_sig = good_sig.clone();
+        let wrong_sig = wrong_kp.sign(good_sums.as_bytes()).as_ref().to_vec();
 
         let app = Router::new()
             .route(
@@ -1610,6 +1814,11 @@ mod tests {
                                         "name": "SHA256SUMS.txt",
                                         "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
                                         "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt.sig",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt.sig"),
+                                        "size": 64
                                     }
                                 ]
                             }])
@@ -1639,6 +1848,11 @@ mod tests {
                                         "name": "SHA256SUMS.txt",
                                         "browser_download_url": format!("{b}/dl/missing-sums"),
                                         "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt.sig",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt.sig"),
+                                        "size": 64
                                     }
                                 ]
                             }])
@@ -1668,6 +1882,11 @@ mod tests {
                                         "name": "SHA256SUMS.txt",
                                         "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
                                         "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt.sig",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt.sig"),
+                                        "size": 64
                                     }
                                 ]
                             }])
@@ -1697,8 +1916,125 @@ mod tests {
                 get(move || async move { good_sums.clone() }),
             )
             .route(
+                "/dl/SHA256SUMS.txt.sig",
+                get(move || async move { good_sig.clone() }),
+            )
+            .route(
                 "/dl/SHA256SUMS_BAD.txt",
                 get(move || async move { bad_sums.clone() }),
+            )
+            .route(
+                "/dl/SHA256SUMS_BAD.txt.sig",
+                get(move || async move { bad_sig.clone() }),
+            )
+            .route(
+                "/dl/SHA256SUMS_TAMPERED.txt",
+                get(move || async move { tampered_sums.clone() }),
+            )
+            .route(
+                "/dl/SHA256SUMS_TAMPERED.txt.sig",
+                get(move || async move { tampered_sig.clone() }),
+            )
+            .route(
+                "/dl/SHA256SUMS_WRONG.txt.sig",
+                get(move || async move { wrong_sig.clone() }),
+            )
+            .route(
+                "/repos/Puma7/NOSIG/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [
+                                    {
+                                        "name": "db2worm-v2.0.0-linux-x64.tar.gz",
+                                        "browser_download_url": format!("{b}/dl/linux.tar.gz"),
+                                        "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
+                                        "size": 100
+                                    }
+                                ]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/Puma7/TAMPERED_SUMS/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [
+                                    {
+                                        "name": "db2worm-v2.0.0-linux-x64.tar.gz",
+                                        "browser_download_url": format!("{b}/dl/linux.tar.gz"),
+                                        "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS_TAMPERED.txt"),
+                                        "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt.sig",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS_TAMPERED.txt.sig"),
+                                        "size": 64
+                                    }
+                                ]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/Puma7/TAG_MISMATCH/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [
+                                    {
+                                        "name": "db2worm-v1.0.0-rc.9-linux-x64.tar.gz",
+                                        "browser_download_url": format!("{b}/dl/linux.tar.gz"),
+                                        "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
+                                        "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt.sig",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt.sig"),
+                                        "size": 64
+                                    }
+                                ]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
             )
             .route(
                 "/repos/Puma7/LATEST_FALLBACK/releases",
@@ -1742,6 +2078,11 @@ mod tests {
                                         "name": "SHA256SUMS.txt",
                                         "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
                                         "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt.sig",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt.sig"),
+                                        "size": 64
                                     }
                                 ]
                             }])
@@ -1775,6 +2116,11 @@ mod tests {
                                         "name": "SHA256SUMS.txt",
                                         "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
                                         "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt.sig",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt.sig"),
+                                        "size": 64
                                     }
                                 ]
                             }])
@@ -1834,6 +2180,7 @@ mod tests {
         .await
         .expect("rc check");
         assert!(rc_res.update_available);
+        assert!(rc_res.signature_available);
         assert!(rc_res.can_auto_install);
         assert_eq!(rc_res.latest_tag.as_deref(), Some("v1.0.0-rc.9"));
 
@@ -1867,6 +2214,7 @@ mod tests {
             &base,
             true,
             MAX_UPDATE_ASSET_BYTES,
+            Some(&test_pub_key),
         )
         .await;
         assert!(matches!(busy, Err(UpdateError::BackupInProgress(1))));
@@ -1882,6 +2230,7 @@ mod tests {
             &base,
             true,
             MAX_UPDATE_ASSET_BYTES,
+            Some(&test_pub_key),
         )
         .await;
         assert!(matches!(downgrade, Err(UpdateError::NotNewer { .. })));
@@ -1897,6 +2246,7 @@ mod tests {
             &base,
             true,
             MAX_UPDATE_ASSET_BYTES,
+            Some(&test_pub_key),
         )
         .await;
         assert!(matches!(mismatch, Err(UpdateError::TagMismatch { .. })));
@@ -1917,6 +2267,7 @@ mod tests {
                 &base,
                 true,
                 MAX_UPDATE_ASSET_BYTES,
+                Some(&test_pub_key),
             )
             .await
             .expect("verified apply");
@@ -1941,6 +2292,7 @@ mod tests {
             &base,
             true,
             16,
+            Some(&test_pub_key),
         )
         .await;
         assert!(matches!(
@@ -1961,11 +2313,107 @@ mod tests {
             &base,
             true,
             MAX_UPDATE_ASSET_BYTES,
+            Some(&test_pub_key),
         )
         .await;
         assert!(matches!(redir, Err(UpdateError::Http(_))));
 
-        // 7. Bad SHA-256 deletes temporary file and fails cleanly.
+        // 6d. Detached Ed25519 signature checks fail closed (#17):
+        // missing sig, tampered SHA256SUMS.txt, wrong signing key, and cross-tag replay.
+        let nosig_check = check_for_updates_with_base_url(
+            &UpdateConfig {
+                channel: UpdateChannel::Stable,
+                repo: "Puma7/NOSIG".to_string(),
+            },
+            "1.0.0-rc.7",
+            Some(UpdateChannel::Stable),
+            TargetPlatform::LinuxTarGz,
+            &base,
+            true,
+        )
+        .await
+        .expect("nosig check");
+        assert!(!nosig_check.signature_available);
+        assert!(!nosig_check.can_auto_install);
+
+        cfg.updates.repo = "Puma7/NOSIG".to_string();
+        assert!(matches!(
+            apply_verified_update_with_options(
+                &cfg,
+                "1.0.0-rc.7",
+                Some(UpdateChannel::Stable),
+                None,
+                0,
+                TargetPlatform::LinuxTarGz,
+                &base,
+                true,
+                MAX_UPDATE_ASSET_BYTES,
+                Some(&test_pub_key),
+            )
+            .await,
+            Err(UpdateError::MissingSignature(_))
+        ));
+
+        let tampered_dir = cfg.data_dir.join("updates").join("v2.0.0");
+        cfg.updates.repo = "Puma7/TAMPERED_SUMS".to_string();
+        assert!(matches!(
+            apply_verified_update_with_options(
+                &cfg,
+                "1.0.0-rc.7",
+                Some(UpdateChannel::Stable),
+                None,
+                0,
+                TargetPlatform::LinuxTarGz,
+                &base,
+                true,
+                MAX_UPDATE_ASSET_BYTES,
+                Some(&test_pub_key),
+            )
+            .await,
+            Err(UpdateError::SignatureInvalid(_))
+        ));
+        assert!(
+            !tampered_dir.exists(),
+            "staging dir must NOT be created when Ed25519 signature verification fails (#17)"
+        );
+
+        cfg.updates.repo = "Puma7/DB2WORM".to_string();
+        assert!(matches!(
+            apply_verified_update_with_options(
+                &cfg,
+                "1.0.0-rc.7",
+                Some(UpdateChannel::Prerelease),
+                None,
+                0,
+                TargetPlatform::LinuxTarGz,
+                &base,
+                true,
+                MAX_UPDATE_ASSET_BYTES,
+                Some(&wrong_pub_key),
+            )
+            .await,
+            Err(UpdateError::SignatureInvalid(_))
+        ));
+
+        cfg.updates.repo = "Puma7/TAG_MISMATCH".to_string();
+        assert!(matches!(
+            apply_verified_update_with_options(
+                &cfg,
+                "1.0.0-rc.7",
+                Some(UpdateChannel::Stable),
+                None,
+                0,
+                TargetPlatform::LinuxTarGz,
+                &base,
+                true,
+                MAX_UPDATE_ASSET_BYTES,
+                Some(&test_pub_key),
+            )
+            .await,
+            Err(UpdateError::SignatureInvalid(_))
+        ));
+
+        // 7. Bad SHA-256 deletes temporary file and fails cleanly (with validly signed bad_sums).
         cfg.updates.repo = "Puma7/BADSHA".to_string();
         let bad = apply_verified_update_with_options(
             &cfg,
@@ -1977,6 +2425,7 @@ mod tests {
             &base,
             true,
             MAX_UPDATE_ASSET_BYTES,
+            Some(&test_pub_key),
         )
         .await;
         assert!(matches!(bad, Err(UpdateError::ChecksumMismatch { .. })));
@@ -1993,6 +2442,7 @@ mod tests {
             &base,
             true,
             MAX_UPDATE_ASSET_BYTES,
+            Some(&test_pub_key),
         )
         .await;
         assert!(matches!(none, Err(UpdateError::NoMatchingRelease(_))));
@@ -2046,6 +2496,7 @@ mod tests {
                 &base,
                 true,
                 MAX_UPDATE_ASSET_BYTES,
+                Some(&test_pub_key),
             )
             .await;
             match expect_kind {
@@ -2165,6 +2616,59 @@ mod tests {
         assert!(
             msi_msg.contains("MSI package") && !msi_msg.contains("portable ZIP"),
             "fallback MSI must describe MSI instructions: {msi_msg}"
+        );
+    }
+
+    #[test]
+    fn ed25519_public_key_and_signature_helpers_cover_pem_b64_and_raw_modes() {
+        // Pinned official release public key MUST parse cleanly to 32 raw bytes (#17).
+        let official = parse_ed25519_public_key(OFFICIAL_RELEASE_PUBLIC_KEY_PEM)
+            .expect("pinned release public key must be valid Ed25519 SPKI PEM");
+        let b64_key = base64::engine::general_purpose::STANDARD.encode(official);
+        assert_eq!(parse_ed25519_public_key(&b64_key).unwrap(), official);
+
+        assert!(parse_ed25519_public_key("").is_err());
+        assert!(parse_ed25519_public_key("not-base64!!!").is_err());
+        assert!(parse_ed25519_public_key("-----BEGIN PUBLIC KEY-----\nAAAA").is_err());
+        assert!(
+            parse_ed25519_public_key(
+                "-----BEGIN PUBLIC KEY-----\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n-----END PUBLIC KEY-----"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ed25519_public_key(&base64::engine::general_purpose::STANDARD.encode([0u8; 16]))
+                .is_err()
+        );
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("kp");
+        let pub_raw: [u8; 32] = ring::signature::KeyPair::public_key(&kp)
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let payload = b"abc123  db2worm-v1.0.0-linux-x64.tar.gz\n";
+        let raw_sig = kp.sign(payload);
+        assert!(verify_sha256sums_signature(payload, raw_sig.as_ref(), &pub_raw).is_ok());
+
+        let b64_sig = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(raw_sig.as_ref())
+        );
+        assert!(verify_sha256sums_signature(payload, b64_sig.as_bytes(), &pub_raw).is_ok());
+        assert!(verify_sha256sums_signature(payload, b"short", &pub_raw).is_err());
+        assert!(verify_sha256sums_signature(payload, &[0xff; 3], &pub_raw).is_err());
+        assert!(verify_sha256sums_signature(b"tampered", raw_sig.as_ref(), &pub_raw).is_err());
+        assert!(
+            verify_sha256sums_signature(
+                payload,
+                base64::engine::general_purpose::STANDARD
+                    .encode([0u8; 32])
+                    .as_bytes(),
+                &pub_raw
+            )
+            .is_err()
         );
     }
 }

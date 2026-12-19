@@ -307,7 +307,7 @@ db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --outp
 ```
 
 - **Automatisierte CI-Qualitätsmatrix (`.github/workflows/ci.yml`):** Pfad-/Crate-Erkennung, Cross-Platform-Builds & Tests (`ubuntu-latest` + `windows-latest`), **`>= 95 %` Zeilen-Testabdeckung** (`cargo-llvm-cov`) und **8 parallele `cargo-mutants`-Suites** über alle kritischen Crates mit **0 überlebenden Mutanten**. Die **CodeQL**-Sicherheitsanalyse läuft über das GitHub-Standard-Setup.
-- **Automatisierte Releases (`.github/workflows/release.yml`):** Ein Tag `v1.0.0-rc.x` veröffentlicht automatisch ein **Pre-release**; `v1.0.0` veröffentlicht **Latest** mit Windows-MSI + Portable-ZIP, Linux-TAR.GZ (jeweils mit beim Build SHA-256-verifiziertem 7-Zip `26.06`) sowie `SHA256SUMS.txt`.
+- **Automatisierte Releases (`.github/workflows/release.yml`):** Ein Tag `v1.0.0-rc.x` veröffentlicht automatisch ein **Pre-release**; `v1.0.0` veröffentlicht **Latest** mit Windows-MSI + Portable-ZIP, Linux-TAR.GZ (jeweils mit beim Build SHA-256-verifiziertem 7-Zip `26.06`), `SHA256SUMS.txt` sowie einer detached Ed25519-Signatur (`SHA256SUMS.txt.sig`), die der Updater Fail-Closed prüft.
 
 ---
 

@@ -224,14 +224,33 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-files
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and sign with Ed25519 (#17)
         working-directory: release-files
-        run: sha256sum db2worm-* > SHA256SUMS.txt
+        env:
+          DB2WORM_RELEASE_SIGNING_KEY: ${{ secrets.DB2WORM_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          sha256sum db2worm-* > SHA256SUMS.txt
+          if [[ -z "${DB2WORM_RELEASE_SIGNING_KEY:-}" ]]; then
+            echo "ERROR: DB2WORM_RELEASE_SIGNING_KEY secret is not configured; refusing to publish unsigned release (#17)." >&2
+            exit 1
+          fi
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          chmod 600 "${KEY_FILE}"
+          printf '%s\n' "${DB2WORM_RELEASE_SIGNING_KEY}" > "${KEY_FILE}"
+          openssl pkeyutl -sign -inkey "${KEY_FILE}" -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          rm -f "${KEY_FILE}"
+          openssl pkeyutl -verify -pubin \
+            -inkey "${GITHUB_WORKSPACE}/crates/db2worm-daemon/keys/release-signing.pub.pem" \
+            -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
