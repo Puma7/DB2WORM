@@ -1949,8 +1949,7 @@ pub fn describe_restore_test_target(
             if !cfg.schedule.restore_test_enabled {
                 return RestoreTestTargetKind::Disabled;
             }
-            let enabled_dbs: Vec<&DatabaseTargetConfig> =
-                cfg.databases.iter().filter(|d| d.enabled).collect();
+            let enabled_dbs: Vec<_> = cfg.databases.iter().filter(|d| d.enabled).collect();
             if !enabled_dbs.is_empty() {
                 let mut first_conn = None;
                 let mut all_covered = true;
