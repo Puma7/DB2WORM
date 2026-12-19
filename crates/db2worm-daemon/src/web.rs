@@ -88,6 +88,25 @@ const MAX_WEB_BODY_BYTES: usize = 64 * 1024;
 const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
 const APP_CSS: &str = include_str!("../templates/app.css");
 const APP_JS: &str = include_str!("../templates/app.js");
+const PRESET_TIMEZONES: &[&str] = &[
+    "UTC",
+    "Europe/Berlin",
+    "Europe/Vienna",
+    "Europe/Zurich",
+    "Europe/London",
+    "Europe/Paris",
+    "Europe/Amsterdam",
+    "Europe/Warsaw",
+    "Europe/Madrid",
+    "Europe/Rome",
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "Asia/Tokyo",
+    "Asia/Singapore",
+    "Australia/Sydney",
+];
 
 fn app_css_version() -> &'static str {
     static VER: OnceLock<String> = OnceLock::new();
@@ -1232,6 +1251,7 @@ pub struct SettingsForm {
     pub restore_test_minute_utc: Option<String>,
     pub encrypt_archives_present: Option<String>,
     pub encrypt_archives: Option<String>,
+    pub recovery_key_confirmed_present: Option<String>,
     pub recovery_key_confirmed: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
@@ -1880,6 +1900,8 @@ struct SettingsTemplate {
     cfg_update_repo: String,
     install_mode_label: String,
     cfg_encrypt_archives: bool,
+    cutover_encryption_enabled: bool,
+    cutover_archive_passwords_ready: bool,
     has_enabled_targets: bool,
     storage_secret_ready: bool,
     next_runs_summary: String,
@@ -2200,6 +2222,49 @@ async fn dashboard_handler(
             );
         }
     }
+    // Also surface explicitly selected databases from enabled `[[jobs]]` so uncovered job DBs
+    // are never hidden from `latest_recoverable` (#40).
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        if job.selection_mode != DatabaseSelectionMode::Selected {
+            continue;
+        }
+        let Some(conn) = cfg
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id) && c.enabled)
+        else {
+            continue;
+        };
+        let eng_key = format!("{:?}", conn.engine);
+        for db_name in &job.selected_databases {
+            let trimmed = db_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let db_key = db2worm_core::db_name_key(conn.engine, trimmed);
+            if !summary_by_key
+                .keys()
+                .any(|(e, n, _)| e == &eng_key && n == &db_key)
+            {
+                summary_by_key.insert(
+                    (eng_key.clone(), db_key, String::new()),
+                    db2worm_catalog::DatabaseSummary {
+                        database_name: trimmed.to_string(),
+                        engine: conn.engine,
+                        source_id: None,
+                        latest_full_utc: None,
+                        latest_diff_utc: None,
+                        latest_log_utc: None,
+                        latest_uploaded_utc: None,
+                        recoverable_until_utc: None,
+                        backup_count: 0,
+                        total_archive_bytes: 0,
+                        worm_level: WormProtectionLevel::Standard,
+                    },
+                );
+            }
+        }
+    }
     let all_summaries: Vec<_> = summary_by_key.into_values().collect();
 
     // Report conservative minimum recoverable timestamp across all tracked DBs (never hide an uncovered DB behind max, #9)!
@@ -2279,11 +2344,18 @@ async fn dashboard_handler(
     let is_first_run =
         cfg.databases.is_empty() && cfg.jobs.is_empty() && cfg.restore_tasks.is_empty();
     let enabled_restore_tasks = cfg.restore_tasks.iter().filter(|t| t.enabled).count();
+    let enabled_task_ids: HashSet<String> = cfg
+        .restore_tasks
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| t.id.trim().to_ascii_lowercase())
+        .collect();
     let hotspare_synced_count = sb_state
         .entries
         .values()
         .filter(|e| {
-            e.last_sync_utc.is_some()
+            enabled_task_ids.contains(&e.task_id.trim().to_ascii_lowercase())
+                && e.last_sync_utc.is_some()
                 && e.last_error.is_none()
                 && e.last_checkdb_passed != Some(false)
         })
@@ -2292,19 +2364,26 @@ async fn dashboard_handler(
         sb_state
             .entries
             .values()
+            .filter(|e| enabled_task_ids.contains(&e.task_id.trim().to_ascii_lowercase()))
             .filter_map(|e| e.last_sync_utc)
             .max(),
     );
     let latest_checkdb_entry = sb_state
         .entries
         .values()
-        .filter(|e| e.last_checkdb_passed == Some(false))
+        .filter(|e| {
+            enabled_task_ids.contains(&e.task_id.trim().to_ascii_lowercase())
+                && e.last_checkdb_passed == Some(false)
+        })
         .max_by_key(|e| e.last_checkdb_utc)
         .or_else(|| {
             sb_state
                 .entries
                 .values()
-                .filter(|e| e.last_checkdb_utc.is_some())
+                .filter(|e| {
+                    enabled_task_ids.contains(&e.task_id.trim().to_ascii_lowercase())
+                        && e.last_checkdb_utc.is_some()
+                })
                 .max_by_key(|e| e.last_checkdb_utc)
         });
     let (hotspare_last_checkdb, hotspare_checkdb_state) = match latest_checkdb_entry {
@@ -2343,17 +2422,29 @@ async fn dashboard_handler(
     };
     let fmt_next = |act: ScheduledAction| {
         next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
-            || "none".to_string(),
+            || if locale == Locale::De { "aus" } else { "none" }.to_string(),
             |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
         )
     };
-    let next_runs_summary = match cfg.mode {
-        OperatingMode::Test => format!(
+    let next_runs_summary = match (cfg.mode, locale) {
+        (OperatingMode::Test, Locale::De) => format!(
+            "Nächste Läufe — FULL (COPY_ONLY): {} | Restore-Test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Test, Locale::En) => format!(
             "Next runs — FULL(COPY_ONLY): {} | Restore test: {}",
             fmt_next(full_action),
             fmt_next(ScheduledAction::RestoreTest)
         ),
-        OperatingMode::Production => format!(
+        (OperatingMode::Production, Locale::De) => format!(
+            "Nächste Läufe — FULL: {} | DIFF: {} | LOG: {} | Restore-Test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::Diff),
+            fmt_next(ScheduledAction::Log),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Production, Locale::En) => format!(
             "Next runs — FULL: {} | DIFF: {} | LOG: {} | Restore test: {}",
             fmt_next(full_action),
             fmt_next(ScheduledAction::Diff),
@@ -2405,7 +2496,12 @@ async fn dashboard_handler(
         nav_settings: chrome.nav_settings,
         css_version: chrome.css_version,
         current_path: "/".to_string(),
-        page_title: "Overview".to_string(),
+        page_title: if locale == Locale::De {
+            "Übersicht"
+        } else {
+            "Overview"
+        }
+        .to_string(),
         kpi_recoverable: kpi_recoverable.to_string(),
         kpi_databases: kpi_databases.to_string(),
         kpi_storage: kpi_storage.to_string(),
@@ -3114,10 +3210,14 @@ async fn save_settings_handler(
             .as_deref()
             .is_some_and(|v| v == "true" || v == "on" || v == "1");
     }
-    candidate.recovery_key_confirmed = form
-        .recovery_key_confirmed
-        .as_deref()
-        .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    if form.recovery_key_confirmed_present.as_deref() == Some("1")
+        || form.recovery_key_confirmed.is_some()
+    {
+        candidate.recovery_key_confirmed = form
+            .recovery_key_confirmed
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    }
 
     let clean_opt =
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -3212,7 +3312,7 @@ async fn save_settings_handler(
                     .map(|t| t.bot_token_env.clone())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string()),
-                bot_token: None,
+                bot_token: existing.and_then(|t| t.bot_token.clone()),
                 api_base_url: existing.and_then(|t| t.api_base_url.clone()),
             });
         } else {
@@ -4205,13 +4305,17 @@ async fn test_storage_connection_handler(
         .smb_password_once
         .filter(|s| !s.is_empty())
         .map(SecretString::new);
-    let smb_pw = smb_pw_once.clone().or_else(|| {
-        if same_smb_target {
-            resolve_secret(&saved_cfg.data_dir, "DB2WORM_SMB_PASSWORD")
-        } else {
-            None
-        }
-    });
+    let smb_pw = if let Some(pw) = smb_pw_once.clone() {
+        Some(pw)
+    } else if same_smb_target {
+        let dd = saved_cfg.data_dir.clone();
+        tokio::task::spawn_blocking(move || resolve_secret(&dd, "DB2WORM_SMB_PASSWORD"))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     let outcome: Result<(String, Vec<String>), String> = async {
         // Prevent sending stored daemon env credentials to arbitrary unsaved hosts (#92).
@@ -4262,23 +4366,48 @@ async fn test_storage_connection_handler(
                 local_root.join(&clean_base)
             };
             let mut count = 0usize;
-            if let Ok(mut rd) = tokio::fs::read_dir(&sub_path).await {
-                while let Ok(Some(_)) = rd.next_entry().await {
-                    count += 1;
+            match tokio::fs::read_dir(&sub_path).await {
+                Ok(mut rd) => {
+                    while rd
+                        .next_entry()
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "Local storage subdirectory '{}' is not readable: {e}",
+                                sub_path.display()
+                            )
+                        })?
+                        .is_some()
+                    {
+                        count += 1;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Local storage subdirectory '{}' is not readable: {e}",
+                        sub_path.display()
+                    ));
                 }
             }
             count
         } else {
+            let is_s3 = test_cfg.storage.s3_endpoint.is_some();
             let backend = open_configured_storage(&test_cfg, smb_pw.as_ref())
                 .await
                 .map_err(|e| e.to_string())?;
             let list_res = match backend.list_dir(&clean_base).await {
                 Ok(entries) => Ok(entries.len()),
-                Err(_) => backend
-                    .ensure_dir(&clean_base)
-                    .await
-                    .map(|()| 0)
-                    .map_err(|e| e.to_string()),
+                Err(db2worm_storage::StorageError::NotFound(_))
+                    if !is_s3 && !clean_base.is_empty() =>
+                {
+                    backend
+                        .ensure_dir(&clean_base)
+                        .await
+                        .map(|()| 0)
+                        .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string()),
             };
             let _ = backend.close().await;
             list_res?
@@ -5579,12 +5708,15 @@ async fn quick_save_connection_handler(
             }
         },
     };
-    let instance_name = req
-        .instance_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let instance_name = if engine == DatabaseEngine::MsSql {
+        req.instance_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let windows_auth = engine == DatabaseEngine::MsSql && req.windows_auth;
     let username = req
         .username
@@ -7084,6 +7216,18 @@ fn render_settings_page(
     let vault_file_display = vault_file_path(&cfg.data_dir).display().to_string();
     let has_enabled_targets =
         cfg.databases.iter().any(|d| d.enabled) || cfg.jobs.iter().any(|j| j.enabled);
+    let enabled_enc_jobs: Vec<_> = cfg
+        .jobs
+        .iter()
+        .filter(|j| j.enabled && j.compression.encrypt)
+        .collect();
+    // Match DaemonConfig::validate() (`config.rs:364-365`) so checklist readiness never disagrees with Cutover.
+    let cutover_encryption_enabled = cfg.encrypt_archives || !enabled_enc_jobs.is_empty();
+    let cutover_archive_passwords_ready = (!cfg.encrypt_archives || seven_zip_password_env_set)
+        && enabled_enc_jobs.iter().all(|j| {
+            let key = j.compression.password_env.trim();
+            !key.is_empty() && vault_snap.source_for(key).is_configured()
+        });
     let storage_secret_ready = match active_storage_type.as_str() {
         "local" => true,
         "s3" => s3_keys_env_set,
@@ -7157,25 +7301,6 @@ fn render_settings_page(
         .as_ref()
         .map(|t| t.chat_id.clone())
         .unwrap_or_default();
-    const PRESET_TIMEZONES: &[&str] = &[
-        "UTC",
-        "Europe/Berlin",
-        "Europe/Vienna",
-        "Europe/Zurich",
-        "Europe/London",
-        "Europe/Paris",
-        "Europe/Amsterdam",
-        "Europe/Warsaw",
-        "Europe/Madrid",
-        "Europe/Rome",
-        "America/New_York",
-        "America/Chicago",
-        "America/Denver",
-        "America/Los_Angeles",
-        "Asia/Tokyo",
-        "Asia/Singapore",
-        "Australia/Sydney",
-    ];
     let cfg_timezone_is_preset = PRESET_TIMEZONES
         .iter()
         .any(|z| z.eq_ignore_ascii_case(cfg.server.timezone.trim()));
@@ -7253,6 +7378,8 @@ fn render_settings_page(
         cfg_update_repo: cfg.updates.repo.clone(),
         install_mode_label,
         cfg_encrypt_archives: cfg.encrypt_archives,
+        cutover_encryption_enabled,
+        cutover_archive_passwords_ready,
         has_enabled_targets,
         storage_secret_ready,
         next_runs_summary,
@@ -8628,7 +8755,11 @@ async fn save_server_and_smtp_handler(
             host: smtp_host,
             port,
             username: get_s("smtp_username").unwrap_or_default(),
-            password: None,
+            password: candidate
+                .notify
+                .smtp
+                .as_ref()
+                .and_then(|s| s.password.clone()),
             from: get_s("smtp_from").unwrap_or_default(),
             to,
             tls_mode,
@@ -8768,7 +8899,11 @@ async fn save_connection_handler(
         engine,
         host: get_s("host").unwrap_or_else(|| "127.0.0.1".to_string()),
         port,
-        instance_name: get_s("instance_name"),
+        instance_name: if engine == DatabaseEngine::MsSql {
+            get_s("instance_name")
+        } else {
+            None
+        },
         windows_auth,
         username: get_s("username"),
         password_env: password_env.clone(),
@@ -9007,7 +9142,8 @@ async fn save_restore_task_handler(
         enabled: get_b("enabled"),
         source_job_id: get_s("source_job_id"),
         source_database: get_s("source_database").unwrap_or_else(|| "*".to_string()),
-        source_worm_subdir: get_s("source_worm_subdir")
+        source_worm_subdir: extract_urlencoded_field(&body, "source_worm_subdir")
+            .map(|s| s.trim().to_string())
             .unwrap_or_else(|| current.storage.subdir.clone()),
         target_connection_id: get_s("target_connection_id").unwrap_or_default(),
         target_database_name: get_s("target_database_name"),
@@ -9524,12 +9660,14 @@ async fn preview_restore_task_handler(
 
     // Prefer live WORM manifest scan so dedicated Warm-Standby Server B (empty SQLite) works
     // identically to Server A; fall back to local catalog (offloaded via spawn_blocking) if needed (#126).
-    let subdir = if task.source_worm_subdir.trim().is_empty() {
-        cfg.storage.subdir.clone()
-    } else {
-        task.source_worm_subdir.clone()
-    };
-    let smb_pw = resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+    // Preserve explicit empty `source_worm_subdir` (`""` = share root, matching live sync & #72).
+    let subdir = task.source_worm_subdir.trim().to_string();
+    let dd_smb = cfg.data_dir.clone();
+    let smb_pw =
+        tokio::task::spawn_blocking(move || resolve_secret(&dd_smb, "DB2WORM_SMB_PASSWORD"))
+            .await
+            .ok()
+            .flatten();
     let mut manifests: Vec<db2worm_core::BackupManifest> = Vec::new();
     let mut worm_err: Option<String> = None;
     match check_network_gate(&cfg).await {
@@ -9875,26 +10013,10 @@ async fn setup_wizards_handler(
         .unwrap_or(DEFAULT_TELEGRAM_BOT_TOKEN_ENV)
         .to_string();
 
-    let cfg_timezone_is_preset = matches!(
-        cfg_for_bg.server.timezone.as_str(),
-        "" | "UTC"
-            | "Europe/Berlin"
-            | "Europe/Vienna"
-            | "Europe/Zurich"
-            | "Europe/London"
-            | "Europe/Paris"
-            | "Europe/Amsterdam"
-            | "Europe/Warsaw"
-            | "Europe/Madrid"
-            | "Europe/Rome"
-            | "America/New_York"
-            | "America/Chicago"
-            | "America/Denver"
-            | "America/Los_Angeles"
-            | "Asia/Tokyo"
-            | "Asia/Singapore"
-            | "Australia/Sydney"
-    );
+    let cfg_timezone_is_preset = cfg_for_bg.server.timezone.trim().is_empty()
+        || PRESET_TIMEZONES
+            .iter()
+            .any(|z| z.eq_ignore_ascii_case(cfg_for_bg.server.timezone.trim()));
 
     let detected_os = format!(
         "{} ({})",
@@ -10455,7 +10577,7 @@ fn apply_wizard_storage_and_notify(candidate: &mut DaemonConfig, input: WizardSt
                     .map(|t| t.bot_token_env.clone())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string()),
-                bot_token: None,
+                bot_token: existing.and_then(|t| t.bot_token.clone()),
                 api_base_url: existing.and_then(|t| t.api_base_url.clone()),
             });
         } else {
@@ -10478,6 +10600,41 @@ fn hotspare_collides_with_backup_source(
         source_database,
         target_database_name,
     )
+}
+
+fn unique_wizard_connection_id(
+    conns: &[DbmsConnectionConfig],
+    base_slug: &str,
+    engine: DatabaseEngine,
+    host: &str,
+    port: Option<u16>,
+    instance_name: Option<&str>,
+) -> String {
+    let matches_endpoint = |c: &DbmsConnectionConfig| {
+        c.engine == engine
+            && c.host.eq_ignore_ascii_case(host)
+            && c.port == port
+            && c.instance_name
+                .as_deref()
+                .unwrap_or("")
+                .eq_ignore_ascii_case(instance_name.unwrap_or(""))
+    };
+    if let Some(existing) = conns.iter().find(|c| c.id.eq_ignore_ascii_case(base_slug)) {
+        if matches_endpoint(existing) {
+            return existing.id.clone();
+        }
+        for n in 2..=10_000u32 {
+            let cand = format!("{base_slug}-{n}");
+            if let Some(found) = conns.iter().find(|c| c.id.eq_ignore_ascii_case(&cand)) {
+                if matches_endpoint(found) {
+                    return found.id.clone();
+                }
+            } else {
+                return cand;
+            }
+        }
+    }
+    base_slug.to_string()
 }
 
 async fn wizard_apply_backup_handler(
@@ -10557,6 +10714,9 @@ async fn wizard_apply_backup_handler(
         DatabaseEngine::MsSql => format!("MS SQL ({host})"),
         DatabaseEngine::PostgreSql => format!("PostgreSQL ({host})"),
     });
+    let eff_instance = (engine == DatabaseEngine::MsSql)
+        .then(|| clean_opt(req.instance_name))
+        .flatten();
     let conn_id = clean_opt(req.connection_id)
         .filter(|id| {
             candidate
@@ -10566,11 +10726,19 @@ async fn wizard_apply_backup_handler(
         })
         .unwrap_or_else(|| {
             let slug = slugify_id(&conn_name);
-            if slug.is_empty() {
-                "wizard-primary-db".to_string()
+            let base = if slug.is_empty() {
+                "wizard-primary-db"
             } else {
-                slug
-            }
+                slug.as_str()
+            };
+            unique_wizard_connection_id(
+                &candidate.connections,
+                base,
+                engine,
+                &host,
+                port,
+                eff_instance.as_deref(),
+            )
         });
     let existing_conn = candidate
         .connections
@@ -10588,11 +10756,7 @@ async fn wizard_apply_backup_handler(
         engine,
         host,
         port,
-        instance_name: if engine == DatabaseEngine::MsSql {
-            clean_opt(req.instance_name)
-        } else {
-            None
-        },
+        instance_name: eff_instance,
         windows_auth: engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false),
         username: clean_opt(req.username),
         password_env: pw_env,
@@ -10920,10 +11084,15 @@ async fn wizard_apply_hotspare_handler(
     if let Some(name) = clean_opt(req.server_name) {
         candidate.server.server_name = name;
     }
-    candidate.server.role = if req.combined_mode.unwrap_or(false) {
-        ServerRole::Combined
-    } else {
-        ServerRole::Hotspare
+    // Preserve dedicated Hotspare role when `combined_mode` is omitted, even if paused backup
+    // jobs or legacy DB targets remain configured (scheduler pauses them while role == Hotspare).
+    let has_active_backups = current.server.role != ServerRole::Hotspare
+        && (current.jobs.iter().any(|j| j.enabled) || current.databases.iter().any(|d| d.enabled));
+    candidate.server.role = match req.combined_mode {
+        Some(true) => ServerRole::Combined,
+        Some(false) => ServerRole::Hotspare,
+        None if has_active_backups => ServerRole::Combined,
+        None => ServerRole::Hotspare,
     };
 
     let engine = match req.engine.trim().to_ascii_lowercase().as_str() {
@@ -10978,6 +11147,9 @@ async fn wizard_apply_hotspare_handler(
         DatabaseEngine::MsSql => format!("Hotspare MS SQL ({host})"),
         DatabaseEngine::PostgreSql => format!("Hotspare PostgreSQL ({host})"),
     });
+    let eff_instance = (engine == DatabaseEngine::MsSql)
+        .then(|| clean_opt(req.instance_name))
+        .flatten();
     let conn_id = clean_opt(req.connection_id)
         .filter(|id| {
             candidate
@@ -10987,11 +11159,19 @@ async fn wizard_apply_hotspare_handler(
         })
         .unwrap_or_else(|| {
             let slug = slugify_id(&conn_name);
-            if slug.is_empty() {
-                "wizard-hotspare-db".to_string()
+            let base = if slug.is_empty() {
+                "wizard-hotspare-db"
             } else {
-                slug
-            }
+                slug.as_str()
+            };
+            unique_wizard_connection_id(
+                &candidate.connections,
+                base,
+                engine,
+                &host,
+                port,
+                eff_instance.as_deref(),
+            )
         });
     let existing_conn = candidate
         .connections
@@ -11009,11 +11189,7 @@ async fn wizard_apply_hotspare_handler(
         engine,
         host,
         port,
-        instance_name: if engine == DatabaseEngine::MsSql {
-            clean_opt(req.instance_name)
-        } else {
-            None
-        },
+        instance_name: eff_instance,
         windows_auth: engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false),
         username: clean_opt(req.username),
         password_env: pw_env,
@@ -11146,16 +11322,26 @@ async fn wizard_apply_hotspare_handler(
         ));
     }
 
+    let sched_note = if candidate.server.role == ServerRole::Combined {
+        "backup schedules remain active"
+    } else {
+        "backup schedules paused"
+    };
+    let verify_label = if engine == DatabaseEngine::PostgreSql {
+        "restore verification"
+    } else {
+        "DBCC CHECKDB"
+    };
     Json(WizardApplyResponse {
         ok: true,
         summary: if dispatched.is_empty() {
             format!(
-                "Hotspare Server saved (server_role={}) — backup schedules paused, continuous sync & nightly CHECKDB active.",
+                "Hotspare Server saved (server_role={}) — {sched_note}, continuous sync & nightly {verify_label} active.",
                 candidate.server.role.as_str()
             )
         } else {
             format!(
-                "Hotspare Server activated (server_role={}) and initial Sync + DBCC CHECKDB started (job {}).",
+                "Hotspare Server activated (server_role={}) — {sched_note}, initial Sync + {verify_label} started (job {}).",
                 candidate.server.role.as_str(),
                 dispatched[0]
             )

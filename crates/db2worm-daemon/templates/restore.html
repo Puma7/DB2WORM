@@ -310,7 +310,7 @@
       <span id="rt-editor-title">{% if is_de %}Neuen Restore- / Mirror-Task anlegen{% else %}Add Restore / Warm-Standby Mirror Task{% endif %}</span>
       <span id="rt-editing-badge" class="badge badge-warn hidden"></span>
     </div>
-    <form id="standby-task-form" method="post" action="/restore/tasks/save" onreset="clearStandbyTaskEditor()">
+    <form id="standby-task-form" method="post" action="/restore/tasks/save" data-default-worm-subdir="{{ default_worm_subdir }}" onreset="clearStandbyTaskEditor()">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
       <input type="hidden" id="rt_editing_id" name="editing_id" value="" />
       <div class="field-grid-3">
@@ -457,7 +457,8 @@
     document.getElementById('rt_editing_id').value = btn.dataset.taskId || '';
     document.getElementById('rt_name').value = btn.dataset.taskName || '';
     document.getElementById('rt_source_job').value = btn.dataset.taskSourceJob || '';
-    document.getElementById('rt_source_subdir').value = btn.dataset.taskSourceSubdir || '{{ default_worm_subdir }}';
+    const defaultSubdir = document.getElementById('standby-task-form')?.dataset.defaultWormSubdir ?? '';
+    document.getElementById('rt_source_subdir').value = btn.dataset.taskSourceSubdir !== undefined ? btn.dataset.taskSourceSubdir : defaultSubdir;
     document.getElementById('rt_source_db').value = btn.dataset.taskSourceDb || '*';
     document.getElementById('rt_target_conn').value = btn.dataset.taskTargetConn || '';
     document.getElementById('rt_target_db').value = btn.dataset.taskTargetDb || '';
