@@ -670,7 +670,7 @@ jobs:
           # SCENARIO D: Ultra-Least-Privilege Backup Login (ZERO CREATE DATABASE, ZERO VIEW SERVER STATE)
           # =====================================================================
           run_sqlcmd -b -Q "
-            CREATE LOGIN [db2worm_lp] WITH PASSWORD = N'Db2Worm_Lp!2026';
+            CREATE LOGIN [db2worm_lp] WITH PASSWORD = N'LpVault#9482!Qx';
             USE [IntegrationDB];
             CREATE USER [db2worm_lp] FOR LOGIN [db2worm_lp];
             ALTER ROLE [db_backupoperator] ADD MEMBER [db2worm_lp];
@@ -740,21 +740,21 @@ jobs:
           sudo chmod 0770 "${WORKDIR}/data-lp"
 
           # D1) doctor must pass cleanly with msdb-least-privilege metadata (zero CREATE DATABASE)
-          LP_DOC="$(DB2WORM_LP_PASSWORD='Db2Worm_Lp!2026' run_db2wormd doctor --config "${WORKDIR}/lp-smb.toml" --json)"
+          LP_DOC="$(DB2WORM_LP_PASSWORD='LpVault#9482!Qx' run_db2wormd doctor --config "${WORKDIR}/lp-smb.toml" --json)"
           echo "${LP_DOC}"
           grep -Fq "metadata=msdb-least-privilege" <<< "${LP_DOC}" || { echo "Expected msdb-least-privilege in doctor output" >&2; exit 1; }
 
           # D2) doctor must fail pre-flight when verify_after_backup = true without CREATE DATABASE
           sed 's/verify_after_backup = false/verify_after_backup = true/' "${WORKDIR}/lp-smb.toml" > "${WORKDIR}/lp-verify-fail.toml"
           set +e
-          LP_VER_OUT="$(DB2WORM_LP_PASSWORD='Db2Worm_Lp!2026' run_db2wormd doctor --config "${WORKDIR}/lp-verify-fail.toml" 2>&1)"
+          LP_VER_OUT="$(DB2WORM_LP_PASSWORD='LpVault#9482!Qx' run_db2wormd doctor --config "${WORKDIR}/lp-verify-fail.toml" 2>&1)"
           LP_VER_RC=$?
           set -e
           test "${LP_VER_RC}" -ne 0
           grep -Fq "CREATE DATABASE" <<< "${LP_VER_OUT}" || { echo "Expected CREATE DATABASE pre-flight failure in doctor: ${LP_VER_OUT}" >&2; exit 1; }
 
           # D3) Live COPY_ONLY FULL backup with db2worm_lp succeeds and populates LSNs + logical_files via msdb!
-          DB2WORM_LP_PASSWORD='Db2Worm_Lp!2026' run_db2wormd run-once --config "${WORKDIR}/lp-smb.toml" --job job-mssql-lp --action full
+          DB2WORM_LP_PASSWORD='LpVault#9482!Qx' run_db2wormd run-once --config "${WORKDIR}/lp-smb.toml" --job job-mssql-lp --action full
           python3 - "${WORKDIR}/nas/DB2WORM_LP" <<'PY'
           import glob, json, os, sys
           manifests = glob.glob(os.path.join(sys.argv[1], "**", "*.manifest.json"), recursive=True)
