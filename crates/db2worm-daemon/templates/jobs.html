@@ -244,7 +244,10 @@
            data-mode="{{ cfg_mode }}"
            data-quota-gb="{{ cfg_quota_gb }}"
            data-free-quota-gb="{{ cfg_free_quota_gb }}"
-           data-worm-days="{{ cfg_worm_lock_days }}">
+           data-worm-days="{{ cfg_worm_lock_days }}"
+           data-other-locked-gb="{{ worm_other_locked_gb }}"
+           data-server-confirm="{% if worm_confirm_required %}1{% else %}0{% endif %}"
+           data-editing-has-catalog="{% if worm_editing_uses_catalog %}1{% else %}0{% endif %}">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
           <strong>{% if is_de %}WORM-Sperrspeicher-Prognose vor Upload ({{ cfg_worm_lock_days }} Tage Sperre vs. {{ cfg_quota_gb }} GiB NAS-Kontingent){% else %}Pre-Upload WORM Locked-Space Estimate ({{ cfg_worm_lock_days }}d lock vs. {{ cfg_quota_gb }} GiB NAS quota){% endif %}</strong>
           <span id="job-worm-pct-badge" class="badge {% if worm_lock_over_quota %}badge-err{% else if worm_lock_warn %}badge-warn{% else %}badge-ok{% endif %}">{{ cfg_mode }}</span>
@@ -1159,8 +1162,19 @@
     const lockDays = Number(box.getAttribute('data-worm-days') || 0);
     const quotaGb = Number(box.getAttribute('data-quota-gb') || 0);
     const freeQuotaGb = Number(box.getAttribute('data-free-quota-gb') || quotaGb);
+    const otherLockedGb = Number(box.getAttribute('data-other-locked-gb') || 0);
+    const serverConfirm = box.getAttribute('data-server-confirm') === '1';
+    const hasCatalog = box.getAttribute('data-editing-has-catalog') === '1';
+    const isEnabled = !!document.querySelector('#job-editor-form input[name="enabled"]')?.checked;
     const mode = box.getAttribute('data-mode') || 'test';
-    if (!rawGb || rawGb <= 0 || lockDays <= 0) {
+    if (lockDays <= 0) {
+      return;
+    }
+    // Preserve server-computed combined projection when editing a job backed by real catalog history
+    // or when no estimated raw DB size is entered yet (so multi-job warnings are never hidden!).
+    if (hasCatalog || (!rawGb || rawGb <= 0)) {
+      const otherWarn = otherLockedGb > 0 && (freeQuotaGb === 0 || (otherLockedGb * 100 >= freeQuotaGb * 50));
+      if (confirmWrap) confirmWrap.classList.toggle('hidden', !(serverConfirm || otherWarn));
       return;
     }
     const fmt = document.getElementById('archive_format')?.value || 'seven_zip';
@@ -1171,13 +1185,18 @@
     const domList = (document.getElementById('days_of_month_csv')?.value || '')
       .split(/[,\s;]+/).map(Number).filter(function (n) { return n >= 1 && n <= 31; });
     const wdCount = document.querySelectorAll('#job-editor-form input[name="run_weekdays"]:checked').length;
+    const hasDom = domList.length >= 1 && domList.length <= 29;
+    const strictWd = wdCount >= 1 && wdCount <= 6;
     let activeDays = lockDays;
-    if (domList.length >= 1 && domList.length <= 29) {
+    if (hasDom) {
       activeDays = Math.ceil((lockDays * domList.length) / 30);
-    } else if (wdCount >= 1 && wdCount <= 6) {
+    } else if (strictWd) {
       activeDays = Math.ceil((lockDays * wdCount) / 7);
     }
-    const fullCount = fullIv <= 24 ? activeDays * Math.ceil(24 / fullIv) : Math.ceil((lockDays * 24) / fullIv);
+    const useCalAnchor = (fullIv === 168 && (strictWd || hasDom)) || (fullIv >= 672 && hasDom);
+    const fullCount = fullIv <= 24
+      ? activeDays * Math.ceil(24 / fullIv)
+      : (useCalAnchor ? activeDays : Math.ceil((lockDays * 24) / fullIv));
     const isProd = mode === 'production';
     const diffOn = isProd && !!document.querySelector('#job-editor-form input[name="diff_enabled"]')?.checked;
     const diffStart = Number(document.getElementById('diff_start_hour_utc')?.value || 5);
@@ -1190,18 +1209,24 @@
     const logIv = Math.max(1, Number(document.getElementById('log_interval_minutes')?.value || 10));
     const logsPerDay = logOn ? Math.floor(1440 / logIv) : 0;
     const logCount = activeDays * logsPerDay;
-    const lockedGb = Math.ceil(fullCount * fullGb + diffCount * (fullGb * 0.10) + (logCount > 0 ? activeDays * Math.max(fullGb * 0.05, logsPerDay / 1024) : 0));
-    const pct = freeQuotaGb > 0 ? Math.floor((lockedGb * 100) / freeQuotaGb) : 999;
-    const warn = freeQuotaGb === 0 || (lockedGb * 100 >= freeQuotaGb * 50);
-    const over = lockedGb > freeQuotaGb;
+    const editedGb = isEnabled
+      ? Math.ceil(fullCount * fullGb + diffCount * (fullGb * 0.10) + (logCount > 0 ? activeDays * Math.max(fullGb * 0.05, logsPerDay / 1024) : 0))
+      : 0;
+    const totalLockedGb = editedGb + otherLockedGb;
+    const pct = totalLockedGb === 0 ? 0 : (freeQuotaGb > 0 ? Math.floor((totalLockedGb * 100) / freeQuotaGb) : 999);
+    const warn = totalLockedGb > 0 && (freeQuotaGb === 0 || (totalLockedGb * 100 >= freeQuotaGb * 50));
+    const over = totalLockedGb > freeQuotaGb;
     box.className = 'alert ' + (over ? 'alert-err' : (warn ? 'alert-warn' : 'alert-ok'));
     if (badge) {
       badge.className = 'badge ' + (over ? 'badge-err' : (warn ? 'badge-warn' : 'badge-ok'));
       badge.textContent = pct + '% ' + (JOB_IS_DE ? 'vom freien Kontingent' : 'of free quota');
     }
+    const otherNote = otherLockedGb > 0
+      ? (JOB_IS_DE ? (' inkl. +' + otherLockedGb + ' GiB anderer Jobs/Zeitpläne') : (' incl. +' + otherLockedGb + ' GiB from other jobs/schedules'))
+      : '';
     txt.textContent = JOB_IS_DE
-      ? ('~' + lockedGb + ' GiB über ' + lockDays + 'd gesperrt (' + fullCount + ' FULL, ' + diffCount + ' DIFF, ' + logCount + ' LOG; ~' + Math.round(ratio * 100) + '% Ratio auf ' + rawGb + ' GiB DB) vs. ' + freeQuotaGb + ' GiB frei / ' + quotaGb + ' GiB Kontingent (' + pct + '%)')
-      : ('~' + lockedGb + ' GiB locked over ' + lockDays + 'd (' + fullCount + ' FULL, ' + diffCount + ' DIFF, ' + logCount + ' LOG; ~' + Math.round(ratio * 100) + '% ratio on ' + rawGb + ' GiB DB) vs. ' + freeQuotaGb + ' GiB free / ' + quotaGb + ' GiB quota (' + pct + '%)');
+      ? ('~' + totalLockedGb + ' GiB über ' + lockDays + 'd gesperrt' + otherNote + ' (' + fullCount + ' FULL, ' + diffCount + ' DIFF, ' + logCount + ' LOG; ~' + Math.round(ratio * 100) + '% Ratio auf ' + rawGb + ' GiB DB) vs. ' + freeQuotaGb + ' GiB frei / ' + quotaGb + ' GiB Kontingent (' + pct + '%)')
+      : ('~' + totalLockedGb + ' GiB locked over ' + lockDays + 'd' + otherNote + ' (' + fullCount + ' FULL, ' + diffCount + ' DIFF, ' + logCount + ' LOG; ~' + Math.round(ratio * 100) + '% ratio on ' + rawGb + ' GiB DB) vs. ' + freeQuotaGb + ' GiB free / ' + quotaGb + ' GiB quota (' + pct + '%)');
     if (confirmWrap) confirmWrap.classList.toggle('hidden', !warn);
   }
 

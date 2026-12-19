@@ -602,7 +602,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <input id="w1_est_db_gb" type="number" min="0" max="1000000" placeholder="e.g. 100" oninput="updateW1WormEstimate()" />
           </div>
           <div class="field" style="justify-content:flex-end;">
-            <div id="w1-worm-estimate-box" class="alert alert-ok" style="margin:0; display:block;" data-free-quota-gb="{{ cfg_free_quota_gb }}">
+            <div id="w1-worm-estimate-box" class="alert alert-ok" style="margin:0; display:block;" data-used-gb="{{ cfg_used_gb }}" data-other-locked-gb="{{ cfg_other_locked_gb }}">
               <div id="w1-worm-estimate-text" class="small">{% if is_de %}Trage die ungefähre DB-Größe ein, um die WORM-Sperrbindung vor dem ersten Upload zu prüfen.{% else %}Enter approximate DB size to preview locked WORM space before your first upload.{% endif %}</div>
               <label id="w1-worm-confirm-wrap" class="check-row hidden" style="margin-top:6px;">
                 <input id="w1_confirm_worm_space" type="checkbox" />
@@ -1490,6 +1490,7 @@ ELSE
     document.getElementById('w1_instance_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1_win_auth_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1_trust_wrap')?.classList.toggle('hidden', eng !== 'mssql');
+    updateW1WormEstimate();
   }
 
   function toggleW2EngineFields() {
@@ -1526,7 +1527,10 @@ ELSE
     const rawGb = Number(document.getElementById('w1_est_db_gb')?.value || 0);
     const lockDays = Number(document.getElementById('w1_worm_lock_days')?.value || 0);
     const quotaGb = Number(document.getElementById('w1_quota_gb')?.value || 0);
-    if (!rawGb || rawGb <= 0 || lockDays <= 0 || quotaGb <= 0) {
+    const usedGb = Number(box.getAttribute('data-used-gb') || 0);
+    const otherLockedGb = Number(box.getAttribute('data-other-locked-gb') || 0);
+    const freeQuotaGb = Math.max(0, quotaGb - usedGb);
+    if (lockDays <= 0 || quotaGb <= 0) {
       box.className = 'alert alert-ok';
       if (confirmWrap) confirmWrap.classList.add('hidden');
       txt.textContent = IS_DE
@@ -1537,18 +1541,30 @@ ELSE
     const mode = document.querySelector('input[name="w1_mode"]:checked')?.value || 'test';
     const preset = document.getElementById('w1_preset')?.value || 'standard';
     const eng = document.getElementById('w1_engine')?.value || 'mssql';
-    const fullGb = rawGb * 0.50;
-    const isProdMssql = mode === 'production' && eng === 'mssql';
-    const diffsPerDay = isProdMssql ? (preset === 'tight' ? 11 : (preset === 'daily' ? 0 : 5)) : 0;
-    const logsPerDay = isProdMssql ? (preset === 'tight' ? 288 : (preset === 'daily' ? 0 : 144)) : 0;
-    const lockedGb = Math.ceil(lockDays * fullGb + lockDays * diffsPerDay * (fullGb * 0.10) + (logsPerDay > 0 ? lockDays * Math.max(fullGb * 0.05, logsPerDay / 1024) : 0));
-    const pct = Math.floor((lockedGb * 100) / quotaGb);
-    const warn = lockedGb * 100 >= quotaGb * 50;
-    const over = lockedGb > quotaGb;
+    let wizardGb = 0;
+    if (rawGb > 0) {
+      const fullGb = rawGb * 0.50;
+      const isProdMssql = mode === 'production' && eng === 'mssql';
+      const diffsPerDay = isProdMssql ? (preset === 'tight' ? 11 : (preset === 'daily' ? 0 : 5)) : 0;
+      const logsPerDay = isProdMssql ? (preset === 'tight' ? 288 : (preset === 'daily' ? 0 : 144)) : 0;
+      wizardGb = Math.ceil(lockDays * fullGb + lockDays * diffsPerDay * (fullGb * 0.10) + (logsPerDay > 0 ? lockDays * Math.max(fullGb * 0.05, logsPerDay / 1024) : 0));
+    }
+    const totalLockedGb = wizardGb + otherLockedGb;
+    if (totalLockedGb <= 0) {
+      box.className = 'alert alert-ok';
+      if (confirmWrap) confirmWrap.classList.add('hidden');
+      txt.textContent = IS_DE
+        ? 'Trage die ungefähre DB-Größe ein, um die WORM-Sperrbindung vor dem ersten Upload zu prüfen.'
+        : 'Enter approximate DB size to preview locked WORM space before your first upload.';
+      return;
+    }
+    const pct = freeQuotaGb > 0 ? Math.floor((totalLockedGb * 100) / freeQuotaGb) : 999;
+    const warn = freeQuotaGb === 0 || (totalLockedGb * 100 >= freeQuotaGb * 50);
+    const over = totalLockedGb > freeQuotaGb;
     box.className = 'alert ' + (over ? 'alert-err' : (warn ? 'alert-warn' : 'alert-ok'));
     txt.textContent = IS_DE
-      ? ('~' + lockedGb + ' GiB über ' + lockDays + 'd gesperrt vs. ' + quotaGb + ' GiB Kontingent (' + pct + '%) — Tipp: erst 7-Tage-Testordner nutzen!')
-      : ('~' + lockedGb + ' GiB locked over ' + lockDays + 'd vs. ' + quotaGb + ' GiB quota (' + pct + '%) — tip: start in a 7-day trial folder first!');
+      ? ('~' + totalLockedGb + ' GiB über ' + lockDays + 'd gesperrt vs. ' + freeQuotaGb + ' GiB frei / ' + quotaGb + ' GiB Kontingent (' + pct + '%) — Tipp: erst 7-Tage-Testordner nutzen!')
+      : ('~' + totalLockedGb + ' GiB locked over ' + lockDays + 'd vs. ' + freeQuotaGb + ' GiB free / ' + quotaGb + ' GiB quota (' + pct + '%) — tip: start in a 7-day trial folder first!');
     if (confirmWrap) confirmWrap.classList.toggle('hidden', !warn);
   }
 
@@ -1771,6 +1787,7 @@ ELSE
     const mode = document.querySelector('input[name="w1_mode"]:checked')?.value || 'test';
     const wrap = document.getElementById('w1-cutover-confirm-wrap');
     if (wrap) wrap.classList.toggle('hidden', alreadyProd || mode !== 'production');
+    updateW1WormEstimate();
   }
 
   async function wizardTestStorage(prefix) {

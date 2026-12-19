@@ -61,7 +61,8 @@ use crate::jobs::{
     ConfigWormLockProjection, CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig,
     JobNotificationConfig, JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode,
     RestoreMirrorTaskConfig, ServerRole, SqlServerCompressionMode,
-    estimate_daemon_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
+    estimate_daemon_worm_locked_space, estimate_daemon_worm_locked_space_excluding_job,
+    estimate_job_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
     parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
 use crate::pipeline::{check_network_gate, open_configured_storage, upload_worm_test_file};
@@ -1795,6 +1796,8 @@ struct BackupJobsTemplate {
     worm_lock_warn: bool,
     worm_lock_over_quota: bool,
     worm_confirm_required: bool,
+    worm_other_locked_gb: u64,
+    worm_editing_uses_catalog: bool,
 }
 
 struct PlanStepView {
@@ -1983,7 +1986,6 @@ struct SettingsTemplate {
     cfg_smtp_tls_mode: String,
     cfg_mode: String,
     cfg_quota_gb: u64,
-    cfg_free_quota_gb: u64,
     cfg_retention_days: u32,
     cfg_worm_lock_days: u32,
     worm_lock_summary_current: String,
@@ -7603,7 +7605,6 @@ fn render_settings_page(
     let worm_proj_current = compute_worm_projection_sync(cfg, None, cat_opt.as_ref());
     let worm_proj_prod =
         compute_worm_projection_sync(cfg, Some(OperatingMode::Production), cat_opt.as_ref());
-    let cfg_free_quota_gb = worm_proj_current.estimate.free_quota_bytes / GIB;
     let worm_lock_summary_current = format_worm_locked_space_summary(&worm_proj_current, locale);
     let worm_lock_warn_current = worm_proj_current.estimate.exceeds_warn_threshold;
     let worm_lock_summary_prod = format_worm_locked_space_summary(&worm_proj_prod, locale);
@@ -7693,7 +7694,6 @@ fn render_settings_page(
         cfg_smtp_tls_mode,
         cfg_mode: cfg_mode.to_string(),
         cfg_quota_gb: cfg.storage.quota_gb,
-        cfg_free_quota_gb,
         cfg_retention_days: cfg.storage.retention_days,
         cfg_worm_lock_days: cfg.storage.worm_lock_days,
         worm_lock_summary_current,
@@ -8522,6 +8522,25 @@ fn render_backup_jobs_page_with_draft_and_db_gb(
         .is_configured();
     let bench_records = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
     let cat_opt = open_catalog_if_exists(&cfg.data_dir);
+    let exclude_id = (!editing_job.id.is_empty()).then_some(editing_job.id.as_str());
+    let other_proj = estimate_daemon_worm_locked_space_excluding_job(
+        cfg,
+        exclude_id,
+        None,
+        cat_opt.as_ref(),
+        &bench_records,
+    );
+    let worm_other_locked_gb = other_proj.estimate.estimated_locked_bytes.div_ceil(GIB);
+    let editing_proj = estimate_job_worm_locked_space(
+        cfg,
+        &editing_job,
+        cfg.mode,
+        cat_opt.as_ref(),
+        other_proj.estimate.used_bytes,
+        &bench_records,
+    );
+    let worm_editing_uses_catalog =
+        editing_proj.basis == crate::jobs::WormEstimateBasis::CatalogHistory;
     let mut preview_cfg = cfg.clone();
     if show_editor && editing_job.enabled {
         preview_cfg
@@ -8579,6 +8598,8 @@ fn render_backup_jobs_page_with_draft_and_db_gb(
         worm_lock_warn,
         worm_lock_over_quota,
         worm_confirm_required: worm_lock_warn,
+        worm_other_locked_gb,
+        worm_editing_uses_catalog,
     })
 }
 
@@ -10345,7 +10366,8 @@ struct SetupTemplate {
     cfg_subdir: String,
     cfg_quota_gb: u64,
     cfg_worm_lock_days: u32,
-    cfg_free_quota_gb: u64,
+    cfg_used_gb: u64,
+    cfg_other_locked_gb: u64,
     cfg_encrypt_archives: bool,
     cfg_recovery_key_confirmed: bool,
     cfg_telegram_chat_id: String,
@@ -10503,27 +10525,32 @@ async fn setup_wizards_handler(
     let sz_info = state.cached_seven_zip_status().await;
     let scope_tid = cfg.storage.target_id.clone();
     let scope_sub = normalize_rel_path(&cfg.storage.subdir).ok();
-    let (vault_snap, catalog_dbs, used_bytes) = tokio::task::spawn_blocking(move || {
-        let vault = SecretVault::load(&data_dir).unwrap_or_default();
-        let dbs =
-            collect_wizard_catalog_dbs(&st_bg.catalog, Some(&scope_tid), scope_sub.as_deref());
-        let used = st_bg
-            .catalog
-            .lock()
-            .ok()
-            .and_then(|c| c.active_storage_totals().ok())
-            .map(|(_, b)| b)
-            .unwrap_or(0);
-        (vault, dbs, used)
-    })
-    .await
-    .unwrap_or_else(|_| (SecretVault::default(), Vec::new(), 0));
-    let cfg_free_quota_gb = cfg_for_bg
-        .storage
-        .quota_gb
-        .saturating_mul(GIB)
-        .saturating_sub(used_bytes)
-        / GIB;
+    let cfg_bg_est = Arc::clone(&cfg);
+    let (vault_snap, catalog_dbs, used_bytes, cfg_other_locked_gb) =
+        tokio::task::spawn_blocking(move || {
+            let vault = SecretVault::load(&data_dir).unwrap_or_default();
+            let dbs =
+                collect_wizard_catalog_dbs(&st_bg.catalog, Some(&scope_tid), scope_sub.as_deref());
+            let benchmarks =
+                CompressionBenchmarkStore::load(&cfg_bg_est.data_dir).unwrap_or_default();
+            let (used, other_locked) = if let Ok(cat) = st_bg.catalog.lock() {
+                let u = cat.active_storage_totals().map(|(_, b)| b).unwrap_or(0);
+                let p = estimate_daemon_worm_locked_space_excluding_job(
+                    &cfg_bg_est,
+                    Some("wizard-backup-job"),
+                    None,
+                    Some(&cat),
+                    &benchmarks,
+                );
+                (u, p.estimate.estimated_locked_bytes.div_ceil(GIB))
+            } else {
+                (0, 0)
+            };
+            (vault, dbs, used, other_locked)
+        })
+        .await
+        .unwrap_or_else(|_| (SecretVault::default(), Vec::new(), 0, 0));
+    let cfg_used_gb = used_bytes.div_ceil(GIB);
 
     let active_storage_type = if cfg_for_bg.storage.local_path.is_some() {
         "local"
@@ -10622,7 +10649,8 @@ async fn setup_wizards_handler(
         cfg_subdir: cfg_for_bg.storage.subdir.clone(),
         cfg_quota_gb: cfg_for_bg.storage.quota_gb,
         cfg_worm_lock_days: cfg_for_bg.storage.worm_lock_days,
-        cfg_free_quota_gb,
+        cfg_used_gb,
+        cfg_other_locked_gb,
         cfg_encrypt_archives: cfg_for_bg.encrypt_archives,
         cfg_recovery_key_confirmed: cfg_for_bg.recovery_key_confirmed,
         cfg_telegram_chat_id: cfg_for_bg

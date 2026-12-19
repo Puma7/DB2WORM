@@ -70,9 +70,10 @@ pub use jobs::{
     RestoreMirrorTaskConfig, ServerIdentityConfig, ServerRole, SqlServerCompressionMode,
     WormEstimateBasis, benchmark_compression_ratio_pct, default_compression_ratio_pct,
     due_job_actions_at, due_job_actions_in_range, estimate_daemon_worm_locked_space,
-    estimate_job_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
-    parse_and_validate_7z_switches, render_backup_filename, slugify_id,
-    validate_db_password_env_name, validate_multi_server_config,
+    estimate_daemon_worm_locked_space_excluding_job, estimate_job_worm_locked_space,
+    format_worm_locked_space_summary, next_job_action_after, parse_and_validate_7z_switches,
+    render_backup_filename, slugify_id, validate_db_password_env_name,
+    validate_multi_server_config,
 };
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,

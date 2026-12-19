@@ -100,11 +100,14 @@ pub fn estimate_worm_locked_space(input: &WormScheduleInput) -> WormLockedSpaceE
     }
 
     let lock_days = u64::from(input.worm_lock_days);
-    let active_days = if input.days_of_month_count >= 1 && input.days_of_month_count <= 29 {
+    let has_dom = input.days_of_month_count >= 1 && input.days_of_month_count <= 29;
+    let strict_weekday_subset =
+        input.active_weekdays_per_week >= 1 && input.active_weekdays_per_week <= 6;
+    let active_days = if has_dom {
         lock_days
             .saturating_mul(u64::from(input.days_of_month_count))
             .div_ceil(30)
-    } else if input.active_weekdays_per_week >= 1 && input.active_weekdays_per_week <= 6 {
+    } else if strict_weekday_subset {
         lock_days
             .saturating_mul(u64::from(input.active_weekdays_per_week))
             .div_ceil(7)
@@ -117,14 +120,21 @@ pub fn estimate_worm_locked_space(input: &WormScheduleInput) -> WormLockedSpaceE
     } else {
         u64::from(input.full_interval_hours)
     };
+    let use_calendar_anchor =
+        (interval_h == 168 && (strict_weekday_subset || has_dom)) || (interval_h >= 672 && has_dom);
     let full_count = if interval_h <= 24 {
         active_days.saturating_mul(24u64.div_ceil(interval_h))
+    } else if use_calendar_anchor {
+        // Matches `job_action_matches_at` calendar-anchor semantics: weekly (168h) with a strict
+        // weekday subset or days-of-month, and monthly (>=672h) with days-of-month fire a FULL
+        // on every matching calendar day.
+        active_days
     } else {
         lock_days.saturating_mul(24).div_ceil(interval_h)
     };
     let full_locked_bytes = full_count.saturating_mul(input.full_archive_bytes);
 
-    let (diff_count, diff_locked_bytes) = if input.diff_enabled && input.diffs_per_day > 0 {
+    let (diff_count, diff_locked_bytes) = if input.diff_enabled {
         let count = active_days.saturating_mul(u64::from(input.diffs_per_day));
         let per_diff = if input.diff_archive_bytes > 0 {
             input.diff_archive_bytes
