@@ -1640,6 +1640,17 @@ mod tests {
         assert!(
             validate_multi_server_config_with_legacy(
                 &server,
+                std::slice::from_ref(&legacy_db),
+                std::slice::from_ref(&conn),
+                &[],
+                std::slice::from_ref(&colliding_legacy_rt)
+            )
+            .is_ok()
+        );
+        colliding_legacy_rt.enabled = true;
+        assert!(
+            validate_multi_server_config_with_legacy(
+                &server,
                 &[legacy_db],
                 std::slice::from_ref(&conn),
                 &[],

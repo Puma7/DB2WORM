@@ -11337,11 +11337,8 @@ async fn wizard_disaster_plan_handler(
                         )
                     })
                     .collect();
-                let (stopat_tz_offset, dst_ambiguous) = db2worm_core::select_stopat_offset_minutes(
-                    &offset_windows,
-                    target_utc,
-                    first.server_utc_offset_minutes,
-                );
+                let (stopat_tz_offset, dst_ambiguous) =
+                    db2worm_core::select_stopat_offset_minutes(&offset_windows, target_utc, None);
                 let dst_limitation = dst_ambiguous.then(|| {
                     "Target timestamp falls between backup steps spanning a DST transition; verify local STOPAT offset before executing restore."
                         .to_string()
