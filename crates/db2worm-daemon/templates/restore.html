@@ -285,7 +285,7 @@
                 <input type="hidden" name="id" value="{{ t.id }}" />
                 <div class="field" style="margin-bottom:6px;">
                   <label class="field-label small" for="promote_db_{{ t.id }}">{% if is_de %}Einzelne Ziel-DB (optional, leer = alle DBs dieses Tasks){% else %}Specific Target DB (optional, blank = all DBs in task){% endif %}</label>
-                  <input id="promote_db_{{ t.id }}" type="text" name="target_db" value="{{ t.target_database_name }}" placeholder="{% if is_de %}Leer = alle Standby-DBs dieses Tasks{% else %}Blank = all standby DBs in this task{% endif %}" />
+                  <input id="promote_db_{{ t.id }}" type="text" name="target_db" value="" placeholder="{% if is_de %}Leer = alle Standby-DBs dieses Tasks{% else %}Blank = all standby DBs in this task{% endif %}" />
                 </div>
                 <label class="check-row small" style="margin-bottom:6px; white-space:normal;">
                   <input type="checkbox" name="confirm_promote" value="true" required />

@@ -930,6 +930,18 @@ pub fn validate_multi_server_config(
     jobs: &[BackupJobConfig],
     restore_tasks: &[RestoreMirrorTaskConfig],
 ) -> Result<(), String> {
+    validate_multi_server_config_with_legacy(server, &[], connections, jobs, restore_tasks)
+}
+
+/// Legacy-aware variant of `validate_multi_server_config` that also enforces Hotspare
+/// source-DB overwrite guards against `[[databases]]` entries (#54).
+pub fn validate_multi_server_config_with_legacy(
+    server: &ServerIdentityConfig,
+    legacy_databases: &[DatabaseTargetConfig],
+    connections: &[DbmsConnectionConfig],
+    jobs: &[BackupJobConfig],
+    restore_tasks: &[RestoreMirrorTaskConfig],
+) -> Result<(), String> {
     if server.server_name.trim().is_empty() {
         return Err("server.server_name must not be empty".to_string());
     }
@@ -1120,12 +1132,18 @@ pub fn validate_multi_server_config(
                 task.name
             ));
         }
+        if task.source_database.trim().is_empty() {
+            return Err(format!(
+                "Restore task '{}': source_database must not be empty (use '*' for all databases)",
+                task.name
+            ));
+        }
         if task.enabled
             && let Some(target_conn) = connections
                 .iter()
                 .find(|c| c.id.eq_ignore_ascii_case(task.target_connection_id.trim()) && c.enabled)
             && let Some(reason) = check_hotspare_source_collision(
-                &[],
+                legacy_databases,
                 connections,
                 jobs,
                 target_conn,
@@ -1584,6 +1602,61 @@ mod tests {
         assert!(
             validate_multi_server_config(&server, std::slice::from_ref(&conn), &[co_disabled], &[])
                 .is_ok()
+        );
+
+        // Regression tests for #54: reject blank source_database and enforce legacy [[databases]] collisions.
+        let mut blank_src_rt = rt.clone();
+        blank_src_rt.source_database = "   ".to_string();
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&job),
+                &[blank_src_rt]
+            )
+            .is_err()
+        );
+        let legacy_db = DatabaseTargetConfig {
+            name: "ERP".to_string(),
+            engine: conn.engine,
+            host: conn.host.clone(),
+            port: conn.port,
+            instance_name: conn.instance_name.clone(),
+            username: conn.username.clone(),
+            password_env: conn.password_env.clone(),
+            windows_auth: conn.windows_auth,
+            trust_server_certificate: conn.trust_server_certificate,
+            ca_cert_path: conn.ca_cert_path.clone(),
+            sql_server_staging_dir: conn.sql_server_staging_dir.clone(),
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        };
+        let mut colliding_legacy_rt = rt.clone();
+        colliding_legacy_rt.target_connection_id = conn.id.clone();
+        colliding_legacy_rt.source_database = "ERP".to_string();
+        colliding_legacy_rt.target_database_name = None;
+        assert!(
+            validate_multi_server_config_with_legacy(
+                &server,
+                std::slice::from_ref(&legacy_db),
+                std::slice::from_ref(&conn),
+                &[],
+                std::slice::from_ref(&colliding_legacy_rt)
+            )
+            .is_ok()
+        );
+        colliding_legacy_rt.enabled = true;
+        assert!(
+            validate_multi_server_config_with_legacy(
+                &server,
+                &[legacy_db],
+                std::slice::from_ref(&conn),
+                &[],
+                &[colliding_legacy_rt]
+            )
+            .is_err()
         );
 
         // Standby CHECKDB verification defaults & hour bounds validation

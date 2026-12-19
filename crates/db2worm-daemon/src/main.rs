@@ -3317,6 +3317,7 @@ mod tests {
             last_attempted_checkdb_full_guid: Some("guid-1".to_string()),
             last_attempted_checkdb_utc: Some(Utc::now()),
             applied_restore_mode: None,
+            applied_logical_files: Vec::new(),
         });
         sb.save(&data_dir).unwrap();
 

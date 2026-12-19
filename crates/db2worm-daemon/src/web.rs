@@ -2161,7 +2161,11 @@ async fn dashboard_handler(
     let hotspare_synced_count = sb_state
         .entries
         .values()
-        .filter(|e| e.last_sync_utc.is_some() && e.last_error.is_none())
+        .filter(|e| {
+            e.last_sync_utc.is_some()
+                && e.last_error.is_none()
+                && e.last_checkdb_passed != Some(false)
+        })
         .count();
     let hotspare_last_sync = fmt_opt_time(
         sb_state
@@ -2173,8 +2177,15 @@ async fn dashboard_handler(
     let latest_checkdb_entry = sb_state
         .entries
         .values()
-        .filter(|e| e.last_checkdb_utc.is_some())
-        .max_by_key(|e| e.last_checkdb_utc);
+        .filter(|e| e.last_checkdb_passed == Some(false))
+        .max_by_key(|e| e.last_checkdb_utc)
+        .or_else(|| {
+            sb_state
+                .entries
+                .values()
+                .filter(|e| e.last_checkdb_utc.is_some())
+                .max_by_key(|e| e.last_checkdb_utc)
+        });
     let (hotspare_last_checkdb, hotspare_checkdb_state) = match latest_checkdb_entry {
         Some(e) if e.last_checkdb_passed == Some(true) => (
             format!("OK ({})", fmt_opt_time(e.last_checkdb_utc)),
@@ -8997,6 +9008,29 @@ async fn dispatch_restore_task_action(
         .await
         .into_response();
     };
+    if let Some(target_conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+        && let Some(reason) = hotspare_collides_with_backup_source(
+            &cfg,
+            target_conn,
+            &task.source_database,
+            task.target_database_name.as_deref(),
+        )
+    {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            cfg,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Refused running restore task '{}': {reason}", task.name),
+            true,
+        )
+        .await
+        .into_response();
+    }
     let op_id =
         state
             .coordinator
@@ -11288,11 +11322,27 @@ async fn wizard_disaster_plan_handler(
                     ));
                 }
                 let first = &plan.steps[0];
-                let stopat_tz_offset = plan
+                let offset_windows: Vec<(
+                    chrono::DateTime<chrono::Utc>,
+                    chrono::DateTime<chrono::Utc>,
+                    Option<i32>,
+                )> = plan
                     .steps
-                    .last()
-                    .and_then(|s| s.server_utc_offset_minutes)
-                    .or(first.server_utc_offset_minutes);
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.backup_start_utc,
+                            s.backup_finish_utc,
+                            s.server_utc_offset_minutes,
+                        )
+                    })
+                    .collect();
+                let (stopat_tz_offset, dst_ambiguous) =
+                    db2worm_core::select_stopat_offset_minutes(&offset_windows, target_utc, None);
+                let dst_limitation = dst_ambiguous.then(|| {
+                    "Target timestamp falls between backup steps spanning a DST transition; verify local STOPAT offset before executing restore."
+                        .to_string()
+                });
                 // Preserve per-step logical file membership so post-FULL files emit MOVE on their
                 // introducing DIFF/LOG step rather than failing on the FULL statement.
                 let per_step_logical_files: Vec<Vec<_>> =
@@ -11315,7 +11365,12 @@ async fn wizard_disaster_plan_handler(
                         ..Default::default()
                     },
                 ) {
-                    Ok(s) => s,
+                    Ok(mut s) => {
+                        if let Some(ref warn_text) = dst_limitation {
+                            s = format!("-- WARNING: {warn_text}\n{s}");
+                        }
+                        s
+                    }
                     Err(e) => {
                         return Json(WizardDisasterPlanResponse {
                             ok: false,
@@ -11325,7 +11380,7 @@ async fn wizard_disaster_plan_handler(
                                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                             steps,
                             total_archive_bytes: total_bytes,
-                            limitation: None,
+                            limitation: dst_limitation,
                             restore_script: String::new(),
                             cli_command,
                             error: Some(format!("Restore script generation failed: {e}")),
@@ -11342,7 +11397,7 @@ async fn wizard_disaster_plan_handler(
                         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                     steps,
                     total_archive_bytes: total_bytes,
-                    limitation: None,
+                    limitation: dst_limitation,
                     restore_script: script,
                     cli_command,
                     error: None,

@@ -981,18 +981,57 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
         let first_server = self
             .executor
             .translate_mssql_backup_path(Path::new(&steps[0].1), work_root);
-        let logical_files = self
+        let initial_logical_files = self
             .executor
             .read_mssql_filelist(&first_server)
             .await
             .map_err(PipelineError::Producer)?;
+        // Also discover files added in subsequent DIFF/LOG steps so WITH MOVE covers the full chain (#70).
+        let mut all_logical_files = initial_logical_files.clone();
+        let mut known_logical: std::collections::HashSet<String> = all_logical_files
+            .iter()
+            .map(|lf| lf.logical_name.to_ascii_lowercase())
+            .collect();
+        let mut per_step_new: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
+        for (idx, (_, local_path)) in steps.iter().enumerate().skip(1) {
+            let sp = self
+                .executor
+                .translate_mssql_backup_path(Path::new(local_path), work_root);
+            let step_files = self
+                .executor
+                .read_mssql_filelist(&sp)
+                .await
+                .map_err(PipelineError::Producer)?;
+            for lf in step_files {
+                if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+                    let new_idx = all_logical_files.len();
+                    all_logical_files.push(lf);
+                    per_step_new[idx].push(new_idx);
+                }
+            }
+        }
         crate::standby::validate_mssql_relocated_moves(
             target_db,
-            &logical_files,
+            &all_logical_files,
             &data_dir,
             &log_dir,
         )
         .map_err(PipelineError::Producer)?;
+        let mut saw_primary = false;
+        let relocated_dests: Vec<String> = all_logical_files
+            .iter()
+            .enumerate()
+            .map(|(i, lf)| {
+                db2worm_db_mssql::build_relocate_dest_path(
+                    target_db,
+                    i,
+                    lf,
+                    &data_dir,
+                    &log_dir,
+                    &mut saw_primary,
+                )
+            })
+            .collect();
 
         // Drop any stale test DB before restoring (propagating errors) and pass `allow_replace = false` (#114).
         if self
@@ -1022,7 +1061,7 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
                 let server_path = self
                     .executor
                     .translate_mssql_backup_path(Path::new(local_path), work_root);
-                let sql = build_mssql_restore_step_sql_with_checksum(
+                let mut sql = build_mssql_restore_step_sql_with_checksum(
                     target_db,
                     *kind,
                     &server_path,
@@ -1030,7 +1069,7 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
                     false,
                     use_checksum,
                     if is_first {
-                        logical_files.as_slice()
+                        initial_logical_files.as_slice()
                     } else {
                         &[]
                     },
@@ -1038,6 +1077,15 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
                     Some(&log_dir),
                 )
                 .map_err(|e| PipelineError::Producer(e.to_string()))?;
+                if !is_first && !per_step_new[idx].is_empty() {
+                    sql = crate::standby::append_mssql_move_clauses(
+                        &sql,
+                        &per_step_new[idx],
+                        &all_logical_files,
+                        &relocated_dests,
+                    )
+                    .map_err(PipelineError::Producer)?;
+                }
                 self.executor
                     .execute_mssql_sql(&sql)
                     .await
