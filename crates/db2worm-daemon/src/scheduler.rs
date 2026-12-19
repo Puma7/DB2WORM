@@ -395,5 +395,20 @@ mod tests {
             ),
             Some(sun_0605)
         );
+        // `due_actions_in_range` caps lookback at 24h (1439 min): a Sunday 06:05 RestoreTest slot
+        // 48h earlier MUST NOT be returned when querying Sunday 06:00 -> Tuesday 06:10!
+        let sun_0600 = Utc.with_ymd_and_hms(2026, 12, 20, 6, 0, 0).unwrap();
+        let tue_0610 = Utc.with_ymd_and_hms(2026, 12, 22, 6, 10, 0).unwrap();
+        let capped = due_actions_in_range(&enabled_sched, OperatingMode::Test, sun_0600, tue_0610);
+        assert!(
+            !capped.contains(&ScheduledAction::RestoreTest),
+            "24h lookback cap must exclude RestoreTest slot >24h before through_inclusive_utc"
+        );
+        // Whereas a 10-minute window covering Sunday 06:05 DOES include RestoreTest:
+        let sun_0610 = Utc.with_ymd_and_hms(2026, 12, 20, 6, 10, 0).unwrap();
+        assert!(
+            due_actions_in_range(&enabled_sched, OperatingMode::Test, sun_0600, sun_0610)
+                .contains(&ScheduledAction::RestoreTest)
+        );
     }
 }
