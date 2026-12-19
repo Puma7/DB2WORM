@@ -2721,11 +2721,24 @@ async fn execute_single_postgres_standby_db(
     let target_changed = prev_state
         .as_ref()
         .is_some_and(|p| !p.target_database.trim().is_empty() && p.target_database != target_db);
+    if target_changed {
+        // Invalidate inherited restore cursor/CHECKDB fields before any failure path can persist
+        // `cur_state` with the new `target_database`, so retries never falsely report `up_to_date` (#65).
+        cur_state.applied_backup_id = None;
+        cur_state.covered_until_utc = None;
+        cur_state.verified_full_guid = None;
+        cur_state.last_checkdb_utc = None;
+        cur_state.last_checkdb_passed = None;
+        cur_state.last_checkdb_summary = None;
+        cur_state.last_attempted_checkdb_full_guid = None;
+        cur_state.last_attempted_checkdb_utc = None;
+    }
     let up_to_date = !target_changed
         && prev_state
             .as_ref()
             .is_some_and(|p| p.applied_backup_id.as_deref() == Some(latest_id.as_str()));
-    if !up_to_date
+    if !target_changed
+        && !up_to_date
         && let Some(prev_ts) = prev_state.as_ref().and_then(|p| p.covered_until_utc)
         && manifest.created_at_utc < prev_ts
     {
@@ -2750,8 +2763,8 @@ async fn execute_single_postgres_standby_db(
             error: Some(msg),
         };
     }
-    let need_verify =
-        should_run_checkdb(task, prev_state.as_ref(), &latest_id, force_verify, now_utc);
+    let verify_prev = (!target_changed).then_some(prev_state.as_ref()).flatten();
+    let need_verify = should_run_checkdb(task, verify_prev, &latest_id, force_verify, now_utc);
 
     if up_to_date && !need_verify {
         cur_state.last_sync_utc = Some(now_utc);
@@ -7713,7 +7726,7 @@ mod tests {
         let pg_dirs = HashMap::from([(pg_id, "DB2WORM/pgrec/FULL".to_string())]);
         let pg_ok = execute_single_postgres_standby_db(
             &pg_task,
-            &[pg_m],
+            std::slice::from_ref(&pg_m),
             &pg_dirs,
             "pgrec",
             "pgrec",
@@ -7739,6 +7752,67 @@ mod tests {
             "expected passing PG re-verify to clear last_error, got {:?}",
             pg_after.last_error
         );
+
+        // Changing target DB invalidates inherited PG restore cursor even if attempt 1 fails (#65).
+        *executor.inject_pg_err.lock().unwrap() = true;
+        let pg_rename_fail = execute_single_postgres_standby_db(
+            &pg_task,
+            std::slice::from_ref(&pg_m),
+            &pg_dirs,
+            "pgrec",
+            "pgrec",
+            "pgrec_new",
+            Some(pg_after),
+            &mut pg_store,
+            &data_dir,
+            &work_dir,
+            &backend,
+            None,
+            &catalog,
+            None,
+            &executor,
+            false,
+            Utc::now(),
+            OperationId::new(),
+        )
+        .await;
+        assert!(pg_rename_fail.error.is_some());
+        let after_rename_fail = pg_store
+            .get_for_engine(DatabaseEngine::PostgreSql, "t-pgrec", "pgrec")
+            .cloned()
+            .unwrap();
+        assert_eq!(after_rename_fail.target_database, "pgrec_new");
+        assert!(after_rename_fail.applied_backup_id.is_none());
+
+        *executor.inject_pg_err.lock().unwrap() = false;
+        let pg_rename_retry = execute_single_postgres_standby_db(
+            &pg_task,
+            &[pg_m],
+            &pg_dirs,
+            "pgrec",
+            "pgrec",
+            "pgrec_new",
+            Some(after_rename_fail),
+            &mut pg_store,
+            &data_dir,
+            &work_dir,
+            &backend,
+            None,
+            &catalog,
+            None,
+            &executor,
+            false,
+            Utc::now(),
+            OperationId::new(),
+        )
+        .await;
+        assert!(
+            pg_rename_retry.error.is_none(),
+            "{:?}",
+            pg_rename_retry.error
+        );
+        assert_eq!(pg_rename_retry.sync_action, "pg_restore");
+        assert_eq!(pg_rename_retry.target_database, "pgrec_new");
 
         // 4) Coverage for validate_mssql_disaster_relocated_moves, has_active_checkdb_failure,
         // MS SQL LSN regression refusal, and PostgreSQL timestamp rollback refusal (#55, #63, #70).
