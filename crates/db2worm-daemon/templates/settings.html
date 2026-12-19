@@ -1468,9 +1468,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 <div class="card" id="section-updates">
   <div class="card-header">
     <div>
-      <h2>8. {% if is_de %}Software-Updates (Manuell, SHA-256 verifiziert){% else %}Software Updates (Manual, SHA-256 Verified){% endif %}</h2>
+      <h2>8. {% if is_de %}Software-Updates (Manuell, Ed25519- &amp; SHA-256-verifiziert){% else %}Software Updates (Manual, Ed25519 &amp; SHA-256 Verified){% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Kein stilles Nach-Hause-Telefonieren: DB2WORM prüft GitHub Releases (<code>{{ cfg_update_repo }}</code>) ausschließlich auf deinen Klick und verifiziert jedes Paket gegen <code>SHA256SUMS.txt</code>.{% else %}No silent phoning home: DB2WORM checks GitHub Releases (<code>{{ cfg_update_repo }}</code>) only when you click Check, and verifies every package against <code>SHA256SUMS.txt</code>.{% endif %}
+        {% if is_de %}Kein stilles Nach-Hause-Telefonieren: DB2WORM prüft GitHub Releases (<code>{{ cfg_update_repo }}</code>) ausschließlich auf deinen Klick und verifiziert sowohl die detached Ed25519-Signatur (<code>SHA256SUMS.txt.sig</code>) gegen den gepinnten Public Key als auch die SHA-256-Prüfsumme.{% else %}No silent phoning home: DB2WORM checks GitHub Releases (<code>{{ cfg_update_repo }}</code>) only when you click Check, and verifies both the detached Ed25519 signature (<code>SHA256SUMS.txt.sig</code>) against the pinned public key and the SHA-256 checksum.{% endif %}
       </div>
     </div>
     <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
@@ -1516,7 +1516,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <pre id="update-notes-box" class="update-notes-pre hidden"></pre>
     <div class="btn-row">
       <button type="button" class="btn-success hidden" id="btn-apply-update">
-        {% if is_de %}Herunterladen, SHA-256 prüfen &amp; installieren{% else %}Download, Verify SHA-256 &amp; Install{% endif %}
+        {% if is_de %}Herunterladen, Ed25519 &amp; SHA-256 prüfen &amp; installieren{% else %}Download, Verify Ed25519 &amp; SHA-256 &amp; Install{% endif %}
       </button>
       <a id="update-release-link" class="btn btn-secondary btn-sm hidden" href="#" target="_blank" rel="noopener noreferrer">GitHub Release →</a>
     </div>
@@ -2533,6 +2533,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           (r.asset_name || (IS_DE ? 'Kein passendes Paket' : 'No matching asset')) +
           ' · ' + sizeMb +
           ' · SHA256SUMS.txt: ' + (r.sha256sums_available ? '✓' : '✗') +
+          ' · Ed25519 Sig: ' + (r.signature_available ? '✓' : '✗') +
           (r.published_at ? ' · ' + r.published_at : '');
         const notesEl = document.getElementById('update-notes-box');
         if (r.release_notes) {
@@ -2563,7 +2564,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     const btn = this;
     const ch = selectedUpdateChannel();
     btn.disabled = true;
-    showInlineResult('update-apply-result', null, IS_DE ? 'Lade Release herunter & prüfe SHA-256…' : 'Downloading release & verifying SHA-256…', []);
+    showInlineResult('update-apply-result', null, IS_DE ? 'Lade Release herunter & prüfe Ed25519-Signatur + SHA-256…' : 'Downloading release & verifying Ed25519 signature + SHA-256…', []);
     try {
       const resp = await fetch('/api/updates/apply', {
         method: 'POST',
