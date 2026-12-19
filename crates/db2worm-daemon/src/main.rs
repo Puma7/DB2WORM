@@ -6521,7 +6521,7 @@ mod tests {
             .await
             .unwrap();
         assert!(setup_html.contains("w1-trial-folder-tip"));
-        assert!(setup_html.contains("7-day trial folder"));
+        assert!(setup_html.contains("7-day WORM lock"));
 
         // 4) Switching Test -> Production via Cutover Option A blocks without WORM confirmation.
         let cutover_blocked = client

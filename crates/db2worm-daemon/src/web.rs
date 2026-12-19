@@ -2272,6 +2272,57 @@ struct WormEstimateResponse {
     quota_gb: u64,
 }
 
+fn apply_wizard_schedule_preset(
+    legacy_sched: &mut crate::config::ScheduleConfig,
+    engine: DatabaseEngine,
+    preset: &str,
+) -> JobScheduleConfig {
+    let mut job_sched = JobScheduleConfig::default();
+    match preset {
+        "tight" => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            legacy_sched.diff_start_hour_utc = 3;
+            legacy_sched.diff_end_hour_utc = 23;
+            legacy_sched.diff_interval_hours = 2;
+            legacy_sched.diff_minute_utc = 5;
+            legacy_sched.log_interval_minutes = 5;
+            legacy_sched.log_offset_minute = 2;
+            job_sched.full_hour_utc = 1;
+            job_sched.full_minute_utc = 5;
+            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.diff_interval_hours = 2;
+            job_sched.diff_start_hour_utc = 3;
+            job_sched.diff_end_hour_utc = 23;
+            job_sched.diff_minute_utc = 5;
+            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.log_interval_minutes = 5;
+            job_sched.log_offset_minute = 2;
+        }
+        "daily" => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            job_sched.full_hour_utc = 1;
+            job_sched.full_minute_utc = 5;
+            job_sched.diff_enabled = false;
+            job_sched.log_enabled = false;
+        }
+        _ => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            legacy_sched.diff_start_hour_utc = 5;
+            legacy_sched.diff_end_hour_utc = 21;
+            legacy_sched.diff_interval_hours = 4;
+            legacy_sched.diff_minute_utc = 5;
+            legacy_sched.log_interval_minutes = 10;
+            legacy_sched.log_offset_minute = 5;
+            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
+        }
+    }
+    job_sched
+}
+
 /// Single Source of Truth live WORM locked-space estimator shared by the Backup Job Editor
 /// and Setup Wizard so browser previews always match backend confirmation enforcement 1:1.
 async fn worm_estimate_api_handler(
@@ -2376,26 +2427,11 @@ async fn worm_estimate_api_handler(
             .retain(|c| !c.id.eq_ignore_ascii_case(&conn_id));
         candidate.connections.push(wiz_conn);
 
-        let mut job_sched = JobScheduleConfig::default();
-        match req.schedule_preset.as_deref().unwrap_or("standard") {
-            "tight" => {
-                job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
-                job_sched.diff_interval_hours = 2;
-                job_sched.diff_start_hour_utc = 3;
-                job_sched.diff_end_hour_utc = 23;
-                job_sched.log_enabled = engine == DatabaseEngine::MsSql;
-                job_sched.log_interval_minutes = 5;
-                job_sched.log_offset_minute = 2;
-            }
-            "daily" => {
-                job_sched.diff_enabled = false;
-                job_sched.log_enabled = false;
-            }
-            _ => {
-                job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
-                job_sched.log_enabled = engine == DatabaseEngine::MsSql;
-            }
-        }
+        let job_sched = apply_wizard_schedule_preset(
+            &mut candidate.schedule,
+            engine,
+            req.schedule_preset.as_deref().unwrap_or("standard"),
+        );
         let wiz_job = BackupJobConfig {
             id: "wizard-backup-job".to_string(),
             name: "Wizard Preview".to_string(),
@@ -11649,49 +11685,7 @@ async fn wizard_apply_backup_handler(
     }
 
     let preset = clean_opt(req.schedule_preset).unwrap_or_else(|| "standard".to_string());
-    let mut job_sched = JobScheduleConfig::default();
-    match preset.as_str() {
-        "tight" => {
-            candidate.schedule.full_hour_utc = 1;
-            candidate.schedule.full_minute_utc = 5;
-            candidate.schedule.diff_start_hour_utc = 3;
-            candidate.schedule.diff_end_hour_utc = 23;
-            candidate.schedule.diff_interval_hours = 2;
-            candidate.schedule.diff_minute_utc = 5;
-            candidate.schedule.log_interval_minutes = 5;
-            candidate.schedule.log_offset_minute = 2;
-            job_sched.full_hour_utc = 1;
-            job_sched.full_minute_utc = 5;
-            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
-            job_sched.diff_interval_hours = 2;
-            job_sched.diff_start_hour_utc = 3;
-            job_sched.diff_end_hour_utc = 23;
-            job_sched.diff_minute_utc = 5;
-            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
-            job_sched.log_interval_minutes = 5;
-            job_sched.log_offset_minute = 2;
-        }
-        "daily" => {
-            candidate.schedule.full_hour_utc = 1;
-            candidate.schedule.full_minute_utc = 5;
-            job_sched.full_hour_utc = 1;
-            job_sched.full_minute_utc = 5;
-            job_sched.diff_enabled = false;
-            job_sched.log_enabled = false;
-        }
-        _ => {
-            candidate.schedule.full_hour_utc = 1;
-            candidate.schedule.full_minute_utc = 5;
-            candidate.schedule.diff_start_hour_utc = 5;
-            candidate.schedule.diff_end_hour_utc = 21;
-            candidate.schedule.diff_interval_hours = 4;
-            candidate.schedule.diff_minute_utc = 5;
-            candidate.schedule.log_interval_minutes = 10;
-            candidate.schedule.log_offset_minute = 5;
-            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
-            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
-        }
-    }
+    let job_sched = apply_wizard_schedule_preset(&mut candidate.schedule, engine, preset.as_str());
 
     let selection_mode = match clean_opt(req.selection_mode).as_deref() {
         Some("selected") => DatabaseSelectionMode::Selected,

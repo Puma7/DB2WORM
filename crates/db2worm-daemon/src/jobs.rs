@@ -1352,10 +1352,44 @@ fn load_recent_catalog_rows(
         .unwrap_or_default()
 }
 
+fn manifest_matches_compression_profile(
+    m: &db2worm_core::BackupManifest,
+    format: ArchiveFormat,
+    level: u8,
+) -> bool {
+    let lower = m.archive_file_name.to_ascii_lowercase();
+    match format {
+        ArchiveFormat::SevenZip => lower.ends_with(".7z") && m.compression_level == level,
+        ArchiveFormat::Zip => lower.ends_with(".zip") && m.compression_level == level,
+        ArchiveFormat::None => !lower.ends_with(".7z") && !lower.ends_with(".zip"),
+    }
+}
+
+fn projected_archive_bytes_for_manifest(
+    m: &db2worm_core::BackupManifest,
+    target_format: ArchiveFormat,
+    target_level: u8,
+    target_ratio_pct: u8,
+) -> u64 {
+    if manifest_matches_compression_profile(m, target_format, target_level) {
+        m.archive_size_bytes
+    } else if m.original_size_bytes > 0 {
+        (m.original_size_bytes
+            .saturating_mul(u64::from(target_ratio_pct))
+            / 100)
+            .max(1)
+    } else {
+        m.archive_size_bytes
+    }
+}
+
 fn catalog_archive_sizes_for_connection(
     rows: &[db2worm_catalog::CatalogBackupRow],
     conn: &DbmsConnectionConfig,
     allowed_db_keys: Option<&HashSet<String>>,
+    target_format: ArchiveFormat,
+    target_level: u8,
+    target_ratio_pct: u8,
 ) -> (u64, u64, u64, u64, usize) {
     let mut latest_full: HashMap<(String, String, String), (u64, u64)> = HashMap::new();
     let mut latest_diff: HashMap<(String, String, String), u64> = HashMap::new();
@@ -1390,20 +1424,22 @@ fn catalog_archive_sizes_for_connection(
         if src_key != expected {
             continue;
         }
+        let proj_bytes =
+            projected_archive_bytes_for_manifest(m, target_format, target_level, target_ratio_pct);
         let map_key = (format!("{:?}", m.engine), src_key, dkey);
         match m.backup_kind {
             BackupKind::Full => {
                 latest_full
                     .entry(map_key)
-                    .or_insert((m.archive_size_bytes, m.original_size_bytes));
+                    .or_insert((proj_bytes, m.original_size_bytes));
             }
             BackupKind::Diff => {
-                latest_diff.entry(map_key).or_insert(m.archive_size_bytes);
+                latest_diff.entry(map_key).or_insert(proj_bytes);
             }
             BackupKind::Log => {
                 let entry = log_sums.entry(map_key).or_insert((0, 0));
                 if entry.1 < 24 {
-                    entry.0 = entry.0.saturating_add(m.archive_size_bytes);
+                    entry.0 = entry.0.saturating_add(proj_bytes);
                     entry.1 += 1;
                 }
             }
@@ -1540,7 +1576,16 @@ fn estimate_job_worm_locked_space_with_rows(
     };
 
     let (cat_full, cat_diff, cat_log, cat_raw, covered_full_dbs) = conn
-        .map(|c| catalog_archive_sizes_for_connection(recent_rows, c, allowed_keys.as_ref()))
+        .map(|c| {
+            catalog_archive_sizes_for_connection(
+                recent_rows,
+                c,
+                allowed_keys.as_ref(),
+                job.compression.format,
+                job.compression.level,
+                ratio_pct,
+            )
+        })
         .unwrap_or((0, 0, 0, 0, 0));
 
     let all_selected_covered = allowed_keys
@@ -1762,83 +1807,128 @@ pub fn estimate_daemon_worm_locked_space(
 
     // Also include enabled legacy `[[databases]]` + `[schedule]` because the daemon scheduler
     // dispatches legacy targets independently alongside named `[[jobs]]`.
+    // Estimate MS SQL and PostgreSQL separately so PostgreSQL FULL bytes never inflate MS SQL
+    // DIFF/LOG fallbacks (executor.rs excludes PostgreSQL from DIFF/LOG actions).
     let enabled_legacy: Vec<&DatabaseTargetConfig> =
         cfg.databases.iter().filter(|d| d.enabled).collect();
     if !enabled_legacy.is_empty() {
-        let has_mssql = enabled_legacy
-            .iter()
-            .any(|d| d.engine == DatabaseEngine::MsSql);
         let legacy_ratio =
             benchmark_compression_ratio_pct(ArchiveFormat::SevenZip, 3, benchmarks).unwrap_or(50);
-        let (cat_full, cat_diff, cat_log, cat_raw) =
-            catalog_archive_sizes_for_legacy_targets(&recent_rows, &enabled_legacy);
-        let (full_archive_bytes, diff_archive_bytes, log_archive_bytes, l_basis, l_gb) =
-            if cat_full > 0 {
-                (
-                    cat_full,
-                    cat_diff,
-                    cat_log,
-                    WormEstimateBasis::CatalogHistory,
-                    cat_raw.div_ceil(GIB).max(1),
-                )
-            } else if let Some(bench) = benchmarks.first().filter(|b| b.projected_db_gb > 0) {
-                let full_bytes = bench
-                    .projected_db_gb
-                    .saturating_mul(GIB)
-                    .saturating_mul(u64::from(legacy_ratio))
-                    / 100;
-                (
-                    full_bytes.max(1),
-                    0,
-                    0,
-                    WormEstimateBasis::BenchmarkProjection,
-                    bench.projected_db_gb,
+        let prod = mode == OperatingMode::Production;
+        let mssql_legacy: Vec<&DatabaseTargetConfig> = enabled_legacy
+            .iter()
+            .copied()
+            .filter(|d| d.engine == DatabaseEngine::MsSql)
+            .collect();
+        let pg_legacy: Vec<&DatabaseTargetConfig> = enabled_legacy
+            .iter()
+            .copied()
+            .filter(|d| d.engine == DatabaseEngine::PostgreSql)
+            .collect();
+        let mut any_legacy_catalog = false;
+        for (engine_targets, is_mssql_group) in [(&mssql_legacy, true), (&pg_legacy, false)] {
+            if engine_targets.is_empty() {
+                continue;
+            }
+            let (cat_full, cat_diff, cat_log, cat_raw) =
+                catalog_archive_sizes_for_legacy_targets(&recent_rows, engine_targets);
+            if cat_full == 0 {
+                continue;
+            }
+            any_legacy_catalog = true;
+            let diff_enabled = prod && is_mssql_group && cfg.schedule.diff_interval_hours > 0;
+            let diffs_per_day = if diff_enabled {
+                count_diff_runs_per_day(
+                    cfg.schedule.diff_start_hour_utc,
+                    cfg.schedule.diff_end_hour_utc,
+                    cfg.schedule.diff_interval_hours,
                 )
             } else {
-                (0, 0, 0, WormEstimateBasis::NoneAvailable, 0)
+                0
             };
-
-        let prod = mode == OperatingMode::Production;
-        let diff_enabled = prod && has_mssql && cfg.schedule.diff_interval_hours > 0;
-        let diffs_per_day = if diff_enabled {
-            count_diff_runs_per_day(
-                cfg.schedule.diff_start_hour_utc,
-                cfg.schedule.diff_end_hour_utc,
-                cfg.schedule.diff_interval_hours,
-            )
-        } else {
-            0
-        };
-        let log_enabled = prod && has_mssql && cfg.schedule.log_interval_minutes > 0;
-        let logs_per_day = if log_enabled {
-            count_log_runs_per_day(
-                cfg.schedule.log_interval_minutes,
-                cfg.schedule.log_offset_minute,
-            )
-        } else {
-            0
-        };
-        let estimate = estimate_worm_locked_space(&WormScheduleInput {
-            worm_lock_days: cfg.storage.worm_lock_days,
-            quota_bytes,
-            used_bytes,
-            full_archive_bytes,
-            full_interval_hours: 24,
-            active_weekdays_per_week: 7,
-            days_of_month_count: 0,
-            diff_enabled,
-            diffs_per_day,
-            diff_archive_bytes,
-            log_enabled,
-            logs_per_day,
-            log_archive_bytes,
-        });
-        merge_proj(ConfigWormLockProjection {
-            estimate,
-            basis: l_basis,
-            basis_source_gb: l_gb,
-            compression_ratio_pct: legacy_ratio,
-        });
+            let log_enabled = prod && is_mssql_group && cfg.schedule.log_interval_minutes > 0;
+            let logs_per_day = if log_enabled {
+                count_log_runs_per_day(
+                    cfg.schedule.log_interval_minutes,
+                    cfg.schedule.log_offset_minute,
+                )
+            } else {
+                0
+            };
+            let estimate = estimate_worm_locked_space(&WormScheduleInput {
+                worm_lock_days: cfg.storage.worm_lock_days,
+                quota_bytes,
+                used_bytes,
+                full_archive_bytes: cat_full,
+                full_interval_hours: 24,
+                active_weekdays_per_week: 7,
+                days_of_month_count: 0,
+                diff_enabled,
+                diffs_per_day,
+                diff_archive_bytes: cat_diff,
+                log_enabled,
+                logs_per_day,
+                log_archive_bytes: cat_log,
+            });
+            merge_proj(ConfigWormLockProjection {
+                estimate,
+                basis: WormEstimateBasis::CatalogHistory,
+                basis_source_gb: cat_raw.div_ceil(GIB).max(1),
+                compression_ratio_pct: legacy_ratio,
+            });
+        }
+        // Before any legacy catalog history exists, fall back once to the latest benchmark projection.
+        if !any_legacy_catalog
+            && let Some(bench) = benchmarks.first().filter(|b| b.projected_db_gb > 0)
+        {
+            let full_bytes = (bench
+                .projected_db_gb
+                .saturating_mul(GIB)
+                .saturating_mul(u64::from(legacy_ratio))
+                / 100)
+                .max(1);
+            let has_mssql = !mssql_legacy.is_empty();
+            let diff_enabled = prod && has_mssql && cfg.schedule.diff_interval_hours > 0;
+            let diffs_per_day = if diff_enabled {
+                count_diff_runs_per_day(
+                    cfg.schedule.diff_start_hour_utc,
+                    cfg.schedule.diff_end_hour_utc,
+                    cfg.schedule.diff_interval_hours,
+                )
+            } else {
+                0
+            };
+            let log_enabled = prod && has_mssql && cfg.schedule.log_interval_minutes > 0;
+            let logs_per_day = if log_enabled {
+                count_log_runs_per_day(
+                    cfg.schedule.log_interval_minutes,
+                    cfg.schedule.log_offset_minute,
+                )
+            } else {
+                0
+            };
+            let estimate = estimate_worm_locked_space(&WormScheduleInput {
+                worm_lock_days: cfg.storage.worm_lock_days,
+                quota_bytes,
+                used_bytes,
+                full_archive_bytes: full_bytes,
+                full_interval_hours: 24,
+                active_weekdays_per_week: 7,
+                days_of_month_count: 0,
+                diff_enabled,
+                diffs_per_day,
+                diff_archive_bytes: 0,
+                log_enabled,
+                logs_per_day,
+                log_archive_bytes: 0,
+            });
+            merge_proj(ConfigWormLockProjection {
+                estimate,
+                basis: WormEstimateBasis::BenchmarkProjection,
+                basis_source_gb: bench.projected_db_gb,
+                compression_ratio_pct: legacy_ratio,
+            });
+        }
     }
 
     let estimated_locked_bytes = full_locked_bytes
@@ -3236,6 +3326,144 @@ mod tests {
             &[],
         );
         assert_eq!(proj_mod_log.estimate.log_count, 60); // 30 days * 2 LOGs/day!
+
+        // Switching an existing job from 7-Zip (40 GiB compressed / 80 GiB original) to
+        // ArchiveFormat::None (uncompressed) MUST reproject from original_size_bytes (80 GiB * 30d = 2400 GiB)!
+        let mut uncomp_job = cfg.jobs[0].clone();
+        uncomp_job.compression.format = ArchiveFormat::None;
+        uncomp_job.compression.level = 0;
+        let proj_uncomp = estimate_job_worm_locked_space(
+            &cfg,
+            &uncomp_job,
+            OperatingMode::Test,
+            Some(&cat),
+            0,
+            &[],
+        );
+        assert_eq!(proj_uncomp.estimate.full_locked_bytes, 30 * 80 * GIB);
+
+        // Mixed legacy engines (100 GiB PostgreSQL FULL + 1 GiB MS SQL FULL):
+        // DIFF & LOG fallbacks must be derived ONLY from the 1 GiB MS SQL FULL, never from the 100 GiB PG FULL!
+        let pg_id = db2worm_core::BackupId::new();
+        let pg_base =
+            db2worm_core::BackupManifest::build_base_name("PgBig", BackupKind::Full, now, pg_id);
+        let pg_m = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: pg_id,
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "PgBig".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: format!("{pg_base}.7z"),
+            archive_size_bytes: 100 * GIB,
+            archive_sha256: "c".repeat(64),
+            original_file_name: "PgBig.dump".to_string(),
+            original_size_bytes: 200 * GIB,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 500 * GIB,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.14".to_string(),
+            source_id: Some("postgres:127.0.0.1:5432:-:PgBig".to_string()),
+            pg_globals_status: None,
+        };
+        let ms_small_id = db2worm_core::BackupId::new();
+        let ms_small_base = db2worm_core::BackupManifest::build_base_name(
+            "SmallSql",
+            BackupKind::Full,
+            now,
+            ms_small_id,
+        );
+        let ms_small_m = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: ms_small_id,
+            engine: DatabaseEngine::MsSql,
+            database_name: "SmallSql".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: format!("{ms_small_base}.7z"),
+            archive_size_bytes: GIB,
+            archive_sha256: "d".repeat(64),
+            original_file_name: "SmallSql.bak".to_string(),
+            original_size_bytes: 2 * GIB,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 500 * GIB,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.14".to_string(),
+            source_id: Some("mssql:127.0.0.1:1433:-:SmallSql".to_string()),
+            pg_globals_status: None,
+        };
+        let mixed_cat_dir = tempfile::tempdir().unwrap();
+        let mixed_cat = CatalogStore::open(&mixed_cat_dir.path().join("m.db")).unwrap();
+        mixed_cat
+            .record_backup(&cfg.storage.target_id, "DB2WORM/PgBig/pg.7z", &pg_m)
+            .unwrap();
+        mixed_cat
+            .record_backup(
+                &cfg.storage.target_id,
+                "DB2WORM/SmallSql/ms.7z",
+                &ms_small_m,
+            )
+            .unwrap();
+        let mut mixed_eng_cfg = DaemonConfig::default();
+        mixed_eng_cfg.storage.quota_gb = 4096;
+        mixed_eng_cfg.storage.worm_lock_days = 30;
+        mixed_eng_cfg.databases.push(DatabaseTargetConfig {
+            name: "PgBig".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        });
+        mixed_eng_cfg.databases.push(DatabaseTargetConfig {
+            name: "SmallSql".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            username: Some("sa".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        });
+        let proj_mixed_eng = estimate_daemon_worm_locked_space(
+            &mixed_eng_cfg,
+            Some(OperatingMode::Production),
+            Some(&mixed_cat),
+            &[],
+        );
+        // FULL = 30 * (100 + 1) = 3030 GiB; DIFF = 30 * 5 * (1 GiB / 10) = 15 GiB (NOT 1515 GiB!)
+        assert_eq!(proj_mixed_eng.estimate.full_locked_bytes, 3030 * GIB);
+        assert!(
+            proj_mixed_eng.estimate.diff_locked_bytes <= 20 * GIB,
+            "PG FULL must not inflate MS SQL DIFF fallback: {}",
+            proj_mixed_eng.estimate.diff_locked_bytes / GIB
+        );
 
         // Legacy [[databases]] path + mixed (named job + legacy DB) accumulation!
         let mut legacy_cfg = DaemonConfig::default();

@@ -2135,7 +2135,6 @@ ELSE
       if (d.worm_confirm_required) {
         const confirmWrap = document.getElementById('w1-worm-confirm-wrap');
         if (confirmWrap) confirmWrap.classList.remove('hidden');
-        updateW1WormEstimate();
       }
       if (d.ok) wizardVaultedPasswords.clear();
       if (d.ok && Array.isArray(d.job_ids) && d.job_ids.length) {
