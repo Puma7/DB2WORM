@@ -753,6 +753,7 @@ mod tests {
         assert_eq!(uncfg_rep.admin_auth_source, "none");
 
         // Issue #74: corrupt standby_state.json must surface `standby_state_error` and `[FAIL]`.
+        std::fs::create_dir_all(&bad_cfg.data_dir).unwrap();
         std::fs::write(bad_cfg.data_dir.join("standby_state.json"), b"{broken-json").unwrap();
         let corrupt_sb =
             collect_daemon_status_with_env(&bad_cfg, now, Locale::En, |_| None).unwrap();

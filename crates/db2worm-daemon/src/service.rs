@@ -209,21 +209,31 @@ fn escape_systemd_working_dir(path: &Path) -> String {
         .replace('%', "%%")
 }
 
-fn quote_systemd_path(path: &Path) -> String {
-    let raw = path
+fn quote_systemd_path_impl(path: &Path, escape_dollars: bool) -> String {
+    let mut raw = path
         .to_string_lossy()
         .replace(['\r', '\n'], "")
-        .replace('%', "%%")
-        .replace('$', "$$");
-    if raw
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$'))
-    {
+        .replace('%', "%%");
+    if escape_dollars {
+        raw = raw.replace('$', "$$");
+    }
+    let needs_quote = raw.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '\\') || (escape_dollars && c == '$')
+    });
+    if needs_quote {
         let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {
         raw
     }
+}
+
+fn quote_systemd_path(path: &Path) -> String {
+    quote_systemd_path_impl(path, true)
+}
+
+fn quote_systemd_fs_path(path: &Path) -> String {
+    quote_systemd_path_impl(path, false)
 }
 
 /// Generates a hardened Linux `systemd` service unit file for `db2wormd` (#23, #62, #125).
@@ -264,8 +274,8 @@ WantedBy=multi-user.target
         work_dir = escape_systemd_working_dir(data_dir),
         bin = quote_systemd_path(binary_path),
         cfg = quote_systemd_path(config_path),
-        data = quote_systemd_path(data_dir),
-        cfg_dir = quote_systemd_path(cfg_dir),
+        data = quote_systemd_fs_path(data_dir),
+        cfg_dir = quote_systemd_fs_path(cfg_dir),
     )
 }
 
@@ -603,7 +613,7 @@ mod tests {
             Path::new("/etc/my db2worm/db2worm.toml"),
             Path::new("/var/lib/my backups"),
         );
-        assert!(spaced_unit.contains("WorkingDirectory=\"/var/lib/my backups\""));
+        assert!(spaced_unit.contains("WorkingDirectory=/var/lib/my backups\n"));
         assert!(spaced_unit.contains(
             "ExecStart=\"/opt/my tools/db2wormd\" serve --config \"/etc/my db2worm/db2worm.toml\""
         ));
@@ -681,6 +691,10 @@ mod tests {
         assert!(
             unit.contains("ExecStart=\"/opt/db2worm 100%%/$$bin/db2wormd\" serve --config \"/etc/db2worm %%cfg/$$prod/db2worm.toml\""),
             "ExecStart must escape % -> %% and $ -> $$ (#75):\n{unit}"
+        );
+        assert!(
+            unit.contains("ReadWritePaths=\"/var/lib/db2worm data/%%state/$home\" \"/etc/db2worm %%cfg/$prod\"\n"),
+            "ReadWritePaths must escape % -> %% while keeping literal $ intact:\n{unit}"
         );
     }
 }

@@ -1517,18 +1517,18 @@ pub async fn execute_named_backup_job_with_options(
     .await;
 
     // Optional opted-in After-Backup OS script (runs ONLY when at least one DB succeeded and
-    // never on RestoreTest, #67, #89). Clear any previously stuck `post_script` alert scope on recovery (#118)!
+    // never on RestoreTest, #67, #89). Skip the entire block on RestoreTest so an existing
+    // `post_script` incident is preserved until the script actually runs and succeeds (#118).
     let post_scope = format!("job:{}:post_script", job.id.to_ascii_lowercase());
-    if !summary.succeeded_dbs.is_empty() {
-        let post_script_opt =
-            if effective_action != ScheduledAction::RestoreTest && job.scripts.enabled {
-                job.scripts
-                    .after_backup_script
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-            } else {
-                None
-            };
+    if effective_action != ScheduledAction::RestoreTest && !summary.succeeded_dbs.is_empty() {
+        let post_script_opt = if job.scripts.enabled {
+            job.scripts
+                .after_backup_script
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
         if let Some(post_script) = post_script_opt {
             if let Err(err) =
                 crate::standby::run_custom_os_script(post_script, job.scripts.timeout_secs).await

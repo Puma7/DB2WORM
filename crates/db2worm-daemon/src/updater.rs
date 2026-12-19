@@ -1464,13 +1464,12 @@ mod tests {
             .name
             .ends_with(".msi")
         );
-        assert_eq!(
+        assert!(
             select_latest_release(&msi_only, UpdateChannel::Stable, TargetPlatform::LinuxTarGz)
-                .expect("linux fallback")
+                .expect("linux release present")
                 .asset
-                .expect("tar.gz")
-                .name,
-            "alt.tar.gz"
+                .is_none(),
+            "Linux must never fall back to a generic/cross-arch .tar.gz asset (#60)"
         );
 
         assert_eq!(TargetPlatform::WindowsMsi.as_str(), "windows_msi");

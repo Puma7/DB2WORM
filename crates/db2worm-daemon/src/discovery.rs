@@ -927,6 +927,10 @@ pub fn merge_detected_servers(candidates: Vec<DetectedDbServer>) -> Vec<Detected
                 }
                 existing.suggested_windows_auth |= cand.suggested_windows_auth;
                 existing.service_verified |= cand.service_verified;
+                if existing.host == "127.0.0.1" && cand.host != "127.0.0.1" {
+                    existing.host = cand.host.clone();
+                }
+                let host = existing.host.clone();
                 let refreshed = make_detected(
                     existing.engine,
                     existing.port,
@@ -939,6 +943,7 @@ pub fn merge_detected_servers(candidates: Vec<DetectedDbServer>) -> Vec<Detected
                 existing.id = refreshed.id;
                 existing.display_name = refreshed.display_name;
                 existing.service_verified = refreshed.service_verified;
+                existing.host = host;
             })
             .or_insert(cand);
     }
@@ -968,16 +973,17 @@ const TDS_PRELOGIN_PACKET: [u8; 26] = [
 /// PostgreSQL wire-protocol v3 `SSLRequest` packet (`len=8`, `code=80877103`).
 const PG_SSL_REQUEST_PACKET: [u8; 8] = [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f];
 
-async fn connect_loopback_tcp(port: u16) -> Option<TcpStream> {
+async fn connect_loopback_tcp(port: u16) -> Option<(TcpStream, &'static str)> {
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     if let Ok(Ok(stream)) = timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(v4)).await {
-        return Some(stream);
+        return Some((stream, "127.0.0.1"));
     }
     let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
     timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(v6))
         .await
         .ok()
         .and_then(Result::ok)
+        .map(|s| (s, "::1"))
 }
 
 /// Checks if a local loopback TCP port (`127.0.0.1:<port>` or `[::1]:<port>`) accepts a connection within 150ms.
@@ -985,19 +991,14 @@ pub async fn probe_local_tcp_port(port: u16) -> bool {
     connect_loopback_tcp(port).await.is_some()
 }
 
-/// Verifies a loopback TCP port speaks the expected database wire protocol before reporting it.
-/// Tries `127.0.0.1:<port>` first and falls back to `[::1]:<port>` for IPv6-only listeners (#75).
-///
-/// - `PostgreSql`: sends `SSLRequest` and requires a `'S'` or `'N'` 1-byte protocol response.
-/// - `MsSql`: sends MS-TDS `PRELOGIN` (`0x12`) and requires a `TABULAR_RESULT` (`0x04`) header
-///   with a valid length (`>= 8`).
-/// - Informational-only engines (`MySqlMariaDb`, `Oracle`, `MongoDb`, `Sqlite`): connect-only
-///   since they are never offered for 1-click credential setup.
-pub async fn probe_local_db_protocol(engine: DetectedEngineKind, port: u16) -> bool {
-    let Some(mut stream) = connect_loopback_tcp(port).await else {
-        return false;
-    };
-    match engine {
+/// Verifies a loopback TCP port speaks the expected database wire protocol and returns the
+/// loopback host (`"127.0.0.1"` or `"::1"`) that answered (#75).
+pub async fn probe_local_db_protocol_addr(
+    engine: DetectedEngineKind,
+    port: u16,
+) -> Option<&'static str> {
+    let (mut stream, host) = connect_loopback_tcp(port).await?;
+    let ok = match engine {
         DetectedEngineKind::PostgreSql => {
             let fut = async {
                 stream.write_all(&PG_SSL_REQUEST_PACKET).await?;
@@ -1025,7 +1026,14 @@ pub async fn probe_local_db_protocol(engine: DetectedEngineKind, port: u16) -> b
         | DetectedEngineKind::Oracle
         | DetectedEngineKind::MongoDb
         | DetectedEngineKind::Sqlite => true,
-    }
+    };
+    ok.then_some(host)
+}
+
+/// Verifies a loopback TCP port speaks the expected database wire protocol before reporting it.
+/// Tries `127.0.0.1:<port>` first and falls back to `[::1]:<port>` for IPv6-only listeners (#75).
+pub async fn probe_local_db_protocol(engine: DetectedEngineKind, port: u16) -> bool {
+    probe_local_db_protocol_addr(engine, port).await.is_some()
 }
 
 /// Sends a single-byte `CLNT_UCAST_EX` (`0x02`) UDP probe to a local SQL Server Browser socket.
@@ -1314,7 +1322,13 @@ pub async fn discover_local_db_servers_with_probes(
     let tcp_fut = async move {
         let mut set = tokio::task::JoinSet::new();
         for (engine, port) in probe_targets {
-            set.spawn(async move { (engine, port, probe_local_db_protocol(engine, port).await) });
+            set.spawn(async move {
+                (
+                    engine,
+                    port,
+                    probe_local_db_protocol_addr(engine, port).await,
+                )
+            });
         }
         let mut out = Vec::new();
         while let Some(res) = set.join_next().await {
@@ -1335,8 +1349,12 @@ pub async fn discover_local_db_servers_with_probes(
 
     let protocol_verified_ports: Vec<(DetectedEngineKind, u16)> = tcp_results
         .iter()
-        .filter(|(_, _, ok)| *ok)
+        .filter(|(_, _, host_opt)| host_opt.is_some())
         .map(|&(eng, port, _)| (eng, port))
+        .collect();
+    let verified_hosts: BTreeMap<(DetectedEngineKind, u16), &'static str> = tcp_results
+        .iter()
+        .filter_map(|&(eng, port, host_opt)| host_opt.map(|h| ((eng, port), h)))
         .collect();
     let mut browser_preferred_ports: BTreeMap<String, u16> = BTreeMap::new();
     for inst in &browser_instances {
@@ -1356,11 +1374,11 @@ pub async fn discover_local_db_servers_with_probes(
     for inst in &browser_instances {
         candidates.push(from_sql_browser_instance(inst, windows_host));
     }
-    for (engine, port, is_open) in tcp_results {
-        if is_open
+    for (engine, port, host_opt) in tcp_results {
+        if let Some(verified_host) = host_opt
             && !(engine == DetectedEngineKind::MsSql && suppressed_mssql_ports.contains(&port))
         {
-            candidates.push(make_detected(
+            let mut det = make_detected(
                 engine,
                 Some(port),
                 None,
@@ -1368,7 +1386,16 @@ pub async fn discover_local_db_servers_with_probes(
                 None,
                 "tcp_probe",
                 windows_host && engine == DetectedEngineKind::MsSql,
-            ));
+            );
+            det.host = verified_host.to_string();
+            candidates.push(det);
+        }
+    }
+    for cand in &mut candidates {
+        if let Some(port) = cand.port
+            && let Some(&verified_host) = verified_hosts.get(&(cand.engine, port))
+        {
+            cand.host = verified_host.to_string();
         }
     }
 
@@ -1962,11 +1989,11 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
     #[test]
     fn block5_discovery_handles_pgdg_ipv6_forked_mssql_and_dynamic_dac() {
         // 1. PGDG RPM units postgresql-14..18 are classified while postgresql-common is ignored.
-        let pg16 = classify_systemd_unit("postgresql-16.service").expect("PGDG 16");
+        let pg16 = classify_systemd_unit("postgresql-16").expect("PGDG 16");
         assert_eq!(pg16.engine, DetectedEngineKind::PostgreSql);
         assert_eq!(pg16.version_hint.as_deref(), Some("PostgreSQL 16"));
-        assert!(classify_systemd_unit("postgresql-18.service").is_some());
-        assert!(classify_systemd_unit("postgresql-common.service").is_none());
+        assert!(classify_systemd_unit("postgresql-18").is_some());
+        assert!(classify_systemd_unit("postgresql-common").is_none());
 
         // 2. IPv6 loopback, zone suffixes, and v4-mapped IPv6 listeners are accepted; non-loopback rejected.
         assert_eq!(parse_loopback_or_wildcard_port("[::1]:5432"), Some(5432));
@@ -1998,7 +2025,7 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
             vec![100, 101]
         );
 
-        let mssql_srv = classify_systemd_unit("mssql-server.service").unwrap();
+        let mssql_srv = classify_systemd_unit("mssql-server").unwrap();
         let pid_ports = BTreeMap::from([(101u32, vec![1434u16, 1444u16])]);
         let multi = vec![(mssql_srv.clone(), vec![100u32, 101u32])];
         let proto_ok = vec![
@@ -2049,14 +2076,35 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=1842,fd=5))
         };
         let port = listener.local_addr().unwrap().port();
         let srv = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut req = [0u8; 8];
-                if sock.read_exact(&mut req).await.is_ok() {
-                    let _ = sock.write_all(b"N").await;
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = [0u8; 8];
+                    if sock.read_exact(&mut req).await.is_ok() {
+                        let _ = sock.write_all(b"N").await;
+                    }
                 }
             }
         });
-        assert!(probe_local_db_protocol(DetectedEngineKind::PostgreSql, port).await);
+        assert_eq!(
+            probe_local_db_protocol_addr(DetectedEngineKind::PostgreSql, port).await,
+            Some("::1")
+        );
+        let unused_browser = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        let report = discover_local_db_servers_with_probes(
+            &[(DetectedEngineKind::PostgreSql, port)],
+            unused_browser,
+            false,
+        )
+        .await;
+        assert_eq!(
+            report
+                .servers
+                .iter()
+                .find(|s| s.port == Some(port))
+                .map(|s| s.host.as_str()),
+            Some("::1"),
+            "discovered IPv6-only endpoint must preserve ::1 host"
+        );
         srv.abort();
     }
 }
