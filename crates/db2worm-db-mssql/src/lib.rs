@@ -310,9 +310,11 @@ mod tests {
         let f_diff = build_foreign_backups_query(Some(BackupKind::Diff));
         assert!(f_diff.contains("b.type = 'D'"));
         assert!(f_diff.contains("b2.type = 'D'"));
+        assert!(f_diff.contains("TRY_CAST(@P4 AS uniqueidentifier)"));
         let f_log = build_foreign_backups_query(Some(BackupKind::Log));
         assert!(f_log.contains("b.type = 'L'"));
         assert!(f_log.contains("b2.type IN ('D', 'L')"));
+        assert!(f_log.contains("TRY_CAST(@P4 AS uniqueidentifier)"));
         let promote_sql = build_mssql_promote_sql("Shop_Mirror").unwrap();
         assert!(
             promote_sql.starts_with("USE [master]; RESTORE DATABASE [Shop_Mirror] WITH RECOVERY;")

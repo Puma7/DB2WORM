@@ -350,24 +350,33 @@ impl MsSqlClient {
         own_staging_root: &str,
         lookback_hours: i32,
     ) -> Result<Vec<ForeignBackupRecord>, MsSqlError> {
-        self.check_foreign_backups_inner(database_name, own_staging_root, lookback_hours, None)
-            .await
+        self.check_foreign_backups_inner(
+            database_name,
+            own_staging_root,
+            lookback_hours,
+            None,
+            None,
+        )
+        .await
     }
 
-    /// Detects chain-breaking foreign backups strictly newer than DB2WORM's own most recent
-    /// non-copy-only anchor for `kind` (`Diff` or `Log`), catching `NULL` device names (#66).
+    /// Detects chain-breaking foreign backups strictly newer than DB2WORM's own last *durably
+    /// published* non-copy-only anchor GUID (`published_anchor_guid`) for `kind` (`Diff` or `Log`),
+    /// catching `NULL` device names and refusing to treat an unpublished failed `FULL` as healed (#66).
     pub async fn check_chain_breaking_foreign_backups(
         &mut self,
         database_name: &str,
         own_staging_root: &str,
         lookback_hours: i32,
         kind: BackupKind,
+        published_anchor_guid: Option<&str>,
     ) -> Result<Vec<ForeignBackupRecord>, MsSqlError> {
         self.check_foreign_backups_inner(
             Some(database_name),
             own_staging_root,
             lookback_hours,
             Some(kind),
+            published_anchor_guid,
         )
         .await
     }
@@ -378,18 +387,36 @@ impl MsSqlClient {
         own_staging_root: &str,
         lookback_hours: i32,
         chain_kind: Option<BackupKind>,
+        published_anchor_guid: Option<&str>,
     ) -> Result<Vec<ForeignBackupRecord>, MsSqlError> {
         self.ensure_not_poisoned("check_foreign_backups")?;
         let like_pattern = build_sql_like_prefix_pattern(own_staging_root);
         let db_filter = database_name.unwrap_or("");
+        let anchor_guid = published_anchor_guid.map(str::trim).unwrap_or("");
         let sql = build_foreign_backups_query(chain_kind);
         let timeout_secs = self.metadata_timeout.as_secs();
         let rows = match tokio::time::timeout(self.metadata_timeout, async {
-            self.inner
-                .query(sql, &[&lookback_hours, &like_pattern.as_str(), &db_filter])
-                .await?
-                .into_first_result()
-                .await
+            let stream = match chain_kind {
+                Some(BackupKind::Diff | BackupKind::Log) => {
+                    self.inner
+                        .query(
+                            sql,
+                            &[
+                                &lookback_hours,
+                                &like_pattern.as_str(),
+                                &db_filter,
+                                &anchor_guid,
+                            ],
+                        )
+                        .await?
+                }
+                None | Some(BackupKind::Full) => {
+                    self.inner
+                        .query(sql, &[&lookback_hours, &like_pattern.as_str(), &db_filter])
+                        .await?
+                }
+            };
+            stream.into_first_result().await
         })
         .await
         {

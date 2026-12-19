@@ -478,11 +478,11 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                AND b.database_name = @P3 \
                AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
                AND b.backup_set_id > ISNULL(( \
-                   SELECT MAX(b2.backup_set_id) \
+                   SELECT b2.backup_set_id \
                    FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
-                   JOIN msdb.dbo.backupmediafamily AS m2 WITH (NOLOCK) ON m2.media_set_id = b2.media_set_id \
                    WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type = 'D' \
-                     AND m2.physical_device_name LIKE @P2 ESCAPE N'!'), 0) \
+                     AND @P4 <> N'' \
+                     AND b2.backup_set_uuid = TRY_CAST(@P4 AS uniqueidentifier)), 0) \
              ORDER BY b.backup_finish_date DESC;"
         }
         Some(BackupKind::Log) => {
@@ -497,11 +497,11 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                AND b.database_name = @P3 \
                AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
                AND b.backup_set_id > ISNULL(( \
-                   SELECT MAX(b2.backup_set_id) \
+                   SELECT b2.backup_set_id \
                    FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
-                   JOIN msdb.dbo.backupmediafamily AS m2 WITH (NOLOCK) ON m2.media_set_id = b2.media_set_id \
                    WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type IN ('D', 'L') \
-                     AND m2.physical_device_name LIKE @P2 ESCAPE N'!'), 0) \
+                     AND @P4 <> N'' \
+                     AND b2.backup_set_uuid = TRY_CAST(@P4 AS uniqueidentifier)), 0) \
              ORDER BY b.backup_finish_date DESC;"
         }
     }

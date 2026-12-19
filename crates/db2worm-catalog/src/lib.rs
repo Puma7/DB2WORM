@@ -1903,6 +1903,84 @@ mod tests {
         assert!(sbytes > i64::MAX as u64);
     }
 
+    #[test]
+    fn latest_published_mssql_anchor_guid_scopes_by_kind_copy_only_and_source() {
+        let tmp = tempdir().unwrap();
+        let store = CatalogStore::open(&tmp.path().join("anchor.db")).unwrap();
+        let now = Utc::now();
+
+        let mk = |name: &str,
+                  kind: BackupKind,
+                  mins_ago: i64,
+                  copy_only: bool,
+                  src: &str,
+                  guid: &str| {
+            let mut m = mk_manifest_at(
+                name,
+                kind,
+                now - Duration::minutes(mins_ago),
+                100,
+                copy_only,
+            );
+            m.source_id = Some(src.to_string());
+            m.mssql_lsn = Some(db2worm_core::MsSqlLsnMetadata {
+                first_lsn: "10".to_string(),
+                last_lsn: "20".to_string(),
+                checkpoint_lsn: "10".to_string(),
+                database_backup_lsn: "10".to_string(),
+                backup_set_guid: guid.to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-1".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(m.created_at_utc),
+                backup_finish_utc: Some(m.created_at_utc),
+                server_utc_offset_minutes: Some(0),
+                logical_files: Vec::new(),
+                has_backup_checksums: Some(true),
+            });
+            m
+        };
+
+        let full_srv1 = mk("App", BackupKind::Full, 60, false, "srv1", "guid-full-1");
+        let log_srv1 = mk("App", BackupKind::Log, 20, false, "srv1", "guid-log-1");
+        let copy_srv1 = mk("App", BackupKind::Full, 5, true, "srv1", "guid-copy-1");
+        let full_srv2 = mk("App", BackupKind::Full, 1, false, "srv2", "guid-full-2");
+
+        for (i, m) in [full_srv1, log_srv1, copy_srv1, full_srv2]
+            .iter()
+            .enumerate()
+        {
+            store.record_backup("t", &format!("App/{i}.7z"), m).unwrap();
+        }
+
+        assert_eq!(
+            store
+                .latest_published_mssql_anchor_guid("app", Some("SRV1"), BackupKind::Diff)
+                .unwrap()
+                .as_deref(),
+            Some("guid-full-1")
+        );
+        assert_eq!(
+            store
+                .latest_published_mssql_anchor_guid("App", Some("srv1"), BackupKind::Log)
+                .unwrap()
+                .as_deref(),
+            Some("guid-log-1")
+        );
+        assert_eq!(
+            store
+                .latest_published_mssql_anchor_guid("App", Some("srv1"), BackupKind::Full)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .latest_published_mssql_anchor_guid("App", Some("unknown"), BackupKind::Diff)
+                .unwrap(),
+            None
+        );
+    }
+
     trait TempHelper {
         fn path_join_sample(&self, name: &str) -> std::path::PathBuf;
     }

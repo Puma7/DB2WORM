@@ -37,6 +37,9 @@ pub struct ProducerExecutionOptions {
     pub secrets_data_dir: Option<PathBuf>,
     pub estimated_db_bytes: u64,
     pub disk_guard: DiskGuardConfig,
+    /// Catalog `backup_set_guid` of DB2WORM's last *durably published* non-copy-only MS SQL anchor
+    /// (`FULL` for `DIFF`, `FULL`/`LOG` for `LOG`) so unpublished healing `FULL`s never mask a gap (#66).
+    pub published_anchor_guid: Option<String>,
 }
 
 impl ProducerExecutionOptions {
@@ -58,6 +61,7 @@ impl ProducerExecutionOptions {
             secrets_data_dir: None,
             estimated_db_bytes: 0,
             disk_guard: DiskGuardConfig::default(),
+            published_anchor_guid: None,
         }
     }
 }
@@ -262,7 +266,9 @@ impl BackupProducer for MsSqlBackupProducer {
         std::fs::create_dir_all(&daemon_dir)?;
 
         // Detect competing foreign backup tools (e.g. SqlBak) scoped to this DB, backup type, & stable staging root (#35, #89, #66)!
-        if !effective_copy_only && matches!(effective_kind, BackupKind::Diff | BackupKind::Log) {
+        // Keep detection enabled for COPY_ONLY LOG backups too, since a competing regular LOG still
+        // advances SQL Server's archive point and leaves a gap between copy-only LOGs.
+        if matches!(effective_kind, BackupKind::Diff | BackupKind::Log) {
             let lookback_hours = if effective_kind == BackupKind::Diff {
                 24
             } else {
@@ -274,6 +280,7 @@ impl BackupProducer for MsSqlBackupProducer {
                     &server_staging_root.to_string_lossy(),
                     lookback_hours,
                     effective_kind,
+                    self.options.published_anchor_guid.as_deref(),
                 )
                 .await
             {
@@ -292,6 +299,12 @@ impl BackupProducer for MsSqlBackupProducer {
                         )));
                     }
                     BrokenChainBehavior::MakeFullBackup => {
+                        if effective_copy_only {
+                            return Err(PipelineError::Producer(format!(
+                                "Broken backup chain detected for '{database_name}': {} competing non-copy-only backup(s) found, and copy_only = true prevents auto-upgrading to a regular FULL (#66)",
+                                foreign.len()
+                            )));
+                        }
                         warn!(
                             database = database_name,
                             foreign_count = foreign.len(),
