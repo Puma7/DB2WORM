@@ -54,7 +54,9 @@ pub use discovery::{
     parse_systemd_services, parse_windows_sc_services, probe_local_tcp_port,
     probe_sql_browser_addr,
 };
-pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
+pub use doctor::{
+    CheckStatus, DoctorCheck, DoctorReport, DoctorRunOptions, run_doctor, run_doctor_with_options,
+};
 pub use executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
     execute_named_backup_job, execute_named_backup_job_with_op_id,

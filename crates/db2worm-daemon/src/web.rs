@@ -51,7 +51,9 @@ use crate::config::{
     extract_tailscale_ip_from_storage, is_loopback_bind,
 };
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
-use crate::doctor::{DoctorCheck, run_doctor};
+use crate::doctor::{
+    CheckStatus, DoctorCheck, DoctorRunOptions, run_doctor, run_doctor_with_options,
+};
 use crate::executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
     execute_named_backup_job_with_options, execute_scheduled_action_with_job_options,
@@ -11266,9 +11268,53 @@ async fn setup_wizards_handler(
     render_template(tmpl)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct WizardDoctorRequest {
     csrf_token: Option<String>,
+    /// Optional wizard mode (`"backup"` or `"hotspare"`). When omitted (`{}`), audits the saved config.
+    wizard_mode: Option<String>,
+    server_name: Option<String>,
+    timezone: Option<String>,
+    engine: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+    instance_name: Option<String>,
+    windows_auth: Option<bool>,
+    username: Option<String>,
+    password_env: Option<String>,
+    db_password_once: Option<String>,
+    encrypt_connection: Option<bool>,
+    trust_server_certificate: Option<bool>,
+    selection_mode: Option<String>,
+    selected_databases: Option<Vec<String>>,
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    vendor_profile: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    smb_password_once: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
+    local_path: Option<String>,
+    subdir: Option<String>,
+    quota_gb: Option<u64>,
+    worm_lock_days: Option<u32>,
+    encrypt_archives: Option<bool>,
+    recovery_key_confirmed: Option<bool>,
+    archive_password_once: Option<String>,
+    verify_after_backup: Option<bool>,
+    schedule_preset: Option<String>,
+    telegram_chat_id: Option<String>,
+    webhook_urls: Option<String>,
+    mode: Option<String>,
+    estimated_db_size_gb: Option<u64>,
+    // Optional hotspare wizard fields
+    combined_mode: Option<bool>,
+    source_database: Option<String>,
+    target_database_name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -11279,6 +11325,33 @@ struct WizardDoctorResponse {
     checks: Vec<DoctorCheck>,
 }
 
+struct EndpointKey<'a> {
+    engine: DatabaseEngine,
+    host: &'a str,
+    port: Option<u16>,
+    instance_name: Option<&'a str>,
+}
+
+fn endpoints_match(a: EndpointKey<'_>, b: EndpointKey<'_>) -> bool {
+    if a.engine != b.engine || !a.host.trim().eq_ignore_ascii_case(b.host.trim()) {
+        return false;
+    }
+    let norm_inst = |i: Option<&str>| i.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let ia = norm_inst(a.instance_name);
+    let ib = norm_inst(b.instance_name);
+    if ia != ib {
+        return false;
+    }
+    let eff_port = |eng: DatabaseEngine, p: Option<u16>, inst: &str| match eng {
+        DatabaseEngine::MsSql if inst.is_empty() => {
+            Some(p.unwrap_or(db2worm_db_mssql::DEFAULT_MSSQL_PORT))
+        }
+        DatabaseEngine::MsSql => p,
+        DatabaseEngine::PostgreSql => Some(p.unwrap_or(DEFAULT_POSTGRES_PORT)),
+    };
+    eff_port(a.engine, a.port, &ia) == eff_port(b.engine, b.port, &ib)
+}
+
 async fn wizard_doctor_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11287,9 +11360,370 @@ async fn wizard_doctor_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
         return err.into_response();
     }
-    let cfg = state.config_snapshot();
-    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
-    let rep = run_doctor(&cfg, ui_locale).await;
+    let saved_cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&saved_cfg, &headers, None);
+
+    let Some(wiz_mode) = clean_opt(req.wizard_mode).map(|m| m.to_ascii_lowercase()) else {
+        let rep = run_doctor(&saved_cfg, ui_locale).await;
+        return Json(WizardDoctorResponse {
+            ok: true,
+            passed: rep.passed,
+            operation_id: rep.operation_id.to_string(),
+            checks: rep.checks,
+        })
+        .into_response();
+    };
+
+    let op_id = OperationId::new();
+    let mut draft = saved_cfg.clone();
+    let mut opts = DoctorRunOptions::default();
+
+    if let Some(name) = clean_opt(req.server_name) {
+        draft.server.server_name = name;
+    }
+    if let Some(tz) = clean_opt(req.timezone) {
+        draft.server.timezone = tz;
+    }
+    apply_wizard_storage_and_notify(
+        &mut draft,
+        WizardStorageNotifyInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            vendor_profile: req.vendor_profile,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            local_path: req.local_path,
+            subdir: req.subdir,
+            telegram_chat_id: req.telegram_chat_id,
+            webhook_urls: req.webhook_urls,
+        },
+    );
+    if let Some(q) = req.quota_gb.filter(|&v| v > 0) {
+        draft.storage.quota_gb = q;
+    }
+    if let Some(lock_d) = req.worm_lock_days {
+        draft.storage.worm_lock_days = lock_d;
+        if draft.storage.retention_days < lock_d {
+            draft.storage.retention_days = lock_d;
+        }
+    }
+    if let Some(enc) = req.encrypt_archives {
+        draft.encrypt_archives = enc;
+    }
+    if let Some(conf) = req.recovery_key_confirmed {
+        draft.recovery_key_confirmed = conf;
+    }
+    if let Some(mode_raw) = clean_opt(req.mode) {
+        draft.mode = if mode_raw.eq_ignore_ascii_case("production") {
+            OperatingMode::Production
+        } else {
+            OperatingMode::Test
+        };
+    }
+    opts.estimated_db_size_gb = req.estimated_db_size_gb.filter(|&v| v > 0);
+
+    // Archive password never leaves localhost — accept optional in-form password for Doctor pre-flight.
+    if let Some(enc_once) = req
+        .archive_password_once
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        opts.secret_overrides.insert(
+            "DB2WORM_7Z_PASSWORD".to_string(),
+            SecretString::new(enc_once.to_string()),
+        );
+    }
+
+    // Anti-exfiltration guard (#92) for unsaved storage endpoints (SMB / S3).
+    let same_smb = draft
+        .storage
+        .smb_unc
+        .as_deref()
+        .map(str::trim)
+        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_s3 = draft
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && draft
+            .storage
+            .s3_bucket
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.s3_bucket.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a == b);
+
+    let smb_once = req
+        .smb_password_once
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| SecretString::new(s.to_string()));
+    if draft.storage.local_path.is_none() {
+        if draft
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            if !same_s3 {
+                let ak_env = draft
+                    .storage
+                    .s3_access_key_env
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("DB2WORM_S3_ACCESS_KEY")
+                    .to_string();
+                let sk_env = draft
+                    .storage
+                    .s3_secret_key_env
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("DB2WORM_S3_SECRET_KEY")
+                    .to_string();
+                opts.blocked_stored_keys.insert(ak_env);
+                opts.blocked_stored_keys.insert(sk_env);
+                opts.storage_exfil_block_reason = Some(
+                    "S3 target differs from saved configuration — save storage settings first before testing with stored S3 keys (#92)."
+                        .to_string(),
+                );
+            }
+        } else if draft.storage.smb_unc.is_some() {
+            if !same_smb {
+                opts.blocked_stored_keys
+                    .insert("DB2WORM_SMB_PASSWORD".to_string());
+                if let Some(pw) = smb_once {
+                    opts.secret_overrides
+                        .insert("DB2WORM_SMB_PASSWORD".to_string(), pw);
+                } else {
+                    opts.storage_exfil_block_reason = Some(
+                        "SMB target differs from saved configuration — enter a one-time SMB password (or click Vault in Step 3) before running Doctor (#92)."
+                            .to_string(),
+                    );
+                }
+            } else if let Some(pw) = smb_once {
+                opts.secret_overrides
+                    .insert("DB2WORM_SMB_PASSWORD".to_string(), pw);
+            }
+        }
+    }
+
+    // Build in-memory draft connection & job/restore-task matching the active wizard.
+    let engine = match clean_opt(req.engine)
+        .unwrap_or_else(|| "mssql".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "postgresql" | "postgres" | "pg" => DatabaseEngine::PostgreSql,
+        _ => DatabaseEngine::MsSql,
+    };
+    let host = clean_opt(req.host).unwrap_or_default();
+    let port = match clean_opt(req.port) {
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                return Json(WizardDoctorResponse {
+                    ok: true,
+                    passed: false,
+                    operation_id: op_id.to_string(),
+                    checks: vec![DoctorCheck {
+                        name: "config".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: format!("Invalid database port '{raw}' (must be 1..65535)."),
+                    }],
+                })
+                .into_response();
+            }
+        },
+        None => None,
+    };
+    let eff_instance = (engine == DatabaseEngine::MsSql)
+        .then(|| clean_opt(req.instance_name))
+        .flatten();
+    let default_pw_key = if wiz_mode == "hotspare" {
+        "DB2WORM_HOTSPARE_DB_PASSWORD"
+    } else {
+        "DB2WORM_DB_PASSWORD"
+    };
+    let pw_env = clean_opt(req.password_env).or_else(|| Some(default_pw_key.to_string()));
+    if let Some(ref env_name) = pw_env
+        && let Err(err) = validate_db_password_env_name(env_name)
+    {
+        return Json(WizardDoctorResponse {
+            ok: true,
+            passed: false,
+            operation_id: op_id.to_string(),
+            checks: vec![DoctorCheck {
+                name: "config".to_string(),
+                status: CheckStatus::Fail,
+                detail: err,
+            }],
+        })
+        .into_response();
+    }
+
+    let windows_auth = engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false);
+    let draft_ep = EndpointKey {
+        engine,
+        host: &host,
+        port,
+        instance_name: eff_instance.as_deref(),
+    };
+    let saved_matching_conn = saved_cfg.connections.iter().find(|c| {
+        endpoints_match(
+            EndpointKey {
+                engine: c.engine,
+                host: &c.host,
+                port: c.port,
+                instance_name: c.instance_name.as_deref(),
+            },
+            EndpointKey {
+                engine: draft_ep.engine,
+                host: draft_ep.host,
+                port: draft_ep.port,
+                instance_name: draft_ep.instance_name,
+            },
+        )
+    });
+    let same_db_endpoint = saved_matching_conn.is_some()
+        || saved_cfg.databases.iter().any(|d| {
+            endpoints_match(
+                EndpointKey {
+                    engine: d.engine,
+                    host: &d.host,
+                    port: d.port,
+                    instance_name: d.instance_name.as_deref(),
+                },
+                EndpointKey {
+                    engine: draft_ep.engine,
+                    host: draft_ep.host,
+                    port: draft_ep.port,
+                    instance_name: draft_ep.instance_name,
+                },
+            )
+        });
+
+    if !windows_auth && let Some(ref key) = pw_env {
+        let db_once = req
+            .db_password_once
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| SecretString::new(s.to_string()));
+        if !same_db_endpoint {
+            opts.blocked_stored_keys.insert(key.clone());
+            if let Some(pw) = db_once {
+                opts.secret_overrides.insert(key.clone(), pw);
+            } else {
+                opts.db_exfil_block_reason = Some(
+                    "Database target differs from saved configuration — enter the DB password in Step 2 (or save first) before running Doctor (#92)."
+                        .to_string(),
+                );
+            }
+        } else if let Some(pw) = db_once {
+            opts.secret_overrides.insert(key.clone(), pw);
+        }
+    }
+
+    let draft_conn_id = "wizard-draft-conn".to_string();
+    let draft_conn = DbmsConnectionConfig {
+        id: draft_conn_id.clone(),
+        name: match engine {
+            DatabaseEngine::MsSql => format!("MS SQL ({host})"),
+            DatabaseEngine::PostgreSql => format!("PostgreSQL ({host})"),
+        },
+        engine,
+        host: host.clone(),
+        port,
+        instance_name: eff_instance,
+        windows_auth,
+        username: clean_opt(req.username),
+        password_env: pw_env,
+        encrypt_connection: req.encrypt_connection.unwrap_or(true),
+        trust_server_certificate: engine == DatabaseEngine::MsSql
+            && req.trust_server_certificate.unwrap_or(true),
+        ca_cert_path: saved_matching_conn.and_then(|c| c.ca_cert_path.clone()),
+        sql_server_staging_dir: if engine == DatabaseEngine::MsSql {
+            saved_matching_conn.and_then(|c| c.sql_server_staging_dir.clone())
+        } else {
+            None
+        },
+        enabled: true,
+    };
+
+    if wiz_mode == "hotspare" {
+        draft.server.role = if req.combined_mode.unwrap_or(false) {
+            ServerRole::Combined
+        } else {
+            ServerRole::Hotspare
+        };
+        draft.connections = vec![draft_conn];
+        draft.databases.clear();
+        draft.jobs.clear();
+        draft.restore_tasks = vec![RestoreMirrorTaskConfig {
+            id: "wizard-draft-standby".to_string(),
+            name: "Hotspare Draft".to_string(),
+            enabled: true,
+            source_job_id: None,
+            source_database: clean_opt(req.source_database).unwrap_or_else(|| "*".to_string()),
+            source_worm_subdir: draft.storage.subdir.clone(),
+            target_connection_id: draft_conn_id,
+            target_database_name: clean_opt(req.target_database_name),
+            ..RestoreMirrorTaskConfig::default()
+        }];
+    } else {
+        draft.server.role = ServerRole::Backup;
+        let preset = clean_opt(req.schedule_preset).unwrap_or_else(|| "standard".to_string());
+        let job_sched = apply_wizard_schedule_preset(&mut draft.schedule, engine, preset.as_str());
+        let selection_mode = match clean_opt(req.selection_mode).as_deref() {
+            Some("selected") => DatabaseSelectionMode::Selected,
+            _ => DatabaseSelectionMode::AllNonSystem,
+        };
+        let selected_dbs: Vec<String> = req
+            .selected_databases
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let draft_job = BackupJobConfig {
+            id: "wizard-draft-job".to_string(),
+            name: format!("{} Backup", draft.server.server_name),
+            enabled: true,
+            connection_id: draft_conn_id,
+            selection_mode,
+            selected_databases: selected_dbs,
+            destination_label: draft.storage.target_id.clone(),
+            estimated_db_size_gb: opts.estimated_db_size_gb,
+            show_system_databases: false,
+            schedule: job_sched,
+            notifications: JobNotificationConfig::default(),
+            compression: CompressionOptions {
+                encrypt: draft.encrypt_archives,
+                ..CompressionOptions::default()
+            },
+            scripts: CustomScriptsConfig::default(),
+            options: JobOptionsConfig {
+                verify_after_backup: req.verify_after_backup.unwrap_or(false),
+                ..JobOptionsConfig::default()
+            },
+        };
+        draft.connections = vec![draft_conn];
+        draft.jobs = vec![draft_job];
+        draft.databases.clear();
+        draft.restore_tasks.clear();
+    }
+
+    let rep = run_doctor_with_options(&draft, ui_locale, &opts).await;
     Json(WizardDoctorResponse {
         ok: true,
         passed: rep.passed,
@@ -11623,6 +12057,7 @@ struct WizardBackupApplyRequest {
     subdir: Option<String>,
     encrypt_archives: Option<bool>,
     recovery_key_confirmed: Option<bool>,
+    verify_after_backup: Option<bool>,
     schedule_preset: Option<String>,
     telegram_chat_id: Option<String>,
     webhook_urls: Option<String>,
@@ -12055,7 +12490,10 @@ async fn wizard_apply_backup_handler(
             ..CompressionOptions::default()
         },
         scripts: CustomScriptsConfig::default(),
-        options: JobOptionsConfig::default(),
+        options: JobOptionsConfig {
+            verify_after_backup: req.verify_after_backup.unwrap_or(false),
+            ..JobOptionsConfig::default()
+        },
     };
     if let Some(slot) = candidate
         .jobs

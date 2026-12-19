@@ -3725,8 +3725,9 @@ mod tests {
         assert!(html_en.contains("<select id=\"server_timezone\""));
         assert!(html_en.contains("Europe/Berlin"));
         assert!(html_en.contains("db_backupoperator"));
-        assert!(html_en.contains("GRANT CREATE DATABASE TO [db2worm_backup]"));
         assert!(html_en.contains("GRANT SELECT ON dbo.backupset TO [db2worm_backup]"));
+        assert!(html_en.contains("GRANT SELECT ON dbo.backupfile TO [db2worm_backup]"));
+        assert!(!html_en.contains("GRANT VIEW SERVER STATE TO [db2worm_backup]"));
         assert!(html_en.contains("pg_read_all_data"));
         assert!(html_en.contains("MS SQL Server 2019+"));
         assert!(html_en.contains("PostgreSQL 14+"));
@@ -4015,8 +4016,11 @@ mod tests {
         assert!(setup_en.contains("hub-card-backup"));
         assert!(setup_en.contains("hub-card-hotspare"));
         assert!(setup_en.contains("hub-card-disaster"));
-        assert!(setup_en.contains("GRANT CREATE DATABASE TO [db2worm_backup]"));
+        assert!(setup_en.contains("GRANT SELECT ON dbo.backupfile TO [db2worm_backup]"));
+        assert!(!setup_en.contains("GRANT VIEW SERVER STATE TO [db2worm_backup]"));
         assert!(setup_en.contains("pg_read_all_data"));
+        assert!(setup_en.contains("autoUncheckWinAuth"));
+        assert!(setup_en.contains("w1_verify_after_backup"));
 
         let setup_de = client
             .get(format!("{base}/setup?lang=de"))
@@ -4029,6 +4033,129 @@ mod tests {
         assert!(setup_de.contains("Backup-Server einrichten"));
         assert!(setup_de.contains("Permanenten Hotspare-Server einrichten"));
         assert!(setup_de.contains("Einmalige Disaster-Recovery-Wiederherstellung"));
+        assert!(setup_de.contains("Benutzerzuordnung"));
+        assert!(setup_de.contains("Serverrollen auf <code>public</code> belassen"));
+
+        // 2b) POST /api/wizard/doctor evaluates unsaved draft config without mutating disk config,
+        //     enforces #92 anti-exfiltration for unsaved SMB/DB targets, and keeps {} backwards compat.
+        let before_disk_toml = std::fs::read_to_string(&cfg_path).unwrap();
+        let doc_draft: serde_json::Value = client
+            .post(format!("{base}/api/wizard/doctor"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "wizard_mode": "backup",
+                "server_name": "DRAFT-SRV",
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1433",
+                "windows_auth": true,
+                "selection_mode": "selected",
+                "selected_databases": ["eazybusiness"],
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": worm_dir.display().to_string(),
+                "subdir": "DB2WORM_DraftDoc",
+                "quota_gb": 500,
+                "worm_lock_days": 7,
+                "encrypt_archives": false,
+                "verify_after_backup": false,
+                "estimated_db_size_gb": 136,
+                "mode": "test"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(doc_draft["ok"], true);
+        let draft_checks = doc_draft["checks"].as_array().unwrap();
+        assert!(
+            draft_checks
+                .iter()
+                .any(|c| c["name"] == "storage" && c["status"] == "ok"),
+            "draft doctor should probe unsaved local storage: {doc_draft}"
+        );
+        assert!(
+            draft_checks
+                .iter()
+                .any(|c| c["name"] == "encryption_policy" && c["status"] == "warn"),
+            "unencrypted draft should emit encryption_policy warn: {doc_draft}"
+        );
+        assert!(
+            draft_checks
+                .iter()
+                .any(|c| c["name"] == "secrets" && c["status"] == "ok"),
+            "unencrypted draft with windows_auth & local storage should pass secrets: {doc_draft}"
+        );
+        assert!(
+            draft_checks.iter().any(|c| c["name"] == "worm_locked_space"
+                && c["detail"].as_str().unwrap_or("").contains("136")),
+            "draft estimated_db_size_gb should feed worm_locked_space: {doc_draft}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            before_disk_toml,
+            "draft doctor must NEVER mutate saved db2worm.toml on disk"
+        );
+
+        // #92 anti-exfiltration: unsaved SMB target without smb_password_once must fail storage with #92
+        let doc_exfil: serde_json::Value = client
+            .post(format!("{base}/api/wizard/doctor"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "wizard_mode": "backup",
+                "engine": "mssql",
+                "host": "192.0.2.55",
+                "port": "1433",
+                "windows_auth": false,
+                "username": "db2worm_backup",
+                "storage_type": "smb",
+                "network_profile": "offline_lan",
+                "smb_unc": "\\\\192.0.2.99\\evil",
+                "smb_username": "sqlbackup",
+                "encrypt_archives": false,
+                "mode": "test"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(doc_exfil["passed"], false);
+        let exfil_checks = doc_exfil["checks"].as_array().unwrap();
+        assert!(
+            exfil_checks.iter().any(|c| c["name"] == "storage"
+                && c["status"] == "fail"
+                && c["detail"].as_str().unwrap_or("").contains("#92")),
+            "unsaved SMB target without one-time password must fail with #92: {doc_exfil}"
+        );
+        assert!(
+            exfil_checks
+                .iter()
+                .any(|c| c["name"] == "conn:wizard-draft-conn"
+                    && c["status"] == "fail"
+                    && c["detail"].as_str().unwrap_or("").contains("#92")),
+            "unsaved DB target without one-time password must fail with #92: {doc_exfil}"
+        );
+
+        // Empty {} payload stays backwards-compatible (audits saved config)
+        let doc_compat: serde_json::Value = client
+            .post(format!("{base}/api/wizard/doctor"))
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(doc_compat["ok"], true);
+        assert!(
+            doc_compat["checks"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
 
         // 3) Wizard 1: Backup Server Apply (cutover safeguard & encrypted Production gate checks)
         // Fresh server requesting PRODUCTION without confirming no competing backup tool MUST be blocked!
