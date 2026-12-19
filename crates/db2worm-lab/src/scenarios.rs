@@ -133,8 +133,8 @@ impl ScenarioId {
                 id: self,
                 title_en: "Multi-Server Enterprise Hub",
                 title_de: "Multi-Server Enterprise-Hub",
-                summary_en: "Combined Backup + Hotspare role with 3 DBMS connections, 3 named Jobs & mixed MS SQL/PG chains.",
-                summary_de: "Kombinierte Rolle mit 3 DBMS-Verbindungen, 3 benannten Jobs & gemischten MS SQL/PG-Ketten.",
+                summary_en: "Combined Backup + Hotspare role with 4 DBMS connections, 3 named Jobs & mixed MS SQL/PG chains.",
+                summary_de: "Kombinierte Rolle mit 4 DBMS-Verbindungen, 3 benannten Jobs & gemischten MS SQL/PG-Ketten.",
                 recommended_path: "/backup-jobs",
             },
         }
@@ -220,6 +220,14 @@ impl LabSandbox {
         cfg.storage.worm_lock_days = 30;
         cfg.notify.allow_insecure_local_urls = true;
         cfg.notify.webhook_urls = vec![format!("{lab_base_url}/sink/webhook")];
+        cfg.notify.telegram = Some(db2worm_notify::TelegramConfig {
+            chat_id: "-1001234567890".to_string(),
+            bot_token_env: "DB2WORM_TELEGRAM_BOT_TOKEN".to_string(),
+            bot_token: Some(db2worm_core::SecretString::new(
+                "lab-demo-token".to_string(),
+            )),
+            api_base_url: Some(format!("{lab_base_url}/sink/telegram")),
+        });
         cfg.notify.dead_man_switch_url = Some(format!("{lab_base_url}/sink/dms"));
 
         let catalog_path = data_dir.join("catalog.db");
@@ -1266,6 +1274,8 @@ fn seed_demo_vault(data_dir: &Path) -> Result<(), String> {
         "LabDemoDbPass!2026-NotProd",
     )
     .map_err(|e| format!("seed vault db: {e}"))?;
+    save_secret(data_dir, "DB2WORM_TELEGRAM_BOT_TOKEN", "lab-demo-token")
+        .map_err(|e| format!("seed vault telegram: {e}"))?;
     Ok(())
 }
 

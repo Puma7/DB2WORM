@@ -161,8 +161,13 @@ fn is_iso_timestamp_token(tok: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(tok).is_ok()
 }
 
-fn is_ipv4_literal(tok: &str) -> bool {
-    tok.parse::<std::net::Ipv4Addr>().is_ok()
+fn is_ip_or_socket_addr_literal(tok: &str) -> bool {
+    let trimmed = tok.trim_end_matches('.');
+    trimmed.parse::<std::net::IpAddr>().is_ok()
+        || trimmed.parse::<std::net::SocketAddr>().is_ok()
+        || trimmed
+            .strip_suffix(':')
+            .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
 }
 
 fn is_error_code_prefix(prev_tok: Option<&str>) -> bool {
@@ -176,7 +181,7 @@ fn is_error_code_prefix(prev_tok: Option<&str>) -> bool {
 
 fn is_numeric_or_timestamp_token(tok: &str) -> bool {
     let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
-    if !has_digit || is_ipv4_literal(tok) {
+    if !has_digit || is_ip_or_socket_addr_literal(tok) {
         return false;
     }
     let numeric_like = tok
@@ -194,10 +199,14 @@ fn normalize_token(tok: &str, prev_tok: Option<&str>) -> String {
     {
         return format!("ULID.{rest}");
     }
-    // Preserve integer status/error codes (e.g. HTTP 401/503, SQL Err 8939) while still collapsing
-    // volatile quantities like `240 GB` / `92%` (#35).
-    if is_error_code_prefix(prev_tok) && tok.bytes().all(|b| b.is_ascii_digit()) {
-        return tok.to_string();
+    // Preserve integer status/error codes (e.g. HTTP 401/503, `HTTP 401.`, SQL Err 8939) while
+    // still collapsing volatile quantities like `240 GB` / `92%` (#35, #76).
+    let code_tok = tok.trim_end_matches(['.', ':', ',', ';', '!']);
+    if is_error_code_prefix(prev_tok)
+        && !code_tok.is_empty()
+        && code_tok.bytes().all(|b| b.is_ascii_digit())
+    {
+        return code_tok.to_string();
     }
     if is_numeric_or_timestamp_token(tok) {
         return "N".to_string();

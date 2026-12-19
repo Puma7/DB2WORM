@@ -18,13 +18,24 @@ cargo run -p db2worm-daemon -- init-config --output ./tmp-test.toml
 # In ./tmp-test.toml set:
 #   network_profile = "offline_lan"
 #   [storage] local_path = "./tmp-nas"  (and comment out smb_unc)
-#   [[databases]]
-#   name = "db2worm_test"
+#   [[connections]]
+#   id = "pg-docker"
+#   name = "Docker PostgreSQL 17"
 #   engine = "postgresql"
 #   host = "127.0.0.1"
 #   port = 54320
 #   username = "postgres"
 #   password_env = "DB2WORM_PG_PASSWORD"
+#   encrypt_connection = false
+#   enabled = true
+#
+#   [[jobs]]
+#   id = "job-pg-docker"
+#   name = "Docker PostgreSQL Backup"
+#   enabled = true
+#   connection_id = "pg-docker"
+#   selection_mode = "selected"
+#   selected_databases = ["db2worm_test"]
 #
 #   [[databases]]
 #   name = "master"
@@ -44,8 +55,15 @@ DB2WORM_MSSQL_PASSWORD="Db2Worm_Test!2026" \
 DB2WORM_PG_PASSWORD="Db2Worm_Pg!2026" \
   cargo run -p db2worm-daemon -- doctor --config ./tmp-test.toml
 
-# 5. Run a single one-shot independent NAS audit via Docker watcher image (override interval to 0)
+# 5. Create a real backup in ./tmp-nas and audit it via Docker watcher (bind-mount ./tmp-nas because
+#    the compose service's default nas_share volume stays empty until populated over Samba)
+mkdir -p ./tmp-nas
+DB2WORM_7Z_PASSWORD="Test-Key-2026!" \
+DB2WORM_PG_PASSWORD="Db2Worm_Pg!2026" \
+  cargo run -p db2worm-daemon -- run-once --config ./tmp-test.toml --job job-pg-docker --action full
 docker compose -f docker/docker-compose.test.yml --profile watch run --rm \
+  -v "$PWD/tmp-nas:/backups:ro" \
+  -e DB2WORM_REQUIRED_DBS="db2worm_test:postgresql:full" \
   -e DB2WORM_WATCH_INTERVAL_SECS=0 \
   watcher
 

@@ -860,6 +860,12 @@ fn map_smb_error(path: &str, err: smb::Error) -> StorageError {
                 detail: err.to_string(),
             };
         }
+        if code == Status::SharingViolation as u32 {
+            return StorageError::InUse {
+                path: path.to_string(),
+                detail: err.to_string(),
+            };
+        }
         if code == Status::FileIsADirectory as u32 {
             return StorageError::InvalidPath(format!("'{path}' is a directory"));
         }
@@ -902,6 +908,12 @@ fn map_io_error(path: &str, err: std::io::Error) -> StorageError {
                     detail: inner.to_string(),
                 };
             }
+            if code == Status::SharingViolation as u32 {
+                return StorageError::InUse {
+                    path: path.to_string(),
+                    detail: inner.to_string(),
+                };
+            }
             if code == Status::ObjectNameCollision as u32 {
                 return StorageError::AlreadyExists(path.to_string());
             }
@@ -918,7 +930,28 @@ fn map_io_error(path: &str, err: std::io::Error) -> StorageError {
             };
         }
     }
+    if err.raw_os_error() == Some(32) {
+        return StorageError::InUse {
+            path: path.to_string(),
+            detail: err.to_string(),
+        };
+    }
     let lower = err.to_string().to_ascii_lowercase();
+    if [
+        "sharingviolation",
+        "sharing_violation",
+        "sharing violation",
+        "0xc0000043",
+        "c0000043",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return StorageError::InUse {
+            path: path.to_string(),
+            detail: err.to_string(),
+        };
+    }
     if [
         "accessdenied",
         "access_denied",
@@ -995,6 +1028,17 @@ mod smb3_tests {
                 std::io::Error::other("ObjectNameCollision")
             ),
             StorageError::AlreadyExists(_)
+        ));
+        assert!(matches!(
+            map_io_error(
+                "DB2WORM\\a.7z.part",
+                std::io::Error::other("STATUS_SHARING_VIOLATION (0xC0000043)")
+            ),
+            StorageError::InUse { .. }
+        ));
+        assert!(matches!(
+            map_io_error("DB2WORM\\a.7z.part", std::io::Error::from_raw_os_error(32)),
+            StorageError::InUse { .. }
         ));
         assert!(matches!(
             map_io_error(

@@ -376,9 +376,10 @@ impl StorageBackend for LocalStorageBackend {
                 .await
                 .map_err(|err| map_local_io(&to_norm, err))?;
         }
-        // Atomic no-replace publication using `hard_link` + `remove_file` (#50), with safe fallback
-        // for filesystems without hard-link support (e.g. FAT32/exFAT USB drives returning EPERM or
-        // Windows ERROR_INVALID_FUNCTION, #120).
+        // Atomic no-replace publication using `hard_link` + `remove_file` (#50), with fallback
+        // only when the filesystem reports hard-links are unsupported (e.g. Windows
+        // ERROR_INVALID_FUNCTION). Linux `PermissionDenied`/`EPERM` intentionally does NOT fall
+        // back to replacing `rename` so WORM locks and access denials fail closed (#32, #76).
         match tokio::fs::hard_link(&from_full, &to_full).await {
             Ok(()) => {
                 if let Err(err) = tokio::fs::remove_file(&from_full).await {

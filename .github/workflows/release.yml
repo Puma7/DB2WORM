@@ -54,16 +54,20 @@ jobs:
           }
           $szExe = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.exe | Select-Object -First 1 -ExpandProperty FullName
           $szDll = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.dll | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $szExe -or -not $szDll) {
-            throw "Failed to locate extracted 7z.exe / 7z.dll from official 7-Zip MSI"
+          $szLic = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter License.txt | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $szExe -or -not $szDll -or -not $szLic) {
+            throw "Failed to locate extracted 7z.exe / 7z.dll / License.txt from official 7-Zip MSI"
           }
-          # Shared binaries for both MSI and portable ZIP
+          # Shared binaries and license notices for both MSI and portable ZIP (#77)
           foreach ($dir in @("dist-win", "dist-zip")) {
             Copy-Item target\release\db2wormd.exe "$dir\"
             Copy-Item target\release\db2worm-restore.exe "$dir\"
             Copy-Item target\release\db2worm-watch.exe "$dir\"
             Copy-Item $szExe "$dir\7z.exe"
             Copy-Item $szDll "$dir\7z.dll"
+            Copy-Item LICENSE "$dir\LICENSE"
+            Copy-Item COMMERCIAL-LICENSE.md "$dir\COMMERCIAL-LICENSE.md"
+            Copy-Item $szLic "$dir\7-Zip-License.txt"
           }
           # MSI gets machine-wide starter config anchored to C:\ProgramData\DB2WORM\data (NEVER in portable ZIP!)
           # Use a neutral default server_name so the ephemeral GitHub runner hostname is never baked into the MSI (#125).
@@ -135,17 +139,20 @@ jobs:
             -ext WixToolset.UI.wixext `
             -d ProductVersion=$msiVer `
             -d DistDir=dist-win `
+            -d LicenseRtf=installer\wix\LICENSE.rtf `
             -o "db2worm-$tag-windows-x64.msi"
           $zipPath = "db2worm-$tag-windows-x64.zip"
           Compress-Archive -Path dist-zip\* -DestinationPath $zipPath
-          # Verify portable ZIP contains Start-DB2WORM.cmd and does NOT bundle MSI's ProgramData db2worm.toml
+          # Verify portable ZIP contains Start-DB2WORM.cmd + required license notices and does NOT bundle MSI's ProgramData db2worm.toml
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $entries = ([System.IO.Compression.ZipFile]::OpenRead("$PWD\$zipPath")).Entries.FullName
           if ($entries -contains "db2worm.toml") {
             throw "Portable ZIP must NOT bundle db2worm.toml (Start-DB2WORM.cmd creates a local one)"
           }
-          if (-not ($entries -contains "Start-DB2WORM.cmd")) {
-            throw "Portable ZIP is missing Start-DB2WORM.cmd"
+          foreach ($required in @("Start-DB2WORM.cmd", "LICENSE", "COMMERCIAL-LICENSE.md", "7-Zip-License.txt")) {
+            if (-not ($entries -contains $required)) {
+              throw "Portable ZIP is missing $required"
+            }
           }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -189,12 +196,20 @@ jobs:
           mkdir -p dist-linux tmp-7z
           curl -fsSL "${SEVENZIP_LINUX_URL}" -o tmp-7z/7z-linux.tar.xz
           echo "${SEVENZIP_LINUX_SHA256}  tmp-7z/7z-linux.tar.xz" | sha256sum -c -
-          tar -xf tmp-7z/7z-linux.tar.xz -C tmp-7z 7zz
+          tar -xf tmp-7z/7z-linux.tar.xz -C tmp-7z 7zz License.txt
+          test -s tmp-7z/License.txt
           cp target/release/db2wormd target/release/db2worm-restore target/release/db2worm-watch dist-linux/
           cp tmp-7z/7zz dist-linux/
+          cp LICENSE dist-linux/LICENSE
+          cp COMMERCIAL-LICENSE.md dist-linux/COMMERCIAL-LICENSE.md
+          cp tmp-7z/License.txt dist-linux/7-Zip-License.txt
           cp packaging/linux/install.sh dist-linux/
           chmod +x dist-linux/install.sh dist-linux/7zz
           tar -czf "db2worm-${TAG}-linux-x64.tar.gz" -C dist-linux .
+          tar_entries="$(tar -tzf "db2worm-${TAG}-linux-x64.tar.gz")"
+          for req in LICENSE COMMERCIAL-LICENSE.md 7-Zip-License.txt; do
+            grep -qxE "(\./)?${req}" <<< "${tar_entries}" || { echo "Linux tarball missing ${req}" >&2; exit 1; }
+          done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

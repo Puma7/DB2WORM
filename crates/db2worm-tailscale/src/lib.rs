@@ -99,6 +99,8 @@ struct RawNode {
     tailscale_ips: Vec<String>,
     online: Option<bool>,
     key_expiry: Option<String>,
+    #[serde(default)]
+    expired: bool,
 }
 
 /// Returns true if `ip` lies inside Tailscale's CGNAT IPv4 range (`100.64.0.0/10`) or ULA IPv6 range (`fd7a:115c:a1e0::/48`).
@@ -150,6 +152,9 @@ pub fn evaluate_status_json(
     let self_dns_name = raw.self_node.as_ref().and_then(|n| n.dns_name.clone());
     match raw.self_node.as_ref() {
         None => errors.push("Tailscale status JSON is missing the local 'Self' node.".to_string()),
+        Some(self_node) if self_node.expired => {
+            errors.push("Local Tailscale node ('Self') key has expired.".to_string());
+        }
         Some(self_node) if self_node.online != Some(true) => {
             errors.push("Local Tailscale node ('Self') is offline.".to_string());
         }
@@ -192,8 +197,14 @@ pub fn evaluate_status_json(
         let name = peer
             .host_name
             .clone()
-            .or_else(|| peer.dns_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| peer.dns_name.clone().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| target_str.clone());
+        if peer.expired {
+            errors.push(format!(
+                "Tailscale target peer '{name}' ({target_ip}) key has expired."
+            ));
+        }
         if peer.online != Some(true) {
             errors.push(format!(
                 "Tailscale target peer '{name}' ({target_ip}) is offline."
@@ -537,6 +548,45 @@ mod tests {
         assert!(parse_debug_prefs_unattended(r#"{"ForceDaemon": true}"#).unwrap());
         assert!(!parse_debug_prefs_unattended(r#"{"ForceDaemon": false}"#).unwrap());
         assert!(!parse_debug_prefs_unattended(r#"{}"#).unwrap());
+
+        // `Expired: true` on Self and target Peer must fail closed, and blank HostName must fall back to DNSName (#76).
+        let self_expired = SAMPLE_STATUS_OK.replace(
+            r#""HostName": "sql-server","#,
+            r#""HostName": "sql-server", "Expired": true,"#,
+        );
+        let self_exp_rep =
+            evaluate_status_json(&cfg, target, &self_expired, Some(true), now, false).unwrap();
+        assert!(!self_exp_rep.passed);
+        assert!(
+            self_exp_rep
+                .errors
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains("expired"))
+        );
+
+        let peer_expired = SAMPLE_STATUS_OK.replace(
+            r#""HostName": "backup-nas","#,
+            r#""HostName": "backup-nas", "Expired": true,"#,
+        );
+        let peer_exp_rep =
+            evaluate_status_json(&cfg, target, &peer_expired, Some(true), now, false).unwrap();
+        assert!(!peer_exp_rep.passed);
+        assert!(
+            peer_exp_rep
+                .errors
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains("expired"))
+        );
+
+        let blank_host =
+            SAMPLE_STATUS_OK.replace(r#""HostName": "backup-nas","#, r#""HostName": "   ","#);
+        let blank_host_rep =
+            evaluate_status_json(&cfg, target, &blank_host, Some(true), now, false).unwrap();
+        assert!(blank_host_rep.passed);
+        assert_eq!(
+            blank_host_rep.target_peer_hostname.as_deref(),
+            Some("backup-nas.tailnet.ts.net.")
+        );
     }
 
     #[tokio::test]

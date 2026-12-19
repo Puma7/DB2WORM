@@ -587,21 +587,35 @@ impl SevenZipArchiver {
                 ),
             });
         }
-        atomic_replace_file(&tmp_archive, output_archive)?;
-        let primary_path = output_archive.to_path_buf();
+        // Verify & hash the temporary archive BEFORE replacing any live `output_archive` (#76).
         if let Err(err) = self
-            .test_archive_verified(&primary_path, valid_password)
+            .test_archive_verified(&tmp_archive, valid_password)
             .await
         {
-            let _ = tokio::fs::remove_file(&primary_path).await;
+            let _ = tokio::fs::remove_file(&tmp_archive).await;
             return Err(err);
         }
-
-        let hash_path = primary_path.clone();
+        let hash_path = tmp_archive.clone();
         let (archive_sha256, archive_size_bytes) =
-            tokio::task::spawn_blocking(move || sha256_file(&hash_path))
+            match tokio::task::spawn_blocking(move || sha256_file(&hash_path))
                 .await
-                .map_err(|e| ArchiverError::ProcessIo(std::io::Error::other(e.to_string())))??;
+                .map_err(|e| ArchiverError::ProcessIo(std::io::Error::other(e.to_string())))
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _ = tokio::fs::remove_file(&tmp_archive).await;
+                    return Err(err.into());
+                }
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_archive).await;
+                    return Err(err);
+                }
+            };
+        if let Err(err) = atomic_replace_file(&tmp_archive, output_archive) {
+            let _ = tokio::fs::remove_file(&tmp_archive).await;
+            return Err(err.into());
+        }
+        let primary_path = output_archive.to_path_buf();
 
         info!(
             archive = %primary_path.display(),
@@ -857,11 +871,8 @@ impl SevenZipArchiver {
             let stderr_pipe = child.stderr.take();
             let read_stdout = read_stream_capped(stdout_pipe, MAX_SEVEN_ZIP_STDOUT_BYTES);
             let read_stderr = read_stream_capped(stderr_pipe, MAX_SEVEN_ZIP_STDERR_BYTES);
-            let (status, stdout_res, stderr_res) =
-                tokio::join!(child.wait(), read_stdout, read_stderr);
-            let status = status?;
-            let stdout = stdout_res?;
-            let stderr = stderr_res?;
+            let (status, stdout, stderr) =
+                tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
             Ok::<std::process::Output, std::io::Error>(std::process::Output {
                 status,
                 stdout,
@@ -1080,13 +1091,17 @@ pub fn parse_slt_members_strict(listing: &str) -> Result<Vec<ArchiveMemberInfo>,
                             }
                             _ => {}
                         }
-                    } else if tok.chars().all(|c| c.is_ascii_uppercase()) {
-                        // Windows combined attribute tokens (e.g. `D`, `RD`, `HD`, `RL`, `HSA`).
-                        if tok.contains('D') {
-                            cur_dir = true;
-                        }
-                        if tok.contains('L') {
-                            cur_symlink = true;
+                    } else {
+                        let norm_tok = tok.strip_suffix('_').unwrap_or(tok);
+                        if !norm_tok.is_empty() && norm_tok.chars().all(|c| c.is_ascii_uppercase())
+                        {
+                            // Windows/mixed combined attribute tokens (e.g. `D`, `RD`, `HD`, `RL`, `D_`, `AL_`, #76).
+                            if norm_tok.contains('D') {
+                                cur_dir = true;
+                            }
+                            if norm_tok.contains('L') {
+                                cur_symlink = true;
+                            }
                         }
                     }
                 }
@@ -1804,6 +1819,24 @@ Attributes = D
             parse_slt_members_strict("----------\nPath = wlink\nSize = 0\nAttributes = RL\n")
                 .unwrap();
         assert!(win_link[0].is_symlink);
+        let mixed_dir =
+            parse_slt_members_strict("----------\nPath = mdir\nSize = 0\nAttributes = D_\n")
+                .unwrap();
+        assert!(mixed_dir[0].is_dir);
+        assert!(!mixed_dir[0].is_symlink);
+        let mixed_link =
+            parse_slt_members_strict("----------\nPath = mlink\nSize = 0\nAttributes = L_\n")
+                .unwrap();
+        assert!(mixed_link[0].is_symlink);
+        let mixed_al_link =
+            parse_slt_members_strict("----------\nPath = mal\nSize = 0\nAttributes = AL_\n")
+                .unwrap();
+        assert!(mixed_al_link[0].is_symlink);
+        let bare_under =
+            parse_slt_members_strict("----------\nPath = plain\nSize = 1\nAttributes = _\n")
+                .unwrap();
+        assert!(!bare_under[0].is_dir);
+        assert!(!bare_under[0].is_symlink);
     }
 
     #[tokio::test]

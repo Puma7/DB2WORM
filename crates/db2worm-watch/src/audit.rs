@@ -233,13 +233,22 @@ struct DbExpectation {
 /// Parses required database specs while preserving colon-delimited `source_id` strings
 /// (e.g. `mssql:srv-a:1433:-:eazybusiness`, `mssql:srv-a:1433:-:eazybusiness:mssql:full+diff`,
 /// `cache_db:mssql:full+diff`, or plain `eazybusiness`, #123).
+fn looks_like_source_id(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(':').collect();
+    parts.len() == 5
+        && parse_engine_token(parts[0]).is_some()
+        && (parts[2] == "-" || parts[2].parse::<u16>().is_ok())
+        && !parts[4].trim().is_empty()
+}
+
 fn parse_db_expectation(raw: &str) -> DbExpectation {
     let mut remainder = raw.trim();
     let mut expect_diff = None;
     let mut expect_log = None;
     let mut engine_override = None;
 
-    if let Some((left, last)) = remainder.rsplit_once(':')
+    if !looks_like_source_id(remainder)
+        && let Some((left, last)) = remainder.rsplit_once(':')
         && !left.trim().is_empty()
         && is_tier_spec_token(last.trim())
     {
@@ -249,7 +258,8 @@ fn parse_db_expectation(raw: &str) -> DbExpectation {
         remainder = left.trim();
     }
 
-    if let Some((left, last)) = remainder.rsplit_once(':')
+    if !looks_like_source_id(remainder)
+        && let Some((left, last)) = remainder.rsplit_once(':')
         && !left.trim().is_empty()
         && let Some(eng) = parse_engine_token(last.trim())
     {
@@ -1052,4 +1062,47 @@ fn collect_files_recursive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn parse_db_expectation_preserves_source_ids_with_reserved_db_names() {
+        let pg = parse_db_expectation("postgres:srv-a:5432:-:postgres");
+        assert_eq!(pg.name, "postgres:srv-a:5432:-:postgres");
+        assert_eq!(pg.engine_override, None);
+        assert_eq!(pg.expect_diff, None);
+        assert_eq!(pg.expect_log, None);
+
+        let ms_full = parse_db_expectation("mssql:srv-a:1433:-:full");
+        assert_eq!(ms_full.name, "mssql:srv-a:1433:-:full");
+        assert_eq!(ms_full.engine_override, None);
+        assert_eq!(ms_full.expect_diff, None);
+        assert_eq!(ms_full.expect_log, None);
+
+        let ms_log = parse_db_expectation("mssql:srv-a:1433:-:log");
+        assert_eq!(ms_log.name, "mssql:srv-a:1433:-:log");
+        assert_eq!(ms_log.engine_override, None);
+        assert_eq!(ms_log.expect_log, None);
+
+        let pg_7 = parse_db_expectation("postgres:srv-a:5432:-:postgres:postgresql:full");
+        assert_eq!(pg_7.name, "postgres:srv-a:5432:-:postgres");
+        assert_eq!(pg_7.engine_override, Some(DatabaseEngine::PostgreSql));
+        assert_eq!(pg_7.expect_diff, Some(false));
+        assert_eq!(pg_7.expect_log, Some(false));
+
+        let ms_7 = parse_db_expectation("mssql:srv-a:1433:-:eazybusiness:mssql:full+diff");
+        assert_eq!(ms_7.name, "mssql:srv-a:1433:-:eazybusiness");
+        assert_eq!(ms_7.engine_override, Some(DatabaseEngine::MsSql));
+        assert_eq!(ms_7.expect_diff, Some(true));
+        assert_eq!(ms_7.expect_log, Some(false));
+
+        let short = parse_db_expectation("eazybusiness:mssql:full+log");
+        assert_eq!(short.name, "eazybusiness");
+        assert_eq!(short.engine_override, Some(DatabaseEngine::MsSql));
+        assert_eq!(short.expect_diff, Some(false));
+        assert_eq!(short.expect_log, Some(true));
+    }
 }
