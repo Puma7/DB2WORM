@@ -4195,7 +4195,7 @@ mod tests {
         let tls_srv = tokio::spawn(async move {
             let _ = axum::serve(tls_listener, build_router(tls_state)).await;
         });
-        let cross_secret: serde_json::Value = client
+        let cross_key_resp: serde_json::Value = client
             .post(format!("http://{tls_addr}/api/wizard/doctor"))
             .json(&serde_json::json!({
                 "csrf_token": tls_csrf,
@@ -4221,14 +4221,14 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            cross_secret["checks"]
+            cross_key_resp["checks"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|c| c["name"] == "conn:wizard-draft-conn"
                     && c["status"] == "fail"
                     && c["detail"].as_str().unwrap_or("").contains("#20")),
-            "cross-secret password_env lookup on saved endpoint must be refused: {cross_secret}"
+            "cross-key password_env lookup on saved endpoint must be refused: {cross_key_resp}"
         );
         let tls_downgrade: serde_json::Value = client
             .post(format!("http://{tls_addr}/api/wizard/doctor"))
