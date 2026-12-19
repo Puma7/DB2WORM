@@ -4,13 +4,15 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
-    CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, SecretSource, ServiceLogMakeWriter,
-    anchor_relative_data_dir, build_daemon_runtime, clear_admin_token_in_vault,
-    collect_daemon_status, execute_named_backup_job, execute_scheduled_action,
-    execute_standby_mirror_task, generate_secure_admin_token, render_status_text,
-    render_systemd_unit, render_windows_service_commands, resolve_admin_token, run_daemon_server,
-    run_doctor, save_admin_token_in_vault, service::start_windows_service, upload_worm_test_file,
-    validate_action_for_mode,
+    CheckStatus, CompressionBenchmarkRequest, CompressionPriority, DEFAULT_PROJECTED_DB_GB,
+    DEFAULT_SAMPLE_MIB, DaemonConfig, OperatingMode, ScheduledAction, SecretSource,
+    ServiceLogMakeWriter, anchor_relative_data_dir, build_daemon_runtime,
+    clear_admin_token_in_vault, collect_daemon_status, default_benchmark_profiles,
+    execute_named_backup_job, execute_scheduled_action, execute_standby_mirror_task,
+    generate_secure_admin_token, render_benchmark_text, render_status_text, render_systemd_unit,
+    render_windows_service_commands, resolve_admin_token, run_compression_benchmark,
+    run_daemon_server, run_doctor, save_admin_token_in_vault, service::start_windows_service,
+    upload_worm_test_file, validate_action_for_mode,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -90,6 +92,33 @@ enum Commands {
         /// Optional note written into the generated probe text file.
         #[arg(long)]
         note: Option<String>,
+    },
+    /// Runs a 7-Zip vs ZIP compression benchmark, projects full-DB duration/size, and records history.
+    BenchmarkCompression {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Sample size in MiB (1..=128; synthetic DB pages or read-only slice of `--sample-file`).
+        #[arg(long, default_value_t = DEFAULT_SAMPLE_MIB)]
+        sample_mib: u64,
+        /// Target database size in GiB used to project archive size and duration.
+        #[arg(long, default_value_t = DEFAULT_PROJECTED_DB_GB)]
+        projected_db_gb: u64,
+        /// Thread limit passed to 7-Zip (`-mmt=N`, 1..=16).
+        #[arg(long, default_value_t = 2)]
+        threads: u8,
+        /// Disable ephemeral AES-256 encryption during benchmarking.
+        #[arg(long, default_value_t = false)]
+        no_encrypt: bool,
+        /// Optional existing local backup file to slice read-only instead of generating synthetic DB pages.
+        #[arg(long)]
+        sample_file: Option<PathBuf>,
+        /// Optional backup job ID to associate with this benchmark record.
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Prints a headless terminal overview of backup status, recovery points, WORM usage & next runs.
     Status {
@@ -512,6 +541,43 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 upload_worm_test_file(&cfg, smb_pw.as_ref(), file.as_deref(), note.as_deref())
                     .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Commands::BenchmarkCompression {
+            config: cfg_path,
+            sample_mib,
+            projected_db_gb,
+            threads,
+            no_encrypt,
+            sample_file,
+            job,
+            lang,
+            json,
+        } => {
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
+            let job_meta = job
+                .as_deref()
+                .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)));
+            let req = CompressionBenchmarkRequest {
+                sample_mib,
+                projected_db_gb,
+                threads,
+                priority: CompressionPriority::BelowNormal,
+                encrypted: !no_encrypt,
+                job_id: job_meta.map(|j| j.id.clone()).or(job),
+                job_name: job_meta.map(|j| j.name.clone()),
+                server_name: cfg.server.server_name.clone(),
+                sample_file,
+                profiles: default_benchmark_profiles(),
+            };
+            let record = run_compression_benchmark(&cfg.data_dir, &req).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                let locale = Locale::parse_or_default(&lang);
+                print!("{}", render_benchmark_text(&record, locale));
+            }
             Ok(())
         }
         Commands::Status { config, lang, json } => run_status_cmd(config, &lang, json),

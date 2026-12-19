@@ -1,0 +1,1135 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use db2worm_archiver::{ArchiveFormatKind, SevenZipArchiver, SevenZipConfig};
+use db2worm_core::{Locale, OperationId, SecretString, atomic_replace_file};
+use serde::{Deserialize, Serialize};
+use tracing::info;
+
+use crate::jobs::{ArchiveFormat, CompressionPriority};
+
+/// Persistent JSON history file stored inside `<data_dir>/`.
+pub const COMPRESSION_BENCHMARKS_FILE: &str = "compression_benchmarks.json";
+/// Maximum number of historical benchmark runs kept in `compression_benchmarks.json`.
+pub const MAX_BENCHMARK_HISTORY_ENTRIES: usize = 50;
+/// Default synthetic sample size in MiB for CLI & UI benchmark runs.
+pub const DEFAULT_SAMPLE_MIB: u64 = 32;
+pub const MIN_SAMPLE_MIB: u64 = 1;
+/// Maximum sample size allowed from the CLI (`--sample-mib`).
+pub const MAX_SAMPLE_MIB: u64 = 128;
+/// Maximum sample size allowed from the Web UI API.
+pub const MAX_WEB_SAMPLE_MIB: u64 = 64;
+/// Default target database size (GiB) used to project archive size and wall-clock duration.
+pub const DEFAULT_PROJECTED_DB_GB: u64 = 120;
+pub const MIN_PROJECTED_DB_GB: u64 = 1;
+pub const MAX_PROJECTED_DB_GB: u64 = 100_000;
+/// Threshold (minutes) above which a projected full compression warns about the 4-hour 7-Zip timeout.
+pub const TIMEOUT_WARNING_MINUTES: f64 = 210.0;
+/// Maximum projected full compression duration (minutes) eligible for automatic recommendation.
+pub const RECOMMENDATION_MAX_MINUTES: f64 = 90.0;
+/// Per-profile safety timeout so a single slow level never hangs a benchmark indefinitely.
+pub const MAX_BENCHMARK_PROFILE_TIMEOUT_SECS: u64 = 180;
+/// Maximum thread count permitted from the Web UI benchmark endpoint.
+pub const MAX_WEB_BENCHMARK_THREADS: u8 = 8;
+
+const MIB: u64 = 1024 * 1024;
+const SAMPLE_PAGE_BYTES: usize = 8 * 1024;
+const IO_SLICE_BYTES: usize = 64 * 1024;
+const EPHEMERAL_BENCHMARK_KEY_PREFIX: &str = "DB2WORM-BENCH-";
+
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Describes the origin of the benchmarked data (never stores absolute server paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BenchmarkSampleSource {
+    SyntheticDbPages,
+    ExistingFile { file_name: String },
+}
+
+/// One compression format + level pair executed during a benchmark run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkProfileSpec {
+    pub format: ArchiveFormat,
+    pub level: u8,
+}
+
+/// Default balanced benchmark matrix comparing 7-Zip (`0, 1, 3, 5`) against ZIP (`1, 3`).
+#[must_use]
+pub fn default_benchmark_profiles() -> Vec<BenchmarkProfileSpec> {
+    vec![
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::SevenZip,
+            level: 0,
+        },
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::SevenZip,
+            level: 1,
+        },
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::SevenZip,
+            level: 3,
+        },
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::SevenZip,
+            level: 5,
+        },
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::Zip,
+            level: 1,
+        },
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::Zip,
+            level: 3,
+        },
+    ]
+}
+
+/// Measured output and full-DB projections for one format/level profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkProfileResult {
+    pub format: ArchiveFormat,
+    pub level: u8,
+    pub label: String,
+    pub archive_size_bytes: u64,
+    pub compression_ratio_percent: f64,
+    pub space_savings_percent: f64,
+    pub duration_ms: u64,
+    pub throughput_mib_per_sec: f64,
+    pub projected_archive_gb: f64,
+    pub projected_duration_minutes: f64,
+    pub exceeds_timeout_budget: bool,
+}
+
+/// Automatic recommendation derived from benchmark metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkRecommendation {
+    pub format: ArchiveFormat,
+    pub level: u8,
+    pub reason_en: String,
+    pub reason_de: String,
+}
+
+/// Records which compression setting the operator chose from a historical benchmark run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChosenBenchmarkSetting {
+    pub format: ArchiveFormat,
+    pub level: u8,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub job_name: Option<String>,
+    pub chosen_at_utc: DateTime<Utc>,
+}
+
+/// One persisted compression benchmark record (captures 7-Zip version & hash for historical comparison).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompressionBenchmarkRecord {
+    pub id: OperationId,
+    pub created_at_utc: DateTime<Utc>,
+    pub server_name: String,
+    pub os: String,
+    pub cpu_count: usize,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub job_name: Option<String>,
+    pub seven_zip_version: String,
+    pub seven_zip_sha256_prefix: String,
+    pub sample_source: BenchmarkSampleSource,
+    pub sample_size_bytes: u64,
+    pub projected_db_gb: u64,
+    pub threads: u8,
+    pub priority: CompressionPriority,
+    pub encrypted: bool,
+    pub results: Vec<BenchmarkProfileResult>,
+    pub recommendation: BenchmarkRecommendation,
+    #[serde(default)]
+    pub chosen: Option<ChosenBenchmarkSetting>,
+}
+
+/// Input parameters for a compression benchmark run.
+#[derive(Debug, Clone)]
+pub struct CompressionBenchmarkRequest {
+    pub sample_mib: u64,
+    pub projected_db_gb: u64,
+    pub threads: u8,
+    pub priority: CompressionPriority,
+    pub encrypted: bool,
+    pub job_id: Option<String>,
+    pub job_name: Option<String>,
+    pub server_name: String,
+    /// CLI-only path to an existing local backup file to slice read-only (never accepted over HTTP).
+    pub sample_file: Option<PathBuf>,
+    pub profiles: Vec<BenchmarkProfileSpec>,
+}
+
+impl Default for CompressionBenchmarkRequest {
+    fn default() -> Self {
+        Self {
+            sample_mib: DEFAULT_SAMPLE_MIB,
+            projected_db_gb: DEFAULT_PROJECTED_DB_GB,
+            threads: 2,
+            priority: CompressionPriority::BelowNormal,
+            encrypted: true,
+            job_id: None,
+            job_name: None,
+            server_name: "DB2WORM-Server".to_string(),
+            sample_file: None,
+            profiles: default_benchmark_profiles(),
+        }
+    }
+}
+
+/// Validates benchmark request parameters against strict resource bounds.
+pub fn validate_benchmark_request(
+    req: &CompressionBenchmarkRequest,
+    max_sample_mib: u64,
+) -> Result<(), String> {
+    if !(MIN_SAMPLE_MIB..=max_sample_mib).contains(&req.sample_mib) {
+        return Err(format!(
+            "sample_mib ({}) must be between {MIN_SAMPLE_MIB} and {max_sample_mib}",
+            req.sample_mib
+        ));
+    }
+    if !(MIN_PROJECTED_DB_GB..=MAX_PROJECTED_DB_GB).contains(&req.projected_db_gb) {
+        return Err(format!(
+            "projected_db_gb ({}) must be between {MIN_PROJECTED_DB_GB} and {MAX_PROJECTED_DB_GB}",
+            req.projected_db_gb
+        ));
+    }
+    if !(1..=16).contains(&req.threads) {
+        return Err(format!(
+            "threads ({}) must be between 1 and 16",
+            req.threads
+        ));
+    }
+    if req.profiles.is_empty() {
+        return Err("at least one compression profile is required".to_string());
+    }
+    for p in &req.profiles {
+        if !matches!(p.format, ArchiveFormat::SevenZip | ArchiveFormat::Zip) {
+            return Err(format!(
+                "unsupported benchmark format '{:?}' (expected seven_zip or zip)",
+                p.format
+            ));
+        }
+        if p.level > 9 {
+            return Err(format!(
+                "benchmark compression level {} out of range (0..=9)",
+                p.level
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Streams a deterministic realistic database page sample (8 KiB pages: 50% relational text/numeric,
+/// 25% B-tree index/integer pages, 25% pseudo-random GUID/blob entropy) in ~64 KiB peak RAM.
+pub fn generate_realistic_db_sample(path: &Path, size_bytes: u64) -> Result<(), String> {
+    if size_bytes == 0 {
+        return Err("sample size must be > 0 bytes".to_string());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create sample dir: {e}"))?;
+    }
+    let mut file = File::create(path).map_err(|e| format!("create sample file: {e}"))?;
+    let mut page = [0u8; SAMPLE_PAGE_BYTES];
+    let mut state: u64 = 0x5EED_2026_1219_CAFE;
+    let mut written: u64 = 0;
+    let mut page_idx: u64 = 0;
+
+    while written < size_bytes {
+        match page_idx % 4 {
+            0 | 1 => {
+                // Relational row page: structured invoice/customer text + repeating SQL slack bytes.
+                let header = format!(
+                    "PAGE:{page_idx:08}|TABLE:dbo.Orders|TENANT:ACME_GMBH|STATUS:PAID|CURRENCY:EUR|"
+                );
+                let mut cursor = 0usize;
+                while cursor < SAMPLE_PAGE_BYTES {
+                    let row = format!(
+                        "{header}ID={};AMOUNT={}.{:02};SKU=ART-{:05};NOTE=Standard invoice booking        \n",
+                        page_idx.wrapping_mul(100) + cursor as u64,
+                        (page_idx.wrapping_mul(17) + cursor as u64) % 9500,
+                        cursor % 100,
+                        (page_idx + cursor as u64) % 50_000
+                    );
+                    let bytes = row.as_bytes();
+                    let take = bytes.len().min(SAMPLE_PAGE_BYTES - cursor);
+                    page[cursor..cursor + take].copy_from_slice(&bytes[..take]);
+                    cursor += take;
+                }
+            }
+            2 => {
+                // B-tree index/numeric page: monotonic keys, timestamps, and sparse zero padding.
+                page.fill(0);
+                let mut pos = 0usize;
+                while pos + 16 <= SAMPLE_PAGE_BYTES {
+                    let key = page_idx.wrapping_mul(512) + (pos / 16) as u64;
+                    let slot_page = (key / 7).wrapping_add(1024);
+                    page[pos..pos + 8].copy_from_slice(&key.to_le_bytes());
+                    page[pos + 8..pos + 16].copy_from_slice(&slot_page.to_le_bytes());
+                    pos += 32;
+                }
+            }
+            _ => {
+                // Pseudo-random GUID / compressed attachment / encrypted column page.
+                for chunk in page.as_chunks_mut::<8>().0 {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    chunk.copy_from_slice(&state.to_le_bytes());
+                }
+            }
+        }
+        let to_write = (size_bytes - written).min(SAMPLE_PAGE_BYTES as u64) as usize;
+        file.write_all(&page[..to_write])
+            .map_err(|e| format!("write sample page: {e}"))?;
+        written += to_write as u64;
+        page_idx += 1;
+    }
+    file.flush()
+        .map_err(|e| format!("flush sample file: {e}"))?;
+    Ok(())
+}
+
+/// Streams at most `max_bytes` from an existing regular non-empty file read-only into `dst`.
+/// Returns `(copied_bytes, basename)`.
+pub fn copy_sample_slice(src: &Path, dst: &Path, max_bytes: u64) -> Result<(u64, String), String> {
+    let meta = fs::metadata(src).map_err(|e| format!("stat sample file: {e}"))?;
+    if !meta.is_file() {
+        return Err("sample file path must be a regular file".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("sample file is empty".to_string());
+    }
+    let file_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sample.bak")
+        .to_string();
+    let mut reader = File::open(src).map_err(|e| format!("open sample file: {e}"))?;
+    let mut writer = File::create(dst).map_err(|e| format!("create sample slice: {e}"))?;
+    let mut buf = vec![0u8; IO_SLICE_BYTES];
+    let limit = meta.len().min(max_bytes);
+    let mut copied: u64 = 0;
+
+    while copied < limit {
+        let want = (limit - copied).min(buf.len() as u64) as usize;
+        let n = reader
+            .read(&mut buf[..want])
+            .map_err(|e| format!("read sample file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("write sample slice: {e}"))?;
+        copied += n as u64;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("flush sample slice: {e}"))?;
+    Ok((copied, file_name))
+}
+
+/// Formats a human-readable profile label such as `"7z L3"` or `"zip L1"`.
+#[must_use]
+pub fn format_profile_label(format: ArchiveFormat, level: u8) -> String {
+    let prefix = match format {
+        ArchiveFormat::SevenZip => "7z",
+        ArchiveFormat::Zip => "zip",
+        ArchiveFormat::None => "none",
+    };
+    format!("{prefix} L{level}")
+}
+
+/// Computes compression ratio, savings, throughput, and full-DB projections from one measured run.
+#[must_use]
+pub fn compute_profile_metrics(
+    format: ArchiveFormat,
+    level: u8,
+    sample_bytes: u64,
+    archive_bytes: u64,
+    duration_ms: u64,
+    projected_db_gb: u64,
+) -> BenchmarkProfileResult {
+    let safe_sample = sample_bytes.max(1) as f64;
+    let safe_ms = duration_ms.max(1) as f64;
+    let ratio = archive_bytes as f64 / safe_sample;
+    let ratio_pct = ratio * 100.0;
+    let savings_pct = (1.0 - ratio) * 100.0;
+    let throughput = (safe_sample / MIB as f64) / (safe_ms / 1000.0);
+    let projected_db_mib = projected_db_gb as f64 * 1024.0;
+    let projected_archive_gb = projected_db_gb as f64 * ratio;
+    let projected_minutes = (projected_db_mib / throughput.max(0.01)) / 60.0;
+    let exceeds_timeout_budget = projected_minutes >= TIMEOUT_WARNING_MINUTES;
+
+    BenchmarkProfileResult {
+        format,
+        level,
+        label: format_profile_label(format, level),
+        archive_size_bytes: archive_bytes,
+        compression_ratio_percent: ratio_pct,
+        space_savings_percent: savings_pct,
+        duration_ms,
+        throughput_mib_per_sec: throughput,
+        projected_archive_gb,
+        projected_duration_minutes: projected_minutes,
+        exceeds_timeout_budget,
+    }
+}
+
+/// Selects the best profile maximizing space savings within `RECOMMENDATION_MAX_MINUTES`,
+/// falling back to the fastest profile if every tested option exceeds that runtime target.
+#[must_use]
+pub fn select_recommendation(
+    results: &[BenchmarkProfileResult],
+    projected_db_gb: u64,
+) -> BenchmarkRecommendation {
+    let fallback = BenchmarkRecommendation {
+        format: ArchiveFormat::SevenZip,
+        level: 3,
+        reason_en: "Default recommendation (no benchmark results available).".to_string(),
+        reason_de: "Standard-Empfehlung (keine Benchmark-Ergebnisse vorhanden).".to_string(),
+    };
+    let Some(first) = results.first() else {
+        return fallback;
+    };
+
+    let within_budget: Vec<&BenchmarkProfileResult> = results
+        .iter()
+        .filter(|r| r.projected_duration_minutes <= RECOMMENDATION_MAX_MINUTES)
+        .collect();
+
+    if let Some(best) = within_budget.into_iter().max_by(|a, b| {
+        a.space_savings_percent
+            .total_cmp(&b.space_savings_percent)
+            .then_with(|| b.duration_ms.cmp(&a.duration_ms))
+    }) {
+        return BenchmarkRecommendation {
+            format: best.format,
+            level: best.level,
+            reason_en: format!(
+                "Best savings ({:.1}%) within {:.0} min target for {projected_db_gb} GiB (~{:.1} GiB archive, ~{:.0} min).",
+                best.space_savings_percent,
+                RECOMMENDATION_MAX_MINUTES,
+                best.projected_archive_gb,
+                best.projected_duration_minutes
+            ),
+            reason_de: format!(
+                "Beste Ersparnis ({:.1}%) innerhalb von {:.0} Min. Ziel für {projected_db_gb} GiB (~{:.1} GiB Archiv, ~{:.0} Min.).",
+                best.space_savings_percent,
+                RECOMMENDATION_MAX_MINUTES,
+                best.projected_archive_gb,
+                best.projected_duration_minutes
+            ),
+        };
+    }
+
+    let fastest = results
+        .iter()
+        .min_by_key(|r| r.duration_ms)
+        .unwrap_or(first);
+    BenchmarkRecommendation {
+        format: fastest.format,
+        level: fastest.level,
+        reason_en: format!(
+            "All profiles exceed {:.0} min for {projected_db_gb} GiB; fastest option is {} (~{:.0} min, {:.1}% savings).",
+            RECOMMENDATION_MAX_MINUTES,
+            fastest.label,
+            fastest.projected_duration_minutes,
+            fastest.space_savings_percent
+        ),
+        reason_de: format!(
+            "Alle Stufen liegen über {:.0} Min. für {projected_db_gb} GiB; schnellste Option ist {} (~{:.0} Min., {:.1}% Ersparnis).",
+            RECOMMENDATION_MAX_MINUTES,
+            fastest.label,
+            fastest.projected_duration_minutes,
+            fastest.space_savings_percent
+        ),
+    }
+}
+
+/// Atomic JSON store persisting compression benchmark history (`compression_benchmarks.json`).
+pub struct CompressionBenchmarkStore;
+
+impl CompressionBenchmarkStore {
+    #[must_use]
+    pub fn file_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(COMPRESSION_BENCHMARKS_FILE)
+    }
+
+    /// Loads persisted records newest-first; returns an empty list if the file does not exist yet.
+    pub fn load(data_dir: &Path) -> Result<Vec<CompressionBenchmarkRecord>, String> {
+        let path = Self::file_path(data_dir);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw =
+            fs::read_to_string(&path).map_err(|e| format!("read benchmark history file: {e}"))?;
+        let records: Vec<CompressionBenchmarkRecord> =
+            serde_json::from_str(&raw).map_err(|e| format!("parse benchmark history JSON: {e}"))?;
+        Ok(records)
+    }
+
+    /// Atomically writes `records` (truncated to `MAX_BENCHMARK_HISTORY_ENTRIES`).
+    pub fn save(data_dir: &Path, records: &[CompressionBenchmarkRecord]) -> Result<(), String> {
+        fs::create_dir_all(data_dir).map_err(|e| format!("create benchmark data_dir: {e}"))?;
+        let capped: Vec<&CompressionBenchmarkRecord> =
+            records.iter().take(MAX_BENCHMARK_HISTORY_ENTRIES).collect();
+        let json = serde_json::to_string_pretty(&capped)
+            .map_err(|e| format!("serialize benchmark history JSON: {e}"))?;
+        let path = Self::file_path(data_dir);
+        let tmp = data_dir.join(format!(
+            ".{COMPRESSION_BENCHMARKS_FILE}.{}.tmp",
+            OperationId::new()
+        ));
+        {
+            let mut f =
+                File::create(&tmp).map_err(|e| format!("create temp benchmark history: {e}"))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("write temp benchmark history: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("sync temp benchmark history: {e}"))?;
+        }
+        atomic_replace_file(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("replace benchmark history file: {e}")
+        })?;
+        Ok(())
+    }
+
+    /// Prepends `record`, caps history at `MAX_BENCHMARK_HISTORY_ENTRIES`, and persists atomically.
+    pub fn append_record(
+        data_dir: &Path,
+        record: CompressionBenchmarkRecord,
+    ) -> Result<(), String> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut records = Self::load(data_dir)?;
+        records.insert(0, record);
+        records.truncate(MAX_BENCHMARK_HISTORY_ENTRIES);
+        Self::save(data_dir, &records)
+    }
+
+    /// Marks which format & level the operator selected from historical benchmark `benchmark_id`.
+    pub fn mark_chosen(
+        data_dir: &Path,
+        benchmark_id: OperationId,
+        format: ArchiveFormat,
+        level: u8,
+        job_id: Option<String>,
+        job_name: Option<String>,
+    ) -> Result<CompressionBenchmarkRecord, String> {
+        Self::mark_chosen_by_id(
+            data_dir,
+            &benchmark_id.to_string(),
+            format,
+            level,
+            job_id,
+            job_name,
+        )
+    }
+
+    /// String-ID variant avoiding untrusted JSON deserialization in HTTP handlers.
+    pub fn mark_chosen_by_id(
+        data_dir: &Path,
+        benchmark_id: &str,
+        format: ArchiveFormat,
+        level: u8,
+        job_id: Option<String>,
+        job_name: Option<String>,
+    ) -> Result<CompressionBenchmarkRecord, String> {
+        let trimmed = benchmark_id.trim();
+        if trimmed.len() != 26 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("Invalid benchmark_id".to_string());
+        }
+        if level > 9 {
+            return Err(format!("compression level {level} out of range (0..=9)"));
+        }
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut records = Self::load(data_dir)?;
+        let Some(entry) = records
+            .iter_mut()
+            .find(|r| r.id.to_string().eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(format!("benchmark record '{trimmed}' not found"));
+        };
+        entry.chosen = Some(ChosenBenchmarkSetting {
+            format,
+            level,
+            job_id,
+            job_name,
+            chosen_at_utc: Utc::now(),
+        });
+        let updated = entry.clone();
+        Self::save(data_dir, &records)?;
+        Ok(updated)
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs all requested compression profiles sequentially, deletes temporary archives immediately,
+/// and appends the complete record (including 7-Zip version & hash prefix) to persistent history.
+pub async fn run_compression_benchmark(
+    data_dir: &Path,
+    req: &CompressionBenchmarkRequest,
+) -> Result<CompressionBenchmarkRecord, String> {
+    validate_benchmark_request(req, MAX_SAMPLE_MIB)?;
+    let op_id = OperationId::new();
+    let work_dir = data_dir.join("benchmark_tmp").join(op_id.to_string());
+    fs::create_dir_all(&work_dir).map_err(|e| format!("create benchmark work dir: {e}"))?;
+    let _cleanup = TempDirGuard(work_dir.clone());
+
+    let base_cfg = SevenZipConfig::discover().map_err(|e| format!("discover 7-Zip binary: {e}"))?;
+    let base_archiver =
+        SevenZipArchiver::new(base_cfg.clone()).map_err(|e| format!("init 7-Zip archiver: {e}"))?;
+    let verify_archiver = base_archiver.clone();
+    let full_sha = tokio::task::spawn_blocking(move || verify_archiver.verify_binary())
+        .await
+        .map_err(|e| format!("7-Zip verification task failed: {e}"))?
+        .map_err(|e| format!("7-Zip binary verification failed: {e}"))?;
+    let sha_prefix: String = full_sha.chars().take(16).collect();
+    let version_str = match base_archiver.detect_version().await {
+        Ok(Some((maj, min))) => format!("{maj}.{min:02}"),
+        _ => "unknown".to_string(),
+    };
+
+    let sample_path = work_dir.join("benchmark_sample.bak");
+    let max_bytes = req.sample_mib.saturating_mul(MIB);
+    let (sample_size_bytes, sample_source) = match req.sample_file.clone() {
+        Some(src) => {
+            let dst = sample_path.clone();
+            let (copied, fname) =
+                tokio::task::spawn_blocking(move || copy_sample_slice(&src, &dst, max_bytes))
+                    .await
+                    .map_err(|e| format!("sample slice task failed: {e}"))??;
+            (
+                copied,
+                BenchmarkSampleSource::ExistingFile { file_name: fname },
+            )
+        }
+        None => {
+            let dst = sample_path.clone();
+            tokio::task::spawn_blocking(move || generate_realistic_db_sample(&dst, max_bytes))
+                .await
+                .map_err(|e| format!("sample generation task failed: {e}"))??;
+            (max_bytes, BenchmarkSampleSource::SyntheticDbPages)
+        }
+    };
+
+    let ephemeral_pw = req
+        .encrypted
+        .then(|| SecretString::new(format!("{EPHEMERAL_BENCHMARK_KEY_PREFIX}{op_id}")));
+    let mut results = Vec::with_capacity(req.profiles.len());
+
+    for (idx, spec) in req.profiles.iter().enumerate() {
+        let mut cfg = base_cfg.clone();
+        cfg.format = match spec.format {
+            ArchiveFormat::Zip => ArchiveFormatKind::Zip,
+            ArchiveFormat::SevenZip | ArchiveFormat::None => ArchiveFormatKind::SevenZip,
+        };
+        cfg.compression_level = spec.level;
+        cfg.max_threads = Some(req.threads);
+        cfg.low_priority = matches!(
+            req.priority,
+            CompressionPriority::Low | CompressionPriority::BelowNormal
+        );
+        cfg.encrypt_headers = spec.format == ArchiveFormat::SevenZip;
+        cfg.command_timeout = Duration::from_secs(MAX_BENCHMARK_PROFILE_TIMEOUT_SECS);
+        let archiver = SevenZipArchiver::new(cfg)
+            .map_err(|e| format!("init archiver for {:?} L{}: {e}", spec.format, spec.level))?;
+
+        let ext = match spec.format {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::SevenZip | ArchiveFormat::None => "7z",
+        };
+        let out_archive = work_dir.join(format!("out_{idx}_l{}.{ext}", spec.level));
+        let started = Instant::now();
+        let packed = archiver
+            .compress_files(&sample_path, &[], &out_archive, ephemeral_pw.as_ref())
+            .await
+            .map_err(|e| {
+                let _ = fs::remove_file(&out_archive);
+                format!(
+                    "benchmark profile {} failed: {e}",
+                    format_profile_label(spec.format, spec.level)
+                )
+            })?;
+        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let _ = fs::remove_file(&out_archive);
+
+        results.push(compute_profile_metrics(
+            spec.format,
+            spec.level,
+            sample_size_bytes,
+            packed.archive_size_bytes,
+            duration_ms,
+            req.projected_db_gb,
+        ));
+    }
+
+    let recommendation = select_recommendation(&results, req.projected_db_gb);
+    let cpu_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let record = CompressionBenchmarkRecord {
+        id: op_id,
+        created_at_utc: Utc::now(),
+        server_name: req.server_name.clone(),
+        os: std::env::consts::OS.to_string(),
+        cpu_count,
+        job_id: req.job_id.clone(),
+        job_name: req.job_name.clone(),
+        seven_zip_version: version_str,
+        seven_zip_sha256_prefix: sha_prefix,
+        sample_source,
+        sample_size_bytes,
+        projected_db_gb: req.projected_db_gb,
+        threads: req.threads,
+        priority: req.priority,
+        encrypted: req.encrypted,
+        results,
+        recommendation,
+        chosen: None,
+    };
+
+    let dd = data_dir.to_path_buf();
+    let saved = record.clone();
+    tokio::task::spawn_blocking(move || CompressionBenchmarkStore::append_record(&dd, saved))
+        .await
+        .map_err(|e| format!("save benchmark history task failed: {e}"))??;
+
+    info!(
+        operation_id = %op_id,
+        seven_zip = %record.seven_zip_version,
+        profiles = record.results.len(),
+        recommended = %format_profile_label(record.recommendation.format, record.recommendation.level),
+        "Compression benchmark completed and saved to history"
+    );
+    Ok(record)
+}
+
+/// Renders a compact terminal table summarizing one benchmark record (EN/DE).
+#[must_use]
+pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale) -> String {
+    let mut out = String::new();
+    let is_de = locale == Locale::De;
+    let source_label = match &record.sample_source {
+        BenchmarkSampleSource::SyntheticDbPages => {
+            if is_de {
+                "Synthetische DB-Pages".to_string()
+            } else {
+                "Synthetic DB pages".to_string()
+            }
+        }
+        BenchmarkSampleSource::ExistingFile { file_name } => file_name.clone(),
+    };
+    let sample_mib = record.sample_size_bytes as f64 / MIB as f64;
+    if is_de {
+        out.push_str(&format!(
+            "DB2WORM Kompressions-Benchmark ({})\n",
+            record.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+        ));
+        out.push_str(&format!(
+            "Server: {} ({}, {} Kerne) | 7-Zip: v{} ({})\n",
+            record.server_name,
+            record.os,
+            record.cpu_count,
+            record.seven_zip_version,
+            record.seven_zip_sha256_prefix
+        ));
+        out.push_str(&format!(
+            "Stichprobe: {:.1} MiB ({source_label}) | Ziel-DB: {} GiB | Threads: {} | AES-256: {}\n\n",
+            sample_mib,
+            record.projected_db_gb,
+            record.threads,
+            if record.encrypted { "ja" } else { "nein" }
+        ));
+        out.push_str("Profil   | Ratio  | Ersparnis | Durchsatz   | Prognose Archiv | Prognose Zeit | Hinweis\n");
+    } else {
+        out.push_str(&format!(
+            "DB2WORM Compression Benchmark ({})\n",
+            record.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+        ));
+        out.push_str(&format!(
+            "Server: {} ({}, {} cores) | 7-Zip: v{} ({})\n",
+            record.server_name,
+            record.os,
+            record.cpu_count,
+            record.seven_zip_version,
+            record.seven_zip_sha256_prefix
+        ));
+        out.push_str(&format!(
+            "Sample: {:.1} MiB ({source_label}) | Target DB: {} GiB | Threads: {} | AES-256: {}\n\n",
+            sample_mib,
+            record.projected_db_gb,
+            record.threads,
+            if record.encrypted { "yes" } else { "no" }
+        ));
+        out.push_str("Profile  | Ratio  | Savings   | Throughput  | Est. Archive    | Est. Time     | Note\n");
+    }
+    out.push_str("---------+--------+-----------+-------------+-----------------+---------------+---------\n");
+    for r in &record.results {
+        let mut note = String::new();
+        if r.format == record.recommendation.format && r.level == record.recommendation.level {
+            note.push_str(if is_de { "EMPFOHLEN" } else { "RECOMMENDED" });
+        }
+        if r.exceeds_timeout_budget {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(">3.5h!");
+        }
+        out.push_str(&format!(
+            "{:<8} | {:>5.1}% | {:>8.1}% | {:>7.1} MiB/s | {:>11.1} GiB | {:>9.1} min | {note}\n",
+            r.label,
+            r.compression_ratio_percent,
+            r.space_savings_percent,
+            r.throughput_mib_per_sec,
+            r.projected_archive_gb,
+            r.projected_duration_minutes,
+        ));
+    }
+    out.push('\n');
+    if is_de {
+        out.push_str(&format!(
+            "Empfehlung: {}\n",
+            record.recommendation.reason_de
+        ));
+    } else {
+        out.push_str(&format!(
+            "Recommendation: {}\n",
+            record.recommendation.reason_en
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn validate_benchmark_request_enforces_bounds_and_profiles() {
+        let ok = CompressionBenchmarkRequest::default();
+        assert!(validate_benchmark_request(&ok, MAX_SAMPLE_MIB).is_ok());
+
+        let mut bad_sample = ok.clone();
+        bad_sample.sample_mib = 0;
+        assert!(validate_benchmark_request(&bad_sample, MAX_SAMPLE_MIB).is_err());
+        bad_sample.sample_mib = MAX_WEB_SAMPLE_MIB + 1;
+        assert!(validate_benchmark_request(&bad_sample, MAX_WEB_SAMPLE_MIB).is_err());
+
+        let mut bad_db = ok.clone();
+        bad_db.projected_db_gb = 0;
+        assert!(validate_benchmark_request(&bad_db, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_threads = ok.clone();
+        bad_threads.threads = 0;
+        assert!(validate_benchmark_request(&bad_threads, MAX_SAMPLE_MIB).is_err());
+        bad_threads.threads = 17;
+        assert!(validate_benchmark_request(&bad_threads, MAX_SAMPLE_MIB).is_err());
+
+        let mut empty_profiles = ok.clone();
+        empty_profiles.profiles.clear();
+        assert!(validate_benchmark_request(&empty_profiles, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_fmt = ok.clone();
+        bad_fmt.profiles = vec![BenchmarkProfileSpec {
+            format: ArchiveFormat::None,
+            level: 0,
+        }];
+        assert!(validate_benchmark_request(&bad_fmt, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_lvl = ok;
+        bad_lvl.profiles = vec![BenchmarkProfileSpec {
+            format: ArchiveFormat::SevenZip,
+            level: 10,
+        }];
+        assert!(validate_benchmark_request(&bad_lvl, MAX_SAMPLE_MIB).is_err());
+    }
+
+    #[test]
+    fn synthetic_sample_and_slice_copy_behave_deterministically() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("nested").join("a.bak");
+        let b = tmp.path().join("b.bak");
+        let size = 64 * 1024;
+        generate_realistic_db_sample(&a, size).unwrap();
+        generate_realistic_db_sample(&b, size).unwrap();
+        let ba = fs::read(&a).unwrap();
+        let bb = fs::read(&b).unwrap();
+        assert_eq!(ba.len(), size as usize);
+        assert_eq!(ba, bb);
+        assert!(generate_realistic_db_sample(&a, 0).is_err());
+
+        let trunc = tmp.path().join("trunc.bak");
+        let (n, fname) = copy_sample_slice(&a, &trunc, 12_345).unwrap();
+        assert_eq!(n, 12_345);
+        assert_eq!(fname, "a.bak");
+        assert_eq!(fs::metadata(&trunc).unwrap().len(), 12_345);
+
+        let full = tmp.path().join("full.bak");
+        let (nf, _) = copy_sample_slice(&a, &full, 1_000_000).unwrap();
+        assert_eq!(nf, size);
+
+        let empty = tmp.path().join("empty.bak");
+        fs::write(&empty, b"").unwrap();
+        assert!(copy_sample_slice(&empty, &full, 1024).is_err());
+        assert!(copy_sample_slice(tmp.path(), &full, 1024).is_err());
+        assert!(copy_sample_slice(&tmp.path().join("missing.bak"), &full, 1024).is_err());
+    }
+
+    #[test]
+    fn metrics_recommendation_and_rendering_cover_normal_and_timeout_paths() {
+        let store_overhead = compute_profile_metrics(
+            ArchiveFormat::SevenZip,
+            0,
+            10 * MIB,
+            10 * MIB + 512,
+            100,
+            120,
+        );
+        assert_eq!(store_overhead.label, "7z L0");
+        assert!(store_overhead.space_savings_percent < 0.0);
+        assert!(!store_overhead.exceeds_timeout_budget);
+
+        let fast_small =
+            compute_profile_metrics(ArchiveFormat::SevenZip, 3, 10 * MIB, 3 * MIB, 250, 120);
+        assert!((fast_small.compression_ratio_percent - 30.0).abs() < 0.1);
+        assert!((fast_small.space_savings_percent - 70.0).abs() < 0.1);
+        assert!((fast_small.projected_archive_gb - 36.0).abs() < 0.2);
+        assert!(!fast_small.exceeds_timeout_budget);
+
+        let too_slow =
+            compute_profile_metrics(ArchiveFormat::SevenZip, 5, 10 * MIB, 2 * MIB, 15_000, 120);
+        assert!(too_slow.exceeds_timeout_budget);
+
+        let rec = select_recommendation(
+            &[store_overhead.clone(), fast_small.clone(), too_slow.clone()],
+            120,
+        );
+        assert_eq!(rec.format, ArchiveFormat::SevenZip);
+        assert_eq!(rec.level, 3);
+        assert!(rec.reason_en.contains("70.0%"));
+        assert!(rec.reason_de.contains("70.0%"));
+
+        // When every profile exceeds 90 minutes, recommendation falls back to the fastest option.
+        let slow_fast =
+            compute_profile_metrics(ArchiveFormat::Zip, 1, 10 * MIB, 5 * MIB, 8_000, 500);
+        let slow_ultra =
+            compute_profile_metrics(ArchiveFormat::SevenZip, 5, 10 * MIB, 2 * MIB, 20_000, 500);
+        let rec_slow = select_recommendation(&[slow_fast, slow_ultra], 500);
+        assert_eq!(rec_slow.format, ArchiveFormat::Zip);
+        assert_eq!(rec_slow.level, 1);
+
+        let empty_rec = select_recommendation(&[], 120);
+        assert_eq!(empty_rec.level, 3);
+
+        assert_eq!(format_profile_label(ArchiveFormat::None, 0), "none L0");
+
+        let record = CompressionBenchmarkRecord {
+            id: OperationId::new(),
+            created_at_utc: Utc::now(),
+            server_name: "WIN-SQL-2019".to_string(),
+            os: "windows".to_string(),
+            cpu_count: 8,
+            job_id: Some("job-1".to_string()),
+            job_name: Some("ERP".to_string()),
+            seven_zip_version: "26.06".to_string(),
+            seven_zip_sha256_prefix: "abcdef0123456789".to_string(),
+            sample_source: BenchmarkSampleSource::ExistingFile {
+                file_name: "ERP_FULL.bak".to_string(),
+            },
+            sample_size_bytes: 10 * MIB,
+            projected_db_gb: 120,
+            threads: 2,
+            priority: CompressionPriority::BelowNormal,
+            encrypted: true,
+            results: vec![store_overhead, fast_small, too_slow],
+            recommendation: rec,
+            chosen: None,
+        };
+        let en = render_benchmark_text(&record, Locale::En);
+        let de = render_benchmark_text(&record, Locale::De);
+        assert!(en.contains("RECOMMENDED") && en.contains(">3.5h!") && en.contains("v26.06"));
+        assert!(de.contains("EMPFOHLEN") && de.contains(">3.5h!") && de.contains("ERP_FULL.bak"));
+    }
+
+    #[test]
+    fn store_persists_caps_at_50_and_marks_chosen_setting() {
+        let tmp = TempDir::new().unwrap();
+        assert!(
+            CompressionBenchmarkStore::load(tmp.path())
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut last_id = OperationId::new();
+        for i in 0..(MAX_BENCHMARK_HISTORY_ENTRIES + 5) {
+            let id = OperationId::new();
+            last_id = id;
+            let rec = CompressionBenchmarkRecord {
+                id,
+                created_at_utc: Utc::now(),
+                server_name: format!("SRV-{i}"),
+                os: "linux".to_string(),
+                cpu_count: 4,
+                job_id: None,
+                job_name: None,
+                seven_zip_version: if i < 20 {
+                    "24.09".to_string()
+                } else {
+                    "26.06".to_string()
+                },
+                seven_zip_sha256_prefix: "0123456789abcdef".to_string(),
+                sample_source: BenchmarkSampleSource::SyntheticDbPages,
+                sample_size_bytes: MIB,
+                projected_db_gb: 120,
+                threads: 2,
+                priority: CompressionPriority::BelowNormal,
+                encrypted: false,
+                results: Vec::new(),
+                recommendation: select_recommendation(&[], 120),
+                chosen: None,
+            };
+            CompressionBenchmarkStore::append_record(tmp.path(), rec).unwrap();
+        }
+
+        let loaded = CompressionBenchmarkStore::load(tmp.path()).unwrap();
+        assert_eq!(loaded.len(), MAX_BENCHMARK_HISTORY_ENTRIES);
+        assert_eq!(loaded[0].id, last_id);
+
+        let updated = CompressionBenchmarkStore::mark_chosen(
+            tmp.path(),
+            last_id,
+            ArchiveFormat::Zip,
+            1,
+            Some("job-erp".to_string()),
+            Some("ERP".to_string()),
+        )
+        .unwrap();
+        assert_eq!(updated.chosen.as_ref().unwrap().format, ArchiveFormat::Zip);
+        assert_eq!(updated.chosen.as_ref().unwrap().level, 1);
+
+        assert!(
+            CompressionBenchmarkStore::mark_chosen(
+                tmp.path(),
+                last_id,
+                ArchiveFormat::Zip,
+                10,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id(
+                tmp.path(),
+                "not-a-valid-ulid",
+                ArchiveFormat::SevenZip,
+                3,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            CompressionBenchmarkStore::mark_chosen(
+                tmp.path(),
+                OperationId::new(),
+                ArchiveFormat::SevenZip,
+                3,
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_compression_benchmark_executes_real_7zip_and_cleans_temp_files() {
+        if SevenZipConfig::discover().is_err() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let req = CompressionBenchmarkRequest {
+            sample_mib: 1,
+            projected_db_gb: 120,
+            threads: 2,
+            priority: CompressionPriority::Low,
+            encrypted: true,
+            job_id: Some("job-ci".to_string()),
+            job_name: Some("CI Test".to_string()),
+            server_name: "CI-HOST".to_string(),
+            sample_file: None,
+            profiles: vec![
+                BenchmarkProfileSpec {
+                    format: ArchiveFormat::SevenZip,
+                    level: 1,
+                },
+                BenchmarkProfileSpec {
+                    format: ArchiveFormat::Zip,
+                    level: 1,
+                },
+            ],
+        };
+        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        assert_eq!(rec.results.len(), 2);
+        assert!(rec.results.iter().all(|r| r.archive_size_bytes > 0));
+        assert!(!rec.seven_zip_sha256_prefix.is_empty());
+        assert_eq!(
+            CompressionBenchmarkStore::load(tmp.path()).unwrap().len(),
+            1
+        );
+        assert!(
+            !tmp.path()
+                .join("benchmark_tmp")
+                .join(rec.id.to_string())
+                .exists()
+        );
+
+        // Exercise ExistingFile slicing path as well.
+        let src_file = tmp.path().join("real_sample.bak");
+        generate_realistic_db_sample(&src_file, 2 * MIB).unwrap();
+        let req_file = CompressionBenchmarkRequest {
+            sample_file: Some(src_file),
+            encrypted: false,
+            profiles: vec![BenchmarkProfileSpec {
+                format: ArchiveFormat::SevenZip,
+                level: 0,
+            }],
+            ..req
+        };
+        let rec2 = run_compression_benchmark(tmp.path(), &req_file)
+            .await
+            .unwrap();
+        assert_eq!(
+            rec2.sample_source,
+            BenchmarkSampleSource::ExistingFile {
+                file_name: "real_sample.bak".to_string()
+            }
+        );
+        assert_eq!(
+            CompressionBenchmarkStore::load(tmp.path()).unwrap().len(),
+            2
+        );
+    }
+}

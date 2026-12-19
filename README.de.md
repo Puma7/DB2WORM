@@ -182,6 +182,9 @@ sudo -u db2worm db2wormd status --config /etc/db2worm/db2worm.toml --lang de
 # Nicht-destruktive 6-Barrieren-Vorprüfung (gibt niemals Geheimnisse aus)
 sudo -u db2worm db2wormd doctor --config /etc/db2worm/db2worm.toml --lang de
 
+# Kompressions-Benchmark (7-Zip vs ZIP) mit Ziel-DB-Prognose & Historie inkl. 7-Zip-Version
+sudo -u db2worm db2wormd benchmark-compression --config /etc/db2worm/db2worm.toml --projected-db-gb 120 --lang de
+
 # Admin-Token ausschließlich per CLI verschlüsselt im Tresor setzen (mind. 16 Zeichen, nie via argv)
 sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
 # Oder eigenes Token über stdin übergeben:

@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Compression Benchmark & Persistent History (`db2wormd benchmark-compression` + `/backup-jobs` UI):** Added `crates/db2worm-daemon/src/benchmark.rs` comparing 7-Zip (`0, 1, 3, 5`) vs ZIP (`1, 3`) using deterministic streaming synthetic SQL pages (or CLI-only `--sample-file` read-only slices) with ephemeral AES-256 keys so Vault secrets are never read. Persists up to 50 historical runs atomically in `<data_dir>/compression_benchmarks.json` including 7-Zip version & SHA-256 prefix, sample/projected size, throughput, `>3.5h` timeout warnings, automatic recommendation, and the operator's chosen setting (`POST /api/benchmark/compression/choose`). Added the **Benchmark Compression** button, live run polling, **Apply** buttons, and expandable EN/DE history table to `/backup-jobs`, seeded historical `24.09`/`26.06` benchmarks in `db2worm-lab` (`windows-prod-safe-onboarding`) with E2E CSRF/persistence tests, and added a Windows Server `temp_staging_dir` ACL hint (`NT SERVICE\MSSQLSERVER`) directly in the Backup Job editor.
+
 ## [1.0.0-rc.12] - 2026-12-19
 
 ### Added

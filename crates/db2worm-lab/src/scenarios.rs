@@ -12,12 +12,14 @@ use db2worm_core::{
     sanitize_identifier, sha256_file,
 };
 use db2worm_daemon::{
-    AppState, ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions,
-    DaemonConfig, DatabaseSelectionMode, DatabaseTargetConfig, DbmsConnectionConfig,
-    DetectedEngineKind, JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord,
-    RestoreMirrorMode, RestoreMirrorTaskConfig, ServerRole, StandbyDbState, StandbyStateStore,
-    Theme, build_router, make_detected, save_admin_token_in_vault, save_observed_worm_level,
-    save_secret,
+    AppState, ArchiveFormat, BackupJobConfig, BenchmarkSampleSource, BrokenChainBehavior,
+    ChosenBenchmarkSetting, CompressionBenchmarkRecord, CompressionBenchmarkStore,
+    CompressionOptions, CompressionPriority, DaemonConfig, DatabaseSelectionMode,
+    DatabaseTargetConfig, DbmsConnectionConfig, DetectedEngineKind, JobOptionsConfig,
+    JobScheduleConfig, OperatingMode, PendingUploadRecord, RestoreMirrorMode,
+    RestoreMirrorTaskConfig, ServerRole, StandbyDbState, StandbyStateStore, Theme, build_router,
+    compute_profile_metrics, make_detected, save_admin_token_in_vault, save_observed_worm_level,
+    save_secret, select_recommendation,
 };
 use db2worm_storage::NasVendorProfile;
 use serde::{Deserialize, Serialize};
@@ -767,6 +769,137 @@ impl LabSandbox {
                         11,
                     )?;
                 }
+                let sample_bytes = 32u64 * 1024 * 1024;
+                let old_results = vec![
+                    compute_profile_metrics(
+                        ArchiveFormat::SevenZip,
+                        1,
+                        sample_bytes,
+                        11 * 1024 * 1024,
+                        1200,
+                        120,
+                    ),
+                    compute_profile_metrics(
+                        ArchiveFormat::SevenZip,
+                        3,
+                        sample_bytes,
+                        9 * 1024 * 1024,
+                        2800,
+                        120,
+                    ),
+                    compute_profile_metrics(
+                        ArchiveFormat::Zip,
+                        1,
+                        sample_bytes,
+                        13 * 1024 * 1024,
+                        900,
+                        120,
+                    ),
+                ];
+                let old_rec = CompressionBenchmarkRecord {
+                    id: OperationId::new(),
+                    created_at_utc: now - Duration::days(30),
+                    server_name: "WIN-SQL-PROD01".to_string(),
+                    os: "windows".to_string(),
+                    cpu_count: 8,
+                    job_id: Some("job-win-prod-safe".to_string()),
+                    job_name: Some(
+                        "Windows Prod Safe Onboarding (COPY_ONLY FULL -> WORM)".to_string(),
+                    ),
+                    seven_zip_version: "24.09".to_string(),
+                    seven_zip_sha256_prefix: "aaaa1111bbbb2222".to_string(),
+                    sample_source: BenchmarkSampleSource::SyntheticDbPages,
+                    sample_size_bytes: sample_bytes,
+                    projected_db_gb: 120,
+                    threads: 2,
+                    priority: CompressionPriority::BelowNormal,
+                    encrypted: true,
+                    recommendation: select_recommendation(&old_results, 120),
+                    results: old_results,
+                    chosen: None,
+                };
+                let new_results = vec![
+                    compute_profile_metrics(
+                        ArchiveFormat::SevenZip,
+                        0,
+                        sample_bytes,
+                        sample_bytes + 4096,
+                        300,
+                        120,
+                    ),
+                    compute_profile_metrics(
+                        ArchiveFormat::SevenZip,
+                        1,
+                        sample_bytes,
+                        10 * 1024 * 1024,
+                        950,
+                        120,
+                    ),
+                    compute_profile_metrics(
+                        ArchiveFormat::SevenZip,
+                        3,
+                        sample_bytes,
+                        8 * 1024 * 1024,
+                        2200,
+                        120,
+                    ),
+                    compute_profile_metrics(
+                        ArchiveFormat::SevenZip,
+                        5,
+                        sample_bytes,
+                        7 * 1024 * 1024,
+                        18_500,
+                        120,
+                    ),
+                    compute_profile_metrics(
+                        ArchiveFormat::Zip,
+                        1,
+                        sample_bytes,
+                        12 * 1024 * 1024,
+                        820,
+                        120,
+                    ),
+                    compute_profile_metrics(
+                        ArchiveFormat::Zip,
+                        3,
+                        sample_bytes,
+                        11 * 1024 * 1024,
+                        1450,
+                        120,
+                    ),
+                ];
+                let new_rec = CompressionBenchmarkRecord {
+                    id: OperationId::new(),
+                    created_at_utc: now - Duration::hours(6),
+                    server_name: "WIN-SQL-PROD01".to_string(),
+                    os: "windows".to_string(),
+                    cpu_count: 8,
+                    job_id: Some("job-win-prod-safe".to_string()),
+                    job_name: Some(
+                        "Windows Prod Safe Onboarding (COPY_ONLY FULL -> WORM)".to_string(),
+                    ),
+                    seven_zip_version: "26.06".to_string(),
+                    seven_zip_sha256_prefix: "6dc822569e777d9a".to_string(),
+                    sample_source: BenchmarkSampleSource::SyntheticDbPages,
+                    sample_size_bytes: sample_bytes,
+                    projected_db_gb: 120,
+                    threads: 2,
+                    priority: CompressionPriority::BelowNormal,
+                    encrypted: true,
+                    recommendation: select_recommendation(&new_results, 120),
+                    results: new_results,
+                    chosen: Some(ChosenBenchmarkSetting {
+                        format: ArchiveFormat::SevenZip,
+                        level: 3,
+                        job_id: Some("job-win-prod-safe".to_string()),
+                        job_name: Some(
+                            "Windows Prod Safe Onboarding (COPY_ONLY FULL -> WORM)".to_string(),
+                        ),
+                        chosen_at_utc: now - Duration::hours(5),
+                    }),
+                };
+                CompressionBenchmarkStore::save(&data_dir, &[new_rec, old_rec])
+                    .map_err(|e| format!("seed lab compression benchmarks: {e}"))?;
             }
         }
 

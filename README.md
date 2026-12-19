@@ -182,6 +182,9 @@ sudo -u db2worm db2wormd status --config /etc/db2worm/db2worm.toml
 # Non-destructive 6-barrier pre-flight audit (never prints secrets)
 sudo -u db2worm db2wormd doctor --config /etc/db2worm/db2worm.toml
 
+# Benchmark 7-Zip vs ZIP compression, project archive size/duration, and record history (incl. 7-Zip version)
+sudo -u db2worm db2wormd benchmark-compression --config /etc/db2worm/db2worm.toml --projected-db-gb 120
+
 # Configure a CLI-only encrypted Vault admin token (min. 16 chars; never passed in argv)
 sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
 # Or pipe a custom token via stdin:
