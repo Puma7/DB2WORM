@@ -816,7 +816,11 @@ mod tests {
         // 3) CSRF, Origin & Cutover safeguards block unauthorized or accidental production switch.
         let no_csrf = client
             .post(format!("{ui}/api/wizard/backup/apply"))
-            .json(&serde_json::json!({ "mode": "production" }))
+            .json(&serde_json::json!({
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "mode": "production"
+            }))
             .send()
             .await
             .unwrap();
@@ -826,7 +830,12 @@ mod tests {
             .post(format!("{ui}/api/wizard/backup/apply"))
             .header("x-db2worm-csrf", &csrf)
             .header("sec-fetch-site", "cross-site")
-            .json(&serde_json::json!({ "csrf_token": csrf, "mode": "production" }))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "mode": "production"
+            }))
             .send()
             .await
             .unwrap();
@@ -836,7 +845,12 @@ mod tests {
             .post(format!("{ui}/api/wizard/backup/apply"))
             .header("x-db2worm-csrf", &csrf)
             .header("origin", "https://evil.example")
-            .json(&serde_json::json!({ "csrf_token": csrf, "mode": "production" }))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "mode": "production"
+            }))
             .send()
             .await
             .unwrap();
@@ -870,6 +884,13 @@ mod tests {
         assert_eq!(
             direct_prod_json["ok"], false,
             "existing TEST server must reject direct wizard switch to PRODUCTION: {direct_prod_json}"
+        );
+        assert!(
+            direct_prod_json["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Cutover safeguard"),
+            "expected Cutover safeguard message, got: {direct_prod_json}"
         );
 
         // 4) Vault isolation (reject DB2WORM_ADMIN_TOKEN) & zero secret leakage across all routes.

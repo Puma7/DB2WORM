@@ -721,6 +721,11 @@ impl LabSandbox {
                     selection_mode: DatabaseSelectionMode::Selected,
                     selected_databases: vec!["ERP_Prod".to_string(), "CRM_Prod".to_string()],
                     destination_label: "Synology WriteOnce (Lab)".to_string(),
+                    schedule: JobScheduleConfig {
+                        diff_enabled: false,
+                        log_enabled: false,
+                        ..Default::default()
+                    },
                     compression: CompressionOptions {
                         format: ArchiveFormat::SevenZip,
                         level: 3,
