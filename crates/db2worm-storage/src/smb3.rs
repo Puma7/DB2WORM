@@ -1230,6 +1230,7 @@ impl StorageBackend for Smb3StorageBackend {
                     &mut raw_writer,
                 );
                 let mut local_write_failed = false;
+                let start_offset = written_offset;
                 let attempt_res = {
                     let mut sink = AsyncWriteProgressSink {
                         writer: &mut writer,
@@ -1239,7 +1240,7 @@ impl StorageBackend for Smb3StorageBackend {
                     };
                     stream_smb_file_adaptive_reads_from(
                         &file,
-                        written_offset,
+                        start_offset,
                         known_len,
                         self.config.adaptive_large_mtu,
                         negotiated.as_ref(),

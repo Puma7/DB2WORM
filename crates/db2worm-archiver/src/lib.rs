@@ -27,7 +27,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Notify;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 /// Upper bound on captured `7z` stdout (16 MiB) to prevent OOM on rogue/corrupt `-slt` listings (#34).
