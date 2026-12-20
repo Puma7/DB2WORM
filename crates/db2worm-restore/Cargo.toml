@@ -20,6 +20,7 @@ db2worm-archiver.workspace = true
 db2worm-core.workspace = true
 db2worm-db-mssql.workspace = true
 db2worm-storage.workspace = true
+futures-util.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true

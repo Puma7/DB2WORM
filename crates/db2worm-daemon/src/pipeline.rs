@@ -1435,8 +1435,40 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
                             let (remote_sha, _) =
                                 backend.compute_remote_sha256(&archive_rel).await?;
                             if remote_sha.eq_ignore_ascii_case(&m.archive_sha256) {
+                                let mut sidecar_warning: Option<String> = None;
+                                if let Some(ref sc) = m.recovery_sidecar {
+                                    let sidecar_rel =
+                                        db2worm_storage::join_rel(&target_dir, &sc.file_name);
+                                    let sc_present =
+                                        backend.file_size(&sidecar_rel).await.ok().flatten()
+                                            == Some(sc.size_bytes);
+                                    if !sc_present {
+                                        let msg = format!(
+                                            "Finalized already-published {} segment '{}' ({}), but recovery sidecar '{}' is missing or size-mismatched on WORM storage",
+                                            m.backup_kind.as_str(),
+                                            m.database_name,
+                                            m.archive_file_name,
+                                            sc.file_name
+                                        );
+                                        warn!(
+                                            operation_id = %op_id,
+                                            db = %m.database_name,
+                                            sidecar = %sidecar_rel,
+                                            "{msg}"
+                                        );
+                                        sidecar_warning = Some(msg);
+                                    }
+                                }
                                 if let Ok(cat) = catalog.lock() {
                                     cat.record_backup(&cfg.storage.target_id, &archive_rel, &m)?;
+                                    if let Some(warn_msg) = sidecar_warning {
+                                        let _ = cat.record_audit_event(&AuditEvent::failure(
+                                            op_id,
+                                            "backup.pending_sidecar_missing",
+                                            "W_SIDECAR_MISSING",
+                                            warn_msg,
+                                        ));
+                                    }
                                     let _ = cat.record_audit_event(&AuditEvent::success(
                                         op_id,
                                         "backup.pending_replayed",
@@ -2144,6 +2176,8 @@ pub struct PipelineExecutionOptions {
     pub recovery_parity_k: Option<u8>,
     /// Optional pre-resolved external LZLab 0.7.2 (CLI 3) binary adapter.
     pub lzlab: Option<LzLabArchiver>,
+    /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
+    pub override_stuck_part_breaker: bool,
 }
 
 impl Default for PipelineExecutionOptions {
@@ -2164,6 +2198,7 @@ impl Default for PipelineExecutionOptions {
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
             recovery_parity_k: None,
             lzlab: None,
+            override_stuck_part_breaker: false,
         }
     }
 }
@@ -3085,17 +3120,13 @@ pub async fn execute_backup_pipeline_with_options(
     }
 
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> optional sidecar -> .manifest.json)
-    if !is_protected_commit
-        && opts
-            .progress
-            .as_ref()
-            .is_some_and(crate::JobProgressHandle::is_cancelled)
-    {
-        return Err(PipelineError::Cancelled);
-    }
+    // Atomically cross into ProtectedCancelPhase::Uploading so cancel requests never race into the
+    // upload window and strand a WORM-locked `.part` file.
     if let Some(ref p) = opts.progress {
-        if !is_protected_commit {
-            p.set_protected_phase(Some(crate::ProtectedCancelPhase::Uploading));
+        if !is_protected_commit
+            && !p.try_enter_protected_phase(crate::ProtectedCancelPhase::Uploading)
+        {
+            return Err(PipelineError::Cancelled);
         }
         p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
     }
@@ -3104,6 +3135,7 @@ pub async fn execute_backup_pipeline_with_options(
         verify_remote_archive_sha256: cfg.storage.remote_verify_mode
             == RemoteVerifyMode::FullSha256,
         local_recovery_sidecar_path: local_sidecar_path.clone(),
+        override_stuck_part_breaker: opts.override_stuck_part_breaker,
         ..Default::default()
     };
     let upload_started = Instant::now();
@@ -3124,6 +3156,7 @@ pub async fn execute_backup_pipeline_with_options(
     let upload_elapsed = upload_started.elapsed();
     let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
     let upload_throughput = format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
+    let telemetry = backend.transport_telemetry().await;
     info!(
         operation_id = %op_id,
         db = %manifest.database_name,
@@ -3132,6 +3165,12 @@ pub async fn execute_backup_pipeline_with_options(
         upload_elapsed_ms,
         throughput = %upload_throughput,
         remote_verify_mode = cfg.storage.remote_verify_mode.as_str(),
+        transport_protocol = telemetry.as_ref().map(|t| t.protocol.as_str()).unwrap_or("generic"),
+        smb_dialect = telemetry.as_ref().and_then(|t| t.dialect.as_deref()).unwrap_or("-"),
+        smb_cipher = telemetry.as_ref().and_then(|t| t.encryption_cipher.as_deref()).unwrap_or("-"),
+        effective_chunk_bytes = telemetry.as_ref().map(|t| t.effective_chunk_bytes).unwrap_or(0),
+        active_streams = telemetry.as_ref().map(|t| t.active_streams).unwrap_or(0),
+        resumes_used = telemetry.as_ref().map(|t| t.resumes_used).unwrap_or(0),
         "Backup archive upload throughput recorded"
     );
 
@@ -4314,6 +4353,12 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             ));
         }
     };
+    let dl_progress_cb = progress.map(|p| {
+        let handle = p.clone();
+        Arc::new(move |ev: db2worm_storage::TransferProgress| {
+            handle.update_transfer_progress(ev.direction, ev.bytes_done, ev.total_bytes);
+        }) as TransferProgressCallback
+    });
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
@@ -4321,6 +4366,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
         on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
         lzlab: restore_lzlab.as_ref(),
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
+        transfer_progress: dl_progress_cb,
     };
 
     let run_res: Result<RestoreTestRecord, PipelineError> = async {

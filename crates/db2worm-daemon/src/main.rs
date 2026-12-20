@@ -5,11 +5,12 @@ use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, CompressionBenchmarkRequest, CompressionPriority, DEFAULT_PROJECTED_DB_GB,
-    DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, MAX_SUPPORT_BUNDLE_JSON_BYTES,
-    OperatingMode, ScheduledAction, SecretSource, ServiceLogMakeWriter, SupportBundleOptions,
-    TeeStderrLogMakeWriter, anchor_relative_data_dir, build_daemon_runtime,
-    clear_admin_token_in_vault, collect_daemon_status, default_benchmark_profiles,
-    execute_named_backup_job, execute_scheduled_action, execute_standby_mirror_task,
+    DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, JobExecutionOptions,
+    MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, ScheduledAction, SecretSource,
+    ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter, anchor_relative_data_dir,
+    build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
+    default_benchmark_profiles, execute_named_backup_job_with_override,
+    execute_scheduled_action_with_job_options, execute_standby_mirror_task,
     generate_secure_admin_token, generate_support_bundle, render_benchmark_text,
     render_status_text, render_systemd_unit, render_windows_service_commands, resolve_admin_token,
     run_compression_benchmark, run_daemon_server, run_doctor, save_admin_token_in_vault,
@@ -63,6 +64,9 @@ enum Commands {
         /// Optional named backup job ID from `[[jobs]]` (#88).
         #[arg(long)]
         job: Option<String>,
+        /// Explicitly bypass the stuck WORM-locked `.part` circuit breaker for this run (use only after verifying NAS lock status).
+        #[arg(long, default_value_t = false)]
+        override_stuck_part_breaker: bool,
     },
     /// Executes a configured Warm-Standby Mirror sync & isolated `DBCC CHECKDB` verification immediately.
     RunStandby {
@@ -530,6 +534,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             config: cfg_path,
             action,
             job,
+            override_stuck_part_breaker,
         } => {
             let mut cfg = DaemonConfig::load(&cfg_path)?;
             anchor_relative_data_dir(&mut cfg, &cfg_path);
@@ -560,9 +565,31 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 &cfg.data_dir.join("catalog.db"),
             )?);
             let summary = if let Some(job_id) = job.as_deref().filter(|s| !s.trim().is_empty()) {
-                Box::pin(execute_named_backup_job(&cfg, &cat, job_id, sched_action)).await
+                Box::pin(execute_named_backup_job_with_override(
+                    &cfg,
+                    &cat,
+                    job_id,
+                    sched_action,
+                    op_id,
+                    false,
+                    override_stuck_part_breaker,
+                    None,
+                ))
+                .await
             } else {
-                Box::pin(execute_scheduled_action(&cfg, &cat, sched_action)).await
+                let job_opts = JobExecutionOptions {
+                    operation_id: Some(op_id),
+                    override_stuck_part_breaker,
+                    ..Default::default()
+                };
+                Box::pin(execute_scheduled_action_with_job_options(
+                    &cfg,
+                    &cat,
+                    sched_action,
+                    false,
+                    &job_opts,
+                ))
+                .await
             };
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {

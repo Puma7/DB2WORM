@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use db2worm_core::{
@@ -794,13 +795,17 @@ pub fn build_producer_with_options(
     }
 }
 
+/// Maximum idle duration for a pooled standby MS SQL TDS connection before reconnecting.
+const MSSQL_POOL_MAX_IDLE: Duration = Duration::from_secs(60);
+
 /// Live MS SQL / PostgreSQL executor powering automated Warm-Standby mirroring,
 /// isolated `DBCC CHECKDB` verification, and Emergency Failover (`WITH RECOVERY`).
 /// Pools a single reused `MsSqlClient` across all steps of a cycle to avoid opening 50+ TCP/TLS sessions (#113).
 pub struct LiveStandbyExecutor {
     conn: DbmsConnectionConfig,
     data_dir: PathBuf,
-    mssql_pool: tokio::sync::Mutex<Option<MsSqlClient>>,
+    min_free_disk_gb: u64,
+    mssql_pool: tokio::sync::Mutex<Option<(MsSqlClient, Instant)>>,
 }
 
 impl LiveStandbyExecutor {
@@ -809,8 +814,17 @@ impl LiveStandbyExecutor {
         Self {
             conn,
             data_dir,
+            min_free_disk_gb: 0,
             mssql_pool: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Configures the minimum free-space reserve (in GiB) enforced on SQL Server target volumes
+    /// before executing `RESTORE DATABASE`.
+    #[must_use]
+    pub fn with_min_free_disk_gb(mut self, gb: u64) -> Self {
+        self.min_free_disk_gb = gb;
+        self
     }
 
     fn build_mssql_config(&self) -> Result<MsSqlConfig, String> {
@@ -850,14 +864,16 @@ impl LiveStandbyExecutor {
 
     async fn take_or_connect_mssql(&self) -> Result<(MsSqlClient, bool), String> {
         let existing = self.mssql_pool.lock().await.take();
-        if let Some(client) = existing {
+        if let Some((client, returned_at)) = existing
+            && returned_at.elapsed() <= MSSQL_POOL_MAX_IDLE
+        {
             return Ok((client, true));
         }
         Ok((self.connect_mssql().await?, false))
     }
 
     async fn return_mssql(&self, client: MsSqlClient) {
-        *self.mssql_pool.lock().await = Some(client);
+        *self.mssql_pool.lock().await = Some((client, Instant::now()));
     }
 }
 
@@ -954,6 +970,10 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
         }
     }
 
+    fn volume_reserve_bytes(&self) -> u64 {
+        self.min_free_disk_gb.saturating_mul(GIB)
+    }
+
     async fn query_mssql_db_is_managed_restore_test(&self, db_name: &str) -> Result<bool, String> {
         let (mut client, reused) = self.take_or_connect_mssql().await?;
         match client.query_database_is_managed_restore_test(db_name).await {
@@ -977,27 +997,47 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
     }
 
     async fn mark_mssql_db_managed_restore_test(&self, db_name: &str) -> Result<(), String> {
-        let (mut client, _) = self.take_or_connect_mssql().await?;
-        let res = client
-            .mark_database_managed_restore_test(db_name)
-            .await
-            .map_err(|e| e.to_string());
-        if res.is_ok() {
-            self.return_mssql(client).await;
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.mark_database_managed_restore_test(db_name).await {
+            Ok(()) => {
+                self.return_mssql(client).await;
+                Ok(())
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .mark_database_managed_restore_test(db_name)
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
         }
-        res
     }
 
     async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
-        let (mut client, _) = self.take_or_connect_mssql().await?;
-        let res = client
-            .disconnect_database_sessions(db_name)
-            .await
-            .map_err(|e| e.to_string());
-        if res.is_ok() {
-            self.return_mssql(client).await;
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.disconnect_database_sessions(db_name).await {
+            Ok(()) => {
+                self.return_mssql(client).await;
+                Ok(())
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .disconnect_database_sessions(db_name)
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
         }
-        res
     }
 
     async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
@@ -1022,15 +1062,25 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
     }
 
     async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String> {
-        let (mut client, _) = self.take_or_connect_mssql().await?;
-        let res = client
-            .drop_database_if_exists(db_name)
-            .await
-            .map_err(|e| e.to_string());
-        if res.is_ok() {
-            self.return_mssql(client).await;
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.drop_database_if_exists(db_name).await {
+            Ok(()) => {
+                self.return_mssql(client).await;
+                Ok(())
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .drop_database_if_exists(db_name)
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
         }
-        res
     }
 
     async fn promote_mssql_database(&self, db_name: &str) -> Result<(), String> {

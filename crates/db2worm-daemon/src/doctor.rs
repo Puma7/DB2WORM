@@ -127,6 +127,26 @@ impl EffectiveSecrets {
     }
 }
 
+fn format_storage_telemetry(t: &db2worm_storage::StorageTransferTelemetry) -> String {
+    let mut parts = vec![t.protocol.clone()];
+    if let Some(ref d) = t.dialect {
+        parts.push(d.clone());
+    }
+    if let Some(ref c) = t.encryption_cipher {
+        parts.push(c.clone());
+    }
+    if let Some(lmtu) = t.large_mtu {
+        parts.push(format!("large_mtu={}", if lmtu { "on" } else { "off" }));
+    }
+    if t.effective_chunk_bytes > 0 {
+        parts.push(format!("chunk={}KiB", t.effective_chunk_bytes / 1024));
+    }
+    if t.active_streams > 0 {
+        parts.push(format!("streams={}", t.active_streams));
+    }
+    format!(", transport={}", parts.join("/"))
+}
+
 /// Runs a comprehensive pre-flight audit of all DB2WORM security & reliability barriers
 /// (config, next scheduled runs, 7-Zip CVE check, network gate, staging DiskGuard, storage read/write probe,
 /// required secrets, and live per-database reachability/privileges) without ever printing secret values (#64, #68, #70).
@@ -753,13 +773,18 @@ pub async fn run_doctor_with_options(
                         Ok(entries.len())
                     }
                     .await;
+                    let telemetry = backend.transport_telemetry().await;
+                    let telemetry_suffix = telemetry
+                        .as_ref()
+                        .map(format_storage_telemetry)
+                        .unwrap_or_default();
                     let _ = backend.close().await;
                     match ro_res {
                         Ok(count) => checks.push(DoctorCheck {
                             name: "storage".to_string(),
                             status: CheckStatus::Ok,
                             detail: format!(
-                                "Read-only WORM source verified (hotspare role, {} entry/entries, profile={:?}, max_worm={:?})",
+                                "Read-only WORM source verified (hotspare role, {} entry/entries, profile={:?}, max_worm={:?}{telemetry_suffix})",
                                 count, cfg.storage.vendor_profile, assessment.max_achievable_level
                             ),
                         }),
@@ -796,13 +821,18 @@ pub async fn run_doctor_with_options(
                         Ok(())
                     }
                     .await;
+                    let telemetry = backend.transport_telemetry().await;
+                    let telemetry_suffix = telemetry
+                        .as_ref()
+                        .map(format_storage_telemetry)
+                        .unwrap_or_default();
                     let _ = backend.close().await;
                     match probe_res {
                         Ok(()) => checks.push(DoctorCheck {
                             name: "storage".to_string(),
                             status: CheckStatus::Ok,
                             detail: format!(
-                                "Read/write verified (profile={:?}, max_worm={:?}): {}",
+                                "Read/write verified (profile={:?}, max_worm={:?}{telemetry_suffix}): {}",
                                 cfg.storage.vendor_profile,
                                 assessment.max_achievable_level,
                                 assessment.guidance
@@ -1332,6 +1362,46 @@ pub async fn run_doctor_with_options(
             status: CheckStatus::Fail,
             detail: format!(
                 "standby_state.json is corrupt or unreadable (live standby mirroring is halted): {err}"
+            ),
+        }),
+    }
+
+    // 8b. Verify pending_uploads crash-recovery journal integrity & surface queued uploads
+    let dd_pending = cfg.data_dir.clone();
+    let pending_res = tokio::task::spawn_blocking(move || {
+        crate::pipeline::list_pending_uploads_checked(&dd_pending, None, None)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("pending_uploads check panicked: {e}")));
+    match pending_res {
+        Ok(records) if records.is_empty() => checks.push(DoctorCheck {
+            name: "pending_uploads".to_string(),
+            status: CheckStatus::Ok,
+            detail: "No pending crash-recovery uploads queued".to_string(),
+        }),
+        Ok(records) => {
+            let mut db_names: Vec<String> = records
+                .iter()
+                .map(|r| r.database_name.clone())
+                .collect();
+            db_names.sort();
+            db_names.dedup();
+            checks.push(DoctorCheck {
+                name: "pending_uploads".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{} pending crash-recovery upload(s) awaiting replay (databases: {}) — next backup cycle will replay them before taking new LOGs",
+                    records.len(),
+                    db_names.join(", ")
+                ),
+            });
+        }
+        Err(err) => checks.push(DoctorCheck {
+            name: "pending_uploads".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "pending_uploads journal is corrupt or unreadable (fail-closed LOG protection active): {err}"
             ),
         }),
     }
@@ -2569,6 +2639,89 @@ mod tests {
                 && c.detail.contains("runtime guard enforces required")),
             "expected storage_transport Warn when runtime guard overrides invalid OfflineLan combo: {:?}",
             rep_off.checks
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_pending_uploads_reports_ok_warn_and_fail_on_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worm_dir).unwrap();
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir);
+        cfg.storage.smb_unc = None;
+
+        // 1. Clean state -> Ok
+        let rep_ok = run_doctor(&cfg, Locale::En).await;
+        assert!(
+            rep_ok
+                .checks
+                .iter()
+                .any(|c| c.name == "pending_uploads" && c.status == CheckStatus::Ok),
+            "expected pending_uploads Ok when empty: {:?}",
+            rep_ok.checks
+        );
+
+        // 2. Valid queued pending upload -> Warn with DB name
+        let pending_dir = data_dir.join("pending_uploads");
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        let rec = crate::pipeline::PendingUploadRecord {
+            backup_id: db2worm_core::BackupId::new(),
+            database_name: "OrdersDB".to_string(),
+            engine: DatabaseEngine::MsSql,
+            backup_kind: BackupKind::Log,
+            is_copy_only: false,
+            staging_dir: data_dir.join("staging").join("op1"),
+            local_native_path: data_dir.join("staging").join("op1").join("OrdersDB.trn"),
+            original_file_name: "OrdersDB.trn".to_string(),
+            original_size_bytes: 1024,
+            sidecar_files: Vec::new(),
+            mssql_lsn: None,
+            source_id: None,
+            pg_globals_status: None,
+            archive_format: crate::jobs::ArchiveFormat::SevenZip,
+            subfolder_per_database: true,
+            local_archive_path: None,
+            local_recovery_sidecar_path: None,
+            lzlab_profile: db2worm_core::LzLabProfile::Compact,
+            lzlab_codec: db2worm_core::LzLabCodec::Zstd,
+            lzlab_zstd_level: db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL,
+            recovery_parity_k: None,
+            manifest: None,
+            server_free_bytes: 10 * GIB,
+            created_at_utc: Utc::now(),
+        };
+        std::fs::write(
+            pending_dir.join("rec1.json"),
+            serde_json::to_string(&rec).unwrap(),
+        )
+        .unwrap();
+        let rep_warn = run_doctor(&cfg, Locale::En).await;
+        assert!(
+            rep_warn.checks.iter().any(|c| c.name == "pending_uploads"
+                && c.status == CheckStatus::Warn
+                && c.detail.contains("OrdersDB")),
+            "expected pending_uploads Warn listing OrdersDB: {:?}",
+            rep_warn.checks
+        );
+
+        // 3. Corrupt JSON journal -> Fail
+        std::fs::write(pending_dir.join("corrupt.json"), "{broken json").unwrap();
+        let rep_fail = run_doctor(&cfg, Locale::En).await;
+        assert!(
+            rep_fail
+                .checks
+                .iter()
+                .any(|c| c.name == "pending_uploads" && c.status == CheckStatus::Fail),
+            "expected pending_uploads Fail on corrupt JSON: {:?}",
+            rep_fail.checks
         );
     }
 }

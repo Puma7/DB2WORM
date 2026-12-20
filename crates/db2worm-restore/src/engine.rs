@@ -17,7 +17,8 @@ use db2worm_db_mssql::{
     BackupHeaderInfo, BestReachablePlan, RestorePlan, build_relocate_dest_path, quote_ident,
     quote_literal, resolve_best_reachable_chain, resolve_restore_chain,
 };
-use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
+use db2worm_storage::{StorageBackend, TransferProgressCallback, join_rel, normalize_rel_path};
+use futures_util::stream::{self, StreamExt};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -92,6 +93,8 @@ pub struct RestoreStageHooks<'a> {
     pub lzlab: Option<&'a LzLabArchiver>,
     /// Optional callback invoked when auto-repair succeeds or another non-fatal warning occurs.
     pub on_warning: Option<RestoreWarningCallback<'a>>,
+    /// Optional byte-level storage transfer progress callback for archive/sidecar downloads.
+    pub transfer_progress: Option<TransferProgressCallback>,
 }
 
 impl RestoreStageHooks<'_> {
@@ -295,6 +298,7 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
             .filter(|e| !e.is_dir && !e.name.ends_with(MANIFEST_FILE_SUFFIX))
             .map(|e| (e.name.as_str(), e.size_bytes))
             .collect();
+        let mut manifest_candidates: Vec<(String, String)> = Vec::new();
         for file in &tier_entries {
             if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
                 continue;
@@ -313,17 +317,36 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                 });
                 continue;
             }
-            match backend.read_bytes_capped(&rel, MAX_MANIFEST_BYTES).await {
+            manifest_candidates.push((rel, file.name.clone()));
+        }
+        // Fetch manifest files concurrently (bounded to 8 in-flight reads) to cut WAN reconstruction
+        // latency across large histories, then sort by path for deterministic processing & diagnostics.
+        let mut fetched: Vec<(
+            String,
+            String,
+            Result<Vec<u8>, db2worm_storage::StorageError>,
+        )> = stream::iter(manifest_candidates)
+            .map(|(rel, file_name)| async move {
+                let res = backend.read_bytes_capped(&rel, MAX_MANIFEST_BYTES).await;
+                (rel, file_name, res)
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        fetched.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (rel, file_name, read_res) in fetched {
+            match read_res {
                 Ok(raw) => match String::from_utf8(raw) {
                     Ok(text) => match BackupManifest::from_json(&text) {
                         Ok(parsed) => {
-                            if file.name != parsed.manifest_file_name() {
+                            if file_name != parsed.manifest_file_name() {
                                 diagnostics.push(ManifestDiagnostic {
                                     rel_path: rel,
                                     reason: format!(
                                         "manifest filename mismatch: expected '{}', found '{}'",
                                         parsed.manifest_file_name(),
-                                        file.name
+                                        file_name
                                     ),
                                     is_storage_error: false,
                                 });
@@ -680,7 +703,11 @@ pub async fn stage_and_decrypt_chain_with_hooks(
                 let _ = std::fs::remove_file(&local_archive);
                 return Err(RestoreError::Cancelled);
             }
-            res = backend.read_file_to_local(&rel, &local_archive) => res,
+            res = backend.read_file_to_local_with_progress(
+                &rel,
+                &local_archive,
+                hooks.transfer_progress.clone(),
+            ) => res,
         };
         dl_res?;
         if hooks.is_cancelled() {
@@ -813,7 +840,11 @@ async fn verify_or_repair_downloaded_archive(
             let _ = std::fs::remove_file(&local_sidecar);
             return Err(RestoreError::Cancelled);
         }
-        res = backend.read_file_to_local(&sidecar_rel, &local_sidecar) => res,
+        res = backend.read_file_to_local_with_progress(
+            &sidecar_rel,
+            &local_sidecar,
+            hooks.transfer_progress.clone(),
+        ) => res,
     };
     if let Err(err) = dl_sc {
         let _ = std::fs::remove_file(local_archive);
@@ -1345,7 +1376,11 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
             let _ = std::fs::remove_file(&local_archive);
             return Err(RestoreError::Cancelled);
         }
-        res = backend.read_file_to_local(&rel, &local_archive) => res,
+        res = backend.read_file_to_local_with_progress(
+            &rel,
+            &local_archive,
+            hooks.transfer_progress.clone(),
+        ) => res,
     };
     dl_res?;
     if hooks.is_cancelled() {
