@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use db2worm_archiver::{SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::CatalogStore;
-use db2worm_core::{BackupKind, GIB, Locale, available_space_bytes};
+use db2worm_core::{GIB, Locale, available_space_bytes};
 use serde::Serialize;
 
 use crate::benchmark::CompressionBenchmarkStore;
@@ -129,7 +129,7 @@ impl SupportRedactor {
     ) -> (String, bool) {
         let trimmed = raw.trim();
         let key = if case_insensitive {
-            trimmed.to_ascii_lowercase()
+            trimmed.to_lowercase()
         } else {
             trimmed.to_string()
         };
@@ -144,10 +144,10 @@ impl SupportRedactor {
 
     fn register_known(&mut self, needle: &str, alias: &str) {
         let trimmed = needle.trim();
-        if trimmed.len() < 3 {
+        if trimmed.chars().count() < 3 {
             return;
         }
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = trimmed.to_lowercase();
         if matches!(
             lower.as_str(),
             "localhost"
@@ -156,6 +156,7 @@ impl SupportRedactor {
                 | "::1"
                 | "utc"
                 | "mssql"
+                | "postgres"
                 | "postgresql"
                 | "db2worm"
                 | "full"
@@ -167,6 +168,14 @@ impl SupportRedactor {
                 | "combined"
                 | "primary-nas"
                 | "default-job"
+                | "default"
+                | "local"
+                | "primary"
+                | "standby"
+                | "sql"
+                | "server"
+                | "database"
+                | "restore"
         ) {
             return;
         }
@@ -174,9 +183,9 @@ impl SupportRedactor {
             return;
         }
         let all_alnum_like = lower
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        let require_word_boundary = all_alnum_like && lower.len() < 6;
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+        let require_word_boundary = all_alnum_like && lower.chars().count() < 6;
         self.known_seen.insert(lower.clone(), alias.to_string());
         self.known_entities
             .push((lower, alias.to_string(), require_word_boundary));
@@ -338,6 +347,7 @@ impl SupportRedactor {
             return String::new();
         }
         let (alias, _) = Self::alloc_alias(&mut self.conns, "CONN", trimmed, true);
+        self.register_known(trimmed, &alias);
         alias
     }
 
@@ -347,6 +357,7 @@ impl SupportRedactor {
             return String::new();
         }
         let (alias, _) = Self::alloc_alias(&mut self.jobs, "JOB", trimmed, true);
+        self.register_known(trimmed, &alias);
         alias
     }
 
@@ -356,7 +367,42 @@ impl SupportRedactor {
             return String::new();
         }
         let (alias, _) = Self::alloc_alias(&mut self.tasks, "TASK", trimmed, true);
+        self.register_known(trimmed, &alias);
         alias
+    }
+
+    /// Pseudonymizes structured `doctor` check names such as `db:<name>`, `conn:<id>`,
+    /// `job:<id>`, `job_staging:<id>`, `job_db:<id>[:<db>|*]`, and `restore_task:<id>` so
+    /// check names correlate 1:1 with the redacted config aliases without leaking raw names.
+    pub fn redact_doctor_check_name(&mut self, name: &str) -> String {
+        if let Some(db) = name.strip_prefix("db:") {
+            return format!("db:{}", self.alias_db(db));
+        }
+        if let Some(conn_id) = name.strip_prefix("conn:") {
+            return format!("conn:{}", self.alias_conn(conn_id));
+        }
+        if let Some(job_id) = name.strip_prefix("job:") {
+            return format!("job:{}", self.alias_job(job_id));
+        }
+        if let Some(job_id) = name.strip_prefix("job_staging:") {
+            return format!("job_staging:{}", self.alias_job(job_id));
+        }
+        if let Some(rest) = name.strip_prefix("job_db:") {
+            if let Some((job_id, db_part)) = rest.split_once(':') {
+                let job_alias = self.alias_job(job_id);
+                let db_alias = if db_part.trim() == "*" {
+                    "*".to_string()
+                } else {
+                    self.alias_db(db_part)
+                };
+                return format!("job_db:{job_alias}:{db_alias}");
+            }
+            return format!("job_db:{}", self.alias_job(rest));
+        }
+        if let Some(task_id) = name.strip_prefix("restore_task:") {
+            return format!("restore_task:{}", self.alias_task(task_id));
+        }
+        self.redact_text(name)
     }
 
     pub fn alias_dir(&mut self, raw: &str) -> String {
@@ -471,6 +517,10 @@ impl SupportRedactor {
             let _ = self.alias_share(&cfg.storage.subdir);
         }
         for conn in &cfg.connections {
+            let conn_alias = self.alias_conn(&conn.id);
+            if !conn.name.trim().is_empty() {
+                self.register_known(&conn.name, &conn_alias);
+            }
             let _ = self.alias_host(&conn.host);
             if let Some(ref inst) = conn.instance_name {
                 let _ = self.alias_host(inst);
@@ -499,6 +549,10 @@ impl SupportRedactor {
             }
         }
         for job in &cfg.jobs {
+            let job_alias = self.alias_job(&job.id);
+            if !job.name.trim().is_empty() {
+                self.register_known(&job.name, &job_alias);
+            }
             for db in &job.selected_databases {
                 let _ = self.alias_db(db);
             }
@@ -513,12 +567,24 @@ impl SupportRedactor {
             }
         }
         for task in &cfg.restore_tasks {
+            let task_alias = self.alias_task(&task.id);
+            if !task.name.trim().is_empty() {
+                self.register_known(&task.name, &task_alias);
+            }
             let _ = self.alias_db(&task.source_database);
             if let Some(ref tdb) = task.target_database_name {
                 let _ = self.alias_db(tdb);
             }
             if let Some(ref d) = task.relocate_data_dir {
                 let _ = self.alias_dir(&d.display().to_string());
+            }
+            if !task.source_worm_subdir.trim().is_empty()
+                && !task
+                    .source_worm_subdir
+                    .trim()
+                    .eq_ignore_ascii_case("DB2WORM")
+            {
+                let _ = self.alias_share(&task.source_worm_subdir);
             }
         }
         for url in &cfg.notify.webhook_urls {
@@ -577,8 +643,7 @@ impl SupportRedactor {
         while i < bytes.len() {
             let mut matched_scheme: Option<usize> = None;
             for sch in SCHEMES {
-                if bytes.len() - i >= sch.len()
-                    && input[i..i + sch.len()].eq_ignore_ascii_case(sch)
+                if ascii_prefix_matches(bytes, i, sch)
                     && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
                 {
                     matched_scheme = Some(sch.len());
@@ -673,9 +738,7 @@ impl SupportRedactor {
             let mut matched_auth = None;
             if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
                 for sch in AUTH_SCHEMES {
-                    if bytes.len() - i >= sch.len()
-                        && input[i..i + sch.len()].eq_ignore_ascii_case(sch)
-                    {
+                    if ascii_prefix_matches(bytes, i, sch) {
                         matched_auth = Some(sch.len());
                         break;
                     }
@@ -706,9 +769,7 @@ impl SupportRedactor {
             let mut matched_kv: Option<(usize, usize)> = None;
             if i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
                 for key in KV_KEYS {
-                    if bytes.len() - i > key.len()
-                        && input[i..i + key.len()].eq_ignore_ascii_case(key)
-                    {
+                    if bytes.len() - i > key.len() && ascii_prefix_matches(bytes, i, key) {
                         let mut p = i + key.len();
                         if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
                             p += 1;
@@ -728,9 +789,17 @@ impl SupportRedactor {
                                     let mut ve = vs;
                                     while ve < bytes.len() && bytes[ve] != q {
                                         if bytes[ve] == b'\\' && ve + 1 < bytes.len() {
-                                            ve += 2;
+                                            let next_len = input[ve + 1..]
+                                                .chars()
+                                                .next()
+                                                .map_or(1, char::len_utf8);
+                                            ve += 1 + next_len;
                                         } else {
-                                            ve += 1;
+                                            let step = input[ve..]
+                                                .chars()
+                                                .next()
+                                                .map_or(1, char::len_utf8);
+                                            ve += step;
                                         }
                                     }
                                     (vs, ve)
@@ -822,8 +891,7 @@ impl SupportRedactor {
         while i < bytes.len() {
             let mut matched: Option<usize> = None;
             for pfx in PREFIXES {
-                if bytes.len() - i > pfx.len() && input[i..i + pfx.len()].eq_ignore_ascii_case(pfx)
-                {
+                if bytes.len() - i > pfx.len() && ascii_prefix_matches(bytes, i, pfx) {
                     matched = Some(pfx.len());
                     break;
                 }
@@ -964,16 +1032,18 @@ impl SupportRedactor {
         let mut current = input.to_string();
         let mut replaced_count = 0usize;
         for (needle_lower, replacement, require_boundary) in &self.known_entities {
-            if !current.is_ascii() && !needle_lower.is_ascii() {
-                // Safe char-based fallback for non-ASCII identifiers.
-                let next = replace_case_insensitive_unicode(
-                    &current,
-                    needle_lower,
-                    replacement,
-                    *require_boundary,
-                    &mut replaced_count,
-                );
-                current = next;
+            if !needle_lower.is_ascii() {
+                if !current.is_ascii() {
+                    // Safe char-based fallback for non-ASCII identifiers.
+                    let next = replace_case_insensitive_unicode(
+                        &current,
+                        needle_lower,
+                        replacement,
+                        *require_boundary,
+                        &mut replaced_count,
+                    );
+                    current = next;
+                }
             } else {
                 let next = replace_case_insensitive_ascii(
                     &current,
@@ -988,6 +1058,13 @@ impl SupportRedactor {
         self.summary.known_entities_replaced += replaced_count;
         current
     }
+}
+
+/// Byte-slice ASCII prefix match that can never panic on multi-byte UTF-8 boundaries.
+fn ascii_prefix_matches(bytes: &[u8], i: usize, needle: &str) -> bool {
+    bytes
+        .get(i..i.saturating_add(needle.len()))
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
@@ -1788,6 +1865,16 @@ fn build_redacted_config(
     }
 }
 
+fn scheduled_action_slug(action: crate::ScheduledAction) -> &'static str {
+    match action {
+        crate::ScheduledAction::FullCopyOnly => "full_copy_only",
+        crate::ScheduledAction::FullRegular => "full_regular",
+        crate::ScheduledAction::Diff => "diff",
+        crate::ScheduledAction::Log => "log",
+        crate::ScheduledAction::RestoreTest => "restore_test",
+    }
+}
+
 fn redact_live_jobs(
     snap: Option<LiveJobsSnapshot>,
     redactor: &mut SupportRedactor,
@@ -1816,7 +1903,7 @@ fn redact_live_jobs(
             };
             RedactedLiveJob {
                 operation_id: j.operation_id.to_string(),
-                action: j.action.as_str().to_string(),
+                action: scheduled_action_slug(j.action).to_string(),
                 state: j.state,
                 started_at_utc: j.started_at_utc,
                 finished_at_utc: j.finished_at_utc,
@@ -1924,7 +2011,7 @@ pub async fn generate_support_bundle(
         operating_mode: format!("{:?}", cfg.mode).to_ascii_lowercase(),
         network_profile: format!("{:?}", cfg.network_profile),
         timezone: cfg.server.timezone.clone(),
-        locale: cfg.locale.as_str().to_string(),
+        locale: cfg.locale.code().to_string(),
         theme: cfg.theme.as_str().to_string(),
         data_dir_free_gib,
         staging_free_gib,
@@ -1948,6 +2035,7 @@ pub async fn generate_support_bundle(
         match tokio::time::timeout(opts.doctor_timeout, run_doctor(cfg, Locale::En)).await {
             Ok(mut rep) => {
                 for chk in &mut rep.checks {
+                    chk.name = redactor.redact_doctor_check_name(&chk.name);
                     chk.detail = redactor.redact_text(&chk.detail);
                 }
                 Some(rep)
@@ -2038,26 +2126,27 @@ pub async fn generate_support_bundle(
     };
 
     if let Some(ref store) = catalog_open {
-        if let Ok(rows) = store.list_backups(None, 2_000) {
-            for row in rows {
-                let m = row.manifest;
-                if m.created_at_utc < cutoff {
-                    continue;
-                }
-                backups_window.total_in_window += 1;
-                match m.backup_kind {
-                    BackupKind::Full => backups_window.full_count += 1,
-                    BackupKind::Diff => backups_window.diff_count += 1,
-                    BackupKind::Log => backups_window.log_count += 1,
-                }
-                backups_window.total_original_bytes = backups_window
-                    .total_original_bytes
-                    .saturating_add(m.original_size_bytes);
-                backups_window.total_archive_bytes = backups_window
-                    .total_archive_bytes
-                    .saturating_add(m.archive_size_bytes);
-                if backups_window.entries.len() < DEFAULT_MAX_BACKUPS_LISTED {
-                    backups_window.entries.push(SupportBackupEntry {
+        let cutoff_epoch = cutoff.timestamp();
+        if let Ok(agg) = store.summarize_backups_since(cutoff_epoch) {
+            backups_window.total_in_window = agg.total_count;
+            backups_window.full_count = agg.full_count;
+            backups_window.diff_count = agg.diff_count;
+            backups_window.log_count = agg.log_count;
+            backups_window.total_original_bytes = agg.total_original_bytes;
+            backups_window.total_archive_bytes = agg.total_archive_bytes;
+            if backups_window.total_original_bytes > 0 {
+                let pct = (backups_window.total_archive_bytes as f64
+                    / backups_window.total_original_bytes as f64)
+                    * 100.0;
+                backups_window.avg_compression_ratio_pct = Some((pct * 10.0).round() / 10.0);
+            }
+        }
+        if let Ok(rows) = store.list_backups_since(cutoff_epoch, DEFAULT_MAX_BACKUPS_LISTED) {
+            backups_window.entries = rows
+                .into_iter()
+                .map(|row| {
+                    let m = row.manifest;
+                    SupportBackupEntry {
                         created_at_utc: m.created_at_utc,
                         database_alias: redactor.alias_db(&m.database_name),
                         engine: format!("{:?}", m.engine),
@@ -2068,17 +2157,14 @@ pub async fn generate_support_bundle(
                         encrypted: m.encrypted,
                         compression_level: m.compression_level,
                         worm_level: format!("{:?}", row.verified_worm_level),
-                    });
-                } else {
-                    backups_window.truncated = true;
-                }
-            }
-            if backups_window.total_original_bytes > 0 {
-                let pct = (backups_window.total_archive_bytes as f64
-                    / backups_window.total_original_bytes as f64)
-                    * 100.0;
-                backups_window.avg_compression_ratio_pct = Some((pct * 10.0).round() / 10.0);
-            }
+                    }
+                })
+                .collect();
+            backups_window.total_in_window = backups_window
+                .total_in_window
+                .max(backups_window.entries.len());
+            backups_window.truncated =
+                backups_window.total_in_window > backups_window.entries.len();
         }
 
         if let Ok(rts) = store.list_restore_tests(DEFAULT_MAX_RESTORE_TESTS) {
@@ -2098,26 +2184,24 @@ pub async fn generate_support_bundle(
                 .collect();
         }
 
-        let fetch_limit = opts.max_audit_events.saturating_add(1);
-        if let Ok(evs) = store.list_audit_events(None, fetch_limit) {
-            for ev in evs {
-                if ev.timestamp_utc < cutoff {
-                    continue;
-                }
-                audit_events.total_in_window += 1;
-                if audit_events.entries.len() < opts.max_audit_events {
-                    audit_events.entries.push(RedactedAuditEvent {
-                        timestamp_utc: ev.timestamp_utc,
-                        operation_id: ev.operation_id.to_string(),
-                        action: ev.action,
-                        outcome: format!("{:?}", ev.outcome).to_ascii_lowercase(),
-                        error_code: ev.error_code,
-                        detail: redactor.redact_text(&ev.detail),
-                    });
-                } else {
-                    audit_events.truncated = true;
-                }
-            }
+        if let Ok(total_audits) = store.count_audit_events_since(cutoff) {
+            audit_events.total_in_window = total_audits;
+        }
+        if let Ok(evs) = store.list_audit_events_since(cutoff, opts.max_audit_events) {
+            audit_events.entries = evs
+                .into_iter()
+                .map(|ev| RedactedAuditEvent {
+                    timestamp_utc: ev.timestamp_utc,
+                    operation_id: ev.operation_id.to_string(),
+                    action: ev.action,
+                    outcome: format!("{:?}", ev.outcome).to_ascii_lowercase(),
+                    error_code: ev.error_code,
+                    detail: redactor.redact_text(&ev.detail),
+                })
+                .collect();
+            audit_events.total_in_window =
+                audit_events.total_in_window.max(audit_events.entries.len());
+            audit_events.truncated = audit_events.total_in_window > audit_events.entries.len();
         }
     }
 
@@ -2269,7 +2353,7 @@ pub fn write_support_bundle_file(output_path: &Path, json: &str) -> std::io::Res
 mod tests {
     use db2worm_catalog::RestoreTestRecord;
     use db2worm_core::{
-        AuditEvent, BackupId, BackupManifest, DatabaseEngine, MANIFEST_SCHEMA_VERSION,
+        AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, MANIFEST_SCHEMA_VERSION,
         NetworkProfile, OperationId, WormProtectionLevel,
     };
     use db2worm_notify::{SmtpConfig, SmtpTlsMode, TelegramConfig};
@@ -2377,6 +2461,64 @@ mod tests {
         assert!(second.contains("TS_IP_1"));
         assert_eq!(r.redact_bind_addr("127.0.0.1:8742"), "127.0.0.1:8742");
         assert_eq!(r.redact_bind_addr("100.88.12.34:8742"), "TS_IP_1:8742");
+
+        // UTF-8 multi-byte characters across every sweep must NEVER panic and must still redact!
+        let unicode_input = "Backup für ERP — Öl & Übertragung 100.88.12.34 https://secret.example.de/über password=\"ge\\üheim\" C:\\Users\\Müller\\tmp";
+        let unicode_clean = r.redact_text(unicode_input);
+        assert!(unicode_clean.contains("Backup für ERP — Öl & Übertragung"));
+        assert!(unicode_clean.contains("TS_IP_1"));
+        assert!(unicode_clean.contains("[REDACTED]"));
+        for leaked in ["100.88.12.34", "secret.example.de", "ge\\üheim", "Müller"] {
+            assert!(
+                !unicode_clean.contains(leaked),
+                "UTF-8 sweep leaked '{leaked}': {unicode_clean}"
+            );
+        }
+
+        // Doctor check name redaction covers every dynamic check prefix and keeps correlation!
+        assert_eq!(r.redact_doctor_check_name("db:eazybusiness"), "db:DB_1");
+        assert_eq!(
+            r.redact_doctor_check_name("conn:conn-acme-1"),
+            "conn:CONN_1"
+        );
+        assert_eq!(r.redact_doctor_check_name("job:job-erp-1"), "job:JOB_1");
+        assert_eq!(
+            r.redact_doctor_check_name("job_staging:job-erp-1"),
+            "job_staging:JOB_1"
+        );
+        assert_eq!(
+            r.redact_doctor_check_name("job_db:job-erp-1"),
+            "job_db:JOB_1"
+        );
+        assert_eq!(
+            r.redact_doctor_check_name("job_db:job-erp-1:eazybusiness"),
+            "job_db:JOB_1:DB_1"
+        );
+        assert_eq!(
+            r.redact_doctor_check_name("job_db:job-erp-1:*"),
+            "job_db:JOB_1:*"
+        );
+        assert_eq!(
+            r.redact_doctor_check_name("restore_task:rt-standby-1"),
+            "restore_task:TASK_1"
+        );
+        assert_eq!(r.redact_doctor_check_name("disk_guard"), "disk_guard");
+
+        // All ScheduledAction slugs map cleanly to snake_case
+        assert_eq!(
+            scheduled_action_slug(crate::ScheduledAction::FullCopyOnly),
+            "full_copy_only"
+        );
+        assert_eq!(
+            scheduled_action_slug(crate::ScheduledAction::FullRegular),
+            "full_regular"
+        );
+        assert_eq!(scheduled_action_slug(crate::ScheduledAction::Diff), "diff");
+        assert_eq!(scheduled_action_slug(crate::ScheduledAction::Log), "log");
+        assert_eq!(
+            scheduled_action_slug(crate::ScheduledAction::RestoreTest),
+            "restore_test"
+        );
 
         let summary = r.summary();
         assert!(summary.tailscale_ips_redacted >= 1);
@@ -2605,7 +2747,103 @@ mod tests {
             to: vec!["dba@internal-corp.local".to_string()],
             tls_mode: SmtpTlsMode::StartTls,
         });
+        // Configure legacy DB, connection, job, and restore task so live doctor emits dynamic check names!
+        cfg.databases.push(DatabaseTargetConfig {
+            name: "LegacySecretBillingDb".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "198.51.100.9".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            username: Some("billing_ro".to_string()),
+            password_env: Some("DB2WORM_MISSING_BILLING_PW".to_string()),
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        });
+        cfg.connections.push(DbmsConnectionConfig {
+            id: "conn-secret-99".to_string(),
+            name: "AcmeProdSqlServer".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "198.51.100.10".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("acme_svc".to_string()),
+            password_env: Some("DB2WORM_MISSING_ACME_PW".to_string()),
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.jobs.push(BackupJobConfig {
+            id: "job-secret-99".to_string(),
+            name: "AcmeNightlyJob".to_string(),
+            connection_id: "conn-secret-99".to_string(),
+            selected_databases: vec!["JobSelectedSecretDb".to_string()],
+            ..Default::default()
+        });
+        cfg.restore_tasks.push(RestoreMirrorTaskConfig {
+            id: "rt-secret-99".to_string(),
+            name: "AcmeHotspareTask".to_string(),
+            enabled: true,
+            source_database: "JobSelectedSecretDb".to_string(),
+            target_connection_id: "conn-secret-99".to_string(),
+            ..Default::default()
+        });
         cfg.save(&cfg_path).unwrap();
+
+        // Populate 520 active backups (> DEFAULT_MAX_BACKUPS_LISTED=500) inside the window to verify
+        // exact SQL totals are NEVER truncated by the 500-row entries listing cap!
+        let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let now_ts = Utc::now();
+        let mut many_manifests = Vec::with_capacity(520);
+        for idx in 0..520u64 {
+            let id = BackupId::new();
+            let ts = now_ts - chrono::Duration::minutes(i64::try_from(idx + 1).unwrap_or(1));
+            let kind = if idx == 0 {
+                BackupKind::Full
+            } else if idx <= 4 {
+                BackupKind::Diff
+            } else {
+                BackupKind::Log
+            };
+            many_manifests.push(BackupManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                backup_id: id,
+                engine: DatabaseEngine::MsSql,
+                database_name: "GmbH_ÜbungDB".to_string(),
+                backup_kind: kind,
+                is_copy_only: false,
+                created_at_utc: ts,
+                created_at_epoch: ts.timestamp(),
+                archive_file_name: format!("GmbH_ÜbungDB_{}_{id}.7z", kind.as_str()),
+                archive_size_bytes: 200,
+                archive_sha256: "b".repeat(64),
+                original_file_name: "GmbH_ÜbungDB.trn".to_string(),
+                original_size_bytes: 1_000,
+                encrypted: true,
+                header_encrypted: true,
+                compression_level: 1,
+                server_free_bytes: 100 * GIB,
+                worm_level_at_upload: WormProtectionLevel::Configured,
+                mssql_lsn: None,
+                pg_globals_status: None,
+                tool_version: "1.0.0-rc.17".to_string(),
+                source_id: None,
+            });
+        }
+        let batch_items: Vec<(&str, &str, &BackupManifest)> = many_manifests
+            .iter()
+            .map(|m| ("primary-nas", m.archive_file_name.as_str(), m))
+            .collect();
+        cat.record_backups_batch(&batch_items).unwrap();
+        drop(cat);
 
         // Populate standby_state.json + compression_benchmarks.json
         let mut sb = StandbyStateStore::default();
@@ -2713,6 +2951,33 @@ mod tests {
         let mut bundle = generate_support_bundle(&cfg, &cfg_path, Some(live_snap), &opts).await;
         assert_eq!(bundle.window_days, MAX_SUPPORT_WINDOW_DAYS);
         assert!(bundle.doctor.is_some());
+        let doc = bundle.doctor.as_ref().unwrap();
+        assert!(
+            doc.checks.iter().any(|c| c.name.starts_with("db:DB_")),
+            "doctor check names must pseudonymize legacy DB names: {:?}",
+            doc.checks.iter().map(|c| &c.name).collect::<Vec<_>>()
+        );
+        assert!(doc.checks.iter().any(|c| c.name.starts_with("conn:CONN_")));
+        assert!(doc.checks.iter().any(|c| c.name.starts_with("job:JOB_")));
+        assert!(
+            doc.checks
+                .iter()
+                .any(|c| c.name.starts_with("restore_task:TASK_"))
+        );
+
+        assert_eq!(bundle.backups_window.total_in_window, 520);
+        assert_eq!(bundle.backups_window.full_count, 1);
+        assert_eq!(bundle.backups_window.diff_count, 4);
+        assert_eq!(bundle.backups_window.log_count, 515);
+        assert_eq!(bundle.backups_window.total_original_bytes, 520_000);
+        assert_eq!(bundle.backups_window.total_archive_bytes, 104_000);
+        assert_eq!(bundle.backups_window.avg_compression_ratio_pct, Some(20.0));
+        assert_eq!(
+            bundle.backups_window.entries.len(),
+            DEFAULT_MAX_BACKUPS_LISTED
+        );
+        assert!(bundle.backups_window.truncated);
+
         assert_eq!(bundle.config.storage.backend_kind, "s3");
         assert!(bundle.config.notify.telegram_configured);
         assert!(bundle.config.notify.smtp_configured);
@@ -2738,10 +3003,20 @@ mod tests {
             "dba@internal-corp.local",
             "GmbH_ÜbungDB",
             "-10011223344",
+            "LegacySecretBillingDb",
+            "JobSelectedSecretDb",
+            "conn-secret-99",
+            "AcmeProdSqlServer",
+            "job-secret-99",
+            "AcmeNightlyJob",
+            "rt-secret-99",
+            "AcmeHotspareTask",
+            "198.51.100.9",
+            "198.51.100.10",
         ] {
             assert!(
                 !json.contains(forbidden),
-                "bundle leaked sensitive S3/standby/Unicode value '{forbidden}'"
+                "bundle leaked sensitive S3/standby/doctor/Unicode value '{forbidden}'"
             );
         }
     }

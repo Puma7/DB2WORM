@@ -141,6 +141,17 @@ pub struct CatalogBackupRow {
     pub verified_worm_level: WormProtectionLevel,
 }
 
+/// Exact SQL aggregate of active backups inside a diagnostic time window without row-limit caps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupWindowAggregate {
+    pub total_count: usize,
+    pub full_count: usize,
+    pub diff_count: usize,
+    pub log_count: usize,
+    pub total_original_bytes: u64,
+    pub total_archive_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseSummary {
     pub database_name: String,
@@ -785,6 +796,76 @@ impl CatalogStore {
         Ok(out)
     }
 
+    /// Computes exact active backup counts and byte totals for `created_at_epoch >= since_epoch`
+    /// across all matching rows without any row-limit truncation.
+    pub fn summarize_backups_since(
+        &self,
+        since_epoch: i64,
+    ) -> Result<BackupWindowAggregate, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT backup_kind,
+                    COUNT(*),
+                    TOTAL(CASE WHEN json_valid(manifest_json)
+                          THEN COALESCE(CAST(json_extract(manifest_json, '$.original_size_bytes') AS REAL), 0.0)
+                          ELSE 0.0 END),
+                    TOTAL(archive_size_bytes)
+             FROM backups
+             WHERE lifecycle_state = 'active'
+               AND created_at_epoch >= ?1
+             GROUP BY backup_kind",
+        )?;
+        let mut agg = BackupWindowAggregate::default();
+        let rows = stmt.query_map(params![since_epoch], |row| {
+            let kind: String = row.get(0)?;
+            let cnt: i64 = row.get(1)?;
+            let orig_f: f64 = row.get(2)?;
+            let arch_f: f64 = row.get(3)?;
+            Ok((kind, cnt, orig_f, arch_f))
+        })?;
+        for item in rows {
+            let (kind, cnt, orig_f, arch_f) = item?;
+            let count = usize::try_from(cnt.max(0)).unwrap_or(0);
+            agg.total_count = agg.total_count.saturating_add(count);
+            if kind.eq_ignore_ascii_case("FULL") {
+                agg.full_count = agg.full_count.saturating_add(count);
+            } else if kind.eq_ignore_ascii_case("DIFF") {
+                agg.diff_count = agg.diff_count.saturating_add(count);
+            } else if kind.eq_ignore_ascii_case("LOG") {
+                agg.log_count = agg.log_count.saturating_add(count);
+            }
+            agg.total_original_bytes = agg
+                .total_original_bytes
+                .saturating_add(total_bytes_f64_to_u64(orig_f));
+            agg.total_archive_bytes = agg
+                .total_archive_bytes
+                .saturating_add(total_bytes_f64_to_u64(arch_f));
+        }
+        Ok(agg)
+    }
+
+    /// Lists up to `limit` newest active backups with `created_at_epoch >= since_epoch`.
+    pub fn list_backups_since(
+        &self,
+        since_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<CatalogBackupRow>, CatalogError> {
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT target_id, rel_path, verified_worm_level, manifest_json
+             FROM backups
+             WHERE lifecycle_state = 'active'
+               AND created_at_epoch >= ?1
+             ORDER BY created_at_epoch DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_epoch, lim], parse_backup_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
     /// Returns up to `per_kind_limit` newest active backups per
     /// `(target_id, database_name, engine, source_id, backup_kind)` using a SQLite window query
     /// scoped by `scope_target_id` and `scope_subdir` **before** applying `ROW_NUMBER()` so busy
@@ -1372,6 +1453,45 @@ impl CatalogStore {
 
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![like_pattern, outcome_json, lim], parse_audit_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Counts all audit events with `timestamp_utc >= since_utc` without any row-limit truncation.
+    pub fn count_audit_events_since(
+        &self,
+        since_utc: DateTime<Utc>,
+    ) -> Result<usize, CatalogError> {
+        let since_rfc = since_utc.to_rfc3339();
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM audit_events
+             WHERE unixepoch(timestamp_utc, 'subsec') >= unixepoch(?1, 'subsec')",
+            params![since_rfc],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(cnt.max(0)).unwrap_or(0))
+    }
+
+    /// Lists up to `limit` newest audit events with `timestamp_utc >= since_utc`.
+    pub fn list_audit_events_since(
+        &self,
+        since_utc: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>, CatalogError> {
+        let since_rfc = since_utc.to_rfc3339();
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT timestamp_utc, operation_id, action, outcome, error_code, detail
+             FROM audit_events
+             WHERE unixepoch(timestamp_utc, 'subsec') >= unixepoch(?1, 'subsec')
+             ORDER BY unixepoch(timestamp_utc, 'subsec') DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_rfc, lim], parse_audit_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);

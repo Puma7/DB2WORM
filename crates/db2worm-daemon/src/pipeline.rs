@@ -915,6 +915,134 @@ pub async fn replay_pending_uploads_for_source(
     .await
 }
 
+/// Safely reconstructs a freed native backup + sidecars from a SHA-256-verified cached plaintext
+/// archive when `encrypt_archives` was switched from `false` to `true` before a pending upload
+/// could finish. Never removes the cached plaintext archive until the native files and updated
+/// pending journal are durably written to staging.
+async fn reconstruct_native_from_plaintext_archive(
+    cfg: &DaemonConfig,
+    rec: &mut PendingUploadRecord,
+    arch_path: &Path,
+    expected_archive_sha256: &str,
+    archiver: Option<&SevenZipArchiver>,
+    disk_guard: Option<&DiskGuardConfig>,
+    op_id: OperationId,
+) -> Result<(), PipelineError> {
+    let arch = archiver.ok_or_else(|| {
+        PipelineError::Producer(
+            "7-Zip archiver is required to reconstruct native backup from cached plaintext archive for encrypted replay"
+                .to_string(),
+        )
+    })?;
+
+    let hash_path = arch_path.to_path_buf();
+    let (actual_sha, _) = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
+        .await
+        .map_err(|e| PipelineError::Producer(format!("Hash task join failed: {e}")))??;
+    if !actual_sha.eq_ignore_ascii_case(expected_archive_sha256) {
+        return Err(PipelineError::Producer(format!(
+            "Cached plaintext pending archive '{}' failed SHA-256 verification before encryption upgrade (expected {expected_archive_sha256}, actual {actual_sha})",
+            arch_path.display()
+        )));
+    }
+
+    if let Some(dg) = disk_guard {
+        let required = dg.min_free_bytes.saturating_add(rec.original_size_bytes);
+        if let Err(err) = check_available_space(&rec.staging_dir, required) {
+            return match err {
+                db2worm_core::CoreError::InsufficientDiskSpace {
+                    mount,
+                    available_bytes,
+                    required_bytes,
+                } => Err(PipelineError::InsufficientStagingDisk {
+                    mount,
+                    available: available_bytes,
+                    required: required_bytes,
+                }),
+                other => Err(PipelineError::Core(other)),
+            };
+        }
+    }
+
+    let recover_dir = rec.staging_dir.join(format!(".reencrypt_{op_id}"));
+    struct RecoverDirGuard(PathBuf);
+    impl Drop for RecoverDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::create_dir_all(&recover_dir)?;
+    let _recover_guard = RecoverDirGuard(recover_dir.clone());
+
+    arch.extract_archive(arch_path, &recover_dir, None).await?;
+
+    let expected_native_name = rec
+        .local_native_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rec.original_file_name.as_str());
+    let extracted_native = recover_dir.join(expected_native_name);
+    let native_meta = std::fs::metadata(&extracted_native).map_err(|_| {
+        PipelineError::Producer(format!(
+            "Reconstructed plaintext archive '{}' did not contain expected native file '{expected_native_name}'",
+            arch_path.display()
+        ))
+    })?;
+    if native_meta.len() != rec.original_size_bytes {
+        return Err(PipelineError::Producer(format!(
+            "Reconstructed native file '{expected_native_name}' size {} B differs from expected {} B",
+            native_meta.len(),
+            rec.original_size_bytes
+        )));
+    }
+
+    let mut sidecar_moves: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(rec.sidecar_files.len());
+    for sc in &rec.sidecar_files {
+        let Some(sc_name) = sc
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(PipelineError::Producer(format!(
+                "Invalid sidecar path '{}' in pending upload record",
+                sc.display()
+            )));
+        };
+        let extracted_sc = recover_dir.join(sc_name);
+        if !extracted_sc.is_file() {
+            return Err(PipelineError::Producer(format!(
+                "Reconstructed plaintext archive '{}' is missing expected sidecar '{sc_name}'",
+                arch_path.display()
+            )));
+        }
+        sidecar_moves.push((extracted_sc, sc.clone()));
+    }
+
+    if let Some(parent) = rec
+        .local_native_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    db2worm_core::atomic_replace_file(&extracted_native, &rec.local_native_path)?;
+    for (src, dst) in sidecar_moves {
+        if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        db2worm_core::atomic_replace_file(&src, &dst)?;
+    }
+
+    rec.local_archive_path = None;
+    rec.manifest = None;
+    save_pending_record(&cfg.data_dir, rec)?;
+    if arch_path != rec.local_native_path.as_path() {
+        let _ = std::fs::remove_file(arch_path);
+    }
+    Ok(())
+}
+
 /// Same as [`replay_pending_uploads_for_source`], optionally enforcing Layer 2 pre-compression
 /// DiskGuard and the 5-second emergency disk-floor watchdog when compressing pending `.trn`/`.bak`
 /// segments (such as a committed regular MS SQL `FULL` whose initial compression aborted on low disk).
@@ -946,27 +1074,46 @@ pub async fn replay_pending_uploads_with_disk_guard(
         if cfg.encrypt_archives && rec.archive_format == ArchiveFormat::None {
             return Err(PipelineError::UnencryptedArchiveRejected);
         }
-        // 1) Ensure encrypted/compressed archive (or raw native file) + manifest exist locally (never reuse plaintext cache when encryption is on, #98).
-        let cached_valid = match (&rec.local_archive_path, &rec.manifest) {
-            (Some(arch), Some(m)) if arch.is_file() => {
-                if cfg.encrypt_archives && !m.encrypted {
-                    if !rec.local_native_path.is_file() {
+        // 1) Ensure encrypted/compressed archive (or raw native file) + manifest exist locally
+        //    (never reuse a plaintext cache when encryption is enabled, #98).
+        let cached_pair = match (&rec.local_archive_path, &rec.manifest) {
+            (Some(arch), Some(m)) if arch.is_file() => Some((arch.clone(), m.clone())),
+            _ => None,
+        };
+        let cached_valid = match cached_pair {
+            Some((arch, m)) if cfg.encrypt_archives && !m.encrypted => {
+                if !rec.local_native_path.is_file() {
+                    if arch == rec.local_native_path {
                         return Err(PipelineError::UnencryptedArchiveRejected);
                     }
                     warn!(
                         operation_id = %op_id,
                         backup_id = %rec.backup_id,
+                        "Cached pending archive is unencrypted while encrypt_archives = true and native file was already freed; reconstructing native input for encrypted recompression"
+                    );
+                    reconstruct_native_from_plaintext_archive(
+                        cfg,
+                        &mut rec,
+                        &arch,
+                        &m.archive_sha256,
+                        archiver,
+                        disk_guard,
+                        op_id,
+                    )
+                    .await?;
+                } else {
+                    warn!(
+                        operation_id = %op_id,
+                        backup_id = %rec.backup_id,
                         "Cached pending archive is unencrypted while encrypt_archives = true; re-compressing encrypted (#98)"
                     );
-                    if arch != &rec.local_native_path {
-                        let _ = std::fs::remove_file(arch);
+                    if arch != rec.local_native_path {
+                        let _ = std::fs::remove_file(&arch);
                     }
-                    None
-                } else {
-                    Some((arch.clone(), m.clone()))
                 }
+                None
             }
-            _ => None,
+            other => other,
         };
         let (local_archive_path, manifest) = match cached_valid {
             Some(pair) => pair,
@@ -4413,6 +4560,7 @@ mod tests {
                 copy_only: true,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4429,6 +4577,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4445,6 +4594,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4461,6 +4611,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4477,6 +4628,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4503,6 +4655,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4519,6 +4672,7 @@ mod tests {
                 copy_only: true,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4575,6 +4729,7 @@ mod tests {
                 copy_only: true,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4613,6 +4768,7 @@ mod tests {
                 copy_only: true,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -5089,5 +5245,91 @@ mod tests {
         std::fs::write(pg_orphan.join("PgEarly_FULL_1.7z"), b"orphaned-pg-7z").unwrap();
         assert_eq!(cleanup_stale_staging_dirs(&data_dir, &[]), 1);
         assert!(!pg_orphan.exists());
+
+        // 4) Encryption upgrade after early native cleanup: unencrypted regular MS SQL FULL fails
+        //    upload (`.bak` + sidecar already freed, plaintext `.7z` cached), then operator enables
+        //    `encrypt_archives = true` -> replay reconstructs `.bak` + sidecar from plaintext `.7z`,
+        //    recompresses AES-256 encrypted, frees `.bak` again, and uploads encrypted to WORM!
+        let mut plain_cfg = cfg.clone();
+        plain_cfg.encrypt_archives = false;
+        native_deleted_before_upload.store(false, Ordering::Release);
+        fail_write.store(true, Ordering::Release);
+        let err_plain = execute_backup_pipeline_with_options(
+            &plain_cfg,
+            &producer,
+            Some(&archiver),
+            &check_backend,
+            &catalog,
+            "UpgradeEncryptDB",
+            BackupKind::Full,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Configured,
+            &guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_plain, PipelineError::Storage(_)));
+        assert!(native_deleted_before_upload.load(Ordering::Acquire));
+
+        let pending_plain = list_pending_uploads(&data_dir, Some("UpgradeEncryptDB"));
+        assert_eq!(pending_plain.len(), 1);
+        assert!(!pending_plain[0].local_native_path.exists());
+        assert!(
+            pending_plain[0]
+                .manifest
+                .as_ref()
+                .is_some_and(|m| !m.encrypted)
+        );
+
+        // Now operator turns on encryption and NAS recovers -> replay MUST upgrade & succeed!
+        fail_write.store(false, Ordering::Release);
+        let upgraded = replay_pending_uploads_with_disk_guard(
+            &cfg,
+            Some(&archiver),
+            &inner_backend,
+            &catalog,
+            Some("UpgradeEncryptDB"),
+            None,
+            Some(&pw),
+            WormProtectionLevel::Configured,
+            Some(&guard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upgraded, 1);
+        assert!(list_pending_uploads(&data_dir, Some("UpgradeEncryptDB")).is_empty());
+        assert!(!pending_plain[0].staging_dir.exists());
+
+        let upgraded_rows = catalog
+            .lock()
+            .unwrap()
+            .list_backups(Some("UpgradeEncryptDB"), 10)
+            .unwrap();
+        assert_eq!(upgraded_rows.len(), 1);
+        assert!(upgraded_rows[0].manifest.encrypted);
+        assert!(upgraded_rows[0].manifest.header_encrypted);
+
+        // Verify the uploaded encrypted archive on WORM decrypts back to the exact original `.bak` + sidecar!
+        let verify_dir = dir.path().join("verify_upgraded");
+        let uploaded_arch = worm_dir.join(&upgraded_rows[0].rel_path);
+        assert!(uploaded_arch.is_file());
+        archiver
+            .extract_archive(&uploaded_arch, &verify_dir, Some(&pw))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(verify_dir.join("UpgradeEncryptDB_FULL.bak")).unwrap(),
+            b"RAW-120GB-SIMULATED-BACKUP-DATA"
+        );
+        assert_eq!(
+            std::fs::read(verify_dir.join("UpgradeEncryptDB_extra.txt")).unwrap(),
+            b"SIDECAR-METADATA"
+        );
     }
 }
