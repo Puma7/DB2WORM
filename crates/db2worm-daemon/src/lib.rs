@@ -84,16 +84,19 @@ pub use jobs::{
     validate_multi_server_config, validate_multi_server_config_with_lzlab,
 };
 pub use pipeline::{
-    BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
-    PipelineExecutionOptions, ProducedBackup, STAGING_MARKER_FILE, StorageTestUploadReport,
-    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB, UPLOAD_AB_BENCHMARK_MIN_MIB,
-    UploadAbBenchmarkReport, UploadBenchmarkRunResult, check_network_gate,
-    cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs, cleanup_stale_staging_dirs,
+    BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY,
+    PendingUploadRecord, PipelineError, PipelineExecutionOptions, ProducedBackup,
+    STAGING_MARKER_FILE, StorageTestUploadReport, UPLOAD_AB_BENCHMARK_DEFAULT_MIB,
+    UPLOAD_AB_BENCHMARK_MAX_MIB, UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_BENCHMARKS_FILE,
+    UploadAbBenchmarkReport, UploadBenchmarkDiagnosis, UploadBenchmarkRunResult,
+    UploadBenchmarkStore, check_network_gate, cleanup_expired_worm_probes,
+    cleanup_stale_restore_test_dirs, cleanup_stale_staging_dirs, diagnose_upload_bottleneck,
     effective_smb_require_encryption, estimate_restore_test_local_work_bytes,
     execute_automated_restore_test, execute_automated_restore_test_with_timelines,
     execute_backup_pipeline, execute_backup_pipeline_with_options, format_transfer_throughput,
-    list_pending_uploads, open_configured_storage, replay_pending_uploads,
-    run_storage_ab_upload_benchmark, upload_worm_test_file, upload_worm_test_file_to_backend,
+    list_pending_uploads, open_configured_storage, parse_smb_transport_encryption_strict,
+    render_upload_benchmark_text, replay_pending_uploads, run_storage_ab_upload_benchmark,
+    upload_worm_test_file, upload_worm_test_file_to_backend,
 };
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,
@@ -136,7 +139,9 @@ pub use standby::{
     validate_mssql_restore_volume_space, validate_script_path_in_root,
 };
 pub use status::{
-    DaemonStatusReport, StatusDbRow, StatusNextRun, collect_daemon_status, render_status_text,
+    DaemonStatusReport, StatusCompressionBenchmarkSummary, StatusDbRow, StatusNextRun,
+    StatusSmbStreaming, StatusUploadBenchmarkSummary, collect_daemon_status, compute_next_runs,
+    render_status_text,
 };
 pub use support::{
     DEFAULT_SUPPORT_WINDOW_DAYS, MAX_SUPPORT_BUNDLE_JSON_BYTES, MAX_SUPPORT_WINDOW_DAYS,

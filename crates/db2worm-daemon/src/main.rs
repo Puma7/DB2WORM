@@ -7,15 +7,16 @@ use db2worm_daemon::{
     CheckStatus, CompressionBenchmarkRequest, CompressionPriority, DEFAULT_PROJECTED_DB_GB,
     DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, JobExecutionOptions,
     MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, ScheduledAction, SecretSource,
-    ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter, anchor_relative_data_dir,
-    build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
-    default_benchmark_profiles, execute_named_backup_job_with_override,
-    execute_scheduled_action_with_job_options, execute_standby_mirror_task,
-    generate_secure_admin_token, generate_support_bundle, render_benchmark_text,
-    render_status_text, render_systemd_unit, render_windows_service_commands, resolve_admin_token,
-    run_compression_benchmark, run_daemon_server, run_doctor, save_admin_token_in_vault,
-    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
-    write_support_bundle_file,
+    ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
+    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, anchor_relative_data_dir, build_daemon_runtime,
+    clear_admin_token_in_vault, collect_daemon_status, default_benchmark_profiles,
+    execute_named_backup_job_with_override, execute_scheduled_action_with_job_options,
+    execute_standby_mirror_task, generate_secure_admin_token, generate_support_bundle,
+    parse_smb_transport_encryption_strict, render_benchmark_text, render_status_text,
+    render_systemd_unit, render_upload_benchmark_text, render_windows_service_commands,
+    resolve_admin_token, resolve_secret, run_compression_benchmark, run_daemon_server, run_doctor,
+    run_storage_ab_upload_benchmark, save_admin_token_in_vault, service::start_windows_service,
+    upload_worm_test_file, validate_action_for_mode, write_support_bundle_file,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -121,6 +122,27 @@ enum Commands {
         /// Optional backup job ID to associate with this benchmark record.
         #[arg(long)]
         job: Option<String>,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Runs a live A/B storage upload benchmark (64 KiB × 1 vs Adaptive Large-MTU × N streams) with immediate `.part` cleanup and saves history.
+    BenchmarkUpload {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Synthetic incompressible payload size in MiB (1..=64).
+        #[arg(long, default_value_t = UPLOAD_AB_BENCHMARK_DEFAULT_MIB)]
+        mib: u32,
+        /// Override Profile B SMB3 parallel stream count (1..=4).
+        #[arg(long)]
+        streams: Option<u8>,
+        /// Override Profile B SMB3 adaptive Large-MTU (`true` or `false`).
+        #[arg(long)]
+        large_mtu: Option<bool>,
+        /// Override Profile B SMB3 transport encryption (`required` or `auto_in_tailscale`, strictly policy-checked).
+        #[arg(long)]
+        smb_transport_encryption: Option<String>,
         #[arg(long, default_value = "en")]
         lang: String,
         #[arg(long, default_value_t = false)]
@@ -735,6 +757,39 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             } else {
                 let locale = Locale::parse_or_default(&lang);
                 print!("{}", render_benchmark_text(&record, locale));
+            }
+            Ok(())
+        }
+        Commands::BenchmarkUpload {
+            config: cfg_path,
+            mib,
+            streams,
+            large_mtu,
+            smb_transport_encryption,
+            lang,
+            json,
+        } => {
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
+            if let Some(s) = streams {
+                cfg.storage.smb_parallel_streams =
+                    s.clamp(1, db2worm_storage::SMB_MAX_PARALLEL_STREAMS);
+            }
+            if let Some(lm) = large_mtu {
+                cfg.storage.smb_adaptive_large_mtu = lm;
+            }
+            if let Some(raw_enc) = smb_transport_encryption {
+                cfg.storage.smb_transport_encryption =
+                    parse_smb_transport_encryption_strict(&raw_enc)?;
+            }
+            cfg.validate_smb_transport_policy()?;
+            let smb_pw = resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+            let report = run_storage_ab_upload_benchmark(&cfg, smb_pw.as_ref(), mib).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let locale = Locale::parse_or_default(&lang);
+                print!("{}", render_upload_benchmark_text(&report, locale));
             }
             Ok(())
         }

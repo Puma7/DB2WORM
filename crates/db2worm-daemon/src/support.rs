@@ -13,7 +13,7 @@ use crate::benchmark::CompressionBenchmarkStore;
 use crate::config::DaemonConfig;
 use crate::doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 use crate::jobs::DatabaseSelectionMode;
-use crate::pipeline::list_pending_uploads;
+use crate::pipeline::{UploadBenchmarkStore, list_pending_uploads};
 use crate::secrets::{ADMIN_TOKEN_VAULT_KEY, secret_source};
 use crate::service::read_service_log_tail;
 use crate::standby::{StandbyStateStore, collect_host_health_snapshot};
@@ -1628,6 +1628,26 @@ pub struct RedactedBenchmarkEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RedactedUploadBenchmarkEntry {
+    pub operation_id: String,
+    pub recorded_at_utc: DateTime<Utc>,
+    pub backend_kind: String,
+    pub payload_mib: u32,
+    pub smb_dialect: Option<String>,
+    pub smb_cipher: Option<String>,
+    pub smb_encryption_enforced: Option<bool>,
+    pub tailscale_link_mode: Option<String>,
+    pub profile_a_mb_per_sec: f64,
+    pub profile_b_mb_per_sec: f64,
+    pub profile_b_chunk_bytes: usize,
+    pub profile_b_active_streams: u8,
+    pub profile_b_resumes_used: u32,
+    pub speedup_factor: f64,
+    pub diagnosis_code: Option<String>,
+    pub preflight_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RedactedAuditEvent {
     pub timestamp_utc: DateTime<Utc>,
     pub operation_id: String,
@@ -1672,6 +1692,8 @@ pub struct SupportBundle {
     pub standby_state_error: Option<String>,
     pub pending_uploads: Vec<RedactedPendingUpload>,
     pub compression_benchmarks: Vec<RedactedBenchmarkEntry>,
+    #[serde(default)]
+    pub upload_benchmarks: Vec<RedactedUploadBenchmarkEntry>,
     pub audit_events: SupportAuditSection,
     pub service_logs: SupportLogsSection,
 }
@@ -2450,6 +2472,42 @@ pub async fn generate_support_bundle(
             })
             .collect();
 
+    let upload_benchmarks: Vec<RedactedUploadBenchmarkEntry> =
+        UploadBenchmarkStore::load(&cfg.data_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .take(DEFAULT_MAX_BENCHMARKS)
+            .map(|b| RedactedUploadBenchmarkEntry {
+                operation_id: b.operation_id.to_string(),
+                recorded_at_utc: b.created_at_utc,
+                backend_kind: b.backend_kind,
+                payload_mib: b.payload_mib,
+                smb_dialect: b.negotiated.as_ref().map(|n| n.dialect.clone()),
+                smb_cipher: b
+                    .negotiated
+                    .as_ref()
+                    .and_then(|n| n.encryption_cipher.clone()),
+                smb_encryption_enforced: b.smb_encryption_enforced,
+                tailscale_link_mode: b
+                    .tailscale_link_mode
+                    .as_deref()
+                    .map(|m| redactor.redact_text(m)),
+                profile_a_mb_per_sec: b.profile_a.mb_per_sec,
+                profile_b_mb_per_sec: b.profile_b.mb_per_sec,
+                profile_b_chunk_bytes: b.profile_b.effective_chunk_bytes,
+                profile_b_active_streams: b.profile_b.active_streams,
+                profile_b_resumes_used: b.profile_b.resumes_used,
+                speedup_factor: b.speedup_factor,
+                diagnosis_code: b.diagnosis.map(|d| d.code),
+                preflight_warnings: b
+                    .preflight_warnings
+                    .iter()
+                    .map(|w| redactor.redact_text(w))
+                    .collect(),
+            })
+            .collect();
+
     // 8. Persistent service logs + live in-memory ring buffer tail (every line redacted)
     let (log_sources, raw_log_lines, logs_truncated) =
         read_service_log_tail(config_path, opts.max_log_bytes, opts.max_log_lines);
@@ -2485,6 +2543,7 @@ pub async fn generate_support_bundle(
         standby_state_error,
         pending_uploads,
         compression_benchmarks,
+        upload_benchmarks,
         audit_events,
         service_logs,
     }
