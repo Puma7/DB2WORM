@@ -1,15 +1,18 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use db2worm_core::{
-    CoreError, OperationId, SecretString, atomic_replace_file, sha256_file,
-    validate_single_filename,
+    CoreError, OperationId, SecretString, atomic_replace_file, available_space_bytes, sha256_file,
+    sha256_file_with_cancel, validate_single_filename,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::Notify;
 use tracing::{debug, info};
 use zeroize::Zeroizing;
 
@@ -18,16 +21,29 @@ const MAX_SEVEN_ZIP_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on captured `7z` stderr (1 MiB).
 const MAX_SEVEN_ZIP_STDERR_BYTES: usize = 1024 * 1024;
 
-/// Balanced LZMA2 compression level: strong size reduction without saturating server RAM/CPU.
-pub const DEFAULT_COMPRESSION_LEVEL: u8 = 3;
+/// Fast LZMA2 default compression level: 3–5× faster than level 3 on 100+ GiB databases while
+/// retaining strong space savings and minimal CPU pressure.
+pub const DEFAULT_COMPRESSION_LEVEL: u8 = 1;
 /// Default thread cap so 7-Zip does not starve a live SQL Server instance.
 pub const DEFAULT_MAX_THREADS: u8 = 2;
+/// Upper bound for automatic host-aware thread sizing (`Auto` = `clamp(cores / 2, 2, 4)`).
+pub const DEFAULT_AUTO_MAX_THREADS: u8 = 4;
 /// Maximum valid 7-Zip compression level.
 pub const MAX_COMPRESSION_LEVEL: u8 = 9;
 /// Default safety timeout for a single 7-Zip subprocess invocation (4 hours for very large FULLs).
 pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 4 * 3600;
+/// Poll interval for the live emergency disk-floor watchdog during `7z a`.
+const DISK_FLOOR_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Minimum 7-Zip version free of CVE-2025-11001, CVE-2025-11002, and CVE-2025-55188.
 pub const MIN_SAFE_SEVEN_ZIP_VERSION: (u16, u16) = (25, 1);
+
+/// Computes a safe automatic `-mmt` thread count for this host (`cores / 2`, clamped to `2..=4`)
+/// so multi-core database servers compress quickly without starving SQL Server / PostgreSQL.
+#[must_use]
+pub fn recommended_auto_threads() -> u8 {
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    (cores / 2).clamp(2, usize::from(DEFAULT_AUTO_MAX_THREADS)) as u8
+}
 
 #[cfg(windows)]
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
@@ -70,6 +86,18 @@ pub enum ArchiverError {
 
     #[error("7-Zip timed out after {0}s")]
     Timeout(u64),
+
+    #[error("7-Zip operation cancelled by operator")]
+    Cancelled,
+
+    #[error(
+        "7-Zip aborted to prevent disk full on '{mount}': available {available_bytes} B < emergency floor {floor_bytes} B"
+    )]
+    DiskFloorBreached {
+        mount: String,
+        available_bytes: u64,
+        floor_bytes: u64,
+    },
 
     #[error("7-Zip exited with status {code:?}: {stderr}")]
     CommandFailed { code: Option<i32>, stderr: String },
@@ -354,6 +382,40 @@ pub struct ArchiveMemberInfo {
     pub is_symlink: bool,
 }
 
+/// Optional live observability, cancellation, and disk-floor hooks for `7z` compression/verification.
+#[derive(Default)]
+pub struct ArchiveProgressHooks<'a> {
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub cancel_notify: Option<Arc<Notify>>,
+    pub on_pid: Option<&'a (dyn Fn(Option<u32>) + Send + Sync)>,
+    pub on_phase: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+    /// Optional `(staging_dir, emergency_floor_bytes)` monitored every 5s during `7z a`.
+    /// When `floor_bytes > 0` and available disk space drops below `floor_bytes`, `7z` is killed
+    /// immediately and the temporary archive is deleted before the host volume can hit 0 bytes.
+    pub disk_floor: Option<(&'a Path, u64)>,
+}
+
+impl ArchiveProgressHooks<'_> {
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    fn report_pid(&self, pid: Option<u32>) {
+        if let Some(cb) = self.on_pid {
+            cb(pid);
+        }
+    }
+
+    fn report_phase(&self, phase: &str) {
+        if let Some(cb) = self.on_phase {
+            cb(phase);
+        }
+    }
+}
+
 /// Hash-verified wrapper around the official 7-Zip CLI (`7z.exe` / `7zz`).
 /// Passwords are supplied strictly over piped stdin (never exposed on process `argv`).
 #[derive(Debug, Clone)]
@@ -475,6 +537,29 @@ impl SevenZipArchiver {
         output_archive: &Path,
         password: Option<&SecretString>,
     ) -> Result<ArchiveResult, ArchiverError> {
+        self.compress_files_with_hooks(
+            input_file,
+            extra_files,
+            output_archive,
+            password,
+            &ArchiveProgressHooks::default(),
+        )
+        .await
+    }
+
+    /// Same as [`Self::compress_files`] with live phase/PID callbacks, cooperative operator
+    /// cancellation (`kill_on_drop`), and a live emergency disk-floor watchdog during `7z a`.
+    pub async fn compress_files_with_hooks(
+        &self,
+        input_file: &Path,
+        extra_files: &[PathBuf],
+        output_archive: &Path,
+        password: Option<&SecretString>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<ArchiveResult, ArchiverError> {
+        if hooks.is_cancelled() {
+            return Err(ArchiverError::Cancelled);
+        }
         let valid_password = validate_optional_password(password)?;
         self.verify_binary_async().await?;
 
@@ -518,7 +603,12 @@ impl SevenZipArchiver {
             .arg("-y")
             .arg(format!("-mx={}", self.config.compression_level));
 
-        if let Some(threads) = self.config.max_threads {
+        let has_explicit_mmt = self
+            .config
+            .extra_switches
+            .iter()
+            .any(|sw| sw.to_ascii_lowercase().starts_with("-mmt="));
+        if !has_explicit_mmt && let Some(threads) = self.config.max_threads {
             cmd.arg(format!("-mmt={threads}"));
         }
         if let Some(vol_mb) = self.config.split_volume_mb
@@ -563,7 +653,11 @@ impl SevenZipArchiver {
             "Running 7-Zip compression"
         );
 
-        let output = match self.run_command_with_stdin(cmd, valid_password, true).await {
+        hooks.report_phase("compressing");
+        let output = match self
+            .run_command_with_hooks(cmd, valid_password, true, hooks, true)
+            .await
+        {
             Ok(out) => out,
             Err(err) => {
                 let _ = tokio::fs::remove_file(&tmp_archive).await;
@@ -587,30 +681,41 @@ impl SevenZipArchiver {
                 ),
             });
         }
+        if hooks.is_cancelled() {
+            let _ = tokio::fs::remove_file(&tmp_archive).await;
+            return Err(ArchiverError::Cancelled);
+        }
         // Verify & hash the temporary archive BEFORE replacing any live `output_archive` (#76).
+        hooks.report_phase("verifying");
         if let Err(err) = self
-            .test_archive_verified(&tmp_archive, valid_password)
+            .test_archive_verified_with_hooks(&tmp_archive, valid_password, hooks)
             .await
         {
             let _ = tokio::fs::remove_file(&tmp_archive).await;
             return Err(err);
         }
         let hash_path = tmp_archive.clone();
-        let (archive_sha256, archive_size_bytes) =
-            match tokio::task::spawn_blocking(move || sha256_file(&hash_path))
-                .await
-                .map_err(|e| ArchiverError::ProcessIo(std::io::Error::other(e.to_string())))
-            {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => {
-                    let _ = tokio::fs::remove_file(&tmp_archive).await;
-                    return Err(err.into());
-                }
-                Err(err) => {
-                    let _ = tokio::fs::remove_file(&tmp_archive).await;
-                    return Err(err);
-                }
-            };
+        let cancel_for_hash = hooks.cancel_flag.clone();
+        let (archive_sha256, archive_size_bytes) = match tokio::task::spawn_blocking(move || {
+            sha256_file_with_cancel(&hash_path, cancel_for_hash.as_deref())
+        })
+        .await
+        .map_err(|e| ArchiverError::ProcessIo(std::io::Error::other(e.to_string())))
+        {
+            Ok(Ok(Some(pair))) => pair,
+            Ok(Ok(None)) => {
+                let _ = tokio::fs::remove_file(&tmp_archive).await;
+                return Err(ArchiverError::Cancelled);
+            }
+            Ok(Err(err)) => {
+                let _ = tokio::fs::remove_file(&tmp_archive).await;
+                return Err(err.into());
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_archive).await;
+                return Err(err);
+            }
+        };
         if let Err(err) = atomic_replace_file(&tmp_archive, output_archive) {
             let _ = tokio::fs::remove_file(&tmp_archive).await;
             return Err(err.into());
@@ -652,6 +757,20 @@ impl SevenZipArchiver {
         archive_path: &Path,
         valid_password: Option<&SecretString>,
     ) -> Result<(), ArchiverError> {
+        self.test_archive_verified_with_hooks(
+            archive_path,
+            valid_password,
+            &ArchiveProgressHooks::default(),
+        )
+        .await
+    }
+
+    async fn test_archive_verified_with_hooks(
+        &self,
+        archive_path: &Path,
+        valid_password: Option<&SecretString>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<(), ArchiverError> {
         let mut cmd = self.build_base_command();
         cmd.arg("t").arg("-sccUTF-8").arg("-bd").arg("-y");
         if let Some(threads) = self.config.max_threads {
@@ -660,7 +779,7 @@ impl SevenZipArchiver {
         cmd.arg("--").arg(archive_path);
 
         let output = self
-            .run_command_with_stdin(cmd, valid_password, false)
+            .run_command_with_hooks(cmd, valid_password, false, hooks, false)
             .await?;
         if !output.status.success() {
             return Err(ArchiverError::CommandFailed {
@@ -842,11 +961,47 @@ impl SevenZipArchiver {
 
     async fn run_command_with_stdin(
         &self,
-        mut cmd: Command,
+        cmd: Command,
         password: Option<&SecretString>,
         repeat_for_confirmation: bool,
     ) -> Result<std::process::Output, ArchiverError> {
+        self.run_command_with_hooks(
+            cmd,
+            password,
+            repeat_for_confirmation,
+            &ArchiveProgressHooks::default(),
+            false,
+        )
+        .await
+    }
+
+    async fn run_command_with_hooks(
+        &self,
+        mut cmd: Command,
+        password: Option<&SecretString>,
+        repeat_for_confirmation: bool,
+        hooks: &ArchiveProgressHooks<'_>,
+        enforce_disk_floor: bool,
+    ) -> Result<std::process::Output, ArchiverError> {
+        if hooks.is_cancelled() {
+            return Err(ArchiverError::Cancelled);
+        }
         let mut child = cmd.spawn()?;
+        hooks.report_pid(child.id());
+        struct PidResetGuard<'a> {
+            on_pid: Option<&'a (dyn Fn(Option<u32>) + Send + Sync)>,
+        }
+        impl Drop for PidResetGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(cb) = self.on_pid {
+                    cb(None);
+                }
+            }
+        }
+        let _pid_guard = PidResetGuard {
+            on_pid: hooks.on_pid,
+        };
+
         let timeout_secs = self.config.command_timeout.as_secs();
         let fut = async move {
             if let Some(mut stdin) = child.stdin.take() {
@@ -880,10 +1035,74 @@ impl SevenZipArchiver {
             })
         };
 
-        tokio::time::timeout(self.config.command_timeout, fut)
-            .await
-            .map_err(|_| ArchiverError::Timeout(timeout_secs))?
-            .map_err(ArchiverError::ProcessIo)
+        let cancel_wait = async {
+            if let (Some(flag), Some(notify)) = (&hooks.cancel_flag, &hooks.cancel_notify) {
+                loop {
+                    let notified = notify.notified();
+                    if flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    notified.await;
+                    if flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            } else if let Some(flag) = &hooks.cancel_flag {
+                loop {
+                    if flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        let disk_floor_opt = if enforce_disk_floor {
+            hooks.disk_floor.filter(|(_, floor)| *floor > 0)
+        } else {
+            None
+        };
+        let disk_watch = async {
+            if let Some((dir, floor_bytes)) = disk_floor_opt {
+                let dir_buf = dir.to_path_buf();
+                loop {
+                    tokio::time::sleep(DISK_FLOOR_CHECK_INTERVAL).await;
+                    let check_dir = dir_buf.clone();
+                    let avail =
+                        tokio::task::spawn_blocking(move || available_space_bytes(&check_dir))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                    if let Some(available_bytes) = avail
+                        && available_bytes < floor_bytes
+                    {
+                        return (dir_buf.display().to_string(), available_bytes, floor_bytes);
+                    }
+                }
+            } else {
+                std::future::pending::<(String, u64, u64)>().await
+            }
+        };
+
+        tokio::select! {
+            res = tokio::time::timeout(self.config.command_timeout, fut) => {
+                res.map_err(|_| ArchiverError::Timeout(timeout_secs))?
+                    .map_err(ArchiverError::ProcessIo)
+            }
+            () = cancel_wait => {
+                // Dropping `fut` drops `child`, which has `kill_on_drop(true)` -> terminates 7-Zip immediately.
+                Err(ArchiverError::Cancelled)
+            }
+            (mount, available_bytes, floor_bytes) = disk_watch => {
+                Err(ArchiverError::DiskFloorBreached {
+                    mount,
+                    available_bytes,
+                    floor_bytes,
+                })
+            }
+        }
     }
 }
 
@@ -1901,5 +2120,34 @@ Attributes = D
         cfg.split_volume_mb = None;
         cfg.binary_path = dir.path().join("missing_7z");
         assert!(matches!(cfg.validate(), Err(ArchiverError::BinaryNotFound)));
+
+        // Auto thread recommendation stays safely bounded in 2..=DEFAULT_AUTO_MAX_THREADS
+        let auto_t = recommended_auto_threads();
+        assert!((2..=DEFAULT_AUTO_MAX_THREADS).contains(&auto_t));
+
+        // Pre-cancelled ArchiveProgressHooks aborts immediately before running 7-Zip
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancel_notify = Arc::new(Notify::new());
+        let hooks = ArchiveProgressHooks {
+            cancel_flag: Some(cancel_flag),
+            cancel_notify: Some(cancel_notify),
+            on_pid: None,
+            on_phase: None,
+            disk_floor: None,
+        };
+        assert!(hooks.is_cancelled());
+        if let Ok(mut discovered) = SevenZipConfig::discover() {
+            discovered.compression_level = 1;
+            let arch = SevenZipArchiver::new(discovered).unwrap();
+            let src = dir.path().join("cancel_src.bak");
+            std::fs::write(&src, b"payload").unwrap();
+            let dst = dir.path().join("cancel_out.7z");
+            let err = arch
+                .compress_files_with_hooks(&src, &[], &dst, None, &hooks)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ArchiverError::Cancelled));
+            assert!(!dst.exists());
+        }
     }
 }

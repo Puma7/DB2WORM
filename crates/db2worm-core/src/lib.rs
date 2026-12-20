@@ -14,7 +14,7 @@ pub const DEFAULT_KEY_EXPIRY_WARNING_DAYS: i64 = 30;
 
 pub use disk::{
     DiskCheckResult, DiskGuardConfig, GIB, atomic_replace_file, available_space_bytes,
-    check_available_space, required_staging_bytes,
+    check_available_space, required_compression_staging_bytes, required_staging_bytes,
 };
 pub use error::CoreError;
 pub use hash::{HASH_BUFFER_SIZE_BYTES, sha256_file, sha256_file_with_cancel, verify_file_sha256};
@@ -450,6 +450,32 @@ mod tests {
         );
         // Saturation check (no overflow panic)
         assert!(required_staging_bytes(u64::MAX, BackupKind::Full, &cfg) > 0);
+
+        // Pre-compression remaining-space calculation & server.min_free_disk_gb adapter
+        let custom_guard = DiskGuardConfig::with_min_free_gb(50, 150);
+        assert_eq!(custom_guard.full_reserve_bytes, 50 * GIB);
+        assert_eq!(custom_guard.diff_reserve_bytes, 50 * GIB);
+        assert_eq!(custom_guard.log_reserve_bytes, 5 * GIB);
+        assert_eq!(custom_guard.emergency_floor_bytes(), 5 * GIB);
+        assert_eq!(
+            required_compression_staging_bytes(100 * GIB, BackupKind::Full, 1, &cfg),
+            70 * GIB
+        );
+        assert_eq!(
+            required_compression_staging_bytes(100 * GIB, BackupKind::Full, 0, &cfg),
+            120 * GIB
+        );
+        assert_eq!(
+            required_compression_staging_bytes(10 * GIB, BackupKind::Log, 1, &cfg),
+            10 * GIB
+        );
+        let zero_min = DiskGuardConfig::with_min_free_gb(0, 150);
+        assert_eq!(zero_min.emergency_floor_bytes(), 0);
+        assert_eq!(zero_min.log_reserve_bytes, 0);
+        let small_min = DiskGuardConfig::with_min_free_gb(2, 200);
+        assert_eq!(small_min.full_reserve_bytes, 2 * GIB);
+        assert_eq!(small_min.log_reserve_bytes, 2 * GIB);
+        assert_eq!(small_min.emergency_floor_bytes(), 2 * GIB);
 
         assert_eq!(HASH_BUFFER_SIZE_BYTES, 262_144);
         let dir = tempdir().unwrap();

@@ -242,10 +242,12 @@ impl BackupProducer for MsSqlBackupProducer {
         })?;
         let mut effective_kind = backup_kind;
         let mut effective_copy_only = copy_only;
+        let mut effective_db_bytes = self.options.estimated_db_bytes;
         if let Some(db_info) = dbs
             .iter()
             .find(|d| d.name.eq_ignore_ascii_case(database_name))
         {
+            effective_db_bytes = effective_db_bytes.max(db_info.data_size_bytes);
             if self.options.ignore_offline_databases
                 && !db_info.state.eq_ignore_ascii_case("ONLINE")
             {
@@ -311,6 +313,31 @@ impl BackupProducer for MsSqlBackupProducer {
         }
         std::fs::create_dir_all(&daemon_dir)?;
 
+        // Layer 1 live DiskGuard: on the very first backup (or after significant DB growth),
+        // enforce staging free-space requirements against live `sys.master_files` size BEFORE
+        // SQL Server writes a single byte to disk.
+        if effective_db_bytes > self.options.estimated_db_bytes {
+            let live_required = required_staging_bytes(
+                effective_db_bytes,
+                effective_kind,
+                &self.options.disk_guard,
+            );
+            if let Err(err) = check_available_space(&daemon_dir, live_required) {
+                return match err {
+                    db2worm_core::CoreError::InsufficientDiskSpace {
+                        mount,
+                        available_bytes,
+                        required_bytes,
+                    } => Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: required_bytes,
+                    }),
+                    other => Err(PipelineError::Core(other)),
+                };
+            }
+        }
+
         // Detect competing foreign backup tools (e.g. SqlBak) scoped to this DB, backup type, & stable staging root (#35, #89, #66)!
         // Keep detection enabled for COPY_ONLY LOG backups too, since a competing regular LOG still
         // advances SQL Server's archive point and leaves a gap between copy-only LOGs.
@@ -361,7 +388,7 @@ impl BackupProducer for MsSqlBackupProducer {
                         effective_copy_only = false;
                         // Re-check DiskGuard for full-database staging space BEFORE taking the upgraded FULL (#114)!
                         let full_required = required_staging_bytes(
-                            self.options.estimated_db_bytes,
+                            effective_db_bytes,
                             BackupKind::Full,
                             &self.options.disk_guard,
                         );
@@ -590,6 +617,35 @@ impl BackupProducer for PostgresBackupProducer {
         staging_dir: &Path,
     ) -> Result<ProducedBackup, PipelineError> {
         let pg_cfg = self.build_pg_config()?;
+
+        // Layer 1 live DiskGuard for first-ever PostgreSQL backups when catalog has no prior size.
+        if self.options.estimated_db_bytes == 0
+            && self.options.disk_guard.full_reserve_bytes > 0
+            && let Ok(found) = db2worm_db_postgres::discover_postgres_databases(&pg_cfg).await
+            && let Some(db_info) = found.iter().find(|d| d.name == database_name)
+            && db_info.size_bytes > 0
+        {
+            let live_required = required_staging_bytes(
+                db_info.size_bytes,
+                BackupKind::Full,
+                &self.options.disk_guard,
+            );
+            if let Err(err) = check_available_space(staging_dir, live_required) {
+                return match err {
+                    db2worm_core::CoreError::InsufficientDiskSpace {
+                        mount,
+                        available_bytes,
+                        required_bytes,
+                    } => Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: required_bytes,
+                    }),
+                    other => Err(PipelineError::Core(other)),
+                };
+            }
+        }
+
         let file_name = format!(
             "{}_{}.dump",
             sanitize_identifier(database_name),
