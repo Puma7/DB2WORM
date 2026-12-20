@@ -24,7 +24,7 @@ use crate::pipeline::{
     LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
     execute_automated_restore_test_with_timelines_and_progress,
     execute_backup_pipeline_with_options, open_configured_storage,
-    replay_pending_uploads_with_disk_guard_and_progress,
+    replay_pending_uploads_with_options,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -84,6 +84,8 @@ pub struct JobExecutionOptions {
     pub lzlab_zstd_level: u8,
     /// Optional LZLab parity group size `K` (`8`, `16`, `32`, `64`) for `.lzf` or `.lzr` (Beta).
     pub recovery_parity_k: Option<u8>,
+    /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
+    pub override_stuck_part_breaker: bool,
 }
 
 impl Default for JobExecutionOptions {
@@ -121,6 +123,7 @@ impl Default for JobExecutionOptions {
             lzlab_codec: LzLabCodec::Zstd,
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
             recovery_parity_k: None,
+            override_stuck_part_breaker: false,
         }
     }
 }
@@ -597,34 +600,8 @@ pub async fn execute_scheduled_action_with_job_options(
         }
     };
 
-    let backend = match open_configured_storage(cfg, smb_pw.as_ref()).await {
-        Ok(b) => b,
-        Err(err) => {
-            let msg = format!("Storage connection failed: {err}");
-            if let Ok(cat) = catalog.lock() {
-                let _ = cat.record_audit_event(&AuditEvent::failure(
-                    op_id,
-                    "executor.storage",
-                    "E_STORAGE",
-                    msg.clone(),
-                ));
-            }
-            return finalize_with_notify_opts(
-                cfg,
-                op_id,
-                action,
-                &action_scope,
-                succeeded_dbs,
-                vec![("storage".to_string(), msg)],
-                vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
-                preflight_warnings,
-                job_opts.notify_on_failure,
-                false,
-            )
-            .await;
-        }
-    };
-
+    // Validate LZLab prerequisites BEFORE opening SMB3/S3 storage so early config/binary errors
+    // never leak an open network session.
     let lzlab_archiver: Option<LzLabArchiver> = if action != ScheduledAction::RestoreTest
         && (job_opts.archive_format == ArchiveFormat::LzLab || job_opts.recovery_parity_k.is_some())
     {
@@ -685,6 +662,34 @@ pub async fn execute_scheduled_action_with_job_options(
         }
     } else {
         None
+    };
+
+    let backend = match open_configured_storage(cfg, smb_pw.as_ref()).await {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = format!("Storage connection failed: {err}");
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "executor.storage",
+                    "E_STORAGE",
+                    msg.clone(),
+                ));
+            }
+            return finalize_with_notify_opts(
+                cfg,
+                op_id,
+                action,
+                &action_scope,
+                succeeded_dbs,
+                vec![("storage".to_string(), msg)],
+                vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
+                preflight_warnings,
+                job_opts.notify_on_failure,
+                false,
+            )
+            .await;
+        }
     };
 
     let staging_multiplier = match job_opts.archive_format {
@@ -895,7 +900,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 };
                 // Replay any pending interrupted uploads for this DB/source (committed LOGs and
                 // regular MS SQL FULL differential bases) — including `ArchiveFormat::None` (#20, #103, #115).
-                if let Err(err) = replay_pending_uploads_with_disk_guard_and_progress(
+                if let Err(err) = replay_pending_uploads_with_options(
                     cfg,
                     archiver.as_ref(),
                     backend.as_ref(),
@@ -906,6 +911,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     observed_worm,
                     Some(&disk_guard),
                     job_opts.progress.as_ref(),
+                    job_opts.override_stuck_part_breaker,
                 )
                 .await
                 {
@@ -972,6 +978,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     lzlab_zstd_level: job_opts.lzlab_zstd_level,
                     recovery_parity_k: job_opts.recovery_parity_k,
                     lzlab: lzlab_archiver.clone(),
+                    override_stuck_part_breaker: job_opts.override_stuck_part_breaker,
                 };
                 let result = Box::pin(execute_backup_pipeline_with_options(
                     cfg,
@@ -1408,6 +1415,31 @@ pub async fn execute_named_backup_job_with_progress(
     allow_cutover_override: bool,
     progress: Option<crate::JobProgressHandle>,
 ) -> ActionRunSummary {
+    execute_named_backup_job_with_override(
+        cfg,
+        catalog,
+        job_id,
+        action,
+        op_id,
+        allow_cutover_override,
+        false,
+        progress,
+    )
+    .await
+}
+
+/// Named-job entrypoint supporting explicit stuck-`.part` circuit-breaker override (CLI `run-once`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_named_backup_job_with_override(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    job_id: &str,
+    action: ScheduledAction,
+    op_id: OperationId,
+    allow_cutover_override: bool,
+    override_stuck_part_breaker: bool,
+    progress: Option<crate::JobProgressHandle>,
+) -> ActionRunSummary {
     let scope_prefix = format!("job:{}", job_id.trim().to_ascii_lowercase());
     let fallback_scope = format!("{scope_prefix}:{action:?}");
 
@@ -1774,6 +1806,7 @@ pub async fn execute_named_backup_job_with_progress(
         lzlab_codec: job.compression.lzlab_codec,
         lzlab_zstd_level: job.compression.lzlab_zstd_level,
         recovery_parity_k: job.compression.recovery_parity_k,
+        override_stuck_part_breaker,
     };
 
     let mut summary = Box::pin(execute_scheduled_action_with_job_options(
@@ -2822,7 +2855,8 @@ pub async fn execute_standby_mirror_task_with_progress(
     };
 
     let restore_lzlab = resolve_lzlab_archiver_for_restore(cfg).ok().flatten();
-    let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
+    let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
+        .with_min_free_disk_gb(cfg.server.min_free_disk_gb);
     let summary = Box::pin(execute_standby_task_with_executor_and_lzlab(
         &task,
         &target_conn,
@@ -3094,7 +3128,8 @@ pub async fn execute_one_time_disaster_restore_with_progress(
     };
 
     let restore_lzlab = resolve_lzlab_archiver_for_restore(cfg).ok().flatten();
-    let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
+    let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
+        .with_min_free_disk_gb(cfg.server.min_free_disk_gb);
     let outcome = Box::pin(execute_one_time_disaster_restore_with_executor_and_lzlab(
         req,
         &target_conn,

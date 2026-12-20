@@ -26,8 +26,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::backend::{
-    RemoteEntry, StorageBackend, TransferDirection, TransferProgressCallback, normalize_rel_path,
-    temp_download_path,
+    RemoteEntry, StorageBackend, StorageTransferTelemetry, TransferDirection,
+    TransferProgressCallback, normalize_rel_path, temp_download_path,
 };
 use crate::error::StorageError;
 use crate::progress::ProgressThrottle;
@@ -41,8 +41,9 @@ const SMB_IO_CHUNK_BYTES: usize = 64 * 1024;
 const SMB_LARGE_MTU_MAX_CHUNK_BYTES: usize = 1024 * 1024;
 /// Minimum negotiated size required to promote from `64 KiB` to multi-credit Large-MTU transfers.
 const SMB_LARGE_MTU_MIN_CHUNK_BYTES: usize = 256 * 1024;
-/// Bounded timeout for the single Large-MTU probe write/read so a low-credit NAS never deadlocks.
-const SMB_LARGE_MTU_PROBE_TIMEOUT_SECS: u64 = 5;
+/// Bounded timeout for the single Large-MTU probe write/read so a low-credit NAS never deadlocks
+/// while giving high-latency WAN / DERP links (e.g. 5–10 Mbit/s) enough headroom to transmit 1 MiB.
+const SMB_LARGE_MTU_PROBE_TIMEOUT_SECS: u64 = 15;
 /// Number of concurrent 64 KiB SMB3 I/O requests kept in flight (`64 × 64 KiB = 4 MiB` window).
 const SMB_PIPELINE_DEPTH: usize = 64;
 /// Target aggregate in-flight window (`16 MiB`) for Large-MTU transfers so 1 Gbit/s WAN links
@@ -154,12 +155,69 @@ pub fn join_win_subpath(base_subpath: &str, win_rel: &str) -> String {
     }
 }
 
+/// Generation-tagged primary session slot that serializes reconnects so concurrent tasks
+/// observing the same stale session reuse a single replacement connection instead of closing
+/// each other's healthy replacements.
+struct SessionSlot<T> {
+    state: RwLock<(Arc<T>, u64)>,
+    reconnect_lock: tokio::sync::Mutex<()>,
+}
+
+impl<T> SessionSlot<T> {
+    fn new(initial: T) -> Self {
+        Self {
+            state: RwLock::new((Arc::new(initial), 0)),
+            reconnect_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    async fn get_with_gen(&self) -> (Arc<T>, u64) {
+        let guard = self.state.read().await;
+        (Arc::clone(&guard.0), guard.1)
+    }
+
+    async fn get(&self) -> Arc<T> {
+        self.get_with_gen().await.0
+    }
+
+    async fn reconnect_if_stale<C, CFut, Cl, ClFut, E>(
+        &self,
+        stale_gen: u64,
+        connect: C,
+        close_old: Cl,
+    ) -> Result<(Arc<T>, u64), E>
+    where
+        C: FnOnce() -> CFut,
+        CFut: Future<Output = Result<T, E>>,
+        Cl: FnOnce(Arc<T>) -> ClFut,
+        ClFut: Future<Output = ()>,
+    {
+        let (fresh, next_gen, old) = {
+            let _reconnect_guard = self.reconnect_lock.lock().await;
+            let (cur, cur_gen) = self.get_with_gen().await;
+            if cur_gen != stale_gen {
+                return Ok((cur, cur_gen));
+            }
+            let fresh = Arc::new(connect().await?);
+            let next_gen = stale_gen.wrapping_add(1);
+            let old = {
+                let mut guard = self.state.write().await;
+                let (prev, _) = std::mem::replace(&mut *guard, (Arc::clone(&fresh), next_gen));
+                prev
+            };
+            (fresh, next_gen, old)
+        };
+        close_old(old).await;
+        Ok((fresh, next_gen))
+    }
+}
+
 /// Pure-Rust SMB3 client with zero OS-level drive mounts (works identically on Windows & Linux).
 /// Supports adaptive Large-MTU (`64 KiB`–`1 MiB`), multi-stream TCP striping (`1..=4`),
 /// multi-core parallel SMB3 encryption workers, and resumable `.part` auto-reconnect.
 pub struct Smb3StorageBackend {
     config: Smb3Config,
-    client: RwLock<Arc<Client>>,
+    client: SessionSlot<Client>,
     share_root: UncPath,
     base_subpath: String,
     negotiated: RwLock<Option<Smb3NegotiatedInfo>>,
@@ -254,7 +312,7 @@ impl Smb3StorageBackend {
 
         Ok(Self {
             config: config.clone(),
-            client: RwLock::new(Arc::new(client)),
+            client: SessionSlot::new(client),
             share_root,
             base_subpath,
             negotiated: RwLock::new(negotiated),
@@ -264,8 +322,76 @@ impl Smb3StorageBackend {
         })
     }
 
+    async fn active_client_with_gen(&self) -> (Arc<Client>, u64) {
+        self.client.get_with_gen().await
+    }
+
     async fn active_client(&self) -> Arc<Client> {
-        Arc::clone(&*self.client.read().await)
+        self.client.get().await
+    }
+
+    async fn reconnect_primary_client_if_stale(
+        &self,
+        stale_gen: u64,
+    ) -> Result<(Arc<Client>, u64), StorageError> {
+        self.client
+            .reconnect_if_stale(
+                stale_gen,
+                || async {
+                    let (fresh_client, fresh_neg) =
+                        Self::connect_raw_client(&self.config, &self.share_root).await?;
+                    *self.negotiated.write().await = fresh_neg;
+                    Ok(fresh_client)
+                },
+                |old_client| async move {
+                    // Close stale primary client without letting it block recovery.
+                    let _ = tokio::time::timeout(Duration::from_secs(3), old_client.close()).await;
+                },
+            )
+            .await
+    }
+
+    /// Opens an SMB3 resource on the active primary connection, transparently reconnecting once
+    /// if a long-idle session was closed by a NAS idle timer or Tailscale NAT reset, returning
+    /// the resource together with the session generation that opened it.
+    async fn open_with_stale_reconnect_gen(
+        &self,
+        win_rel: &str,
+        target: &UncPath,
+        args: &FileCreateArgs,
+    ) -> Result<(Resource, u64), StorageError> {
+        let (client, client_gen) = self.active_client_with_gen().await;
+        match client.create_file(target, args).await {
+            Ok(res) => Ok((res, client_gen)),
+            Err(err) => {
+                let mapped = map_smb_error(win_rel, err);
+                if !is_retryable_smb_upload_error(&mapped, false) {
+                    return Err(mapped);
+                }
+                warn!(
+                    path = %win_rel,
+                    error = %mapped,
+                    "Stale SMB3 session detected during open; reconnecting primary connection once"
+                );
+                let (fresh, fresh_gen) = self.reconnect_primary_client_if_stale(client_gen).await?;
+                let res = fresh
+                    .create_file(target, args)
+                    .await
+                    .map_err(|e| map_smb_error(win_rel, e))?;
+                Ok((res, fresh_gen))
+            }
+        }
+    }
+
+    async fn open_with_stale_reconnect(
+        &self,
+        win_rel: &str,
+        target: &UncPath,
+        args: &FileCreateArgs,
+    ) -> Result<Resource, StorageError> {
+        self.open_with_stale_reconnect_gen(win_rel, target, args)
+            .await
+            .map(|(res, _)| res)
     }
 
     /// Returns the negotiated SMB3 dialect, cipher, and MTU capabilities from the active connection.
@@ -307,13 +433,15 @@ impl Smb3StorageBackend {
         rel_dir: &str,
         pattern: &str,
     ) -> Result<Vec<RemoteEntry>, StorageError> {
-        let client = self.active_client().await;
         let (win_rel, target) = self.unc_for(rel_dir)?;
         let args = FileCreateArgs::make_list_dir();
-        let resource = match client.create_file(&target, &args).await {
+        let resource = match self
+            .open_with_stale_reconnect(&win_rel, &target, &args)
+            .await
+        {
             Ok(res) => res,
-            Err(err) if is_not_found(&err) => return Ok(Vec::new()),
-            Err(err) => return Err(map_smb_error(&win_rel, err)),
+            Err(StorageError::NotFound(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
         };
 
         let dir = match resource {
@@ -376,7 +504,6 @@ impl Smb3StorageBackend {
 #[async_trait]
 impl StorageBackend for Smb3StorageBackend {
     async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
-        let client = self.active_client().await;
         let norm = normalize_rel_path(rel_dir)?;
         let full_win = join_win_subpath(&self.base_subpath, &norm.replace('/', "\\"));
         if full_win.is_empty() {
@@ -396,13 +523,16 @@ impl StorageBackend for Smb3StorageBackend {
         // confirm it in a single WAN round-trip instead of walking every ancestor segment.
         if full_win.contains('\\') {
             let leaf_target = self.share_root.clone().with_path(&full_win);
-            match client.create_file(&leaf_target, &open_existing).await {
+            match self
+                .open_with_stale_reconnect(&full_win, &leaf_target, &open_existing)
+                .await
+            {
                 Ok(res) => {
                     close_resource(res).await;
                     return Ok(());
                 }
-                Err(err) if is_not_found(&err) => {}
-                Err(err) => return Err(map_smb_error(&full_win, err)),
+                Err(StorageError::NotFound(_)) => {}
+                Err(err) => return Err(err),
             }
         }
 
@@ -418,9 +548,12 @@ impl StorageBackend for Smb3StorageBackend {
             let target = self.share_root.clone().with_path(&current);
             // Open existing ancestors with read-only permissions first so read-only intermediate
             // directories succeed; only request create/add_subdirectory when missing (#120).
-            let resource = match client.create_file(&target, &open_existing).await {
+            let resource = match self
+                .open_with_stale_reconnect(&current, &target, &open_existing)
+                .await
+            {
                 Ok(res) => res,
-                Err(err) if is_not_found(&err) => {
+                Err(StorageError::NotFound(_)) => {
                     let create_args = FileCreateArgs::default()
                         .with_disposition(CreateDisposition::OpenIf)
                         .with_attributes(FileAttributes::new().with_directory(true))
@@ -433,12 +566,10 @@ impl StorageBackend for Smb3StorageBackend {
                                 .with_synchronize(true)
                                 .into(),
                         );
-                    client
-                        .create_file(&target, &create_args)
-                        .await
-                        .map_err(|e| map_smb_error(&current, e))?
+                    self.open_with_stale_reconnect(&current, &target, &create_args)
+                        .await?
                 }
-                Err(err) => return Err(map_smb_error(&current, err)),
+                Err(err) => return Err(err),
             };
             close_resource(resource).await;
         }
@@ -494,10 +625,13 @@ impl StorageBackend for Smb3StorageBackend {
         let mut force_baseline_mtu = false;
 
         let mut raw_file = raw_reader;
+        let mut active_gen = self.active_client_with_gen().await.1;
 
         for attempt in 0..=SMB_UPLOAD_MAX_RETRIES {
             let client = if attempt == 0 {
-                self.active_client().await
+                let (c, g) = self.active_client_with_gen().await;
+                active_gen = g;
+                c
             } else {
                 let backoff_secs = SMB_UPLOAD_RETRY_BACKOFF_SECS
                     .get(attempt - 1)
@@ -512,17 +646,9 @@ impl StorageBackend for Smb3StorageBackend {
                     "Reconnecting SMB3 session to resume interrupted upload"
                 );
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                match Self::connect_raw_client(&self.config, &self.share_root).await {
-                    Ok((fresh_client, fresh_neg)) => {
-                        let fresh_arc = Arc::new(fresh_client);
-                        let old_client = {
-                            let mut guard = self.client.write().await;
-                            std::mem::replace(&mut *guard, Arc::clone(&fresh_arc))
-                        };
-                        *self.negotiated.write().await = fresh_neg;
-                        // Close stale primary client asynchronously without letting it block resume.
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(3), old_client.close()).await;
+                match self.reconnect_primary_client_if_stale(active_gen).await {
+                    Ok((fresh_arc, fresh_gen)) => {
+                        active_gen = fresh_gen;
                         fresh_arc
                     }
                     Err(err) => {
@@ -542,10 +668,18 @@ impl StorageBackend for Smb3StorageBackend {
                 } else {
                     make_create_new_write_only()
                 };
-                let resource = client
-                    .create_file(&target, &create_args)
-                    .await
-                    .map_err(|err| map_smb_error(&win_rel, err))?;
+                let resource = if attempt == 0 {
+                    let (res, opened_gen) = self
+                        .open_with_stale_reconnect_gen(&win_rel, &target, &create_args)
+                        .await?;
+                    active_gen = opened_gen;
+                    res
+                } else {
+                    client
+                        .create_file(&target, &create_args)
+                        .await
+                        .map_err(|err| map_smb_error(&win_rel, err))?
+                };
                 remote_created = true;
                 match resource {
                     Resource::File(f) => Arc::new(f),
@@ -954,7 +1088,6 @@ impl StorageBackend for Smb3StorageBackend {
     }
 
     async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
-        let client = self.active_client().await;
         let (win_rel, target) = self.unc_for(rel_path)?;
         let args = FileCreateArgs::make_open_existing(
             FileAccessMask::new()
@@ -962,10 +1095,9 @@ impl StorageBackend for Smb3StorageBackend {
                 .with_file_read_attributes(true)
                 .with_synchronize(true),
         );
-        let resource = client
-            .create_file(&target, &args)
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
+        let resource = self
+            .open_with_stale_reconnect(&win_rel, &target, &args)
+            .await?;
 
         let file = match resource {
             Resource::File(f) => f,
@@ -1004,7 +1136,6 @@ impl StorageBackend for Smb3StorageBackend {
         rel_path: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, StorageError> {
-        let client = self.active_client().await;
         let (win_rel, target) = self.unc_for(rel_path)?;
         let args = FileCreateArgs::make_open_existing(
             FileAccessMask::new()
@@ -1012,10 +1143,9 @@ impl StorageBackend for Smb3StorageBackend {
                 .with_file_read_attributes(true)
                 .with_synchronize(true),
         );
-        let resource = client
-            .create_file(&target, &args)
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
+        let resource = self
+            .open_with_stale_reconnect(&win_rel, &target, &args)
+            .await?;
 
         let file = match resource {
             Resource::File(f) => f,
@@ -1028,7 +1158,8 @@ impl StorageBackend for Smb3StorageBackend {
         };
 
         let read_res: Result<Vec<u8>, StorageError> = async {
-            if let Ok(len) = file.get_len().await
+            let known_len = file.get_len().await.ok();
+            if let Some(len) = known_len
                 && len > max_bytes as u64
             {
                 return Err(StorageError::RemoteManifestInvalid {
@@ -1038,7 +1169,14 @@ impl StorageBackend for Smb3StorageBackend {
                     ),
                 });
             }
-            let mut out = Vec::new();
+            if known_len == Some(0) {
+                return Ok(Vec::new());
+            }
+            let cap = known_len
+                .and_then(|l| usize::try_from(l).ok())
+                .map(|l| l.min(max_bytes))
+                .unwrap_or(0);
+            let mut out = Vec::with_capacity(cap);
             let mut buf = vec![0u8; SMB_IO_CHUNK_BYTES];
             let mut offset: u64 = 0;
             loop {
@@ -1057,6 +1195,9 @@ impl StorageBackend for Smb3StorageBackend {
                 }
                 out.extend_from_slice(&buf[..n]);
                 offset = offset.saturating_add(n as u64);
+                if known_len.is_some_and(|len| offset >= len) {
+                    break;
+                }
             }
             Ok(out)
         }
@@ -1070,7 +1211,16 @@ impl StorageBackend for Smb3StorageBackend {
         rel_path: &str,
         local_dest: &Path,
     ) -> Result<u64, StorageError> {
-        let client = self.active_client().await;
+        self.read_file_to_local_with_progress(rel_path, local_dest, None)
+            .await
+    }
+
+    async fn read_file_to_local_with_progress(
+        &self,
+        rel_path: &str,
+        local_dest: &Path,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<u64, StorageError> {
         let (win_rel, target) = self.unc_for(rel_path)?;
         let args = FileCreateArgs::make_open_existing(
             FileAccessMask::new()
@@ -1078,53 +1228,169 @@ impl StorageBackend for Smb3StorageBackend {
                 .with_file_read_attributes(true)
                 .with_synchronize(true),
         );
-        let resource = client
-            .create_file(&target, &args)
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
-
-        let file = match resource {
-            Resource::File(f) => Arc::new(f),
-            other => {
-                close_resource(other).await;
-                return Err(StorageError::InvalidPath(format!(
-                    "'{win_rel}' is not a file"
-                )));
-            }
-        };
 
         let tmp_dest = temp_download_path(local_dest);
-        let negotiated = self.negotiated.read().await.clone();
+        if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
         let stream_res: Result<u64, StorageError> = async {
-            if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let raw_writer = tokio::fs::OpenOptions::new()
+            let mut raw_writer = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp_dest)
                 .await?;
-            let mut writer =
-                tokio::io::BufWriter::with_capacity(SMB_LOCAL_IO_BUFFER_BYTES, raw_writer);
-            let known_len = file.get_len().await.ok();
-            let total_bytes = stream_smb_file_adaptive_reads(
-                &file,
-                known_len,
-                self.config.adaptive_large_mtu,
-                negotiated.as_ref(),
-                &win_rel,
-                &mut AsyncWriteSink(&mut writer),
-            )
-            .await?;
-            writer.flush().await?;
-            let raw_writer = writer.into_inner();
-            raw_writer.sync_all().await?;
-            drop(raw_writer);
-            tokio::fs::rename(&tmp_dest, local_dest).await?;
-            Ok(total_bytes)
+            let mut written_offset: u64 = 0;
+            let mut known_len: Option<u64> = None;
+            let mut throttle: Option<ProgressThrottle> = None;
+            let mut on_progress_slot = on_progress;
+            let mut active_gen = self.active_client_with_gen().await.1;
+
+            for attempt in 0..=SMB_UPLOAD_MAX_RETRIES {
+                let reconnected_client = if attempt > 0 {
+                    let backoff_secs = SMB_UPLOAD_RETRY_BACKOFF_SECS
+                        .get(attempt - 1)
+                        .copied()
+                        .unwrap_or(10);
+                    warn!(
+                        path = %win_rel,
+                        attempt,
+                        max_retries = SMB_UPLOAD_MAX_RETRIES,
+                        resume_offset = written_offset,
+                        backoff_secs,
+                        "Reconnecting SMB3 session to resume interrupted download"
+                    );
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    match self.reconnect_primary_client_if_stale(active_gen).await {
+                        Ok((fresh_arc, fresh_gen)) => {
+                            active_gen = fresh_gen;
+                            Some(fresh_arc)
+                        }
+                        Err(err) => {
+                            if attempt < SMB_UPLOAD_MAX_RETRIES
+                                && is_retryable_smb_upload_error(&err, false)
+                            {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let resource = match if let Some(fresh_client) = reconnected_client {
+                    fresh_client
+                        .create_file(&target, &args)
+                        .await
+                        .map_err(|err| map_smb_error(&win_rel, err))
+                } else {
+                    self.open_with_stale_reconnect_gen(&win_rel, &target, &args)
+                        .await
+                        .map(|(res, opened_gen)| {
+                            active_gen = opened_gen;
+                            res
+                        })
+                } {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if attempt < SMB_UPLOAD_MAX_RETRIES
+                            && is_retryable_smb_upload_error(&err, false)
+                        {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+
+                let file = match resource {
+                    Resource::File(f) => Arc::new(f),
+                    other => {
+                        close_resource(other).await;
+                        return Err(StorageError::InvalidPath(format!(
+                            "'{win_rel}' is not a file"
+                        )));
+                    }
+                };
+
+                if known_len.is_none() {
+                    known_len = file.get_len().await.ok();
+                }
+                if throttle.is_none() {
+                    throttle = Some(ProgressThrottle::new(
+                        on_progress_slot.take(),
+                        TransferDirection::Download,
+                        known_len.unwrap_or(0),
+                    ));
+                }
+
+                raw_writer.set_len(written_offset).await?;
+                raw_writer.seek(SeekFrom::Start(written_offset)).await?;
+                let negotiated = self.negotiated.read().await.clone();
+                let mut writer = tokio::io::BufWriter::with_capacity(
+                    SMB_LOCAL_IO_BUFFER_BYTES,
+                    &mut raw_writer,
+                );
+                let mut local_write_failed = false;
+                let start_offset = written_offset;
+                let attempt_res = {
+                    let mut sink = AsyncWriteProgressSink {
+                        writer: &mut writer,
+                        written_bytes: &mut written_offset,
+                        throttle: throttle.as_mut(),
+                        local_write_failed: &mut local_write_failed,
+                    };
+                    stream_smb_file_adaptive_reads_from(
+                        &file,
+                        start_offset,
+                        known_len,
+                        self.config.adaptive_large_mtu,
+                        negotiated.as_ref(),
+                        &win_rel,
+                        &mut sink,
+                    )
+                    .await
+                };
+                let flush_res = writer.flush().await;
+                drop(writer);
+                let _ = tokio::time::timeout(Duration::from_secs(5), file.close()).await;
+
+                match attempt_res {
+                    Ok(total_bytes) => {
+                        flush_res?;
+                        raw_writer.sync_all().await?;
+                        drop(raw_writer);
+                        tokio::fs::rename(&tmp_dest, local_dest).await?;
+                        if let Some(ref mut t) = throttle {
+                            t.finish(total_bytes);
+                        }
+                        return Ok(total_bytes);
+                    }
+                    Err(err) => {
+                        if !local_write_failed
+                            && flush_res.is_ok()
+                            && attempt < SMB_UPLOAD_MAX_RETRIES
+                            && is_retryable_smb_upload_error(&err, false)
+                        {
+                            warn!(
+                                path = %win_rel,
+                                attempt = attempt + 1,
+                                resume_offset = written_offset,
+                                error = %err,
+                                "Transient SMB3 download failure; scheduling reconnect and offset resume"
+                            );
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            Err(StorageError::Smb(format!(
+                "SMB3 download exhausted retries for '{win_rel}'"
+            )))
         }
         .await;
-        let _ = file.close().await;
         if stream_res.is_err() {
             let _ = tokio::fs::remove_file(&tmp_dest).await;
         }
@@ -1141,7 +1407,6 @@ impl StorageBackend for Smb3StorageBackend {
         rel_path: &str,
         on_progress: Option<TransferProgressCallback>,
     ) -> Result<(String, u64), StorageError> {
-        let client = self.active_client().await;
         let (win_rel, target) = self.unc_for(rel_path)?;
         let args = FileCreateArgs::make_open_existing(
             FileAccessMask::new()
@@ -1149,10 +1414,9 @@ impl StorageBackend for Smb3StorageBackend {
                 .with_file_read_attributes(true)
                 .with_synchronize(true),
         );
-        let resource = client
-            .create_file(&target, &args)
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
+        let resource = self
+            .open_with_stale_reconnect(&win_rel, &target, &args)
+            .await?;
 
         let file = match resource {
             Resource::File(f) => Arc::new(f),
@@ -1178,8 +1442,9 @@ impl StorageBackend for Smb3StorageBackend {
                 throttle,
                 hashed_bytes: 0,
             };
-            let total_bytes = stream_smb_file_adaptive_reads(
+            let total_bytes = stream_smb_file_adaptive_reads_from(
                 &file,
+                0,
                 known_len,
                 self.config.adaptive_large_mtu,
                 negotiated.as_ref(),
@@ -1196,17 +1461,19 @@ impl StorageBackend for Smb3StorageBackend {
     }
 
     async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
-        let client = self.active_client().await;
         let (win_rel, target) = self.unc_for(rel_path)?;
         let args = FileCreateArgs::make_open_existing(
             FileAccessMask::new()
                 .with_file_read_attributes(true)
                 .with_synchronize(true),
         );
-        let resource = match client.create_file(&target, &args).await {
+        let resource = match self
+            .open_with_stale_reconnect(&win_rel, &target, &args)
+            .await
+        {
             Ok(res) => res,
-            Err(err) if is_not_found(&err) => return Ok(None),
-            Err(err) => return Err(map_smb_error(&win_rel, err)),
+            Err(StorageError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
         };
 
         let size = match resource {
@@ -1326,6 +1593,20 @@ impl StorageBackend for Smb3StorageBackend {
         }
     }
 
+    async fn transport_telemetry(&self) -> Option<StorageTransferTelemetry> {
+        let neg = self.negotiated.read().await.clone();
+        let last = self.last_upload_telemetry();
+        Some(StorageTransferTelemetry {
+            protocol: "smb3".to_string(),
+            dialect: neg.as_ref().map(|n| n.dialect.clone()),
+            encryption_cipher: neg.as_ref().and_then(|n| n.encryption_cipher.clone()),
+            large_mtu: neg.as_ref().map(|n| n.large_mtu),
+            effective_chunk_bytes: last.effective_chunk_bytes,
+            active_streams: last.active_streams,
+            resumes_used: last.resumes_used,
+        })
+    }
+
     async fn close(&self) -> Result<(), StorageError> {
         Smb3StorageBackend::close(self).await
     }
@@ -1424,14 +1705,28 @@ impl ContiguousProgressTracker {
                 }
             }
         } else {
-            self.pending
-                .entry(offset)
-                .and_modify(|existing_end| {
-                    if end > *existing_end {
-                        *existing_end = end;
+            let mut merged_start = offset;
+            let mut merged_end = end;
+            if let Some((&prev_start, &prev_end)) = self.pending.range(..=offset).next_back()
+                && prev_end >= merged_start
+            {
+                self.pending.remove(&prev_start);
+                merged_start = prev_start;
+                if prev_end > merged_end {
+                    merged_end = prev_end;
+                }
+            }
+            while let Some((&next_start, &next_end)) = self.pending.range(merged_start..).next() {
+                if next_start <= merged_end {
+                    self.pending.remove(&next_start);
+                    if next_end > merged_end {
+                        merged_end = next_end;
                     }
-                })
-                .or_insert(end);
+                } else {
+                    break;
+                }
+            }
+            self.pending.insert(merged_start, merged_end);
         }
     }
 }
@@ -1587,6 +1882,67 @@ where
     Ok(())
 }
 
+fn is_probe_fatal_error(err: &StorageError) -> bool {
+    match err {
+        StorageError::AccessDenied { .. }
+        | StorageError::AlreadyExists(_)
+        | StorageError::InvalidPath(_)
+        | StorageError::NotFound(_)
+        | StorageError::InUse { .. }
+        | StorageError::RemoteSizeMismatch { .. }
+        | StorageError::RemoteChecksumMismatch { .. }
+        | StorageError::RemoteManifestInvalid { .. }
+        | StorageError::CircuitBreakerTripped { .. }
+        | StorageError::Core(_)
+        | StorageError::S3(_) => true,
+        StorageError::Io(io_err) => {
+            if matches!(
+                io_err.kind(),
+                ErrorKind::StorageFull
+                    | ErrorKind::PermissionDenied
+                    | ErrorKind::ReadOnlyFilesystem
+                    | ErrorKind::OutOfMemory
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::NotConnected
+                    | ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+            let lower = io_err.to_string().to_ascii_lowercase();
+            [
+                "no space",
+                "disk full",
+                "disk_full",
+                "0xc000007f",
+                "c000007f",
+            ]
+            .iter()
+            .any(|n| lower.contains(n))
+        }
+        StorageError::Smb(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            [
+                "disk full",
+                "disk_full",
+                "no space",
+                "0xc000007f",
+                "c000007f",
+                "access denied",
+                "access_denied",
+                "broken pipe",
+                "connection reset",
+                "connection aborted",
+                "disconnect",
+                "channel closed",
+            ]
+            .iter()
+            .any(|n| lower.contains(n))
+        }
+    }
+}
+
 /// Runs a single bounded-timeout Large-MTU probe write. If the server does not grant sufficient
 /// SMB2 credits within `probe_timeout` (or rejects multi-credit writes), cleanly falls back to
 /// writing the exact same `probe_chunk` in `64 KiB` baseline blocks so zero data is lost.
@@ -1602,16 +1958,7 @@ where
 {
     match tokio::time::timeout(probe_timeout, write_chunk(Arc::clone(&probe_chunk), offset)).await {
         Ok(Ok(written)) => Ok((written, true)),
-        Ok(Err(err))
-            if matches!(
-                err,
-                StorageError::AccessDenied { .. }
-                    | StorageError::AlreadyExists(_)
-                    | StorageError::InvalidPath(_)
-            ) =>
-        {
-            Err(err)
-        }
+        Ok(Err(err)) if is_probe_fatal_error(&err) => Err(err),
         Ok(Err(_)) | Err(_) => {
             let mut cur_offset = offset;
             let mut total_written = 0usize;
@@ -1689,20 +2036,22 @@ where
     let step = chunk_bytes.max(1);
     let stream_count = streams.len();
     let depth = per_stream_depth.max(1);
+    let max_skew_bytes = stream_count
+        .saturating_mul(depth)
+        .saturating_mul(step)
+        .saturating_mul(4) as u64;
     let mut in_flight_per_stream = vec![0usize; stream_count];
     type SmbWriteTaskOutcome = (usize, u64, Result<usize, StorageError>);
     let mut in_flight: FuturesUnordered<tokio::task::JoinHandle<SmbWriteTaskOutcome>> =
         FuturesUnordered::new();
     let mut abort_handles: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
     let mut offset = start_offset;
-    let mut total_acked = start_offset;
     let mut first_err: Option<StorageError> = None;
 
     let settle = |done: Result<SmbWriteTaskOutcome, tokio::task::JoinError>,
                   in_flight_per_stream: &mut [usize],
                   abort_handles: &mut HashMap<u64, tokio::task::AbortHandle>,
                   tracker: &mut ContiguousProgressTracker,
-                  total_acked: &mut u64,
                   first_err: &mut Option<StorageError>,
                   on_progress: &mut P| {
         match done {
@@ -1712,8 +2061,7 @@ where
                     *slot = slot.saturating_sub(1);
                 }
                 tracker.record(chunk_off, written as u64);
-                *total_acked = total_acked.saturating_add(written as u64);
-                on_progress(*total_acked);
+                on_progress(tracker.contiguous_end());
             }
             Ok((sid, chunk_off, Err(err))) => {
                 abort_handles.remove(&chunk_off);
@@ -1741,7 +2089,6 @@ where
                 &mut in_flight_per_stream,
                 &mut abort_handles,
                 tracker,
-                &mut total_acked,
                 &mut first_err,
                 &mut on_progress,
             );
@@ -1760,7 +2107,10 @@ where
             .map(|(idx, _)| idx)
             .unwrap_or(0);
 
-        while in_flight_per_stream[best_stream] >= depth {
+        while in_flight_per_stream[best_stream] >= depth
+            || (!in_flight.is_empty()
+                && offset.saturating_sub(tracker.contiguous_end()) >= max_skew_bytes)
+        {
             let Some(done) = in_flight.next().await else {
                 break;
             };
@@ -1769,7 +2119,6 @@ where
                 &mut in_flight_per_stream,
                 &mut abort_handles,
                 tracker,
-                &mut total_acked,
                 &mut first_err,
                 &mut on_progress,
             );
@@ -1815,7 +2164,6 @@ where
                 &mut in_flight_per_stream,
                 &mut abort_handles,
                 tracker,
-                &mut total_acked,
                 &mut first_err,
                 &mut on_progress,
             );
@@ -1871,11 +2219,13 @@ async fn read_full_chunk_smb(
     Ok(buf)
 }
 
-/// Adaptive Large-MTU ordered reader (used by both `read_file_to_local` and `compute_remote_sha256`):
-/// performs a 1-credit `64 KiB` warmup read + 5s timeout-guarded Large-MTU probe, then pipelines
-/// ordered reads across an up-to-16 MiB window with automatic fallback to `64 KiB`.
-async fn stream_smb_file_adaptive_reads<S: OrderedChunkSink>(
+/// Adaptive Large-MTU ordered reader (used by both `read_file_to_local_with_progress` and
+/// `compute_remote_sha256_with_progress`): performs a 1-credit `64 KiB` warmup read + bounded
+/// timeout-guarded Large-MTU probe starting at `initial_offset`, then pipelines ordered reads
+/// across an up-to-16 MiB window with automatic fallback to `64 KiB`.
+async fn stream_smb_file_adaptive_reads_from<S: OrderedChunkSink>(
     file: &Arc<smb::File>,
+    initial_offset: u64,
     known_len: Option<u64>,
     adaptive_large_mtu: bool,
     negotiated: Option<&Smb3NegotiatedInfo>,
@@ -1884,17 +2234,19 @@ async fn stream_smb_file_adaptive_reads<S: OrderedChunkSink>(
 ) -> Result<u64, StorageError> {
     let candidate_chunk = select_adaptive_chunk_bytes(adaptive_large_mtu, negotiated, true);
     let mut effective_chunk = SMB_IO_CHUNK_BYTES;
-    let mut start_offset: u64 = 0;
+    let mut start_offset: u64 = initial_offset;
 
     if candidate_chunk > SMB_IO_CHUNK_BYTES
-        && known_len.is_none_or(|l| l > SMB_IO_CHUNK_BYTES as u64)
+        && known_len.is_none_or(|l| l.saturating_sub(start_offset) > SMB_IO_CHUNK_BYTES as u64)
     {
-        let first = read_full_chunk_smb(Arc::clone(file), 0, SMB_IO_CHUNK_BYTES, win_rel).await?;
+        let first =
+            read_full_chunk_smb(Arc::clone(file), start_offset, SMB_IO_CHUNK_BYTES, win_rel)
+                .await?;
         if first.is_empty() {
-            return Ok(0);
+            return Ok(start_offset);
         }
         sink.write_chunk(&first).await?;
-        start_offset = first.len() as u64;
+        start_offset = start_offset.saturating_add(first.len() as u64);
         if first.len() < SMB_IO_CHUNK_BYTES {
             return Ok(start_offset);
         }
@@ -1923,12 +2275,7 @@ async fn stream_smb_file_adaptive_reads<S: OrderedChunkSink>(
                         }
                         effective_chunk = candidate_chunk;
                     }
-                    Ok(Err(err))
-                        if matches!(
-                            err,
-                            StorageError::AccessDenied { .. } | StorageError::NotFound(_)
-                        ) =>
-                    {
+                    Ok(Err(err)) if is_probe_fatal_error(&err) => {
                         return Err(err);
                     }
                     Ok(Err(err)) => {
@@ -2044,11 +2391,34 @@ trait OrderedChunkSink {
     fn write_chunk(&mut self, chunk: &[u8]) -> impl Future<Output = Result<(), StorageError>>;
 }
 
+#[cfg(test)]
 struct AsyncWriteSink<'a, W>(&'a mut W);
 
+#[cfg(test)]
 impl<W: tokio::io::AsyncWrite + Unpin> OrderedChunkSink for AsyncWriteSink<'_, W> {
     async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), StorageError> {
         self.0.write_all(chunk).await?;
+        Ok(())
+    }
+}
+
+struct AsyncWriteProgressSink<'a, W> {
+    writer: &'a mut W,
+    written_bytes: &'a mut u64,
+    throttle: Option<&'a mut ProgressThrottle>,
+    local_write_failed: &'a mut bool,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> OrderedChunkSink for AsyncWriteProgressSink<'_, W> {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), StorageError> {
+        if let Err(err) = self.writer.write_all(chunk).await {
+            *self.local_write_failed = true;
+            return Err(StorageError::Io(err));
+        }
+        *self.written_bytes = self.written_bytes.saturating_add(chunk.len() as u64);
+        if let Some(ref mut t) = self.throttle {
+            t.on_bytes(*self.written_bytes);
+        }
         Ok(())
     }
 }
@@ -2324,13 +2694,6 @@ fn is_empty_dir_query_status(err: &smb::Error, saw_entries: bool) -> bool {
         Some(NTSTATUS_NO_SUCH_FILE) if !saw_entries => true,
         _ => false,
     }
-}
-
-fn is_not_found(err: &smb::Error) -> bool {
-    matches!(
-        extract_status(err),
-        Some(s) if s == Status::ObjectNameNotFound as u32 || s == Status::ObjectPathNotFound as u32
-    )
 }
 
 fn map_smb_error(path: &str, err: smb::Error) -> StorageError {
@@ -2864,17 +3227,22 @@ mod smb3_tests {
         let mut tracker = ContiguousProgressTracker::new(0);
         tracker.record(0, 100);
         assert_eq!(tracker.contiguous_end(), 100);
-        // Out-of-order chunk leaves a gap at [100..200) -> contiguous_end MUST stay at 100!
+        // Out-of-order chunks leave a gap at [100..200) and coalesce adjacent ranges into 1 entry.
         tracker.record(200, 100);
         tracker.record(300, 100);
+        tracker.record(500, 100);
+        tracker.record(400, 100);
         assert_eq!(tracker.contiguous_end(), 100);
+        assert_eq!(tracker.pending.len(), 1);
+        assert_eq!(tracker.pending.get(&200), Some(&600));
         // Duplicate / zero-length chunks are harmless.
         tracker.record(0, 50);
         tracker.record(100, 0);
         assert_eq!(tracker.contiguous_end(), 100);
         // Filling the gap merges all pending contiguous segments at once.
         tracker.record(100, 100);
-        assert_eq!(tracker.contiguous_end(), 400);
+        assert_eq!(tracker.contiguous_end(), 600);
+        assert!(tracker.pending.is_empty());
         tracker.reset_to(150);
         assert_eq!(tracker.contiguous_end(), 150);
 
@@ -3065,5 +3433,164 @@ mod smb3_tests {
         .unwrap_err();
         assert!(is_retryable_smb_upload_error(&err, false));
         assert!(fail_tracker.contiguous_end() <= 300);
+
+        // 6. Probe fails fast on DiskFull and broken transport without wasting 64 KiB fallback writes.
+        let disk_full_calls = Arc::new(AtomicUsize::new(0));
+        let df_ref = Arc::clone(&disk_full_calls);
+        let df_err = probe_large_mtu_write(
+            Arc::from(vec![1u8; SMB_IO_CHUNK_BYTES * 2]),
+            0,
+            Duration::from_secs(2),
+            move |_chunk, _off| {
+                let c = Arc::clone(&df_ref);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Err(StorageError::Smb(
+                        "STATUS_DISK_FULL (0xC000007F)".to_string(),
+                    ))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(df_err.to_string().contains("DISK_FULL"));
+        assert_eq!(disk_full_calls.load(Ordering::SeqCst), 1);
+
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        let rc_ref = Arc::clone(&reset_calls);
+        let reset_err = probe_large_mtu_write(
+            Arc::from(vec![1u8; SMB_IO_CHUNK_BYTES * 2]),
+            0,
+            Duration::from_secs(2),
+            move |_chunk, _off| {
+                let c = Arc::clone(&rc_ref);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Err(StorageError::Io(std::io::Error::new(
+                        ErrorKind::ConnectionReset,
+                        "connection reset",
+                    )))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(reset_err, StorageError::Io(_)));
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
+
+        // 7. Multi-stream skew bounding pauses runaway dispatch when one stream lags behind.
+        let skew_payload = vec![0xABu8; 4000];
+        let max_seen_skew = Arc::new(AtomicUsize::new(0));
+        let completed_zero = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let skew_ref = Arc::clone(&max_seen_skew);
+        let c0_ref = Arc::clone(&completed_zero);
+        let mut skew_reader = std::io::Cursor::new(skew_payload.clone());
+        let mut skew_tracker = ContiguousProgressTracker::new(0);
+        let mut monotonic_progress = Vec::new();
+        let total_skew = run_multistream_pipelined_writes(
+            &mut skew_reader,
+            0,
+            100,
+            &[0usize, 1usize],
+            2,
+            &mut skew_tracker,
+            move |_sid, chunk, off| {
+                let skew_max = Arc::clone(&skew_ref);
+                let c0 = Arc::clone(&c0_ref);
+                async move {
+                    if !c0.load(Ordering::SeqCst) {
+                        skew_max.fetch_max(off as usize, Ordering::SeqCst);
+                    }
+                    if off == 0 {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        c0.store(true, Ordering::SeqCst);
+                    }
+                    Ok(chunk.len())
+                }
+            },
+            |contiguous| monotonic_progress.push(contiguous),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total_skew, skew_payload.len() as u64);
+        // max_skew_bytes = 2 streams * 2 depth * 100 step * 4 = 1600 B; offset 0 blocks further dispatch past 1600 B!
+        assert!(
+            max_seen_skew.load(Ordering::SeqCst) <= 1600,
+            "expected bounded skew <= 1600, got {}",
+            max_seen_skew.load(Ordering::SeqCst)
+        );
+        assert!(monotonic_progress.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(
+            monotonic_progress.last().copied(),
+            Some(skew_payload.len() as u64)
+        );
+
+        // 8. Concurrent stale-session reconnect coordination performs a single reconnect and never closes healthy replacements.
+        let slot = Arc::new(SessionSlot::new(100usize));
+        let connect_calls = Arc::new(AtomicUsize::new(0));
+        let closed_ids = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let (_, gen0) = slot.get_with_gen().await;
+        assert_eq!(gen0, 0);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let s = Arc::clone(&slot);
+            let cc = Arc::clone(&connect_calls);
+            let cl = Arc::clone(&closed_ids);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                s.reconnect_if_stale(
+                    gen0,
+                    || {
+                        let cc = Arc::clone(&cc);
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let id = 200 + cc.fetch_add(1, Ordering::SeqCst);
+                            Ok::<usize, StorageError>(id)
+                        }
+                    },
+                    |old| {
+                        let cl = Arc::clone(&cl);
+                        async move {
+                            cl.lock().expect("lock").push(*old);
+                        }
+                    },
+                )
+                .await
+            }));
+        }
+        let r1 = handles.remove(0).await.unwrap().unwrap();
+        let r2 = handles.remove(0).await.unwrap().unwrap();
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*r1.0, 200);
+        assert_eq!(*r2.0, 200);
+        assert_eq!(r1.1, 1);
+        assert_eq!(r2.1, 1);
+        assert_eq!(*closed_ids.lock().unwrap(), vec![100]);
+
+        // A later failure observing generation 1 DOES reconnect and closes 200 (not 201).
+        let (r3_val, r3_gen) = slot
+            .reconnect_if_stale(
+                r1.1,
+                || async {
+                    let id = 200 + connect_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok::<usize, StorageError>(id)
+                },
+                |old| {
+                    let cl = Arc::clone(&closed_ids);
+                    async move {
+                        cl.lock().expect("lock").push(*old);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*r3_val, 201);
+        assert_eq!(r3_gen, 2);
+        assert_eq!(*slot.get().await, 201);
+        assert_eq!(*closed_ids.lock().unwrap(), vec![100, 200]);
     }
 }

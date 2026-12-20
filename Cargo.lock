@@ -851,6 +851,7 @@ dependencies = [
  "db2worm-core",
  "db2worm-db-mssql",
  "db2worm-storage",
+ "futures-util",
  "tempfile",
  "thiserror",
  "tokio",

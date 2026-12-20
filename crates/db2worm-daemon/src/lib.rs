@@ -63,12 +63,13 @@ pub use doctor::{
 pub use executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
     execute_named_backup_job, execute_named_backup_job_with_op_id,
-    execute_named_backup_job_with_options, execute_named_backup_job_with_progress,
-    execute_one_time_disaster_restore, execute_one_time_disaster_restore_with_progress,
-    execute_scheduled_action, execute_scheduled_action_with_job_options,
-    execute_scheduled_action_with_options, execute_standby_mirror_task,
-    execute_standby_mirror_task_with_progress, format_restore_test_target_label,
-    load_observed_worm_level, promote_standby_mirror_task, save_observed_worm_level,
+    execute_named_backup_job_with_options, execute_named_backup_job_with_override,
+    execute_named_backup_job_with_progress, execute_one_time_disaster_restore,
+    execute_one_time_disaster_restore_with_progress, execute_scheduled_action,
+    execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
+    execute_standby_mirror_task, execute_standby_mirror_task_with_progress,
+    format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
+    save_observed_worm_level,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -726,6 +727,7 @@ impl JobProgressHandle {
         let dir_str = match direction {
             db2worm_storage::TransferDirection::Upload => "upload",
             db2worm_storage::TransferDirection::VerifyRead => "verify_read",
+            db2worm_storage::TransferDirection::Download => "download",
         };
         let now = Utc::now();
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
@@ -964,6 +966,20 @@ pub struct JobCoordinator {
     last_tick_utc: Mutex<Option<DateTime<Utc>>>,
     running_count: Arc<AtomicUsize>,
     shutting_down: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+}
+
+async fn wait_for_shutdown_flag(flag: &AtomicBool, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+    }
 }
 
 impl Default for JobCoordinator {
@@ -987,6 +1003,7 @@ impl JobCoordinator {
             last_tick_utc: Mutex::new(None),
             running_count: Arc::new(AtomicUsize::new(0)),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -997,6 +1014,7 @@ impl JobCoordinator {
 
     pub fn mark_shutting_down(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
     }
 
     #[must_use]
@@ -1390,6 +1408,18 @@ impl JobCoordinator {
     }
 
     fn mark_cancelled_before_start(&self, op_id: OperationId, action: ScheduledAction) {
+        self.mark_aborted_before_start(op_id, action, "Cancelled by operator before start");
+    }
+
+    fn mark_aborted_on_shutdown(&self, op_id: OperationId, action: ScheduledAction) {
+        self.mark_aborted_before_start(
+            op_id,
+            action,
+            "Aborted before start due to daemon shutdown",
+        );
+    }
+
+    fn mark_aborted_before_start(&self, op_id: OperationId, action: ScheduledAction, reason: &str) {
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&op_id.to_string())
             && entry.finished_at_utc.is_none()
@@ -1410,7 +1440,7 @@ impl JobCoordinator {
                 action,
                 succeeded_dbs: Vec::new(),
                 failed_dbs: Vec::new(),
-                preflight_warnings: vec!["Cancelled by operator before start".to_string()],
+                preflight_warnings: vec![reason.to_string()],
                 alert_decision: "cancelled".to_string(),
                 dead_man_pinged: false,
             });
@@ -1483,6 +1513,8 @@ impl JobCoordinator {
             cancel_handle.clone(),
         );
         let exec_lock = Arc::clone(&self.execution_lock);
+        let shutdown_flag = Arc::clone(&self.shutting_down);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
             let _guard = tokio::select! {
                 biased;
@@ -1491,10 +1523,20 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
+                () = wait_for_shutdown_flag(&shutdown_flag, &shutdown_notify) => {
+                    state.coordinator.mark_aborted_on_shutdown(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
                 g = exec_lock.lock() => g,
             };
             if cancel_handle.is_cancelled() {
                 state.coordinator.mark_cancelled_before_start(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
+            if state.coordinator.is_shutting_down() {
+                state.coordinator.mark_aborted_on_shutdown(op_id, action);
                 run_guard.mark_completed();
                 return;
             }
@@ -1599,6 +1641,8 @@ impl JobCoordinator {
             cancel_handle.clone(),
         );
         let exec_lock = Arc::clone(&self.execution_lock);
+        let shutdown_flag = Arc::clone(&self.shutting_down);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
             let _guard = tokio::select! {
                 biased;
@@ -1607,10 +1651,20 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
+                () = wait_for_shutdown_flag(&shutdown_flag, &shutdown_notify) => {
+                    state.coordinator.mark_aborted_on_shutdown(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
                 g = exec_lock.lock() => g,
             };
             if cancel_handle.is_cancelled() {
                 state.coordinator.mark_cancelled_before_start(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
+            if state.coordinator.is_shutting_down() {
+                state.coordinator.mark_aborted_on_shutdown(op_id, action);
                 run_guard.mark_completed();
                 return;
             }
@@ -1697,6 +1751,8 @@ impl JobCoordinator {
         let mut run_guard =
             self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
         let exec_lock = Arc::clone(&self.execution_lock);
+        let shutdown_flag = Arc::clone(&self.shutting_down);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
             let _guard = tokio::select! {
                 biased;
@@ -1707,12 +1763,26 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
+                () = wait_for_shutdown_flag(&shutdown_flag, &shutdown_notify) => {
+                    state
+                        .coordinator
+                        .mark_aborted_on_shutdown(op_id, ScheduledAction::RestoreTest);
+                    run_guard.mark_completed();
+                    return;
+                }
                 g = exec_lock.lock() => g,
             };
             if cancel_handle.is_cancelled() {
                 state
                     .coordinator
                     .mark_cancelled_before_start(op_id, ScheduledAction::RestoreTest);
+                run_guard.mark_completed();
+                return;
+            }
+            if state.coordinator.is_shutting_down() {
+                state
+                    .coordinator
+                    .mark_aborted_on_shutdown(op_id, ScheduledAction::RestoreTest);
                 run_guard.mark_completed();
                 return;
             }
@@ -1813,6 +1883,8 @@ impl JobCoordinator {
             cancel_handle.clone(),
         );
         let exec_lock = Arc::clone(&self.execution_lock);
+        let shutdown_flag = Arc::clone(&self.shutting_down);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
             let _guard = tokio::select! {
                 biased;
@@ -1823,12 +1895,26 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
+                () = wait_for_shutdown_flag(&shutdown_flag, &shutdown_notify) => {
+                    state
+                        .coordinator
+                        .mark_aborted_on_shutdown(op_id, ScheduledAction::RestoreTest);
+                    run_guard.mark_completed();
+                    return;
+                }
                 g = exec_lock.lock() => g,
             };
             if cancel_handle.is_cancelled() {
                 state
                     .coordinator
                     .mark_cancelled_before_start(op_id, ScheduledAction::RestoreTest);
+                run_guard.mark_completed();
+                return;
+            }
+            if state.coordinator.is_shutting_down() {
+                state
+                    .coordinator
+                    .mark_aborted_on_shutdown(op_id, ScheduledAction::RestoreTest);
                 run_guard.mark_completed();
                 return;
             }
@@ -1897,8 +1983,23 @@ impl JobCoordinator {
         let mut run_guard =
             self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle);
         let exec_lock = Arc::clone(&self.execution_lock);
+        let shutdown_flag = Arc::clone(&self.shutting_down);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
-            let _guard = exec_lock.lock().await;
+            let _guard = tokio::select! {
+                biased;
+                () = wait_for_shutdown_flag(&shutdown_flag, &shutdown_notify) => {
+                    state.coordinator.mark_aborted_on_shutdown(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
+                g = exec_lock.lock() => g,
+            };
+            if state.coordinator.is_shutting_down() {
+                state.coordinator.mark_aborted_on_shutdown(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
             state
                 .coordinator
                 .mark_running(op_id, &dedup_key, &state.catalog);
@@ -2060,13 +2161,9 @@ pub(crate) fn save_scheduler_watermark(
         return Err(err);
     }
     drop(file);
-    #[cfg(windows)]
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
-    }
-    if let Err(err) = std::fs::rename(&tmp, &target) {
+    if let Err(err) = db2worm_core::atomic_replace_file(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(err);
+        return Err(std::io::Error::other(err.to_string()));
     }
     Ok(())
 }

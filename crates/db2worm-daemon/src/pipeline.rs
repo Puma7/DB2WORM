@@ -1306,6 +1306,39 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
     disk_guard: Option<&DiskGuardConfig>,
     progress: Option<&crate::JobProgressHandle>,
 ) -> Result<usize, PipelineError> {
+    replay_pending_uploads_with_options(
+        cfg,
+        archiver,
+        backend,
+        catalog,
+        database_name,
+        source_id,
+        archive_password,
+        observed_worm_level,
+        disk_guard,
+        progress,
+        false,
+    )
+    .await
+}
+
+/// Same as [`replay_pending_uploads_with_disk_guard_and_progress`], additionally propagating
+/// an explicit operator `override_stuck_part_breaker` flag to `UploadOptions` when recovering
+/// from WORM-locked `.part` leftovers.
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_pending_uploads_with_options(
+    cfg: &DaemonConfig,
+    archiver: Option<&SevenZipArchiver>,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: Option<&str>,
+    source_id: Option<&str>,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: Option<&DiskGuardConfig>,
+    progress: Option<&crate::JobProgressHandle>,
+    override_stuck_part_breaker: bool,
+) -> Result<usize, PipelineError> {
     let pending = list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?;
     if pending.is_empty() {
         return Ok(0);
@@ -1435,8 +1468,40 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
                             let (remote_sha, _) =
                                 backend.compute_remote_sha256(&archive_rel).await?;
                             if remote_sha.eq_ignore_ascii_case(&m.archive_sha256) {
+                                let mut sidecar_warning: Option<String> = None;
+                                if let Some(ref sc) = m.recovery_sidecar {
+                                    let sidecar_rel =
+                                        db2worm_storage::join_rel(&target_dir, &sc.file_name);
+                                    let sc_present =
+                                        backend.file_size(&sidecar_rel).await.ok().flatten()
+                                            == Some(sc.size_bytes);
+                                    if !sc_present {
+                                        let msg = format!(
+                                            "Finalized already-published {} segment '{}' ({}), but recovery sidecar '{}' is missing or size-mismatched on WORM storage",
+                                            m.backup_kind.as_str(),
+                                            m.database_name,
+                                            m.archive_file_name,
+                                            sc.file_name
+                                        );
+                                        warn!(
+                                            operation_id = %op_id,
+                                            db = %m.database_name,
+                                            sidecar = %sidecar_rel,
+                                            "{msg}"
+                                        );
+                                        sidecar_warning = Some(msg);
+                                    }
+                                }
                                 if let Ok(cat) = catalog.lock() {
                                     cat.record_backup(&cfg.storage.target_id, &archive_rel, &m)?;
+                                    if let Some(warn_msg) = sidecar_warning {
+                                        let _ = cat.record_audit_event(&AuditEvent::failure(
+                                            op_id,
+                                            "backup.pending_sidecar_missing",
+                                            "W_SIDECAR_MISSING",
+                                            warn_msg,
+                                        ));
+                                    }
                                     let _ = cat.record_audit_event(&AuditEvent::success(
                                         op_id,
                                         "backup.pending_replayed",
@@ -1993,6 +2058,7 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
                     == RemoteVerifyMode::FullSha256,
                 local_recovery_sidecar_path: local_sidecar_path.clone(),
                 allow_idempotent_retry: true,
+                override_stuck_part_breaker,
                 ..Default::default()
             };
             let replay_label = format!("Replay: {}", manifest.archive_file_name);
@@ -2144,6 +2210,8 @@ pub struct PipelineExecutionOptions {
     pub recovery_parity_k: Option<u8>,
     /// Optional pre-resolved external LZLab 0.7.2 (CLI 3) binary adapter.
     pub lzlab: Option<LzLabArchiver>,
+    /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
+    pub override_stuck_part_breaker: bool,
 }
 
 impl Default for PipelineExecutionOptions {
@@ -2164,6 +2232,7 @@ impl Default for PipelineExecutionOptions {
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
             recovery_parity_k: None,
             lzlab: None,
+            override_stuck_part_breaker: false,
         }
     }
 }
@@ -2286,7 +2355,7 @@ pub async fn execute_backup_pipeline_with_options(
     // interrupted committed LOG or regular MS SQL FULL base for this DB so LSN and differential
     // chains remain intact (#20, #115)!
     if !opts.preflight_already_verified && !copy_only {
-        replay_pending_uploads_with_disk_guard_and_progress(
+        replay_pending_uploads_with_options(
             cfg,
             archiver,
             backend,
@@ -2297,6 +2366,7 @@ pub async fn execute_backup_pipeline_with_options(
             observed_worm_level,
             Some(disk_guard),
             opts.progress.as_ref(),
+            opts.override_stuck_part_breaker,
         )
         .await?;
     }
@@ -3085,17 +3155,13 @@ pub async fn execute_backup_pipeline_with_options(
     }
 
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> optional sidecar -> .manifest.json)
-    if !is_protected_commit
-        && opts
-            .progress
-            .as_ref()
-            .is_some_and(crate::JobProgressHandle::is_cancelled)
-    {
-        return Err(PipelineError::Cancelled);
-    }
+    // Atomically cross into ProtectedCancelPhase::Uploading so cancel requests never race into the
+    // upload window and strand a WORM-locked `.part` file.
     if let Some(ref p) = opts.progress {
-        if !is_protected_commit {
-            p.set_protected_phase(Some(crate::ProtectedCancelPhase::Uploading));
+        if !is_protected_commit
+            && !p.try_enter_protected_phase(crate::ProtectedCancelPhase::Uploading)
+        {
+            return Err(PipelineError::Cancelled);
         }
         p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
     }
@@ -3104,6 +3170,7 @@ pub async fn execute_backup_pipeline_with_options(
         verify_remote_archive_sha256: cfg.storage.remote_verify_mode
             == RemoteVerifyMode::FullSha256,
         local_recovery_sidecar_path: local_sidecar_path.clone(),
+        override_stuck_part_breaker: opts.override_stuck_part_breaker,
         ..Default::default()
     };
     let upload_started = Instant::now();
@@ -3124,6 +3191,7 @@ pub async fn execute_backup_pipeline_with_options(
     let upload_elapsed = upload_started.elapsed();
     let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
     let upload_throughput = format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
+    let telemetry = backend.transport_telemetry().await;
     info!(
         operation_id = %op_id,
         db = %manifest.database_name,
@@ -3132,6 +3200,12 @@ pub async fn execute_backup_pipeline_with_options(
         upload_elapsed_ms,
         throughput = %upload_throughput,
         remote_verify_mode = cfg.storage.remote_verify_mode.as_str(),
+        transport_protocol = telemetry.as_ref().map(|t| t.protocol.as_str()).unwrap_or("generic"),
+        smb_dialect = telemetry.as_ref().and_then(|t| t.dialect.as_deref()).unwrap_or("-"),
+        smb_cipher = telemetry.as_ref().and_then(|t| t.encryption_cipher.as_deref()).unwrap_or("-"),
+        effective_chunk_bytes = telemetry.as_ref().map(|t| t.effective_chunk_bytes).unwrap_or(0),
+        active_streams = telemetry.as_ref().map(|t| t.active_streams).unwrap_or(0),
+        resumes_used = telemetry.as_ref().map(|t| t.resumes_used).unwrap_or(0),
         "Backup archive upload throughput recorded"
     );
 
@@ -4314,6 +4388,12 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             ));
         }
     };
+    let dl_progress_cb = progress.map(|p| {
+        let handle = p.clone();
+        Arc::new(move |ev: db2worm_storage::TransferProgress| {
+            handle.update_transfer_progress(ev.direction, ev.bytes_done, ev.total_bytes);
+        }) as TransferProgressCallback
+    });
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
@@ -4321,6 +4401,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
         on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
         lzlab: restore_lzlab.as_ref(),
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
+        transfer_progress: dl_progress_cb,
     };
 
     let run_res: Result<RestoreTestRecord, PipelineError> = async {
@@ -5371,6 +5452,7 @@ mod tests {
         struct FailOnceUploadBackend {
             inner: LocalStorageBackend,
             fail_next_write: AtomicBool,
+            simulate_locked_parts: AtomicBool,
         }
         #[async_trait]
         impl StorageBackend for FailOnceUploadBackend {
@@ -5382,6 +5464,23 @@ mod tests {
                 rel_dir: &str,
             ) -> Result<Vec<db2worm_storage::RemoteEntry>, StorageError> {
                 self.inner.list_dir(rel_dir).await
+            }
+            async fn list_part_files(
+                &self,
+                rel_dir: &str,
+            ) -> Result<Vec<db2worm_storage::RemoteEntry>, StorageError> {
+                if self.simulate_locked_parts.load(Ordering::SeqCst) {
+                    let old_ts = Some(Utc::now() - chrono::Duration::hours(2));
+                    return Ok((1..=3)
+                        .map(|idx| db2worm_storage::RemoteEntry {
+                            name: format!("stuck_{idx}.part"),
+                            is_dir: false,
+                            size_bytes: 4 * db2worm_core::GIB,
+                            modified_at_utc: old_ts,
+                        })
+                        .collect());
+                }
+                self.inner.list_part_files(rel_dir).await
             }
             async fn write_file_from_local(
                 &self,
@@ -5419,6 +5518,15 @@ mod tests {
                 self.inner.overwrite_existing(rel_path, data).await
             }
             async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                if self.simulate_locked_parts.load(Ordering::SeqCst)
+                    && rel_path.contains("stuck_")
+                    && rel_path.ends_with(".part")
+                {
+                    return Err(StorageError::AccessDenied {
+                        path: rel_path.to_string(),
+                        detail: "simulated WORM-locked .part file".to_string(),
+                    });
+                }
                 self.inner.delete_file(rel_path).await
             }
         }
@@ -5492,6 +5600,7 @@ mod tests {
         let backend = FailOnceUploadBackend {
             inner: LocalStorageBackend::new(&nas_dir).unwrap(),
             fail_next_write: AtomicBool::new(true),
+            simulate_locked_parts: AtomicBool::new(false),
         };
         let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
         let producer = MockProducer {
@@ -5566,7 +5675,8 @@ mod tests {
             "DB #2 cleanup MUST NEVER delete DB #1's pending .trn (#114)!"
         );
 
-        // 3) Replay DB #1's pending `ArchiveFormat::None` LOG with `archiver = None` -> succeeds (#115)!
+        // 3) Replay DB #1's pending `ArchiveFormat::None` LOG with `archiver = None` -> succeeds
+        //    (LOG backups bypass the stuck-`.part` breaker so LSN chains are never broken, #115)!
         let replayed = replay_pending_uploads(
             &cfg,
             None,
@@ -5580,6 +5690,66 @@ mod tests {
         .unwrap();
         assert_eq!(replayed, 1);
         assert!(list_pending_uploads(&cfg.data_dir, Some("db_one")).is_empty());
+
+        // 3b) A regular MS SQL FULL committed into `pending_uploads` IS blocked by 3 stuck `.part`
+        //     files on default replay, and succeeds when `override_stuck_part_breaker = true`!
+        backend.fail_next_write.store(true, Ordering::SeqCst);
+        let full_fail_err = execute_backup_pipeline_with_options(
+            &cfg,
+            &producer,
+            None,
+            &backend,
+            &catalog,
+            "db_full_breaker",
+            BackupKind::Full,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Configured,
+            &guard,
+            &raw_flat_opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(full_fail_err, PipelineError::Storage(_)));
+        assert_eq!(
+            list_pending_uploads(&cfg.data_dir, Some("db_full_breaker")).len(),
+            1
+        );
+        backend.simulate_locked_parts.store(true, Ordering::SeqCst);
+        let breaker_err = replay_pending_uploads(
+            &cfg,
+            None,
+            &backend,
+            &catalog,
+            Some("db_full_breaker"),
+            None,
+            WormProtectionLevel::Configured,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            breaker_err,
+            PipelineError::Storage(db2worm_storage::StorageError::CircuitBreakerTripped { .. })
+        ));
+        let full_replayed = replay_pending_uploads_with_options(
+            &cfg,
+            None,
+            &backend,
+            &catalog,
+            Some("db_full_breaker"),
+            None,
+            None,
+            WormProtectionLevel::Configured,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        backend.simulate_locked_parts.store(false, Ordering::SeqCst);
+        assert_eq!(full_replayed, 1);
+        assert!(list_pending_uploads(&cfg.data_dir, Some("db_full_breaker")).is_empty());
 
         // 4) Automated restore test on flat `ArchiveFormat::None` backup works with `archiver = None` (#115)!
         let rt = execute_automated_restore_test_with_timelines(

@@ -686,4 +686,98 @@ mod tests {
         assert!(matches!(err, NotifyError::HttpStatus { status: 503, .. }));
         srv.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn smtp_transient_450_reply_does_not_abort_remaining_recipients() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Serve up to 2 connections (lettre may reuse or open a second connection after 450).
+            for _ in 0..4 {
+                let Ok((sock, _)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap_or(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timeout",
+                        )))
+                else {
+                    break;
+                };
+                let (reader, mut writer) = sock.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let _ = writer.write_all(b"220 mock.local ESMTP\r\n").await;
+                let mut in_data = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if in_data {
+                        if line == "." {
+                            in_data = false;
+                            let _ = writer.write_all(b"250 2.0.0 OK\r\n").await;
+                        }
+                        continue;
+                    }
+                    let upper = line.to_ascii_uppercase();
+                    if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                        let _ = writer
+                            .write_all(b"250-mock.local\r\n250 SIZE 10485760\r\n")
+                            .await;
+                    } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RSET") {
+                        let _ = writer.write_all(b"250 2.1.0 OK\r\n").await;
+                    } else if upper.starts_with("RCPT TO:") {
+                        if line.contains("busy@example.com") {
+                            let _ = writer
+                                .write_all(b"450 4.2.1 Mailbox temporarily busy\r\n")
+                                .await;
+                        } else {
+                            let _ = writer.write_all(b"250 2.1.5 OK\r\n").await;
+                        }
+                    } else if upper == "DATA" {
+                        in_data = true;
+                        let _ = writer
+                            .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                            .await;
+                    } else if upper == "QUIT" {
+                        let _ = writer.write_all(b"221 2.0.0 Bye\r\n").await;
+                        break;
+                    } else {
+                        let _ = writer.write_all(b"250 OK\r\n").await;
+                    }
+                }
+            }
+        });
+
+        let notifier = Notifier::new(NotifyConfig {
+            smtp: Some(SmtpConfig {
+                host: "127.0.0.1".to_string(),
+                port: addr.port(),
+                username: String::new(),
+                password: None,
+                from: "ops@example.com".to_string(),
+                to: vec!["busy@example.com".to_string(), "ok@example.com".to_string()],
+                tls_mode: SmtpTlsMode::None,
+            }),
+            allow_insecure_local_urls: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let report = notifier
+            .dispatch_report(&NotificationMessage {
+                operation_id: db2worm_core::OperationId::new(),
+                severity: "CRITICAL".to_string(),
+                title: "Transient test".to_string(),
+                body: "Body".to_string(),
+            })
+            .await;
+        assert_eq!(
+            report.delivered_count, 1,
+            "second recipient must still be delivered after 450 on first recipient: {:?}",
+            report.errors
+        );
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].to_string().contains("busy@example.com"));
+        srv.abort();
+    }
 }

@@ -903,6 +903,93 @@ mod tests {
         assert!(diff_del_ids.contains(&m_before_full_diff.backup_id));
         assert!(diff_del_ids.contains(&m_wrong_base_diff.backup_id));
 
+        // Concurrent/clock-skewed DIFF or FULL whose `last_lsn > retained_log.last_lsn` MUST NOT
+        // be selected as the LOG's base anchor (otherwise expired bridge LOGs before that anchor
+        // would be pruned!), while exact equality `last_lsn == retained_log.last_lsn` IS a valid anchor.
+        let m_ahead_diff = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff - Duration::minutes(2),
+            "160",
+            "250",
+            "g-ahead-diff",
+            Some("g-f1"),
+            "fork-1",
+        );
+        let m_ahead_full = mk_lsn_manifest(
+            BackupKind::Full,
+            cutoff - Duration::minutes(1),
+            "180",
+            "260",
+            "g-ahead-full",
+            None,
+            "fork-1",
+        );
+        let mut lsn_ancestry_set = bridge_set.clone();
+        lsn_ancestry_set.push(m_ahead_diff.clone());
+        lsn_ancestry_set.push(m_ahead_full.clone());
+        let lsn_anc_ret = plan_retention(&lsn_ancestry_set, &default_pol, now);
+        let lsn_anc_del: std::collections::HashSet<_> =
+            lsn_anc_ret.deletable.iter().map(|m| m.backup_id).collect();
+        // True ancestor FULL (`last_lsn=100`) and bridge LOG (`100..150`) MUST stay protected;
+        // the clock-skewed ahead DIFF (`last_lsn=250`) and ahead FULL (`last_lsn=260`) are NOT ancestors of LOG (`last_lsn=200`).
+        assert!(!lsn_anc_del.contains(&m_bridge_full.backup_id));
+        assert!(!lsn_anc_del.contains(&m_bridge_log_a.backup_id));
+        assert!(lsn_anc_del.contains(&m_ahead_diff.backup_id));
+        assert!(lsn_anc_del.contains(&m_ahead_full.backup_id));
+
+        // Boundary check (`cand_last_lsn == target_last_lsn`, kills `<=` -> `<` mutants on both FULL and DIFF).
+        let eq_full = mk_lsn_manifest(
+            BackupKind::Full,
+            cutoff - Duration::minutes(30),
+            "100",
+            "200",
+            "g-eq-full",
+            None,
+            "fork-eq",
+        );
+        let eq_diff = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff - Duration::minutes(15),
+            "150",
+            "200",
+            "g-eq-diff",
+            Some("g-eq-full"),
+            "fork-eq",
+        );
+        let eq_log = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff + Duration::minutes(5),
+            "200",
+            "200",
+            "g-eq-log",
+            None,
+            "fork-eq",
+        );
+        let eq_fresh = mk_lsn_manifest(
+            BackupKind::Full,
+            now - Duration::hours(1),
+            "201",
+            "300",
+            "g-eq-fresh",
+            None,
+            "fork-eq",
+        );
+        let eq_ret = plan_retention(
+            &[
+                eq_full.clone(),
+                eq_diff.clone(),
+                eq_log.clone(),
+                eq_fresh.clone(),
+            ],
+            &default_pol,
+            now,
+        );
+        let eq_del: std::collections::HashSet<_> =
+            eq_ret.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(!eq_del.contains(&eq_full.backup_id));
+        assert!(!eq_del.contains(&eq_diff.backup_id));
+        assert_eq!(eq_ret.protected_by_chain, 2);
+
         // Retained LOG without LSN metadata falls back to timestamp-based bridge protection
         // (protects expired LOGs >= anchor, deletes expired LOGs < anchor).
         let mut m_no_lsn_retained = mk_manifest_at(

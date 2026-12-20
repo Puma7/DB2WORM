@@ -27,7 +27,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Notify;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 /// Upper bound on captured `7z` stdout (16 MiB) to prevent OOM on rogue/corrupt `-slt` listings (#34).
@@ -258,6 +258,11 @@ pub fn validate_extra_7z_switch(raw: &str) -> Result<(), ArchiverError> {
             "7-Zip thread switch '{raw}' must be 'off' or a bounded thread count 1..=16 (avoid unbounded CPU/RAM saturation)"
         )));
     }
+    if *matched_prefix == "-mem=" && !val.eq_ignore_ascii_case("aes256") {
+        return Err(ArchiverError::UnsupportedConfig(format!(
+            "7-Zip encryption method switch '{raw}' must be AES256 (weak ZipCrypto is disallowed)"
+        )));
+    }
     if matches!(*matched_prefix, "-m0=" | "-m1=" | "-m2=") {
         validate_7z_method_params(raw, val)?;
     }
@@ -438,8 +443,10 @@ pub struct SevenZipArchiver {
 }
 
 impl SevenZipArchiver {
-    pub fn new(config: SevenZipConfig) -> Result<Self, ArchiverError> {
+    pub fn new(mut config: SevenZipConfig) -> Result<Self, ArchiverError> {
         config.validate()?;
+        config.binary_path =
+            std::fs::canonicalize(&config.binary_path).unwrap_or(config.binary_path);
         Ok(Self { config })
     }
 
@@ -674,12 +681,12 @@ impl SevenZipArchiver {
         {
             Ok(out) => out,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_archive).await;
+                remove_file_with_retry(&tmp_archive).await;
                 return Err(err);
             }
         };
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_archive).await;
+            remove_file_with_retry(&tmp_archive).await;
             return Err(ArchiverError::CommandFailed {
                 code: output.status.code(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -696,7 +703,7 @@ impl SevenZipArchiver {
             });
         }
         if hooks.is_cancelled() {
-            let _ = tokio::fs::remove_file(&tmp_archive).await;
+            remove_file_with_retry(&tmp_archive).await;
             return Err(ArchiverError::Cancelled);
         }
         // Verify & hash the temporary archive BEFORE replacing any live `output_archive` (#76).
@@ -705,7 +712,7 @@ impl SevenZipArchiver {
             .test_archive_verified_with_hooks(&tmp_archive, valid_password, hooks)
             .await
         {
-            let _ = tokio::fs::remove_file(&tmp_archive).await;
+            remove_file_with_retry(&tmp_archive).await;
             return Err(err);
         }
         let hash_path = tmp_archive.clone();
@@ -718,20 +725,20 @@ impl SevenZipArchiver {
         {
             Ok(Ok(Some(pair))) => pair,
             Ok(Ok(None)) => {
-                let _ = tokio::fs::remove_file(&tmp_archive).await;
+                remove_file_with_retry(&tmp_archive).await;
                 return Err(ArchiverError::Cancelled);
             }
             Ok(Err(err)) => {
-                let _ = tokio::fs::remove_file(&tmp_archive).await;
+                remove_file_with_retry(&tmp_archive).await;
                 return Err(err.into());
             }
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_archive).await;
+                remove_file_with_retry(&tmp_archive).await;
                 return Err(err);
             }
         };
         if let Err(err) = atomic_replace_file(&tmp_archive, output_archive) {
-            let _ = tokio::fs::remove_file(&tmp_archive).await;
+            remove_file_with_retry(&tmp_archive).await;
             return Err(err.into());
         }
         let primary_path = output_archive.to_path_buf();
@@ -1077,37 +1084,9 @@ impl SevenZipArchiver {
             };
 
             let timeout_secs = self.config.command_timeout.as_secs();
-            let fut = async move {
-                if let Some(mut stdin) = child.stdin.take() {
-                    if let Some(secret) = password {
-                        let mut payload =
-                            Zeroizing::new(Vec::with_capacity(secret.expose().len() * 2 + 2));
-                        payload.extend_from_slice(secret.expose().as_bytes());
-                        payload.push(b'\n');
-                        if repeat_for_confirmation {
-                            // Some 7-Zip builds prompt twice (Enter + Reenter) when `-p` reads from stdin.
-                            payload.extend_from_slice(secret.expose().as_bytes());
-                            payload.push(b'\n');
-                        }
-                        // Ignore BrokenPipe if 7-Zip already rejected or didn't need a second confirmation prompt.
-                        let _ = stdin.write_all(&payload).await;
-                        let _ = stdin.flush().await;
-                    }
-                    // Close stdin immediately so 7-Zip never blocks waiting for interactive input.
-                    drop(stdin);
-                }
-                let stdout_pipe = child.stdout.take();
-                let stderr_pipe = child.stderr.take();
-                let read_stdout = read_stream_capped(stdout_pipe, MAX_SEVEN_ZIP_STDOUT_BYTES);
-                let read_stderr = read_stream_capped(stderr_pipe, MAX_SEVEN_ZIP_STDERR_BYTES);
-                let (status, stdout, stderr) =
-                    tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
-                Ok::<std::process::Output, std::io::Error>(std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                })
-            };
+            let stdin_pipe = child.stdin.take();
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
 
             let cancel_wait = async {
                 if let (Some(flag), Some(notify)) = (&hooks.cancel_flag, &hooks.cancel_notify) {
@@ -1160,16 +1139,85 @@ impl SevenZipArchiver {
                 }
             };
 
-            tokio::select! {
-                res = tokio::time::timeout(self.config.command_timeout, fut) => {
-                    res.map_err(|_| ArchiverError::Timeout(timeout_secs))?
-                        .map_err(ArchiverError::ProcessIo)
+            enum SelectOutcome {
+                Completed(Result<std::process::Output, std::io::Error>),
+                TimedOut,
+                Cancelled,
+                DiskBreached {
+                    mount: String,
+                    available_bytes: u64,
+                    floor_bytes: u64,
+                },
+            }
+
+            let outcome = {
+                let fut = async {
+                    if let Some(mut stdin) = stdin_pipe {
+                        if let Some(secret) = password {
+                            let mut payload =
+                                Zeroizing::new(Vec::with_capacity(secret.expose().len() * 2 + 2));
+                            payload.extend_from_slice(secret.expose().as_bytes());
+                            payload.push(b'\n');
+                            if repeat_for_confirmation {
+                                // Some 7-Zip builds prompt twice (Enter + Reenter) when `-p` reads from stdin.
+                                payload.extend_from_slice(secret.expose().as_bytes());
+                                payload.push(b'\n');
+                            }
+                            // Ignore BrokenPipe if 7-Zip already rejected or didn't need a second confirmation prompt.
+                            let _ = stdin.write_all(&payload).await;
+                            let _ = stdin.flush().await;
+                        }
+                        // Close stdin immediately so 7-Zip never blocks waiting for interactive input.
+                        drop(stdin);
+                    }
+                    let read_stdout =
+                        read_stream_capped(stdout_pipe, MAX_SEVEN_ZIP_STDOUT_BYTES, "7-Zip");
+                    let read_stderr =
+                        read_stream_capped(stderr_pipe, MAX_SEVEN_ZIP_STDERR_BYTES, "7-Zip");
+                    let (status, stdout, stderr) =
+                        tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
+                    Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    })
+                };
+
+                tokio::select! {
+                    res = tokio::time::timeout(self.config.command_timeout, fut) => match res {
+                        Ok(inner) => SelectOutcome::Completed(inner),
+                        Err(_) => SelectOutcome::TimedOut,
+                    },
+                    () = cancel_wait => SelectOutcome::Cancelled,
+                    (mount, available_bytes, floor_bytes) = disk_watch => SelectOutcome::DiskBreached {
+                        mount,
+                        available_bytes,
+                        floor_bytes,
+                    },
                 }
-                () = cancel_wait => {
-                    // Dropping `fut` drops `child`, which has `kill_on_drop(true)` -> terminates 7-Zip immediately.
+            };
+
+            match outcome {
+                SelectOutcome::Completed(Ok(output)) => Ok(output),
+                SelectOutcome::Completed(Err(err)) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.kill()).await;
+                    Err(ArchiverError::ProcessIo(err))
+                }
+                SelectOutcome::TimedOut => {
+                    // Explicitly kill AND await process exit so Windows releases file handles before temp cleanup.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.kill()).await;
+                    Err(ArchiverError::Timeout(timeout_secs))
+                }
+                SelectOutcome::Cancelled => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.kill()).await;
                     Err(ArchiverError::Cancelled)
                 }
-                (mount, available_bytes, floor_bytes) = disk_watch => {
+                SelectOutcome::DiskBreached {
+                    mount,
+                    available_bytes,
+                    floor_bytes,
+                } => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.kill()).await;
                     Err(ArchiverError::DiskFloorBreached {
                         mount,
                         available_bytes,
@@ -1179,6 +1227,33 @@ impl SevenZipArchiver {
             }
         })
         .await
+    }
+}
+
+/// Removes a temporary archive/sidecar file with bounded Windows sharing-violation retries after
+/// killing a subprocess, logging a warning if the file still cannot be unlinked.
+pub(crate) async fn remove_file_with_retry(path: &Path) {
+    for attempt in 0..4usize {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if attempt < 3 => {
+                debug!(
+                    path = %path.display(),
+                    attempt = attempt + 1,
+                    error = %err,
+                    "Retrying temporary archive cleanup after short delay"
+                );
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to remove temporary archive file after retries"
+                );
+            }
+        }
     }
 }
 
@@ -1192,6 +1267,7 @@ fn build_temp_archive_path(output_archive: &Path, ext: &str) -> PathBuf {
 pub(crate) async fn read_stream_capped<R>(
     pipe: Option<R>,
     max_bytes: usize,
+    tool_label: &str,
 ) -> Result<Vec<u8>, std::io::Error>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1209,7 +1285,7 @@ where
         if out.len().saturating_add(n) > max_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("7-Zip output exceeded {max_bytes}-byte safety cap"),
+                format!("{tool_label} output exceeded {max_bytes}-byte safety cap"),
             ));
         }
         out.extend_from_slice(&chunk[..n]);
@@ -1703,6 +1779,9 @@ Attributes = D
         assert!(validate_extra_7z_switch("-m0=lzma2").is_ok());
         assert!(validate_extra_7z_switch("-mhe=on").is_ok());
         assert!(validate_extra_7z_switch("-mhe=off").is_err());
+        assert!(validate_extra_7z_switch("-mem=AES256").is_ok());
+        assert!(validate_extra_7z_switch("-mem=aes256").is_ok());
+        assert!(validate_extra_7z_switch("-mem=ZipCrypto").is_err());
         assert!(validate_extra_7z_switch("-v10m").is_err());
         assert!(validate_extra_7z_switch("-sdel").is_err());
         assert!(validate_extra_7z_switch("-psecret").is_err());
@@ -2140,12 +2219,17 @@ Attributes = D
     #[tokio::test]
     async fn read_stream_capped_rejects_oversized_output() {
         let big = [b'a'; 128];
-        let err = read_stream_capped(Some(&big[..]), 64).await.unwrap_err();
+        let err = read_stream_capped(Some(&big[..]), 64, "7-Zip")
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        let ok = read_stream_capped(Some(&big[..64]), 64).await.unwrap();
+        assert!(err.to_string().contains("7-Zip"));
+        let ok = read_stream_capped(Some(&big[..64]), 64, "7-Zip")
+            .await
+            .unwrap();
         assert_eq!(ok.len(), 64);
         assert!(
-            read_stream_capped::<&[u8]>(None, 64)
+            read_stream_capped::<&[u8]>(None, 64, "7-Zip")
                 .await
                 .unwrap()
                 .is_empty()

@@ -160,6 +160,21 @@ pub struct MsSqlVolumeInfo {
     pub is_linux_path_fallback: bool,
 }
 
+/// Existing allocated physical file of a target SQL Server database from `sys.master_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsSqlDbFileAllocation {
+    pub physical_name: String,
+    pub size_bytes: u64,
+}
+
+/// Parameterized read-only query returning existing physical file paths and allocated byte sizes
+/// (`size * 8192`) for a database in any state (`ONLINE`, `RESTORING`, `STANDBY`, etc.).
+pub const DB_FILE_ALLOCATIONS_QUERY: &str = "SELECT \
+    CAST(physical_name AS nvarchar(4000)) AS physical_name, \
+    CAST(size AS bigint) * 8192 AS size_bytes \
+    FROM sys.master_files \
+    WHERE database_id = DB_ID(@P1);";
+
 /// Derives a parent directory path from a Linux SQL Server `sys.master_files.physical_name`
 /// (e.g. `"/var/opt/mssql/data/master.mdf"` -> `"/var/opt/mssql/data"`) when
 /// `sys.dm_os_volume_stats.volume_mount_point` is `NULL`.
@@ -253,7 +268,7 @@ pub fn format_mssql_actionable_error(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(r"NT SERVICE\MSSQLSERVER");
             format!(
-                "Grant Modify rights ONLY on the staging folder (keep the parent data/vault folder restricted): icacls '{staging_root}' /grant '{acct}:(OI)(CI)M'"
+                "Grant Modify rights ONLY on the staging folder (keep the parent data/vault folder restricted): PowerShell: icacls '{staging_root}' /grant '{acct}:(OI)(CI)M'"
             )
         } else {
             let acct = detected_service_account
@@ -679,7 +694,7 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                AND b.database_name = @P3 \
                AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
                AND b.backup_set_id > ISNULL(( \
-                   SELECT b2.backup_set_id \
+                   SELECT MAX(b2.backup_set_id) \
                    FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
                    WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type = 'D' \
                      AND @P4 <> N'' \
@@ -698,7 +713,7 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                AND b.database_name = @P3 \
                AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
                AND b.backup_set_id > ISNULL(( \
-                   SELECT b2.backup_set_id \
+                   SELECT MAX(b2.backup_set_id) \
                    FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
                    WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type IN ('D', 'L') \
                      AND @P4 <> N'' \

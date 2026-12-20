@@ -12,16 +12,16 @@ use crate::chain::BackupHeaderInfo;
 use crate::config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 use crate::error::MsSqlError;
 use crate::sql::{
-    CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MSDB_BACKUP_FILELIST_QUERY,
-    MSDB_BACKUP_HEADER_QUERY, MSDB_METADATA_PERMS_QUERY, MsSqlBackupOptions,
-    MsSqlMetadataPermissions, MsSqlVolumeInfo, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY,
-    SqlCompressionArg, SqlServiceInfo, TargetDbState, VOLUME_FREE_SPACE_QUERY,
-    build_foreign_backups_query, build_mssql_check_restore_test_marker_sql,
-    build_mssql_checkdb_sql, build_mssql_drop_db_sql, build_mssql_kick_sessions_sql,
-    build_mssql_mark_restore_test_sql, build_mssql_promote_sql, build_sql_like_prefix_pattern,
-    convert_backup_window_to_utc, decode_backup_type_code, decode_msdb_backup_type_char,
-    derive_linux_volume_dir, evaluate_checkdb_rows, is_checkdb_corruption_row, quote_ident,
-    quote_literal,
+    CheckDbIssue, CheckDbReport, DB_FILE_ALLOCATIONS_QUERY, DatabaseInfo, ForeignBackupRecord,
+    MSDB_BACKUP_FILELIST_QUERY, MSDB_BACKUP_HEADER_QUERY, MSDB_METADATA_PERMS_QUERY,
+    MsSqlBackupOptions, MsSqlDbFileAllocation, MsSqlMetadataPermissions, MsSqlVolumeInfo,
+    SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg, SqlServiceInfo,
+    TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
+    build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
+    build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
+    build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
+    decode_msdb_backup_type_char, derive_linux_volume_dir, evaluate_checkdb_rows,
+    is_checkdb_corruption_row, quote_ident, quote_literal,
 };
 
 pub struct MsSqlClient {
@@ -1043,6 +1043,50 @@ impl MsSqlClient {
         Ok(out)
     }
 
+    /// Queries existing allocated physical file paths and byte sizes for `database_name` via
+    /// `sys.master_files` so overwrite (`WITH REPLACE`) space checks only require net growth.
+    pub async fn query_database_file_allocations(
+        &mut self,
+        database_name: &str,
+    ) -> Result<Vec<MsSqlDbFileAllocation>, MsSqlError> {
+        self.ensure_not_poisoned("query_database_file_allocations")?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let rows = match tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .query(DB_FILE_ALLOCATIONS_QUERY, &[&database_name])
+                .await?
+                .into_first_result()
+                .await
+        })
+        .await
+        {
+            Ok(inner) => inner?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: "query_database_file_allocations".to_string(),
+                    timeout_secs,
+                });
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let physical_name = row
+                .try_get::<&str, _>("physical_name")?
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let size_bytes = extract_optional_u64(&row, "size_bytes").unwrap_or(0);
+            if !physical_name.is_empty() {
+                out.push(MsSqlDbFileAllocation {
+                    physical_name,
+                    size_bytes,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Returns `true` iff `database_name` carries DB2WORM's `DB2WORM_MANAGED_RESTORE_TEST` extended property.
     pub async fn query_database_is_managed_restore_test(
         &mut self,
@@ -1473,7 +1517,7 @@ fn extract_sql_int(row: &Row, col: &str, context: &str) -> Result<i32, MsSqlErro
         return Ok(opt.map(i32::from).unwrap_or(0));
     }
     if let Ok(opt) = row.try_get::<i64, _>(col) {
-        return Ok(opt.and_then(|v| i32::try_from(v).ok()).unwrap_or(i32::MAX));
+        return Ok(opt.map_or(0, |v| i32::try_from(v).unwrap_or(i32::MAX)));
     }
     Err(MsSqlError::MissingBackupHeader(format!(
         "{context}: failed to decode integer column '{col}' from DBCC CHECKDB output"

@@ -185,9 +185,15 @@ pub fn plan_retention(
                 {
                     continue;
                 }
+                let m_last_lsn = parsed_lsns[idx].1;
                 let base_full_idx = regular_fulls.iter().rev().copied().find(|&cand_idx| {
                     let cand = db_manifests[cand_idx];
+                    let lsn_ok = match (parsed_lsns[cand_idx].1, m_last_lsn) {
+                        (Some(cand_last), Some(target_last)) => cand_last <= target_last,
+                        _ => true,
+                    };
                     cand.created_at_utc <= m.created_at_utc
+                        && lsn_ok
                         && if m.backup_kind == BackupKind::Diff {
                             diff_matches_full(m, cand)
                         } else {
@@ -209,8 +215,13 @@ pub fn plan_retention(
                 if m.backup_kind == BackupKind::Log {
                     let base_diff_idx = regular_diffs.iter().rev().copied().find(|&cand_idx| {
                         let cand = db_manifests[cand_idx];
+                        let lsn_ok = match (parsed_lsns[cand_idx].1, m_last_lsn) {
+                            (Some(cand_last), Some(target_last)) => cand_last <= target_last,
+                            _ => true,
+                        };
                         cand.created_at_utc >= full.created_at_utc
                             && cand.created_at_utc <= m.created_at_utc
+                            && lsn_ok
                             && diff_matches_full(cand, full)
                     });
                     let anchor_idx = if let Some(diff_idx) = base_diff_idx {

@@ -118,18 +118,19 @@ impl PgConfig {
 }
 
 /// Validates a PostgreSQL database name against libpq conninfo/URI hijacking (`=`, `://`),
-/// option injection (leading `-`), whitespace, and control characters (#48).
+/// option injection (leading `-`), backslashes, whitespace, and control characters (#48).
 pub fn validate_pg_database_name(database: &str) -> Result<(), PgError> {
     if database.is_empty()
         || database.starts_with('-')
         || database.contains('=')
         || database.contains("://")
+        || database.contains('\\')
         || database
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(PgError::InvalidConfig(format!(
-            "unsafe PostgreSQL database name '{database}' (must not start with '-', contain '=', '://', whitespace, or control chars)"
+            "unsafe PostgreSQL database name '{database}' (must not start with '-', contain '=', '://', '\\', whitespace, or control chars)"
         )));
     }
     Ok(())
@@ -331,13 +332,16 @@ pub fn parse_psql_discover_output(stdout: &str) -> Vec<PgDatabaseInfo> {
         if trimmed.is_empty() {
             continue;
         }
-        let mut parts = trimmed.splitn(2, '|');
-        let name = parts.next().unwrap_or_default().trim();
+        // Split from the right so database names containing `|` still parse with exact sizes.
+        let (raw_name, raw_size) = match trimmed.rsplit_once('|') {
+            Some((n, s)) => (n, Some(s)),
+            None => (trimmed, None),
+        };
+        let name = raw_name.trim();
         if name.is_empty() {
             continue;
         }
-        let size_bytes = parts
-            .next()
+        let size_bytes = raw_size
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
         out.push(PgDatabaseInfo {
@@ -1237,5 +1241,16 @@ mod client_tests {
                 stderr: "psql: error: password authentication failed".to_string(),
             }
         ));
+
+        // Database names containing `|` parse cleanly via rsplit_once, and backslashes are rejected.
+        let parsed = parse_psql_discover_output("erp|v2|4096\nsimple|1024\nno_size\n");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "erp|v2");
+        assert_eq!(parsed[0].size_bytes, 4096);
+        assert_eq!(parsed[1].name, "simple");
+        assert_eq!(parsed[1].size_bytes, 1024);
+        assert_eq!(parsed[2].name, "no_size");
+        assert_eq!(parsed[2].size_bytes, 0);
+        assert!(validate_pg_database_name(r"bad\name").is_err());
     }
 }

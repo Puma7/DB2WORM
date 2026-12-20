@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -14,9 +14,9 @@ use db2worm_core::{
     OperationId, PgGlobalsStatus, SecretString, available_space_bytes, sanitize_identifier,
 };
 use db2worm_db_mssql::{
-    BackupHeaderInfo, CheckDbReport, MsSqlStepRecovery, MsSqlVolumeInfo, RestorePlan,
-    TargetDbState, build_mssql_restore_step_sql_with_checksum, build_relocate_dest_path,
-    quote_ident, quote_literal,
+    BackupHeaderInfo, CheckDbReport, MsSqlDbFileAllocation, MsSqlStepRecovery, MsSqlVolumeInfo,
+    RestorePlan, TargetDbState, build_mssql_restore_step_sql_with_checksum,
+    build_relocate_dest_path, quote_ident, quote_literal,
 };
 use db2worm_db_postgres::PgTargetDbOwnership;
 use db2worm_restore::{
@@ -27,7 +27,7 @@ use db2worm_restore::{
     reconstruct_all_timelines, select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
     stage_and_decrypt_postgres_dump_with_hooks,
 };
-use db2worm_storage::{StorageBackend, normalize_rel_path};
+use db2worm_storage::{StorageBackend, TransferProgressCallback, normalize_rel_path};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -1480,6 +1480,26 @@ fn match_mssql_volume<'a>(
         .map(|(_, vol)| vol)
 }
 
+fn normalize_physical_file_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if is_windows_path(trimmed) {
+        let mut s = trimmed.replace('/', "\\").to_ascii_lowercase();
+        while s.ends_with('\\') && s.len() > 3 {
+            s.pop();
+        }
+        s
+    } else {
+        let mut s = trimmed.replace('\\', "/");
+        while s.contains("//") {
+            s = s.replace("//", "/");
+        }
+        if s.len() > 1 {
+            s = s.trim_end_matches('/').to_string();
+        }
+        s
+    }
+}
+
 /// Validates that the SQL Server target data and log volumes returned by `sys.dm_os_volume_stats`
 /// have enough free space for every file's allocated `Size` from `RESTORE FILELISTONLY` plus
 /// `reserve_bytes`. Combines data + log sizes whenever both resolve to the same volume mount.
@@ -1490,11 +1510,45 @@ pub fn validate_mssql_restore_volume_space(
     volumes: &[MsSqlVolumeInfo],
     reserve_bytes: u64,
 ) -> Result<(), String> {
+    validate_mssql_restore_volume_space_with_existing(
+        files,
+        &[],
+        data_dir,
+        log_dir,
+        volumes,
+        reserve_bytes,
+        &[],
+    )
+}
+
+/// Same as [`validate_mssql_restore_volume_space`], additionally crediting existing allocated
+/// physical files of the target database (`existing_target_files`) whose exact normalized paths
+/// match the relocated destination paths (`relocated_dests`) during `WITH REPLACE` overwrites.
+/// New or relocated destination paths that do not match an existing target file retain the full
+/// allocation requirement.
+pub fn validate_mssql_restore_volume_space_with_existing(
+    files: &[MsSqlLogicalFile],
+    relocated_dests: &[String],
+    data_dir: &str,
+    log_dir: &str,
+    volumes: &[MsSqlVolumeInfo],
+    reserve_bytes: u64,
+    existing_target_files: &[MsSqlDbFileAllocation],
+) -> Result<(), String> {
     if files.is_empty() {
         return Ok(());
     }
+    let mut existing_by_path: HashMap<String, u64> = HashMap::new();
+    for alloc in existing_target_files {
+        let norm = normalize_physical_file_path(&alloc.physical_name);
+        if !norm.is_empty() {
+            let entry = existing_by_path.entry(norm).or_insert(0);
+            *entry = entry.saturating_add(alloc.size_bytes);
+        }
+    }
+
     let mut required_by_volume: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
-    for file in files {
+    for (idx, file) in files.iter().enumerate() {
         let target_dir = if file.file_type.eq_ignore_ascii_case("L") {
             log_dir
         } else {
@@ -1517,10 +1571,15 @@ pub fn validate_mssql_restore_volume_space(
                 is_windows_path(&vol.volume_mount_point),
             )
         };
+        let reusable = relocated_dests
+            .get(idx)
+            .and_then(|dest| existing_by_path.remove(&normalize_physical_file_path(dest)))
+            .unwrap_or(0);
+        let additional_bytes = file.size_bytes.unwrap_or(0).saturating_sub(reusable);
         let entry = required_by_volume
             .entry(agg_key)
             .or_insert_with(|| (vol.volume_mount_point.clone(), 0, vol.available_bytes));
-        entry.1 = entry.1.saturating_add(file.size_bytes.unwrap_or(0));
+        entry.1 = entry.1.saturating_add(additional_bytes);
         entry.2 = entry.2.min(vol.available_bytes);
     }
     for (_key, (mount, required_bytes, available_bytes)) in required_by_volume {
@@ -1538,6 +1597,66 @@ pub fn validate_mssql_restore_volume_space(
     Ok(())
 }
 
+/// Queries target SQL Server volume free space and validates it against relocated restore file
+/// allocations plus the configured reserve BEFORE crossing the Point of No Return.
+/// When `overwrite_target_db` is `Some`, queries existing target allocations in `sys.master_files`
+/// so in-place `WITH REPLACE` re-seeds only require net growth plus reserve.
+/// If volume statistics cannot be queried (e.g. missing `VIEW SERVER STATE` during emergency DR),
+/// logs a warning and allows recovery to proceed rather than blocking DR.
+async fn check_mssql_target_volume_space(
+    executor: &dyn StandbyTargetExecutor,
+    logical_files: &[MsSqlLogicalFile],
+    relocated_dests: &[String],
+    data_dir: &str,
+    log_dir: &str,
+    overwrite_target_db: Option<&str>,
+) -> Result<(), String> {
+    let existing_files = match overwrite_target_db {
+        Some(db_name) => match executor.query_mssql_db_file_allocations(db_name).await {
+            Ok(files) => files,
+            Err(err) => {
+                warn!(
+                    db = %db_name,
+                    error = %err,
+                    "Could not query existing SQL Server file allocations for overwrite space credit; checking full size"
+                );
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    match executor.query_mssql_volume_stats().await {
+        Ok(vols) => validate_mssql_restore_volume_space_with_existing(
+            logical_files,
+            relocated_dests,
+            data_dir,
+            log_dir,
+            &vols,
+            executor.volume_reserve_bytes(),
+            &existing_files,
+        ),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "SQL Server volume free-space check unavailable; continuing restore without volume pre-check"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Builds a live transfer-progress callback forwarding WORM download byte counters to `progress`.
+fn make_transfer_progress_cb(
+    progress: Option<&crate::JobProgressHandle>,
+) -> Option<TransferProgressCallback> {
+    progress.map(|p| {
+        let handle = p.clone();
+        Arc::new(move |ev: db2worm_storage::TransferProgress| {
+            handle.update_transfer_progress(ev.direction, ev.bytes_done, ev.total_bytes);
+        }) as TransferProgressCallback
+    })
+}
+
 /// Pluggable execution layer for live MS SQL & PostgreSQL warm-standby targets (production or test double).
 #[async_trait]
 pub trait StandbyTargetExecutor: Send + Sync {
@@ -1549,6 +1668,16 @@ pub trait StandbyTargetExecutor: Send + Sync {
     ) -> Result<Vec<MsSqlLogicalFile>, String>;
     async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
         Err("SQL Server volume free-space check unavailable on this executor".to_string())
+    }
+    async fn query_mssql_db_file_allocations(
+        &self,
+        _db_name: &str,
+    ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
+        Ok(Vec::new())
+    }
+    /// Minimum free-space reserve (in bytes) preserved on SQL Server target volumes before restore.
+    fn volume_reserve_bytes(&self) -> u64 {
+        0
     }
     async fn query_mssql_db_is_managed_restore_test(&self, _db_name: &str) -> Result<bool, String> {
         Ok(false)
@@ -1640,6 +1769,7 @@ impl Drop for StandbyProgressScopeGuard<'_> {
             p.set_active_pid(None);
             p.set_staging_dir(None);
             p.set_protected_phase(None);
+            p.clear_transfer_progress();
         }
     }
 }
@@ -1722,9 +1852,10 @@ pub(crate) async fn discover_added_step_files(
     work_dir: &Path,
     executor: &dyn StandbyTargetExecutor,
 ) -> Result<(Vec<MsSqlLogicalFile>, Vec<String>, Vec<Vec<usize>>), String> {
-    let mut known_logical: std::collections::HashSet<String> = all_logical_files
+    let mut known_logical: HashMap<String, usize> = all_logical_files
         .iter()
-        .map(|lf| lf.logical_name.to_ascii_lowercase())
+        .enumerate()
+        .map(|(i, lf)| (lf.logical_name.to_ascii_lowercase(), i))
         .collect();
     let mut per_step_new_indices: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
     for idx in start_idx..files.len() {
@@ -1742,8 +1873,17 @@ pub(crate) async fn discover_added_step_files(
             })?
         };
         for lf in step_files {
-            if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+            let key = lf.logical_name.to_ascii_lowercase();
+            if let Some(&existing_idx) = known_logical.get(&key) {
+                // Track peak file allocation across FULL -> DIFF -> LOG steps so target volume
+                // space guards account for file growth occurring after the base FULL (#114).
+                if let Some(step_size) = lf.size_bytes {
+                    let prev = all_logical_files[existing_idx].size_bytes.unwrap_or(0);
+                    all_logical_files[existing_idx].size_bytes = Some(prev.max(step_size));
+                }
+            } else {
                 let new_idx = all_logical_files.len();
+                known_logical.insert(key, new_idx);
                 all_logical_files.push(lf);
                 per_step_new_indices[idx].push(new_idx);
             }
@@ -2379,6 +2519,7 @@ async fn execute_single_mssql_standby_db_with_progress(
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
         on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
         on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
+        transfer_progress: make_transfer_progress_cb(progress),
         lzlab,
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
     };
@@ -2585,6 +2726,9 @@ async fn execute_single_mssql_standby_db_with_progress(
                     "Failed staging incremental chain for '{source_db}': {other}"
                 )),
             });
+            if let Some(p) = progress {
+                p.clear_transfer_progress();
+            }
             match extracted {
                 Err(e) => Err(e),
                 Ok(files) => match resolve_mssql_relocate_dirs(task, executor).await {
@@ -2771,6 +2915,9 @@ async fn execute_single_mssql_standby_db_with_progress(
                         "Failed staging FULL chain for '{source_db}': {other}"
                     )),
                 });
+                if let Some(p) = progress {
+                    p.clear_transfer_progress();
+                }
                 match extracted {
                     Err(e) => Err(e),
                     Ok(files) => match resolve_mssql_relocate_dirs(task, executor).await {
@@ -2819,8 +2966,22 @@ async fn execute_single_mssql_standby_db_with_progress(
                                     match reseed_moves {
                                         Err(e) => Err(PreCommitError::Failed(e)),
                                         Ok((all_lf, dests, per_step)) => {
-                                            // POINT OF NO RETURN: atomically lock out cancel before touching target DB!
-                                            if !enter_restore_point_of_no_return(
+                                            if let Err(e) = check_mssql_target_volume_space(
+                                                executor,
+                                                &all_lf,
+                                                &dests,
+                                                &data_d,
+                                                &log_d,
+                                                if db_state != TargetDbState::NotFound {
+                                                    Some(target_db)
+                                                } else {
+                                                    None
+                                                },
+                                            )
+                                            .await
+                                            {
+                                                Err(PreCommitError::Failed(e))
+                                            } else if !enter_restore_point_of_no_return(
                                                 progress,
                                                 "restoring_db",
                                                 Some(target_db.to_string()),
@@ -3026,7 +3187,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                 reused
             } else {
                 let verify_dir = work_dir.join("verify");
-                stage_and_decrypt_chain_with_hooks(
+                let staged = stage_and_decrypt_chain_with_hooks(
                     backend,
                     &task.source_worm_subdir,
                     manifests,
@@ -3037,8 +3198,11 @@ async fn execute_single_mssql_standby_db_with_progress(
                     &verify_dir,
                     &stage_hooks,
                 )
-                .await
-                .map_err(|e| match e {
+                .await;
+                if let Some(p) = progress {
+                    p.clear_transfer_progress();
+                }
+                staged.map_err(|e| match e {
                     RestoreError::Cancelled => PreCommitError::Cancelled,
                     other => PreCommitError::Failed(format!(
                         "Failed staging chain for CHECKDB on '{source_db}': {other}"
@@ -3076,6 +3240,16 @@ async fn execute_single_mssql_standby_db_with_progress(
             .map_err(PreCommitError::Failed)?;
             validate_mssql_relocated_moves(&check_db, &check_all_lf, &data_d, &log_d)
                 .map_err(PreCommitError::Failed)?;
+            check_mssql_target_volume_space(
+                executor,
+                &check_all_lf,
+                &check_dests,
+                &data_d,
+                &log_d,
+                Some(&check_db),
+            )
+            .await
+            .map_err(PreCommitError::Failed)?;
 
             // POINT OF NO RETURN for Spur 2 CHECKDB restore/drop!
             if !enter_restore_point_of_no_return(progress, "checkdb", Some(check_db.clone())) {
@@ -3354,6 +3528,7 @@ async fn execute_single_postgres_standby_db_with_progress(
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
         on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
         on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
+        transfer_progress: make_transfer_progress_cb(progress),
         lzlab,
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
     };
@@ -3484,7 +3659,7 @@ async fn execute_single_postgres_standby_db_with_progress(
         };
     }
 
-    let dump_path = match stage_and_decrypt_postgres_dump_with_hooks(
+    let dump_stage_res = stage_and_decrypt_postgres_dump_with_hooks(
         backend,
         &task.source_worm_subdir,
         manifest,
@@ -3494,8 +3669,11 @@ async fn execute_single_postgres_standby_db_with_progress(
         work_dir,
         &stage_hooks,
     )
-    .await
-    {
+    .await;
+    if let Some(p) = progress {
+        p.clear_transfer_progress();
+    }
+    let dump_path = match dump_stage_res {
         Ok((dump, _)) => dump,
         Err(RestoreError::Cancelled) => return make_cancelled(),
         Err(err) => {
@@ -4117,6 +4295,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
         on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
         on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
+        transfer_progress: make_transfer_progress_cb(progress),
         lzlab,
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
     };
@@ -4258,7 +4437,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 ));
             }
 
-            let files = match stage_and_decrypt_chain_with_hooks(
+            let stage_res = stage_and_decrypt_chain_with_hooks(
                 backend,
                 &clean_subdir,
                 &timeline.manifests,
@@ -4269,8 +4448,11 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 &work_dir,
                 &stage_hooks,
             )
-            .await
-            {
+            .await;
+            if let Some(p) = progress {
+                p.clear_transfer_progress();
+            }
+            let files = match stage_res {
                 Ok(f) => f,
                 Err(RestoreError::Cancelled) => return make_cancelled(),
                 Err(err) => {
@@ -4296,7 +4478,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
             let first_server_path =
                 executor.translate_mssql_backup_path(Path::new(&files[0].1), &work_dir);
             let full_step = &plan.steps[0];
-            let mut all_logical_files = if !full_step.logical_files.is_empty() {
+            let base_logical_files = if !full_step.logical_files.is_empty() {
                 full_step.logical_files.clone()
             } else {
                 match executor.read_mssql_filelist(&first_server_path).await {
@@ -4307,40 +4489,28 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                     }
                 }
             };
-            // Discover any files added in subsequent DIFF/LOG steps BEFORE touching the target DB
-            // so newly introduced data files / FILESTREAM containers are also relocated via MOVE.
-            let mut known_logical: std::collections::HashSet<String> = all_logical_files
-                .iter()
-                .map(|lf| lf.logical_name.to_ascii_lowercase())
-                .collect();
-            let mut per_step_new_indices: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
-            for idx in 1..files.len() {
-                let step_meta = &plan.steps[idx];
-                let step_files = if !step_meta.logical_files.is_empty() {
-                    step_meta.logical_files.clone()
-                } else {
-                    let sp =
-                        executor.translate_mssql_backup_path(Path::new(&files[idx].1), &work_dir);
-                    match executor.read_mssql_filelist(&sp).await {
-                        Ok(lf) => lf,
-                        Err(err) => {
-                            let _ = std::fs::remove_dir_all(&work_dir);
-                            return fail(format!(
-                                "Failed reading RESTORE FILELISTONLY for step {}/{}: {err}",
-                                idx + 1,
-                                files.len()
-                            ));
-                        }
+            // Discover files added in subsequent DIFF/LOG steps AND track peak per-file size
+            // across the full chain BEFORE touching the target DB or evaluating volume free space.
+            let (all_logical_files, relocated_dests, per_step_new_indices) =
+                match discover_added_step_files(
+                    target_db,
+                    &files,
+                    &plan.steps,
+                    base_logical_files,
+                    1,
+                    &data_d,
+                    &log_d,
+                    &work_dir,
+                    executor,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(err);
                     }
                 };
-                for lf in step_files {
-                    if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
-                        let new_idx = all_logical_files.len();
-                        all_logical_files.push(lf);
-                        per_step_new_indices[idx].push(new_idx);
-                    }
-                }
-            }
             // Only reject equality with the historical source physical path when `source_db` is
             // ALSO present on this target SQL Server instance as a different DB (side-by-side
             // restore). On a clean replacement server (where `source_db` is NotFound), matching
@@ -4369,21 +4539,23 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 let _ = std::fs::remove_dir_all(&work_dir);
                 return fail(err);
             }
-            let mut saw_primary_data = false;
-            let relocated_dests: Vec<String> = all_logical_files
-                .iter()
-                .enumerate()
-                .map(|(i, lf)| {
-                    build_relocate_dest_path(
-                        target_db,
-                        i,
-                        lf,
-                        &data_d,
-                        &log_d,
-                        &mut saw_primary_data,
-                    )
-                })
-                .collect();
+            if let Err(err) = check_mssql_target_volume_space(
+                executor,
+                &all_logical_files,
+                &relocated_dests,
+                &data_d,
+                &log_d,
+                if req.allow_overwrite {
+                    Some(target_db)
+                } else {
+                    None
+                },
+            )
+            .await
+            {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return fail(err);
+            }
             let full_file_count = all_logical_files
                 .len()
                 .saturating_sub(per_step_new_indices.iter().map(Vec::len).sum::<usize>());
@@ -4539,6 +4711,29 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                     )
                 {
                     break;
+                }
+            }
+
+            // When PITR `STOPAT` was requested, verify SQL Server actually reached `ONLINE`.
+            // If `STOPAT` lies past the final log backup's end timestamp, SQL Server applies the
+            // log but leaves the DB in `RESTORING` (Msg 4338) waiting for a later log.
+            if req.stop_at_utc.is_some() {
+                match executor.query_mssql_db_state(target_db).await {
+                    Ok(TargetDbState::Online) => {}
+                    Ok(other_state) => {
+                        let q_db =
+                            quote_ident(target_db).unwrap_or_else(|_| format!("[{target_db}]"));
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(format!(
+                            "PITR STOPAT target was not reached by the available log backups: database '{target_db}' remains in {other_state:?} state (SQL Server Msg 4338). Provide a later log backup covering STOPAT or bring the database online manually with `RESTORE DATABASE {q_db} WITH RECOVERY;`."
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(format!(
+                            "Failed verifying ONLINE state after PITR STOPAT restore of '{target_db}': {err}"
+                        ));
+                    }
                 }
             }
 
@@ -5099,6 +5294,8 @@ mod tests {
         inject_pg_err: Mutex<bool>,
         fail_query_state: Mutex<bool>,
         keep_restoring_on_stopat_files: Mutex<Vec<String>>,
+        volume_stats_override: Mutex<Option<Result<Vec<MsSqlVolumeInfo>, String>>>,
+        db_file_allocations: Mutex<BTreeMap<String, Vec<MsSqlDbFileAllocation>>>,
     }
 
     impl MockStandbyExecutor {
@@ -5115,6 +5312,8 @@ mod tests {
                 inject_pg_err: Mutex::new(false),
                 fail_query_state: Mutex::new(false),
                 keep_restoring_on_stopat_files: Mutex::new(Vec::new()),
+                volume_stats_override: Mutex::new(None),
+                db_file_allocations: Mutex::new(BTreeMap::new()),
             }
         }
     }
@@ -5159,6 +5358,52 @@ mod tests {
                     size_bytes: None,
                 },
             ])
+        }
+
+        async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
+            if let Some(ref over) = *self.volume_stats_override.lock().unwrap() {
+                return over.clone();
+            }
+            let cap = 500 * GIB;
+            Ok(vec![
+                MsSqlVolumeInfo {
+                    volume_mount_point: r"D:\".to_string(),
+                    available_bytes: cap,
+                    total_bytes: cap,
+                    is_linux_path_fallback: false,
+                },
+                MsSqlVolumeInfo {
+                    volume_mount_point: r"E:\".to_string(),
+                    available_bytes: cap,
+                    total_bytes: cap,
+                    is_linux_path_fallback: false,
+                },
+                MsSqlVolumeInfo {
+                    volume_mount_point: r"C:\".to_string(),
+                    available_bytes: cap,
+                    total_bytes: cap,
+                    is_linux_path_fallback: false,
+                },
+                MsSqlVolumeInfo {
+                    volume_mount_point: "/var/opt/mssql/data".to_string(),
+                    available_bytes: cap,
+                    total_bytes: cap,
+                    is_linux_path_fallback: true,
+                },
+            ])
+        }
+
+        async fn query_mssql_db_file_allocations(
+            &self,
+            db_name: &str,
+        ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
+            Ok(self
+                .db_file_allocations
+                .lock()
+                .unwrap()
+                .get(&db_name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default())
         }
 
         async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
@@ -9081,6 +9326,76 @@ mod tests {
             .is_err()
         );
 
+        // Overwrite (`WITH REPLACE`) re-seed credits reusable target files at matching destination
+        // paths so a 1 TiB standby on a volume with 500 GiB free succeeds, while growth past
+        // available space or a brand-new destination path still fails closed!
+        let large_files = vec![MsSqlLogicalFile {
+            logical_name: "HugeData".to_string(),
+            physical_name: r"C:\Old\Huge.mdf".to_string(),
+            file_type: "D".to_string(),
+            size_bytes: Some(1024 * GIB),
+        }];
+        let huge_vol = vec![MsSqlVolumeInfo {
+            volume_mount_point: r"D:\".to_string(),
+            available_bytes: 500 * GIB,
+            total_bytes: 2048 * GIB,
+            is_linux_path_fallback: false,
+        }];
+        let same_dests = vec![r"D:\SQL\Data\Huge.mdf".to_string()];
+        let existing_same = vec![MsSqlDbFileAllocation {
+            physical_name: r"d:/sql/data/huge.mdf".to_string(),
+            size_bytes: 1024 * GIB,
+        }];
+        validate_mssql_restore_volume_space_with_existing(
+            &large_files,
+            &same_dests,
+            r"D:\SQL\Data",
+            r"D:\SQL\Log",
+            &huge_vol,
+            10 * GIB,
+            &existing_same,
+        )
+        .expect(
+            "unchanged 1 TiB overwrite onto same destination path must succeed with 500 GiB free",
+        );
+
+        // Growth exceeding remaining free space + reserve must still fail closed.
+        let grown_files = vec![MsSqlLogicalFile {
+            logical_name: "HugeData".to_string(),
+            physical_name: r"C:\Old\Huge.mdf".to_string(),
+            file_type: "D".to_string(),
+            size_bytes: Some(1520 * GIB),
+        }];
+        assert!(
+            validate_mssql_restore_volume_space_with_existing(
+                &grown_files,
+                &same_dests,
+                r"D:\SQL\Data",
+                r"D:\SQL\Log",
+                &huge_vol,
+                10 * GIB,
+                &existing_same,
+            )
+            .is_err(),
+            "496 GiB net growth + 10 GiB reserve exceeds 500 GiB free"
+        );
+
+        // Relocating to a DIFFERENT physical path retains the full-size requirement.
+        let new_dests = vec![r"D:\SQL\Data\Huge_New.mdf".to_string()];
+        assert!(
+            validate_mssql_restore_volume_space_with_existing(
+                &large_files,
+                &new_dests,
+                r"D:\SQL\Data",
+                r"D:\SQL\Log",
+                &huge_vol,
+                10 * GIB,
+                &existing_same,
+            )
+            .is_err(),
+            "new destination path cannot reuse existing allocation"
+        );
+
         // 2) Ownership registry round-trip + corrupt fail-closed
         let dir = tempfile::tempdir().unwrap();
         let mut store = RestoreTestOwnershipStore::load_checked(dir.path()).unwrap();
@@ -9328,6 +9643,18 @@ mod tests {
                     .expect("read_mssql_filelist must be pre-commit cancellable");
             }
             self.inner.read_mssql_filelist(server_backup_path).await
+        }
+        async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
+            self.inner.query_mssql_volume_stats().await
+        }
+        async fn query_mssql_db_file_allocations(
+            &self,
+            db_name: &str,
+        ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
+            self.inner.query_mssql_db_file_allocations(db_name).await
+        }
+        fn volume_reserve_bytes(&self) -> u64 {
+            self.inner.volume_reserve_bytes()
         }
         async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
             self.inner.disconnect_mssql_sessions(db_name).await
@@ -10149,6 +10476,243 @@ mod tests {
                 .join("standby_work")
                 .join(format!("{op_w}_PgBeta"))
                 .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn disaster_restore_aborts_on_low_volume_space_and_detects_pitr_msg_4338() {
+        let dir = tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+
+        let t0 = Utc::now() - chrono::Duration::minutes(20);
+        let t1 = t0 + chrono::Duration::minutes(5);
+        let full_lsn = MsSqlLsnMetadata {
+            first_lsn: "100".to_string(),
+            last_lsn: "200".to_string(),
+            checkpoint_lsn: "150".to_string(),
+            database_backup_lsn: "100".to_string(),
+            backup_set_guid: "guid-pitr-full".to_string(),
+            differential_base_guid: None,
+            recovery_fork_id: "fork-pitr".to_string(),
+            is_damaged: false,
+            logical_files: vec![
+                MsSqlLogicalFile {
+                    logical_name: "pitr_Data".to_string(),
+                    physical_name: r"C:\Old\pitr.mdf".to_string(),
+                    file_type: "D".to_string(),
+                    size_bytes: Some(2 * GIB),
+                },
+                MsSqlLogicalFile {
+                    logical_name: "pitr_Log".to_string(),
+                    physical_name: r"C:\Old\pitr_log.ldf".to_string(),
+                    file_type: "L".to_string(),
+                    size_bytes: Some(GIB),
+                },
+            ],
+            ..Default::default()
+        };
+        let log_lsn = MsSqlLsnMetadata {
+            first_lsn: "150".to_string(),
+            last_lsn: "300".to_string(),
+            checkpoint_lsn: "150".to_string(),
+            database_backup_lsn: "100".to_string(),
+            backup_set_guid: "guid-pitr-log1".to_string(),
+            differential_base_guid: None,
+            recovery_fork_id: "fork-pitr".to_string(),
+            is_damaged: false,
+            logical_files: vec![
+                // File grew from 2 GiB (in FULL) to 3 GiB (by LOG step) — must be tracked!
+                MsSqlLogicalFile {
+                    logical_name: "pitr_Data".to_string(),
+                    physical_name: r"C:\Old\pitr.mdf".to_string(),
+                    file_type: "D".to_string(),
+                    size_bytes: Some(3 * GIB),
+                },
+                MsSqlLogicalFile {
+                    logical_name: "pitr_Log".to_string(),
+                    physical_name: r"C:\Old\pitr_log.ldf".to_string(),
+                    file_type: "L".to_string(),
+                    size_bytes: Some(GIB),
+                },
+            ],
+            ..Default::default()
+        };
+        publish_raw_test_backup(
+            &backend,
+            &worm_dir,
+            "PitrErp",
+            DatabaseEngine::MsSql,
+            BackupKind::Full,
+            "bak",
+            b"RAW-FULL-DATA",
+            t0,
+            Some(full_lsn),
+        )
+        .await;
+        let log_manifest = publish_raw_test_backup(
+            &backend,
+            &worm_dir,
+            "PitrErp",
+            DatabaseEngine::MsSql,
+            BackupKind::Log,
+            "trn",
+            b"RAW-LOG-DATA",
+            t1,
+            Some(log_lsn),
+        )
+        .await;
+        let mssql_conn = DbmsConnectionConfig {
+            id: "sql-dr".to_string(),
+            name: "DR SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "10.0.0.51".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+
+        // 1) Insufficient space on D:\ must abort BEFORE executing any RESTORE SQL!
+        //    D:\ has 2.5 GiB free — fits the 2 GiB FULL alone, but MUST fail because LOG step
+        //    grew `pitr_Data` to 3 GiB!
+        let low_space_exec = MockStandbyExecutor::new();
+        *low_space_exec.volume_stats_override.lock().unwrap() = Some(Ok(vec![
+            MsSqlVolumeInfo {
+                volume_mount_point: r"D:\".to_string(),
+                available_bytes: 2 * GIB + 512 * 1024 * 1024,
+                total_bytes: 10 * GIB,
+                is_linux_path_fallback: false,
+            },
+            MsSqlVolumeInfo {
+                volume_mount_point: r"E:\".to_string(),
+                available_bytes: 50 * GIB,
+                total_bytes: 50 * GIB,
+                is_linux_path_fallback: false,
+            },
+        ]));
+        let low_out = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "PitrErp".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "PitrErp_LowSpace".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: false,
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &low_space_exec,
+            OperationId::new(),
+        )
+        .await;
+        assert!(!low_out.passed);
+        assert!(
+            low_out.summary.contains("Insufficient free space")
+                && low_out.summary.contains("3.00 GiB"),
+            "expected chain-growth 3.00 GiB low-space summary, got: {}",
+            low_out.summary
+        );
+        assert!(
+            low_space_exec.executed_sql.lock().unwrap().is_empty(),
+            "no RESTORE SQL must execute when pre-restore volume check fails"
+        );
+
+        // 1b) With `allow_overwrite = true` and matching existing 2 GiB target file allocation on D:\,
+        //     only 1 GiB net growth is required -> passes with 2.5 GiB free on D:\!
+        let mut saw_primary = false;
+        let expected_data_dest = build_relocate_dest_path(
+            "PitrErp_LowSpace",
+            0,
+            &MsSqlLogicalFile {
+                logical_name: "pitr_Data".to_string(),
+                physical_name: r"C:\Old\pitr.mdf".to_string(),
+                file_type: "D".to_string(),
+                size_bytes: Some(3 * GIB),
+            },
+            r"D:\SQLDefault\Data",
+            r"E:\SQLDefault\Log",
+            &mut saw_primary,
+        );
+        low_space_exec.db_file_allocations.lock().unwrap().insert(
+            "pitrerp_lowspace".to_string(),
+            vec![MsSqlDbFileAllocation {
+                physical_name: expected_data_dest,
+                size_bytes: 2 * GIB,
+            }],
+        );
+        let overwrite_out = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "PitrErp".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "PitrErp_LowSpace".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: true,
+                run_checkdb: false,
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &low_space_exec,
+            OperationId::new(),
+        )
+        .await;
+        assert!(
+            overwrite_out.passed,
+            "overwrite re-seed with reusable existing destination file should pass: {}",
+            overwrite_out.summary
+        );
+
+        // 2) PITR STOPAT leaving target DB in Restoring must fail explicitly citing Msg 4338 & WITH RECOVERY
+        let pitr_exec = MockStandbyExecutor::new();
+        pitr_exec
+            .keep_restoring_on_stopat_files
+            .lock()
+            .unwrap()
+            .push(log_manifest.original_file_name.clone());
+        let pitr_out = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "PitrErp".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "PitrErp_PitrFail".to_string(),
+                stop_at_utc: Some(t0 + chrono::Duration::minutes(2)),
+                allow_overwrite: false,
+                run_checkdb: false,
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &pitr_exec,
+            OperationId::new(),
+        )
+        .await;
+        assert!(!pitr_out.passed);
+        assert!(
+            pitr_out.summary.contains("Msg 4338") && pitr_out.summary.contains("WITH RECOVERY"),
+            "expected Msg 4338 + WITH RECOVERY guidance, got: {}",
+            pitr_out.summary
         );
     }
 }
