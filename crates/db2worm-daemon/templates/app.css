@@ -1321,3 +1321,91 @@ dialog.confirm-dialog .dialog-actions {
   flex-wrap: wrap;
   margin-top: 16px;
 }
+
+/* Native <progress> live transfer telemetry (Modern Web Guidance) */
+.transfer-box {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 440px;
+}
+progress.transfer-progress {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 10px;
+  border: 0 solid;
+  border-radius: 999px;
+  overflow: clip;
+  background-color: var(--surface-subtle);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--accent);
+}
+progress.transfer-progress::-webkit-progress-bar {
+  background-color: var(--surface-subtle);
+  border-radius: 999px;
+}
+progress.transfer-progress::-webkit-progress-value {
+  background-color: var(--accent);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+progress.transfer-progress::-moz-progress-bar {
+  background-color: var(--accent);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+progress.transfer-progress.is-stalled::-webkit-progress-value {
+  background-color: var(--err);
+}
+progress.transfer-progress.is-stalled::-moz-progress-bar {
+  background-color: var(--err);
+}
+progress.transfer-progress.is-relayed::-webkit-progress-value {
+  background-color: var(--warn);
+}
+progress.transfer-progress.is-relayed::-moz-progress-bar {
+  background-color: var(--warn);
+}
+@media (prefers-reduced-motion: reduce) {
+  progress.transfer-progress::-webkit-progress-value { transition: none; }
+  progress.transfer-progress::-moz-progress-bar { transition: none; }
+}
+.transfer-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+.live-transfer-banner {
+  border-left: 4px solid var(--accent);
+  padding: 14px 18px;
+}
+.live-transfer-banner.is-stalled {
+  border-left-color: var(--err);
+}
+.live-transfer-banner.is-relayed {
+  border-left-color: var(--warn);
+}
+.live-transfer-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.live-transfer-banner-items {
+  margin-top: 10px;
+  display: grid;
+  gap: 10px;
+}
+.live-transfer-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}

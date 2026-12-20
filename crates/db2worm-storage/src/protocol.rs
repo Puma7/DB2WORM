@@ -10,7 +10,7 @@ use db2worm_core::{
 };
 use tracing::{debug, info, warn};
 
-use crate::backend::{StorageBackend, join_rel, normalize_rel_path};
+use crate::backend::{StorageBackend, TransferProgressCallback, join_rel, normalize_rel_path};
 use crate::error::StorageError;
 
 /// Default grace period before an unknown `.part` file is treated as abandoned (#16).
@@ -159,7 +159,7 @@ fn build_attempt_part_file_name(target_name: &str) -> String {
     }
 }
 
-/// Uploads a verified `.7z` archive and its `.manifest.json` with explicit concurrency, breaker,
+/// Uploads a verified archive and its `.manifest.json` with explicit concurrency, breaker,
 /// and remote-verification options (#16, #27, #37, #50, #59).
 pub async fn upload_backup_atomic_with_options(
     backend: &dyn StorageBackend,
@@ -167,6 +167,27 @@ pub async fn upload_backup_atomic_with_options(
     local_archive_path: &Path,
     manifest: &BackupManifest,
     options: &UploadOptions,
+) -> Result<UploadOutcome, StorageError> {
+    upload_backup_atomic_with_progress(
+        backend,
+        base_subdir,
+        local_archive_path,
+        manifest,
+        options,
+        None,
+    )
+    .await
+}
+
+/// Uploads a verified archive (+ optional `.lzf`/`.lzr` parity sidecar) and its `.manifest.json`
+/// while streaming live byte-level progress updates to `on_progress`.
+pub async fn upload_backup_atomic_with_progress(
+    backend: &dyn StorageBackend,
+    base_subdir: &str,
+    local_archive_path: &Path,
+    manifest: &BackupManifest,
+    options: &UploadOptions,
+    on_progress: Option<TransferProgressCallback>,
 ) -> Result<UploadOutcome, StorageError> {
     manifest.validate()?;
 
@@ -290,6 +311,7 @@ pub async fn upload_backup_atomic_with_options(
         &manifest.archive_sha256,
         options,
         allow_pair_reuse,
+        on_progress.clone(),
     )
     .await?;
 
@@ -306,6 +328,7 @@ pub async fn upload_backup_atomic_with_options(
             &sc.sha256,
             options,
             allow_pair_reuse,
+            on_progress.clone(),
         )
         .await?;
         recovery_sidecar_rel_path = Some(sidecar_rel);
@@ -350,6 +373,7 @@ pub async fn upload_backup_atomic_with_options(
             archive_sha_verified,
             sidecar_sha_verified,
             options.verify_remote_archive_sha256,
+            on_progress,
         )
         .await?;
     }
@@ -449,6 +473,7 @@ async fn upload_single_object_atomic(
     expected_sha256: &str,
     options: &UploadOptions,
     allow_idempotent_worm_reuse: bool,
+    on_progress: Option<TransferProgressCallback>,
 ) -> Result<bool, StorageError> {
     if allow_idempotent_worm_reuse && backend.file_size(remote_rel).await?.is_some() {
         verify_existing_remote_object(backend, remote_rel, expected_size, expected_sha256).await?;
@@ -462,7 +487,12 @@ async fn upload_single_object_atomic(
 
     if backend.supports_atomic_direct_put() {
         backend
-            .write_file_from_local_checked(local_path, remote_rel, Some(expected_sha256))
+            .write_file_from_local_with_progress(
+                local_path,
+                remote_rel,
+                Some(expected_sha256),
+                on_progress,
+            )
             .await?;
         let remote_size = backend.file_size(remote_rel).await?.unwrap_or(0);
         if remote_size != expected_size {
@@ -479,7 +509,10 @@ async fn upload_single_object_atomic(
     let part_rel = join_rel(target_dir, &part_name);
     let _part_guard = ActivePartGuard::register(part_rel.clone());
 
-    if let Err(err) = backend.write_file_from_local(local_path, &part_rel).await {
+    if let Err(err) = backend
+        .write_file_from_local_with_progress(local_path, &part_rel, None, on_progress.clone())
+        .await
+    {
         if !matches!(err, StorageError::AlreadyExists(_)) {
             let _ = backend.delete_file(&part_rel).await;
         }
@@ -507,7 +540,10 @@ async fn upload_single_object_atomic(
         && options.verify_remote_archive_sha256
         && !backend.supports_server_side_sha256()
     {
-        match backend.compute_remote_sha256(remote_rel).await {
+        match backend
+            .compute_remote_sha256_with_progress(remote_rel, on_progress)
+            .await
+        {
             Ok((actual_sha, _)) if actual_sha.eq_ignore_ascii_case(expected_sha256) => {
                 return Ok(true);
             }
@@ -538,6 +574,7 @@ async fn verify_published_backup(
     archive_already_verified: bool,
     sidecar_already_verified: bool,
     verify_remote_archive_sha256: bool,
+    on_progress: Option<TransferProgressCallback>,
 ) -> Result<(), StorageError> {
     if backend.supports_server_side_sha256() || !verify_remote_archive_sha256 {
         // Either S3 already verified x-amz-checksum-sha256 server-side on PUT/UploadPart, or the
@@ -552,7 +589,9 @@ async fn verify_published_backup(
             });
         }
     } else if !archive_already_verified {
-        let (actual_sha, _) = backend.compute_remote_sha256(archive_rel).await?;
+        let (actual_sha, _) = backend
+            .compute_remote_sha256_with_progress(archive_rel, on_progress.clone())
+            .await?;
         if !actual_sha.eq_ignore_ascii_case(&expected.archive_sha256) {
             return Err(StorageError::RemoteChecksumMismatch {
                 path: archive_rel.to_string(),
@@ -579,7 +618,9 @@ async fn verify_published_backup(
                 });
             }
         } else if !sidecar_already_verified {
-            let (actual_sha, _) = backend.compute_remote_sha256(sc_rel).await?;
+            let (actual_sha, _) = backend
+                .compute_remote_sha256_with_progress(sc_rel, on_progress)
+                .await?;
             if !actual_sha.eq_ignore_ascii_case(&sc.sha256) {
                 return Err(StorageError::RemoteChecksumMismatch {
                     path: sc_rel.to_string(),
@@ -896,6 +937,7 @@ mod protocol_tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         assert!(
             upload_backup_atomic(&local, "DB2WORM", &fake_src, &m)
@@ -994,6 +1036,7 @@ mod protocol_tests {
             false,
             false,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1012,6 +1055,7 @@ mod protocol_tests {
                 false,
                 false,
                 true,
+                None,
             )
             .await,
             Err(StorageError::RemoteSizeMismatch { .. })
@@ -1156,6 +1200,7 @@ mod protocol_tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
 
         for (i, mode) in [
@@ -1494,6 +1539,7 @@ mod protocol_tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
@@ -1548,6 +1594,7 @@ mod protocol_tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         let archive_rel = "DB2WORM/erp/FULL/check.7z";
         let manifest_rel = "DB2WORM/erp/FULL/check.7z.manifest.json";
@@ -1570,7 +1617,8 @@ mod protocol_tests {
                 &m,
                 false,
                 false,
-                true
+                true,
+                None,
             )
             .await,
             Err(StorageError::RemoteChecksumMismatch { .. })
@@ -1584,6 +1632,7 @@ mod protocol_tests {
             true,
             false,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1598,6 +1647,7 @@ mod protocol_tests {
             false,
             false,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1689,6 +1739,7 @@ mod protocol_tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
 
         let fast_opts = UploadOptions {
@@ -1935,6 +1986,7 @@ mod protocol_tests {
                 tool_sha256: None,
                 status: RecoveryProtectionStatus::Verified,
             }),
+            lzlab_variant: None,
         };
 
         // 1. Missing local_recovery_sidecar_path fails fast BEFORE uploading archive.
@@ -2173,6 +2225,7 @@ mod protocol_tests {
                 true,
                 false,
                 false,
+                None,
             )
             .await
             .is_ok()
@@ -2187,6 +2240,7 @@ mod protocol_tests {
                 true,
                 false,
                 true,
+                None,
             )
             .await,
             Err(StorageError::RemoteChecksumMismatch { .. })
@@ -2234,6 +2288,7 @@ mod protocol_tests {
                 true,
                 false,
                 false,
+                None,
             )
             .await,
             Err(StorageError::NotFound(_))
@@ -2254,6 +2309,7 @@ mod protocol_tests {
                 true,
                 false,
                 false,
+                None,
             )
             .await,
             Err(StorageError::RemoteSizeMismatch { .. })
@@ -2268,6 +2324,7 @@ mod protocol_tests {
                 true,
                 true,
                 false,
+                None,
             )
             .await,
             Err(StorageError::RemoteManifestInvalid { .. })

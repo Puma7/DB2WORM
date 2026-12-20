@@ -9,8 +9,8 @@ use db2worm_archiver::{
     ArchiveFormatKind, ArchiveProgressHooks, LzLabArchiver, SevenZipArchiver, SevenZipConfig,
 };
 use db2worm_core::{
-    LZLAB_DEFAULT_PARITY_K, LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, Locale, LzLabProfile,
-    OperationId, SecretString, atomic_replace_file, is_valid_lzlab_parity_k,
+    LZLAB_DEFAULT_PARITY_K, LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, Locale, LzLabCodec,
+    LzLabProfile, OperationId, SecretString, atomic_replace_file, is_valid_lzlab_parity_k,
 };
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -57,13 +57,15 @@ pub enum BenchmarkSampleSource {
     ExistingFile { file_name: String },
 }
 
-/// One compression format + level pair (with optional LZLab Beta profile / parity K) executed during a benchmark run.
+/// One compression format + level pair (with optional LZLab Beta profile/codec/parity K) executed during a benchmark run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchmarkProfileSpec {
     pub format: ArchiveFormat,
     pub level: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lzlab_profile: Option<LzLabProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_codec: Option<LzLabCodec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity_k: Option<u8>,
 }
@@ -75,6 +77,7 @@ impl BenchmarkProfileSpec {
             format,
             level,
             lzlab_profile: None,
+            lzlab_codec: None,
             parity_k: None,
         }
     }
@@ -93,8 +96,9 @@ pub fn default_benchmark_profiles() -> Vec<BenchmarkProfileSpec> {
     ]
 }
 
-/// Additional LZLab 0.5.0 Beta benchmark profiles appended when LZLab Beta is enabled and verified:
-/// compares encrypted `7z L1 + .lzf K=32` against unencrypted LZLab Zstandard (`compact`/`lean`/`ratio` L2 + `.lzr` K=32).
+/// Additional LZLab 0.7.1 (CLI 3) Beta benchmark profiles appended when LZLab Beta is enabled and verified:
+/// compares encrypted `7z L1 + .lzf K=32` against unencrypted LZLab (`compact` Zstd L2 / Zstd Fast 1 / LZ4
+/// and `lean` Zstd L2, each with paired `.lzr` K=32).
 #[must_use]
 pub fn default_lzlab_beta_profiles() -> Vec<BenchmarkProfileSpec> {
     vec![
@@ -102,24 +106,35 @@ pub fn default_lzlab_beta_profiles() -> Vec<BenchmarkProfileSpec> {
             format: ArchiveFormat::SevenZip,
             level: 1,
             lzlab_profile: None,
+            lzlab_codec: None,
             parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         },
         BenchmarkProfileSpec {
             format: ArchiveFormat::LzLab,
             level: 2,
             lzlab_profile: Some(LzLabProfile::Compact),
+            lzlab_codec: Some(LzLabCodec::Zstd),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+        },
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Compact),
+            lzlab_codec: Some(LzLabCodec::ZstdFast1),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+        },
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Compact),
+            lzlab_codec: Some(LzLabCodec::Lz4),
             parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         },
         BenchmarkProfileSpec {
             format: ArchiveFormat::LzLab,
             level: 2,
             lzlab_profile: Some(LzLabProfile::Lean),
-            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
-        },
-        BenchmarkProfileSpec {
-            format: ArchiveFormat::LzLab,
-            level: 2,
-            lzlab_profile: Some(LzLabProfile::Ratio),
+            lzlab_codec: Some(LzLabCodec::Zstd),
             parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         },
     ]
@@ -144,6 +159,8 @@ pub struct BenchmarkProfileResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lzlab_profile: Option<LzLabProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_codec: Option<LzLabCodec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity_k: Option<u8>,
     #[serde(default)]
     pub sidecar_size_bytes: u64,
@@ -167,6 +184,8 @@ pub struct ChosenBenchmarkSetting {
     pub level: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lzlab_profile: Option<LzLabProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_codec: Option<LzLabCodec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity_k: Option<u8>,
     #[serde(default)]
@@ -222,9 +241,9 @@ pub struct CompressionBenchmarkRequest {
     /// CLI-only path to an existing local backup file to slice read-only (never accepted over HTTP).
     pub sample_file: Option<PathBuf>,
     pub profiles: Vec<BenchmarkProfileSpec>,
-    /// Optional external LZLab 0.5.0 CLI adapter used for `.lzf` and `.lzl` Beta benchmark rows.
+    /// Optional external LZLab 0.7.1 (CLI 3) binary adapter used for `.lzf` and `.lzl` Beta benchmark rows.
     pub lzlab: Option<LzLabArchiver>,
-    /// When `true` and `lzlab` is `Some`, appends the standard LZLab 0.5.0 Beta comparison matrix.
+    /// When `true` and `lzlab` is `Some`, appends the standard LZLab 0.7.1 Beta comparison matrix (Zstd 2 / Fast 1 / LZ4).
     pub include_lzlab_beta: bool,
 }
 
@@ -284,7 +303,17 @@ pub fn validate_benchmark_request(
                 }
             }
             ArchiveFormat::LzLab => {
-                if !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&p.level) {
+                let codec = p.lzlab_codec.unwrap_or_default();
+                let prof = p.lzlab_profile.unwrap_or_default();
+                if prof == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
+                    return Err(
+                        "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+                            .to_string(),
+                    );
+                }
+                if codec == LzLabCodec::Zstd
+                    && !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&p.level)
+                {
                     return Err(format!(
                         "LZLab benchmark Zstandard level {} out of range ({LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL})",
                         p.level
@@ -432,14 +461,19 @@ pub fn format_profile_label(format: ArchiveFormat, level: u8) -> String {
     format!("{prefix} L{level}")
 }
 
-/// Formats a rich label for a `BenchmarkProfileSpec`, including LZLab profile & parity K tags.
+/// Formats a rich label for a `BenchmarkProfileSpec`, including LZLab profile, codec & parity K tags.
 #[must_use]
 pub fn format_spec_label(spec: &BenchmarkProfileSpec) -> String {
     match spec.format {
         ArchiveFormat::LzLab => {
             let prof = spec.lzlab_profile.unwrap_or_default().as_str();
+            let codec = spec.lzlab_codec.unwrap_or_default();
             let k = spec.parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
-            format!("LZLab {prof} L{} +K{k} [Beta]", spec.level)
+            match codec {
+                LzLabCodec::Zstd => format!("LZLab {prof} Zstd L{} +K{k} [Beta]", spec.level),
+                LzLabCodec::ZstdFast1 => format!("LZLab {prof} Fast1 +K{k} [Beta]"),
+                LzLabCodec::Lz4 => format!("LZLab {prof} LZ4 +K{k} [Beta]"),
+            }
         }
         _ => {
             let base = format_profile_label(spec.format, spec.level);
@@ -487,6 +521,7 @@ pub fn compute_profile_metrics(
         exceeds_timeout_budget,
         is_beta: format == ArchiveFormat::LzLab,
         lzlab_profile: None,
+        lzlab_codec: None,
         parity_k: None,
         sidecar_size_bytes: 0,
         audit_ms: 0,
@@ -669,12 +704,13 @@ impl CompressionBenchmarkStore {
             level,
             None,
             None,
+            None,
             job_id,
             job_name,
         )
     }
 
-    /// Extended string-ID variant preserving optional LZLab Beta profile & parity-K selection.
+    /// Extended string-ID variant preserving optional LZLab Beta profile, codec & parity-K selection.
     #[allow(clippy::too_many_arguments)]
     pub fn mark_chosen_by_id_with_options(
         data_dir: &Path,
@@ -682,6 +718,7 @@ impl CompressionBenchmarkStore {
         format: ArchiveFormat,
         level: u8,
         lzlab_profile: Option<LzLabProfile>,
+        lzlab_codec: Option<LzLabCodec>,
         parity_k: Option<u8>,
         job_id: Option<String>,
         job_name: Option<String>,
@@ -690,12 +727,27 @@ impl CompressionBenchmarkStore {
         if trimmed.len() != 26 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err("Invalid benchmark_id".to_string());
         }
+        let eff_codec = lzlab_codec.unwrap_or_default();
+        let eff_profile = lzlab_profile.unwrap_or_default();
+        if format == ArchiveFormat::LzLab
+            && eff_profile == LzLabProfile::Ratio
+            && eff_codec != LzLabCodec::Zstd
+        {
+            return Err(
+                "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+                    .to_string(),
+            );
+        }
         let max_level = if format == ArchiveFormat::LzLab {
             LZLAB_MAX_ZSTD_LEVEL
         } else {
             9
         };
-        if level > max_level || (format == ArchiveFormat::LzLab && level < LZLAB_MIN_ZSTD_LEVEL) {
+        if level > max_level
+            || (format == ArchiveFormat::LzLab
+                && eff_codec == LzLabCodec::Zstd
+                && level < LZLAB_MIN_ZSTD_LEVEL)
+        {
             return Err(format!("compression level {level} out of range"));
         }
         if let Some(k) = parity_k
@@ -715,7 +767,12 @@ impl CompressionBenchmarkStore {
             format,
             level,
             lzlab_profile: if format == ArchiveFormat::LzLab {
-                lzlab_profile.or(Some(LzLabProfile::Compact))
+                Some(eff_profile)
+            } else {
+                None
+            },
+            lzlab_codec: if format == ArchiveFormat::LzLab {
+                Some(eff_codec)
             } else {
                 None
             },
@@ -788,7 +845,7 @@ pub async fn run_compression_benchmark(
 
     let (lzlab_runner, lzlab_version, lzlab_sha256_prefix, lzlab_simd_path) = if needs_lzlab {
         let base_lz = req.lzlab.as_ref().ok_or_else(|| {
-            "LZLab benchmark profiles requested, but no external `lzlab` 0.5.0 CLI was configured"
+            "LZLab benchmark profiles requested, but no external `lzlab` 0.7.1 CLI was configured"
                 .to_string()
         })?;
         let mut lcfg = base_lz.config().clone();
@@ -845,16 +902,20 @@ pub async fn run_compression_benchmark(
                 "LZLab archiver unavailable for LZLab benchmark profile".to_string()
             })?;
             let profile = spec.lzlab_profile.unwrap_or(LzLabProfile::Compact);
+            let codec = spec.lzlab_codec.unwrap_or(LzLabCodec::Zstd);
             let k = spec.parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
-            let out_lzl = work_dir.join(format!("out_{idx}_l{}.lzl", spec.level));
-            let out_lzr = work_dir.join(format!("out_{idx}_l{}.lzr", spec.level));
+            let out_lzl =
+                work_dir.join(format!("out_{idx}_{}_l{}.lzl", codec.as_str(), spec.level));
+            let out_lzr =
+                work_dir.join(format!("out_{idx}_{}_l{}.lzr", codec.as_str(), spec.level));
             let started = Instant::now();
             let packed = lz
-                .pack_verified(
+                .pack_verified_with_codec(
                     &sample_path,
                     &out_lzl,
                     &out_lzr,
                     profile,
+                    codec,
                     spec.level,
                     k,
                     &ArchiveProgressHooks::default(),
@@ -883,6 +944,7 @@ pub async fn run_compression_benchmark(
             m.label = format_spec_label(spec);
             m.is_beta = true;
             m.lzlab_profile = Some(profile);
+            m.lzlab_codec = Some(codec);
             m.parity_k = Some(k);
             m.sidecar_size_bytes = packed.sidecar_size_bytes;
             m.audit_ms = packed.audit_duration_ms;
@@ -1181,15 +1243,27 @@ mod tests {
             format: ArchiveFormat::SevenZip,
             level: 1,
             lzlab_profile: None,
+            lzlab_codec: None,
             parity_k: Some(12),
         }];
         assert!(validate_benchmark_request(&bad_parity, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_ratio_lz4 = ok.clone();
+        bad_ratio_lz4.profiles = vec![BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Ratio),
+            lzlab_codec: Some(LzLabCodec::Lz4),
+            parity_k: Some(32),
+        }];
+        assert!(validate_benchmark_request(&bad_ratio_lz4, MAX_SAMPLE_MIB).is_err());
 
         let mut valid_lz = ok;
         valid_lz.profiles = vec![BenchmarkProfileSpec {
             format: ArchiveFormat::LzLab,
             level: 2,
             lzlab_profile: Some(LzLabProfile::Compact),
+            lzlab_codec: Some(LzLabCodec::Lz4),
             parity_k: Some(32),
         }];
         assert!(validate_benchmark_request(&valid_lz, MAX_SAMPLE_MIB).is_ok());
@@ -1200,6 +1274,7 @@ mod tests {
                 format: ArchiveFormat::SevenZip,
                 level: 1,
                 lzlab_profile: None,
+                lzlab_codec: None,
                 parity_k: Some(32),
             }),
             "7z L1 +.lzf K32 [Beta]"
@@ -1213,9 +1288,30 @@ mod tests {
                 format: ArchiveFormat::LzLab,
                 level: 2,
                 lzlab_profile: None,
+                lzlab_codec: None,
                 parity_k: None,
             }),
-            "LZLab compact L2 +K32 [Beta]"
+            "LZLab compact Zstd L2 +K32 [Beta]"
+        );
+        assert_eq!(
+            format_spec_label(&BenchmarkProfileSpec {
+                format: ArchiveFormat::LzLab,
+                level: 2,
+                lzlab_profile: Some(LzLabProfile::Compact),
+                lzlab_codec: Some(LzLabCodec::ZstdFast1),
+                parity_k: Some(32),
+            }),
+            "LZLab compact Fast1 +K32 [Beta]"
+        );
+        assert_eq!(
+            format_spec_label(&BenchmarkProfileSpec {
+                format: ArchiveFormat::LzLab,
+                level: 2,
+                lzlab_profile: Some(LzLabProfile::Compact),
+                lzlab_codec: Some(LzLabCodec::Lz4),
+                parity_k: Some(32),
+            }),
+            "LZLab compact LZ4 +K32 [Beta]"
         );
     }
 
@@ -1430,6 +1526,7 @@ mod tests {
                 ArchiveFormat::LzLab,
                 0,
                 None,
+                None,
                 Some(32),
                 None,
                 None,
@@ -1443,6 +1540,21 @@ mod tests {
                 ArchiveFormat::LzLab,
                 20,
                 None,
+                None,
+                Some(32),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+                tmp.path(),
+                &last_id_str,
+                ArchiveFormat::LzLab,
+                2,
+                Some(LzLabProfile::Ratio),
+                Some(LzLabCodec::Lz4),
                 Some(32),
                 None,
                 None,
@@ -1456,6 +1568,7 @@ mod tests {
                 ArchiveFormat::LzLab,
                 2,
                 Some(LzLabProfile::Compact),
+                Some(LzLabCodec::Zstd),
                 Some(12),
                 None,
                 None,
@@ -1468,6 +1581,7 @@ mod tests {
             ArchiveFormat::LzLab,
             2,
             None,
+            None,
             Some(32),
             Some("job-lz".to_string()),
             Some("LZ".to_string()),
@@ -1476,6 +1590,7 @@ mod tests {
         let chosen_lz = lz_default_prof.chosen.unwrap();
         assert_eq!(chosen_lz.format, ArchiveFormat::LzLab);
         assert_eq!(chosen_lz.lzlab_profile, Some(LzLabProfile::Compact));
+        assert_eq!(chosen_lz.lzlab_codec, Some(LzLabCodec::Zstd));
         assert_eq!(chosen_lz.parity_k, Some(32));
 
         let lz_lean = CompressionBenchmarkStore::mark_chosen_by_id_with_options(
@@ -1484,6 +1599,7 @@ mod tests {
             ArchiveFormat::LzLab,
             3,
             Some(LzLabProfile::Lean),
+            Some(LzLabCodec::ZstdFast1),
             Some(16),
             None,
             None,
@@ -1493,6 +1609,10 @@ mod tests {
             lz_lean.chosen.as_ref().unwrap().lzlab_profile,
             Some(LzLabProfile::Lean)
         );
+        assert_eq!(
+            lz_lean.chosen.as_ref().unwrap().lzlab_codec,
+            Some(LzLabCodec::ZstdFast1)
+        );
         assert_eq!(lz_lean.chosen.as_ref().unwrap().parity_k, Some(16));
 
         let sz_lzf = CompressionBenchmarkStore::mark_chosen_by_id_with_options(
@@ -1501,12 +1621,14 @@ mod tests {
             ArchiveFormat::SevenZip,
             1,
             Some(LzLabProfile::Ratio),
+            Some(LzLabCodec::Lz4),
             Some(32),
             None,
             None,
         )
         .unwrap();
         assert_eq!(sz_lzf.chosen.as_ref().unwrap().lzlab_profile, None);
+        assert_eq!(sz_lzf.chosen.as_ref().unwrap().lzlab_codec, None);
         assert_eq!(sz_lzf.chosen.as_ref().unwrap().parity_k, Some(32));
     }
 
@@ -1594,12 +1716,21 @@ mod tests {
                     format: ArchiveFormat::LzLab,
                     level: 2,
                     lzlab_profile: Some(LzLabProfile::Compact),
+                    lzlab_codec: Some(LzLabCodec::Zstd),
                     parity_k: Some(32),
                 },
                 BenchmarkProfileSpec {
                     format: ArchiveFormat::LzLab,
                     level: 2,
-                    lzlab_profile: Some(LzLabProfile::Lean),
+                    lzlab_profile: Some(LzLabProfile::Compact),
+                    lzlab_codec: Some(LzLabCodec::ZstdFast1),
+                    parity_k: Some(32),
+                },
+                BenchmarkProfileSpec {
+                    format: ArchiveFormat::LzLab,
+                    level: 2,
+                    lzlab_profile: Some(LzLabProfile::Compact),
+                    lzlab_codec: Some(LzLabCodec::Lz4),
                     parity_k: Some(32),
                 },
             ],
@@ -1607,13 +1738,13 @@ mod tests {
             include_lzlab_beta: false,
         };
         let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
-        assert_eq!(rec.results.len(), 2);
+        assert_eq!(rec.results.len(), 3);
         assert!(
             rec.results
                 .iter()
                 .all(|r| r.is_beta && r.sidecar_size_bytes > 0)
         );
-        assert_eq!(rec.lzlab_version.as_deref(), Some("0.5.0"));
+        assert_eq!(rec.lzlab_version.as_deref(), Some("0.7.1"));
         assert!(
             rec.lzlab_simd_path
                 .as_deref()
@@ -1622,8 +1753,8 @@ mod tests {
         );
         let txt_en = render_benchmark_text(&rec, Locale::En);
         let txt_de = render_benchmark_text(&rec, Locale::De);
-        assert!(txt_en.contains("LZLab [Beta]: v0.5.0"));
-        assert!(txt_de.contains("LZLab [Beta]: v0.5.0"));
+        assert!(txt_en.contains("LZLab [Beta]: v0.7.1"));
+        assert!(txt_de.contains("LZLab [Beta]: v0.7.1"));
 
         // Requesting LZLab profiles without a configured external binary fails cleanly.
         let missing_lz_req = CompressionBenchmarkRequest {
@@ -1636,7 +1767,7 @@ mod tests {
                 .is_err()
         );
 
-        // When 7-Zip is present, exercise `include_lzlab_beta: true` (default_lzlab_beta_profiles + Path 1 `.lzf` + Path 2 `.lzl`)!
+        // When 7-Zip is present, exercise `include_lzlab_beta: true` (default_lzlab_beta_profiles + Path 1 `.lzf` + Path 2 `.lzl` across Zstd2/Fast1/LZ4)!
         if SevenZipConfig::discover().is_ok() {
             let mixed_req = CompressionBenchmarkRequest {
                 profiles: vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 1)],
@@ -1647,7 +1778,7 @@ mod tests {
             let mixed = run_compression_benchmark(tmp.path(), &mixed_req)
                 .await
                 .unwrap();
-            assert_eq!(mixed.results.len(), 5);
+            assert_eq!(mixed.results.len(), 6);
             assert!(
                 mixed
                     .results

@@ -1603,6 +1603,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         store
             .record_backup(
@@ -1637,6 +1638,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         store
             .record_backup(
@@ -4762,6 +4764,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         std::fs::write(
             full_dir.join("SalesDb_FULL_01.bak.manifest.json"),
@@ -4816,6 +4819,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         std::fs::write(
             log_dir.join("SalesDb_LOG_01.trn.manifest.json"),
@@ -4852,6 +4856,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         std::fs::write(
             pg_dir.join("ShopPg_FULL_01.dump.manifest.json"),
@@ -5042,6 +5047,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         std::fs::write(
             pg_dir.join("ShopPg_SRV2_FULL.dump.manifest.json"),
@@ -5138,6 +5144,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         std::fs::write(
             alt_pg_dir.join("ShopPg_ALT_FULL.dump.manifest.json"),

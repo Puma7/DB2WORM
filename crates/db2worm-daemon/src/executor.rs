@@ -6,7 +6,7 @@ use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, Seven
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
-    LzLabProfile, OperationId, WormProtectionLevel,
+    LzLabCodec, LzLabProfile, OperationId, WormProtectionLevel,
 };
 use db2worm_notify::{
     AlertDecision, AlertState, NotificationMessage, Notifier, ProblemKey,
@@ -24,7 +24,7 @@ use crate::pipeline::{
     LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
     execute_automated_restore_test_with_timelines_and_progress,
     execute_backup_pipeline_with_options, open_configured_storage,
-    replay_pending_uploads_with_disk_guard,
+    replay_pending_uploads_with_disk_guard_and_progress,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -76,8 +76,10 @@ pub struct JobExecutionOptions {
     pub estimated_db_bytes_fallback: Option<u64>,
     /// Optional live progress and cooperative cancellation handle from `JobCoordinator`.
     pub progress: Option<crate::JobProgressHandle>,
-    /// LZLab 0.5.0 compression profile when `archive_format = LzLab` (Beta).
+    /// LZLab 0.7.1 compression profile when `archive_format = LzLab` (Beta).
     pub lzlab_profile: LzLabProfile,
+    /// LZLab 0.7.1 codec preset (`zstd`, `zstd_fast1`, `lz4`) when `archive_format = LzLab` (Beta).
+    pub lzlab_codec: LzLabCodec,
     /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab` (Beta).
     pub lzlab_zstd_level: u8,
     /// Optional LZLab parity group size `K` (`8`, `16`, `32`, `64`) for `.lzf` or `.lzr` (Beta).
@@ -116,6 +118,7 @@ impl Default for JobExecutionOptions {
             estimated_db_bytes_fallback: None,
             progress: None,
             lzlab_profile: LzLabProfile::Compact,
+            lzlab_codec: LzLabCodec::Zstd,
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
             recovery_parity_k: None,
         }
@@ -477,6 +480,9 @@ pub async fn execute_scheduled_action_with_job_options(
     // Network pre-flight gate MUST run BEFORE opening storage connections (#70)!
     match check_network_gate(cfg).await {
         Ok(report) => {
+            if let (Some(p), Some(mode)) = (&job_opts.progress, &report.target_link_mode) {
+                p.set_network_path(Some(mode.summary_label()), mode.is_relayed());
+            }
             preflight_warnings = report.warnings;
             if !preflight_warnings.is_empty()
                 && let Ok(cat) = catalog.lock()
@@ -889,7 +895,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 };
                 // Replay any pending interrupted uploads for this DB/source (committed LOGs and
                 // regular MS SQL FULL differential bases) — including `ArchiveFormat::None` (#20, #103, #115).
-                if let Err(err) = replay_pending_uploads_with_disk_guard(
+                if let Err(err) = replay_pending_uploads_with_disk_guard_and_progress(
                     cfg,
                     archiver.as_ref(),
                     backend.as_ref(),
@@ -899,6 +905,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     archive_pw.as_ref(),
                     observed_worm,
                     Some(&disk_guard),
+                    job_opts.progress.as_ref(),
                 )
                 .await
                 {
@@ -961,6 +968,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     preflight_already_verified: true,
                     progress: job_opts.progress.clone(),
                     lzlab_profile: job_opts.lzlab_profile,
+                    lzlab_codec: job_opts.lzlab_codec,
                     lzlab_zstd_level: job_opts.lzlab_zstd_level,
                     recovery_parity_k: job_opts.recovery_parity_k,
                     lzlab: lzlab_archiver.clone(),
@@ -1763,6 +1771,7 @@ pub async fn execute_named_backup_job_with_progress(
         estimated_db_bytes_fallback,
         progress,
         lzlab_profile: job.compression.lzlab_profile,
+        lzlab_codec: job.compression.lzlab_codec,
         lzlab_zstd_level: job.compression.lzlab_zstd_level,
         recovery_parity_k: job.compression.recovery_parity_k,
     };
@@ -3421,6 +3430,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         cat.record_backup(&cfg.storage.target_id, "erp/FULL/b-srv-a.7z", &manifest)
             .unwrap();

@@ -425,7 +425,7 @@ pub async fn run_doctor_with_options(
         }),
     }
 
-    // 2b. Optional external LZLab 0.5.0 CLI (Beta) check: contract, SHA-256 pin, SIMD & self-test
+    // 2b. Optional external LZLab 0.7.1 (CLI 3) Beta check: contract, SHA-256 pin, codecs, SIMD & self-test
     if cfg.lzlab.enabled_beta || cfg.lzlab.binary_path.is_some() {
         match crate::config::resolve_lzlab_archiver_for_restore(cfg) {
             Ok(Some(lz)) => match lz.run_self_test().await {
@@ -444,7 +444,7 @@ pub async fn run_doctor_with_options(
                     }
                     if has_unencrypted_lzl_job {
                         notes.push(
-                            "unencrypted .lzl Beta job active (LZLab 0.5.0 has no built-in encryption)"
+                            "unencrypted .lzl Beta job active (LZLab 0.7.1 has no built-in encryption)"
                                 .to_string(),
                         );
                     }
@@ -462,9 +462,11 @@ pub async fn run_doctor_with_options(
                         name: "lzlab_beta".to_string(),
                         status,
                         detail: format!(
-                            "LZLab v{} [Beta] verified via self-test ({} ms, SIMD: {}, sha256={}…){suffix}",
+                            "LZLab v{} (CLI {}) [Beta] verified via self-test ({} ms, codecs: {}, SIMD: {}, sha256={}…){suffix}",
                             report.capabilities.version,
+                            report.capabilities.cli,
                             report.duration_ms,
+                            report.capabilities.codecs_summary(),
                             report.capabilities.simd_summary(),
                             report.binary_sha256.chars().take(16).collect::<String>(),
                         ),
@@ -473,7 +475,7 @@ pub async fn run_doctor_with_options(
                 Err(err) => checks.push(DoctorCheck {
                     name: "lzlab_beta".to_string(),
                     status: CheckStatus::Fail,
-                    detail: format!("LZLab 0.5.0 self-test / contract check failed: {err}"),
+                    detail: format!("LZLab 0.7.1 self-test / contract check failed: {err}"),
                 }),
             },
             Ok(None) => checks.push(DoctorCheck {
@@ -493,19 +495,29 @@ pub async fn run_doctor_with_options(
     // 3. Network Pre-Flight Gate (TailscaleStrict or OfflineLan) — surfaces warnings (#70)
     let network_gate_ok = match check_network_gate(cfg).await {
         Ok(report) if report.warnings.is_empty() => {
+            let link_suffix = report
+                .target_link_mode
+                .as_ref()
+                .map(|m| format!(" — {}", m.summary_label()))
+                .unwrap_or_default();
             checks.push(DoctorCheck {
                 name: "network_gate".to_string(),
                 status: CheckStatus::Ok,
-                detail: format!("Passed ({:?})", cfg.network_profile),
+                detail: format!("Passed ({:?}{link_suffix})", cfg.network_profile),
             });
             true
         }
         Ok(report) => {
+            let link_suffix = report
+                .target_link_mode
+                .as_ref()
+                .map(|m| format!(", {}", m.summary_label()))
+                .unwrap_or_default();
             checks.push(DoctorCheck {
                 name: "network_gate".to_string(),
                 status: CheckStatus::Warn,
                 detail: format!(
-                    "Passed with warnings ({:?}): {}",
+                    "Passed with warnings ({:?}{link_suffix}): {}",
                     cfg.network_profile,
                     report.warnings.join("; ")
                 ),

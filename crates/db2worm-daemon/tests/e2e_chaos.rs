@@ -118,6 +118,7 @@ fn build_mssql_manifest(
         archive_codec: None,
         original_sha256: None,
         recovery_sidecar: None,
+        lzlab_variant: None,
     }
 }
 

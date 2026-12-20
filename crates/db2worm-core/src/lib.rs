@@ -27,12 +27,12 @@ pub use manifest::{
 };
 pub use observability::{ActionableError, AuditEvent, AuditOutcome, OperationId};
 pub use types::{
-    ArchiveCodec, BackupId, BackupKind, DatabaseEngine, LzLabProfile, NetworkProfile,
-    RecoveryProtectionStatus, RecoverySidecarFormat, RemoteVerifyMode, SecretString,
-    SmbTransportEncryption, WormProtectionLevel,
+    ArchiveCodec, BackupId, BackupKind, DatabaseEngine, LzLabArchiveVariant, LzLabCodec,
+    LzLabProfile, NetworkProfile, RecoveryProtectionStatus, RecoverySidecarFormat,
+    RemoteVerifyMode, SecretString, SmbTransportEncryption, WormProtectionLevel,
 };
 
-/// Allowed LZLab 0.5.0 Reed-Solomon / GF(256) parity group sizes (`K`).
+/// Allowed LZLab 0.7.1 Reed-Solomon / GF(256) parity group sizes (`K`).
 pub const LZLAB_ALLOWED_PARITY_K: [u8; 4] = [8, 16, 32, 64];
 /// Recommended LZLab parity group size (`K = 32`, ~6.35% overhead before indices).
 pub const LZLAB_DEFAULT_PARITY_K: u8 = 32;
@@ -75,7 +75,7 @@ pub const fn lzlab_parity_overhead_bps(parity_k: u8) -> u64 {
 }
 
 /// Single Source of Truth validation for LZLab Beta job settings across config, Web UI, pipeline,
-/// and benchmark flows.
+/// and benchmark flows (defaults to `compact` + `zstd` for callers not specifying codec/profile).
 pub fn validate_lzlab_job_settings(
     is_lzlab_archive: bool,
     encrypt: bool,
@@ -83,23 +83,52 @@ pub fn validate_lzlab_job_settings(
     parity_k: Option<u8>,
     lzlab_beta_enabled: bool,
 ) -> Result<(), String> {
+    validate_lzlab_job_settings_with_codec(
+        is_lzlab_archive,
+        encrypt,
+        LzLabProfile::Compact,
+        LzLabCodec::Zstd,
+        zstd_level,
+        parity_k,
+        lzlab_beta_enabled,
+    )
+}
+
+/// Full Single Source of Truth validation for LZLab 0.7.1 Beta job settings including profile & codec.
+pub fn validate_lzlab_job_settings_with_codec(
+    is_lzlab_archive: bool,
+    encrypt: bool,
+    profile: LzLabProfile,
+    codec: LzLabCodec,
+    zstd_level: u8,
+    parity_k: Option<u8>,
+    lzlab_beta_enabled: bool,
+) -> Result<(), String> {
     if (is_lzlab_archive || parity_k.is_some()) && !lzlab_beta_enabled {
         return Err(
-            "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta and verify the lzlab 0.5.0 CLI first"
+            "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta and verify the lzlab 0.7.1 CLI first"
                 .to_string(),
         );
     }
     if is_lzlab_archive {
         if encrypt {
             return Err(
-                "LZLab (.lzl) 0.5.0 Beta does not support built-in archive encryption; disable archive encryption explicitly for this Beta job, or keep 7-Zip AES-256 with optional LZLab .lzf parity protection"
+                "LZLab (.lzl) 0.7.1 Beta does not support built-in archive encryption; disable archive encryption explicitly for this Beta job, or keep 7-Zip AES-256 with optional LZLab .lzf parity protection"
                     .to_string(),
             );
         }
-        if !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&zstd_level) {
+        if codec == LzLabCodec::Zstd
+            && !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&zstd_level)
+        {
             return Err(format!(
                 "LZLab Zstandard level must be {LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL} (got {zstd_level})"
             ));
+        }
+        if profile == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
+            return Err(
+                "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19); use 'compact' or 'lean' for Zstd Fast 1 and LZ4"
+                    .to_string(),
+            );
         }
     }
     if let Some(k) = parity_k
@@ -476,6 +505,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         }
     }
 
@@ -1055,6 +1085,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         assert!(base.validate().is_ok());
 
@@ -1578,5 +1609,100 @@ mod tests {
         bad_pair_2.recovery_sidecar.as_mut().unwrap().format = RecoverySidecarFormat::Lzrf01;
         bad_pair_2.recovery_sidecar.as_mut().unwrap().file_name = "pair.lzf".to_string();
         assert!(bad_pair_2.validate().is_err());
+
+        // LZLab 0.7.1 variant & codec checks (kills manifest.rs mutants and verifies backwards compat)
+        assert_eq!(v2_7z.effective_lzlab_codec(), None);
+        assert_eq!(v2_lzl.effective_lzlab_codec(), Some(LzLabCodec::Zstd));
+
+        let mut v2_lz4 = v2_lzl.clone();
+        v2_lz4.lzlab_variant = Some(LzLabArchiveVariant {
+            profile: LzLabProfile::Compact,
+            codec: LzLabCodec::Lz4,
+        });
+        assert_eq!(v2_lz4.effective_lzlab_codec(), Some(LzLabCodec::Lz4));
+        assert!(v2_lz4.validate().is_ok());
+
+        let mut v1_bad_var = v1.clone();
+        v1_bad_var.lzlab_variant = Some(LzLabArchiveVariant {
+            profile: LzLabProfile::Compact,
+            codec: LzLabCodec::Zstd,
+        });
+        assert!(v1_bad_var.validate().is_err());
+
+        let mut bad_7z_var = v2_7z.clone();
+        bad_7z_var.lzlab_variant = Some(LzLabArchiveVariant {
+            profile: LzLabProfile::Compact,
+            codec: LzLabCodec::Zstd,
+        });
+        assert!(bad_7z_var.validate().is_err());
+
+        let mut bad_ratio_lz4 = v2_lzl.clone();
+        bad_ratio_lz4.lzlab_variant = Some(LzLabArchiveVariant {
+            profile: LzLabProfile::Ratio,
+            codec: LzLabCodec::Lz4,
+        });
+        assert!(bad_ratio_lz4.validate().is_err());
+
+        let mut ok_ratio_zstd = v2_lzl;
+        ok_ratio_zstd.lzlab_variant = Some(LzLabArchiveVariant {
+            profile: LzLabProfile::Ratio,
+            codec: LzLabCodec::Zstd,
+        });
+        assert!(ok_ratio_zstd.validate().is_ok());
+
+        assert_eq!(LzLabCodec::parse("zstd"), Some(LzLabCodec::Zstd));
+        assert_eq!(LzLabCodec::parse("default"), Some(LzLabCodec::Zstd));
+        assert_eq!(LzLabCodec::parse("fast1"), Some(LzLabCodec::ZstdFast1));
+        assert_eq!(LzLabCodec::parse("zstd_fast1"), Some(LzLabCodec::ZstdFast1));
+        assert_eq!(LzLabCodec::parse("-1"), Some(LzLabCodec::ZstdFast1));
+        assert_eq!(LzLabCodec::parse("lz4"), Some(LzLabCodec::Lz4));
+        assert_eq!(LzLabCodec::parse("nope"), None);
+        assert_eq!(LzLabCodec::parse_or_default("nope"), LzLabCodec::Zstd);
+        assert_eq!(LzLabCodec::Zstd.as_str(), "zstd");
+        assert_eq!(LzLabCodec::ZstdFast1.as_str(), "zstd_fast1");
+        assert_eq!(LzLabCodec::Lz4.as_str(), "lz4");
+        assert_eq!(LzLabCodec::Zstd.cli_token(2), "2");
+        assert_eq!(LzLabCodec::ZstdFast1.cli_token(2), "fast1");
+        assert_eq!(LzLabCodec::Lz4.cli_token(2), "lz4");
+        assert!(!LzLabCodec::Zstd.requires_lz4_methods());
+        assert!(!LzLabCodec::ZstdFast1.requires_lz4_methods());
+        assert!(LzLabCodec::Lz4.requires_lz4_methods());
+
+        assert!(
+            validate_lzlab_job_settings_with_codec(
+                true,
+                false,
+                LzLabProfile::Ratio,
+                LzLabCodec::Lz4,
+                2,
+                Some(32),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_lzlab_job_settings_with_codec(
+                true,
+                false,
+                LzLabProfile::Compact,
+                LzLabCodec::Lz4,
+                2,
+                Some(32),
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_lzlab_job_settings_with_codec(
+                true,
+                false,
+                LzLabProfile::Lean,
+                LzLabCodec::ZstdFast1,
+                2,
+                Some(32),
+                true,
+            )
+            .is_ok()
+        );
     }
 }

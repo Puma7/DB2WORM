@@ -50,6 +50,40 @@ impl Default for TailscaleConfig {
     }
 }
 
+/// Observed Tailscale data-plane path to the backup target peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TailscaleLinkMode {
+    /// Direct WireGuard UDP peer-to-peer connection (full wire speed).
+    Direct { endpoint: String },
+    /// Active traffic relayed via a Tailscale DERP server (often throttled to ~1–5 MB/s!).
+    DerpRelay { region: String },
+    /// Peer is online but no recent WireGuard handshake is active yet.
+    Idle { relay: Option<String> },
+    /// Offline-LAN profile (direct local Ethernet/VLAN, no Tailscale overlay).
+    OfflineLan,
+}
+
+impl TailscaleLinkMode {
+    #[must_use]
+    pub fn summary_label(&self) -> String {
+        match self {
+            Self::Direct { endpoint } => format!("Direct ({endpoint})"),
+            Self::DerpRelay { region } => format!("DERP Relay ({region})"),
+            Self::Idle {
+                relay: Some(region),
+            } => format!("Tailscale Idle (home DERP: {region})"),
+            Self::Idle { relay: None } => "Tailscale Idle".to_string(),
+            Self::OfflineLan => "Offline LAN".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_relayed(&self) -> bool {
+        matches!(self, Self::DerpRelay { .. })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreflightReport {
     pub profile: NetworkProfile,
@@ -61,6 +95,8 @@ pub struct PreflightReport {
     pub target_peer_hostname: Option<String>,
     pub target_peer_online: Option<bool>,
     pub target_peer_key_expiry: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub target_link_mode: Option<TailscaleLinkMode>,
     pub unattended_mode: Option<bool>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -101,6 +137,12 @@ struct RawNode {
     key_expiry: Option<String>,
     #[serde(default)]
     expired: bool,
+    #[serde(default)]
+    cur_addr: Option<String>,
+    #[serde(default)]
+    relay: Option<String>,
+    #[serde(default)]
+    active: Option<bool>,
 }
 
 /// Returns true if `ip` lies inside Tailscale's CGNAT IPv4 range (`100.64.0.0/10`) or ULA IPv6 range (`fd7a:115c:a1e0::/48`).
@@ -191,52 +233,79 @@ pub fn evaluate_status_json(
             .any(|ip| ip.trim().parse::<IpAddr>().ok() == Some(target_ip))
     });
 
-    let (target_peer_hostname, target_peer_online, target_peer_key_expiry) = if let Some(peer) =
-        matched_peer
-    {
-        let name = peer
-            .host_name
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| peer.dns_name.clone().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| target_str.clone());
-        if peer.expired {
-            errors.push(format!(
-                "Tailscale target peer '{name}' ({target_ip}) key has expired."
-            ));
-        }
-        if peer.online != Some(true) {
-            errors.push(format!(
-                "Tailscale target peer '{name}' ({target_ip}) is offline."
-            ));
-        }
-        let expiry = match parse_expiry(peer.key_expiry.as_deref()) {
-            ExpiryParse::Valid(dt) => {
-                check_key_expiry(
-                    &format!("Target NAS '{name}'"),
-                    Some(dt),
-                    now_utc,
-                    config.key_expiry_warning_days,
-                    &mut warnings,
-                    &mut errors,
-                );
-                Some(dt)
-            }
-            ExpiryParse::NeverExpires => None,
-            ExpiryParse::Unparseable(raw_val) => {
+    let (target_peer_hostname, target_peer_online, target_peer_key_expiry, target_link_mode) =
+        if let Some(peer) = matched_peer {
+            let name = peer
+                .host_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| peer.dns_name.clone().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| target_str.clone());
+            if peer.expired {
                 errors.push(format!(
+                    "Tailscale target peer '{name}' ({target_ip}) key has expired."
+                ));
+            }
+            if peer.online != Some(true) {
+                errors.push(format!(
+                    "Tailscale target peer '{name}' ({target_ip}) is offline."
+                ));
+            }
+            let cur_addr = peer
+                .cur_addr
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let relay_region = peer
+                .relay
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let link_mode = if let Some(endpoint) = cur_addr {
+                Some(TailscaleLinkMode::Direct { endpoint })
+            } else if peer.active == Some(true)
+                && let Some(region) = relay_region.clone()
+            {
+                warnings.push(format!(
+                    "Tailscale target peer '{name}' ({target_ip}) is currently routed through DERP relay '{region}' instead of a direct UDP link — large WORM uploads may be severely throttled (~1–5 MB/s). Check UDP port 41641 / NAT traversal or run `tailscale ping {target_ip}`."
+                ));
+                Some(TailscaleLinkMode::DerpRelay { region })
+            } else if peer.online == Some(true) {
+                Some(TailscaleLinkMode::Idle {
+                    relay: relay_region,
+                })
+            } else {
+                None
+            };
+            let expiry = match parse_expiry(peer.key_expiry.as_deref()) {
+                ExpiryParse::Valid(dt) => {
+                    check_key_expiry(
+                        &format!("Target NAS '{name}'"),
+                        Some(dt),
+                        now_utc,
+                        config.key_expiry_warning_days,
+                        &mut warnings,
+                        &mut errors,
+                    );
+                    Some(dt)
+                }
+                ExpiryParse::NeverExpires => None,
+                ExpiryParse::Unparseable(raw_val) => {
+                    errors.push(format!(
                         "Target NAS '{name}': unparseable Tailscale KeyExpiry timestamp '{raw_val}' (failing closed)."
                     ));
-                None
-            }
+                    None
+                }
+            };
+            (Some(name), peer.online, expiry, link_mode)
+        } else {
+            errors.push(format!(
+                "No Tailscale peer with target IP {target_ip} found in the active tailnet."
+            ));
+            (None, None, None, None)
         };
-        (Some(name), peer.online, expiry)
-    } else {
-        errors.push(format!(
-            "No Tailscale peer with target IP {target_ip} found in the active tailnet."
-        ));
-        (None, None, None)
-    };
 
     if is_windows_host && config.require_unattended_on_windows {
         match unattended_mode {
@@ -266,6 +335,7 @@ pub fn evaluate_status_json(
         target_peer_hostname,
         target_peer_online,
         target_peer_key_expiry,
+        target_link_mode,
         unattended_mode,
         warnings,
         errors,
@@ -601,6 +671,98 @@ mod tests {
             .unwrap();
         assert!(rep.passed);
         assert_eq!(rep.profile, NetworkProfile::OfflineLan);
+        assert_eq!(rep.target_link_mode, Some(TailscaleLinkMode::OfflineLan));
+        assert_eq!(
+            rep.target_link_mode.as_ref().unwrap().summary_label(),
+            "Offline LAN"
+        );
+        assert!(!rep.target_link_mode.as_ref().unwrap().is_relayed());
         assert_eq!(rep.warnings.len(), 1);
+    }
+
+    #[test]
+    fn evaluates_direct_derp_relay_and_idle_tailscale_link_modes() {
+        let cfg = TailscaleConfig {
+            profile: NetworkProfile::TailscaleStrict,
+            binary_path: None,
+            key_expiry_warning_days: 14,
+            require_unattended_on_windows: false,
+        };
+        let target = IpAddr::from_str("100.64.0.10").unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let direct_json = r#"{
+            "BackendState": "Running",
+            "Self": { "HostName": "sql", "TailscaleIPs": ["100.64.0.2"], "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+            "Peer": { "k1": { "HostName": "nas", "TailscaleIPs": ["100.64.0.10"], "Online": true, "Active": true, "CurAddr": "192.168.1.50:41641", "Relay": "fra", "KeyExpiry": "0001-01-01T00:00:00Z" } }
+        }"#;
+        let rep_direct =
+            evaluate_status_json(&cfg, target, direct_json, Some(true), now, false).unwrap();
+        assert!(rep_direct.passed);
+        assert!(rep_direct.warnings.is_empty());
+        assert_eq!(
+            rep_direct.target_link_mode,
+            Some(TailscaleLinkMode::Direct {
+                endpoint: "192.168.1.50:41641".to_string()
+            })
+        );
+        assert!(!rep_direct.target_link_mode.as_ref().unwrap().is_relayed());
+        assert_eq!(
+            rep_direct
+                .target_link_mode
+                .as_ref()
+                .unwrap()
+                .summary_label(),
+            "Direct (192.168.1.50:41641)"
+        );
+
+        let derp_json = r#"{
+            "BackendState": "Running",
+            "Self": { "HostName": "sql", "TailscaleIPs": ["100.64.0.2"], "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+            "Peer": { "k1": { "HostName": "nas", "TailscaleIPs": ["100.64.0.10"], "Online": true, "Active": true, "CurAddr": "", "Relay": "fra", "KeyExpiry": "0001-01-01T00:00:00Z" } }
+        }"#;
+        let rep_derp =
+            evaluate_status_json(&cfg, target, derp_json, Some(true), now, false).unwrap();
+        assert!(rep_derp.passed);
+        assert_eq!(
+            rep_derp.target_link_mode,
+            Some(TailscaleLinkMode::DerpRelay {
+                region: "fra".to_string()
+            })
+        );
+        assert!(rep_derp.target_link_mode.as_ref().unwrap().is_relayed());
+        assert_eq!(
+            rep_derp.target_link_mode.as_ref().unwrap().summary_label(),
+            "DERP Relay (fra)"
+        );
+        assert!(
+            rep_derp
+                .warnings
+                .iter()
+                .any(|w| w.contains("DERP relay 'fra'"))
+        );
+
+        let idle_json = r#"{
+            "BackendState": "Running",
+            "Self": { "HostName": "sql", "TailscaleIPs": ["100.64.0.2"], "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+            "Peer": { "k1": { "HostName": "nas", "TailscaleIPs": ["100.64.0.10"], "Online": true, "Active": false, "CurAddr": "", "Relay": "fra", "KeyExpiry": "0001-01-01T00:00:00Z" } }
+        }"#;
+        let rep_idle =
+            evaluate_status_json(&cfg, target, idle_json, Some(true), now, false).unwrap();
+        assert!(rep_idle.passed);
+        assert!(rep_idle.warnings.is_empty());
+        assert_eq!(
+            rep_idle.target_link_mode,
+            Some(TailscaleLinkMode::Idle {
+                relay: Some("fra".to_string())
+            })
+        );
+        assert!(!rep_idle.target_link_mode.as_ref().unwrap().is_relayed());
+        assert_eq!(
+            rep_idle.target_link_mode.as_ref().unwrap().summary_label(),
+            "Tailscale Idle (home DERP: fra)"
+        );
     }
 }

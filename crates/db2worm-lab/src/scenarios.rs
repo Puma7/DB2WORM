@@ -895,6 +895,7 @@ impl LabSandbox {
                         format: ArchiveFormat::SevenZip,
                         level: 3,
                         lzlab_profile: None,
+                        lzlab_codec: None,
                         parity_k: None,
                         job_id: Some("job-win-prod-safe".to_string()),
                         job_name: Some(
@@ -1870,6 +1871,7 @@ fn write_mssql_artifact_opts(
         archive_codec: None,
         original_sha256: None,
         recovery_sidecar: None,
+        lzlab_variant: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
     let json =
@@ -1960,6 +1962,7 @@ fn write_postgres_artifact(
         archive_codec: None,
         original_sha256: None,
         recovery_sidecar: None,
+        lzlab_variant: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
     let json =
@@ -2026,6 +2029,7 @@ fn write_pending_upload_stub(data_dir: &Path, db_name: &str) -> Result<(), Strin
         local_archive_path: None,
         local_recovery_sidecar_path: None,
         lzlab_profile: db2worm_core::LzLabProfile::Compact,
+        lzlab_codec: db2worm_core::LzLabCodec::Zstd,
         lzlab_zstd_level: db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL,
         recovery_parity_k: None,
         manifest: None,

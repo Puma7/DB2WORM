@@ -9,8 +9,9 @@ use db2worm_catalog::{
 };
 use db2worm_core::{
     ArchiveCodec, BackupKind, DatabaseEngine, GIB, LZLAB_DEFAULT_PARITY_K,
-    LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabProfile, db_name_key, estimate_lzlab_lzf_bytes,
-    lzlab_parity_overhead_bps, sanitize_identifier, validate_lzlab_job_settings,
+    LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabCodec, LzLabProfile, db_name_key,
+    estimate_lzlab_lzf_bytes, lzlab_parity_overhead_bps, sanitize_identifier,
+    validate_lzlab_job_settings_with_codec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -177,7 +178,7 @@ pub enum ArchiveFormat {
     Zip,
     /// Store native database backup uncompressed without wrapping in an archive.
     None,
-    /// External LZLab 0.5.0 Zstandard container + paired parity (`.lzl` + `.lzr`, Beta — unencrypted).
+    /// External LZLab 0.7.1 container + paired parity (`.lzl` + `.lzr`, Beta — unencrypted; Zstd / Zstd Fast 1 / LZ4).
     LzLab,
 }
 
@@ -244,10 +245,13 @@ pub struct CompressionOptions {
     pub custom_7z_switches: Vec<String>,
     pub encrypt: bool,
     pub password_env: String,
-    /// LZLab 0.5.0 compression profile (`compact`, `lean`, `ratio`) when `format = lz_lab` (Beta).
+    /// LZLab 0.7.1 compression profile (`compact`, `lean`, `ratio`) when `format = lz_lab` (Beta).
     #[serde(default)]
     pub lzlab_profile: LzLabProfile,
-    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `format = lz_lab` (Beta).
+    /// LZLab 0.7.1 codec preset (`zstd`, `zstd_fast1`, `lz4`) when `format = lz_lab` (Beta).
+    #[serde(default)]
+    pub lzlab_codec: LzLabCodec,
+    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `format = lz_lab` and `lzlab_codec = zstd` (Beta).
     #[serde(default = "default_lzlab_zstd_level")]
     pub lzlab_zstd_level: u8,
     /// Optional LZLab parity group size `K` (`8`, `16`, `32`, `64`) for detached `.lzf` protection
@@ -269,6 +273,7 @@ impl Default for CompressionOptions {
             encrypt: true,
             password_env: default_password_env(),
             lzlab_profile: LzLabProfile::Compact,
+            lzlab_codec: LzLabCodec::Zstd,
             lzlab_zstd_level: default_lzlab_zstd_level(),
             recovery_parity_k: None,
         }
@@ -1122,9 +1127,11 @@ pub fn validate_multi_server_config_with_lzlab(
                 job.name
             ));
         }
-        validate_lzlab_job_settings(
+        validate_lzlab_job_settings_with_codec(
             job.compression.format == ArchiveFormat::LzLab,
             job.compression.encrypt,
+            job.compression.lzlab_profile,
+            job.compression.lzlab_codec,
             job.compression.lzlab_zstd_level,
             job.compression.recovery_parity_k,
             lzlab_beta_enabled,
@@ -1348,6 +1355,16 @@ pub struct ConfigWormLockProjection {
 /// real backups or compression benchmarks have been recorded.
 #[must_use]
 pub const fn default_compression_ratio_pct(format: ArchiveFormat, level: u8) -> u8 {
+    default_compression_ratio_pct_for_codec(format, level, LzLabCodec::Zstd)
+}
+
+/// Codec-aware conservative default compressed archive ratio (percent of raw DB size).
+#[must_use]
+pub const fn default_compression_ratio_pct_for_codec(
+    format: ArchiveFormat,
+    level: u8,
+    lzlab_codec: LzLabCodec,
+) -> u8 {
     match format {
         ArchiveFormat::None => 100,
         ArchiveFormat::SevenZip => {
@@ -1364,26 +1381,47 @@ pub const fn default_compression_ratio_pct(format: ArchiveFormat, level: u8) -> 
                 60
             }
         }
-        ArchiveFormat::LzLab => 38,
+        ArchiveFormat::LzLab => match lzlab_codec {
+            LzLabCodec::Zstd => 38,
+            LzLabCodec::ZstdFast1 => 42,
+            LzLabCodec::Lz4 => 48,
+        },
     }
 }
 
 /// Looks up the latest measured archive-only compression ratio (percent of raw DB size, clamped to
 /// `5..=100`) matching `format` and `level` from recorded compression benchmarks, if available.
-/// Any `.lzf`/`.lzr` parity sidecar bytes recorded on the benchmark row are subtracted so callers
-/// add the target job's configured parity overhead exactly once.
 #[must_use]
 pub fn benchmark_compression_ratio_pct(
     format: ArchiveFormat,
     level: u8,
     benchmarks: &[CompressionBenchmarkRecord],
 ) -> Option<u8> {
+    benchmark_compression_ratio_pct_for_codec(format, level, LzLabCodec::Zstd, benchmarks)
+}
+
+/// Codec-aware lookup of the latest measured archive-only compression ratio from recorded benchmarks.
+/// Any `.lzf`/`.lzr` parity sidecar bytes recorded on the benchmark row are subtracted so callers
+/// add the target job's configured parity overhead exactly once.
+#[must_use]
+pub fn benchmark_compression_ratio_pct_for_codec(
+    format: ArchiveFormat,
+    level: u8,
+    lzlab_codec: LzLabCodec,
+    benchmarks: &[CompressionBenchmarkRecord],
+) -> Option<u8> {
     for rec in benchmarks {
-        if let Some(prof) = rec
-            .results
-            .iter()
-            .find(|r| r.format == format && r.level == level && r.compression_ratio_percent > 0.0)
-        {
+        if let Some(prof) = rec.results.iter().find(|r| {
+            r.format == format
+                && r.compression_ratio_percent > 0.0
+                && if format == ArchiveFormat::LzLab {
+                    let row_codec = r.lzlab_codec.unwrap_or_default();
+                    row_codec == lzlab_codec
+                        && (lzlab_codec != LzLabCodec::Zstd || r.level == level)
+                } else {
+                    r.level == level
+                }
+        }) {
             let archive_only_ratio = if prof.sidecar_size_bytes > 0 && rec.sample_size_bytes > 0 {
                 let archive_only = prof
                     .archive_size_bytes
@@ -2005,11 +2043,19 @@ fn estimate_job_worm_locked_space_with_rows(
     } else {
         job.compression.level
     };
-    let ratio_pct =
-        benchmark_compression_ratio_pct(job.compression.format, effective_level, benchmarks)
-            .unwrap_or_else(|| {
-                default_compression_ratio_pct(job.compression.format, effective_level)
-            });
+    let ratio_pct = benchmark_compression_ratio_pct_for_codec(
+        job.compression.format,
+        effective_level,
+        job.compression.lzlab_codec,
+        benchmarks,
+    )
+    .unwrap_or_else(|| {
+        default_compression_ratio_pct_for_codec(
+            job.compression.format,
+            effective_level,
+            job.compression.lzlab_codec,
+        )
+    });
 
     let allowed_keys: Option<HashSet<String>> = if job.selection_mode
         == DatabaseSelectionMode::Selected
@@ -3746,6 +3792,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
             cat.record_backup(&cfg.storage.target_id, "DB2WORM/ERP/test.7z", &m)
                 .unwrap();
@@ -3843,6 +3890,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         cat.record_backup("legacy-other-nas", "DB2WORM/OldDB/old.7z", &old_m)
             .unwrap();
@@ -3922,6 +3970,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         let ms_small_id = db2worm_core::BackupId::new();
         let ms_small_base = db2worm_core::BackupManifest::build_base_name(
@@ -3956,6 +4005,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         let mixed_cat_dir = tempfile::tempdir().unwrap();
         let mixed_cat = CatalogStore::open(&mixed_cat_dir.path().join("m.db")).unwrap();
@@ -4111,6 +4161,7 @@ mod tests {
                 exceeds_timeout_budget: false,
                 is_beta: false,
                 lzlab_profile: None,
+                lzlab_codec: None,
                 parity_k: None,
                 sidecar_size_bytes: 0,
                 audit_ms: 0,
@@ -4181,6 +4232,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             }
         };
         partial_cat
@@ -4427,6 +4479,7 @@ mod tests {
                 exceeds_timeout_budget: false,
                 is_beta: true,
                 lzlab_profile: Some(db2worm_core::LzLabProfile::Compact),
+                lzlab_codec: Some(LzLabCodec::Zstd),
                 parity_k: Some(8),
                 sidecar_size_bytes: sidecar_bytes,
                 audit_ms: 10,
@@ -4438,7 +4491,7 @@ mod tests {
                 reason_de: "ok".to_string(),
             },
             chosen: None,
-            lzlab_version: Some("0.5.0".to_string()),
+            lzlab_version: Some("0.7.1".to_string()),
             lzlab_sha256_prefix: Some("1234567890ab".to_string()),
             lzlab_simd_path: Some("avx2".to_string()),
         };
@@ -4490,6 +4543,7 @@ mod tests {
                 archive_codec: sc.as_ref().map(|_| ArchiveCodec::SevenZip),
                 original_sha256: sc.as_ref().map(|_| "b".repeat(64)),
                 recovery_sidecar: sc,
+                lzlab_variant: None,
             }
         };
 
@@ -4575,7 +4629,7 @@ mod tests {
             sha256: "c".repeat(64),
             format: db2worm_core::RecoverySidecarFormat::Lzrf01,
             parity_k: 32,
-            tool_version: "0.5.0".to_string(),
+            tool_version: "0.7.1".to_string(),
             tool_sha256: None,
             status: db2worm_core::RecoveryProtectionStatus::Verified,
         };

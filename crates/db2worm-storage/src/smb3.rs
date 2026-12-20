@@ -19,25 +19,33 @@ use smb::{
     UncPath,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tracing::debug;
+use tracing::{debug, info};
 
-use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path, temp_download_path};
+use crate::backend::{
+    RemoteEntry, StorageBackend, TransferDirection, TransferProgressCallback, normalize_rel_path,
+    temp_download_path,
+};
 use crate::error::StorageError;
+use crate::progress::ProgressThrottle;
 
 /// SMB3 streaming block size (64 KiB = 1 SMB2 credit).
 /// `smb 0.13`'s `File::write_block` / `read_block` do not slice requests to the server's
-/// negotiated `max_read_size`/`max_write_size`; 1 MiB requests require 16 credits and can
-/// deadlock on Samba/NAS configurations granting fewer credits (#120).
-/// Throughput is maximized instead by pipelining [`SMB_PIPELINE_DEPTH`] concurrent 1-credit blocks.
+/// negotiated `max_read_size`/`max_write_size`, and `ConnectionMessageHandler` blocks on
+/// `acquire_many(cost)` if a server caps credits below a multi-credit block (#120).
+/// Keeping every request at 1 credit (64 KiB) is mathematically credit-deadlock-free across
+/// all Samba/Synology/Windows servers, while pipelining [`SMB_PIPELINE_DEPTH`] concurrent blocks
+/// saturates 500 Mbit/s–1 Gbit/s WAN/Tailscale links.
 const SMB_IO_CHUNK_BYTES: usize = 64 * 1024;
-/// Number of concurrent 64 KiB SMB3 I/O requests kept in flight (`32 × 64 KiB = 2 MiB` window).
-/// Saturates 500 Mbit/s–1 Gbit/s LAN/Tailscale links even at 25–30 ms WAN RTT while keeping RAM <= 2 MiB.
-const SMB_PIPELINE_DEPTH: usize = 32;
+/// Number of concurrent 64 KiB SMB3 I/O requests kept in flight (`64 × 64 KiB = 4 MiB` window).
+/// Saturates 100 MB/s (800 Mbit/s) even at 40 ms WAN RTT while keeping RAM <= 4 MiB.
+const SMB_PIPELINE_DEPTH: usize = 64;
 /// Local file read/write buffer size (1 MiB) to minimize OS disk syscalls during SMB streaming.
 const SMB_LOCAL_IO_BUFFER_BYTES: usize = 1024 * 1024;
-/// SMB2 credit backlog requested from the NAS (`128 × 64 KiB = 8 MiB` ceiling, plenty for 32 in-flight).
-const SMB_CREDITS_BACKLOG: u16 = 128;
-const DEFAULT_SMB_TIMEOUT_SECS: u64 = 30;
+/// SMB2 credit backlog requested from the NAS (`256 × 64 KiB = 16 MiB` ceiling, ample headroom for 64 in-flight).
+const SMB_CREDITS_BACKLOG: u16 = 256;
+/// Per-request SMB3 timeout (120 s) so WAN jitter or NAS Btrfs flush stalls never abort a multi-GB
+/// upload mid-flight and strand a `.part` file for WORM Auto-Lock.
+const DEFAULT_SMB_TIMEOUT_SECS: u64 = 120;
 /// MS-ERREF `STATUS_NO_SUCH_FILE` (0xC000000F) — returned by Windows/Samba when an initial
 /// `QUERY_DIRECTORY` wildcard scan (e.g. `*.part`) matches zero files in an existing directory (#15).
 const NTSTATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
@@ -149,6 +157,21 @@ impl Smb3StorageBackend {
             )
             .await
             .map_err(|err| map_smb_error(&config.unc_share, err))?;
+
+        if let Ok(conn) = client.get_connection(share_root.server()).await
+            && let Some(info) = conn.conn_info()
+        {
+            info!(
+                share = %share_root,
+                large_mtu = info.negotiation.caps.large_mtu(),
+                max_write_size = info.negotiation.max_write_size,
+                max_read_size = info.negotiation.max_read_size,
+                pipeline_depth = SMB_PIPELINE_DEPTH,
+                credits_backlog = SMB_CREDITS_BACKLOG,
+                timeout_secs = config.timeout_secs,
+                "SMB3 share negotiated"
+            );
+        }
 
         Ok(Self {
             client,
@@ -319,8 +342,20 @@ impl StorageBackend for Smb3StorageBackend {
         local_path: &Path,
         rel_dest: &str,
     ) -> Result<u64, StorageError> {
+        self.write_file_from_local_with_progress(local_path, rel_dest, None, None)
+            .await
+    }
+
+    async fn write_file_from_local_with_progress(
+        &self,
+        local_path: &Path,
+        rel_dest: &str,
+        _expected_sha256: Option<&str>,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<u64, StorageError> {
         // Open local file BEFORE creating remote `.part` so missing sources never leave empty locked files (#50).
         let raw_reader = tokio::fs::File::open(local_path).await?;
+        let total_expected = raw_reader.metadata().await.map(|m| m.len()).unwrap_or(0);
         let mut reader = tokio::io::BufReader::with_capacity(SMB_LOCAL_IO_BUFFER_BYTES, raw_reader);
         let (win_rel, target) = self.unc_for(rel_dest)?;
         let args = make_create_new_write_only();
@@ -340,10 +375,12 @@ impl StorageBackend for Smb3StorageBackend {
             }
         };
 
+        let mut throttle =
+            ProgressThrottle::new(on_progress, TransferDirection::Upload, total_expected);
         let write_res: Result<u64, StorageError> = async {
             let win_rel_ref = win_rel.as_str();
             let file_ref = &file;
-            let total_written = run_pipelined_writes(
+            let total_written = run_pipelined_writes_with_progress(
                 &mut reader,
                 SMB_IO_CHUNK_BYTES,
                 SMB_PIPELINE_DEPTH,
@@ -351,12 +388,14 @@ impl StorageBackend for Smb3StorageBackend {
                     let f = Arc::clone(file_ref);
                     async move { write_full_chunk_smb(f, chunk, offset, win_rel_ref).await }
                 },
+                |settled| throttle.on_bytes(settled),
             )
             .await?;
 
             file.flush()
                 .await
                 .map_err(|err| map_io_error(&win_rel, err))?;
+            throttle.finish(total_written);
             Ok(total_written)
         }
         .await;
@@ -567,6 +606,15 @@ impl StorageBackend for Smb3StorageBackend {
     }
 
     async fn compute_remote_sha256(&self, rel_path: &str) -> Result<(String, u64), StorageError> {
+        self.compute_remote_sha256_with_progress(rel_path, None)
+            .await
+    }
+
+    async fn compute_remote_sha256_with_progress(
+        &self,
+        rel_path: &str,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<(String, u64), StorageError> {
         let (win_rel, target) = self.unc_for(rel_path)?;
         let args = FileCreateArgs::make_open_existing(
             FileAccessMask::new()
@@ -593,6 +641,16 @@ impl StorageBackend for Smb3StorageBackend {
         let hash_res: Result<(String, u64), StorageError> = async {
             let mut hasher = Sha256::new();
             let known_len = file.get_len().await.ok();
+            let throttle = ProgressThrottle::new(
+                on_progress,
+                TransferDirection::VerifyRead,
+                known_len.unwrap_or(0),
+            );
+            let mut sink = Sha256ProgressSink {
+                hasher: &mut hasher,
+                throttle,
+                hashed_bytes: 0,
+            };
             let win_rel_ref = win_rel.as_str();
             let file_ref = &file;
             let total_bytes = run_pipelined_ordered_reads(
@@ -603,9 +661,10 @@ impl StorageBackend for Smb3StorageBackend {
                     let f = Arc::clone(file_ref);
                     async move { read_full_chunk_smb(f, offset, len, win_rel_ref).await }
                 },
-                &mut Sha256Sink(&mut hasher),
+                &mut sink,
             )
             .await?;
+            sink.throttle.finish(total_bytes);
             Ok((hex::encode(hasher.finalize()), total_bytes))
         }
         .await;
@@ -813,6 +872,7 @@ async fn read_full_chunk_smb(
 
 /// Streams `reader` into full `chunk_bytes` blocks and keeps up to `max_in_flight` concurrent
 /// offset-addressed write futures in flight simultaneously (eliminating Stop-and-Wait latency stalls).
+#[cfg(test)]
 async fn run_pipelined_writes<R, F, Fut>(
     reader: &mut R,
     chunk_bytes: usize,
@@ -824,10 +884,29 @@ where
     F: Fn(Vec<u8>, u64) -> Fut,
     Fut: Future<Output = Result<usize, StorageError>>,
 {
+    run_pipelined_writes_with_progress(reader, chunk_bytes, max_in_flight, write_chunk, |_| {})
+        .await
+}
+
+/// Pipelined writer reporting exact ACK'd (`settled_bytes`) progress as each concurrent chunk completes.
+async fn run_pipelined_writes_with_progress<R, F, Fut, P>(
+    reader: &mut R,
+    chunk_bytes: usize,
+    max_in_flight: usize,
+    write_chunk: F,
+    mut on_settled: P,
+) -> Result<u64, StorageError>
+where
+    R: AsyncRead + Unpin,
+    F: Fn(Vec<u8>, u64) -> Fut,
+    Fut: Future<Output = Result<usize, StorageError>>,
+    P: FnMut(u64),
+{
     let step = chunk_bytes.max(1);
     let depth = max_in_flight.max(1);
     let mut in_flight: FuturesUnordered<Fut> = FuturesUnordered::new();
     let mut offset: u64 = 0;
+    let mut settled_bytes: u64 = 0;
 
     loop {
         let mut buf = vec![0u8; step];
@@ -849,12 +928,16 @@ where
         if in_flight.len() >= depth
             && let Some(res) = in_flight.next().await
         {
-            res?;
+            let written = res?;
+            settled_bytes = settled_bytes.saturating_add(written as u64);
+            on_settled(settled_bytes);
         }
     }
 
     while let Some(res) = in_flight.next().await {
-        res?;
+        let written = res?;
+        settled_bytes = settled_bytes.saturating_add(written as u64);
+        on_settled(settled_bytes);
     }
     Ok(offset)
 }
@@ -872,11 +955,28 @@ impl<W: tokio::io::AsyncWrite + Unpin> OrderedChunkSink for AsyncWriteSink<'_, W
     }
 }
 
+#[cfg(test)]
 struct Sha256Sink<'a>(&'a mut Sha256);
 
+#[cfg(test)]
 impl OrderedChunkSink for Sha256Sink<'_> {
     async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), StorageError> {
         self.0.update(chunk);
+        Ok(())
+    }
+}
+
+struct Sha256ProgressSink<'a> {
+    hasher: &'a mut Sha256,
+    throttle: ProgressThrottle,
+    hashed_bytes: u64,
+}
+
+impl OrderedChunkSink for Sha256ProgressSink<'_> {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), StorageError> {
+        self.hasher.update(chunk);
+        self.hashed_bytes = self.hashed_bytes.saturating_add(chunk.len() as u64);
+        self.throttle.on_bytes(self.hashed_bytes);
         Ok(())
     }
 }
@@ -1317,9 +1417,10 @@ mod smb3_tests {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        assert_eq!(SMB_PIPELINE_DEPTH, 32);
+        assert_eq!(SMB_PIPELINE_DEPTH, 64);
         assert_eq!(SMB_LOCAL_IO_BUFFER_BYTES, 1024 * 1024);
-        assert_eq!(SMB_CREDITS_BACKLOG, 128);
+        assert_eq!(SMB_CREDITS_BACKLOG, 256);
+        assert_eq!(DEFAULT_SMB_TIMEOUT_SECS, 120);
 
         // 1. Multi-chunk payload exceeding pipeline depth (10 chunks with depth 4) with out-of-order delays.
         let payload: Vec<u8> = (0..1037u32).map(|i| ((i * 31) % 251) as u8).collect();

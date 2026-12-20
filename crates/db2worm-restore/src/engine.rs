@@ -87,8 +87,8 @@ pub struct RestoreStageHooks<'a> {
     pub cancel_notify: Option<Arc<Notify>>,
     pub on_pid: Option<RestorePidCallback<'a>>,
     pub on_phase: Option<RestorePhaseCallback<'a>>,
-    /// Optional external LZLab 0.5.0 CLI adapter used to auto-repair damaged archives via
-    /// `.lzf`/`.lzr` parity sidecars and to unpack V2 `.lzl` (`LZLAB01`) archives.
+    /// Optional external LZLab 0.7.1 (CLI 3) CLI adapter used to auto-repair damaged archives via
+    /// `.lzf`/`.lzr` parity sidecars and to unpack V2 `.lzl` (`LZLAB01`) archives (Zstd/Fast1/LZ4).
     pub lzlab: Option<&'a LzLabArchiver>,
     /// Optional callback invoked when auto-repair succeeds or another non-fatal warning occurs.
     pub on_warning: Option<RestoreWarningCallback<'a>>,
@@ -916,7 +916,7 @@ async fn extract_verified_archive_step(
         let Some(lzlab) = hooks.lzlab else {
             let _ = std::fs::remove_file(local_archive);
             return Err(RestoreError::LzLab(LzLabError::InvalidConfig(
-                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.5.0 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
+                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.7.1 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
             )));
         };
         let Some(orig_sha) = manifest.original_sha256.as_deref() else {
@@ -936,11 +936,12 @@ async fn extract_verified_archive_step(
             disk_floor: None,
         };
         let unpack_res = lzlab
-            .unpack_verified(
+            .unpack_verified_for_codec(
                 local_archive,
                 native_file,
                 manifest.original_size_bytes,
                 orig_sha,
+                manifest.effective_lzlab_codec(),
                 &arch_hooks,
             )
             .await;
@@ -1654,6 +1655,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         assert!(scoped_archiver_for_manifest(&arch, &m, 1024).is_err());
     }
@@ -1692,6 +1694,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
 
         // 1. Database literally named `FULL` under `<root>/FULL/FULL/`.
@@ -1859,6 +1862,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         let m_log = BackupManifest {
             schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
@@ -1896,6 +1900,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         let manifests = vec![m_full.clone(), m_log.clone()];
         let plan = build_mssql_plan_from_manifests(&manifests, None).unwrap();
@@ -2045,6 +2050,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
 
         // 3a) Cancel during PG downloading
@@ -2201,6 +2207,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
 
             let pids: Arc<Mutex<Vec<Option<u32>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2339,6 +2346,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
             let ms_manifests = vec![ms_manifest];
             let ms_plan = build_mssql_plan_from_manifests(&ms_manifests, None).unwrap();
@@ -2485,10 +2493,11 @@ mod tests {
                 sha256: sc_out.sidecar_sha256.clone(),
                 format: RecoverySidecarFormat::Lzrf01,
                 parity_k: 32,
-                tool_version: "0.5.0".to_string(),
+                tool_version: "0.7.1".to_string(),
                 tool_sha256: None,
                 status: db2worm_core::RecoveryProtectionStatus::Verified,
             }),
+            lzlab_variant: None,
         };
         let up = upload_backup_atomic_with_options(
             &backend,
@@ -2565,11 +2574,12 @@ mod tests {
         let pg_lzl = pg_src.join("shop_full.lzl");
         let pg_lzr = pg_src.join("shop_full.lzr");
         let packed = lzlab
-            .pack_verified(
+            .pack_verified_with_codec(
                 &pg_dump,
                 &pg_lzl,
                 &pg_lzr,
                 LzLabProfile::Compact,
+                db2worm_core::LzLabCodec::Lz4,
                 2,
                 32,
                 &ArchiveProgressHooks::default(),
@@ -2608,9 +2618,13 @@ mod tests {
                 sha256: packed.sidecar_sha256.clone(),
                 format: RecoverySidecarFormat::Lzlr01,
                 parity_k: 32,
-                tool_version: "0.5.0".to_string(),
+                tool_version: "0.7.1".to_string(),
                 tool_sha256: None,
                 status: RecoveryProtectionStatus::Verified,
+            }),
+            lzlab_variant: Some(db2worm_core::LzLabArchiveVariant {
+                profile: LzLabProfile::Compact,
+                codec: db2worm_core::LzLabCodec::Lz4,
             }),
         };
         let pg_up = upload_backup_atomic_with_options(

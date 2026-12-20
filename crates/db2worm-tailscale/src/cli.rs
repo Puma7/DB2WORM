@@ -8,7 +8,9 @@ use db2worm_core::NetworkProfile;
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::{PreflightReport, TailscaleConfig, TailscaleError, evaluate_status_json};
+use crate::{
+    PreflightReport, TailscaleConfig, TailscaleError, TailscaleLinkMode, evaluate_status_json,
+};
 
 /// Maximum time to wait for a `tailscale` CLI subprocess before killing it (#53).
 pub const TAILSCALE_CLI_TIMEOUT_SECS: u64 = 15;
@@ -74,6 +76,7 @@ pub async fn run_preflight(
             target_peer_hostname: None,
             target_peer_online: None,
             target_peer_key_expiry: None,
+            target_link_mode: Some(TailscaleLinkMode::OfflineLan),
             unattended_mode: None,
             warnings: vec![
                 "Offline-LAN profile active: Tailscale check skipped (enforce SMB3 transport encryption)."
