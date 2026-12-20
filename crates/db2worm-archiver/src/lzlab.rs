@@ -2694,11 +2694,11 @@ fn main() {
         ("no_lz4", "--capabilities") => println!("{no_lz4_caps}"),
         (_, "--capabilities") => println!("{valid_caps}"),
         ("assess_null_sha", "assess-file") => {
-            println!(r#"{"schema":1,"file_sha256":null,"file_sha256_ok":false,"repairable":true,"sidecar_length_ok":true,"archive_length_ok":true,"archive_groups_bad":[0],"sidecar_groups_bad":[],"group_details":[{"group":0,"data_read_errors":[0],"parity_read_errors":[]}]}"#);
+            println!("{}", r#"{"schema":1,"file_sha256":null,"file_sha256_ok":false,"repairable":true,"sidecar_length_ok":true,"archive_length_ok":true,"archive_groups_bad":[0],"sidecar_groups_bad":[],"group_details":[{"group":0,"data_read_errors":[0],"parity_read_errors":[]}]}"#);
             process::exit(8);
         }
         ("assess_bad_blocks", "assess") => {
-            println!(r#"{"schema":1,"file_sha256":null,"file_sha256_ok":false,"blocks_ok":false,"repairable":false,"sidecar_length_ok":true,"archive_length_ok":true,"archive_groups_bad":[],"sidecar_groups_bad":[],"group_details":[]}"#);
+            println!("{}", r#"{"schema":1,"file_sha256":null,"file_sha256_ok":false,"blocks_ok":false,"repairable":false,"sidecar_length_ok":true,"archive_length_ok":true,"archive_groups_bad":[],"sidecar_groups_bad":[],"group_details":[]}"#);
             process::exit(4);
         }
         ("fail_selftest", "self-test") => { eprintln!("selftest failed"); process::exit(4); }
