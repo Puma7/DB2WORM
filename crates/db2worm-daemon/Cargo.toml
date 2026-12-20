@@ -47,4 +47,5 @@ zeroize.workspace = true
 windows-service.workspace = true
 
 [dev-dependencies]
+db2worm-archiver = { workspace = true, features = ["test-utils"] }
 db2worm-watch.workspace = true

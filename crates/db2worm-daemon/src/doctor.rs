@@ -425,6 +425,71 @@ pub async fn run_doctor_with_options(
         }),
     }
 
+    // 2b. Optional external LZLab 0.5.0 CLI (Beta) check: contract, SHA-256 pin, SIMD & self-test
+    if cfg.lzlab.enabled_beta || cfg.lzlab.binary_path.is_some() {
+        match crate::config::resolve_lzlab_archiver_for_restore(cfg) {
+            Ok(Some(lz)) => match lz.run_self_test().await {
+                Ok(report) => {
+                    let has_pin = cfg
+                        .lzlab
+                        .expected_sha256
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let has_unencrypted_lzl_job = cfg.jobs.iter().any(|j| {
+                        j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
+                    });
+                    let mut notes = Vec::new();
+                    if !has_pin {
+                        notes.push("expected_sha256 not pinned yet".to_string());
+                    }
+                    if has_unencrypted_lzl_job {
+                        notes.push(
+                            "unencrypted .lzl Beta job active (LZLab 0.5.0 has no built-in encryption)"
+                                .to_string(),
+                        );
+                    }
+                    let status = if notes.is_empty() {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Warn
+                    };
+                    let suffix = if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — WARNING: {}", notes.join("; "))
+                    };
+                    checks.push(DoctorCheck {
+                        name: "lzlab_beta".to_string(),
+                        status,
+                        detail: format!(
+                            "LZLab v{} [Beta] verified via self-test ({} ms, SIMD: {}, sha256={}…){suffix}",
+                            report.capabilities.version,
+                            report.duration_ms,
+                            report.capabilities.simd_summary(),
+                            report.binary_sha256.chars().take(16).collect::<String>(),
+                        ),
+                    });
+                }
+                Err(err) => checks.push(DoctorCheck {
+                    name: "lzlab_beta".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("LZLab 0.5.0 self-test / contract check failed: {err}"),
+                }),
+            },
+            Ok(None) => checks.push(DoctorCheck {
+                name: "lzlab_beta".to_string(),
+                status: CheckStatus::Warn,
+                detail: "LZLab Beta is configured without a discoverable external `lzlab` binary"
+                    .to_string(),
+            }),
+            Err(err) => checks.push(DoctorCheck {
+                name: "lzlab_beta".to_string(),
+                status: CheckStatus::Fail,
+                detail: err,
+            }),
+        }
+    }
+
     // 3. Network Pre-Flight Gate (TailscaleStrict or OfflineLan) — surfaces warnings (#70)
     let network_gate_ok = match check_network_gate(cfg).await {
         Ok(report) if report.warnings.is_empty() => {

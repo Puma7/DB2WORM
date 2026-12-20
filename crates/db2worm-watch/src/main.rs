@@ -284,6 +284,7 @@ async fn handle_fatal_audit_error(
         worm_readonly_archives: 0,
         worm_immutable_archives: 0,
         orphaned_archives: 0,
+        degraded_sidecars: 0,
         total_used_bytes: 0,
         active_checks: vec!["fatal_error".to_string()],
         problems: problems.clone(),
@@ -471,6 +472,9 @@ mod tests {
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             dir.join(manifest.manifest_file_name()),
@@ -857,6 +861,9 @@ mod tests {
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             bad_dir.join(missing_arch_manifest.manifest_file_name()),
@@ -974,6 +981,9 @@ mod tests {
                 tool_version: "1.0.0-rc.4".to_string(),
                 source_id: Some(format!("mssql:{srv}:1433:-:eazybusiness")),
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             std::fs::write(
                 dir.join(m.manifest_file_name()),
@@ -1048,6 +1058,9 @@ mod tests {
             tool_version: "1.0.0-rc.7".to_string(),
             source_id: Some("postgres:srv-low:5432:-:eazybusiness".to_string()),
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             srv_low_dir.join(low_m.manifest_file_name()),
@@ -1123,6 +1136,9 @@ mod tests {
             tool_version: "1.0.0-rc.9".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             b2_nas
@@ -1276,6 +1292,9 @@ mod tests {
                 pg_globals_status: None,
                 tool_version: "1.0.0-rc.9".to_string(),
                 source_id: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             std::fs::write(
                 dir.join(m.manifest_file_name()),
@@ -1380,6 +1399,9 @@ mod tests {
             pg_globals_status: None,
             tool_version: "1.0.0-rc.9".to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             stale_full_dir.join(stale_m.manifest_file_name()),
@@ -1435,6 +1457,9 @@ mod tests {
             pg_globals_status: None,
             tool_version: "1.0.0-rc.9".to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             pg_dir.join(pg_m.manifest_file_name()),
@@ -1460,5 +1485,145 @@ mod tests {
             "expected missing lowercase PG 'appdb' to be reported, got: {:?}",
             pg_case_rep.problems
         );
+    }
+
+    #[test]
+    fn watcher_audits_v2_lzlab_recovery_sidecars_and_flags_degraded_protection() {
+        use db2worm_core::{
+            ArchiveCodec, MANIFEST_SCHEMA_VERSION_V2, RecoveryProtectionStatus,
+            RecoverySidecarFormat, RecoverySidecarMetadata,
+        };
+
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas_v2");
+        let full_dir = nas.join("erp").join("FULL");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        let now = Utc::now();
+
+        let arch = full_dir.join("erp_full.7z");
+        let sc = full_dir.join("erp_full.7z.lzf");
+        std::fs::write(&arch, b"encrypted-7z-archive-data").unwrap();
+        std::fs::write(&sc, b"LZRF01-parity-sidecar-bytes").unwrap();
+        let (arch_sha, arch_len) = sha256_file(&arch).unwrap();
+        let (sc_sha, sc_len) = sha256_file(&sc).unwrap();
+
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "erp_full.7z".to_string(),
+            archive_size_bytes: arch_len,
+            archive_sha256: arch_sha,
+            original_file_name: "erp.bak".to_string(),
+            original_size_bytes: 4096,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 1,
+            server_free_bytes: 200 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.17".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: Some(ArchiveCodec::SevenZip),
+            original_sha256: Some("a".repeat(64)),
+            recovery_sidecar: Some(RecoverySidecarMetadata {
+                file_name: "erp_full.7z.lzf".to_string(),
+                size_bytes: sc_len,
+                sha256: sc_sha,
+                format: RecoverySidecarFormat::Lzrf01,
+                parity_k: 32,
+                tool_version: "0.5.0".to_string(),
+                tool_sha256: None,
+                status: RecoveryProtectionStatus::Verified,
+            }),
+        };
+        std::fs::write(
+            full_dir.join(manifest.manifest_file_name()),
+            manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = WatchConfig {
+            backup_root: nas.clone(),
+            state_dir: tmp.path().join("state_v2"),
+            required_databases: vec!["erp".to_string()],
+            check_diffs: false,
+            check_logs: false,
+            verify_scrub_ttl_hours: 168,
+            ..Default::default()
+        };
+
+        // 1. Intact pair -> completely healthy, 0 orphans, 0 degraded sidecars; 2nd run hits sidecar cache!
+        let ok = run_nas_audit(&cfg, now).unwrap();
+        assert!(ok.healthy, "expected healthy audit, got: {:?}", ok.problems);
+        assert_eq!(ok.degraded_sidecars, 0);
+        assert_eq!(ok.orphaned_archives, 0);
+        assert_eq!(ok.manifests_verified_now, 1);
+
+        let cached_ok = run_nas_audit(&cfg, now + chrono::Duration::minutes(1)).unwrap();
+        assert!(cached_ok.healthy);
+        assert_eq!(cached_ok.degraded_sidecars, 0);
+        assert_eq!(cached_ok.manifests_verified_now, 0);
+
+        // 2. Wrong-size `.lzf` -> degraded parity size-mismatch warning
+        std::fs::write(&sc, b"short").unwrap();
+        let wrong_size = run_nas_audit(&cfg, now).unwrap();
+        assert!(!wrong_size.healthy);
+        assert_eq!(wrong_size.degraded_sidecars, 1);
+        assert!(
+            wrong_size
+                .problems
+                .iter()
+                .any(|p| p.contains("Degraded parity protection") && p.contains("size mismatch"))
+        );
+
+        // 3. Same-size corrupted `.lzf` -> degraded parity SHA-256 warning, archive NOT falsely marked missing
+        cfg.verify_scrub_ttl_hours = 0;
+        std::fs::write(&sc, b"LZRF01-parity-sidecar-CORR!").unwrap();
+        let corrupt = run_nas_audit(&cfg, now).unwrap();
+        assert!(!corrupt.healthy);
+        assert_eq!(corrupt.degraded_sidecars, 1);
+        assert!(
+            corrupt
+                .problems
+                .iter()
+                .any(|p| p.contains("Degraded parity protection") && p.contains("SHA-256 mismatch"))
+        );
+        assert!(
+            !corrupt
+                .problems
+                .iter()
+                .any(|p| p.contains("no backup manifests found"))
+        );
+
+        // 4. Missing `.lzf` -> degraded parity warning + cache entry pruned
+        std::fs::remove_file(&sc).unwrap();
+        let missing = run_nas_audit(&cfg, now).unwrap();
+        assert!(!missing.healthy);
+        assert_eq!(missing.degraded_sidecars, 1);
+        assert!(
+            missing
+                .problems
+                .iter()
+                .any(|p| p.contains("Degraded parity protection") && p.contains("missing"))
+        );
+
+        // 5. Orphaned `.lzl` & `.lzr` past grace window + cooperative cancellation check
+        std::fs::write(full_dir.join("orphan.lzl"), b"orphan-lzl").unwrap();
+        std::fs::write(full_dir.join("orphan.lzr"), b"orphan-lzr").unwrap();
+        let orphan_rep = run_nas_audit(&cfg, now + chrono::Duration::hours(2)).unwrap();
+        assert_eq!(orphan_rep.orphaned_archives, 2);
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(matches!(
+            db2worm_watch::run_nas_audit_planned_with_cancel(&cfg, now, Some(&cancel)),
+            Err(db2worm_watch::WatchError::Cancelled)
+        ));
     }
 }

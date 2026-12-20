@@ -2,9 +2,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::types::{BackupId, BackupKind, DatabaseEngine, WormProtectionLevel};
+use crate::types::{
+    ArchiveCodec, BackupId, BackupKind, DatabaseEngine, RecoveryProtectionStatus,
+    RecoverySidecarFormat, WormProtectionLevel,
+};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const MANIFEST_SCHEMA_VERSION_V2: u32 = 2;
 pub const PART_FILE_SUFFIX: &str = ".part";
 pub const MANIFEST_FILE_SUFFIX: &str = ".manifest.json";
 
@@ -73,7 +77,22 @@ pub struct MsSqlLsnMetadata {
     pub has_backup_checksums: Option<bool>,
 }
 
-/// Self-describing backup manifest stored next to every uploaded `.7z` archive on the NAS.
+/// Detached parity recovery sidecar metadata recorded in V2 manifests (`.lzf` / `.lzr`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverySidecarMetadata {
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub format: RecoverySidecarFormat,
+    pub parity_k: u8,
+    pub tool_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_sha256: Option<String>,
+    #[serde(default)]
+    pub status: RecoveryProtectionStatus,
+}
+
+/// Self-describing backup manifest stored next to every uploaded archive on the NAS.
 /// A backup artifact is ONLY considered valid once its matching manifest exists and validates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupManifest {
@@ -103,6 +122,15 @@ pub struct BackupManifest {
     /// Export outcome of PostgreSQL `pg_dumpall --globals-only` (#72).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pg_globals_status: Option<PgGlobalsStatus>,
+    /// Explicit archive container codec (V2 manifests; omitted in V1 for bit-identical serialization).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_codec: Option<ArchiveCodec>,
+    /// SHA-256 of the uncompressed original database backup file (required for V2 `LzLabV1` `unpack-verified`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sha256: Option<String>,
+    /// Optional detached parity sidecar metadata (`.lzf` / `.lzr`) recorded in V2 manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_sidecar: Option<RecoverySidecarMetadata>,
 }
 
 impl BackupManifest {
@@ -132,12 +160,41 @@ impl BackupManifest {
         format!("{archive_file_name}{PART_FILE_SUFFIX}")
     }
 
+    /// Resolves the archive codec cleanly across V1 (legacy `.7z`/`.zip`/raw only — never guessing
+    /// `.lzl` from an unversioned extension) and V2 (explicit `archive_codec`).
+    #[must_use]
+    pub fn effective_codec(&self) -> ArchiveCodec {
+        if let Some(codec) = self.archive_codec {
+            return codec;
+        }
+        let lower = self.archive_file_name.to_ascii_lowercase();
+        if lower.ends_with(".7z") {
+            ArchiveCodec::SevenZip
+        } else if lower.ends_with(".zip") {
+            ArchiveCodec::Zip
+        } else {
+            ArchiveCodec::None
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.schema_version != MANIFEST_SCHEMA_VERSION {
+        if self.schema_version != MANIFEST_SCHEMA_VERSION
+            && self.schema_version != MANIFEST_SCHEMA_VERSION_V2
+        {
             return Err(CoreError::InvalidManifest(format!(
-                "unsupported schema_version {} (expected {MANIFEST_SCHEMA_VERSION})",
+                "unsupported schema_version {} (expected {MANIFEST_SCHEMA_VERSION} or {MANIFEST_SCHEMA_VERSION_V2})",
                 self.schema_version
             )));
+        }
+        if self.schema_version == MANIFEST_SCHEMA_VERSION
+            && (self.archive_codec.is_some()
+                || self.original_sha256.is_some()
+                || self.recovery_sidecar.is_some())
+        {
+            return Err(CoreError::InvalidManifest(
+                "schema_version 1 must not carry V2 fields (archive_codec, original_sha256, recovery_sidecar); use schema_version 2"
+                    .to_string(),
+            ));
         }
         if self.database_name.trim().is_empty() {
             return Err(CoreError::InvalidManifest(
@@ -168,12 +225,91 @@ impl BackupManifest {
                 "PostgreSQL manifest must not carry mssql_lsn metadata".to_string(),
             ));
         }
-        if self.archive_sha256.len() != 64
-            || !self.archive_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if !crate::is_valid_sha256_hex(&self.archive_sha256) {
             return Err(CoreError::InvalidManifest(
                 "archive_sha256 must be a 64-character hex string".to_string(),
             ));
+        }
+        if let Some(orig_sha) = self.original_sha256.as_deref()
+            && !crate::is_valid_sha256_hex(orig_sha)
+        {
+            return Err(CoreError::InvalidManifest(
+                "original_sha256 must be a 64-character hex string".to_string(),
+            ));
+        }
+        if self.archive_codec == Some(ArchiveCodec::LzLabV1) {
+            if self.encrypted || self.header_encrypted {
+                return Err(CoreError::InvalidManifest(
+                    "LZLab V1 (.lzl) archives do not support built-in encryption; encrypted and header_encrypted must be false"
+                        .to_string(),
+                ));
+            }
+            if self.original_sha256.is_none() {
+                return Err(CoreError::InvalidManifest(
+                    "LZLab V1 (.lzl) V2 manifest requires original_sha256 for verified extraction"
+                        .to_string(),
+                ));
+            }
+            if !self
+                .archive_file_name
+                .to_ascii_lowercase()
+                .ends_with(".lzl")
+            {
+                return Err(CoreError::InvalidManifest(
+                    "LZLab V1 manifest archive_file_name must end with '.lzl'".to_string(),
+                ));
+            }
+        }
+        if let Some(sc) = &self.recovery_sidecar {
+            validate_single_filename(&sc.file_name, "recovery_sidecar.file_name")?;
+            if sc.file_name.eq_ignore_ascii_case(&self.archive_file_name) {
+                return Err(CoreError::InvalidManifest(
+                    "recovery_sidecar.file_name must differ from archive_file_name".to_string(),
+                ));
+            }
+            if sc.size_bytes == 0 || sc.size_bytes > i64::MAX as u64 {
+                return Err(CoreError::InvalidManifest(
+                    "recovery_sidecar.size_bytes must be within 1..=i64::MAX".to_string(),
+                ));
+            }
+            if !crate::is_valid_sha256_hex(&sc.sha256) {
+                return Err(CoreError::InvalidManifest(
+                    "recovery_sidecar.sha256 must be a 64-character hex string".to_string(),
+                ));
+            }
+            if !crate::is_valid_lzlab_parity_k(sc.parity_k) {
+                return Err(CoreError::InvalidManifest(format!(
+                    "recovery_sidecar.parity_k must be one of 8, 16, 32, or 64 (got {})",
+                    sc.parity_k
+                )));
+            }
+            if sc.tool_version.trim().is_empty() {
+                return Err(CoreError::InvalidManifest(
+                    "recovery_sidecar.tool_version must not be empty".to_string(),
+                ));
+            }
+            if let Some(tsha) = sc.tool_sha256.as_deref()
+                && !crate::is_valid_sha256_hex(tsha)
+            {
+                return Err(CoreError::InvalidManifest(
+                    "recovery_sidecar.tool_sha256 must be a 64-character hex string".to_string(),
+                ));
+            }
+            let expected_ext = format!(".{}", sc.format.file_extension());
+            if !sc.file_name.to_ascii_lowercase().ends_with(&expected_ext) {
+                return Err(CoreError::InvalidManifest(format!(
+                    "recovery_sidecar.file_name '{}' must end with '{expected_ext}' for format {}",
+                    sc.file_name,
+                    sc.format.as_str()
+                )));
+            }
+            let is_lzl = self.effective_codec() == ArchiveCodec::LzLabV1;
+            if (sc.format == RecoverySidecarFormat::Lzlr01) != is_lzl {
+                return Err(CoreError::InvalidManifest(
+                    "LZLR01 (.lzr) sidecars are only valid with lzlab_v1 archives; use LZRF01 (.lzf) for external archives"
+                        .to_string(),
+                ));
+            }
         }
         if let Some(lsn) = &self.mssql_lsn {
             if lsn.is_damaged {

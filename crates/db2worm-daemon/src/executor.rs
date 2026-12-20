@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use chrono::Utc;
-use db2worm_archiver::{ArchiveFormatKind, SevenZipArchiver, SevenZipConfig};
+use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
-    AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, OperationId, WormProtectionLevel,
+    AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
+    LzLabProfile, OperationId, WormProtectionLevel,
 };
 use db2worm_notify::{
     AlertDecision, AlertState, NotificationMessage, Notifier, ProblemKey,
@@ -14,7 +15,7 @@ use db2worm_notify::{
 use serde::Serialize;
 use tracing::{error, info, warn};
 
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, resolve_lzlab_archiver, resolve_lzlab_archiver_for_restore};
 use crate::jobs::{
     ArchiveFormat, BrokenChainBehavior, CompressionPriority, DbmsConnectionConfig,
     SqlServerCompressionMode,
@@ -32,8 +33,8 @@ use crate::producers::{
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 use crate::standby::{
     DisasterRestoreOutcome, DisasterRestoreRequest, StandbyPromoteSummary, StandbyTaskRunSummary,
-    execute_one_time_disaster_restore_with_executor_and_progress,
-    execute_standby_task_with_executor_and_progress, promote_standby_task_with_executor,
+    execute_one_time_disaster_restore_with_executor_and_lzlab,
+    execute_standby_task_with_executor_and_lzlab, promote_standby_task_with_executor,
 };
 
 /// Per-job execution overrides threaded end-to-end from `BackupJobConfig` (#88, #89).
@@ -75,6 +76,12 @@ pub struct JobExecutionOptions {
     pub estimated_db_bytes_fallback: Option<u64>,
     /// Optional live progress and cooperative cancellation handle from `JobCoordinator`.
     pub progress: Option<crate::JobProgressHandle>,
+    /// LZLab 0.5.0 compression profile when `archive_format = LzLab` (Beta).
+    pub lzlab_profile: LzLabProfile,
+    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab` (Beta).
+    pub lzlab_zstd_level: u8,
+    /// Optional LZLab parity group size `K` (`8`, `16`, `32`, `64`) for `.lzf` or `.lzr` (Beta).
+    pub recovery_parity_k: Option<u8>,
 }
 
 impl Default for JobExecutionOptions {
@@ -108,6 +115,9 @@ impl Default for JobExecutionOptions {
             defer_dms_ping: false,
             estimated_db_bytes_fallback: None,
             progress: None,
+            lzlab_profile: LzLabProfile::Compact,
+            lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
+            recovery_parity_k: None,
         }
     }
 }
@@ -134,6 +144,7 @@ fn pipeline_error_code(err: &PipelineError) -> &'static str {
         PipelineError::DatabaseSkippedOffline(_) => "I_SKIPPED_OFFLINE",
         PipelineError::RemoteVerificationFailed(_) => "E_REMOTE_VERIFY",
         PipelineError::Archiver(_) => "E_ARCHIVER",
+        PipelineError::LzLab(_) => "E_LZLAB",
         PipelineError::Storage(_) => "E_STORAGE_IO",
         PipelineError::Catalog(_) => "E_CATALOG",
         PipelineError::Restore(_) => "E_RESTORE",
@@ -395,8 +406,11 @@ pub async fn execute_scheduled_action_with_job_options(
         job_opts.archive_password_env.trim()
     };
     let archive_pw = if cfg.encrypt_archives {
-        if job_opts.archive_format == ArchiveFormat::None {
-            let msg = "encrypt_archives = true cannot be combined with archive_format = none — aborting to prevent plaintext WORM upload (#89)".to_string();
+        if matches!(
+            job_opts.archive_format,
+            ArchiveFormat::None | ArchiveFormat::LzLab
+        ) {
+            let msg = "encrypt_archives = true cannot be combined with unencrypted archive_format (none / lz_lab) — aborting to prevent plaintext WORM upload (#89)".to_string();
             if let Ok(cat) = catalog.lock() {
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
@@ -516,15 +530,19 @@ pub async fn execute_scheduled_action_with_job_options(
         }
     }
 
-    let archiver: Option<SevenZipArchiver> = if job_opts.archive_format == ArchiveFormat::None
-        && action != ScheduledAction::RestoreTest
+    let archiver: Option<SevenZipArchiver> = if matches!(
+        job_opts.archive_format,
+        ArchiveFormat::None | ArchiveFormat::LzLab
+    ) && action != ScheduledAction::RestoreTest
     {
         None
     } else {
         let sz_res = SevenZipConfig::discover().and_then(|mut sz| {
             sz.format = match job_opts.archive_format {
                 ArchiveFormat::Zip => ArchiveFormatKind::Zip,
-                ArchiveFormat::SevenZip | ArchiveFormat::None => ArchiveFormatKind::SevenZip,
+                ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => {
+                    ArchiveFormatKind::SevenZip
+                }
             };
             sz.compression_level = job_opts.compression_level.min(9);
             sz.max_threads = Some(
@@ -601,10 +619,79 @@ pub async fn execute_scheduled_action_with_job_options(
         }
     };
 
+    let lzlab_archiver: Option<LzLabArchiver> = if action != ScheduledAction::RestoreTest
+        && (job_opts.archive_format == ArchiveFormat::LzLab || job_opts.recovery_parity_k.is_some())
+    {
+        let low_prio = matches!(
+            job_opts.compression_priority,
+            CompressionPriority::Low | CompressionPriority::BelowNormal
+        );
+        match resolve_lzlab_archiver(cfg, job_opts.compression_threads, low_prio) {
+            Ok(Some(lz)) => Some(lz),
+            Ok(None) => {
+                let msg = "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta before running LZLab jobs".to_string();
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "executor.preflight",
+                        "E_LZLAB",
+                        msg.clone(),
+                    ));
+                }
+                return finalize_with_notify_opts(
+                    cfg,
+                    op_id,
+                    action,
+                    &action_scope,
+                    succeeded_dbs,
+                    vec![("lzlab".to_string(), msg)],
+                    vec![ProblemKey::new("lzlab", &action_scope, "E_LZLAB")],
+                    preflight_warnings,
+                    job_opts.notify_on_failure,
+                    false,
+                )
+                .await;
+            }
+            Err(err) => {
+                let msg = format!("LZLab unavailable: {err}");
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "executor.preflight",
+                        "E_LZLAB",
+                        msg.clone(),
+                    ));
+                }
+                return finalize_with_notify_opts(
+                    cfg,
+                    op_id,
+                    action,
+                    &action_scope,
+                    succeeded_dbs,
+                    vec![("lzlab".to_string(), msg)],
+                    vec![ProblemKey::new("lzlab", &action_scope, "E_LZLAB")],
+                    preflight_warnings,
+                    job_opts.notify_on_failure,
+                    false,
+                )
+                .await;
+            }
+        }
+    } else {
+        None
+    };
+
     let staging_multiplier = match job_opts.archive_format {
         ArchiveFormat::None => 100,
+        ArchiveFormat::LzLab => 170,
         ArchiveFormat::SevenZip | ArchiveFormat::Zip if job_opts.compression_level == 0 => 200,
         ArchiveFormat::SevenZip | ArchiveFormat::Zip => 150,
+    } + if job_opts.recovery_parity_k.is_some()
+        && job_opts.archive_format != ArchiveFormat::LzLab
+    {
+        15
+    } else {
+        0
     };
     let disk_guard =
         DiskGuardConfig::with_min_free_gb(cfg.server.min_free_disk_gb, staging_multiplier);
@@ -873,6 +960,10 @@ pub async fn execute_scheduled_action_with_job_options(
                     local_backup_copy_dir: job_opts.local_backup_copy_dir.clone(),
                     preflight_already_verified: true,
                     progress: job_opts.progress.clone(),
+                    lzlab_profile: job_opts.lzlab_profile,
+                    lzlab_zstd_level: job_opts.lzlab_zstd_level,
+                    recovery_parity_k: job_opts.recovery_parity_k,
+                    lzlab: lzlab_archiver.clone(),
                 };
                 let result = Box::pin(execute_backup_pipeline_with_options(
                     cfg,
@@ -1671,6 +1762,9 @@ pub async fn execute_named_backup_job_with_progress(
         defer_dms_ping: true,
         estimated_db_bytes_fallback,
         progress,
+        lzlab_profile: job.compression.lzlab_profile,
+        lzlab_zstd_level: job.compression.lzlab_zstd_level,
+        recovery_parity_k: job.compression.recovery_parity_k,
     };
 
     let mut summary = Box::pin(execute_scheduled_action_with_job_options(
@@ -2718,12 +2812,14 @@ pub async fn execute_standby_mirror_task_with_progress(
         }
     };
 
+    let restore_lzlab = resolve_lzlab_archiver_for_restore(cfg).ok().flatten();
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
-    let summary = Box::pin(execute_standby_task_with_executor_and_progress(
+    let summary = Box::pin(execute_standby_task_with_executor_and_lzlab(
         &task,
         &target_conn,
         backend.as_ref(),
         archiver.as_ref(),
+        restore_lzlab.as_ref(),
         catalog,
         &cfg.data_dir,
         archive_pw.as_ref(),
@@ -2988,21 +3084,21 @@ pub async fn execute_one_time_disaster_restore_with_progress(
         }
     };
 
+    let restore_lzlab = resolve_lzlab_archiver_for_restore(cfg).ok().flatten();
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
-    let outcome = Box::pin(
-        execute_one_time_disaster_restore_with_executor_and_progress(
-            req,
-            &target_conn,
-            backend.as_ref(),
-            archiver.as_ref(),
-            catalog,
-            &cfg.data_dir,
-            archive_pw.as_ref(),
-            &executor,
-            op_id,
-            progress.as_ref(),
-        ),
-    )
+    let outcome = Box::pin(execute_one_time_disaster_restore_with_executor_and_lzlab(
+        req,
+        &target_conn,
+        backend.as_ref(),
+        archiver.as_ref(),
+        restore_lzlab.as_ref(),
+        catalog,
+        &cfg.data_dir,
+        archive_pw.as_ref(),
+        &executor,
+        op_id,
+        progress.as_ref(),
+    ))
     .await;
     let _ = backend.close().await;
     outcome
@@ -3322,6 +3418,9 @@ mod tests {
             tool_version: "1.0.0-test".to_string(),
             source_id: Some("mssql://srv-a:1433".to_string()),
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         cat.record_backup(&cfg.storage.target_id, "erp/FULL/b-srv-a.7z", &manifest)
             .unwrap();

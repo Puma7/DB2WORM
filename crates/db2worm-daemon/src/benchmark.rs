@@ -5,11 +5,17 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use db2worm_archiver::{ArchiveFormatKind, SevenZipArchiver, SevenZipConfig};
-use db2worm_core::{Locale, OperationId, SecretString, atomic_replace_file};
+use db2worm_archiver::{
+    ArchiveFormatKind, ArchiveProgressHooks, LzLabArchiver, SevenZipArchiver, SevenZipConfig,
+};
+use db2worm_core::{
+    LZLAB_DEFAULT_PARITY_K, LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, Locale, LzLabProfile,
+    OperationId, SecretString, atomic_replace_file, is_valid_lzlab_parity_k,
+};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+use crate::config::ensure_lzlab_self_tested;
 use crate::jobs::{ArchiveFormat, CompressionPriority};
 
 /// Persistent JSON history file stored inside `<data_dir>/`.
@@ -51,40 +57,70 @@ pub enum BenchmarkSampleSource {
     ExistingFile { file_name: String },
 }
 
-/// One compression format + level pair executed during a benchmark run.
+/// One compression format + level pair (with optional LZLab Beta profile / parity K) executed during a benchmark run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchmarkProfileSpec {
     pub format: ArchiveFormat,
     pub level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_profile: Option<LzLabProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity_k: Option<u8>,
+}
+
+impl BenchmarkProfileSpec {
+    #[must_use]
+    pub const fn simple(format: ArchiveFormat, level: u8) -> Self {
+        Self {
+            format,
+            level,
+            lzlab_profile: None,
+            parity_k: None,
+        }
+    }
 }
 
 /// Default balanced benchmark matrix comparing 7-Zip (`0, 1, 3, 5`) against ZIP (`1, 3`).
 #[must_use]
 pub fn default_benchmark_profiles() -> Vec<BenchmarkProfileSpec> {
     vec![
-        BenchmarkProfileSpec {
-            format: ArchiveFormat::SevenZip,
-            level: 0,
-        },
+        BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 0),
+        BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 1),
+        BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 3),
+        BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 5),
+        BenchmarkProfileSpec::simple(ArchiveFormat::Zip, 1),
+        BenchmarkProfileSpec::simple(ArchiveFormat::Zip, 3),
+    ]
+}
+
+/// Additional LZLab 0.5.0 Beta benchmark profiles appended when LZLab Beta is enabled and verified:
+/// compares encrypted `7z L1 + .lzf K=32` against unencrypted LZLab Zstandard (`compact`/`lean`/`ratio` L2 + `.lzr` K=32).
+#[must_use]
+pub fn default_lzlab_beta_profiles() -> Vec<BenchmarkProfileSpec> {
+    vec![
         BenchmarkProfileSpec {
             format: ArchiveFormat::SevenZip,
             level: 1,
+            lzlab_profile: None,
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         },
         BenchmarkProfileSpec {
-            format: ArchiveFormat::SevenZip,
-            level: 3,
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Compact),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         },
         BenchmarkProfileSpec {
-            format: ArchiveFormat::SevenZip,
-            level: 5,
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Lean),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         },
         BenchmarkProfileSpec {
-            format: ArchiveFormat::Zip,
-            level: 1,
-        },
-        BenchmarkProfileSpec {
-            format: ArchiveFormat::Zip,
-            level: 3,
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Ratio),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         },
     ]
 }
@@ -103,6 +139,16 @@ pub struct BenchmarkProfileResult {
     pub projected_archive_gb: f64,
     pub projected_duration_minutes: f64,
     pub exceeds_timeout_budget: bool,
+    #[serde(default)]
+    pub is_beta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_profile: Option<LzLabProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity_k: Option<u8>,
+    #[serde(default)]
+    pub sidecar_size_bytes: u64,
+    #[serde(default)]
+    pub audit_ms: u64,
 }
 
 /// Automatic recommendation derived from benchmark metrics.
@@ -119,6 +165,10 @@ pub struct BenchmarkRecommendation {
 pub struct ChosenBenchmarkSetting {
     pub format: ArchiveFormat,
     pub level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_profile: Option<LzLabProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity_k: Option<u8>,
     #[serde(default)]
     pub job_id: Option<String>,
     #[serde(default)]
@@ -150,6 +200,12 @@ pub struct CompressionBenchmarkRecord {
     pub recommendation: BenchmarkRecommendation,
     #[serde(default)]
     pub chosen: Option<ChosenBenchmarkSetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_sha256_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_simd_path: Option<String>,
 }
 
 /// Input parameters for a compression benchmark run.
@@ -166,6 +222,10 @@ pub struct CompressionBenchmarkRequest {
     /// CLI-only path to an existing local backup file to slice read-only (never accepted over HTTP).
     pub sample_file: Option<PathBuf>,
     pub profiles: Vec<BenchmarkProfileSpec>,
+    /// Optional external LZLab 0.5.0 CLI adapter used for `.lzf` and `.lzl` Beta benchmark rows.
+    pub lzlab: Option<LzLabArchiver>,
+    /// When `true` and `lzlab` is `Some`, appends the standard LZLab 0.5.0 Beta comparison matrix.
+    pub include_lzlab_beta: bool,
 }
 
 impl Default for CompressionBenchmarkRequest {
@@ -181,6 +241,8 @@ impl Default for CompressionBenchmarkRequest {
             server_name: "DB2WORM-Server".to_string(),
             sample_file: None,
             profiles: default_benchmark_profiles(),
+            lzlab: None,
+            include_lzlab_beta: false,
         }
     }
 }
@@ -212,16 +274,35 @@ pub fn validate_benchmark_request(
         return Err("at least one compression profile is required".to_string());
     }
     for p in &req.profiles {
-        if !matches!(p.format, ArchiveFormat::SevenZip | ArchiveFormat::Zip) {
-            return Err(format!(
-                "unsupported benchmark format '{:?}' (expected seven_zip or zip)",
-                p.format
-            ));
+        match p.format {
+            ArchiveFormat::SevenZip | ArchiveFormat::Zip => {
+                if p.level > 9 {
+                    return Err(format!(
+                        "benchmark compression level {} out of range (0..=9)",
+                        p.level
+                    ));
+                }
+            }
+            ArchiveFormat::LzLab => {
+                if !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&p.level) {
+                    return Err(format!(
+                        "LZLab benchmark Zstandard level {} out of range ({LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL})",
+                        p.level
+                    ));
+                }
+            }
+            ArchiveFormat::None => {
+                return Err(format!(
+                    "unsupported benchmark format '{:?}' (expected seven_zip, zip, or lz_lab)",
+                    p.format
+                ));
+            }
         }
-        if p.level > 9 {
+        if let Some(k) = p.parity_k
+            && !is_valid_lzlab_parity_k(k)
+        {
             return Err(format!(
-                "benchmark compression level {} out of range (0..=9)",
-                p.level
+                "LZLab benchmark parity K must be 8, 16, 32, or 64 (got {k})"
             ));
         }
     }
@@ -339,15 +420,36 @@ pub fn copy_sample_slice(src: &Path, dst: &Path, max_bytes: u64) -> Result<(u64,
     Ok((copied, file_name))
 }
 
-/// Formats a human-readable profile label such as `"7z L3"` or `"zip L1"`.
+/// Formats a human-readable profile label such as `"7z L3"`, `"zip L1"`, or `"LZLab L2"`.
 #[must_use]
 pub fn format_profile_label(format: ArchiveFormat, level: u8) -> String {
     let prefix = match format {
         ArchiveFormat::SevenZip => "7z",
         ArchiveFormat::Zip => "zip",
         ArchiveFormat::None => "none",
+        ArchiveFormat::LzLab => "LZLab",
     };
     format!("{prefix} L{level}")
+}
+
+/// Formats a rich label for a `BenchmarkProfileSpec`, including LZLab profile & parity K tags.
+#[must_use]
+pub fn format_spec_label(spec: &BenchmarkProfileSpec) -> String {
+    match spec.format {
+        ArchiveFormat::LzLab => {
+            let prof = spec.lzlab_profile.unwrap_or_default().as_str();
+            let k = spec.parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
+            format!("LZLab {prof} L{} +K{k} [Beta]", spec.level)
+        }
+        _ => {
+            let base = format_profile_label(spec.format, spec.level);
+            if let Some(k) = spec.parity_k {
+                format!("{base} +.lzf K{k} [Beta]")
+            } else {
+                base
+            }
+        }
+    }
 }
 
 /// Computes compression ratio, savings, throughput, and full-DB projections from one measured run.
@@ -383,6 +485,11 @@ pub fn compute_profile_metrics(
         projected_archive_gb,
         projected_duration_minutes: projected_minutes,
         exceeds_timeout_budget,
+        is_beta: format == ArchiveFormat::LzLab,
+        lzlab_profile: None,
+        parity_k: None,
+        sidecar_size_bytes: 0,
+        audit_ms: 0,
     }
 }
 
@@ -402,9 +509,18 @@ pub fn select_recommendation(
     let Some(first) = results.first() else {
         return fallback;
     };
+    // Prefer non-Beta stable profiles for automatic recommendation so unencrypted `.lzl` Beta rows
+    // are displayed side-by-side without silently overriding encrypted production recommendations.
+    let stable_pool: Vec<&BenchmarkProfileResult> = results.iter().filter(|r| !r.is_beta).collect();
+    let candidates: Vec<&BenchmarkProfileResult> = if stable_pool.is_empty() {
+        results.iter().collect()
+    } else {
+        stable_pool
+    };
 
-    let within_budget: Vec<&BenchmarkProfileResult> = results
+    let within_budget: Vec<&BenchmarkProfileResult> = candidates
         .iter()
+        .copied()
         .filter(|r| r.projected_duration_minutes <= RECOMMENDATION_MAX_MINUTES)
         .collect();
 
@@ -433,8 +549,8 @@ pub fn select_recommendation(
         };
     }
 
-    let fastest = results
-        .iter()
+    let fastest = candidates
+        .into_iter()
         .min_by_key(|r| r.duration_ms)
         .unwrap_or(first);
     BenchmarkRecommendation {
@@ -546,12 +662,46 @@ impl CompressionBenchmarkStore {
         job_id: Option<String>,
         job_name: Option<String>,
     ) -> Result<CompressionBenchmarkRecord, String> {
+        Self::mark_chosen_by_id_with_options(
+            data_dir,
+            benchmark_id,
+            format,
+            level,
+            None,
+            None,
+            job_id,
+            job_name,
+        )
+    }
+
+    /// Extended string-ID variant preserving optional LZLab Beta profile & parity-K selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_chosen_by_id_with_options(
+        data_dir: &Path,
+        benchmark_id: &str,
+        format: ArchiveFormat,
+        level: u8,
+        lzlab_profile: Option<LzLabProfile>,
+        parity_k: Option<u8>,
+        job_id: Option<String>,
+        job_name: Option<String>,
+    ) -> Result<CompressionBenchmarkRecord, String> {
         let trimmed = benchmark_id.trim();
         if trimmed.len() != 26 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err("Invalid benchmark_id".to_string());
         }
-        if level > 9 {
-            return Err(format!("compression level {level} out of range (0..=9)"));
+        let max_level = if format == ArchiveFormat::LzLab {
+            LZLAB_MAX_ZSTD_LEVEL
+        } else {
+            9
+        };
+        if level > max_level || (format == ArchiveFormat::LzLab && level < LZLAB_MIN_ZSTD_LEVEL) {
+            return Err(format!("compression level {level} out of range"));
+        }
+        if let Some(k) = parity_k
+            && !is_valid_lzlab_parity_k(k)
+        {
+            return Err(format!("LZLab parity K must be 8, 16, 32, or 64 (got {k})"));
         }
         let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut records = Self::load(data_dir)?;
@@ -564,6 +714,12 @@ impl CompressionBenchmarkStore {
         entry.chosen = Some(ChosenBenchmarkSetting {
             format,
             level,
+            lzlab_profile: if format == ArchiveFormat::LzLab {
+                lzlab_profile.or(Some(LzLabProfile::Compact))
+            } else {
+                None
+            },
+            parity_k,
             job_id,
             job_name,
             chosen_at_utc: Utc::now(),
@@ -594,18 +750,65 @@ pub async fn run_compression_benchmark(
     fs::create_dir_all(&work_dir).map_err(|e| format!("create benchmark work dir: {e}"))?;
     let _cleanup = TempDirGuard(work_dir.clone());
 
-    let base_cfg = SevenZipConfig::discover().map_err(|e| format!("discover 7-Zip binary: {e}"))?;
-    let base_archiver =
-        SevenZipArchiver::new(base_cfg.clone()).map_err(|e| format!("init 7-Zip archiver: {e}"))?;
-    let verify_archiver = base_archiver.clone();
-    let full_sha = tokio::task::spawn_blocking(move || verify_archiver.verify_binary())
-        .await
-        .map_err(|e| format!("7-Zip verification task failed: {e}"))?
-        .map_err(|e| format!("7-Zip binary verification failed: {e}"))?;
-    let sha_prefix: String = full_sha.chars().take(16).collect();
-    let version_str = match base_archiver.detect_version().await {
-        Ok(Some((maj, min))) => format!("{maj}.{min:02}"),
-        _ => "unknown".to_string(),
+    let mut effective_profiles = req.profiles.clone();
+    if req.include_lzlab_beta && req.lzlab.is_some() {
+        for beta_spec in default_lzlab_beta_profiles() {
+            if !effective_profiles.contains(&beta_spec) {
+                effective_profiles.push(beta_spec);
+            }
+        }
+    }
+
+    let needs_7z = effective_profiles
+        .iter()
+        .any(|p| matches!(p.format, ArchiveFormat::SevenZip | ArchiveFormat::Zip));
+    let needs_lzlab = effective_profiles
+        .iter()
+        .any(|p| p.format == ArchiveFormat::LzLab || p.parity_k.is_some());
+
+    let (base_cfg_opt, version_str, sha_prefix) = if needs_7z {
+        let base_cfg =
+            SevenZipConfig::discover().map_err(|e| format!("discover 7-Zip binary: {e}"))?;
+        let base_archiver = SevenZipArchiver::new(base_cfg.clone())
+            .map_err(|e| format!("init 7-Zip archiver: {e}"))?;
+        let verify_archiver = base_archiver.clone();
+        let full_sha = tokio::task::spawn_blocking(move || verify_archiver.verify_binary())
+            .await
+            .map_err(|e| format!("7-Zip verification task failed: {e}"))?
+            .map_err(|e| format!("7-Zip binary verification failed: {e}"))?;
+        let sha_prefix: String = full_sha.chars().take(16).collect();
+        let version_str = match base_archiver.detect_version().await {
+            Ok(Some((maj, min))) => format!("{maj}.{min:02}"),
+            _ => "unknown".to_string(),
+        };
+        (Some(base_cfg), version_str, sha_prefix)
+    } else {
+        (None, "n/a".to_string(), String::new())
+    };
+
+    let (lzlab_runner, lzlab_version, lzlab_sha256_prefix, lzlab_simd_path) = if needs_lzlab {
+        let base_lz = req.lzlab.as_ref().ok_or_else(|| {
+            "LZLab benchmark profiles requested, but no external `lzlab` 0.5.0 CLI was configured"
+                .to_string()
+        })?;
+        let mut lcfg = base_lz.config().clone();
+        lcfg.max_threads = Some(req.threads);
+        lcfg.low_priority = matches!(
+            req.priority,
+            CompressionPriority::Low | CompressionPriority::BelowNormal
+        );
+        lcfg.command_timeout = Duration::from_secs(MAX_BENCHMARK_PROFILE_TIMEOUT_SECS);
+        let lz = LzLabArchiver::new(lcfg).map_err(|e| format!("init LZLab archiver: {e}"))?;
+        let st = ensure_lzlab_self_tested(data_dir, &lz).await?;
+        let sha_pref: String = st.binary_sha256.chars().take(16).collect();
+        (
+            Some(lz),
+            Some(st.capabilities.version.clone()),
+            Some(sha_pref),
+            Some(st.capabilities.simd_summary()),
+        )
+    } else {
+        (None, None, None, None)
     };
 
     let sample_path = work_dir.join("benchmark_sample.bak");
@@ -634,13 +837,68 @@ pub async fn run_compression_benchmark(
     let ephemeral_pw = req
         .encrypted
         .then(|| SecretString::new(format!("{EPHEMERAL_BENCHMARK_KEY_PREFIX}{op_id}")));
-    let mut results = Vec::with_capacity(req.profiles.len());
+    let mut results = Vec::with_capacity(effective_profiles.len());
 
-    for (idx, spec) in req.profiles.iter().enumerate() {
+    for (idx, spec) in effective_profiles.iter().enumerate() {
+        if spec.format == ArchiveFormat::LzLab {
+            let lz = lzlab_runner.as_ref().ok_or_else(|| {
+                "LZLab archiver unavailable for LZLab benchmark profile".to_string()
+            })?;
+            let profile = spec.lzlab_profile.unwrap_or(LzLabProfile::Compact);
+            let k = spec.parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
+            let out_lzl = work_dir.join(format!("out_{idx}_l{}.lzl", spec.level));
+            let out_lzr = work_dir.join(format!("out_{idx}_l{}.lzr", spec.level));
+            let started = Instant::now();
+            let packed = lz
+                .pack_verified(
+                    &sample_path,
+                    &out_lzl,
+                    &out_lzr,
+                    profile,
+                    spec.level,
+                    k,
+                    &ArchiveProgressHooks::default(),
+                )
+                .await
+                .map_err(|e| {
+                    let _ = fs::remove_file(&out_lzl);
+                    let _ = fs::remove_file(&out_lzr);
+                    format!("benchmark profile {} failed: {e}", format_spec_label(spec))
+                })?;
+            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let _ = fs::remove_file(&out_lzl);
+            let _ = fs::remove_file(&out_lzr);
+
+            let total_bytes = packed
+                .archive_size_bytes
+                .saturating_add(packed.sidecar_size_bytes);
+            let mut m = compute_profile_metrics(
+                ArchiveFormat::LzLab,
+                spec.level,
+                sample_size_bytes,
+                total_bytes,
+                duration_ms,
+                req.projected_db_gb,
+            );
+            m.label = format_spec_label(spec);
+            m.is_beta = true;
+            m.lzlab_profile = Some(profile);
+            m.parity_k = Some(k);
+            m.sidecar_size_bytes = packed.sidecar_size_bytes;
+            m.audit_ms = packed.audit_duration_ms;
+            results.push(m);
+            continue;
+        }
+
+        let base_cfg = base_cfg_opt
+            .as_ref()
+            .ok_or_else(|| "7-Zip config missing for 7z/zip benchmark profile".to_string())?;
         let mut cfg = base_cfg.clone();
         cfg.format = match spec.format {
             ArchiveFormat::Zip => ArchiveFormatKind::Zip,
-            ArchiveFormat::SevenZip | ArchiveFormat::None => ArchiveFormatKind::SevenZip,
+            ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => {
+                ArchiveFormatKind::SevenZip
+            }
         };
         cfg.compression_level = spec.level;
         cfg.max_threads = Some(req.threads);
@@ -655,7 +913,7 @@ pub async fn run_compression_benchmark(
 
         let ext = match spec.format {
             ArchiveFormat::Zip => "zip",
-            ArchiveFormat::SevenZip | ArchiveFormat::None => "7z",
+            ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => "7z",
         };
         let out_archive = work_dir.join(format!("out_{idx}_l{}.{ext}", spec.level));
         let started = Instant::now();
@@ -664,22 +922,54 @@ pub async fn run_compression_benchmark(
             .await
             .map_err(|e| {
                 let _ = fs::remove_file(&out_archive);
-                format!(
-                    "benchmark profile {} failed: {e}",
-                    format_profile_label(spec.format, spec.level)
-                )
+                format!("benchmark profile {} failed: {e}", format_spec_label(spec))
             })?;
+
+        let mut total_bytes = packed.archive_size_bytes;
+        let mut sidecar_bytes = 0u64;
+        let mut audit_ms = 0u64;
+        if let Some(k) = spec.parity_k {
+            let lz = lzlab_runner.as_ref().ok_or_else(|| {
+                let _ = fs::remove_file(&out_archive);
+                "LZLab archiver unavailable for .lzf benchmark profile".to_string()
+            })?;
+            let out_lzf = work_dir.join(format!("out_{idx}_l{}.{ext}.lzf", spec.level));
+            let sc = lz
+                .protect_file(
+                    &out_archive,
+                    &out_lzf,
+                    k,
+                    &packed.archive_sha256,
+                    &ArchiveProgressHooks::default(),
+                )
+                .await
+                .map_err(|e| {
+                    let _ = fs::remove_file(&out_archive);
+                    let _ = fs::remove_file(&out_lzf);
+                    format!("benchmark profile {} failed: {e}", format_spec_label(spec))
+                })?;
+            let _ = fs::remove_file(&out_lzf);
+            sidecar_bytes = sc.sidecar_size_bytes;
+            audit_ms = sc.audit_duration_ms;
+            total_bytes = total_bytes.saturating_add(sidecar_bytes);
+        }
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let _ = fs::remove_file(&out_archive);
 
-        results.push(compute_profile_metrics(
+        let mut m = compute_profile_metrics(
             spec.format,
             spec.level,
             sample_size_bytes,
-            packed.archive_size_bytes,
+            total_bytes,
             duration_ms,
             req.projected_db_gb,
-        ));
+        );
+        m.label = format_spec_label(spec);
+        m.is_beta = spec.parity_k.is_some();
+        m.parity_k = spec.parity_k;
+        m.sidecar_size_bytes = sidecar_bytes;
+        m.audit_ms = audit_ms;
+        results.push(m);
     }
 
     let recommendation = select_recommendation(&results, req.projected_db_gb);
@@ -705,6 +995,9 @@ pub async fn run_compression_benchmark(
         results,
         recommendation,
         chosen: None,
+        lzlab_version,
+        lzlab_sha256_prefix,
+        lzlab_simd_path,
     };
 
     let dd = data_dir.to_path_buf();
@@ -745,12 +1038,20 @@ pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale
             record.created_at_utc.format("%Y-%m-%d %H:%M UTC")
         ));
         out.push_str(&format!(
-            "Server: {} ({}, {} Kerne) | 7-Zip: v{} ({})\n",
+            "Server: {} ({}, {} Kerne) | 7-Zip: v{} ({}){}\n",
             record.server_name,
             record.os,
             record.cpu_count,
             record.seven_zip_version,
-            record.seven_zip_sha256_prefix
+            record.seven_zip_sha256_prefix,
+            record
+                .lzlab_version
+                .as_deref()
+                .map(|v| format!(
+                    " | LZLab [Beta]: v{v} ({})",
+                    record.lzlab_simd_path.as_deref().unwrap_or("portable")
+                ))
+                .unwrap_or_default()
         ));
         out.push_str(&format!(
             "Stichprobe: {:.1} MiB ({source_label}) | Ziel-DB: {} GiB | Threads: {} | AES-256: {}\n\n",
@@ -766,12 +1067,20 @@ pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale
             record.created_at_utc.format("%Y-%m-%d %H:%M UTC")
         ));
         out.push_str(&format!(
-            "Server: {} ({}, {} cores) | 7-Zip: v{} ({})\n",
+            "Server: {} ({}, {} cores) | 7-Zip: v{} ({}){}\n",
             record.server_name,
             record.os,
             record.cpu_count,
             record.seven_zip_version,
-            record.seven_zip_sha256_prefix
+            record.seven_zip_sha256_prefix,
+            record
+                .lzlab_version
+                .as_deref()
+                .map(|v| format!(
+                    " | LZLab [Beta]: v{v} ({})",
+                    record.lzlab_simd_path.as_deref().unwrap_or("portable")
+                ))
+                .unwrap_or_default()
         ));
         out.push_str(&format!(
             "Sample: {:.1} MiB ({source_label}) | Target DB: {} GiB | Threads: {} | AES-256: {}\n\n",
@@ -852,18 +1161,62 @@ mod tests {
         assert!(validate_benchmark_request(&empty_profiles, MAX_SAMPLE_MIB).is_err());
 
         let mut bad_fmt = ok.clone();
-        bad_fmt.profiles = vec![BenchmarkProfileSpec {
-            format: ArchiveFormat::None,
-            level: 0,
-        }];
+        bad_fmt.profiles = vec![BenchmarkProfileSpec::simple(ArchiveFormat::None, 0)];
         assert!(validate_benchmark_request(&bad_fmt, MAX_SAMPLE_MIB).is_err());
 
-        let mut bad_lvl = ok;
-        bad_lvl.profiles = vec![BenchmarkProfileSpec {
-            format: ArchiveFormat::SevenZip,
-            level: 10,
-        }];
+        let mut bad_lvl = ok.clone();
+        bad_lvl.profiles = vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 10)];
         assert!(validate_benchmark_request(&bad_lvl, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_lz_low = ok.clone();
+        bad_lz_low.profiles = vec![BenchmarkProfileSpec::simple(ArchiveFormat::LzLab, 0)];
+        assert!(validate_benchmark_request(&bad_lz_low, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_lz_high = ok.clone();
+        bad_lz_high.profiles = vec![BenchmarkProfileSpec::simple(ArchiveFormat::LzLab, 20)];
+        assert!(validate_benchmark_request(&bad_lz_high, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_parity = ok.clone();
+        bad_parity.profiles = vec![BenchmarkProfileSpec {
+            format: ArchiveFormat::SevenZip,
+            level: 1,
+            lzlab_profile: None,
+            parity_k: Some(12),
+        }];
+        assert!(validate_benchmark_request(&bad_parity, MAX_SAMPLE_MIB).is_err());
+
+        let mut valid_lz = ok;
+        valid_lz.profiles = vec![BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Compact),
+            parity_k: Some(32),
+        }];
+        assert!(validate_benchmark_request(&valid_lz, MAX_SAMPLE_MIB).is_ok());
+
+        assert_eq!(format_profile_label(ArchiveFormat::LzLab, 2), "LZLab L2");
+        assert_eq!(
+            format_spec_label(&BenchmarkProfileSpec {
+                format: ArchiveFormat::SevenZip,
+                level: 1,
+                lzlab_profile: None,
+                parity_k: Some(32),
+            }),
+            "7z L1 +.lzf K32 [Beta]"
+        );
+        assert_eq!(
+            format_spec_label(&BenchmarkProfileSpec::simple(ArchiveFormat::Zip, 1)),
+            "zip L1"
+        );
+        assert_eq!(
+            format_spec_label(&BenchmarkProfileSpec {
+                format: ArchiveFormat::LzLab,
+                level: 2,
+                lzlab_profile: None,
+                parity_k: None,
+            }),
+            "LZLab compact L2 +K32 [Beta]"
+        );
     }
 
     #[test]
@@ -966,6 +1319,9 @@ mod tests {
             results: vec![store_overhead, fast_small, too_slow],
             recommendation: rec,
             chosen: None,
+            lzlab_version: None,
+            lzlab_sha256_prefix: None,
+            lzlab_simd_path: None,
         };
         let en = render_benchmark_text(&record, Locale::En);
         let de = render_benchmark_text(&record, Locale::De);
@@ -1009,6 +1365,9 @@ mod tests {
                 results: Vec::new(),
                 recommendation: select_recommendation(&[], 120),
                 chosen: None,
+                lzlab_version: None,
+                lzlab_sha256_prefix: None,
+                lzlab_simd_path: None,
             };
             CompressionBenchmarkStore::append_record(tmp.path(), rec).unwrap();
         }
@@ -1062,6 +1421,93 @@ mod tests {
             )
             .is_err()
         );
+
+        let last_id_str = last_id.to_string();
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+                tmp.path(),
+                &last_id_str,
+                ArchiveFormat::LzLab,
+                0,
+                None,
+                Some(32),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+                tmp.path(),
+                &last_id_str,
+                ArchiveFormat::LzLab,
+                20,
+                None,
+                Some(32),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+                tmp.path(),
+                &last_id_str,
+                ArchiveFormat::LzLab,
+                2,
+                Some(LzLabProfile::Compact),
+                Some(12),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        let lz_default_prof = CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+            tmp.path(),
+            &last_id_str,
+            ArchiveFormat::LzLab,
+            2,
+            None,
+            Some(32),
+            Some("job-lz".to_string()),
+            Some("LZ".to_string()),
+        )
+        .unwrap();
+        let chosen_lz = lz_default_prof.chosen.unwrap();
+        assert_eq!(chosen_lz.format, ArchiveFormat::LzLab);
+        assert_eq!(chosen_lz.lzlab_profile, Some(LzLabProfile::Compact));
+        assert_eq!(chosen_lz.parity_k, Some(32));
+
+        let lz_lean = CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+            tmp.path(),
+            &last_id_str,
+            ArchiveFormat::LzLab,
+            3,
+            Some(LzLabProfile::Lean),
+            Some(16),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            lz_lean.chosen.as_ref().unwrap().lzlab_profile,
+            Some(LzLabProfile::Lean)
+        );
+        assert_eq!(lz_lean.chosen.as_ref().unwrap().parity_k, Some(16));
+
+        let sz_lzf = CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+            tmp.path(),
+            &last_id_str,
+            ArchiveFormat::SevenZip,
+            1,
+            Some(LzLabProfile::Ratio),
+            Some(32),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sz_lzf.chosen.as_ref().unwrap().lzlab_profile, None);
+        assert_eq!(sz_lzf.chosen.as_ref().unwrap().parity_k, Some(32));
     }
 
     #[tokio::test]
@@ -1081,15 +1527,11 @@ mod tests {
             server_name: "CI-HOST".to_string(),
             sample_file: None,
             profiles: vec![
-                BenchmarkProfileSpec {
-                    format: ArchiveFormat::SevenZip,
-                    level: 1,
-                },
-                BenchmarkProfileSpec {
-                    format: ArchiveFormat::Zip,
-                    level: 1,
-                },
+                BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 1),
+                BenchmarkProfileSpec::simple(ArchiveFormat::Zip, 1),
             ],
+            lzlab: None,
+            include_lzlab_beta: false,
         };
         let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
         assert_eq!(rec.results.len(), 2);
@@ -1112,10 +1554,7 @@ mod tests {
         let req_file = CompressionBenchmarkRequest {
             sample_file: Some(src_file),
             encrypted: false,
-            profiles: vec![BenchmarkProfileSpec {
-                format: ArchiveFormat::SevenZip,
-                level: 0,
-            }],
+            profiles: vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 0)],
             ..req
         };
         let rec2 = run_compression_benchmark(tmp.path(), &req_file)
@@ -1131,5 +1570,96 @@ mod tests {
             CompressionBenchmarkStore::load(tmp.path()).unwrap().len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn run_compression_benchmark_with_lzlab_beta_records_sidecars_and_simd() {
+        use db2worm_archiver::{LzLabArchiver, LzLabConfig, lzlab::mock_lzlab};
+
+        let bin = mock_lzlab::build_mock_lzlab_binary();
+        let lzlab = LzLabArchiver::new(LzLabConfig::new(bin)).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let req = CompressionBenchmarkRequest {
+            sample_mib: 1,
+            projected_db_gb: 120,
+            threads: 2,
+            priority: CompressionPriority::Low,
+            encrypted: false,
+            job_id: Some("job-lz".to_string()),
+            job_name: Some("LZLab Beta Bench".to_string()),
+            server_name: "CI-LZLAB".to_string(),
+            sample_file: None,
+            profiles: vec![
+                BenchmarkProfileSpec {
+                    format: ArchiveFormat::LzLab,
+                    level: 2,
+                    lzlab_profile: Some(LzLabProfile::Compact),
+                    parity_k: Some(32),
+                },
+                BenchmarkProfileSpec {
+                    format: ArchiveFormat::LzLab,
+                    level: 2,
+                    lzlab_profile: Some(LzLabProfile::Lean),
+                    parity_k: Some(32),
+                },
+            ],
+            lzlab: Some(lzlab),
+            include_lzlab_beta: false,
+        };
+        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        assert_eq!(rec.results.len(), 2);
+        assert!(
+            rec.results
+                .iter()
+                .all(|r| r.is_beta && r.sidecar_size_bytes > 0)
+        );
+        assert_eq!(rec.lzlab_version.as_deref(), Some("0.5.0"));
+        assert!(
+            rec.lzlab_simd_path
+                .as_deref()
+                .unwrap_or("")
+                .contains("avx2")
+        );
+        let txt_en = render_benchmark_text(&rec, Locale::En);
+        let txt_de = render_benchmark_text(&rec, Locale::De);
+        assert!(txt_en.contains("LZLab [Beta]: v0.5.0"));
+        assert!(txt_de.contains("LZLab [Beta]: v0.5.0"));
+
+        // Requesting LZLab profiles without a configured external binary fails cleanly.
+        let missing_lz_req = CompressionBenchmarkRequest {
+            lzlab: None,
+            ..req.clone()
+        };
+        assert!(
+            run_compression_benchmark(tmp.path(), &missing_lz_req)
+                .await
+                .is_err()
+        );
+
+        // When 7-Zip is present, exercise `include_lzlab_beta: true` (default_lzlab_beta_profiles + Path 1 `.lzf` + Path 2 `.lzl`)!
+        if SevenZipConfig::discover().is_ok() {
+            let mixed_req = CompressionBenchmarkRequest {
+                profiles: vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 1)],
+                encrypted: true,
+                include_lzlab_beta: true,
+                ..req
+            };
+            let mixed = run_compression_benchmark(tmp.path(), &mixed_req)
+                .await
+                .unwrap();
+            assert_eq!(mixed.results.len(), 5);
+            assert!(
+                mixed
+                    .results
+                    .iter()
+                    .any(|r| r.format == ArchiveFormat::SevenZip
+                        && r.parity_k == Some(32)
+                        && r.is_beta
+                        && r.sidecar_size_bytes > 0)
+            );
+            assert_eq!(mixed.recommendation.format, ArchiveFormat::SevenZip);
+            assert!(render_benchmark_text(&mixed, Locale::En).contains("7z L1 +.lzf K32 [Beta]"));
+            assert!(render_benchmark_text(&mixed, Locale::De).contains("7z L1 +.lzf K32 [Beta]"));
+        }
     }
 }

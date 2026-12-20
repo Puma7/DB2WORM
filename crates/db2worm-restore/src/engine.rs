@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
-use db2worm_archiver::{ArchiveProgressHooks, ArchiverError, SevenZipArchiver};
+use db2worm_archiver::{
+    ArchiveProgressHooks, ArchiverError, LzLabArchiver, LzLabError, SevenZipArchiver,
+};
 use db2worm_core::{
-    BackupId, BackupKind, BackupManifest, DatabaseEngine, MANIFEST_FILE_SUFFIX, MsSqlLogicalFile,
-    PgGlobalsStatus, SecretString, check_available_space, is_internal_storage_dir,
-    sanitize_identifier, sha256_file_with_cancel,
+    ArchiveCodec, BackupId, BackupKind, BackupManifest, DatabaseEngine, MANIFEST_FILE_SUFFIX,
+    MsSqlLogicalFile, PgGlobalsStatus, RecoverySidecarFormat, SecretString, atomic_replace_file,
+    check_available_space, is_internal_storage_dir, sanitize_identifier, sha256_file_with_cancel,
 };
 use db2worm_db_mssql::{
     BackupHeaderInfo, BestReachablePlan, RestorePlan, build_relocate_dest_path, quote_ident,
@@ -55,6 +57,9 @@ pub enum RestoreError {
     #[error("Archiver error: {0}")]
     Archiver(#[from] db2worm_archiver::ArchiverError),
 
+    #[error("LZLab error: {0}")]
+    LzLab(#[from] db2worm_archiver::LzLabError),
+
     #[error("Core error: {0}")]
     Core(#[from] db2worm_core::CoreError),
 
@@ -68,17 +73,25 @@ pub enum RestoreError {
 /// Callback reporting active child process PID (`Some(pid)` while running, `None` when stopped).
 pub type RestorePidCallback<'a> = &'a (dyn Fn(Option<u32>) + Send + Sync);
 
-/// Callback reporting live restore stage phase (`downloading`, `verifying`, `extracting`) and detail.
+/// Callback reporting live restore stage phase (`downloading`, `verifying`, `repairing`, `extracting`) and detail.
 pub type RestorePhaseCallback<'a> = &'a (dyn Fn(&str, Option<String>) + Send + Sync);
 
-/// Optional live observability & pre-commit cancellation hooks for restore download, hashing,
-/// and 7-Zip extraction stages (before any SQL `RESTORE DATABASE` / `pg_restore` begins).
+/// Callback reporting non-fatal recovery warnings (e.g. automatic LZLab parity repair triggered).
+pub type RestoreWarningCallback<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// Optional live observability, LZLab auto-repair/unpacking, & pre-commit cancellation hooks for
+/// restore download, hashing, repair, and extraction stages (before any SQL `RESTORE` / `pg_restore`).
 #[derive(Default)]
 pub struct RestoreStageHooks<'a> {
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub cancel_notify: Option<Arc<Notify>>,
     pub on_pid: Option<RestorePidCallback<'a>>,
     pub on_phase: Option<RestorePhaseCallback<'a>>,
+    /// Optional external LZLab 0.5.0 CLI adapter used to auto-repair damaged archives via
+    /// `.lzf`/`.lzr` parity sidecars and to unpack V2 `.lzl` (`LZLAB01`) archives.
+    pub lzlab: Option<&'a LzLabArchiver>,
+    /// Optional callback invoked when auto-repair succeeds or another non-fatal warning occurs.
+    pub on_warning: Option<RestoreWarningCallback<'a>>,
 }
 
 impl RestoreStageHooks<'_> {
@@ -118,6 +131,12 @@ impl RestoreStageHooks<'_> {
             cb(phase, detail);
         }
     }
+
+    fn report_warning(&self, msg: &str) {
+        if let Some(cb) = self.on_warning {
+            cb(msg);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +171,12 @@ pub struct ReconstructedDbTimeline {
 /// (`ArchiveFormat::None` -> `.bak`/`.trn`/`.dump`, #115).
 #[must_use]
 pub fn is_raw_unarchived_manifest(manifest: &BackupManifest) -> bool {
+    if manifest.archive_codec == Some(ArchiveCodec::LzLabV1) {
+        return false;
+    }
+    if manifest.archive_codec == Some(ArchiveCodec::None) {
+        return true;
+    }
     if manifest.encrypted || manifest.header_encrypted || manifest.compression_level != 0 {
         return false;
     }
@@ -663,33 +688,22 @@ pub async fn stage_and_decrypt_chain_with_hooks(
             return Err(RestoreError::Cancelled);
         }
 
-        hooks.report_phase(
-            "verifying",
-            Some(format!(
-                "{} ({}/{})",
-                manifest.archive_file_name,
-                idx + 1,
-                total_steps
-            )),
+        let step_label = format!(
+            "{} ({}/{})",
+            manifest.archive_file_name,
+            idx + 1,
+            total_steps
         );
-        let hash_path = local_archive.clone();
-        let expected_sha = manifest.archive_sha256.clone();
-        let cancel_flag = hooks.cancel_flag.clone();
-        let hash_opt = tokio::task::spawn_blocking(move || {
-            sha256_file_with_cancel(&hash_path, cancel_flag.as_deref())
-        })
-        .await
-        .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
-        let Some((actual_sha, _)) = hash_opt else {
-            let _ = std::fs::remove_file(&local_archive);
-            return Err(RestoreError::Cancelled);
-        };
-        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
-            let _ = std::fs::remove_file(&local_archive);
-            return Err(RestoreError::ChecksumMismatch(
-                manifest.archive_file_name.clone(),
-            ));
-        }
+        verify_or_repair_downloaded_archive(
+            backend,
+            &tier_dir,
+            &archive_tmp,
+            &local_archive,
+            manifest,
+            &step_label,
+            hooks,
+        )
+        .await?;
 
         // Dedicated directory per backup ID so sequential `<db>_LOG.trn` files never overwrite each other (#6)!
         let step_dir = extract_dir.join(format!("step_{idx:03}_{}", manifest.backup_id));
@@ -697,42 +711,24 @@ pub async fn stage_and_decrypt_chain_with_hooks(
         restrict_dir_permissions(&step_dir);
 
         let native_file = step_dir.join(&manifest.original_file_name);
-        if is_raw_unarchived_manifest(manifest) {
-            // Raw unarchived native backup (`ArchiveFormat::None`): move verified file directly (#115).
-            std::fs::rename(&local_archive, &native_file)?;
-        } else {
-            let arch = archiver.ok_or_else(|| {
-                let _ = std::fs::remove_file(&local_archive);
-                RestoreError::Archiver(ArchiverError::BinaryNotFound)
-            })?;
-            let step_archiver = scoped_archiver_for_manifest(arch, manifest, 0)?;
-            hooks.report_phase(
-                "extracting",
-                Some(format!(
-                    "{} ({}/{})",
-                    manifest.original_file_name,
-                    idx + 1,
-                    total_steps
-                )),
-            );
-            let arch_hooks = ArchiveProgressHooks {
-                cancel_flag: hooks.cancel_flag.clone(),
-                cancel_notify: hooks.cancel_notify.clone(),
-                on_pid: hooks.on_pid,
-                on_phase: None,
-                disk_floor: None,
-            };
-            let extract_res = step_archiver
-                .extract_archive_with_hooks(&local_archive, &step_dir, password, &arch_hooks)
-                .await;
-            // Always delete temporary downloaded archive immediately to bound disk usage (#54, #65).
-            let _ = std::fs::remove_file(&local_archive);
-            match extract_res {
-                Ok(_) => {}
-                Err(ArchiverError::Cancelled) => return Err(RestoreError::Cancelled),
-                Err(err) => return Err(RestoreError::Archiver(err)),
-            }
-        }
+        let extract_label = format!(
+            "{} ({}/{})",
+            manifest.original_file_name,
+            idx + 1,
+            total_steps
+        );
+        extract_verified_archive_step(
+            &local_archive,
+            &step_dir,
+            &native_file,
+            manifest,
+            archiver,
+            password,
+            0,
+            &extract_label,
+            hooks,
+        )
+        .await?;
         if hooks.is_cancelled() {
             return Err(RestoreError::Cancelled);
         }
@@ -757,6 +753,232 @@ pub async fn stage_and_decrypt_chain_with_hooks(
     cleanup_guard.disarm();
     let _ = std::fs::remove_dir(&archive_tmp);
     Ok(extracted_files)
+}
+
+/// Verifies a downloaded archive's SHA-256 against `manifest.archive_sha256`.
+/// If intact, succeeds immediately (even if any `.lzf`/`.lzr` sidecar is absent or unreadable).
+/// If damaged and both `manifest.recovery_sidecar` and `hooks.lzlab` are available, downloads
+/// the parity sidecar, repairs the working copy, verifies independent SHA-256, and emits a warning.
+#[allow(clippy::too_many_arguments)]
+async fn verify_or_repair_downloaded_archive(
+    backend: &dyn StorageBackend,
+    tier_dir: &str,
+    archive_tmp: &Path,
+    local_archive: &Path,
+    manifest: &BackupManifest,
+    step_label: &str,
+    hooks: &RestoreStageHooks<'_>,
+) -> Result<(), RestoreError> {
+    hooks.report_phase("verifying", Some(step_label.to_string()));
+    let hash_path = local_archive.to_path_buf();
+    let expected_sha = manifest.archive_sha256.clone();
+    let cancel_flag = hooks.cancel_flag.clone();
+    let hash_opt = tokio::task::spawn_blocking(move || {
+        sha256_file_with_cancel(&hash_path, cancel_flag.as_deref())
+    })
+    .await
+    .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
+    let Some((actual_sha, _)) = hash_opt else {
+        let _ = std::fs::remove_file(local_archive);
+        return Err(RestoreError::Cancelled);
+    };
+    if actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+        return Ok(());
+    }
+
+    let (Some(sc), Some(lzlab)) = (manifest.recovery_sidecar.as_ref(), hooks.lzlab) else {
+        let _ = std::fs::remove_file(local_archive);
+        return Err(RestoreError::ChecksumMismatch(
+            manifest.archive_file_name.clone(),
+        ));
+    };
+
+    warn!(
+        archive = %manifest.archive_file_name,
+        sidecar = %sc.file_name,
+        format = sc.format.as_str(),
+        parity_k = sc.parity_k,
+        "Archive SHA-256 mismatch detected; attempting automatic LZLab parity repair"
+    );
+    hooks.report_phase("repairing", Some(step_label.to_string()));
+    let needed_repair_bytes = sc.size_bytes.saturating_add(manifest.archive_size_bytes);
+    check_available_space(archive_tmp, needed_repair_bytes)?;
+
+    let sidecar_rel = join_rel(tier_dir, &sc.file_name);
+    let local_sidecar = archive_tmp.join(&sc.file_name);
+    let dl_sc = tokio::select! {
+        biased;
+        () = hooks.wait_cancelled() => {
+            let _ = std::fs::remove_file(local_archive);
+            let _ = std::fs::remove_file(&local_sidecar);
+            return Err(RestoreError::Cancelled);
+        }
+        res = backend.read_file_to_local(&sidecar_rel, &local_sidecar) => res,
+    };
+    if let Err(err) = dl_sc {
+        let _ = std::fs::remove_file(local_archive);
+        let _ = std::fs::remove_file(&local_sidecar);
+        warn!(
+            archive = %manifest.archive_file_name,
+            sidecar = %sidecar_rel,
+            error = %err,
+            "Failed to download recovery sidecar for damaged archive"
+        );
+        return Err(RestoreError::ChecksumMismatch(
+            manifest.archive_file_name.clone(),
+        ));
+    }
+
+    let repaired_tmp = archive_tmp.join(format!(".repaired_{}", manifest.archive_file_name));
+    let _ = std::fs::remove_file(&repaired_tmp);
+    let arch_hooks = ArchiveProgressHooks {
+        cancel_flag: hooks.cancel_flag.clone(),
+        cancel_notify: hooks.cancel_notify.clone(),
+        on_pid: hooks.on_pid,
+        on_phase: None,
+        disk_floor: None,
+    };
+    let repair_res = match sc.format {
+        RecoverySidecarFormat::Lzrf01 => {
+            lzlab
+                .repair_file(
+                    local_archive,
+                    &local_sidecar,
+                    &repaired_tmp,
+                    &manifest.archive_sha256,
+                    &arch_hooks,
+                )
+                .await
+        }
+        RecoverySidecarFormat::Lzlr01 => {
+            lzlab
+                .repair_archive(
+                    local_archive,
+                    &local_sidecar,
+                    &repaired_tmp,
+                    &manifest.archive_sha256,
+                    &arch_hooks,
+                )
+                .await
+        }
+    };
+    let _ = std::fs::remove_file(&local_sidecar);
+    match repair_res {
+        Ok(outcome) => {
+            atomic_replace_file(&repaired_tmp, local_archive)?;
+            let warning = format!(
+                "Archive '{}' failed SHA-256 verification and was automatically repaired via LZLab {} sidecar '{}' (K={}, {} ms)",
+                manifest.archive_file_name,
+                sc.format.as_str(),
+                sc.file_name,
+                sc.parity_k,
+                outcome.duration_ms
+            );
+            warn!("{warning}");
+            hooks.report_warning(&warning);
+            Ok(())
+        }
+        Err(LzLabError::Cancelled) => {
+            let _ = std::fs::remove_file(&repaired_tmp);
+            let _ = std::fs::remove_file(local_archive);
+            Err(RestoreError::Cancelled)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&repaired_tmp);
+            let _ = std::fs::remove_file(local_archive);
+            warn!(
+                archive = %manifest.archive_file_name,
+                error = %err,
+                "LZLab automatic repair could not recover damaged archive"
+            );
+            Err(RestoreError::ChecksumMismatch(
+                manifest.archive_file_name.clone(),
+            ))
+        }
+    }
+}
+
+/// Extracts or moves a SHA-256-verified backup step according to its explicit V2 codec or V1 extension,
+/// always deleting the temporary downloaded archive file immediately after extraction.
+#[allow(clippy::too_many_arguments)]
+async fn extract_verified_archive_step(
+    local_archive: &Path,
+    step_dir: &Path,
+    native_file: &Path,
+    manifest: &BackupManifest,
+    archiver: Option<&SevenZipArchiver>,
+    password: Option<&SecretString>,
+    slack_bytes: u64,
+    extract_label: &str,
+    hooks: &RestoreStageHooks<'_>,
+) -> Result<(), RestoreError> {
+    if manifest.effective_codec() == ArchiveCodec::LzLabV1 {
+        let Some(lzlab) = hooks.lzlab else {
+            let _ = std::fs::remove_file(local_archive);
+            return Err(RestoreError::LzLab(LzLabError::InvalidConfig(
+                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.5.0 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
+            )));
+        };
+        let Some(orig_sha) = manifest.original_sha256.as_deref() else {
+            let _ = std::fs::remove_file(local_archive);
+            return Err(RestoreError::Core(
+                db2worm_core::CoreError::InvalidManifest(
+                    "LZLab (.lzl) manifest is missing required original_sha256".to_string(),
+                ),
+            ));
+        };
+        hooks.report_phase("extracting", Some(extract_label.to_string()));
+        let arch_hooks = ArchiveProgressHooks {
+            cancel_flag: hooks.cancel_flag.clone(),
+            cancel_notify: hooks.cancel_notify.clone(),
+            on_pid: hooks.on_pid,
+            on_phase: None,
+            disk_floor: None,
+        };
+        let unpack_res = lzlab
+            .unpack_verified(
+                local_archive,
+                native_file,
+                manifest.original_size_bytes,
+                orig_sha,
+                &arch_hooks,
+            )
+            .await;
+        let _ = std::fs::remove_file(local_archive);
+        match unpack_res {
+            Ok(_) => Ok(()),
+            Err(LzLabError::Cancelled) => Err(RestoreError::Cancelled),
+            Err(err) => Err(RestoreError::LzLab(err)),
+        }
+    } else if is_raw_unarchived_manifest(manifest) {
+        // Raw unarchived native backup (`ArchiveFormat::None`): move verified file directly (#115).
+        std::fs::rename(local_archive, native_file)?;
+        Ok(())
+    } else {
+        let arch = archiver.ok_or_else(|| {
+            let _ = std::fs::remove_file(local_archive);
+            RestoreError::Archiver(ArchiverError::BinaryNotFound)
+        })?;
+        let step_archiver = scoped_archiver_for_manifest(arch, manifest, slack_bytes)?;
+        hooks.report_phase("extracting", Some(extract_label.to_string()));
+        let arch_hooks = ArchiveProgressHooks {
+            cancel_flag: hooks.cancel_flag.clone(),
+            cancel_notify: hooks.cancel_notify.clone(),
+            on_pid: hooks.on_pid,
+            on_phase: None,
+            disk_floor: None,
+        };
+        let extract_res = step_archiver
+            .extract_archive_with_hooks(local_archive, step_dir, password, &arch_hooks)
+            .await;
+        // Always delete temporary downloaded archive immediately to bound disk usage (#54, #65).
+        let _ = std::fs::remove_file(local_archive);
+        match extract_res {
+            Ok(_) => Ok(()),
+            Err(ArchiverError::Cancelled) => Err(RestoreError::Cancelled),
+            Err(err) => Err(RestoreError::Archiver(err)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1130,25 +1352,16 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
         return Err(RestoreError::Cancelled);
     }
 
-    hooks.report_phase("verifying", Some(manifest.archive_file_name.clone()));
-    let hash_path = local_archive.clone();
-    let expected_sha = manifest.archive_sha256.clone();
-    let cancel_flag = hooks.cancel_flag.clone();
-    let hash_opt = tokio::task::spawn_blocking(move || {
-        sha256_file_with_cancel(&hash_path, cancel_flag.as_deref())
-    })
-    .await
-    .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
-    let Some((actual_sha, _)) = hash_opt else {
-        let _ = std::fs::remove_file(&local_archive);
-        return Err(RestoreError::Cancelled);
-    };
-    if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
-        let _ = std::fs::remove_file(&local_archive);
-        return Err(RestoreError::ChecksumMismatch(
-            manifest.archive_file_name.clone(),
-        ));
-    }
+    verify_or_repair_downloaded_archive(
+        backend,
+        &tier_dir,
+        &archive_tmp,
+        &local_archive,
+        manifest,
+        &manifest.archive_file_name,
+        hooks,
+    )
+    .await?;
 
     // Isolated per-backup extraction dir prevents picking up a stale `globals.sql` from an earlier run (#54).
     let step_dir = extract_dir.join(format!("pg_{}", manifest.backup_id));
@@ -1156,35 +1369,20 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
     restrict_dir_permissions(&step_dir);
 
     let dump_file = step_dir.join(&manifest.original_file_name);
-    if is_raw_unarchived_manifest(manifest) {
-        std::fs::rename(&local_archive, &dump_file)?;
-        let _ = std::fs::remove_dir(&archive_tmp);
-    } else {
-        let arch = archiver.ok_or_else(|| {
-            let _ = std::fs::remove_file(&local_archive);
-            RestoreError::Archiver(ArchiverError::BinaryNotFound)
-        })?;
-        // Allow up to 64 MiB slack for optional sibling `<db>_globals.sql` inside PG archives.
-        let step_archiver = scoped_archiver_for_manifest(arch, manifest, 64 * 1024 * 1024)?;
-        hooks.report_phase("extracting", Some(manifest.original_file_name.clone()));
-        let arch_hooks = ArchiveProgressHooks {
-            cancel_flag: hooks.cancel_flag.clone(),
-            cancel_notify: hooks.cancel_notify.clone(),
-            on_pid: hooks.on_pid,
-            on_phase: None,
-            disk_floor: None,
-        };
-        let extract_res = step_archiver
-            .extract_archive_with_hooks(&local_archive, &step_dir, password, &arch_hooks)
-            .await;
-        let _ = std::fs::remove_file(&local_archive);
-        let _ = std::fs::remove_dir(&archive_tmp);
-        match extract_res {
-            Ok(_) => {}
-            Err(ArchiverError::Cancelled) => return Err(RestoreError::Cancelled),
-            Err(err) => return Err(RestoreError::Archiver(err)),
-        }
-    }
+    let extract_res = extract_verified_archive_step(
+        &local_archive,
+        &step_dir,
+        &dump_file,
+        manifest,
+        archiver,
+        password,
+        64 * 1024 * 1024,
+        &manifest.original_file_name,
+        hooks,
+    )
+    .await;
+    let _ = std::fs::remove_dir(&archive_tmp);
+    extract_res?;
     if hooks.is_cancelled() {
         return Err(RestoreError::Cancelled);
     }
@@ -1453,6 +1651,9 @@ mod tests {
             pg_globals_status: None,
             tool_version: "1.0.0-rc.9".to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         assert!(scoped_archiver_for_manifest(&arch, &m, 1024).is_err());
     }
@@ -1488,6 +1689,9 @@ mod tests {
             pg_globals_status: None,
             tool_version: "1.0.0-rc.9".to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
 
         // 1. Database literally named `FULL` under `<root>/FULL/FULL/`.
@@ -1652,6 +1856,9 @@ mod tests {
             tool_version: "1.0.0".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         let m_log = BackupManifest {
             schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
@@ -1686,6 +1893,9 @@ mod tests {
             tool_version: "1.0.0".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         let manifests = vec![m_full.clone(), m_log.clone()];
         let plan = build_mssql_plan_from_manifests(&manifests, None).unwrap();
@@ -1707,6 +1917,7 @@ mod tests {
             cancel_notify: Some(Arc::clone(&notify)),
             on_pid: None,
             on_phase: Some(&on_phase),
+            ..Default::default()
         };
         let err = stage_and_decrypt_chain_with_hooks(
             &backend,
@@ -1760,6 +1971,7 @@ mod tests {
             cancel_notify: Some(Arc::clone(&n1)),
             on_pid: None,
             on_phase: None,
+            ..Default::default()
         };
         let f1_bg = Arc::clone(&f1);
         let n1_bg = Arc::clone(&n1);
@@ -1779,6 +1991,7 @@ mod tests {
             cancel_notify: None,
             on_pid: None,
             on_phase: None,
+            ..Default::default()
         };
         let f2_bg = Arc::clone(&f2);
         tokio::spawn(async move {
@@ -1829,6 +2042,9 @@ mod tests {
             tool_version: "1.0.0".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
 
         // 3a) Cancel during PG downloading
@@ -1856,6 +2072,7 @@ mod tests {
                 cancel_notify: Some(Arc::clone(&dl_notify)),
                 on_pid: None,
                 on_phase: Some(&on_dl),
+                ..Default::default()
             },
         )
         .await
@@ -1890,6 +2107,7 @@ mod tests {
                 cancel_notify: None,
                 on_pid: None,
                 on_phase: Some(&on_ver),
+                ..Default::default()
             },
         )
         .await
@@ -1922,6 +2140,7 @@ mod tests {
                 cancel_notify: Some(Arc::new(Notify::new())),
                 on_pid: None,
                 on_phase: Some(&on_ok),
+                ..Default::default()
             },
         )
         .await
@@ -1979,6 +2198,9 @@ mod tests {
                 tool_version: "1.0.0".to_string(),
                 source_id: None,
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
 
             let pids: Arc<Mutex<Vec<Option<u32>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2005,6 +2227,7 @@ mod tests {
                     cancel_notify: Some(Arc::new(Notify::new())),
                     on_pid: Some(&on_pid),
                     on_phase: Some(&on_phase_7z),
+                    ..Default::default()
                 },
             )
             .await
@@ -2049,6 +2272,7 @@ mod tests {
                     cancel_notify: Some(Arc::clone(&ext_notify)),
                     on_pid: Some(&on_pid),
                     on_phase: Some(&on_ext_cancel),
+                    ..Default::default()
                 },
             )
             .await
@@ -2112,6 +2336,9 @@ mod tests {
                 tool_version: "1.0.0".to_string(),
                 source_id: None,
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             let ms_manifests = vec![ms_manifest];
             let ms_plan = build_mssql_plan_from_manifests(&ms_manifests, None).unwrap();
@@ -2130,6 +2357,7 @@ mod tests {
                     cancel_notify: Some(Arc::new(Notify::new())),
                     on_pid: Some(&on_pid),
                     on_phase: Some(&on_phase_7z),
+                    ..Default::default()
                 },
             )
             .await
@@ -2163,6 +2391,7 @@ mod tests {
                     cancel_notify: Some(Arc::clone(&ms_notify)),
                     on_pid: Some(&on_pid),
                     on_phase: Some(&on_ms_cancel),
+                    ..Default::default()
                 },
             )
             .await
@@ -2175,5 +2404,436 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[tokio::test]
+    async fn lzlab_auto_repair_lzf_and_lzl_unpack_restore_e2e() {
+        use db2worm_archiver::{LzLabArchiver, LzLabConfig, lzlab::mock_lzlab};
+        use db2worm_core::{
+            ArchiveCodec, LzLabProfile, MANIFEST_SCHEMA_VERSION_V2, RecoveryProtectionStatus,
+            RecoverySidecarFormat, RecoverySidecarMetadata, sha256_file,
+        };
+        use db2worm_storage::{
+            LocalStorageBackend, UploadOptions, upload_backup_atomic_with_options,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        let bin = mock_lzlab::build_mock_lzlab_binary();
+        let lzlab = LzLabArchiver::new(LzLabConfig::new(bin)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nas_root = dir.path().join("nas");
+        let backend = LocalStorageBackend::new(nas_root.clone()).unwrap();
+
+        // 1. Raw `.bak` + `.lzf` sidecar: corrupt the `.bak` on NAS -> auto-repair via `.lzf` recovers exact bytes!
+        let src_dir = dir.path().join("src1");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let raw_bak = src_dir.join("orders_full.bak");
+        let orig_bytes = b"MSSQL-FULL-BACKUP-BYTES-1234567890-PAYLOAD".repeat(64);
+        std::fs::write(&raw_bak, &orig_bytes).unwrap();
+        let (bak_sha, bak_len) = sha256_file(&raw_bak).unwrap();
+        let lzf_local = src_dir.join("orders_full.bak.lzf");
+        let sc_out = lzlab
+            .protect_file(
+                &raw_bak,
+                &lzf_local,
+                32,
+                &bak_sha,
+                &ArchiveProgressHooks::default(),
+            )
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let m_lzf = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "orders".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "orders_full.bak".to_string(),
+            archive_size_bytes: bak_len,
+            archive_sha256: bak_sha.clone(),
+            original_file_name: "orders_full.bak".to_string(),
+            original_size_bytes: bak_len,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 100 * db2worm_core::GIB,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: Some(db2worm_core::MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "150".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "00000000-0000-0000-0000-000000000010".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "00000000-0000-0000-0000-000000000020".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+            tool_version: "1.0.0-rc.17".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: Some(ArchiveCodec::None),
+            original_sha256: Some(bak_sha.clone()),
+            recovery_sidecar: Some(RecoverySidecarMetadata {
+                file_name: "orders_full.bak.lzf".to_string(),
+                size_bytes: sc_out.sidecar_size_bytes,
+                sha256: sc_out.sidecar_sha256.clone(),
+                format: RecoverySidecarFormat::Lzrf01,
+                parity_k: 32,
+                tool_version: "0.5.0".to_string(),
+                tool_sha256: None,
+                status: db2worm_core::RecoveryProtectionStatus::Verified,
+            }),
+        };
+        let up = upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &raw_bak,
+            &m_lzf,
+            &UploadOptions {
+                local_recovery_sidecar_path: Some(lzf_local),
+                ..UploadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let plan = build_mssql_plan_from_manifests(std::slice::from_ref(&m_lzf), None).unwrap();
+
+        // 1a. Missing sidecar on intact archive NEVER blocks restore even without LZLab!
+        let intact_nas = nas_root.join(up.recovery_sidecar_rel_path.clone().unwrap());
+        let saved_lzf_bytes = std::fs::read(&intact_nas).unwrap();
+        std::fs::remove_file(&intact_nas).unwrap();
+        let intact_out = dir.path().join("restore_intact_no_lzf");
+        let staged_intact = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            std::slice::from_ref(&m_lzf),
+            None,
+            &plan,
+            None,
+            None,
+            &intact_out,
+            &RestoreStageHooks::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&staged_intact[0].1).unwrap(), orig_bytes);
+
+        // 1b. Put `.lzf` back and corrupt the `.bak` on NAS -> auto-repair recovers exact bytes and emits warning!
+        std::fs::write(&intact_nas, &saved_lzf_bytes).unwrap();
+        let remote_bak = nas_root.join(&up.archive_rel_path);
+        let mut damaged_bak = std::fs::read(&remote_bak).unwrap();
+        damaged_bak[42] ^= 0xFF;
+        std::fs::write(&remote_bak, &damaged_bak).unwrap();
+
+        let warnings = StdMutex::new(Vec::<String>::new());
+        let on_warn = |msg: &str| warnings.lock().unwrap().push(msg.to_string());
+        let repaired_out = dir.path().join("restore_repaired_lzf");
+        let staged_rep = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            std::slice::from_ref(&m_lzf),
+            None,
+            &plan,
+            None,
+            None,
+            &repaired_out,
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                on_warning: Some(&on_warn),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&staged_rep[0].1).unwrap(), orig_bytes);
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+        assert!(warnings.lock().unwrap()[0].contains("automatically repaired"));
+
+        // 2. PostgreSQL `.lzl` + `.lzr` (Beta): corrupt `.lzl` on NAS -> auto-repair + unpack-verified!
+        let pg_src = dir.path().join("pg_src");
+        std::fs::create_dir_all(&pg_src).unwrap();
+        let pg_dump = pg_src.join("shop.dump");
+        let pg_bytes = b"PGDMP-POSTGRES-SNAPSHOT-CONTENT-987654321".repeat(32);
+        std::fs::write(&pg_dump, &pg_bytes).unwrap();
+        let pg_lzl = pg_src.join("shop_full.lzl");
+        let pg_lzr = pg_src.join("shop_full.lzr");
+        let packed = lzlab
+            .pack_verified(
+                &pg_dump,
+                &pg_lzl,
+                &pg_lzr,
+                LzLabProfile::Compact,
+                2,
+                32,
+                &ArchiveProgressHooks::default(),
+            )
+            .await
+            .unwrap();
+
+        let m_pg = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "shop".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "shop_full.lzl".to_string(),
+            archive_size_bytes: packed.archive_size_bytes,
+            archive_sha256: packed.archive_sha256.clone(),
+            original_file_name: "shop.dump".to_string(),
+            original_size_bytes: packed.original_size_bytes,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 2,
+            server_free_bytes: 100 * db2worm_core::GIB,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.17".to_string(),
+            source_id: None,
+            pg_globals_status: Some(PgGlobalsStatus::Skipped),
+            archive_codec: Some(ArchiveCodec::LzLabV1),
+            original_sha256: Some(packed.original_sha256.clone()),
+            recovery_sidecar: Some(RecoverySidecarMetadata {
+                file_name: "shop_full.lzr".to_string(),
+                size_bytes: packed.sidecar_size_bytes,
+                sha256: packed.sidecar_sha256.clone(),
+                format: RecoverySidecarFormat::Lzlr01,
+                parity_k: 32,
+                tool_version: "0.5.0".to_string(),
+                tool_sha256: None,
+                status: RecoveryProtectionStatus::Verified,
+            }),
+        };
+        let pg_up = upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &pg_lzl,
+            &m_pg,
+            &UploadOptions {
+                local_recovery_sidecar_path: Some(pg_lzr),
+                ..UploadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Missing LZLab on `.lzl` fails cleanly with actionable error
+        let pg_no_lz_err = stage_and_decrypt_postgres_dump_with_hooks(
+            &backend,
+            "DB2WORM",
+            &m_pg,
+            None,
+            None,
+            None,
+            &dir.path().join("pg_no_lz"),
+            &RestoreStageHooks::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(pg_no_lz_err, RestoreError::LzLab(_)));
+
+        // Corrupt `.lzl` on NAS -> auto-repaired via `.lzr` + unpacked cleanly!
+        let remote_lzl = nas_root.join(&pg_up.archive_rel_path);
+        let mut damaged_lzl = std::fs::read(&remote_lzl).unwrap();
+        damaged_lzl[90] ^= 0xAA;
+        std::fs::write(&remote_lzl, &damaged_lzl).unwrap();
+
+        let (restored_dump, _) = stage_and_decrypt_postgres_dump_with_hooks(
+            &backend,
+            "DB2WORM",
+            &m_pg,
+            None,
+            None,
+            None,
+            &dir.path().join("pg_repaired_out"),
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                on_warning: Some(&on_warn),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&restored_dump).unwrap(), pg_bytes);
+        assert_eq!(warnings.lock().unwrap().len(), 2);
+
+        // 3. Failure & cancellation paths for LZLab repair and unpack
+        // 3a. Damaged `.bak` without configured LZLab fails with ChecksumMismatch.
+        let no_lz_damaged = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            std::slice::from_ref(&m_lzf),
+            None,
+            &plan,
+            None,
+            None,
+            &dir.path().join("restore_damaged_no_lz"),
+            &RestoreStageHooks::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(no_lz_damaged, RestoreError::ChecksumMismatch(_)));
+
+        // 3b. Damaged `.bak` with corrupted `.lzf` sidecar fails cleanly with ChecksumMismatch.
+        std::fs::write(&intact_nas, b"corrupted-lzf-sidecar-bytes").unwrap();
+        let bad_lzf_err = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            std::slice::from_ref(&m_lzf),
+            None,
+            &plan,
+            None,
+            None,
+            &dir.path().join("restore_corrupt_lzf"),
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(bad_lzf_err, RestoreError::ChecksumMismatch(_)));
+
+        // 3c. Damaged `.bak` with missing `.lzf` sidecar fails download cleanly with ChecksumMismatch.
+        std::fs::remove_file(&intact_nas).unwrap();
+        let missing_lzf_err = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            std::slice::from_ref(&m_lzf),
+            None,
+            &plan,
+            None,
+            None,
+            &dir.path().join("restore_missing_lzf"),
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(missing_lzf_err, RestoreError::ChecksumMismatch(_)));
+
+        // 3d. `.lzl` manifest missing `original_sha256` fails validation cleanly.
+        let no_orig_copy = dir.path().join("no_orig_shop.lzl");
+        std::fs::copy(&pg_lzl, &no_orig_copy).unwrap();
+        let mut m_pg_no_orig = m_pg.clone();
+        m_pg_no_orig.original_sha256 = None;
+        let no_orig_err = extract_verified_archive_step(
+            &no_orig_copy,
+            &dir.path().join("no_orig_step"),
+            &dir.path().join("no_orig_step").join("shop.dump"),
+            &m_pg_no_orig,
+            None,
+            None,
+            0,
+            "shop.dump",
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            no_orig_err,
+            RestoreError::Core(db2worm_core::CoreError::InvalidManifest(_))
+        ));
+
+        // 3e. `.lzl` unpack cancellation & unpack error propagation.
+        let cancel_copy = dir.path().join("cancel_shop.lzl");
+        std::fs::copy(&pg_lzl, &cancel_copy).unwrap();
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancel_hooks = RestoreStageHooks {
+            cancel_flag: Some(cancel_flag),
+            lzlab: Some(&lzlab),
+            ..Default::default()
+        };
+        assert!(matches!(
+            extract_verified_archive_step(
+                &cancel_copy,
+                &dir.path().join("cancel_step"),
+                &dir.path().join("cancel_step").join("shop.dump"),
+                &m_pg,
+                None,
+                None,
+                0,
+                "shop.dump",
+                &cancel_hooks,
+            )
+            .await,
+            Err(RestoreError::Cancelled)
+        ));
+
+        let bad_len_copy = dir.path().join("bad_len_shop.lzl");
+        std::fs::copy(&pg_lzl, &bad_len_copy).unwrap();
+        let mut m_pg_bad_len = m_pg.clone();
+        m_pg_bad_len.original_size_bytes += 1;
+        assert!(matches!(
+            extract_verified_archive_step(
+                &bad_len_copy,
+                &dir.path().join("bad_len_step"),
+                &dir.path().join("bad_len_step").join("shop.dump"),
+                &m_pg_bad_len,
+                None,
+                None,
+                0,
+                "shop.dump",
+                &RestoreStageHooks {
+                    lzlab: Some(&lzlab),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(RestoreError::LzLab(_))
+        ));
+
+        // 3f. `.7z` step without SevenZipArchiver fails with ArchiverError::BinaryNotFound.
+        let fake_7z = dir.path().join("missing_7z_bin.7z");
+        std::fs::write(&fake_7z, b"7z").unwrap();
+        let mut m_7z = m_lzf.clone();
+        m_7z.archive_file_name = "missing_7z_bin.7z".to_string();
+        m_7z.archive_codec = Some(ArchiveCodec::SevenZip);
+        assert!(matches!(
+            extract_verified_archive_step(
+                &fake_7z,
+                &dir.path().join("no_7z_step"),
+                &dir.path().join("no_7z_step").join("orders.bak"),
+                &m_7z,
+                None,
+                None,
+                0,
+                "orders.bak",
+                &RestoreStageHooks::default(),
+            )
+            .await,
+            Err(RestoreError::Archiver(ArchiverError::BinaryNotFound))
+        ));
+
+        // 3g. Pre-cancelled verify_or_repair_downloaded_archive returns Cancelled cleanly.
+        let verify_cancel_copy = dir.path().join("verify_cancel.lzl");
+        std::fs::copy(&pg_lzl, &verify_cancel_copy).unwrap();
+        assert!(matches!(
+            verify_or_repair_downloaded_archive(
+                &backend,
+                "DB2WORM/shop/FULL",
+                dir.path(),
+                &verify_cancel_copy,
+                &m_pg,
+                "shop.lzl",
+                &cancel_hooks,
+            )
+            .await,
+            Err(RestoreError::Cancelled)
+        ));
     }
 }

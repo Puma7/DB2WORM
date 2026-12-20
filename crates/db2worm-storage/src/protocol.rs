@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -87,6 +87,11 @@ pub struct UploadOptions {
     pub verify_remote_archive_sha256: bool,
     /// When `true` (default), publish under `<subdir>/<db>/<TIER>/`; when `false`, publish flat under `<subdir>/<TIER>/` (#115).
     pub subfolder_per_database: bool,
+    /// Optional local path to the verified recovery sidecar (`.lzf` / `.lzr`) when `manifest.recovery_sidecar` is `Some`.
+    pub local_recovery_sidecar_path: Option<PathBuf>,
+    /// Explicitly permits idempotent verification/reuse of already-published WORM objects on crash-recovery
+    /// replay (`replay_pending_uploads`). Fresh uploads keep this `false` so duplicate destinations always fail closed (#50).
+    pub allow_idempotent_retry: bool,
 }
 
 impl Default for UploadOptions {
@@ -99,6 +104,8 @@ impl Default for UploadOptions {
             verify_remote_content: true,
             verify_remote_archive_sha256: true,
             subfolder_per_database: true,
+            local_recovery_sidecar_path: None,
+            allow_idempotent_retry: false,
         }
     }
 }
@@ -106,6 +113,7 @@ impl Default for UploadOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadOutcome {
     pub archive_rel_path: String,
+    pub recovery_sidecar_rel_path: Option<String>,
     pub manifest_rel_path: String,
     pub cleaned_part_files: usize,
     pub stuck_part_files: usize,
@@ -214,88 +222,101 @@ pub async fn upload_backup_atomic_with_options(
     let manifest_name = manifest.manifest_file_name();
     let manifest_rel = join_rel(&target_dir, &manifest_name);
 
-    let mut archive_sha_verified = false;
-    if backend.supports_atomic_direct_put() {
-        // S3 single PUT / Multipart Upload is natively atomic: publish directly without creating `.part` garbage (#27/#28),
-        // verifying the transmitted byte stream against `manifest.archive_sha256` before finalizing (#120).
-        backend
-            .write_file_from_local_checked(
-                local_archive_path,
-                &archive_rel,
-                Some(&manifest.archive_sha256),
-            )
-            .await?;
-        let remote_size = backend.file_size(&archive_rel).await?.unwrap_or(0);
-        if remote_size != manifest.archive_size_bytes {
-            return Err(StorageError::RemoteSizeMismatch {
-                path: archive_rel,
-                expected: manifest.archive_size_bytes,
-                actual: remote_size,
-            });
+    let sidecar_plan = if let Some(sc) = manifest.recovery_sidecar.as_ref() {
+        let local_sc = options
+            .local_recovery_sidecar_path
+            .as_deref()
+            .ok_or_else(|| {
+                StorageError::NotFound(format!(
+                    "manifest declares recovery_sidecar '{}' but no local_recovery_sidecar_path was supplied",
+                    sc.file_name
+                ))
+            })?;
+        let sidecar_rel = join_rel(&target_dir, &sc.file_name);
+        Some((sc, local_sc, sidecar_rel))
+    } else {
+        None
+    };
+
+    // Idempotent completion after a crash between publishing `.manifest.json` and clearing the
+    // local `pending_uploads` journal: only enabled when `options.allow_idempotent_retry` is set,
+    // preserving fail-closed duplicate rejection (#50) for normal uploads.
+    if options.allow_idempotent_retry && backend.file_size(&manifest_rel).await?.is_some() {
+        let remote_manifest = read_remote_manifest_checked(backend, &manifest_rel)
+            .await
+            .map_err(|_| StorageError::AlreadyExists(manifest_rel.clone()))?;
+        if !manifests_match_identity(&remote_manifest, manifest) {
+            return Err(StorageError::AlreadyExists(manifest_rel));
         }
+        verify_existing_remote_object(
+            backend,
+            &archive_rel,
+            manifest.archive_size_bytes,
+            &manifest.archive_sha256,
+        )
+        .await?;
+        let recovery_sidecar_rel_path = if let Some((sc, _, sidecar_rel)) = sidecar_plan {
+            verify_existing_remote_object(backend, &sidecar_rel, sc.size_bytes, &sc.sha256).await?;
+            Some(sidecar_rel)
+        } else {
+            None
+        };
+        info!(
+            archive = %archive_rel,
+            sidecar = recovery_sidecar_rel_path.as_deref().unwrap_or("none"),
+            manifest = %manifest_rel,
+            "Verified already-published immutable backup on idempotent retry"
+        );
+        return Ok(UploadOutcome {
+            archive_rel_path: archive_rel,
+            recovery_sidecar_rel_path,
+            manifest_rel_path: manifest_rel,
+            cleaned_part_files,
+            stuck_part_files,
+            stuck_part_bytes,
+            stuck_part_warning,
+        });
+    }
+
+    let allow_pair_reuse = options.allow_idempotent_retry;
+
+    let archive_sha_verified = upload_single_object_atomic(
+        backend,
+        &target_dir,
+        local_archive_path,
+        &manifest.archive_file_name,
+        &archive_rel,
+        manifest.archive_size_bytes,
+        &manifest.archive_sha256,
+        options,
+        allow_pair_reuse,
+    )
+    .await?;
+
+    let mut sidecar_sha_verified = false;
+    let mut recovery_sidecar_rel_path = None;
+    if let Some((sc, local_sc, sidecar_rel)) = sidecar_plan {
+        sidecar_sha_verified = upload_single_object_atomic(
+            backend,
+            &target_dir,
+            local_sc,
+            &sc.file_name,
+            &sidecar_rel,
+            sc.size_bytes,
+            &sc.sha256,
+            options,
+            allow_pair_reuse,
+        )
+        .await?;
+        recovery_sidecar_rel_path = Some(sidecar_rel);
+    }
+
+    // Manifest is always published LAST as the atomic commit signal once archive (+ optional sidecar) are verified.
+    if backend.supports_atomic_direct_put() {
         backend
             .write_bytes(&manifest_rel, manifest_json.as_bytes())
             .await?;
     } else {
-        // Use a fresh per-attempt nonce in `.part` names so a WORM-locked leftover `.part` from an
-        // interrupted upload never permanently deadlocks pending LOG retries (#53).
-        let part_name = build_attempt_part_file_name(&manifest.archive_file_name);
-        let part_rel = join_rel(&target_dir, &part_name);
-        let _archive_part_guard = ActivePartGuard::register(part_rel.clone());
-
-        if let Err(err) = backend
-            .write_file_from_local(local_archive_path, &part_rel)
-            .await
-        {
-            if !matches!(err, StorageError::AlreadyExists(_)) {
-                let _ = backend.delete_file(&part_rel).await;
-            }
-            return Err(err);
-        }
-
-        let remote_size = backend.file_size(&part_rel).await?.unwrap_or(0);
-        if remote_size != manifest.archive_size_bytes {
-            let _ = backend.delete_file(&part_rel).await;
-            return Err(StorageError::RemoteSizeMismatch {
-                path: part_rel,
-                expected: manifest.archive_size_bytes,
-                actual: remote_size,
-            });
-        }
-
-        if let Err(err) = backend.rename_no_replace(&part_rel, &archive_rel).await {
-            let _ = backend.delete_file(&part_rel).await;
-            return Err(err);
-        }
-
-        // Verify remote archive SHA-256 BEFORE publishing `.manifest.json` so a bitflip or NAS write
-        // corruption never commits a corrupt backup with a visible manifest on WORM storage (#61).
-        if options.verify_remote_content
-            && options.verify_remote_archive_sha256
-            && !backend.supports_server_side_sha256()
-        {
-            match backend.compute_remote_sha256(&archive_rel).await {
-                Ok((actual_sha, _))
-                    if actual_sha.eq_ignore_ascii_case(&manifest.archive_sha256) =>
-                {
-                    archive_sha_verified = true;
-                }
-                Ok((actual_sha, _)) => {
-                    let _ = backend.delete_file(&archive_rel).await;
-                    return Err(StorageError::RemoteChecksumMismatch {
-                        path: archive_rel,
-                        expected: manifest.archive_sha256.clone(),
-                        actual: actual_sha,
-                    });
-                }
-                Err(err) => {
-                    let _ = backend.delete_file(&archive_rel).await;
-                    return Err(err);
-                }
-            }
-        }
-
-        // Manifest is written LAST via `.part` -> rename so a backup is only visible once complete.
         let manifest_part_rel =
             join_rel(&target_dir, &build_attempt_part_file_name(&manifest_name));
         let _manifest_part_guard = ActivePartGuard::register(manifest_part_rel.clone());
@@ -323,9 +344,11 @@ pub async fn upload_backup_atomic_with_options(
         verify_published_backup(
             backend,
             &archive_rel,
+            recovery_sidecar_rel_path.as_deref(),
             &manifest_rel,
             manifest,
             archive_sha_verified,
+            sidecar_sha_verified,
             options.verify_remote_archive_sha256,
         )
         .await?;
@@ -333,6 +356,7 @@ pub async fn upload_backup_atomic_with_options(
 
     info!(
         archive = %archive_rel,
+        sidecar = recovery_sidecar_rel_path.as_deref().unwrap_or("none"),
         manifest = %manifest_rel,
         size = manifest.archive_size_bytes,
         "Atomic WORM-safe backup upload completed"
@@ -340,6 +364,7 @@ pub async fn upload_backup_atomic_with_options(
 
     Ok(UploadOutcome {
         archive_rel_path: archive_rel,
+        recovery_sidecar_rel_path,
         manifest_rel_path: manifest_rel,
         cleaned_part_files,
         stuck_part_files,
@@ -348,12 +373,170 @@ pub async fn upload_backup_atomic_with_options(
     })
 }
 
+fn manifests_match_identity(a: &BackupManifest, b: &BackupManifest) -> bool {
+    (
+        a.backup_id,
+        a.archive_file_name.as_str(),
+        a.archive_size_bytes,
+        a.archive_sha256.to_ascii_lowercase(),
+        &a.recovery_sidecar,
+    ) == (
+        b.backup_id,
+        b.archive_file_name.as_str(),
+        b.archive_size_bytes,
+        b.archive_sha256.to_ascii_lowercase(),
+        &b.recovery_sidecar,
+    )
+}
+
+async fn read_remote_manifest_checked(
+    backend: &dyn StorageBackend,
+    manifest_rel: &str,
+) -> Result<BackupManifest, StorageError> {
+    let raw_manifest = backend
+        .read_bytes_capped(manifest_rel, MAX_REMOTE_MANIFEST_BYTES)
+        .await?;
+    validate_manifest_byte_len(raw_manifest.len(), manifest_rel)?;
+    let text =
+        String::from_utf8(raw_manifest).map_err(|e| StorageError::RemoteManifestInvalid {
+            path: manifest_rel.to_string(),
+            detail: format!("non-UTF-8 manifest content: {e}"),
+        })?;
+    BackupManifest::from_json(&text).map_err(|e| StorageError::RemoteManifestInvalid {
+        path: manifest_rel.to_string(),
+        detail: e.to_string(),
+    })
+}
+
+async fn verify_existing_remote_object(
+    backend: &dyn StorageBackend,
+    remote_rel: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), StorageError> {
+    let actual_size = backend
+        .file_size(remote_rel)
+        .await?
+        .ok_or_else(|| StorageError::NotFound(remote_rel.to_string()))?;
+    if actual_size != expected_size {
+        return Err(StorageError::RemoteSizeMismatch {
+            path: remote_rel.to_string(),
+            expected: expected_size,
+            actual: actual_size,
+        });
+    }
+    // Always verify actual remote content SHA-256 before reusing a pre-existing object, even on
+    // S3 backends where `supports_server_side_sha256()` only validates bytes uploaded by THIS attempt.
+    let (actual_sha, _) = backend.compute_remote_sha256(remote_rel).await?;
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        return Err(StorageError::RemoteChecksumMismatch {
+            path: remote_rel.to_string(),
+            expected: expected_sha256.to_string(),
+            actual: actual_sha,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_single_object_atomic(
+    backend: &dyn StorageBackend,
+    target_dir: &str,
+    local_path: &Path,
+    file_name: &str,
+    remote_rel: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    options: &UploadOptions,
+    allow_idempotent_worm_reuse: bool,
+) -> Result<bool, StorageError> {
+    if allow_idempotent_worm_reuse && backend.file_size(remote_rel).await?.is_some() {
+        verify_existing_remote_object(backend, remote_rel, expected_size, expected_sha256).await?;
+        info!(
+            path = %remote_rel,
+            size = expected_size,
+            "Reusing previously committed immutable WORM artifact on pair retry"
+        );
+        return Ok(true);
+    }
+
+    if backend.supports_atomic_direct_put() {
+        backend
+            .write_file_from_local_checked(local_path, remote_rel, Some(expected_sha256))
+            .await?;
+        let remote_size = backend.file_size(remote_rel).await?.unwrap_or(0);
+        if remote_size != expected_size {
+            return Err(StorageError::RemoteSizeMismatch {
+                path: remote_rel.to_string(),
+                expected: expected_size,
+                actual: remote_size,
+            });
+        }
+        return Ok(false);
+    }
+
+    let part_name = build_attempt_part_file_name(file_name);
+    let part_rel = join_rel(target_dir, &part_name);
+    let _part_guard = ActivePartGuard::register(part_rel.clone());
+
+    if let Err(err) = backend.write_file_from_local(local_path, &part_rel).await {
+        if !matches!(err, StorageError::AlreadyExists(_)) {
+            let _ = backend.delete_file(&part_rel).await;
+        }
+        return Err(err);
+    }
+
+    let remote_size = backend.file_size(&part_rel).await?.unwrap_or(0);
+    if remote_size != expected_size {
+        let _ = backend.delete_file(&part_rel).await;
+        return Err(StorageError::RemoteSizeMismatch {
+            path: part_rel,
+            expected: expected_size,
+            actual: remote_size,
+        });
+    }
+
+    if let Err(err) = backend.rename_no_replace(&part_rel, remote_rel).await {
+        let _ = backend.delete_file(&part_rel).await;
+        return Err(err);
+    }
+
+    // Verify remote SHA-256 BEFORE publishing `.manifest.json` so a bitflip or NAS write
+    // corruption never commits a corrupt backup with a visible manifest on WORM storage (#61).
+    if options.verify_remote_content
+        && options.verify_remote_archive_sha256
+        && !backend.supports_server_side_sha256()
+    {
+        match backend.compute_remote_sha256(remote_rel).await {
+            Ok((actual_sha, _)) if actual_sha.eq_ignore_ascii_case(expected_sha256) => {
+                return Ok(true);
+            }
+            Ok((actual_sha, _)) => {
+                let _ = backend.delete_file(remote_rel).await;
+                return Err(StorageError::RemoteChecksumMismatch {
+                    path: remote_rel.to_string(),
+                    expected: expected_sha256.to_string(),
+                    actual: actual_sha,
+                });
+            }
+            Err(err) => {
+                let _ = backend.delete_file(remote_rel).await;
+                return Err(err);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn verify_published_backup(
     backend: &dyn StorageBackend,
     archive_rel: &str,
+    sidecar_rel: Option<&str>,
     manifest_rel: &str,
     expected: &BackupManifest,
     archive_already_verified: bool,
+    sidecar_already_verified: bool,
     verify_remote_archive_sha256: bool,
 ) -> Result<(), StorageError> {
     if backend.supports_server_side_sha256() || !verify_remote_archive_sha256 {
@@ -379,28 +562,39 @@ async fn verify_published_backup(
         }
     }
 
-    let raw_manifest = backend
-        .read_bytes_capped(manifest_rel, MAX_REMOTE_MANIFEST_BYTES)
-        .await?;
-    validate_manifest_byte_len(raw_manifest.len(), manifest_rel)?;
-    let text =
-        String::from_utf8(raw_manifest).map_err(|e| StorageError::RemoteManifestInvalid {
-            path: manifest_rel.to_string(),
-            detail: format!("non-UTF-8 manifest content: {e}"),
+    if let Some(sc) = expected.recovery_sidecar.as_ref() {
+        let sc_rel = sidecar_rel.ok_or_else(|| {
+            StorageError::NotFound(format!(
+                "missing remote path for recovery sidecar '{}'",
+                sc.file_name
+            ))
         })?;
-    let parsed =
-        BackupManifest::from_json(&text).map_err(|e| StorageError::RemoteManifestInvalid {
-            path: manifest_rel.to_string(),
-            detail: e.to_string(),
-        })?;
-    if parsed.backup_id != expected.backup_id
-        || !parsed
-            .archive_sha256
-            .eq_ignore_ascii_case(&expected.archive_sha256)
-    {
+        if backend.supports_server_side_sha256() || !verify_remote_archive_sha256 {
+            let remote_sc_size = backend.file_size(sc_rel).await?.unwrap_or(0);
+            if remote_sc_size != sc.size_bytes {
+                return Err(StorageError::RemoteSizeMismatch {
+                    path: sc_rel.to_string(),
+                    expected: sc.size_bytes,
+                    actual: remote_sc_size,
+                });
+            }
+        } else if !sidecar_already_verified {
+            let (actual_sha, _) = backend.compute_remote_sha256(sc_rel).await?;
+            if !actual_sha.eq_ignore_ascii_case(&sc.sha256) {
+                return Err(StorageError::RemoteChecksumMismatch {
+                    path: sc_rel.to_string(),
+                    expected: sc.sha256.clone(),
+                    actual: actual_sha,
+                });
+            }
+        }
+    }
+
+    let parsed = read_remote_manifest_checked(backend, manifest_rel).await?;
+    if !manifests_match_identity(&parsed, expected) {
         return Err(StorageError::RemoteManifestInvalid {
             path: manifest_rel.to_string(),
-            detail: "remote manifest backup_id or archive_sha256 does not match uploaded manifest"
+            detail: "remote manifest backup_id, archive metadata, or recovery_sidecar does not match uploaded manifest"
                 .to_string(),
         });
     }
@@ -699,6 +893,9 @@ mod protocol_tests {
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         assert!(
             upload_backup_atomic(&local, "DB2WORM", &fake_src, &m)
@@ -791,8 +988,10 @@ mod protocol_tests {
         verify_published_backup(
             &ok_s3,
             &outcome.archive_rel_path,
+            None,
             &outcome.manifest_rel_path,
             &s3_m,
+            false,
             false,
             true,
         )
@@ -807,8 +1006,10 @@ mod protocol_tests {
             verify_published_backup(
                 &bad_size_s3,
                 &outcome.archive_rel_path,
+                None,
                 &outcome.manifest_rel_path,
                 &s3_m,
+                false,
                 false,
                 true,
             )
@@ -952,6 +1153,9 @@ mod protocol_tests {
             tool_version: "1.0.0-rc.7".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
 
         for (i, mode) in [
@@ -1287,6 +1491,9 @@ mod protocol_tests {
             pg_globals_status: None,
             tool_version: "1.0.0-rc.9".to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
@@ -1338,6 +1545,9 @@ mod protocol_tests {
             pg_globals_status: None,
             tool_version: "1.0.0-rc.9".to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         let archive_rel = "DB2WORM/erp/FULL/check.7z";
         let manifest_rel = "DB2WORM/erp/FULL/check.7z.manifest.json";
@@ -1352,17 +1562,45 @@ mod protocol_tests {
             .unwrap();
 
         assert!(matches!(
-            verify_published_backup(&backend, archive_rel, manifest_rel, &m, false, true).await,
+            verify_published_backup(
+                &backend,
+                archive_rel,
+                None,
+                manifest_rel,
+                &m,
+                false,
+                false,
+                true
+            )
+            .await,
             Err(StorageError::RemoteChecksumMismatch { .. })
         ));
-        verify_published_backup(&backend, archive_rel, manifest_rel, &m, true, true)
-            .await
-            .unwrap();
+        verify_published_backup(
+            &backend,
+            archive_rel,
+            None,
+            manifest_rel,
+            &m,
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
         // Fast size+manifest mode (`verify_remote_archive_sha256 = false`) skips archive SHA-256
         // readback while still enforcing remote size + manifest validity.
-        verify_published_backup(&backend, archive_rel, manifest_rel, &m, false, false)
-            .await
-            .unwrap();
+        verify_published_backup(
+            &backend,
+            archive_rel,
+            None,
+            manifest_rel,
+            &m,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1448,6 +1686,9 @@ mod protocol_tests {
             pg_globals_status: None,
             tool_version: "1.0.0-rc.17".to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
 
         let fast_opts = UploadOptions {
@@ -1579,5 +1820,500 @@ mod protocol_tests {
         assert!(tmp_fname.starts_with(".db2worm_dl_"));
         assert!(tmp_fname.ends_with(".tmp"));
         assert!(tmp_fname.len() <= 64);
+    }
+
+    #[tokio::test]
+    async fn v2_recovery_sidecar_upload_pair_ordering_corruption_and_idempotent_retry() {
+        use db2worm_core::{
+            ArchiveCodec, MANIFEST_SCHEMA_VERSION_V2, RecoveryProtectionStatus,
+            RecoverySidecarFormat, RecoverySidecarMetadata,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        struct RecordingDirectPutBackend {
+            inner: LocalStorageBackend,
+            writes: StdMutex<Vec<String>>,
+            corrupt_sidecar_sha: bool,
+        }
+
+        #[async_trait]
+        impl StorageBackend for RecordingDirectPutBackend {
+            fn supports_atomic_direct_put(&self) -> bool {
+                true
+            }
+            fn supports_server_side_sha256(&self) -> bool {
+                !self.corrupt_sidecar_sha
+            }
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.inner.list_dir(d).await
+            }
+            async fn write_file_from_local(&self, l: &Path, r: &str) -> Result<u64, StorageError> {
+                self.writes.lock().unwrap().push(r.to_string());
+                self.inner.write_file_from_local(l, r).await
+            }
+            async fn write_file_from_local_checked(
+                &self,
+                l: &Path,
+                r: &str,
+                _expected_sha256: Option<&str>,
+            ) -> Result<u64, StorageError> {
+                self.writes.lock().unwrap().push(r.to_string());
+                self.inner.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.writes.lock().unwrap().push(r.to_string());
+                self.inner.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(r).await
+            }
+            async fn compute_remote_sha256(&self, r: &str) -> Result<(String, u64), StorageError> {
+                if self.corrupt_sidecar_sha && r.ends_with(".lzf") {
+                    return Ok(("0".repeat(64), 16));
+                }
+                self.inner.compute_remote_sha256(r).await
+            }
+            async fn file_size(&self, r: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(r).await
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(r, d).await
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(r).await
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let archive = staging.join("orders.7z");
+        let sidecar = staging.join("orders.7z.lzf");
+        std::fs::write(&archive, b"encrypted-7z-archive-bytes").unwrap();
+        std::fs::write(&sidecar, b"LZRF01-parity-bytes-1234").unwrap();
+        let (arch_sha, arch_len) = db2worm_core::sha256_file(&archive).unwrap();
+        let (sc_sha, sc_len) = db2worm_core::sha256_file(&sidecar).unwrap();
+        let now = Utc::now();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: BackupId::new(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "orders.7z".to_string(),
+            archive_size_bytes: arch_len,
+            archive_sha256: arch_sha.clone(),
+            original_file_name: "orders.bak".to_string(),
+            original_size_bytes: 1024,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 1,
+            server_free_bytes: 1_000_000,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.17".to_string(),
+            source_id: None,
+            archive_codec: Some(ArchiveCodec::SevenZip),
+            original_sha256: Some("b".repeat(64)),
+            recovery_sidecar: Some(RecoverySidecarMetadata {
+                file_name: "orders.7z.lzf".to_string(),
+                size_bytes: sc_len,
+                sha256: sc_sha.clone(),
+                format: RecoverySidecarFormat::Lzrf01,
+                parity_k: 32,
+                tool_version: "0.5.0".to_string(),
+                tool_sha256: None,
+                status: RecoveryProtectionStatus::Verified,
+            }),
+        };
+
+        // 1. Missing local_recovery_sidecar_path fails fast BEFORE uploading archive.
+        let nas1 = LocalStorageBackend::new(dir.path().join("nas1")).unwrap();
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &nas1,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &UploadOptions::default(),
+            )
+            .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(
+            nas1.file_size("DB2WORM/erp/FULL/orders.7z")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Full SMB/local pair upload publishes archive, sidecar, and manifest atomically.
+        let opts = UploadOptions {
+            local_recovery_sidecar_path: Some(sidecar.clone()),
+            ..UploadOptions::default()
+        };
+        let outcome =
+            upload_backup_atomic_with_options(&nas1, "DB2WORM", &archive, &manifest, &opts)
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome.recovery_sidecar_rel_path.as_deref(),
+            Some("DB2WORM/erp/FULL/orders.7z.lzf")
+        );
+        assert_eq!(
+            nas1.file_size("DB2WORM/erp/FULL/orders.7z.lzf")
+                .await
+                .unwrap(),
+            Some(sc_len)
+        );
+
+        // 3. Direct-put (S3) uploads strictly in order: archive -> sidecar -> manifest!
+        let direct = RecordingDirectPutBackend {
+            inner: LocalStorageBackend::new(dir.path().join("nas_s3")).unwrap(),
+            writes: StdMutex::new(Vec::new()),
+            corrupt_sidecar_sha: false,
+        };
+        let direct_out =
+            upload_backup_atomic_with_options(&direct, "DB2WORM", &archive, &manifest, &opts)
+                .await
+                .unwrap();
+        assert_eq!(
+            direct_out.recovery_sidecar_rel_path.as_deref(),
+            Some("DB2WORM/erp/FULL/orders.7z.lzf")
+        );
+        let order = direct.writes.lock().unwrap().clone();
+        assert_eq!(
+            order,
+            vec![
+                "DB2WORM/erp/FULL/orders.7z",
+                "DB2WORM/erp/FULL/orders.7z.lzf",
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+            ]
+        );
+
+        // 4. Corrupted remote sidecar SHA-256 fails verify_published_backup cleanly.
+        let corrupt_direct = RecordingDirectPutBackend {
+            inner: LocalStorageBackend::new(dir.path().join("nas_corrupt")).unwrap(),
+            writes: StdMutex::new(Vec::new()),
+            corrupt_sidecar_sha: true,
+        };
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &corrupt_direct,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &opts
+            )
+            .await,
+            Err(StorageError::RemoteChecksumMismatch { .. })
+        ));
+
+        // 5. WORM idempotent pair retry (`allow_idempotent_retry = true`): archive already exists
+        //    without manifest -> retry verifies existing archive SHA-256 and finishes pair + manifest!
+        let retry_opts = UploadOptions {
+            allow_idempotent_retry: true,
+            ..opts.clone()
+        };
+        let nas_retry = LocalStorageBackend::new(dir.path().join("nas_retry")).unwrap();
+        nas_retry.ensure_dir("DB2WORM/erp/FULL").await.unwrap();
+        nas_retry
+            .write_file_from_local(&archive, "DB2WORM/erp/FULL/orders.7z")
+            .await
+            .unwrap();
+        // Fresh non-retry upload (`allow_idempotent_retry = false`) must fail closed on pre-existing archive.
+        assert!(matches!(
+            upload_backup_atomic_with_options(&nas_retry, "DB2WORM", &archive, &manifest, &opts)
+                .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+        let retry_out = upload_backup_atomic_with_options(
+            &nas_retry,
+            "DB2WORM",
+            &archive,
+            &manifest,
+            &retry_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            retry_out.recovery_sidecar_rel_path.as_deref(),
+            Some("DB2WORM/erp/FULL/orders.7z.lzf")
+        );
+        assert!(
+            nas_retry
+                .file_size("DB2WORM/erp/FULL/orders.7z.manifest.json")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 6. Full post-manifest idempotent retry succeeds when archive+sidecar+manifest already exist
+        //    and match, rejects non-retry duplicates, and rejects conflicting BackupId or corrupt sidecar!
+        assert!(matches!(
+            upload_backup_atomic_with_options(&nas_retry, "DB2WORM", &archive, &manifest, &opts)
+                .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+        let post_manifest_out = upload_backup_atomic_with_options(
+            &nas_retry,
+            "DB2WORM",
+            &archive,
+            &manifest,
+            &retry_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            post_manifest_out.manifest_rel_path,
+            "DB2WORM/erp/FULL/orders.7z.manifest.json"
+        );
+        assert_eq!(
+            post_manifest_out.recovery_sidecar_rel_path.as_deref(),
+            Some("DB2WORM/erp/FULL/orders.7z.lzf")
+        );
+
+        let mut conflicting = manifest.clone();
+        conflicting.backup_id = BackupId::new();
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &nas_retry,
+                "DB2WORM",
+                &archive,
+                &conflicting,
+                &retry_opts
+            )
+            .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+
+        // Corrupt existing remote sidecar on post-manifest retry -> MUST fail checksum check!
+        let bad_sc_file = dir.path().join("bad_sc.lzf");
+        std::fs::write(&bad_sc_file, vec![0xEEu8; sc_len as usize]).unwrap();
+        let nas_post_bad = LocalStorageBackend::new(dir.path().join("nas_post_bad")).unwrap();
+        upload_backup_atomic_with_options(&nas_post_bad, "DB2WORM", &archive, &manifest, &opts)
+            .await
+            .unwrap();
+        std::fs::copy(
+            &bad_sc_file,
+            dir.path()
+                .join("nas_post_bad/DB2WORM/erp/FULL/orders.7z.lzf"),
+        )
+        .unwrap();
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &nas_post_bad,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &retry_opts
+            )
+            .await,
+            Err(StorageError::RemoteChecksumMismatch { .. })
+        ));
+
+        // 7. S3-style server-side-SHA backend MUST still hash pre-existing objects on pair retry!
+        let s3_retry_dir = dir.path().join("nas_s3_stale");
+        let s3_retry = RecordingDirectPutBackend {
+            inner: LocalStorageBackend::new(&s3_retry_dir).unwrap(),
+            writes: StdMutex::new(Vec::new()),
+            corrupt_sidecar_sha: false,
+        };
+        s3_retry.ensure_dir("DB2WORM/erp/FULL").await.unwrap();
+        // Pre-populate same-size CORRUPTED archive on S3 without manifest -> MUST reject!
+        std::fs::write(
+            s3_retry_dir.join("DB2WORM/erp/FULL/orders.7z"),
+            vec![0xABu8; arch_len as usize],
+        )
+        .unwrap();
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &s3_retry,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &retry_opts
+            )
+            .await,
+            Err(StorageError::RemoteChecksumMismatch { .. })
+        ));
+        // Wrong-size pre-existing archive on pair retry -> RemoteSizeMismatch!
+        std::fs::write(s3_retry_dir.join("DB2WORM/erp/FULL/orders.7z"), b"short").unwrap();
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &s3_retry,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &retry_opts
+            )
+            .await,
+            Err(StorageError::RemoteSizeMismatch { .. })
+        ));
+
+        // 8. Non-S3 fast-verify mode (`verify_remote_archive_sha256 = false`) verifies remote
+        //    sidecar size without full SHA-256 readback, while `true` rejects corrupted sidecar.
+        assert!(
+            verify_published_backup(
+                &nas_post_bad,
+                "DB2WORM/erp/FULL/orders.7z",
+                Some("DB2WORM/erp/FULL/orders.7z.lzf"),
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &manifest,
+                true,
+                false,
+                false,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_published_backup(
+                &nas_post_bad,
+                "DB2WORM/erp/FULL/orders.7z",
+                Some("DB2WORM/erp/FULL/orders.7z.lzf"),
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &manifest,
+                true,
+                false,
+                true,
+            )
+            .await,
+            Err(StorageError::RemoteChecksumMismatch { .. })
+        ));
+
+        // 9. Edge-case error paths in read_remote_manifest_checked, verify_existing_remote_object,
+        //    verify_published_backup (missing sidecar path, size mismatch, manifest identity mismatch),
+        //    and post-manifest retry with corrupt remote manifest or no sidecar.
+        let edge_dir = dir.path().join("nas_edges");
+        let nas_edge = LocalStorageBackend::new(&edge_dir).unwrap();
+        nas_edge.ensure_dir("DB2WORM/erp/FULL").await.unwrap();
+        std::fs::write(
+            edge_dir.join("DB2WORM/erp/FULL/non_utf8.manifest.json"),
+            [0xFFu8, 0xFE, 0x00, 0x80],
+        )
+        .unwrap();
+        assert!(matches!(
+            read_remote_manifest_checked(&nas_edge, "DB2WORM/erp/FULL/non_utf8.manifest.json")
+                .await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+        std::fs::write(
+            edge_dir.join("DB2WORM/erp/FULL/bad_json.manifest.json"),
+            b"{not-json",
+        )
+        .unwrap();
+        assert!(matches!(
+            read_remote_manifest_checked(&nas_edge, "DB2WORM/erp/FULL/bad_json.manifest.json")
+                .await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+        assert!(matches!(
+            verify_existing_remote_object(&nas_edge, "DB2WORM/erp/FULL/missing.7z", 10, &arch_sha)
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+
+        assert!(matches!(
+            verify_published_backup(
+                &nas_post_bad,
+                "DB2WORM/erp/FULL/orders.7z",
+                None,
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &manifest,
+                true,
+                false,
+                false,
+            )
+            .await,
+            Err(StorageError::NotFound(_))
+        ));
+        std::fs::write(
+            dir.path()
+                .join("nas_post_bad/DB2WORM/erp/FULL/orders.7z.lzf"),
+            b"short",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_published_backup(
+                &nas_post_bad,
+                "DB2WORM/erp/FULL/orders.7z",
+                Some("DB2WORM/erp/FULL/orders.7z.lzf"),
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &manifest,
+                true,
+                false,
+                false,
+            )
+            .await,
+            Err(StorageError::RemoteSizeMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_published_backup(
+                &nas_retry,
+                "DB2WORM/erp/FULL/orders.7z",
+                Some("DB2WORM/erp/FULL/orders.7z.lzf"),
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &conflicting,
+                true,
+                true,
+                false,
+            )
+            .await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+
+        // Corrupt remote manifest on post-manifest retry -> AlreadyExists
+        std::fs::write(
+            edge_dir.join("DB2WORM/erp/FULL/orders.7z.manifest.json"),
+            b"{corrupt",
+        )
+        .unwrap();
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &nas_edge,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &retry_opts,
+            )
+            .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+
+        // Post-manifest idempotent retry without recovery_sidecar succeeds cleanly
+        let mut m_plain = manifest.clone();
+        m_plain.schema_version = db2worm_core::MANIFEST_SCHEMA_VERSION;
+        m_plain.archive_codec = None;
+        m_plain.original_sha256 = None;
+        m_plain.recovery_sidecar = None;
+        let nas_plain = LocalStorageBackend::new(dir.path().join("nas_plain_retry")).unwrap();
+        let plain_opts = UploadOptions::default();
+        upload_backup_atomic_with_options(&nas_plain, "DB2WORM", &archive, &m_plain, &plain_opts)
+            .await
+            .unwrap();
+        let plain_retry = upload_backup_atomic_with_options(
+            &nas_plain,
+            "DB2WORM",
+            &archive,
+            &m_plain,
+            &UploadOptions {
+                allow_idempotent_retry: true,
+                ..UploadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(plain_retry.recovery_sidecar_rel_path.is_none());
     }
 }

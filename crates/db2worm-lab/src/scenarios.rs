@@ -817,6 +817,9 @@ impl LabSandbox {
                     recommendation: select_recommendation(&old_results, 120),
                     results: old_results,
                     chosen: None,
+                    lzlab_version: None,
+                    lzlab_sha256_prefix: None,
+                    lzlab_simd_path: None,
                 };
                 let new_results = vec![
                     compute_profile_metrics(
@@ -891,12 +894,17 @@ impl LabSandbox {
                     chosen: Some(ChosenBenchmarkSetting {
                         format: ArchiveFormat::SevenZip,
                         level: 3,
+                        lzlab_profile: None,
+                        parity_k: None,
                         job_id: Some("job-win-prod-safe".to_string()),
                         job_name: Some(
                             "Windows Prod Safe Onboarding (COPY_ONLY FULL -> WORM)".to_string(),
                         ),
                         chosen_at_utc: now - Duration::hours(5),
                     }),
+                    lzlab_version: None,
+                    lzlab_sha256_prefix: None,
+                    lzlab_simd_path: None,
                 };
                 CompressionBenchmarkStore::save(&data_dir, &[new_rec, old_rec])
                     .map_err(|e| format!("seed lab compression benchmarks: {e}"))?;
@@ -1859,6 +1867,9 @@ fn write_mssql_artifact_opts(
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         source_id: Some(source_id.to_string()),
         pg_globals_status: None,
+        archive_codec: None,
+        original_sha256: None,
+        recovery_sidecar: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
     let json =
@@ -1946,6 +1957,9 @@ fn write_postgres_artifact(
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         source_id: Some(source_id.to_string()),
         pg_globals_status: Some(globals_status),
+        archive_codec: None,
+        original_sha256: None,
+        recovery_sidecar: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
     let json =
@@ -2010,6 +2024,10 @@ fn write_pending_upload_stub(data_dir: &Path, db_name: &str) -> Result<(), Strin
         archive_format: ArchiveFormat::SevenZip,
         subfolder_per_database: true,
         local_archive_path: None,
+        local_recovery_sidecar_path: None,
+        lzlab_profile: db2worm_core::LzLabProfile::Compact,
+        lzlab_zstd_level: db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL,
+        recovery_parity_k: None,
         manifest: None,
         server_free_bytes: 280 * GIB,
         created_at_utc: Utc::now(),

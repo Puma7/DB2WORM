@@ -38,14 +38,17 @@ pub use benchmark::{
     DEFAULT_SAMPLE_MIB, MAX_BENCHMARK_HISTORY_ENTRIES, MAX_BENCHMARK_PROFILE_TIMEOUT_SECS,
     MAX_PROJECTED_DB_GB, MAX_SAMPLE_MIB, MAX_WEB_BENCHMARK_THREADS, MAX_WEB_SAMPLE_MIB,
     MIN_PROJECTED_DB_GB, MIN_SAMPLE_MIB, RECOMMENDATION_MAX_MINUTES, TIMEOUT_WARNING_MINUTES,
-    compute_profile_metrics, copy_sample_slice, default_benchmark_profiles, format_profile_label,
+    compute_profile_metrics, copy_sample_slice, default_benchmark_profiles,
+    default_lzlab_beta_profiles, format_profile_label, format_spec_label,
     generate_realistic_db_sample, render_benchmark_text, run_compression_benchmark,
     select_recommendation, validate_benchmark_request,
 };
 pub use config::{
-    ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig, OperatingMode,
-    RemoteVerifyMode, ScheduleConfig, SmbTransportEncryption, StorageTargetConfig, Theme,
-    UpdateChannel, UpdateConfig, extract_tailscale_ip_from_storage, is_loopback_bind,
+    ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig,
+    LZLAB_SELFTEST_CACHE_FILE, LzLabDaemonConfig, OperatingMode, RemoteVerifyMode, ScheduleConfig,
+    SmbTransportEncryption, StorageTargetConfig, Theme, UpdateChannel, UpdateConfig,
+    ensure_lzlab_self_tested, extract_tailscale_ip_from_storage, is_loopback_bind,
+    resolve_lzlab_archiver, resolve_lzlab_archiver_for_restore,
 };
 pub use discovery::{
     DetectedDbServer, DetectedEngineKind, LocalDiscoveryReport, SqlBrowserInstance, SupportLevel,
@@ -77,7 +80,7 @@ pub use jobs::{
     estimate_daemon_worm_locked_space_excluding_job, estimate_job_worm_locked_space,
     format_worm_locked_space_summary, next_job_action_after, parse_and_validate_7z_switches,
     render_backup_filename, slugify_id, validate_db_password_env_name,
-    validate_multi_server_config,
+    validate_multi_server_config, validate_multi_server_config_with_lzlab,
 };
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,

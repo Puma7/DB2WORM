@@ -450,13 +450,14 @@
       <div class="field-grid-4">
         <div class="field">
           <label class="field-label" for="archive_format">{% if is_de %}Archivformat{% else %}Archive Format{% endif %}</label>
-          <select id="archive_format" name="archive_format">
+          <select id="archive_format" name="archive_format" onchange="syncCompressionFormatUi()">
             <option value="seven_zip"{% if editing.archive_format == "seven_zip" %} selected{% endif %}>7-Zip (.7z · AES-256)</option>
             <option value="zip"{% if editing.archive_format == "zip" %} selected{% endif %}>ZIP (.zip · AES-256)</option>
             <option value="none"{% if editing.archive_format == "none" %} selected{% endif %}>{% if is_de %}Keine Kompression{% else %}None (Native){% endif %}</option>
+            <option value="lz_lab"{% if editing.archive_format == "lz_lab" %} selected{% endif %}>LZLab Zstandard (.lzl + .lzr) [Beta · {% if is_de %}Unverschlüsselt{% else %}Unencrypted{% endif %}]</option>
           </select>
         </div>
-        <div class="field">
+        <div class="field" id="field-compression-level">
           <label class="field-label" for="compression_level">
             {% if is_de %}Kompressionslevel (LZMA2){% else %}Compression Level (LZMA2){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}.7z nutzt bereits LZMA2. Level 1 (Fastest) ist auf 100+ GiB DBs 3–5× schneller als Level 3 bei fast gleicher Größe. Level 0 (Store) empfiehlt sich bei aktiver SQL Server Backup-Kompression.{% else %}.7z already uses LZMA2. Level 1 (Fastest) is 3–5x faster than Level 3 on 100+ GiB DBs with nearly identical ratio. Use Level 0 (Store) together with SQL Server native compression.{% endif %}">?</span>
@@ -507,6 +508,65 @@
         {% endif %}
       </div>
 
+      <div class="field-grid-3" id="lzlab-beta-options-row" style="margin-top:12px;">
+        <div class="field">
+          <label class="field-label" for="recovery_parity_k">
+            {% if is_de %}LZLab Reparatur-Parität (Sidecar){% else %}LZLab Repair Parity (Sidecar){% endif %}
+            <span class="badge badge-warn" style="margin-left:4px;">BETA</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Erzeugt eine zusätzliche Reparatur-Paritätsdatei (.lzf bei 7-Zip/ZIP/Nativ — verschlüsselte .7z-Archive bleiben unverändert und 100 % unabhängig mit 7-Zip entpackbar; .lzr bei LZLab .lzl). Kleinere K-Werte liefern höheren Beschädigungsschutz bei etwas mehr Speicherbedarf.{% else %}Generates a detached repair parity sidecar (.lzf for 7-Zip/ZIP/Native — encrypted .7z archives remain untouched and 100% restorable with 7-Zip alone; .lzr for LZLab .lzl). Lower K values tolerate more damage at higher storage overhead.{% endif %}">?</span>
+          </label>
+          <select id="recovery_parity_k" name="recovery_parity_k" onchange="syncCompressionFormatUi()">
+            <option value=""{% if editing.recovery_parity_k.is_empty() %} selected{% endif %}>{% if is_de %}Aus (Kein Paritäts-Sidecar; bei .lzl Standard K=32){% else %}Off (No parity sidecar; .lzl defaults to K=32){% endif %}</option>
+            <option value="32"{% if editing.recovery_parity_k == "32" %} selected{% endif %}>K=32 (~6.4% {% if is_de %}Overhead · Empfohlen{% else %}overhead · Recommended{% endif %}) [Beta]</option>
+            <option value="16"{% if editing.recovery_parity_k == "16" %} selected{% endif %}>K=16 (~12.6% {% if is_de %}Overhead · Erhöhter Schutz{% else %}overhead · Higher resilience{% endif %}) [Beta]</option>
+            <option value="8"{% if editing.recovery_parity_k == "8" %} selected{% endif %}>K=8 (~25.2% {% if is_de %}Overhead · Maximaler Schutz{% else %}overhead · Max resilience{% endif %}) [Beta]</option>
+            <option value="64"{% if editing.recovery_parity_k == "64" %} selected{% endif %}>K=64 (~3.3% {% if is_de %}Overhead · Minimaler Platz{% else %}overhead · Minimal space{% endif %}) [Beta]</option>
+          </select>
+        </div>
+        <div class="field {% if editing.archive_format != "lz_lab" %}hidden{% endif %}" id="field-lzlab-profile">
+          <label class="field-label" for="lzlab_profile">
+            {% if is_de %}LZLab Profil{% else %}LZLab Profile{% endif %}
+            <span class="badge badge-warn" style="margin-left:4px;">BETA</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Compact = empfohlen für Regelbetrieb; Lean = ca. 14 % weniger Spitzen-RAM beim Packen; Ratio = prüft zwei Zstd-Stufen je Block für kleinste Größe.{% else %}Compact = recommended balanced default; Lean = ~14% lower peak RAM while packing; Ratio = compares two Zstd levels per block for smallest archive size.{% endif %}">?</span>
+          </label>
+          <select id="lzlab_profile" name="lzlab_profile">
+            <option value="compact"{% if editing.lzlab_profile == "compact" %} selected{% endif %}>Compact ({% if is_de %}Empfohlen · Ausgewogen{% else %}Recommended · Balanced{% endif %})</option>
+            <option value="lean"{% if editing.lzlab_profile == "lean" %} selected{% endif %}>Lean (~14% {% if is_de %}weniger RAM{% else %}less RAM{% endif %})</option>
+            <option value="ratio"{% if editing.lzlab_profile == "ratio" %} selected{% endif %}>Ratio ({% if is_de %}Kleinste Archivgröße{% else %}Smallest size{% endif %})</option>
+          </select>
+        </div>
+        <div class="field {% if editing.archive_format != "lz_lab" %}hidden{% endif %}" id="field-lzlab-zstd-level">
+          <label class="field-label" for="lzlab_zstd_level">
+            {% if is_de %}LZLab Zstandard-Level (1–19){% else %}LZLab Zstandard Level (1–19){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zstandard-Kompressionsstufe für .lzl-Archive (Standard: 2 — sehr schnell bei hoher Datenkompression).{% else %}Zstandard compression level for .lzl archives (default: 2 — very fast with strong compression ratio).{% endif %}">?</span>
+          </label>
+          <input id="lzlab_zstd_level" type="number" name="lzlab_zstd_level" min="1" max="19" value="{{ editing.lzlab_zstd_level }}" />
+        </div>
+      </div>
+
+      <div id="lzlab-unencrypted-warning" class="alert alert-warn {% if editing.archive_format != "lz_lab" %}hidden{% endif %}" style="margin-top:10px; display:block;" role="status">
+        <strong>{% if is_de %}BETA- &amp; Verschlüsselungshinweis (LZLab 0.5.0 .lzl):{% else %}BETA &amp; Encryption Notice (LZLab 0.5.0 .lzl):{% endif %}</strong>
+        <span class="small">
+          {% if is_de %}
+            LZLab 0.5.0 bietet aktuell <strong>keine Archiv-Verschlüsselung</strong>. Um <code>.lzl + .lzr</code> im Beta-Test zu nutzen, muss die AES-256-Checkbox unten für diesen Job <strong>explizit deaktiviert</strong> werden. Für produktive, verschlüsselte Backups mit Reparatur-Parität wähle stattdessen <strong>7-Zip (.7z · AES-256) + Parität K=32 (<code>.lzf</code>)</strong>!
+          {% else %}
+            LZLab 0.5.0 does <strong>not</strong> include archive encryption yet. To evaluate <code>.lzl + .lzr</code> in Beta testing, you must <strong>explicitly uncheck AES-256 encryption</strong> below on this job. For encrypted production backups with repair parity, choose <strong>7-Zip (.7z · AES-256) + Parity K=32 (<code>.lzf</code>)</strong> instead!
+          {% endif %}
+        </span>
+      </div>
+
+      {% if !lzlab_enabled_beta %}
+      <div id="lzlab-disabled-hint" class="alert alert-warn {% if editing.archive_format != "lz_lab" && editing.recovery_parity_k.is_empty() %}hidden{% endif %}" style="margin-top:10px; display:block;" role="status">
+        <span class="small">
+          {% if is_de %}
+            <strong>LZLab 0.5.0 Beta ist derzeit deaktiviert:</strong> Aktiviere die externe <code>lzlab</code>-Binary zuerst unter <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Einstellungen → LZLab 0.5.0 Beta</a>, bevor du diesen Job mit <code>.lzf</code>-Parität oder <code>.lzl</code> speicherst.
+          {% else %}
+            <strong>LZLab 0.5.0 Beta is currently disabled:</strong> Enable your external <code>lzlab</code> binary under <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Settings → LZLab 0.5.0 Beta</a> before saving a job with <code>.lzf</code> parity or <code>.lzl</code>.
+          {% endif %}
+        </span>
+      </div>
+      {% endif %}
+
       <div class="field-grid-3" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="filename_template">
@@ -528,8 +588,8 @@
         </div>
       </div>
       <label class="check-row" style="margin-top:8px;">
-        <input type="checkbox" name="encrypt" value="true"{% if editing.encrypt %} checked{% endif %} />
-        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen){% else %}Encrypt compressed archive with AES-256 (recommended){% endif %}</span>
+        <input id="job_encrypt" type="checkbox" name="encrypt" value="true"{% if editing.encrypt %} checked{% endif %} onchange="syncCompressionFormatUi()" />
+        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen · für 7-Zip/ZIP; bei LZLab 0.5.0 .lzl nicht verfügbar){% else %}Encrypt compressed archive with AES-256 (recommended · for 7-Zip/ZIP; unavailable on LZLab 0.5.0 .lzl){% endif %}</span>
       </label>
     </div>
 
@@ -636,7 +696,7 @@
     <div>
       <h2>{% if is_de %}Kompressions-Benchmark &amp; Historie{% else %}Compression Benchmark &amp; History{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Vergleiche 7-Zip (Stufen 0, 1, 3, 5) und ZIP (Stufen 1, 3) mit synthetischen SQL-Pages auf diesem Host, rechne Größe &amp; Laufzeit auf deine Ziel-DB hoch und vergleiche frühere Messungen inkl. 7-Zip-Version.{% else %}Compare 7-Zip (levels 0, 1, 3, 5) and ZIP (levels 1, 3) on synthetic SQL pages on this host, project size &amp; duration for your target DB, and compare historical runs including 7-Zip version.{% endif %}
+        {% if is_de %}Vergleiche 7-Zip (Stufen 0, 1, 3, 5), ZIP (Stufen 1, 3) und optional LZLab 0.5.0 Beta (<code>.lzf</code> Parität &amp; <code>.lzl</code> Zstd compact/lean/ratio) auf synthetischen SQL-Pages auf diesem Host, rechne Größe &amp; Laufzeit auf deine Ziel-DB hoch und vergleiche frühere Messungen inkl. Tool-Versionen.{% else %}Compare 7-Zip (levels 0, 1, 3, 5), ZIP (levels 1, 3), and optionally LZLab 0.5.0 Beta (<code>.lzf</code> parity &amp; <code>.lzl</code> Zstd compact/lean/ratio) on synthetic SQL pages on this host, project size &amp; duration for your target DB, and compare historical runs including tool versions.{% endif %}
       </div>
     </div>
   </div>
@@ -679,6 +739,16 @@
       <input type="checkbox" id="bench_encrypted" checked />
       <span>{% if is_de %}Mit AES-256 messen (Einweg-Testschlüssel, Tresor bleibt unberührt){% else %}Include AES-256 overhead (ephemeral key, Vault untouched){% endif %}</span>
     </label>
+    <label class="check-row" style="margin:0;">
+      <input type="checkbox" id="bench_include_lzlab_beta"{% if lzlab_enabled_beta %} checked{% else %} disabled{% endif %} />
+      <span>
+        {% if is_de %}LZLab 0.5.0 Beta-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab compact/lean/ratio L2){% else %}Include LZLab 0.5.0 Beta profiles (7z L1 + .lzf K32 &amp; LZLab compact/lean/ratio L2){% endif %}
+        <span class="badge badge-warn" style="margin-left:4px;">BETA</span>
+        {% if !lzlab_enabled_beta %}
+        <span class="small muted">({% if is_de %}unter Einstellungen aktivierbar{% else %}enable under Settings{% endif %})</span>
+        {% endif %}
+      </span>
+    </label>
     <button type="button" class="btn btn-sm" id="btn-run-bench" onclick="runCompressionBenchmark()">
       {% if is_de %}Benchmark starten{% else %}Run Benchmark{% endif %}
     </button>
@@ -710,7 +780,14 @@
             {% for rec in benchmark_history %}
             <tr>
               <td class="cell-nowrap small">{{ rec.created_utc }}<div class="muted">{{ rec.server_name }}</div></td>
-              <td class="cell-nowrap"><span class="badge badge-info">v{{ rec.seven_zip_version }}</span><div class="small mono muted">{{ rec.seven_zip_sha256_prefix }}</div></td>
+              <td class="cell-nowrap">
+                <span class="badge badge-info">7z v{{ rec.seven_zip_version }}</span>
+                <div class="small mono muted">{{ rec.seven_zip_sha256_prefix }}</div>
+                {% if !rec.lzlab_version.is_empty() %}
+                <div style="margin-top:4px;"><span class="badge badge-warn">LZLab v{{ rec.lzlab_version }} BETA</span></div>
+                <div class="small mono muted">{{ rec.lzlab_simd_path }}{% if !rec.lzlab_sha256_prefix.is_empty() %} · {{ rec.lzlab_sha256_prefix }}{% endif %}</div>
+                {% endif %}
+              </td>
               <td class="cell-wrap small">{{ rec.sample_mib }} MiB · {{ rec.sample_label }}<div class="muted">{% if is_de %}Ziel:{% else %}Target:{% endif %} {{ rec.projected_db_gb }} GiB · -mmt={{ rec.threads }} · AES: {% if rec.encrypted %}{% if is_de %}ja{% else %}yes{% endif %}{% else %}{% if is_de %}nein{% else %}no{% endif %}{% endif %}</div></td>
               <td class="cell-wrap small"><span class="badge badge-ok">{{ rec.recommended_label }}</span><div class="muted" style="margin-top:2px;">{{ rec.recommended_reason }}</div></td>
               <td class="cell-nowrap small">{% if rec.chosen_label.is_empty() %}<span class="muted">—</span>{% else %}<span class="badge badge-info">✓ {{ rec.chosen_label }}</span>{% endif %}</td>
@@ -733,14 +810,21 @@
                       <tbody>
                         {% for row in rec.results %}
                         <tr>
-                          <td class="cell-nowrap small"><strong>{{ row.label }}</strong>{% if row.is_recommended %} <span class="badge badge-ok">{% if is_de %}Empfohlen{% else %}Rec{% endif %}</span>{% endif %}{% if row.exceeds_timeout %} <span class="badge badge-warn">&gt;3.5h</span>{% endif %}{% if row.is_chosen %} <span class="badge badge-info">✓</span>{% endif %}</td>
+                          <td class="cell-nowrap small">
+                            <strong>{{ row.label }}</strong>
+                            {% if row.is_beta %} <span class="badge badge-warn">BETA</span>{% endif %}
+                            {% if row.is_recommended %} <span class="badge badge-ok">{% if is_de %}Empfohlen{% else %}Rec{% endif %}</span>{% endif %}
+                            {% if row.exceeds_timeout %} <span class="badge badge-warn">&gt;3.5h</span>{% endif %}
+                            {% if row.is_chosen %} <span class="badge badge-info">✓</span>{% endif %}
+                            {% if !row.sidecar_mib.is_empty() %}<div class="muted">Sidecar: {{ row.sidecar_mib }}</div>{% endif %}
+                          </td>
                           <td class="small mono">{{ row.ratio_pct }}</td>
                           <td class="small mono">{{ row.savings_pct }}</td>
                           <td class="small mono">{{ row.throughput }}</td>
                           <td class="small mono">{{ row.projected_archive_gb }}</td>
                           <td class="small mono">{{ row.projected_minutes }}</td>
                           <td class="cell-nowrap">
-                            <button type="button" class="btn btn-secondary btn-sm" data-bench-id="{{ rec.id }}" data-bench-fmt="{{ row.format_value }}" data-bench-lvl="{{ row.level }}" data-bench-threads="{{ rec.threads }}" onclick="applyBenchmarkRow(this)">{% if is_de %}Übernehmen{% else %}Apply{% endif %}</button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-bench-id="{{ rec.id }}" data-bench-fmt="{{ row.format_value }}" data-bench-lvl="{{ row.level }}" data-bench-lzlab-profile="{{ row.lzlab_profile }}" data-bench-parity-k="{{ row.parity_k }}" data-bench-threads="{{ rec.threads }}" onclick="applyBenchmarkRow(this)">{% if is_de %}Übernehmen{% else %}Apply{% endif %}</button>
                           </td>
                         </tr>
                         {% endfor %}
@@ -907,9 +991,29 @@
     document.getElementById('compression-benchmark-card')?.scrollIntoView({ behavior: 'smooth' });
   }
 
-  function formatBenchProfileLabel(fmt, lvl) {
+  function syncCompressionFormatUi() {
+    const fmt = document.getElementById('archive_format')?.value || 'seven_zip';
+    const isLzLab = fmt === 'lz_lab';
+    const parityK = document.getElementById('recovery_parity_k')?.value || '';
+    document.getElementById('field-lzlab-profile')?.classList.toggle('hidden', !isLzLab);
+    document.getElementById('field-lzlab-zstd-level')?.classList.toggle('hidden', !isLzLab);
+    document.getElementById('lzlab-unencrypted-warning')?.classList.toggle('hidden', !isLzLab);
+    document.getElementById('field-compression-level')?.classList.toggle('optional-dim', isLzLab || fmt === 'none');
+    const disHint = document.getElementById('lzlab-disabled-hint');
+    if (disHint) {
+      disHint.classList.toggle('hidden', !isLzLab && !parityK);
+    }
+    updateJobWormLockEstimate();
+  }
+
+  function formatBenchProfileLabel(fmt, lvl, lzlabProfile, parityK) {
+    if (fmt === 'lz_lab' || fmt === 'lzlab') {
+      const prof = lzlabProfile || 'compact';
+      const k = parityK || 32;
+      return 'LZLab ' + prof + ' L' + lvl + ' + .lzr K' + k + ' [Beta]';
+    }
     const p = fmt === 'zip' ? 'zip' : (fmt === 'none' ? 'none' : '7z');
-    return p + ' L' + lvl;
+    return p + ' L' + lvl + (parityK ? ' + .lzf K' + parityK + ' [Beta]' : '');
   }
 
   function fmtBenchDate(iso) {
@@ -949,7 +1053,11 @@
       const st = document.createElement('strong');
       st.textContent = row.label;
       tdLbl.appendChild(st);
-      if (rec.recommendation && row.format === rec.recommendation.format && row.level === rec.recommendation.level) {
+      if (row.is_beta) {
+        tdLbl.appendChild(document.createTextNode(' '));
+        tdLbl.appendChild(renderBenchBadge('badge-warn', 'BETA'));
+      }
+      if (!row.is_beta && rec.recommendation && row.format === rec.recommendation.format && row.level === rec.recommendation.level) {
         tdLbl.appendChild(document.createTextNode(' '));
         tdLbl.appendChild(renderBenchBadge('badge-ok', JOB_IS_DE ? 'Empfohlen' : 'Rec'));
       }
@@ -957,9 +1065,17 @@
         tdLbl.appendChild(document.createTextNode(' '));
         tdLbl.appendChild(renderBenchBadge('badge-warn', '>3.5h'));
       }
-      if (rec.chosen && row.format === rec.chosen.format && row.level === rec.chosen.level) {
+      if (rec.chosen && row.format === rec.chosen.format && row.level === rec.chosen.level
+          && (row.lzlab_profile || null) === (rec.chosen.lzlab_profile || null)
+          && (row.parity_k || null) === (rec.chosen.parity_k || null)) {
         tdLbl.appendChild(document.createTextNode(' '));
         tdLbl.appendChild(renderBenchBadge('badge-info', '✓'));
+      }
+      if (row.sidecar_size_bytes > 0) {
+        const scEl = document.createElement('div');
+        scEl.className = 'muted';
+        scEl.textContent = 'Sidecar: ' + (row.sidecar_size_bytes / (1024 * 1024)).toFixed(2) + ' MiB';
+        tdLbl.appendChild(scEl);
       }
       tr.appendChild(tdLbl);
       [
@@ -982,6 +1098,8 @@
       btn.dataset.benchId = rec.id;
       btn.dataset.benchFmt = row.format;
       btn.dataset.benchLvl = String(row.level);
+      btn.dataset.benchLzlabProfile = row.lzlab_profile || '';
+      btn.dataset.benchParityK = row.parity_k ? String(row.parity_k) : '';
       btn.dataset.benchThreads = String(rec.threads || '');
       btn.textContent = JOB_IS_DE ? 'Übernehmen' : 'Apply';
       btn.addEventListener('click', function () { applyBenchmarkRow(btn); });
@@ -1006,7 +1124,10 @@
         title.className = 'small';
         title.style.marginBottom = '4px';
         const strong = document.createElement('strong');
-        strong.textContent = (JOB_IS_DE ? 'Letzter Lauf: ' : 'Latest run: ') + fmtBenchDate(top.created_at_utc) + ' · 7-Zip v' + top.seven_zip_version + ' (' + top.seven_zip_sha256_prefix + ')';
+        const lzSuffix = top.lzlab_version
+          ? (' · LZLab v' + top.lzlab_version + ' [Beta] (' + (top.lzlab_simd_path || 'portable') + ')')
+          : '';
+        strong.textContent = (JOB_IS_DE ? 'Letzter Lauf: ' : 'Latest run: ') + fmtBenchDate(top.created_at_utc) + ' · 7-Zip v' + top.seven_zip_version + ' (' + top.seven_zip_sha256_prefix + ')' + lzSuffix;
         title.appendChild(strong);
         latestWrap.appendChild(title);
         latestWrap.appendChild(buildBenchResultsTable(top));
@@ -1052,11 +1173,21 @@
 
       const tdSz = document.createElement('td');
       tdSz.className = 'cell-nowrap';
-      tdSz.appendChild(renderBenchBadge('badge-info', 'v' + rec.seven_zip_version));
+      tdSz.appendChild(renderBenchBadge('badge-info', '7z v' + rec.seven_zip_version));
       const hashEl = document.createElement('div');
       hashEl.className = 'small mono muted';
       hashEl.textContent = rec.seven_zip_sha256_prefix;
       tdSz.appendChild(hashEl);
+      if (rec.lzlab_version) {
+        const lzWrap = document.createElement('div');
+        lzWrap.style.marginTop = '4px';
+        lzWrap.appendChild(renderBenchBadge('badge-warn', 'LZLab v' + rec.lzlab_version + ' BETA'));
+        tdSz.appendChild(lzWrap);
+        const lzMeta = document.createElement('div');
+        lzMeta.className = 'small mono muted';
+        lzMeta.textContent = (rec.lzlab_simd_path || 'portable') + (rec.lzlab_sha256_prefix ? ' · ' + rec.lzlab_sha256_prefix : '');
+        tdSz.appendChild(lzMeta);
+      }
       tr.appendChild(tdSz);
 
       const tdSrc = document.createElement('td');
@@ -1084,7 +1215,7 @@
       const tdCh = document.createElement('td');
       tdCh.className = 'cell-nowrap small';
       if (rec.chosen) {
-        const lbl = formatBenchProfileLabel(rec.chosen.format, rec.chosen.level) + (rec.chosen.job_name ? ' (' + rec.chosen.job_name + ')' : '');
+        const lbl = formatBenchProfileLabel(rec.chosen.format, rec.chosen.level, rec.chosen.lzlab_profile, rec.chosen.parity_k) + (rec.chosen.job_name ? ' (' + rec.chosen.job_name + ')' : '');
         tdCh.appendChild(renderBenchBadge('badge-info', '✓ ' + lbl));
       } else {
         const dash = document.createElement('span');
@@ -1127,18 +1258,32 @@
     const benchId = btn.dataset.benchId;
     const fmt = btn.dataset.benchFmt;
     const lvl = Number(btn.dataset.benchLvl);
+    const lzProf = btn.dataset.benchLzlabProfile || '';
+    const parityKRaw = btn.dataset.benchParityK || '';
+    const parityK = parityKRaw ? Number(parityKRaw) : null;
     const jobId = document.getElementById('bench_job_id')?.value || '';
     const fmtSel = document.getElementById('archive_format');
     const lvlSel = document.getElementById('compression_level');
     const thrSel = document.getElementById('compression_threads');
+    const profSel = document.getElementById('lzlab_profile');
+    const zlvlEl = document.getElementById('lzlab_zstd_level');
+    const paritySel = document.getElementById('recovery_parity_k');
     if (fmtSel) fmtSel.value = fmt;
-    if (lvlSel) lvlSel.value = String(lvl);
+    if (fmt === 'lz_lab' || fmt === 'lzlab') {
+      if (profSel && lzProf) profSel.value = lzProf;
+      if (zlvlEl) zlvlEl.value = String(lvl);
+      if (paritySel) paritySel.value = parityK ? String(parityK) : '32';
+    } else {
+      if (lvlSel) lvlSel.value = String(lvl);
+      if (paritySel) paritySel.value = parityK ? String(parityK) : '';
+    }
     if (thrSel && btn.dataset.benchThreads) {
       const want = String(btn.dataset.benchThreads);
       if (Array.from(thrSel.options).some(function (o) { return o.value === want; })) {
         thrSel.value = want;
       }
     }
+    syncCompressionFormatUi();
     try {
       const resp = await fetch('/api/benchmark/compression/choose', {
         method: 'POST',
@@ -1148,6 +1293,8 @@
           benchmark_id: benchId,
           format: fmt,
           level: lvl,
+          lzlab_profile: lzProf || null,
+          parity_k: parityK,
           job_id: jobId || null
         })
       });
@@ -1157,8 +1304,14 @@
         status.textContent = data.error || 'Failed to save selection';
         return;
       }
+      const encHint = (fmt === 'lz_lab' || fmt === 'lzlab') && document.getElementById('job_encrypt')?.checked
+        ? (JOB_IS_DE ? ' Hinweis: Für LZLab 0.5.0 .lzl muss AES-256 im Editor explizit abgewählt werden.' : ' Note: For LZLab 0.5.0 .lzl you must explicitly uncheck AES-256 in the editor.')
+        : '';
       status.className = 'inline-result show ok';
-      status.textContent = (JOB_IS_DE ? 'Auswahl gespeichert: ' : 'Saved selection: ') + formatBenchProfileLabel(fmt, lvl) + (fmtSel ? (JOB_IS_DE ? ' (im Editor übernommen — jetzt Job speichern).' : ' (applied in editor — remember to save the job).') : '');
+      status.textContent = (JOB_IS_DE ? 'Auswahl gespeichert: ' : 'Saved selection: ')
+        + formatBenchProfileLabel(fmt, lvl, lzProf || null, parityK)
+        + (fmtSel ? (JOB_IS_DE ? ' (im Editor übernommen — jetzt Job speichern).' : ' (applied in editor — remember to save the job).') : '')
+        + encHint;
       await refreshBenchmarkHistory();
     } catch (e) {
       status.className = 'inline-result show err';
@@ -1183,6 +1336,7 @@
           threads: Number(document.getElementById('bench_threads').value),
           priority: document.getElementById('bench_priority').value,
           encrypted: Boolean(document.getElementById('bench_encrypted').checked),
+          include_lzlab_beta: Boolean(document.getElementById('bench_include_lzlab_beta')?.checked),
           job_id: document.getElementById('bench_job_id')?.value || null
         })
       });
@@ -1298,7 +1452,9 @@
           run_weekdays: runWeekdays,
           days_of_month: daysOfMonth,
           archive_format: document.getElementById('archive_format')?.value || 'seven_zip',
-          compression_level: numOr(document.getElementById('compression_level'), 1)
+          compression_level: numOr(document.getElementById('compression_level'), 1),
+          lzlab_zstd_level: numOr(document.getElementById('lzlab_zstd_level'), 2),
+          recovery_parity_k: numOr(document.getElementById('recovery_parity_k'), 0)
         })
       });
       if (!resp.ok || seq !== JOB_WORM_EST_SEQ) return;
@@ -1332,6 +1488,7 @@
   })();
 
   toggleJobDbSelection();
+  syncCompressionFormatUi();
 
   // --- LIVE JOB MONITOR & SAFE CANCELLATION ---
   const JOB_LANG = "{{ lang }}";
@@ -1371,8 +1528,10 @@
       preflight: 'Vorprüfung & Verbindung',
       discovering: 'Datenbanken ermitteln',
       sql_backup: 'SQL-Backup läuft',
-      compressing: '7-Zip Kompression',
-      verifying: 'Archivprüfung (7z t / SHA-256)',
+      compressing: 'Kompression (7-Zip / LZLab)',
+      protecting: 'LZLab Paritätsschutz (.lzf / .lzr)',
+      repairing: 'LZLab Paritäts-Reparatur',
+      verifying: 'Archivprüfung (7z t / LZLab audit / SHA-256)',
       uploading: 'WORM-Upload',
       cleanup: 'Staging aufräumen',
       reconstructing: 'WORM-Kette prüfen',
@@ -1392,8 +1551,10 @@
       preflight: 'Preflight & Storage Connect',
       discovering: 'Discovering Databases',
       sql_backup: 'Database Backup',
-      compressing: '7-Zip Compressing',
-      verifying: 'Verifying (7z t / SHA-256)',
+      compressing: 'Compressing (7-Zip / LZLab)',
+      protecting: 'LZLab Parity Protection (.lzf / .lzr)',
+      repairing: 'LZLab Parity Repair',
+      verifying: 'Verifying (7z t / LZLab audit / SHA-256)',
       uploading: 'WORM Upload',
       cleanup: 'Cleaning Staging',
       reconstructing: 'Scanning WORM Chain',

@@ -21,14 +21,197 @@ pub use hash::{HASH_BUFFER_SIZE_BYTES, sha256_file, sha256_file_with_cancel, ver
 pub use i18n::{Locale, MessageKey, translate};
 pub use manifest::{
     BackupManifest, INTERNAL_STORAGE_DIRS, MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION,
-    MsSqlLogicalFile, MsSqlLsnMetadata, PART_FILE_SUFFIX, PgGlobalsStatus, is_internal_storage_dir,
-    sanitize_identifier, validate_single_filename,
+    MANIFEST_SCHEMA_VERSION_V2, MsSqlLogicalFile, MsSqlLsnMetadata, PART_FILE_SUFFIX,
+    PgGlobalsStatus, RecoverySidecarMetadata, is_internal_storage_dir, sanitize_identifier,
+    validate_single_filename,
 };
 pub use observability::{ActionableError, AuditEvent, AuditOutcome, OperationId};
 pub use types::{
-    BackupId, BackupKind, DatabaseEngine, NetworkProfile, RemoteVerifyMode, SecretString,
+    ArchiveCodec, BackupId, BackupKind, DatabaseEngine, LzLabProfile, NetworkProfile,
+    RecoveryProtectionStatus, RecoverySidecarFormat, RemoteVerifyMode, SecretString,
     SmbTransportEncryption, WormProtectionLevel,
 };
+
+/// Allowed LZLab 0.5.0 Reed-Solomon / GF(256) parity group sizes (`K`).
+pub const LZLAB_ALLOWED_PARITY_K: [u8; 4] = [8, 16, 32, 64];
+/// Recommended LZLab parity group size (`K = 32`, ~6.35% overhead before indices).
+pub const LZLAB_DEFAULT_PARITY_K: u8 = 32;
+/// Minimum supported LZLab Zstandard compression level.
+pub const LZLAB_MIN_ZSTD_LEVEL: u8 = 1;
+/// Maximum supported LZLab Zstandard compression level.
+pub const LZLAB_MAX_ZSTD_LEVEL: u8 = 19;
+/// Recommended LZLab Zstandard compression level for database backups.
+pub const LZLAB_DEFAULT_ZSTD_LEVEL: u8 = 2;
+/// Independent LZLab data block size (4 MiB).
+pub const LZLAB_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
+/// Parity row size in LZLab groups (512 KiB = 8 × 64 KiB sectors).
+pub const LZLAB_ROW_BYTES: u64 = 512 * 1024;
+/// Maximum permitted LZLab index size (64 MiB).
+pub const LZLAB_MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Returns `true` iff `raw` is a syntactically valid 64-character ASCII hexadecimal SHA-256 digest.
+#[must_use]
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` iff `k` is one of the valid LZLab parity group sizes (`8`, `16`, `32`, `64`).
+#[must_use]
+pub const fn is_valid_lzlab_parity_k(k: u8) -> bool {
+    matches!(k, 8 | 16 | 32 | 64)
+}
+
+/// Approximate parity storage overhead in basis points (`10_000 = 100%`) including sector tables,
+/// used for pre-upload WORM locked-space projections.
+#[must_use]
+pub const fn lzlab_parity_overhead_bps(parity_k: u8) -> u64 {
+    match parity_k {
+        8 => 2520,
+        16 => 1260,
+        32 => 640,
+        64 => 325,
+        _ => 0,
+    }
+}
+
+/// Single Source of Truth validation for LZLab Beta job settings across config, Web UI, pipeline,
+/// and benchmark flows.
+pub fn validate_lzlab_job_settings(
+    is_lzlab_archive: bool,
+    encrypt: bool,
+    zstd_level: u8,
+    parity_k: Option<u8>,
+    lzlab_beta_enabled: bool,
+) -> Result<(), String> {
+    if (is_lzlab_archive || parity_k.is_some()) && !lzlab_beta_enabled {
+        return Err(
+            "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta and verify the lzlab 0.5.0 CLI first"
+                .to_string(),
+        );
+    }
+    if is_lzlab_archive {
+        if encrypt {
+            return Err(
+                "LZLab (.lzl) 0.5.0 Beta does not support built-in archive encryption; disable archive encryption explicitly for this Beta job, or keep 7-Zip AES-256 with optional LZLab .lzf parity protection"
+                    .to_string(),
+            );
+        }
+        if !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&zstd_level) {
+            return Err(format!(
+                "LZLab Zstandard level must be {LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL} (got {zstd_level})"
+            ));
+        }
+    }
+    if let Some(k) = parity_k
+        && !is_valid_lzlab_parity_k(k)
+    {
+        return Err(format!(
+            "LZLab parity group size K must be 8, 16, 32, or 64 (got {k})"
+        ));
+    }
+    Ok(())
+}
+
+/// Computes the exact `.lzf` (`LZRF01`) sidecar size in bytes for an external archive of
+/// `archive_bytes` protected with parity group size `parity_k`, using checked integer arithmetic.
+pub fn estimate_lzlab_lzf_bytes(archive_bytes: u64, parity_k: u8) -> Result<u64, String> {
+    if archive_bytes == 0 {
+        return Err("LZLab .lzf protection requires a non-empty archive".to_string());
+    }
+    if !is_valid_lzlab_parity_k(parity_k) {
+        return Err(format!("invalid LZLab parity K={parity_k}"));
+    }
+    let k = u64::from(parity_k);
+    let group_bytes = k
+        .checked_mul(LZLAB_ROW_BYTES)
+        .ok_or_else(|| "group size overflow".to_string())?;
+    let groups = archive_bytes.div_ceil(group_bytes);
+    let index_bytes = 80u64
+        .checked_add(
+            32u64
+                .checked_mul(groups)
+                .ok_or_else(|| "index size overflow".to_string())?,
+        )
+        .ok_or_else(|| "index size overflow".to_string())?;
+    if index_bytes > LZLAB_MAX_INDEX_BYTES {
+        return Err(format!(
+            "LZLab .lzf index ({index_bytes} B) exceeds 64 MiB limit"
+        ));
+    }
+    let per_group = 1_048_576u64
+        .checked_add(
+            512u64
+                .checked_mul(k + 2)
+                .ok_or_else(|| "table size overflow".to_string())?,
+        )
+        .ok_or_else(|| "group parity overflow".to_string())?;
+    let two_indices = index_bytes
+        .checked_mul(2)
+        .ok_or_else(|| "sidecar size overflow".to_string())?;
+    let group_payload = groups
+        .checked_mul(per_group)
+        .ok_or_else(|| "sidecar payload overflow".to_string())?;
+    two_indices
+        .checked_add(group_payload)
+        .ok_or_else(|| "sidecar total overflow".to_string())
+}
+
+/// Computes conservative upper bounds `(archive_lzl_max_bytes, recovery_lzr_max_bytes)` for
+/// packing a source file of `source_bytes` into `.lzl` (`LZLAB01`) + `.lzr` (`LZLR01`) with `parity_k`,
+/// enforcing the 64 MiB index ceiling with checked integer arithmetic.
+pub fn estimate_lzlab_lzl_and_lzr_upper_bounds(
+    source_bytes: u64,
+    parity_k: u8,
+) -> Result<(u64, u64), String> {
+    if !is_valid_lzlab_parity_k(parity_k) {
+        return Err(format!("invalid LZLab parity K={parity_k}"));
+    }
+    let k = u64::from(parity_k);
+    let blocks = source_bytes.div_ceil(LZLAB_BLOCK_BYTES);
+    let block_headers = 17u64
+        .checked_mul(blocks)
+        .ok_or_else(|| "LZLab archive header overflow".to_string())?;
+    let archive_upper = 20u64
+        .checked_add(source_bytes)
+        .and_then(|v| v.checked_add(block_headers))
+        .ok_or_else(|| "LZLab archive size overflow".to_string())?;
+    let group_bytes = k
+        .checked_mul(LZLAB_ROW_BYTES)
+        .ok_or_else(|| "group size overflow".to_string())?;
+    let groups = archive_upper.div_ceil(group_bytes);
+    let block_index = 36u64
+        .checked_mul(blocks)
+        .ok_or_else(|| "LZLab block index overflow".to_string())?;
+    let group_index = 32u64
+        .checked_mul(groups)
+        .ok_or_else(|| "LZLab group index overflow".to_string())?;
+    let index_bytes = 80u64
+        .checked_add(block_index)
+        .and_then(|v| v.checked_add(group_index))
+        .ok_or_else(|| "LZLab index size overflow".to_string())?;
+    if index_bytes > LZLAB_MAX_INDEX_BYTES {
+        return Err(format!(
+            "LZLab .lzr index ({index_bytes} B) exceeds 64 MiB limit"
+        ));
+    }
+    let per_group = 1_048_576u64
+        .checked_add(
+            512u64
+                .checked_mul(k + 2)
+                .ok_or_else(|| "table size overflow".to_string())?,
+        )
+        .ok_or_else(|| "group parity overflow".to_string())?;
+    let two_indices = index_bytes
+        .checked_mul(2)
+        .ok_or_else(|| "recovery size overflow".to_string())?;
+    let group_payload = groups
+        .checked_mul(per_group)
+        .ok_or_else(|| "recovery payload overflow".to_string())?;
+    let recovery_upper = two_indices
+        .checked_add(group_payload)
+        .ok_or_else(|| "recovery total overflow".to_string())?;
+    Ok((archive_upper, recovery_upper))
+}
 
 /// Single Source of Truth validation for `storage.smb_transport_encryption` across config save,
 /// Web UI storage tests, wizards, and runtime SMB3 connections.
@@ -290,6 +473,9 @@ mod tests {
             tool_version: "0.1.0-poc".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         }
     }
 
@@ -866,6 +1052,9 @@ mod tests {
             pg_globals_status: None,
             tool_version: "1.0.0-rc.9".to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         assert!(base.validate().is_ok());
 
@@ -1095,5 +1284,299 @@ mod tests {
             SmbTransportEncryption::AutoInTailscale,
             false,
         ));
+    }
+
+    #[test]
+    fn lzlab_types_validation_and_space_formulas_are_exact() {
+        // ArchiveCodec
+        assert_eq!(ArchiveCodec::SevenZip.as_str(), "seven_zip");
+        assert_eq!(ArchiveCodec::Zip.as_str(), "zip");
+        assert_eq!(ArchiveCodec::None.as_str(), "none");
+        assert_eq!(ArchiveCodec::LzLabV1.as_str(), "lzlab_v1");
+        assert_eq!(ArchiveCodec::SevenZip.file_extension(), Some("7z"));
+        assert_eq!(ArchiveCodec::Zip.file_extension(), Some("zip"));
+        assert_eq!(ArchiveCodec::None.file_extension(), None);
+        assert_eq!(ArchiveCodec::LzLabV1.file_extension(), Some("lzl"));
+        assert_eq!(ArchiveCodec::default(), ArchiveCodec::SevenZip);
+
+        // LzLabProfile
+        assert_eq!(LzLabProfile::default(), LzLabProfile::Compact);
+        assert_eq!(LzLabProfile::Compact.as_str(), "compact");
+        assert_eq!(LzLabProfile::Lean.as_str(), "lean");
+        assert_eq!(LzLabProfile::Ratio.as_str(), "ratio");
+        assert_eq!(LzLabProfile::parse_or_default(" LEAN "), LzLabProfile::Lean);
+        assert_eq!(LzLabProfile::parse_or_default("Ratio"), LzLabProfile::Ratio);
+        assert_eq!(
+            LzLabProfile::parse_or_default("compact"),
+            LzLabProfile::Compact
+        );
+        assert_eq!(
+            LzLabProfile::parse_or_default("unknown"),
+            LzLabProfile::Compact
+        );
+
+        // RecoverySidecarFormat & RecoveryProtectionStatus
+        assert_eq!(RecoverySidecarFormat::Lzrf01.as_str(), "LZRF01");
+        assert_eq!(RecoverySidecarFormat::Lzlr01.as_str(), "LZLR01");
+        assert_eq!(RecoverySidecarFormat::Lzrf01.file_extension(), "lzf");
+        assert_eq!(RecoverySidecarFormat::Lzlr01.file_extension(), "lzr");
+        assert_eq!(
+            serde_json::to_string(&RecoverySidecarFormat::Lzrf01).unwrap(),
+            "\"LZRF01\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RecoverySidecarFormat::Lzlr01).unwrap(),
+            "\"LZLR01\""
+        );
+        assert_eq!(
+            RecoveryProtectionStatus::default(),
+            RecoveryProtectionStatus::Verified
+        );
+        assert_eq!(RecoveryProtectionStatus::Verified.as_str(), "verified");
+        assert_eq!(RecoveryProtectionStatus::Degraded.as_str(), "degraded");
+        assert_eq!(RecoveryProtectionStatus::Pending.as_str(), "pending");
+        assert_eq!(RecoveryProtectionStatus::Missing.as_str(), "missing");
+
+        // SHA-256 hex validator
+        assert!(is_valid_sha256_hex(&"a".repeat(64)));
+        assert!(is_valid_sha256_hex(&"0123456789ABCDEF".repeat(4)));
+        assert!(!is_valid_sha256_hex(&"a".repeat(63)));
+        assert!(!is_valid_sha256_hex(&"a".repeat(65)));
+        assert!(!is_valid_sha256_hex(&format!("{}g", "a".repeat(63))));
+
+        // Parity K helpers
+        for k in LZLAB_ALLOWED_PARITY_K {
+            assert!(is_valid_lzlab_parity_k(k));
+            assert!(lzlab_parity_overhead_bps(k) > 0);
+        }
+        assert_eq!(lzlab_parity_overhead_bps(8), 2520);
+        assert_eq!(lzlab_parity_overhead_bps(16), 1260);
+        assert_eq!(lzlab_parity_overhead_bps(32), 640);
+        assert_eq!(lzlab_parity_overhead_bps(64), 325);
+        for bad_k in [0u8, 1, 4, 7, 15, 24, 31, 33, 63, 65, 128] {
+            assert!(!is_valid_lzlab_parity_k(bad_k));
+            assert_eq!(lzlab_parity_overhead_bps(bad_k), 0);
+        }
+
+        // Single Source of Truth job settings validation
+        assert!(validate_lzlab_job_settings(false, true, 3, None, false).is_ok());
+        assert!(validate_lzlab_job_settings(true, false, 2, Some(32), false).is_err());
+        assert!(validate_lzlab_job_settings(false, true, 3, Some(32), false).is_err());
+        assert!(validate_lzlab_job_settings(true, true, 2, Some(32), true).is_err());
+        assert!(validate_lzlab_job_settings(true, false, 0, Some(32), true).is_err());
+        assert!(validate_lzlab_job_settings(true, false, 20, Some(32), true).is_err());
+        assert!(validate_lzlab_job_settings(true, false, 1, Some(32), true).is_ok());
+        assert!(validate_lzlab_job_settings(true, false, 19, Some(32), true).is_ok());
+        assert!(validate_lzlab_job_settings(false, true, 3, Some(32), true).is_ok());
+        assert!(validate_lzlab_job_settings(false, true, 3, Some(12), true).is_err());
+        assert!(validate_lzlab_job_settings(true, false, 2, Some(12), true).is_err());
+
+        // Exact .lzf size formula (K=32, 1 group = 16 MiB):
+        // G = 1, N = 80 + 32 = 112, size = 2*112 + 1*(1048576 + 512*34) = 224 + 1065984 = 1066208
+        assert!(estimate_lzlab_lzf_bytes(0, 32).is_err());
+        assert!(estimate_lzlab_lzf_bytes(1024, 12).is_err());
+        assert_eq!(estimate_lzlab_lzf_bytes(1, 32).unwrap(), 1_066_208);
+        assert_eq!(
+            estimate_lzlab_lzf_bytes(32 * LZLAB_ROW_BYTES, 32).unwrap(),
+            1_066_208
+        );
+        // Crossing 16 MiB -> 2 groups: N = 80 + 64 = 144, size = 288 + 2*1065984 = 2132256
+        assert_eq!(
+            estimate_lzlab_lzf_bytes(32 * LZLAB_ROW_BYTES + 1, 32).unwrap(),
+            2_132_256
+        );
+        // 140 GiB archive with K=32 fits comfortably within 64 MiB index limit (~8.9 GiB sidecar)
+        let lzf_140g = estimate_lzlab_lzf_bytes(140 * GIB, 32).unwrap();
+        assert!(lzf_140g > 8 * GIB && lzf_140g < 10 * GIB);
+        // Exceeding 64 MiB index ceiling must error cleanly
+        let huge_groups = (LZLAB_MAX_INDEX_BYTES / 32) + 10;
+        let huge_archive = huge_groups * 8 * LZLAB_ROW_BYTES;
+        assert!(estimate_lzlab_lzf_bytes(huge_archive, 8).is_err());
+        assert!(estimate_lzlab_lzf_bytes(u64::MAX, 8).is_err());
+
+        // Conservative .lzl + .lzr upper bounds
+        assert!(estimate_lzlab_lzl_and_lzr_upper_bounds(1024, 12).is_err());
+        let (a0, r0) = estimate_lzlab_lzl_and_lzr_upper_bounds(0, 32).unwrap();
+        assert_eq!(a0, 20);
+        // G = 1, B = 0 -> N = 80 + 32 = 112 -> R = 224 + 1065984 = 1066208
+        assert_eq!(r0, 1_066_208);
+        // 4 MiB exact -> B = 1, A_max = 20 + 4 MiB + 17 = 4_194_341, G = 1, N = 80 + 36 + 32 = 148
+        let (a4m, r4m) = estimate_lzlab_lzl_and_lzr_upper_bounds(LZLAB_BLOCK_BYTES, 32).unwrap();
+        assert_eq!(a4m, 20 + LZLAB_BLOCK_BYTES + 17);
+        assert_eq!(r4m, 2 * 148 + (1_048_576 + 512 * 34));
+        // 4 MiB + 1 -> B = 2
+        let (a4m1, _) = estimate_lzlab_lzl_and_lzr_upper_bounds(LZLAB_BLOCK_BYTES + 1, 32).unwrap();
+        assert_eq!(a4m1, 20 + LZLAB_BLOCK_BYTES + 1 + 34);
+        // 140 GiB source with K=32 fits within 64 MiB index ceiling
+        let (a140g, r140g) = estimate_lzlab_lzl_and_lzr_upper_bounds(140 * GIB, 32).unwrap();
+        assert!(a140g > 140 * GIB);
+        assert!(r140g > 8 * GIB && r140g < 10 * GIB);
+        // Huge source exceeding 64 MiB index ceiling or overflowing u64 must error cleanly
+        let huge_src = ((LZLAB_MAX_INDEX_BYTES / 36) + 10) * LZLAB_BLOCK_BYTES;
+        assert!(estimate_lzlab_lzl_and_lzr_upper_bounds(huge_src, 32).is_err());
+        assert!(estimate_lzlab_lzl_and_lzr_upper_bounds(u64::MAX, 32).is_err());
+    }
+
+    #[test]
+    fn manifest_v1_v2_codec_and_recovery_sidecar_validation() {
+        // V1 stays bit-identical without V2 keys
+        let v1 = valid_manifest();
+        assert!(v1.validate().is_ok());
+        assert_eq!(v1.effective_codec(), ArchiveCodec::SevenZip);
+        let v1_json = serde_json::to_string(&v1).unwrap();
+        assert!(!v1_json.contains("archive_codec"));
+        assert!(!v1_json.contains("original_sha256"));
+        assert!(!v1_json.contains("recovery_sidecar"));
+
+        // V1 effective_codec recognizes .zip and raw, but NEVER guesses LzLabV1 from extension
+        let mut v1_zip = v1.clone();
+        v1_zip.archive_file_name = "db.zip".to_string();
+        assert_eq!(v1_zip.effective_codec(), ArchiveCodec::Zip);
+        let mut v1_raw = v1.clone();
+        v1_raw.archive_file_name = "db.bak".to_string();
+        assert_eq!(v1_raw.effective_codec(), ArchiveCodec::None);
+        let mut v1_lzl = v1.clone();
+        v1_lzl.archive_file_name = "db.lzl".to_string();
+        assert_eq!(v1_lzl.effective_codec(), ArchiveCodec::None);
+
+        // V1 rejects any V2 field
+        let mut bad_v1_codec = v1.clone();
+        bad_v1_codec.archive_codec = Some(ArchiveCodec::SevenZip);
+        assert!(bad_v1_codec.validate().is_err());
+        let mut bad_v1_orig = v1.clone();
+        bad_v1_orig.original_sha256 = Some("b".repeat(64));
+        assert!(bad_v1_orig.validate().is_err());
+        let mut bad_v1_sc = v1.clone();
+        bad_v1_sc.recovery_sidecar = Some(RecoverySidecarMetadata {
+            file_name: format!("{}.lzf", v1.archive_file_name),
+            size_bytes: 1024,
+            sha256: "c".repeat(64),
+            format: RecoverySidecarFormat::Lzrf01,
+            parity_k: 32,
+            tool_version: "0.5.0".to_string(),
+            tool_sha256: None,
+            status: RecoveryProtectionStatus::Verified,
+        });
+        assert!(bad_v1_sc.validate().is_err());
+
+        // Unsupported schema version
+        let mut bad_ver = v1.clone();
+        bad_ver.schema_version = 3;
+        assert!(bad_ver.validate().is_err());
+
+        // Valid V2 encrypted 7z + .lzf (LZRF01)
+        let mut v2_7z = v1.clone();
+        v2_7z.schema_version = MANIFEST_SCHEMA_VERSION_V2;
+        v2_7z.archive_codec = Some(ArchiveCodec::SevenZip);
+        v2_7z.original_sha256 = Some("b".repeat(64));
+        v2_7z.recovery_sidecar = Some(RecoverySidecarMetadata {
+            file_name: format!("{}.lzf", v2_7z.archive_file_name),
+            size_bytes: 1_066_208,
+            sha256: "c".repeat(64),
+            format: RecoverySidecarFormat::Lzrf01,
+            parity_k: 32,
+            tool_version: "0.5.0".to_string(),
+            tool_sha256: Some("d".repeat(64)),
+            status: RecoveryProtectionStatus::Verified,
+        });
+        assert!(v2_7z.validate().is_ok());
+        let roundtrip: BackupManifest =
+            serde_json::from_str(&serde_json::to_string(&v2_7z).unwrap()).unwrap();
+        assert_eq!(roundtrip, v2_7z);
+
+        // Valid V2 unencrypted .lzl + .lzr (LZLR01)
+        let mut v2_lzl = v1.clone();
+        v2_lzl.schema_version = MANIFEST_SCHEMA_VERSION_V2;
+        v2_lzl.archive_file_name = "eazybusiness_full_20261220T010000Z_01.lzl".to_string();
+        v2_lzl.encrypted = false;
+        v2_lzl.header_encrypted = false;
+        v2_lzl.compression_level = 2;
+        v2_lzl.archive_codec = Some(ArchiveCodec::LzLabV1);
+        v2_lzl.original_sha256 = Some("e".repeat(64));
+        v2_lzl.recovery_sidecar = Some(RecoverySidecarMetadata {
+            file_name: "eazybusiness_full_20261220T010000Z_01.lzr".to_string(),
+            size_bytes: 1_066_208,
+            sha256: "f".repeat(64),
+            format: RecoverySidecarFormat::Lzlr01,
+            parity_k: 32,
+            tool_version: "0.5.0".to_string(),
+            tool_sha256: None,
+            status: RecoveryProtectionStatus::Verified,
+        });
+        assert_eq!(v2_lzl.effective_codec(), ArchiveCodec::LzLabV1);
+        assert!(v2_lzl.validate().is_ok());
+
+        // V2 .lzl failure cases
+        let mut bad_lzl = v2_lzl.clone();
+        bad_lzl.encrypted = true;
+        assert!(bad_lzl.validate().is_err());
+
+        let mut bad_lzl = v2_lzl.clone();
+        bad_lzl.header_encrypted = true;
+        assert!(bad_lzl.validate().is_err());
+
+        let mut bad_lzl = v2_lzl.clone();
+        bad_lzl.original_sha256 = None;
+        assert!(bad_lzl.validate().is_err());
+
+        let mut bad_lzl = v2_lzl.clone();
+        bad_lzl.original_sha256 = Some("not-hex".to_string());
+        assert!(bad_lzl.validate().is_err());
+
+        let mut bad_lzl = v2_lzl.clone();
+        bad_lzl.archive_file_name = "wrong.7z".to_string();
+        assert!(bad_lzl.validate().is_err());
+
+        // Sidecar validation failure cases
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().file_name = "../escape.lzf".to_string();
+        assert!(bad_sc.validate().is_err());
+
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().file_name = bad_sc.archive_file_name.clone();
+        assert!(bad_sc.validate().is_err());
+
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().size_bytes = 0;
+        assert!(bad_sc.validate().is_err());
+
+        let mut ok_max_sc = v2_7z.clone();
+        ok_max_sc.recovery_sidecar.as_mut().unwrap().size_bytes = i64::MAX as u64;
+        assert!(ok_max_sc.validate().is_ok());
+
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().size_bytes = i64::MAX as u64 + 1;
+        assert!(bad_sc.validate().is_err());
+
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().sha256 = "bad".to_string();
+        assert!(bad_sc.validate().is_err());
+
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().parity_k = 12;
+        assert!(bad_sc.validate().is_err());
+
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().tool_version = "  ".to_string();
+        assert!(bad_sc.validate().is_err());
+
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().tool_sha256 = Some("bad".to_string());
+        assert!(bad_sc.validate().is_err());
+
+        let mut bad_sc = v2_7z.clone();
+        bad_sc.recovery_sidecar.as_mut().unwrap().file_name = "mismatch.lzr".to_string();
+        assert!(bad_sc.validate().is_err());
+
+        // Pairing mismatch: LZLR01 on 7z, LZRF01 on .lzl
+        let mut bad_pair_1 = v2_7z.clone();
+        bad_pair_1.recovery_sidecar.as_mut().unwrap().format = RecoverySidecarFormat::Lzlr01;
+        bad_pair_1.recovery_sidecar.as_mut().unwrap().file_name = "pair.lzr".to_string();
+        assert!(bad_pair_1.validate().is_err());
+
+        let mut bad_pair_2 = v2_lzl.clone();
+        bad_pair_2.recovery_sidecar.as_mut().unwrap().format = RecoverySidecarFormat::Lzrf01;
+        bad_pair_2.recovery_sidecar.as_mut().unwrap().file_name = "pair.lzf".to_string();
+        assert!(bad_pair_2.validate().is_err());
     }
 }

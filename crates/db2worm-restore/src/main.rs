@@ -3,17 +3,25 @@ use std::process::ExitCode;
 
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
-use db2worm_archiver::{SevenZipArchiver, SevenZipConfig};
+use db2worm_archiver::{
+    ArchiveProgressHooks, LzLabArchiver, LzLabConfig, SevenZipArchiver, SevenZipConfig,
+    find_lzlab_binary,
+};
 use db2worm_core::{
-    ActionableError, DatabaseEngine, Locale, MessageKey, OperationId, SecretString, translate,
+    ActionableError, ArchiveCodec, DatabaseEngine, Locale, MessageKey, OperationId, SecretString,
+    translate,
 };
 use db2worm_restore::{
-    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError,
+    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError, RestoreStageHooks,
     build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
     estimate_required_extract_bytes, generate_mssql_restore_script_with_options,
     generate_postgres_restore_powershell_script_with_options,
     generate_postgres_restore_script_with_options, is_raw_unarchived_manifest,
     reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
+    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
+};
+#[cfg(test)]
+use db2worm_restore::{
     stage_and_decrypt_chain_with_options, stage_and_decrypt_postgres_dump_with_options,
 };
 use db2worm_storage::{
@@ -93,6 +101,36 @@ enum Commands {
         /// File containing the 7-Zip passphrase (or set env `DB2WORM_7Z_PASSWORD`; plaintext CLI flag removed, #48).
         #[arg(long)]
         archive_password_file: Option<PathBuf>,
+        /// Optional path to external `lzlab` 0.5.0 CLI for auto-repairing `.lzf`/`.lzr` and unpacking `.lzl` (Beta).
+        #[arg(long)]
+        lzlab_bin: Option<PathBuf>,
+        /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
+        #[arg(long)]
+        lzlab_sha256: Option<String>,
+    },
+    /// Offline standalone parity repair of a damaged `.7z`/`.zip`/`.lzl` copy using its `.lzf`/`.lzr` sidecar (Beta).
+    Repair {
+        /// Path to the damaged archive copy (`.7z`, `.zip`, `.lzl`, or raw backup).
+        #[arg(long)]
+        archive: PathBuf,
+        /// Path to the matching LZLab parity sidecar (`.lzf` or `.lzr`).
+        #[arg(long)]
+        sidecar: PathBuf,
+        /// New output path for the byte-verified repaired archive (must not exist yet).
+        #[arg(long)]
+        output: PathBuf,
+        /// Expected 64-char hex SHA-256 digest of the intact archive (from `.manifest.json`).
+        #[arg(long)]
+        expected_sha256: String,
+        /// Sidecar format override (`lzf` for external archives, `lzl` for `.lzl` + `.lzr`; auto-detected from extension if omitted).
+        #[arg(long)]
+        format: Option<String>,
+        /// Optional path to external `lzlab` 0.5.0 CLI (auto-discovered next to executable or on PATH if omitted).
+        #[arg(long)]
+        lzlab_bin: Option<PathBuf>,
+        /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
+        #[arg(long)]
+        lzlab_sha256: Option<String>,
     },
 }
 
@@ -155,6 +193,29 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Error>> {
+    if let Commands::Repair {
+        archive,
+        sidecar,
+        output,
+        expected_sha256,
+        format,
+        lzlab_bin,
+        lzlab_sha256,
+    } = cli.command
+    {
+        return run_offline_repair(
+            archive,
+            sidecar,
+            output,
+            expected_sha256,
+            format,
+            lzlab_bin,
+            lzlab_sha256,
+            op_id,
+        )
+        .await;
+    }
+
     let backend: Box<dyn StorageBackend> = if let Some(dir) = cli.local_dir {
         Box::new(LocalStorageBackend::new(dir)?)
     } else if let Some(endpoint) = cli.s3_endpoint {
@@ -246,6 +307,8 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             relocate_data_dir,
             output_dir,
             archive_password_file,
+            lzlab_bin,
+            lzlab_sha256,
         } => {
             let engine_filter = match engine.as_deref() {
                 Some(raw) => Some(parse_engine_filter(raw)?),
@@ -327,9 +390,22 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             let renamed_safe_target =
                 !dest_db.eq_ignore_ascii_case(&tl.database_name) && !is_system_dest;
 
+            let lzlab_archiver = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256)?;
+            let on_warn = |msg: &str| {
+                warn!(operation_id = %op_id, "{msg}");
+                eprintln!("WARNING: {msg}");
+            };
+            let stage_hooks = RestoreStageHooks {
+                lzlab: lzlab_archiver.as_ref(),
+                on_warning: Some(&on_warn),
+                ..Default::default()
+            };
+
             if tl.engine == DatabaseEngine::PostgreSql {
                 let manifest = select_latest_postgres_manifest(&tl.manifests, stop_utc)?;
-                let archiver = if is_raw_unarchived_manifest(manifest) {
+                let needs_7z = manifest.effective_codec() != ArchiveCodec::LzLabV1
+                    && !is_raw_unarchived_manifest(manifest);
+                let archiver = if !needs_7z {
                     None
                 } else {
                     let cap = estimate_required_extract_bytes(&[manifest]).max(64 * 1024 * 1024);
@@ -337,7 +413,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         SevenZipConfig::discover()?.with_max_extract_bytes(cap),
                     )?)
                 };
-                let (dump_path, globals_path) = stage_and_decrypt_postgres_dump_with_options(
+                let (dump_path, globals_path) = stage_and_decrypt_postgres_dump_with_hooks(
                     backend.as_ref(),
                     &cli.subdir,
                     manifest,
@@ -345,6 +421,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     archiver.as_ref(),
                     pw.as_ref(),
                     &output_dir,
+                    &stage_hooks,
                 )
                 .await?;
                 let sh_script = generate_postgres_restore_script_with_options(
@@ -394,9 +471,9 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                             .find(|m| m.archive_file_name == s.file_path)
                     })
                     .collect();
-                let needs_7z = selected_manifests
-                    .iter()
-                    .any(|m| !is_raw_unarchived_manifest(m));
+                let needs_7z = selected_manifests.iter().any(|m| {
+                    m.effective_codec() != ArchiveCodec::LzLabV1 && !is_raw_unarchived_manifest(m)
+                });
                 let archiver = if needs_7z {
                     let cap =
                         estimate_required_extract_bytes(&selected_manifests).max(64 * 1024 * 1024);
@@ -407,7 +484,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     None
                 };
 
-                let extracted = stage_and_decrypt_chain_with_options(
+                let extracted = stage_and_decrypt_chain_with_hooks(
                     backend.as_ref(),
                     &cli.subdir,
                     &tl.manifests,
@@ -416,6 +493,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     archiver.as_ref(),
                     pw.as_ref(),
                     &output_dir,
+                    &stage_hooks,
                 )
                 .await?;
 
@@ -472,7 +550,89 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             }
             Ok(())
         }
+        Commands::Repair { .. } => unreachable!("handled before storage backend connection"),
     }
+}
+
+fn build_optional_lzlab_archiver(
+    lzlab_bin: Option<PathBuf>,
+    lzlab_sha256: Option<String>,
+) -> Result<Option<LzLabArchiver>, Box<dyn std::error::Error>> {
+    let resolved = match lzlab_bin {
+        Some(p) => Some(p),
+        None => find_lzlab_binary(),
+    };
+    let Some(bin) = resolved else {
+        if lzlab_sha256.is_some() {
+            return Err(
+                "--lzlab-sha256 was set, but no lzlab binary was found (pass --lzlab-bin)".into(),
+            );
+        }
+        return Ok(None);
+    };
+    let mut cfg = LzLabConfig::new(bin);
+    if let Some(sha) = lzlab_sha256 {
+        cfg = cfg.with_expected_sha256(sha);
+    }
+    Ok(Some(LzLabArchiver::new(cfg)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_offline_repair(
+    archive: PathBuf,
+    sidecar: PathBuf,
+    output: PathBuf,
+    expected_sha256: String,
+    format: Option<String>,
+    lzlab_bin: Option<PathBuf>,
+    lzlab_sha256: Option<String>,
+    op_id: OperationId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if output.exists() {
+        return Err(format!(
+            "Output path '{}' already exists; pass a new non-existent output path",
+            output.display()
+        )
+        .into());
+    }
+    let lzlab = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256)?
+        .ok_or("External lzlab 0.5.0 CLI not found; pass --lzlab-bin <PATH>")?;
+    let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref f) if f == "lzf" || f == "lzrf01" => false,
+        Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,
+        Some(other) => {
+            return Err(format!("Unsupported --format '{other}' (expected 'lzf' or 'lzl')").into());
+        }
+        None => sidecar
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lzr")),
+    };
+    let hooks = ArchiveProgressHooks::default();
+    let outcome = if is_lzl {
+        lzlab
+            .repair_archive(&archive, &sidecar, &output, &expected_sha256, &hooks)
+            .await?
+    } else {
+        lzlab
+            .repair_file(&archive, &sidecar, &output, &expected_sha256, &hooks)
+            .await?
+    };
+    info!(
+        operation_id = %op_id,
+        output = %outcome.repaired_path.display(),
+        bytes = outcome.repaired_size_bytes,
+        sha256 = %outcome.repaired_sha256,
+        duration_ms = outcome.duration_ms,
+        "Offline LZLab parity repair succeeded"
+    );
+    println!(
+        "Repaired archive written to: {} ({} bytes, sha256={})",
+        outcome.repaired_path.display(),
+        outcome.repaired_size_bytes,
+        outcome.repaired_sha256
+    );
+    Ok(())
 }
 
 fn parse_engine_filter(raw: &str) -> Result<DatabaseEngine, Box<dyn std::error::Error>> {
@@ -868,6 +1028,9 @@ mod tests {
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
 
         let mf = mk_m(
@@ -1108,6 +1271,9 @@ mod tests {
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
             pg_globals_status: Some(PgGlobalsStatus::Included),
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
@@ -1217,6 +1383,9 @@ mod tests {
             tool_version: "1.0.0-rc.7".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             flat_full.join(raw_mssql_m.manifest_file_name()),
@@ -1251,6 +1420,9 @@ mod tests {
             tool_version: "1.0.0-rc.7".to_string(),
             source_id: None,
             pg_globals_status: Some(PgGlobalsStatus::Skipped),
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             flat_full.join(raw_pg_m.manifest_file_name()),
@@ -1509,5 +1681,81 @@ mod tests {
         .unwrap();
         assert!(!inplace_sql.contains(r"C:\SQLRestore"));
         assert!(!inplace_sql.contains("MOVE N'"));
+    }
+
+    #[tokio::test]
+    async fn offline_repair_subcommand_repairs_damaged_lzf_and_lzl() {
+        use db2worm_archiver::lzlab::mock_lzlab;
+        use db2worm_core::{LzLabProfile, sha256_file};
+        use tempfile::tempdir;
+
+        let bin = mock_lzlab::build_mock_lzlab_binary();
+        let lzlab = LzLabArchiver::new(LzLabConfig::new(bin.clone())).unwrap();
+        let dir = tempdir().unwrap();
+
+        // 1. Offline `.lzf` repair
+        let orig = dir.path().join("db.7z");
+        let bytes = b"OFFLINE-REPAIR-7Z-BYTES-123456".repeat(16);
+        std::fs::write(&orig, &bytes).unwrap();
+        let (sha, _) = sha256_file(&orig).unwrap();
+        let lzf = dir.path().join("db.7z.lzf");
+        lzlab
+            .protect_file(&orig, &lzf, 32, &sha, &ArchiveProgressHooks::default())
+            .await
+            .unwrap();
+        let damaged = dir.path().join("db_damaged.7z");
+        let mut bad = bytes.clone();
+        bad[5] ^= 0xFF;
+        std::fs::write(&damaged, &bad).unwrap();
+        let fixed = dir.path().join("db_fixed.7z");
+        run_offline_repair(
+            damaged,
+            lzf,
+            fixed.clone(),
+            sha.clone(),
+            None,
+            Some(bin.clone()),
+            None,
+            OperationId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&fixed).unwrap(), bytes);
+
+        // 2. Offline `.lzl` + `.lzr` repair
+        let src = dir.path().join("raw.bak");
+        std::fs::write(&src, &bytes).unwrap();
+        let lzl = dir.path().join("raw.lzl");
+        let lzr = dir.path().join("raw.lzr");
+        let packed = lzlab
+            .pack_verified(
+                &src,
+                &lzl,
+                &lzr,
+                LzLabProfile::Compact,
+                2,
+                32,
+                &ArchiveProgressHooks::default(),
+            )
+            .await
+            .unwrap();
+        let damaged_lzl = dir.path().join("raw_damaged.lzl");
+        let mut bad_lzl = std::fs::read(&lzl).unwrap();
+        bad_lzl[85] ^= 0xFF;
+        std::fs::write(&damaged_lzl, &bad_lzl).unwrap();
+        let fixed_lzl = dir.path().join("raw_fixed.lzl");
+        run_offline_repair(
+            damaged_lzl,
+            lzr,
+            fixed_lzl.clone(),
+            packed.archive_sha256.clone(),
+            Some("lzl".to_string()),
+            Some(bin),
+            None,
+            OperationId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sha256_file(&fixed_lzl).unwrap().0, packed.archive_sha256);
     }
 }

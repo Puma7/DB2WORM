@@ -66,6 +66,9 @@ mod tests {
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         }
     }
 
@@ -2274,6 +2277,9 @@ mod tests {
                 tool_version: "1.0.0-rc.9".to_string(),
                 source_id: None,
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
 
         let ms_upper = mk("Sales", DatabaseEngine::MsSql, BackupKind::Full, 60);

@@ -115,6 +115,9 @@ fn build_mssql_manifest(
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         source_id: None,
         pg_globals_status: None,
+        archive_codec: None,
+        original_sha256: None,
+        recovery_sidecar: None,
     }
 }
 
