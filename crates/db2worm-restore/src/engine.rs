@@ -87,7 +87,7 @@ pub struct RestoreStageHooks<'a> {
     pub cancel_notify: Option<Arc<Notify>>,
     pub on_pid: Option<RestorePidCallback<'a>>,
     pub on_phase: Option<RestorePhaseCallback<'a>>,
-    /// Optional external LZLab 0.7.1 (CLI 3) CLI adapter used to auto-repair damaged archives via
+    /// Optional external LZLab 0.7.2 (CLI 3) CLI adapter used to auto-repair damaged archives via
     /// `.lzf`/`.lzr` parity sidecars and to unpack V2 `.lzl` (`LZLAB01`) archives (Zstd/Fast1/LZ4).
     pub lzlab: Option<&'a LzLabArchiver>,
     /// Optional callback invoked when auto-repair succeeds or another non-fatal warning occurs.
@@ -916,7 +916,7 @@ async fn extract_verified_archive_step(
         let Some(lzlab) = hooks.lzlab else {
             let _ = std::fs::remove_file(local_archive);
             return Err(RestoreError::LzLab(LzLabError::InvalidConfig(
-                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.7.1 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
+                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.7.2 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
             )));
         };
         let Some(orig_sha) = manifest.original_sha256.as_deref() else {
@@ -2493,7 +2493,7 @@ mod tests {
                 sha256: sc_out.sidecar_sha256.clone(),
                 format: RecoverySidecarFormat::Lzrf01,
                 parity_k: 32,
-                tool_version: "0.7.1".to_string(),
+                tool_version: "0.7.2".to_string(),
                 tool_sha256: None,
                 status: db2worm_core::RecoveryProtectionStatus::Verified,
             }),
@@ -2618,7 +2618,7 @@ mod tests {
                 sha256: packed.sidecar_sha256.clone(),
                 format: RecoverySidecarFormat::Lzlr01,
                 parity_k: 32,
-                tool_version: "0.7.1".to_string(),
+                tool_version: "0.7.2".to_string(),
                 tool_sha256: None,
                 status: RecoveryProtectionStatus::Verified,
             }),

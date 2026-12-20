@@ -96,7 +96,7 @@ pub fn default_benchmark_profiles() -> Vec<BenchmarkProfileSpec> {
     ]
 }
 
-/// Additional LZLab 0.7.1 (CLI 3) Beta benchmark profiles appended when LZLab Beta is enabled and verified:
+/// Additional LZLab 0.7.2 (CLI 3) Beta benchmark profiles appended when LZLab Beta is enabled and verified:
 /// compares encrypted `7z L1 + .lzf K=32` against unencrypted LZLab (`compact` Zstd L2 / Zstd Fast 1 / LZ4
 /// and `lean` Zstd L2, each with paired `.lzr` K=32).
 #[must_use]
@@ -241,9 +241,9 @@ pub struct CompressionBenchmarkRequest {
     /// CLI-only path to an existing local backup file to slice read-only (never accepted over HTTP).
     pub sample_file: Option<PathBuf>,
     pub profiles: Vec<BenchmarkProfileSpec>,
-    /// Optional external LZLab 0.7.1 (CLI 3) binary adapter used for `.lzf` and `.lzl` Beta benchmark rows.
+    /// Optional external LZLab 0.7.2 (CLI 3) binary adapter used for `.lzf` and `.lzl` Beta benchmark rows.
     pub lzlab: Option<LzLabArchiver>,
-    /// When `true` and `lzlab` is `Some`, appends the standard LZLab 0.7.1 Beta comparison matrix (Zstd 2 / Fast 1 / LZ4).
+    /// When `true` and `lzlab` is `Some`, appends the standard LZLab 0.7.2 Beta comparison matrix (Zstd 2 / Fast 1 / LZ4).
     pub include_lzlab_beta: bool,
 }
 
@@ -307,7 +307,7 @@ pub fn validate_benchmark_request(
                 let prof = p.lzlab_profile.unwrap_or_default();
                 if prof == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
                     return Err(
-                        "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+                        "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
                             .to_string(),
                     );
                 }
@@ -734,7 +734,7 @@ impl CompressionBenchmarkStore {
             && eff_codec != LzLabCodec::Zstd
         {
             return Err(
-                "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+                "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
                     .to_string(),
             );
         }
@@ -845,7 +845,7 @@ pub async fn run_compression_benchmark(
 
     let (lzlab_runner, lzlab_version, lzlab_sha256_prefix, lzlab_simd_path) = if needs_lzlab {
         let base_lz = req.lzlab.as_ref().ok_or_else(|| {
-            "LZLab benchmark profiles requested, but no external `lzlab` 0.7.1 CLI was configured"
+            "LZLab benchmark profiles requested, but no external `lzlab` 0.7.2 CLI was configured"
                 .to_string()
         })?;
         let mut lcfg = base_lz.config().clone();
@@ -1744,7 +1744,7 @@ mod tests {
                 .iter()
                 .all(|r| r.is_beta && r.sidecar_size_bytes > 0)
         );
-        assert_eq!(rec.lzlab_version.as_deref(), Some("0.7.1"));
+        assert_eq!(rec.lzlab_version.as_deref(), Some("0.7.2"));
         assert!(
             rec.lzlab_simd_path
                 .as_deref()
@@ -1753,8 +1753,8 @@ mod tests {
         );
         let txt_en = render_benchmark_text(&rec, Locale::En);
         let txt_de = render_benchmark_text(&rec, Locale::De);
-        assert!(txt_en.contains("LZLab [Beta]: v0.7.1"));
-        assert!(txt_de.contains("LZLab [Beta]: v0.7.1"));
+        assert!(txt_en.contains("LZLab [Beta]: v0.7.2"));
+        assert!(txt_de.contains("LZLab [Beta]: v0.7.2"));
 
         // Requesting LZLab profiles without a configured external binary fails cleanly.
         let missing_lz_req = CompressionBenchmarkRequest {

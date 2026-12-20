@@ -14222,7 +14222,7 @@ struct TestLzLabRequest {
     expected_sha256: Option<String>,
 }
 
-/// Live external LZLab 0.7.1 (CLI 3) Beta verification endpoint (`--capabilities` + `self-test` + SHA-256 pin check).
+/// Live external LZLab 0.7.2 (CLI 3) Beta verification endpoint (`--capabilities` + `self-test` + SHA-256 pin check).
 async fn test_lzlab_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -14258,7 +14258,7 @@ async fn test_lzlab_handler(
                 return Json(serde_json::json!({
                     "ok": false,
                     "operation_id": op_id.to_string(),
-                    "error": "No external lzlab 0.7.1 binary configured or found in PATH. Enter the path to your external lzlab binary."
+                    "error": "No external lzlab 0.7.2 binary configured or found in PATH. Enter the path to your external lzlab binary."
                 }))
                 .into_response();
             }
@@ -14496,7 +14496,7 @@ async fn benchmark_run_handler(
             Ok(None) => {
                 return Json(serde_json::json!({
                     "ok": false,
-                    "error": "LZLab Beta is disabled. Enable LZLab 0.7.1 (Beta) under Settings first."
+                    "error": "LZLab Beta is disabled. Enable LZLab 0.7.2 (Beta) under Settings first."
                 }))
                 .into_response();
             }
@@ -14664,7 +14664,7 @@ async fn benchmark_choose_handler(
     {
         return Json(serde_json::json!({
             "ok": false,
-            "error": "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+            "error": "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
         }))
         .into_response();
     }
@@ -15702,7 +15702,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_test["ok"], true, "unexpected error: {ok_test}");
-        assert_eq!(ok_test["version"], "0.7.1");
+        assert_eq!(ok_test["version"], "0.7.2");
         assert_eq!(ok_test["cli"], 3);
         assert_eq!(ok_test["supports_lz4"], true);
         assert_eq!(ok_test["supports_fast1"], true);

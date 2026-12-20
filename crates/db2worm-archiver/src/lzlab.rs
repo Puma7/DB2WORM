@@ -22,7 +22,7 @@ use crate::BELOW_NORMAL_PRIORITY_CLASS;
 /// Expected LZLab CLI protocol generation (CLI 3: mandatory identity on `repair`, versioned exit codes).
 pub const LZLAB_EXPECTED_CLI: u32 = 3;
 /// Exact supported LZLab release version (unknown versions are rejected cleanly).
-pub const LZLAB_EXPECTED_VERSION: &str = "0.7.1";
+pub const LZLAB_EXPECTED_VERSION: &str = "0.7.2";
 /// Expected versioned exit-code schema (`exit_codes = 1`, codes `0` and `2..=8`).
 pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// Archive block methods required for LZ4 support in LZLab 0.7+.
@@ -42,7 +42,7 @@ const MAX_LZLAB_STDOUT_BYTES: usize = 64 * 1024;
 /// Upper bound on captured `lzlab` stderr (1 MiB).
 const MAX_LZLAB_STDERR_BYTES: usize = 1024 * 1024;
 
-/// Classifies LZLab 0.7.1 CLI 3 exit codes (`exit_codes = 1`) into actionable operational categories.
+/// Classifies LZLab 0.7.2 CLI 3 exit codes (`exit_codes = 1`) into actionable operational categories.
 #[must_use]
 pub const fn classify_lzlab_exit_code(code: Option<i32>) -> &'static str {
     match code {
@@ -117,7 +117,7 @@ pub enum LzLabError {
     ProcessIo(#[from] std::io::Error),
 }
 
-/// Configuration for invoking an external, user-supplied `lzlab` 0.7.1 (CLI 3) binary.
+/// Configuration for invoking an external, user-supplied `lzlab` 0.7.2 (CLI 3) binary.
 #[derive(Debug, Clone)]
 pub struct LzLabConfig {
     pub binary_path: PathBuf,
@@ -126,7 +126,7 @@ pub struct LzLabConfig {
     pub low_priority: bool,
     /// Bounded compression/parity worker thread cap (`1..=16`) so DB servers stay responsive.
     pub max_threads: Option<u8>,
-    /// Optional `--max-memory <MiB>` preflight ceiling enforced by LZLab 0.7.1.
+    /// Optional `--max-memory <MiB>` preflight ceiling enforced by LZLab 0.7.2.
     pub max_memory_mib: Option<u64>,
     /// Optional `--audit-threads <1|2>` concurrency cap for LZLab verification passes.
     pub audit_threads: Option<u8>,
@@ -204,7 +204,7 @@ impl LzLabConfig {
     }
 }
 
-/// Capabilities JSON returned by `lzlab --capabilities` (CLI 3 / v0.7.1).
+/// Capabilities JSON returned by `lzlab --capabilities` (CLI 3 / v0.7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LzLabCapabilities {
     pub cli: u32,
@@ -258,7 +258,7 @@ pub struct LzLabCapabilities {
 }
 
 impl LzLabCapabilities {
-    /// Strictly validates the LZLab 0.7.1 (CLI 3) contract; unknown versions, missing identity
+    /// Strictly validates the LZLab 0.7.2 (CLI 3) contract; unknown versions, missing identity
     /// binding, or changed encryption semantics are rejected explicitly.
     pub fn validate_contract(&self) -> Result<(), LzLabError> {
         if self.cli != LZLAB_EXPECTED_CLI {
@@ -311,7 +311,7 @@ impl LzLabCapabilities {
         }
         if self.encryption || self.authentication {
             return Err(LzLabError::ContractMismatch(
-                "LZLab 0.7.1 contract requires encryption=false and authentication=false"
+                "LZLab 0.7.2 contract requires encryption=false and authentication=false"
                     .to_string(),
             ));
         }
@@ -374,15 +374,21 @@ pub struct LzLabPlanReport {
     pub audit_threads: u32,
 }
 
-/// Read-only diagnostic output from `lzlab assess` or `lzlab assess-file` (CLI 3).
+/// Read-only diagnostic output from `lzlab assess` or `lzlab assess-file` (CLI 3 / v0.7.2).
 /// IMPORTANT: Exit code `8` (`repairable == Some(true)`) is a dry-run simulation only — NEVER a completed restore!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LzLabAssessReport {
     pub exit_code: Option<i32>,
     pub exit_class: String,
     pub schema: u32,
-    pub file_sha256: String,
+    /// SHA-256 of the inspected input file, or `None` when unreadable sectors prevented hashing
+    /// (`"file_sha256": null` in LZLab 0.7.2; repair via sidecar may still be possible with Exit 8).
+    #[serde(default)]
+    pub file_sha256: Option<String>,
     pub file_sha256_ok: bool,
+    /// Decoded block verification against the `.lzr` block index (`assess` on `.lzl` in LZLab 0.7.2).
+    #[serde(default)]
+    pub blocks_ok: Option<bool>,
     pub repairable: Option<bool>,
     #[serde(default)]
     pub sidecar_length_ok: Option<bool>,
@@ -469,7 +475,7 @@ pub struct LzLabSalvageReport {
     pub stderr: String,
 }
 
-/// Strict, zero-shell, SHA-256-verifiable adapter around an external `lzlab` 0.7.1 (CLI 3) binary.
+/// Strict, zero-shell, SHA-256-verifiable adapter around an external `lzlab` 0.7.2 (CLI 3) binary.
 /// Never receives any encryption password or database credential.
 #[derive(Debug, Clone)]
 pub struct LzLabArchiver {
@@ -513,7 +519,7 @@ impl LzLabArchiver {
             .map_err(|e| LzLabError::ProcessIo(std::io::Error::other(e.to_string())))?
     }
 
-    /// Verifies the binary hash, invokes `lzlab --capabilities`, and enforces the exact 0.7.1 (CLI 3) contract.
+    /// Verifies the binary hash, invokes `lzlab --capabilities`, and enforces the exact 0.7.2 (CLI 3) contract.
     pub async fn probe_capabilities(&self) -> Result<(String, LzLabCapabilities), LzLabError> {
         let binary_sha256 = self.verify_binary_async().await?;
         let mut cmd = self.build_base_command();
@@ -889,12 +895,14 @@ impl LzLabArchiver {
             file_sha256: raw_val
                 .get("file_sha256")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+                .map(ToString::to_string),
             file_sha256_ok: raw_val
                 .get("file_sha256_ok")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
+            blocks_ok: raw_val
+                .get("blocks_ok")
+                .and_then(serde_json::Value::as_bool),
             repairable: raw_val
                 .get("repairable")
                 .and_then(serde_json::Value::as_bool),
@@ -938,7 +946,7 @@ impl LzLabArchiver {
     }
 
     /// Compresses a single input file into `.lzl` (`LZLAB01`) + paired `.lzr` (`LZLR01`) using
-    /// LZLab 0.7.1 `pack-verified` (supporting `Zstd`, `ZstdFast1`, and `Lz4`), then runs CLI 3
+    /// LZLab 0.7.2 `pack-verified` (supporting `Zstd`, `ZstdFast1`, and `Lz4`), then runs CLI 3
     /// `audit --source-sha256` and independent Rust SHA-256 checks before publishing.
     #[allow(clippy::too_many_arguments)]
     pub async fn pack_verified_with_codec(
@@ -1141,11 +1149,13 @@ impl LzLabArchiver {
     ) -> Result<(), LzLabError> {
         let mut cmd = self.build_base_command();
         cmd.arg("audit");
-        self.push_global_options(&mut cmd);
-        cmd.arg(archive_lzl)
-            .arg(sidecar_lzr)
-            .arg("--source-sha256")
-            .arg(expected_source_sha256);
+        self.push_global_options_before_separator(&mut cmd);
+        // LZLab 0.7.2 (CLI 3) parses all options before `--` and treats everything after `--` as positional.
+        cmd.arg("--source-sha256")
+            .arg(expected_source_sha256)
+            .arg("--")
+            .arg(archive_lzl)
+            .arg(sidecar_lzr);
         let output = self
             .run_command(cmd, self.config.command_timeout, hooks, false)
             .await?;
@@ -1361,13 +1371,22 @@ impl LzLabArchiver {
         hooks.report_phase("repairing");
         let mut cmd = self.build_base_command();
         cmd.arg(subcommand);
-        self.push_global_options(&mut cmd);
-        cmd.arg(damaged_archive).arg(sidecar).arg(&tmp_repaired);
+        self.push_global_options_before_separator(&mut cmd);
         if subcommand == "repair" {
-            // CLI 3 requires explicit `--archive-sha256 HASH` identity binding (never `--allow-unbound`).
-            cmd.arg("--archive-sha256").arg(&expected_sha);
+            // CLI 3 (0.7.2) requires explicit `--archive-sha256 HASH` BEFORE `--` (never `--allow-unbound`),
+            // with all paths strictly positional after `--`.
+            cmd.arg("--archive-sha256")
+                .arg(&expected_sha)
+                .arg("--")
+                .arg(damaged_archive)
+                .arg(sidecar)
+                .arg(&tmp_repaired);
         } else {
-            cmd.arg(&expected_sha);
+            cmd.arg("--")
+                .arg(damaged_archive)
+                .arg(sidecar)
+                .arg(&tmp_repaired)
+                .arg(&expected_sha);
         }
         let output = match self
             .run_command(cmd, self.config.command_timeout, hooks, true)
@@ -1430,15 +1449,21 @@ impl LzLabArchiver {
         cmd
     }
 
-    /// Appends LZLab 0.7.1 (CLI 3) global options (`--max-memory`, `--audit-threads`) after the
-    /// subcommand and terminates global option scanning with `--` so option-like file paths stay safe.
-    fn push_global_options(&self, cmd: &mut Command) {
+    /// Appends LZLab 0.7.2 (CLI 3) global options (`--max-memory`, `--audit-threads`) without
+    /// emitting `--`, for commands that still need subcommand-specific options before `--`.
+    fn push_global_options_before_separator(&self, cmd: &mut Command) {
         if let Some(mib) = self.config.max_memory_mib {
             cmd.arg("--max-memory").arg(mib.to_string());
         }
         if let Some(t) = self.config.audit_threads {
             cmd.arg("--audit-threads").arg(t.to_string());
         }
+    }
+
+    /// Appends LZLab 0.7.2 (CLI 3) global options (`--max-memory`, `--audit-threads`) after the
+    /// subcommand and terminates option scanning with `--` so option-like file paths stay safe.
+    fn push_global_options(&self, cmd: &mut Command) {
+        self.push_global_options_before_separator(cmd);
         cmd.arg("--");
     }
 
@@ -1653,7 +1678,7 @@ fn validate_lzlab_codec_and_profile(
     }
     if profile == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
         return Err(LzLabError::InvalidConfig(
-            "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+            "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
                 .to_string(),
         ));
     }
@@ -1707,10 +1732,10 @@ fn build_temp_lzlab_path(target: &Path, ext: &str) -> PathBuf {
     parent.join(format!(".db2worm_lzlab_{}.{ext}", OperationId::new()))
 }
 
-/// Cross-platform native `rustc`-compiled mock `lzlab` 0.7.1 (CLI 3) helper for CI & unit tests
-/// (compiles once per test process, implements real FIPS-180-4 SHA-256 verification, CLI 3 global
-/// option parsing, `plan`, `assess`/`assess-file`, `Zstd`/`ZstdFast1`/`LZ4`, and byte-exact
-/// `.lzf`/`.lzr` repair without any private LZLab dependency).
+/// Cross-platform native `rustc`-compiled mock `lzlab` 0.7.2 (CLI 3) helper for CI & unit tests
+/// (compiles once per test process, implements real FIPS-180-4 SHA-256 verification, strict 0.7.2
+/// option-before-`--` parsing, `plan`, `assess`/`assess-file`, `Zstd`/`ZstdFast1`/`LZ4`, and
+/// byte-exact `.lzf`/`.lzr` repair without any private LZLab dependency).
 #[cfg(any(test, feature = "test-utils"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub mod mock_lzlab {
@@ -1791,35 +1816,54 @@ fn valid_k(raw: &str) -> u8 {
     }
 }
 
-fn strip_global_options(mut args: Vec<String>) -> (Vec<String>, Option<u64>, u32) {
+fn parse_args_v072(raw: Vec<String>) -> (Vec<String>, Option<u64>, u32, Option<String>) {
+    let mut it = raw.into_iter();
+    let mut args = vec![it.next().unwrap_or_default()];
     let mut max_mem: Option<u64> = None;
     let mut audit_threads: u32 = 1;
-    let mut i = 2;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--" => {
-                args.remove(i);
+    let mut bound_hash: Option<String> = None;
+    while let Some(arg) = it.next() {
+        let cmd = args.get(1).map(String::as_str);
+        match arg.as_str() {
+            "--" if cmd.is_some() => {
+                // LZLab 0.7.2: everything after `--` is strictly positional!
+                args.extend(it);
                 break;
             }
-            "--no-space-check" => {
-                args.remove(i);
-            }
+            "--no-space-check" => {}
             "--max-memory" => {
-                let val = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let val = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                 if val == 0 { die_code(2, "invalid --max-memory"); }
                 max_mem = Some(val);
-                args.drain(i..=i + 1);
             }
             "--audit-threads" => {
-                let val = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                let val = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
                 if !matches!(val, 1 | 2) { die_code(2, "invalid --audit-threads"); }
                 audit_threads = val;
-                args.drain(i..=i + 1);
             }
-            _ => i += 1,
+            flag @ ("--source-sha256" | "--archive-sha256" | "--sidecar-sha256") => {
+                let allowed = matches!(
+                    (cmd, flag),
+                    (Some("audit"), "--source-sha256")
+                        | (Some("salvage"), "--sidecar-sha256")
+                        | (Some("protect" | "protect-file" | "repair" | "repair-file" | "audit-file"), "--archive-sha256")
+                );
+                if !allowed || bound_hash.is_some() {
+                    die_code(2, "unexpected or conflicting hash option");
+                }
+                let hash = it.next().unwrap_or_else(|| die_code(2, "option needs a value"));
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    die_code(2, "invalid SHA-256 hash option");
+                }
+                bound_hash = Some(hash);
+            }
+            s if cmd.is_some() && s.starts_with("--") => {
+                die_code(2, "unknown option; use -- before literal paths");
+            }
+            _ => args.push(arg),
         }
     }
-    (args, max_mem, audit_threads)
+    (args, max_mem, audit_threads, bound_hash)
 }
 
 fn parse_codec_token(profile: &str, token: &str) -> (u8, String) {
@@ -1840,26 +1884,31 @@ fn parse_codec_token(profile: &str, token: &str) -> (u8, String) {
     }
 }
 
-fn parse_optional_hash<'a>(tail: &'a [String], flag: &str) -> Option<&'a str> {
+fn resolve_bound_hash<'a>(tail: &'a [String], opt_hash: Option<&'a str>) -> Option<&'a str> {
+    if let Some(h) = opt_hash {
+        if !tail.is_empty() {
+            die_code(2, "unexpected trailing positional arguments after hash option");
+        }
+        return Some(h);
+    }
     match tail {
         [] => None,
-        [h] if !h.starts_with("--") => Some(h.as_str()),
-        [k, h] if k == flag => Some(h.as_str()),
-        _ => die_code(2, &format!("expected {flag} HASH")),
+        [h] if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Some(h.as_str()),
+        _ => die_code(2, "unexpected trailing positional arguments (options must appear before --)"),
     }
 }
 
 fn main() {
     let raw_args: Vec<String> = env::args().collect();
     if raw_args.len() < 2 { die_code(2, "missing command"); }
-    let (args, max_mem, audit_threads) = strip_global_options(raw_args);
+    let (args, max_mem, audit_threads, bound_hash) = parse_args_v072(raw_args);
     match args[1].as_str() {
         "--capabilities" => {
             if args.len() != 2 { die_code(2, "unexpected args for --capabilities"); }
             if env::var("MOCK_LZLAB_BAD_VERSION").is_ok() {
                 println!(r#"{{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.8.0","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}}"#);
             } else {
-                println!(r#"{{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.7.1","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"avx2","parity":"avx2","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}}"#);
+                println!(r#"{{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.7.2","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"avx2","parity":"avx2","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}}"#);
             }
         }
         "self-test" => {
@@ -1949,8 +1998,9 @@ fn main() {
             let repairable = sha256_hex(payload).eq_ignore_ascii_case(expected);
             let bad_groups = if file_ok { "[]" } else { "[0]" };
             let arch_len_ok = data.len() == payload.len();
+            let blocks_field = if raw { "" } else { r#","blocks_ok":true"# };
             println!(
-                r#"{{"schema":1,"file_sha256":"{actual_sha}","file_sha256_ok":{file_ok},"repairable":{repairable},"sidecar_length_ok":true,"archive_length_ok":{arch_len_ok},"archive_groups_bad":{bad_groups},"sidecar_groups_bad":[],"group_details":[]}}"#
+                r#"{{"schema":1,"file_sha256":"{actual_sha}","file_sha256_ok":{file_ok}{blocks_field},"repairable":{repairable},"sidecar_length_ok":true,"archive_length_ok":{arch_len_ok},"archive_groups_bad":{bad_groups},"sidecar_groups_bad":[],"group_details":[]}}"#
             );
             if file_ok && repairable {
                 return;
@@ -1990,8 +2040,8 @@ fn main() {
             fs::write(lzl_p, &lzl).unwrap_or_else(|e| die_code(3, &e.to_string()));
         }
         "audit" => {
-            if args.len() < 4 { die_code(2, "usage: audit <lzl> <lzr> [--source-sha256 <src_sha>]"); }
-            let expected = parse_optional_hash(&args[4..], "--source-sha256");
+            if args.len() < 4 { die_code(2, "usage: audit [--source-sha256 <src_sha>] -- <lzl> <lzr>"); }
+            let expected = resolve_bound_hash(&args[4..], bound_hash.as_deref());
             let lzl = fs::read(&args[2]).unwrap_or_else(|e| die_code(3, &e.to_string()));
             let lzr = fs::read(&args[3]).unwrap_or_else(|e| die_code(3, &e.to_string()));
             if lzl.len() < 82 || &lzl[..8] != b"LZLAB01\0" { die("bad lzl magic"); }
@@ -2021,11 +2071,10 @@ fn main() {
             fs::write(out_p, payload).unwrap_or_else(|e| die_code(3, &e.to_string()));
         }
         "repair" => {
-            if args.len() < 6 { die_code(2, "usage: repair <damaged_lzl> <lzr> <new_fixed> --archive-sha256 <archive_sha>"); }
-            let expected = match &args[5..] {
-                [k, h] if k == "--archive-sha256" => h.as_str(),
-                _ => die_code(2, "repair requires --archive-sha256 HASH"),
-            };
+            if args.len() != 5 { die_code(2, "usage: repair --archive-sha256 <archive_sha> -- <damaged_lzl> <lzr> <new_fixed>"); }
+            let expected = bound_hash
+                .as_deref()
+                .unwrap_or_else(|| die_code(2, "repair requires --archive-sha256 HASH before --"));
             let out_p = Path::new(&args[4]);
             if out_p.exists() { die_code(2, "output exists"); }
             let _ = fs::read(&args[2]).unwrap_or_else(|e| die_code(3, &e.to_string()));
@@ -2056,7 +2105,7 @@ fn main() {
 }
 "##;
 
-    /// Returns a compiled native mock `lzlab` 0.7.1 (CLI 3) binary path (compiled once per test process).
+    /// Returns a compiled native mock `lzlab` 0.7.2 (CLI 3) binary path (compiled once per test process).
     #[must_use]
     pub fn build_mock_lzlab_binary() -> PathBuf {
         MOCK_BIN
@@ -2187,7 +2236,9 @@ mod tests {
             .unwrap();
         assert_eq!(assess_ok.exit_code, Some(0));
         assert_eq!(assess_ok.exit_class, "ok");
+        assert_eq!(assess_ok.file_sha256.as_deref(), Some(archive_sha.as_str()));
         assert!(assess_ok.file_sha256_ok);
+        assert_eq!(assess_ok.blocks_ok, None);
         assert_eq!(assess_ok.repairable, Some(true));
 
         // Bit-flip corruption on the archive -> audit_file fails, assess_file returns exit 8 (repairable dry-run), repair_file restores byte-exact copy!
@@ -2322,7 +2373,7 @@ mod tests {
             .unwrap();
         assert!(ok.complete);
 
-        // 0.7.1 codecs (ZstdFast1 + Lz4), `plan_pack`, `assess_archive`, and `ratio` guard
+        // 0.7.2 codecs (ZstdFast1 + Lz4), `plan_pack`, `assess_archive` (incl. `blocks_ok`), and `ratio` guard
         let plan_zstd = archiver
             .plan_pack(LzLabProfile::Compact, LzLabCodec::Zstd, 2, 128 * 1024, 32)
             .await
@@ -2390,6 +2441,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(assess_c.file_sha256_ok);
+            assert_eq!(assess_c.blocks_ok, Some(true));
             let out_c = dir.path().join(format!("restored_{tag}.bak"));
             let unp_c = archiver
                 .unpack_verified_for_codec(
@@ -2488,7 +2540,7 @@ mod tests {
             exit_codes: 1,
             repair_requires_identity_or_opt_out: true,
             best_effort_scan: true,
-            version: "0.7.1".to_string(),
+            version: "0.7.2".to_string(),
             archive: "LZLAB01".to_string(),
             default_codec: "zstd".to_string(),
             default_level: 2,
@@ -2533,7 +2585,7 @@ mod tests {
         assert!(c.validate_contract().is_err());
 
         let mut c = valid.clone();
-        c.version = "0.5.0".to_string();
+        c.version = "0.7.1".to_string();
         assert!(c.validate_contract().is_err());
 
         let mut c = valid.clone();
@@ -2629,18 +2681,26 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--" => { args.remove(i); break; }
-            "--max-memory" | "--audit-threads" => { args.drain(i..=i + 1); }
+            "--max-memory" | "--audit-threads" | "--source-sha256" | "--archive-sha256" => { args.drain(i..=i + 1); }
             _ => i += 1,
         }
     }
     let mode = std::path::Path::new(&args[0]).file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
-    let valid_caps = r#"{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.7.1","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}"#;
-    let no_lz4_caps = r#"{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.7.1","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd"],"methods":[0,1,3,5],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}"#;
+    let valid_caps = r#"{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.7.2","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}"#;
+    let no_lz4_caps = r#"{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.7.2","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd"],"methods":[0,1,3,5],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}"#;
     match (mode, cmd) {
         ("bad_json", "--capabilities") => println!("not-json"),
         ("no_lz4", "--capabilities") => println!("{no_lz4_caps}"),
         (_, "--capabilities") => println!("{valid_caps}"),
+        ("assess_null_sha", "assess-file") => {
+            println!(r#"{"schema":1,"file_sha256":null,"file_sha256_ok":false,"repairable":true,"sidecar_length_ok":true,"archive_length_ok":true,"archive_groups_bad":[0],"sidecar_groups_bad":[],"group_details":[{"group":0,"data_read_errors":[0],"parity_read_errors":[]}]}"#);
+            process::exit(8);
+        }
+        ("assess_bad_blocks", "assess") => {
+            println!(r#"{"schema":1,"file_sha256":null,"file_sha256_ok":false,"blocks_ok":false,"repairable":false,"sidecar_length_ok":true,"archive_length_ok":true,"archive_groups_bad":[],"sidecar_groups_bad":[],"group_details":[]}"#);
+            process::exit(4);
+        }
         ("fail_selftest", "self-test") => { eprintln!("selftest failed"); process::exit(4); }
         ("fail_selftest", "protect-file") => { let _ = fs::write(&args[3], b"x"); }
         ("fail_selftest", "audit-file") => { eprintln!("audit failed"); process::exit(4); }
@@ -2688,11 +2748,29 @@ fn main() {
         std::fs::write(&fake_sc, b"not-a-valid-lzf-sidecar").unwrap();
         let hooks = ArchiveProgressHooks::default();
 
-        // bad_json -> CapabilitiesParse; no_lz4 -> ContractMismatch on LZ4/fast1 plan, pack, and unpack
+        // bad_json -> CapabilitiesParse; LZLab 0.7.2 assess null file_sha256 (Exit 8) & blocks_ok=false (Exit 4);
+        // no_lz4 -> ContractMismatch on LZ4/fast1 plan, pack, and unpack
         assert!(matches!(
             make_fault_arch("bad_json").probe_capabilities().await,
             Err(LzLabError::CapabilitiesParse(_))
         ));
+        let null_sha_report = make_fault_arch("assess_null_sha")
+            .assess_file(&sample, &fake_sc, &sample_sha, &hooks)
+            .await
+            .unwrap();
+        assert_eq!(null_sha_report.exit_code, Some(8));
+        assert_eq!(null_sha_report.file_sha256, None);
+        assert!(!null_sha_report.file_sha256_ok);
+        assert_eq!(null_sha_report.repairable, Some(true));
+        assert_eq!(null_sha_report.data_read_errors_count, 1);
+        let bad_blocks_report = make_fault_arch("assess_bad_blocks")
+            .assess_archive(&sample, &fake_sc, &sample_sha, &hooks)
+            .await
+            .unwrap();
+        assert_eq!(bad_blocks_report.exit_code, Some(4));
+        assert_eq!(bad_blocks_report.file_sha256, None);
+        assert_eq!(bad_blocks_report.blocks_ok, Some(false));
+        assert_eq!(bad_blocks_report.repairable, Some(false));
         let no_lz4 = make_fault_arch("no_lz4");
         assert!(matches!(
             no_lz4

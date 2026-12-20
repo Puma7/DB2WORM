@@ -1947,7 +1947,7 @@ pub async fn execute_standby_task_with_executor_and_progress(
 }
 
 /// Same as [`execute_standby_task_with_executor_and_progress`], also accepting an optional
-/// external LZLab 0.7.1 (CLI 3) adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
+/// external LZLab 0.7.2 (CLI 3) adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_standby_task_with_executor_and_lzlab(
     task: &RestoreMirrorTaskConfig,
@@ -4032,7 +4032,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_progress(
 }
 
 /// Same as [`execute_one_time_disaster_restore_with_executor_and_progress`], also accepting an
-/// optional external LZLab 0.7.1 (CLI 3) adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
+/// optional external LZLab 0.7.2 (CLI 3) adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
     req: &DisasterRestoreRequest,

@@ -425,7 +425,7 @@ pub async fn run_doctor_with_options(
         }),
     }
 
-    // 2b. Optional external LZLab 0.7.1 (CLI 3) Beta check: contract, SHA-256 pin, codecs, SIMD & self-test
+    // 2b. Optional external LZLab 0.7.2 (CLI 3) Beta check: contract, SHA-256 pin, codecs, SIMD & self-test
     if cfg.lzlab.enabled_beta || cfg.lzlab.binary_path.is_some() {
         match crate::config::resolve_lzlab_archiver_for_restore(cfg) {
             Ok(Some(lz)) => match lz.run_self_test().await {
@@ -444,7 +444,7 @@ pub async fn run_doctor_with_options(
                     }
                     if has_unencrypted_lzl_job {
                         notes.push(
-                            "unencrypted .lzl Beta job active (LZLab 0.7.1 has no built-in encryption)"
+                            "unencrypted .lzl Beta job active (LZLab 0.7.2 has no built-in encryption)"
                                 .to_string(),
                         );
                     }
@@ -475,7 +475,7 @@ pub async fn run_doctor_with_options(
                 Err(err) => checks.push(DoctorCheck {
                     name: "lzlab_beta".to_string(),
                     status: CheckStatus::Fail,
-                    detail: format!("LZLab 0.7.1 self-test / contract check failed: {err}"),
+                    detail: format!("LZLab 0.7.2 self-test / contract check failed: {err}"),
                 }),
             },
             Ok(None) => checks.push(DoctorCheck {

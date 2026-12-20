@@ -32,7 +32,7 @@ pub use types::{
     RemoteVerifyMode, SecretString, SmbTransportEncryption, WormProtectionLevel,
 };
 
-/// Allowed LZLab 0.7.1 Reed-Solomon / GF(256) parity group sizes (`K`).
+/// Allowed LZLab 0.7.2 Reed-Solomon / GF(256) parity group sizes (`K`).
 pub const LZLAB_ALLOWED_PARITY_K: [u8; 4] = [8, 16, 32, 64];
 /// Recommended LZLab parity group size (`K = 32`, ~6.35% overhead before indices).
 pub const LZLAB_DEFAULT_PARITY_K: u8 = 32;
@@ -94,7 +94,7 @@ pub fn validate_lzlab_job_settings(
     )
 }
 
-/// Full Single Source of Truth validation for LZLab 0.7.1 Beta job settings including profile & codec.
+/// Full Single Source of Truth validation for LZLab 0.7.2 Beta job settings including profile & codec.
 pub fn validate_lzlab_job_settings_with_codec(
     is_lzlab_archive: bool,
     encrypt: bool,
@@ -106,14 +106,14 @@ pub fn validate_lzlab_job_settings_with_codec(
 ) -> Result<(), String> {
     if (is_lzlab_archive || parity_k.is_some()) && !lzlab_beta_enabled {
         return Err(
-            "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta and verify the lzlab 0.7.1 CLI first"
+            "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta and verify the lzlab 0.7.2 CLI first"
                 .to_string(),
         );
     }
     if is_lzlab_archive {
         if encrypt {
             return Err(
-                "LZLab (.lzl) 0.7.1 Beta does not support built-in archive encryption; disable archive encryption explicitly for this Beta job, or keep 7-Zip AES-256 with optional LZLab .lzf parity protection"
+                "LZLab (.lzl) 0.7.2 Beta does not support built-in archive encryption; disable archive encryption explicitly for this Beta job, or keep 7-Zip AES-256 with optional LZLab .lzf parity protection"
                     .to_string(),
             );
         }
@@ -126,7 +126,7 @@ pub fn validate_lzlab_job_settings_with_codec(
         }
         if profile == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
             return Err(
-                "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19); use 'compact' or 'lean' for Zstd Fast 1 and LZ4"
+                "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19); use 'compact' or 'lean' for Zstd Fast 1 and LZ4"
                     .to_string(),
             );
         }
@@ -1610,7 +1610,7 @@ mod tests {
         bad_pair_2.recovery_sidecar.as_mut().unwrap().file_name = "pair.lzf".to_string();
         assert!(bad_pair_2.validate().is_err());
 
-        // LZLab 0.7.1 variant & codec checks (kills manifest.rs mutants and verifies backwards compat)
+        // LZLab 0.7.2 variant & codec checks (kills manifest.rs mutants and verifies backwards compat)
         assert_eq!(v2_7z.effective_lzlab_codec(), None);
         assert_eq!(v2_lzl.effective_lzlab_codec(), Some(LzLabCodec::Zstd));
 

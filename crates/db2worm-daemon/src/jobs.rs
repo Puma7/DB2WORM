@@ -178,7 +178,7 @@ pub enum ArchiveFormat {
     Zip,
     /// Store native database backup uncompressed without wrapping in an archive.
     None,
-    /// External LZLab 0.7.1 container + paired parity (`.lzl` + `.lzr`, Beta — unencrypted; Zstd / Zstd Fast 1 / LZ4).
+    /// External LZLab 0.7.2 container + paired parity (`.lzl` + `.lzr`, Beta — unencrypted; Zstd / Zstd Fast 1 / LZ4).
     LzLab,
 }
 
@@ -245,10 +245,10 @@ pub struct CompressionOptions {
     pub custom_7z_switches: Vec<String>,
     pub encrypt: bool,
     pub password_env: String,
-    /// LZLab 0.7.1 compression profile (`compact`, `lean`, `ratio`) when `format = lz_lab` (Beta).
+    /// LZLab 0.7.2 compression profile (`compact`, `lean`, `ratio`) when `format = lz_lab` (Beta).
     #[serde(default)]
     pub lzlab_profile: LzLabProfile,
-    /// LZLab 0.7.1 codec preset (`zstd`, `zstd_fast1`, `lz4`) when `format = lz_lab` (Beta).
+    /// LZLab 0.7.2 codec preset (`zstd`, `zstd_fast1`, `lz4`) when `format = lz_lab` (Beta).
     #[serde(default)]
     pub lzlab_codec: LzLabCodec,
     /// LZLab Zstandard compression level (`1..=19`, default `2`) when `format = lz_lab` and `lzlab_codec = zstd` (Beta).
@@ -4491,7 +4491,7 @@ mod tests {
                 reason_de: "ok".to_string(),
             },
             chosen: None,
-            lzlab_version: Some("0.7.1".to_string()),
+            lzlab_version: Some("0.7.2".to_string()),
             lzlab_sha256_prefix: Some("1234567890ab".to_string()),
             lzlab_simd_path: Some("avx2".to_string()),
         };
@@ -4629,7 +4629,7 @@ mod tests {
             sha256: "c".repeat(64),
             format: db2worm_core::RecoverySidecarFormat::Lzrf01,
             parity_k: 32,
-            tool_version: "0.7.1".to_string(),
+            tool_version: "0.7.2".to_string(),
             tool_sha256: None,
             status: db2worm_core::RecoveryProtectionStatus::Verified,
         };
