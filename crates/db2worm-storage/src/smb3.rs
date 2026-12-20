@@ -491,8 +491,6 @@ impl StorageBackend for Smb3StorageBackend {
         let mut tracker = ContiguousProgressTracker::new(0);
         let mut remote_created = false;
         let mut resumes_used: u32 = 0;
-        let mut last_chunk_used = SMB_IO_CHUNK_BYTES;
-        let mut last_streams_used: u8 = 1;
         let mut force_baseline_mtu = false;
 
         let mut raw_file = raw_reader;
@@ -807,8 +805,6 @@ impl StorageBackend for Smb3StorageBackend {
             }
 
             let active_streams = u8::try_from(stream_files.len()).unwrap_or(1);
-            last_chunk_used = effective_chunk;
-            last_streams_used = active_streams;
             let per_stream_depth = per_stream_pipeline_depth(effective_chunk, active_streams);
 
             if attempt_err.is_none() {
@@ -908,9 +904,9 @@ impl StorageBackend for Smb3StorageBackend {
             match attempt_err.or(flush_close_err) {
                 None => {
                     self.last_chunk_bytes
-                        .store(last_chunk_used, Ordering::Relaxed);
+                        .store(effective_chunk, Ordering::Relaxed);
                     self.last_active_streams
-                        .store(last_streams_used, Ordering::Relaxed);
+                        .store(active_streams, Ordering::Relaxed);
                     self.last_resumes_used
                         .store(resumes_used, Ordering::Relaxed);
                     throttle.finish(current_offset);
@@ -931,9 +927,9 @@ impl StorageBackend for Smb3StorageBackend {
                         continue;
                     }
                     self.last_chunk_bytes
-                        .store(last_chunk_used, Ordering::Relaxed);
+                        .store(effective_chunk, Ordering::Relaxed);
                     self.last_active_streams
-                        .store(last_streams_used, Ordering::Relaxed);
+                        .store(active_streams, Ordering::Relaxed);
                     self.last_resumes_used
                         .store(resumes_used, Ordering::Relaxed);
                     return Err(err);
@@ -1449,9 +1445,11 @@ fn is_retryable_smb_upload_error(err: &StorageError, during_resume_open: bool) -
         | StorageError::AlreadyExists(_)
         | StorageError::InvalidPath(_)
         | StorageError::NotFound(_)
+        | StorageError::RemoteSizeMismatch { .. }
         | StorageError::RemoteChecksumMismatch { .. }
         | StorageError::RemoteManifestInvalid { .. }
-        | StorageError::Unsupported(_)
+        | StorageError::CircuitBreakerTripped { .. }
+        | StorageError::Core(_)
         | StorageError::S3(_) => false,
         StorageError::InUse { .. } => during_resume_open,
         StorageError::Io(io_err) => {

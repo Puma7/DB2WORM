@@ -70,7 +70,7 @@ use crate::jobs::{
     parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
 use crate::pipeline::{
-    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, check_network_gate,
+    PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, check_network_gate,
     open_configured_storage, run_storage_ab_upload_benchmark, upload_worm_test_file,
 };
 use crate::scheduler::{
@@ -1366,6 +1366,7 @@ pub struct StorageBenchmarkRequest {
 struct StorageBenchmarkResponse {
     ok: bool,
     summary: String,
+    next_step: Option<String>,
     operation_id: String,
     report: Option<UploadAbBenchmarkReport>,
 }
@@ -5592,6 +5593,7 @@ async fn benchmark_storage_upload_handler(
             Json(StorageBenchmarkResponse {
                 ok: true,
                 summary,
+                next_step: None,
                 operation_id: op_id,
                 report: Some(report),
             })
@@ -5600,24 +5602,99 @@ async fn benchmark_storage_upload_handler(
         Err(err) => {
             let op_id = OperationId::new();
             let safe_err = redact_secret(&err.to_string(), smb_pw.as_ref());
+            let (summary, next_step) = format_storage_benchmark_error(&err, &safe_err, ui_locale);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "storage.ab_benchmark",
                     "E_STORAGE_BENCHMARK",
-                    safe_err.clone(),
+                    safe_err,
                 ));
             }
             Json(StorageBenchmarkResponse {
                 ok: false,
-                summary: safe_err,
+                summary,
+                next_step: Some(next_step),
                 operation_id: op_id.to_string(),
                 report: None,
             })
             .into_response()
         }
     }
+}
+
+fn format_storage_benchmark_error(
+    err: &PipelineError,
+    safe_cause: &str,
+    locale: Locale,
+) -> (String, String) {
+    use db2worm_storage::StorageError;
+
+    let next_step = match err {
+        PipelineError::PreflightBlocked(_) => match locale {
+            Locale::De => {
+                "Nächster Schritt: Prüfe, ob Tailscale läuft und die Tailscale Ziel-IP zum NAS passt, oder wechsle das Netzwerkprofil auf ‚Air-Gapped Offline LAN‘."
+            }
+            Locale::En => {
+                "Next step: Verify Tailscale is running and tailscale_target_ip matches your NAS, or switch Network Profile to 'Air-Gapped Offline LAN' if not using Tailscale."
+            }
+        },
+        PipelineError::InvalidStorageConfig(_) => match locale {
+            Locale::De => {
+                "Nächster Schritt: Speichere zuerst die Zielspeicher-Einstellungen und hinterlege das SMB-/S3-Passwort im Tresor (oder gib oben ein Einmal-Passwort ein)."
+            }
+            Locale::En => {
+                "Next step: Save your storage target settings first and store SMB/S3 credentials in the Secret Vault (or enter a one-time SMB password above)."
+            }
+        },
+        PipelineError::Storage(StorageError::AccessDenied { .. }) => match locale {
+            Locale::De => {
+                "Nächster Schritt: Prüfe Schreib-/Löschrechte des NAS-Kontos für ‚_worm_probes/‘ (vor WORM-Auto-Lock) sowie SMB-Zugangsdaten bzw. S3-Bucket-Policy."
+            }
+            Locale::En => {
+                "Next step: Verify NAS share write/delete permissions for '_worm_probes/' (before WORM auto-lock) and check SMB credentials or S3 bucket permissions."
+            }
+        },
+        PipelineError::Storage(StorageError::Smb(msg))
+            if msg
+                .to_ascii_lowercase()
+                .contains("tail verification mismatch") =>
+        {
+            match locale {
+                Locale::De => {
+                    "Nächster Schritt: Beim automatischen Resume wurde eine Abweichung am Dateiende erkannt. Prüfe NAS-Speicher/Cache und wiederhole den Benchmark mit 1 Stream oder ohne Large-MTU."
+                }
+                Locale::En => {
+                    "Next step: Automatic resume detected a remote tail mismatch. Check NAS storage/cache health and retry with 1 stream or Adaptive Large-MTU disabled."
+                }
+            }
+        }
+        PipelineError::Storage(
+            StorageError::Io(_) | StorageError::Smb(_) | StorageError::S3(_),
+        ) => match locale {
+            Locale::De => {
+                "Nächster Schritt: Prüfe Netzwerkstabilität und Tailscale-Pfad (Direct vs. DERP), führe ‚Speicherverbindung testen‘ aus oder reduziere testweise auf 1 Stream bzw. ohne Large-MTU."
+            }
+            Locale::En => {
+                "Next step: Check network stability and Tailscale path (Direct vs. DERP), run 'Test Storage Connection', or retry with 1 stream / Adaptive Large-MTU disabled."
+            }
+        },
+        _ => match locale {
+            Locale::De => {
+                "Nächster Schritt: Führe ‚Speicherverbindung testen‘ aus und prüfe Verlauf oder Support-Paket anhand der Operation-ID."
+            }
+            Locale::En => {
+                "Next step: Run 'Test Storage Connection' and inspect the History or Support Bundle using the operation ID."
+            }
+        },
+    };
+
+    let prefix = match locale {
+        Locale::De => "A/B-Benchmark fehlgeschlagen",
+        Locale::En => "A/B benchmark failed",
+    };
+    (format!("{prefix}: {safe_cause}"), next_step.to_string())
 }
 
 async fn test_smtp_handler(
@@ -15749,6 +15826,26 @@ mod tests {
         assert_eq!(bench_ok["report"]["payload_mib"], 1);
         assert_eq!(bench_ok["report"]["profile_a"]["cleanup_ok"], true);
         assert_eq!(bench_ok["report"]["profile_b"]["cleanup_ok"], true);
+
+        // Failed benchmark MUST retain redacted cause, concrete recovery step, and operation_id.
+        let (err_summary, err_next) = format_storage_benchmark_error(
+            &PipelineError::Storage(db2worm_storage::StorageError::AccessDenied {
+                path: "_worm_probes/test.part".to_string(),
+                detail: "STATUS_ACCESS_DENIED".to_string(),
+            }),
+            "Access denied at _worm_probes/test.part",
+            Locale::En,
+        );
+        assert!(err_summary.contains("Access denied"));
+        assert!(err_next.contains("Next step:"));
+        let (_, tail_next) = format_storage_benchmark_error(
+            &PipelineError::Storage(db2worm_storage::StorageError::Smb(
+                "SMB3 resume tail verification mismatch at 0..65536".to_string(),
+            )),
+            "tail mismatch",
+            Locale::De,
+        );
+        assert!(tail_next.contains("Nächster Schritt:"));
 
         // 4. Wizard fail-safe helper resets `AutoInTailscale` -> `Required` when switching to OfflineLan
         let mut wiz_cfg = DaemonConfig {

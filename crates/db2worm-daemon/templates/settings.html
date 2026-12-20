@@ -2092,11 +2092,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok || !data.report) {
+        const errLines = [];
+        if (data.next_step) errLines.push(data.next_step);
+        if (data.operation_id) errLines.push('op=' + data.operation_id);
         showInlineResult(
           'storage-benchmark-result',
           false,
           data.summary || (IS_DE ? 'A/B-Benchmark fehlgeschlagen' : 'A/B benchmark failed'),
-          data.operation_id ? ['op=' + data.operation_id] : []
+          errLines
         );
         return;
       }
@@ -2128,7 +2131,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       lines.push('op=' + r.operation_id);
       showInlineResult('storage-benchmark-result', true, data.summary, lines);
     } catch (e) {
-      showInlineResult('storage-benchmark-result', false, (IS_DE ? 'A/B-Benchmark fehlgeschlagen: ' : 'A/B benchmark failed: ') + e, []);
+      showInlineResult(
+        'storage-benchmark-result',
+        false,
+        (IS_DE ? 'A/B-Benchmark fehlgeschlagen: ' : 'A/B benchmark failed: ') + e,
+        [
+          IS_DE
+            ? 'Nächster Schritt: Prüfe, ob der DB2WORM-Dienst erreichbar ist, und wiederhole den Benchmark.'
+            : 'Next step: Verify the DB2WORM service is reachable and retry the benchmark.'
+        ]
+      );
     } finally {
       btn.disabled = false;
     }
