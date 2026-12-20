@@ -5475,7 +5475,7 @@ mod tests {
                         .map(|idx| db2worm_storage::RemoteEntry {
                             name: format!("stuck_{idx}.part"),
                             is_dir: false,
-                            size_bytes: 512 * 1024 * 1024,
+                            size_bytes: 4 * db2worm_core::GIB,
                             modified_at_utc: old_ts,
                         })
                         .collect());

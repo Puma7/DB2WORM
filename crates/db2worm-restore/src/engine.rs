@@ -319,23 +319,18 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
             }
             manifest_candidates.push((rel, file.name.clone()));
         }
-        // Fetch manifest files concurrently (bounded to 8 in-flight reads) to cut WAN reconstruction
-        // latency across large histories, then sort by path for deterministic processing & diagnostics.
-        let mut fetched: Vec<(
-            String,
-            String,
-            Result<Vec<u8>, db2worm_storage::StorageError>,
-        )> = stream::iter(manifest_candidates)
+        // Fetch manifest files concurrently (bounded to 8 in-flight reads) while streaming &
+        // parsing each payload immediately so large LOG histories never retain raw manifest bytes
+        // in RAM (`buffered(8)` preserves deterministic sorted path order for diagnostics/dedup).
+        manifest_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut fetch_stream = stream::iter(manifest_candidates)
             .map(|(rel, file_name)| async move {
                 let res = backend.read_bytes_capped(&rel, MAX_MANIFEST_BYTES).await;
                 (rel, file_name, res)
             })
-            .buffer_unordered(8)
-            .collect()
-            .await;
-        fetched.sort_by(|a, b| a.0.cmp(&b.0));
+            .buffered(8);
 
-        for (rel, file_name, read_res) in fetched {
+        while let Some((rel, file_name, read_res)) = fetch_stream.next().await {
             match read_res {
                 Ok(raw) => match String::from_utf8(raw) {
                     Ok(text) => match BackupManifest::from_json(&text) {

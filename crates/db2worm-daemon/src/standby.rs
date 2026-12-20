@@ -1852,9 +1852,10 @@ pub(crate) async fn discover_added_step_files(
     work_dir: &Path,
     executor: &dyn StandbyTargetExecutor,
 ) -> Result<(Vec<MsSqlLogicalFile>, Vec<String>, Vec<Vec<usize>>), String> {
-    let mut known_logical: std::collections::HashSet<String> = all_logical_files
+    let mut known_logical: HashMap<String, usize> = all_logical_files
         .iter()
-        .map(|lf| lf.logical_name.to_ascii_lowercase())
+        .enumerate()
+        .map(|(i, lf)| (lf.logical_name.to_ascii_lowercase(), i))
         .collect();
     let mut per_step_new_indices: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
     for idx in start_idx..files.len() {
@@ -1872,8 +1873,17 @@ pub(crate) async fn discover_added_step_files(
             })?
         };
         for lf in step_files {
-            if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+            let key = lf.logical_name.to_ascii_lowercase();
+            if let Some(&existing_idx) = known_logical.get(&key) {
+                // Track peak file allocation across FULL -> DIFF -> LOG steps so target volume
+                // space guards account for file growth occurring after the base FULL (#114).
+                if let Some(step_size) = lf.size_bytes {
+                    let prev = all_logical_files[existing_idx].size_bytes.unwrap_or(0);
+                    all_logical_files[existing_idx].size_bytes = Some(prev.max(step_size));
+                }
+            } else {
                 let new_idx = all_logical_files.len();
+                known_logical.insert(key, new_idx);
                 all_logical_files.push(lf);
                 per_step_new_indices[idx].push(new_idx);
             }
@@ -4468,7 +4478,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
             let first_server_path =
                 executor.translate_mssql_backup_path(Path::new(&files[0].1), &work_dir);
             let full_step = &plan.steps[0];
-            let mut all_logical_files = if !full_step.logical_files.is_empty() {
+            let base_logical_files = if !full_step.logical_files.is_empty() {
                 full_step.logical_files.clone()
             } else {
                 match executor.read_mssql_filelist(&first_server_path).await {
@@ -4479,40 +4489,28 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                     }
                 }
             };
-            // Discover any files added in subsequent DIFF/LOG steps BEFORE touching the target DB
-            // so newly introduced data files / FILESTREAM containers are also relocated via MOVE.
-            let mut known_logical: std::collections::HashSet<String> = all_logical_files
-                .iter()
-                .map(|lf| lf.logical_name.to_ascii_lowercase())
-                .collect();
-            let mut per_step_new_indices: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
-            for idx in 1..files.len() {
-                let step_meta = &plan.steps[idx];
-                let step_files = if !step_meta.logical_files.is_empty() {
-                    step_meta.logical_files.clone()
-                } else {
-                    let sp =
-                        executor.translate_mssql_backup_path(Path::new(&files[idx].1), &work_dir);
-                    match executor.read_mssql_filelist(&sp).await {
-                        Ok(lf) => lf,
-                        Err(err) => {
-                            let _ = std::fs::remove_dir_all(&work_dir);
-                            return fail(format!(
-                                "Failed reading RESTORE FILELISTONLY for step {}/{}: {err}",
-                                idx + 1,
-                                files.len()
-                            ));
-                        }
+            // Discover files added in subsequent DIFF/LOG steps AND track peak per-file size
+            // across the full chain BEFORE touching the target DB or evaluating volume free space.
+            let (all_logical_files, relocated_dests, per_step_new_indices) =
+                match discover_added_step_files(
+                    target_db,
+                    &files,
+                    &plan.steps,
+                    base_logical_files,
+                    1,
+                    &data_d,
+                    &log_d,
+                    &work_dir,
+                    executor,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(err);
                     }
                 };
-                for lf in step_files {
-                    if known_logical.insert(lf.logical_name.to_ascii_lowercase()) {
-                        let new_idx = all_logical_files.len();
-                        all_logical_files.push(lf);
-                        per_step_new_indices[idx].push(new_idx);
-                    }
-                }
-            }
             // Only reject equality with the historical source physical path when `source_db` is
             // ALSO present on this target SQL Server instance as a different DB (side-by-side
             // restore). On a clean replacement server (where `source_db` is NotFound), matching
@@ -4541,21 +4539,6 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 let _ = std::fs::remove_dir_all(&work_dir);
                 return fail(err);
             }
-            let mut saw_primary_data = false;
-            let relocated_dests: Vec<String> = all_logical_files
-                .iter()
-                .enumerate()
-                .map(|(i, lf)| {
-                    build_relocate_dest_path(
-                        target_db,
-                        i,
-                        lf,
-                        &data_d,
-                        &log_d,
-                        &mut saw_primary_data,
-                    )
-                })
-                .collect();
             if let Err(err) = check_mssql_target_volume_space(
                 executor,
                 &all_logical_files,
@@ -10541,6 +10524,21 @@ mod tests {
             differential_base_guid: None,
             recovery_fork_id: "fork-pitr".to_string(),
             is_damaged: false,
+            logical_files: vec![
+                // File grew from 2 GiB (in FULL) to 3 GiB (by LOG step) — must be tracked!
+                MsSqlLogicalFile {
+                    logical_name: "pitr_Data".to_string(),
+                    physical_name: r"C:\Old\pitr.mdf".to_string(),
+                    file_type: "D".to_string(),
+                    size_bytes: Some(3 * GIB),
+                },
+                MsSqlLogicalFile {
+                    logical_name: "pitr_Log".to_string(),
+                    physical_name: r"C:\Old\pitr_log.ldf".to_string(),
+                    file_type: "L".to_string(),
+                    size_bytes: Some(GIB),
+                },
+            ],
             ..Default::default()
         };
         publish_raw_test_backup(
@@ -10585,11 +10583,13 @@ mod tests {
         };
 
         // 1) Insufficient space on D:\ must abort BEFORE executing any RESTORE SQL!
+        //    D:\ has 2.5 GiB free — fits the 2 GiB FULL alone, but MUST fail because LOG step
+        //    grew `pitr_Data` to 3 GiB!
         let low_space_exec = MockStandbyExecutor::new();
         *low_space_exec.volume_stats_override.lock().unwrap() = Some(Ok(vec![
             MsSqlVolumeInfo {
                 volume_mount_point: r"D:\".to_string(),
-                available_bytes: 512 * 1024 * 1024,
+                available_bytes: 2 * GIB + 512 * 1024 * 1024,
                 total_bytes: 10 * GIB,
                 is_linux_path_fallback: false,
             },
@@ -10622,8 +10622,9 @@ mod tests {
         .await;
         assert!(!low_out.passed);
         assert!(
-            low_out.summary.contains("Insufficient free space"),
-            "unexpected low-space summary: {}",
+            low_out.summary.contains("Insufficient free space")
+                && low_out.summary.contains("3.00 GiB"),
+            "expected chain-growth 3.00 GiB low-space summary, got: {}",
             low_out.summary
         );
         assert!(
@@ -10631,12 +10632,26 @@ mod tests {
             "no RESTORE SQL must execute when pre-restore volume check fails"
         );
 
-        // 1b) With `allow_overwrite = true` and matching existing target file allocations on D:\,
-        //     re-seeding the same destination file succeeds despite only 512 MiB free on D:\!
+        // 1b) With `allow_overwrite = true` and matching existing 2 GiB target file allocation on D:\,
+        //     only 1 GiB net growth is required -> passes with 2.5 GiB free on D:\!
+        let mut saw_primary = false;
+        let expected_data_dest = build_relocate_dest_path(
+            "PitrErp_LowSpace",
+            0,
+            &MsSqlLogicalFile {
+                logical_name: "pitr_Data".to_string(),
+                physical_name: r"C:\Old\pitr.mdf".to_string(),
+                file_type: "D".to_string(),
+                size_bytes: Some(3 * GIB),
+            },
+            r"D:\SQLDefault\Data",
+            r"E:\SQLDefault\Log",
+            &mut saw_primary,
+        );
         low_space_exec.db_file_allocations.lock().unwrap().insert(
             "pitrerp_lowspace".to_string(),
             vec![MsSqlDbFileAllocation {
-                physical_name: r"D:\SQLDefault\Data\PitrErp_LowSpace.mdf".to_string(),
+                physical_name: expected_data_dest,
                 size_bytes: 2 * GIB,
             }],
         );
