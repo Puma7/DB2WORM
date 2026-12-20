@@ -703,7 +703,7 @@ async fn send_smtp(
         };
 
         let mut delivered = false;
-        let mut saw_permanent = false;
+        let mut saw_smtp_reply = false;
         let mut last_err: Option<String> = None;
         for offset in 0..mailers.len() {
             let idx = (preferred_idx + offset) % mailers.len();
@@ -716,9 +716,12 @@ async fn send_smtp(
                 }
                 Err(e) => {
                     let permanent = e.is_permanent();
+                    let transient = e.is_transient();
                     last_err = Some(e.to_string());
+                    if permanent || transient {
+                        saw_smtp_reply = true;
+                    }
                     if permanent {
-                        saw_permanent = true;
                         break;
                     }
                 }
@@ -726,7 +729,7 @@ async fn send_smtp(
         }
         if !delivered && let Some(e) = last_err {
             errors.push(NotifyError::Smtp(format!("recipient '{recipient}': {e}")));
-            if !saw_permanent {
+            if !saw_smtp_reply {
                 // Every resolved SMTP endpoint failed with a transport/timeout error; stop
                 // instead of multiplying the full connect timeout across remaining recipients.
                 break;

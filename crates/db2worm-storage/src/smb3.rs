@@ -155,12 +155,69 @@ pub fn join_win_subpath(base_subpath: &str, win_rel: &str) -> String {
     }
 }
 
+/// Generation-tagged primary session slot that serializes reconnects so concurrent tasks
+/// observing the same stale session reuse a single replacement connection instead of closing
+/// each other's healthy replacements.
+struct SessionSlot<T> {
+    state: RwLock<(Arc<T>, u64)>,
+    reconnect_lock: tokio::sync::Mutex<()>,
+}
+
+impl<T> SessionSlot<T> {
+    fn new(initial: T) -> Self {
+        Self {
+            state: RwLock::new((Arc::new(initial), 0)),
+            reconnect_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    async fn get_with_gen(&self) -> (Arc<T>, u64) {
+        let guard = self.state.read().await;
+        (Arc::clone(&guard.0), guard.1)
+    }
+
+    async fn get(&self) -> Arc<T> {
+        self.get_with_gen().await.0
+    }
+
+    async fn reconnect_if_stale<C, CFut, Cl, ClFut, E>(
+        &self,
+        stale_gen: u64,
+        connect: C,
+        close_old: Cl,
+    ) -> Result<(Arc<T>, u64), E>
+    where
+        C: FnOnce() -> CFut,
+        CFut: Future<Output = Result<T, E>>,
+        Cl: FnOnce(Arc<T>) -> ClFut,
+        ClFut: Future<Output = ()>,
+    {
+        let (fresh, next_gen, old) = {
+            let _reconnect_guard = self.reconnect_lock.lock().await;
+            let (cur, cur_gen) = self.get_with_gen().await;
+            if cur_gen != stale_gen {
+                return Ok((cur, cur_gen));
+            }
+            let fresh = Arc::new(connect().await?);
+            let next_gen = stale_gen.wrapping_add(1);
+            let old = {
+                let mut guard = self.state.write().await;
+                let (prev, _) = std::mem::replace(&mut *guard, (Arc::clone(&fresh), next_gen));
+                prev
+            };
+            (fresh, next_gen, old)
+        };
+        close_old(old).await;
+        Ok((fresh, next_gen))
+    }
+}
+
 /// Pure-Rust SMB3 client with zero OS-level drive mounts (works identically on Windows & Linux).
 /// Supports adaptive Large-MTU (`64 KiB`–`1 MiB`), multi-stream TCP striping (`1..=4`),
 /// multi-core parallel SMB3 encryption workers, and resumable `.part` auto-reconnect.
 pub struct Smb3StorageBackend {
     config: Smb3Config,
-    client: RwLock<Arc<Client>>,
+    client: SessionSlot<Client>,
     share_root: UncPath,
     base_subpath: String,
     negotiated: RwLock<Option<Smb3NegotiatedInfo>>,
@@ -255,7 +312,7 @@ impl Smb3StorageBackend {
 
         Ok(Self {
             config: config.clone(),
-            client: RwLock::new(Arc::new(client)),
+            client: SessionSlot::new(client),
             share_root,
             base_subpath,
             negotiated: RwLock::new(negotiated),
@@ -265,35 +322,47 @@ impl Smb3StorageBackend {
         })
     }
 
-    async fn active_client(&self) -> Arc<Client> {
-        Arc::clone(&*self.client.read().await)
+    async fn active_client_with_gen(&self) -> (Arc<Client>, u64) {
+        self.client.get_with_gen().await
     }
 
-    async fn reconnect_primary_client(&self) -> Result<Arc<Client>, StorageError> {
-        let (fresh_client, fresh_neg) =
-            Self::connect_raw_client(&self.config, &self.share_root).await?;
-        let fresh_arc = Arc::new(fresh_client);
-        let old_client = {
-            let mut guard = self.client.write().await;
-            std::mem::replace(&mut *guard, Arc::clone(&fresh_arc))
-        };
-        *self.negotiated.write().await = fresh_neg;
-        // Close stale primary client asynchronously without letting it block recovery.
-        let _ = tokio::time::timeout(Duration::from_secs(3), old_client.close()).await;
-        Ok(fresh_arc)
+    async fn active_client(&self) -> Arc<Client> {
+        self.client.get().await
+    }
+
+    async fn reconnect_primary_client_if_stale(
+        &self,
+        stale_gen: u64,
+    ) -> Result<(Arc<Client>, u64), StorageError> {
+        self.client
+            .reconnect_if_stale(
+                stale_gen,
+                || async {
+                    let (fresh_client, fresh_neg) =
+                        Self::connect_raw_client(&self.config, &self.share_root).await?;
+                    *self.negotiated.write().await = fresh_neg;
+                    Ok(fresh_client)
+                },
+                |old_client| async move {
+                    // Close stale primary client without letting it block recovery.
+                    let _ = tokio::time::timeout(Duration::from_secs(3), old_client.close()).await;
+                },
+            )
+            .await
     }
 
     /// Opens an SMB3 resource on the active primary connection, transparently reconnecting once
-    /// if a long-idle session was closed by a NAS idle timer or Tailscale NAT reset.
-    async fn open_with_stale_reconnect(
+    /// if a long-idle session was closed by a NAS idle timer or Tailscale NAT reset, returning
+    /// the resource together with the session generation that opened it.
+    async fn open_with_stale_reconnect_gen(
         &self,
         win_rel: &str,
         target: &UncPath,
         args: &FileCreateArgs,
-    ) -> Result<Resource, StorageError> {
-        let client = self.active_client().await;
+    ) -> Result<(Resource, u64), StorageError> {
+        let (client, client_gen) = self.active_client_with_gen().await;
         match client.create_file(target, args).await {
-            Ok(res) => Ok(res),
+            Ok(res) => Ok((res, client_gen)),
             Err(err) => {
                 let mapped = map_smb_error(win_rel, err);
                 if !is_retryable_smb_upload_error(&mapped, false) {
@@ -304,13 +373,25 @@ impl Smb3StorageBackend {
                     error = %mapped,
                     "Stale SMB3 session detected during open; reconnecting primary connection once"
                 );
-                let fresh = self.reconnect_primary_client().await?;
-                fresh
+                let (fresh, fresh_gen) = self.reconnect_primary_client_if_stale(client_gen).await?;
+                let res = fresh
                     .create_file(target, args)
                     .await
-                    .map_err(|e| map_smb_error(win_rel, e))
+                    .map_err(|e| map_smb_error(win_rel, e))?;
+                Ok((res, fresh_gen))
             }
         }
+    }
+
+    async fn open_with_stale_reconnect(
+        &self,
+        win_rel: &str,
+        target: &UncPath,
+        args: &FileCreateArgs,
+    ) -> Result<Resource, StorageError> {
+        self.open_with_stale_reconnect_gen(win_rel, target, args)
+            .await
+            .map(|(res, _)| res)
     }
 
     /// Returns the negotiated SMB3 dialect, cipher, and MTU capabilities from the active connection.
@@ -544,10 +625,13 @@ impl StorageBackend for Smb3StorageBackend {
         let mut force_baseline_mtu = false;
 
         let mut raw_file = raw_reader;
+        let mut active_gen = self.active_client_with_gen().await.1;
 
         for attempt in 0..=SMB_UPLOAD_MAX_RETRIES {
             let client = if attempt == 0 {
-                self.active_client().await
+                let (c, g) = self.active_client_with_gen().await;
+                active_gen = g;
+                c
             } else {
                 let backoff_secs = SMB_UPLOAD_RETRY_BACKOFF_SECS
                     .get(attempt - 1)
@@ -562,8 +646,11 @@ impl StorageBackend for Smb3StorageBackend {
                     "Reconnecting SMB3 session to resume interrupted upload"
                 );
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                match self.reconnect_primary_client().await {
-                    Ok(fresh_arc) => fresh_arc,
+                match self.reconnect_primary_client_if_stale(active_gen).await {
+                    Ok((fresh_arc, fresh_gen)) => {
+                        active_gen = fresh_gen;
+                        fresh_arc
+                    }
                     Err(err) => {
                         if attempt < SMB_UPLOAD_MAX_RETRIES
                             && is_retryable_smb_upload_error(&err, true)
@@ -582,8 +669,11 @@ impl StorageBackend for Smb3StorageBackend {
                     make_create_new_write_only()
                 };
                 let resource = if attempt == 0 {
-                    self.open_with_stale_reconnect(&win_rel, &target, &create_args)
-                        .await?
+                    let (res, opened_gen) = self
+                        .open_with_stale_reconnect_gen(&win_rel, &target, &create_args)
+                        .await?;
+                    active_gen = opened_gen;
+                    res
                 } else {
                     client
                         .create_file(&target, &create_args)
@@ -1154,9 +1244,10 @@ impl StorageBackend for Smb3StorageBackend {
             let mut known_len: Option<u64> = None;
             let mut throttle: Option<ProgressThrottle> = None;
             let mut on_progress_slot = on_progress;
+            let mut active_gen = self.active_client_with_gen().await.1;
 
             for attempt in 0..=SMB_UPLOAD_MAX_RETRIES {
-                if attempt > 0 {
+                let reconnected_client = if attempt > 0 {
                     let backoff_secs = SMB_UPLOAD_RETRY_BACKOFF_SECS
                         .get(attempt - 1)
                         .copied()
@@ -1170,25 +1261,36 @@ impl StorageBackend for Smb3StorageBackend {
                         "Reconnecting SMB3 session to resume interrupted download"
                     );
                     tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                    if let Err(err) = self.reconnect_primary_client().await {
-                        if attempt < SMB_UPLOAD_MAX_RETRIES
-                            && is_retryable_smb_upload_error(&err, false)
-                        {
-                            continue;
+                    match self.reconnect_primary_client_if_stale(active_gen).await {
+                        Ok((fresh_arc, fresh_gen)) => {
+                            active_gen = fresh_gen;
+                            Some(fresh_arc)
                         }
-                        return Err(err);
+                        Err(err) => {
+                            if attempt < SMB_UPLOAD_MAX_RETRIES
+                                && is_retryable_smb_upload_error(&err, false)
+                            {
+                                continue;
+                            }
+                            return Err(err);
+                        }
                     }
-                }
-
-                let resource = match if attempt == 0 {
-                    self.open_with_stale_reconnect(&win_rel, &target, &args)
-                        .await
                 } else {
-                    self.active_client()
-                        .await
+                    None
+                };
+
+                let resource = match if let Some(fresh_client) = reconnected_client {
+                    fresh_client
                         .create_file(&target, &args)
                         .await
                         .map_err(|err| map_smb_error(&win_rel, err))
+                } else {
+                    self.open_with_stale_reconnect_gen(&win_rel, &target, &args)
+                        .await
+                        .map(|(res, opened_gen)| {
+                            active_gen = opened_gen;
+                            res
+                        })
                 } {
                     Ok(res) => res,
                     Err(err) => {
@@ -3422,5 +3524,73 @@ mod smb3_tests {
             monotonic_progress.last().copied(),
             Some(skew_payload.len() as u64)
         );
+
+        // 8. Concurrent stale-session reconnect coordination performs a single reconnect and never closes healthy replacements.
+        let slot = Arc::new(SessionSlot::new(100usize));
+        let connect_calls = Arc::new(AtomicUsize::new(0));
+        let closed_ids = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let (_, gen0) = slot.get_with_gen().await;
+        assert_eq!(gen0, 0);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let s = Arc::clone(&slot);
+            let cc = Arc::clone(&connect_calls);
+            let cl = Arc::clone(&closed_ids);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                s.reconnect_if_stale(
+                    gen0,
+                    || {
+                        let cc = Arc::clone(&cc);
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let id = 200 + cc.fetch_add(1, Ordering::SeqCst);
+                            Ok::<usize, StorageError>(id)
+                        }
+                    },
+                    |old| {
+                        let cl = Arc::clone(&cl);
+                        async move {
+                            cl.lock().expect("lock").push(*old);
+                        }
+                    },
+                )
+                .await
+            }));
+        }
+        let r1 = handles.remove(0).await.unwrap().unwrap();
+        let r2 = handles.remove(0).await.unwrap().unwrap();
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*r1.0, 200);
+        assert_eq!(*r2.0, 200);
+        assert_eq!(r1.1, 1);
+        assert_eq!(r2.1, 1);
+        assert_eq!(*closed_ids.lock().unwrap(), vec![100]);
+
+        // A later failure observing generation 1 DOES reconnect and closes 200 (not 201).
+        let (r3_val, r3_gen) = slot
+            .reconnect_if_stale(
+                r1.1,
+                || async {
+                    let id = 200 + connect_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok::<usize, StorageError>(id)
+                },
+                |old| {
+                    let cl = Arc::clone(&closed_ids);
+                    async move {
+                        cl.lock().expect("lock").push(*old);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*r3_val, 201);
+        assert_eq!(r3_gen, 2);
+        assert_eq!(*slot.get().await, 201);
+        assert_eq!(*closed_ids.lock().unwrap(), vec![100, 200]);
     }
 }

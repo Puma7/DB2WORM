@@ -1249,9 +1249,15 @@ fn check_s3_status(op: &str, path: &str, status: reqwest::StatusCode) -> Result<
 }
 
 fn is_retryable_s3_part_status(status: reqwest::StatusCode) -> bool {
-    status.is_server_error()
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+    matches!(
+        status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+            | reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::REQUEST_TIMEOUT
+    )
 }
 
 fn choose_adaptive_s3_part_size(
@@ -2940,6 +2946,32 @@ mod tests {
             multipart_part_size_bytes: 1000,
         })
         .expect("backend");
+
+        // 0. Retryable HTTP status classifier retries transient 5xx/429/408 only (never 501/4xx).
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::BAD_GATEWAY
+        ));
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::GATEWAY_TIMEOUT
+        ));
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::REQUEST_TIMEOUT
+        ));
+        assert!(!is_retryable_s3_part_status(
+            reqwest::StatusCode::NOT_IMPLEMENTED
+        ));
+        assert!(!is_retryable_s3_part_status(
+            reqwest::StatusCode::BAD_REQUEST
+        ));
 
         // 1. Single PUT recovers from 503 AND 501 If-None-Match fallback.
         backend

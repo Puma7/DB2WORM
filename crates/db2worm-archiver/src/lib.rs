@@ -2219,12 +2219,17 @@ Attributes = D
     #[tokio::test]
     async fn read_stream_capped_rejects_oversized_output() {
         let big = [b'a'; 128];
-        let err = read_stream_capped(Some(&big[..]), 64).await.unwrap_err();
+        let err = read_stream_capped(Some(&big[..]), 64, "7-Zip")
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        let ok = read_stream_capped(Some(&big[..64]), 64).await.unwrap();
+        assert!(err.to_string().contains("7-Zip"));
+        let ok = read_stream_capped(Some(&big[..64]), 64, "7-Zip")
+            .await
+            .unwrap();
         assert_eq!(ok.len(), 64);
         assert!(
-            read_stream_capped::<&[u8]>(None, 64)
+            read_stream_capped::<&[u8]>(None, 64, "7-Zip")
                 .await
                 .unwrap()
                 .is_empty()

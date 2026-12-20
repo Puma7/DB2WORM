@@ -1306,6 +1306,39 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
     disk_guard: Option<&DiskGuardConfig>,
     progress: Option<&crate::JobProgressHandle>,
 ) -> Result<usize, PipelineError> {
+    replay_pending_uploads_with_options(
+        cfg,
+        archiver,
+        backend,
+        catalog,
+        database_name,
+        source_id,
+        archive_password,
+        observed_worm_level,
+        disk_guard,
+        progress,
+        false,
+    )
+    .await
+}
+
+/// Same as [`replay_pending_uploads_with_disk_guard_and_progress`], additionally propagating
+/// an explicit operator `override_stuck_part_breaker` flag to `UploadOptions` when recovering
+/// from WORM-locked `.part` leftovers.
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_pending_uploads_with_options(
+    cfg: &DaemonConfig,
+    archiver: Option<&SevenZipArchiver>,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: Option<&str>,
+    source_id: Option<&str>,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: Option<&DiskGuardConfig>,
+    progress: Option<&crate::JobProgressHandle>,
+    override_stuck_part_breaker: bool,
+) -> Result<usize, PipelineError> {
     let pending = list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?;
     if pending.is_empty() {
         return Ok(0);
@@ -2025,6 +2058,7 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
                     == RemoteVerifyMode::FullSha256,
                 local_recovery_sidecar_path: local_sidecar_path.clone(),
                 allow_idempotent_retry: true,
+                override_stuck_part_breaker,
                 ..Default::default()
             };
             let replay_label = format!("Replay: {}", manifest.archive_file_name);
@@ -2321,7 +2355,7 @@ pub async fn execute_backup_pipeline_with_options(
     // interrupted committed LOG or regular MS SQL FULL base for this DB so LSN and differential
     // chains remain intact (#20, #115)!
     if !opts.preflight_already_verified && !copy_only {
-        replay_pending_uploads_with_disk_guard_and_progress(
+        replay_pending_uploads_with_options(
             cfg,
             archiver,
             backend,
@@ -2332,6 +2366,7 @@ pub async fn execute_backup_pipeline_with_options(
             observed_worm_level,
             Some(disk_guard),
             opts.progress.as_ref(),
+            opts.override_stuck_part_breaker,
         )
         .await?;
     }
@@ -5612,8 +5647,16 @@ mod tests {
             "DB #2 cleanup MUST NEVER delete DB #1's pending .trn (#114)!"
         );
 
-        // 3) Replay DB #1's pending `ArchiveFormat::None` LOG with `archiver = None` -> succeeds (#115)!
-        let replayed = replay_pending_uploads(
+        // 3) Replay DB #1's pending `ArchiveFormat::None` LOG with `archiver = None` — first
+        //    verify stuck `.part` circuit breaker blocks replay without explicit override, then
+        //    succeeds when `override_stuck_part_breaker = true` (#115).
+        let log_tier_dir = db2worm_storage::join_rel(cfg.storage.subdir.as_str(), "LOG");
+        backend.ensure_dir(&log_tier_dir).await.unwrap();
+        for idx in 1..=3 {
+            let stuck_rel = db2worm_storage::join_rel(&log_tier_dir, &format!("stuck_{idx}.part"));
+            backend.write_bytes(&stuck_rel, b"locked").await.unwrap();
+        }
+        let breaker_err = replay_pending_uploads(
             &cfg,
             None,
             &backend,
@@ -5621,6 +5664,25 @@ mod tests {
             Some("db_one"),
             None,
             WormProtectionLevel::Configured,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            breaker_err,
+            PipelineError::Storage(db2worm_storage::StorageError::CircuitBreakerTripped { .. })
+        ));
+        let replayed = replay_pending_uploads_with_options(
+            &cfg,
+            None,
+            &backend,
+            &catalog,
+            Some("db_one"),
+            None,
+            None,
+            WormProtectionLevel::Configured,
+            None,
+            None,
+            true,
         )
         .await
         .unwrap();
