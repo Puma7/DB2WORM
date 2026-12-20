@@ -9136,4 +9136,867 @@ mod tests {
                 .is_empty()
         );
     }
+
+    struct HookedStandbyExecutor<'a> {
+        inner: &'a MockStandbyExecutor,
+        assert_ponr_on_sql: Option<crate::JobCancelHandle>,
+        cancel_on_query_dirs: Option<crate::JobCancelHandle>,
+        cancel_on_filelist: Option<crate::JobCancelHandle>,
+        assert_ponr_on_pg: Option<crate::JobCancelHandle>,
+    }
+
+    impl<'a> HookedStandbyExecutor<'a> {
+        fn new(inner: &'a MockStandbyExecutor) -> Self {
+            Self {
+                inner,
+                assert_ponr_on_sql: None,
+                cancel_on_query_dirs: None,
+                cancel_on_filelist: None,
+                assert_ponr_on_pg: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StandbyTargetExecutor for HookedStandbyExecutor<'_> {
+        async fn query_mssql_db_state(&self, db_name: &str) -> Result<TargetDbState, String> {
+            self.inner.query_mssql_db_state(db_name).await
+        }
+        async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
+            if let Some(ref handle) = self.cancel_on_query_dirs {
+                handle
+                    .try_request_cancel()
+                    .expect("query_mssql_default_dirs must be pre-commit cancellable");
+            }
+            self.inner.query_mssql_default_dirs().await
+        }
+        async fn read_mssql_filelist(
+            &self,
+            server_backup_path: &str,
+        ) -> Result<Vec<MsSqlLogicalFile>, String> {
+            if let Some(ref handle) = self.cancel_on_filelist {
+                handle
+                    .try_request_cancel()
+                    .expect("read_mssql_filelist must be pre-commit cancellable");
+            }
+            self.inner.read_mssql_filelist(server_backup_path).await
+        }
+        async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
+            self.inner.disconnect_mssql_sessions(db_name).await
+        }
+        async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
+            if let Some(ref handle) = self.assert_ponr_on_sql {
+                assert_eq!(
+                    handle.try_request_cancel(),
+                    Err(crate::ProtectedCancelPhase::RestoreCommitting),
+                    "SQL RESTORE must run inside RestoreCommitting Point of No Return"
+                );
+            }
+            self.inner.execute_mssql_sql(sql).await
+        }
+        async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
+            self.inner.run_mssql_checkdb(db_name).await
+        }
+        async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String> {
+            self.inner.drop_mssql_database(db_name).await
+        }
+        async fn promote_mssql_database(&self, db_name: &str) -> Result<(), String> {
+            self.inner.promote_mssql_database(db_name).await
+        }
+        async fn restore_and_verify_postgres(
+            &self,
+            target_db: &str,
+            dump_path: &Path,
+            overwrite_existing: bool,
+            drop_after: bool,
+        ) -> Result<String, String> {
+            if let Some(ref handle) = self.assert_ponr_on_pg {
+                assert_eq!(
+                    handle.try_request_cancel(),
+                    Err(crate::ProtectedCancelPhase::RestoreCommitting),
+                    "pg_restore must run inside RestoreCommitting Point of No Return"
+                );
+            }
+            self.inner
+                .restore_and_verify_postgres(target_db, dump_path, overwrite_existing, drop_after)
+                .await
+        }
+    }
+
+    struct CancelOnReadBackend<'a> {
+        inner: &'a db2worm_storage::LocalStorageBackend,
+        needle: String,
+        cancel_handle: crate::JobCancelHandle,
+    }
+
+    #[async_trait]
+    impl StorageBackend for CancelOnReadBackend<'_> {
+        async fn ensure_dir(&self, rel_dir: &str) -> Result<(), db2worm_storage::StorageError> {
+            self.inner.ensure_dir(rel_dir).await
+        }
+        async fn list_dir(
+            &self,
+            rel_dir: &str,
+        ) -> Result<Vec<db2worm_storage::RemoteEntry>, db2worm_storage::StorageError> {
+            self.inner.list_dir(rel_dir).await
+        }
+        async fn write_file_from_local(
+            &self,
+            local_path: &Path,
+            rel_dest: &str,
+        ) -> Result<u64, db2worm_storage::StorageError> {
+            self.inner.write_file_from_local(local_path, rel_dest).await
+        }
+        async fn write_bytes(
+            &self,
+            rel_dest: &str,
+            data: &[u8],
+        ) -> Result<(), db2worm_storage::StorageError> {
+            self.inner.write_bytes(rel_dest, data).await
+        }
+        async fn read_bytes(
+            &self,
+            rel_path: &str,
+        ) -> Result<Vec<u8>, db2worm_storage::StorageError> {
+            self.inner.read_bytes(rel_path).await
+        }
+        async fn read_file_to_local(
+            &self,
+            rel_path: &str,
+            local_dest: &Path,
+        ) -> Result<u64, db2worm_storage::StorageError> {
+            let res = self.inner.read_file_to_local(rel_path, local_dest).await;
+            if rel_path.contains(&self.needle) {
+                self.cancel_handle
+                    .try_request_cancel()
+                    .expect("download stage must be pre-commit cancellable");
+            }
+            res
+        }
+        async fn file_size(
+            &self,
+            rel_path: &str,
+        ) -> Result<Option<u64>, db2worm_storage::StorageError> {
+            self.inner.file_size(rel_path).await
+        }
+        async fn rename_no_replace(
+            &self,
+            from_rel: &str,
+            to_rel: &str,
+        ) -> Result<(), db2worm_storage::StorageError> {
+            self.inner.rename_no_replace(from_rel, to_rel).await
+        }
+        async fn overwrite_existing(
+            &self,
+            rel_path: &str,
+            data: &[u8],
+        ) -> Result<(), db2worm_storage::StorageError> {
+            self.inner.overwrite_existing(rel_path, data).await
+        }
+        async fn delete_file(&self, rel_path: &str) -> Result<(), db2worm_storage::StorageError> {
+            self.inner.delete_file(rel_path).await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_raw_test_backup(
+        backend: &db2worm_storage::LocalStorageBackend,
+        worm_dir: &Path,
+        db_name: &str,
+        engine: DatabaseEngine,
+        kind: BackupKind,
+        ext: &str,
+        payload: &[u8],
+        created_at: DateTime<Utc>,
+        lsn: Option<MsSqlLsnMetadata>,
+    ) -> BackupManifest {
+        let id = BackupId::new();
+        let fname = format!("{db_name}_{}_{id}.{ext}", kind.as_str());
+        let dir_rel = format!("DB2WORM/{db_name}/{}", kind.as_str());
+        backend.ensure_dir(&dir_rel).await.unwrap();
+        backend
+            .write_bytes(&format!("{dir_rel}/{fname}"), payload)
+            .await
+            .unwrap();
+        let (sha, _) = db2worm_core::sha256_file(&worm_dir.join(&dir_rel).join(&fname)).unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: id,
+            engine,
+            database_name: db_name.to_string(),
+            backup_kind: kind,
+            is_copy_only: false,
+            created_at_utc: created_at,
+            created_at_epoch: created_at.timestamp(),
+            archive_file_name: fname,
+            archive_size_bytes: payload.len() as u64,
+            archive_sha256: sha,
+            original_file_name: format!("{db_name}_{}.{ext}", kind.as_str()),
+            original_size_bytes: payload.len() as u64,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 0,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: lsn,
+            tool_version: "1.0.0".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+        backend
+            .write_bytes(
+                &format!("{dir_rel}/{}", manifest.manifest_file_name()),
+                manifest.to_pretty_json().unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+        manifest
+    }
+
+    #[tokio::test]
+    async fn disaster_restore_progress_happy_paths_and_pre_ponr_cancel() {
+        let dir = tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+        let t0 = Utc::now() - chrono::Duration::minutes(5);
+
+        publish_raw_test_backup(
+            &backend,
+            &worm_dir,
+            "DrErp",
+            DatabaseEngine::MsSql,
+            BackupKind::Full,
+            "bak",
+            b"MSSQL-DR-PROGRESS-FULL",
+            t0,
+            Some(MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "150".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-dr-prog-full".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-dr-prog".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+        publish_raw_test_backup(
+            &backend,
+            &worm_dir,
+            "DrPg",
+            DatabaseEngine::PostgreSql,
+            BackupKind::Full,
+            "dump",
+            b"PGDMP-DR-PROGRESS-FULL",
+            t0,
+            None,
+        )
+        .await;
+
+        let mssql_conn = DbmsConnectionConfig {
+            id: "sql-dr-prog".to_string(),
+            name: "DR SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "10.0.0.61".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let pg_conn = DbmsConnectionConfig {
+            id: "pg-dr-prog".to_string(),
+            name: "DR PG".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            port: Some(5432),
+            ..mssql_conn.clone()
+        };
+        let coord = crate::JobCoordinator::new();
+
+        // 1) MS SQL DR happy path with Some(&progress): locks RestoreCommitting during SQL RESTORE!
+        let mock_ok = MockStandbyExecutor::new();
+        let op1 = OperationId::new();
+        let cancel1 = crate::JobCancelHandle::new();
+        let prog1 = coord.make_progress_handle(op1, cancel1.clone());
+        let mut hooked_ok = HookedStandbyExecutor::new(&mock_ok);
+        hooked_ok.assert_ponr_on_sql = Some(cancel1);
+        let req_ms = DisasterRestoreRequest {
+            source_worm_subdir: "DB2WORM".to_string(),
+            source_database: "DrErp".to_string(),
+            source_id: None,
+            target_database: "DrErp_Recovered".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: true,
+        };
+        let out1 = execute_one_time_disaster_restore_with_executor_and_progress(
+            &req_ms,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked_ok,
+            op1,
+            Some(&prog1),
+        )
+        .await;
+        assert!(out1.passed);
+        assert!(!out1.cancelled);
+        assert_eq!(out1.checkdb_passed, Some(true));
+        assert_eq!(mock_ok.executed_sql.lock().unwrap().len(), 1);
+
+        // 2) MS SQL DR cancelled right AFTER staging, right BEFORE enter_restore_point_of_no_return!
+        let mock_cancel = MockStandbyExecutor::new();
+        let op2 = OperationId::new();
+        let cancel2 = crate::JobCancelHandle::new();
+        let prog2 = coord.make_progress_handle(op2, cancel2.clone());
+        let mut hooked_cancel = HookedStandbyExecutor::new(&mock_cancel);
+        hooked_cancel.cancel_on_query_dirs = Some(cancel2);
+        let out2 = execute_one_time_disaster_restore_with_executor_and_progress(
+            &req_ms,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked_cancel,
+            op2,
+            Some(&prog2),
+        )
+        .await;
+        assert!(out2.cancelled);
+        assert!(!out2.passed);
+        assert!(mock_cancel.executed_sql.lock().unwrap().is_empty());
+        assert!(
+            !data_dir
+                .join("standby_work")
+                .join(format!("disaster_{op2}"))
+                .exists()
+        );
+
+        // 3) PostgreSQL DR happy path with Some(&progress) + mid-download cancel
+        let mock_pg = MockStandbyExecutor::new();
+        let op3 = OperationId::new();
+        let cancel3 = crate::JobCancelHandle::new();
+        let prog3 = coord.make_progress_handle(op3, cancel3.clone());
+        let mut hooked_pg = HookedStandbyExecutor::new(&mock_pg);
+        hooked_pg.assert_ponr_on_pg = Some(cancel3);
+        let req_pg = DisasterRestoreRequest {
+            source_worm_subdir: "DB2WORM".to_string(),
+            source_database: "DrPg".to_string(),
+            source_id: None,
+            target_database: "drpg_recovered".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: true,
+        };
+        let out3 = execute_one_time_disaster_restore_with_executor_and_progress(
+            &req_pg,
+            &pg_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked_pg,
+            op3,
+            Some(&prog3),
+        )
+        .await;
+        assert!(out3.passed);
+        assert!(!out3.cancelled);
+        assert_eq!(mock_pg.pg_calls.lock().unwrap().len(), 1);
+
+        let mock_pg_cancel = MockStandbyExecutor::new();
+        let op4 = OperationId::new();
+        let cancel4 = crate::JobCancelHandle::new();
+        let prog4 = coord.make_progress_handle(op4, cancel4.clone());
+        let cancel_backend = CancelOnReadBackend {
+            inner: &backend,
+            needle: "DrPg_FULL_".to_string(),
+            cancel_handle: cancel4,
+        };
+        let out4 = execute_one_time_disaster_restore_with_executor_and_progress(
+            &req_pg,
+            &pg_conn,
+            &cancel_backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &mock_pg_cancel,
+            op4,
+            Some(&prog4),
+        )
+        .await;
+        assert!(out4.cancelled);
+        assert!(mock_pg_cancel.pg_calls.lock().unwrap().is_empty());
+        assert!(
+            !data_dir
+                .join("standby_work")
+                .join(format!("disaster_{op4}"))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_mssql_progress_spur1_commit_then_spur2_checkdb_cancel() {
+        let dir = tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+        let mock = MockStandbyExecutor::new();
+        let t0 = Utc::now() - chrono::Duration::minutes(10);
+        let t1 = Utc::now() - chrono::Duration::minutes(2);
+
+        publish_raw_test_backup(
+            &backend,
+            &worm_dir,
+            "ErpStandby",
+            DatabaseEngine::MsSql,
+            BackupKind::Full,
+            "bak",
+            b"MSSQL-SB-FULL-PAYLOAD",
+            t0,
+            Some(MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "150".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-sb-full".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-sb".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        let mssql_conn = DbmsConnectionConfig {
+            id: "sql-sb-prog".to_string(),
+            name: "Standby SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "10.0.0.62".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let mut task = RestoreMirrorTaskConfig {
+            id: "rt-sb-prog".to_string(),
+            name: "MS SQL Standby Progress".to_string(),
+            enabled: true,
+            source_job_id: None,
+            source_database: "ErpStandby".to_string(),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_connection_id: "sql-sb-prog".to_string(),
+            target_database_name: None,
+            restore_mode: RestoreMirrorMode::NoRecovery,
+            relocate_data_dir: None,
+            overwrite_existing: true,
+            run_after_backup: false,
+            poll_interval_minutes: 10,
+            verify_checkdb: true,
+            checkdb_hour_utc: None,
+        };
+        let coord = crate::JobCoordinator::new();
+
+        // 1) Initial FullReseed + Spur 2 CHECKDB with Some(&progress)
+        let op1 = OperationId::new();
+        let cancel1 = crate::JobCancelHandle::new();
+        let prog1 = coord.make_progress_handle(op1, cancel1.clone());
+        let mut hooked1 = HookedStandbyExecutor::new(&mock);
+        hooked1.assert_ponr_on_sql = Some(cancel1);
+        let sum1 = execute_standby_task_with_executor_and_progress(
+            &task,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked1,
+            false,
+            op1,
+            Some(&prog1),
+        )
+        .await;
+        assert!(!sum1.cancelled);
+        assert!(sum1.failed_dbs.is_empty());
+        assert_eq!(sum1.succeeded_dbs, vec!["ErpStandby".to_string()]);
+        assert!(sum1.results[0].checkdb_ran);
+        assert_eq!(sum1.results[0].checkdb_passed, Some(true));
+
+        // 2) Publish incremental LOG with embedded logical_files so Spur 1 commits WITHOUT calling
+        //    read_mssql_filelist, releases Point of No Return, and Spur 2 CHECKDB cancels during
+        //    read_mssql_filelist BEFORE touching `_DB2WORM_Check`!
+        publish_raw_test_backup(
+            &backend,
+            &worm_dir,
+            "ErpStandby",
+            DatabaseEngine::MsSql,
+            BackupKind::Log,
+            "trn",
+            b"MSSQL-SB-LOG-PAYLOAD",
+            t1,
+            Some(MsSqlLsnMetadata {
+                first_lsn: "200".to_string(),
+                last_lsn: "300".to_string(),
+                checkpoint_lsn: "250".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-sb-log".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-sb".to_string(),
+                is_damaged: false,
+                logical_files: vec![
+                    MsSqlLogicalFile {
+                        logical_name: "eazy_Data".to_string(),
+                        physical_name: r"C:\Old\eazy.mdf".to_string(),
+                        file_type: "D".to_string(),
+                        size_bytes: None,
+                    },
+                    MsSqlLogicalFile {
+                        logical_name: "eazy_Log".to_string(),
+                        physical_name: r"C:\Old\eazy_log.ldf".to_string(),
+                        file_type: "L".to_string(),
+                        size_bytes: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+        )
+        .await;
+        mock.executed_sql.lock().unwrap().clear();
+
+        let op2 = OperationId::new();
+        let cancel2 = crate::JobCancelHandle::new();
+        let prog2 = coord.make_progress_handle(op2, cancel2.clone());
+        let mut hooked2 = HookedStandbyExecutor::new(&mock);
+        hooked2.assert_ponr_on_sql = Some(cancel2.clone());
+        hooked2.cancel_on_filelist = Some(cancel2);
+        let sum2 = execute_standby_task_with_executor_and_progress(
+            &task,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked2,
+            true,
+            op2,
+            Some(&prog2),
+        )
+        .await;
+        assert!(sum2.cancelled);
+        assert_eq!(sum2.alert_decision, "cancelled");
+        assert!(sum2.failed_dbs.is_empty());
+        assert_eq!(sum2.results[0].sync_action, "incremental");
+        assert!(!sum2.results[0].checkdb_ran);
+        assert!(
+            mock.executed_sql
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|s| !s.contains("_DB2WORM_Check")),
+            "Spur 2 CHECKDB must not restore check DB when cancelled after Spur 1"
+        );
+        let saved = StandbyStateStore::load(&data_dir);
+        let entry = saved.get("rt-sb-prog", "ErpStandby").unwrap();
+        assert_eq!(entry.applied_last_lsn.as_deref(), Some("300"));
+        assert!(entry.last_error.is_none());
+
+        // 3) UpToDate Spur 1 + Spur 2 CHECKDB cancelled before commit -> returns sync_action = cancelled
+        let op3 = OperationId::new();
+        let cancel3 = crate::JobCancelHandle::new();
+        let prog3 = coord.make_progress_handle(op3, cancel3.clone());
+        let mut hooked3 = HookedStandbyExecutor::new(&mock);
+        hooked3.cancel_on_filelist = Some(cancel3);
+        let sum3 = execute_standby_task_with_executor_and_progress(
+            &task,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked3,
+            true,
+            op3,
+            Some(&prog3),
+        )
+        .await;
+        assert!(sum3.cancelled);
+        assert_eq!(sum3.results[0].sync_action, "cancelled");
+        assert!(sum3.failed_dbs.is_empty());
+
+        // 4) TransitionToStandby: cancelled right before PONR, then happy path entering PONR
+        task.restore_mode = RestoreMirrorMode::Standby;
+        task.verify_checkdb = false;
+        mock.executed_sql.lock().unwrap().clear();
+
+        let op4 = OperationId::new();
+        let cancel4 = crate::JobCancelHandle::new();
+        let prog4 = coord.make_progress_handle(op4, cancel4.clone());
+        let mut hooked4 = HookedStandbyExecutor::new(&mock);
+        hooked4.cancel_on_query_dirs = Some(cancel4);
+        let sum4 = execute_standby_task_with_executor_and_progress(
+            &task,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked4,
+            false,
+            op4,
+            Some(&prog4),
+        )
+        .await;
+        assert!(sum4.cancelled);
+        assert!(mock.executed_sql.lock().unwrap().is_empty());
+
+        let op5 = OperationId::new();
+        let cancel5 = crate::JobCancelHandle::new();
+        let prog5 = coord.make_progress_handle(op5, cancel5.clone());
+        let mut hooked5 = HookedStandbyExecutor::new(&mock);
+        hooked5.assert_ponr_on_sql = Some(cancel5);
+        let sum5 = execute_standby_task_with_executor_and_progress(
+            &task,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked5,
+            false,
+            op5,
+            Some(&prog5),
+        )
+        .await;
+        assert!(!sum5.cancelled);
+        assert!(sum5.failed_dbs.is_empty());
+        assert_eq!(sum5.results[0].sync_action, "mode_transition");
+        assert!(
+            mock.executed_sql
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("WITH STANDBY"))
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_postgres_progress_and_wildcard_between_dbs_cancel() {
+        let dir = tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+        let t0 = Utc::now() - chrono::Duration::minutes(5);
+
+        publish_raw_test_backup(
+            &backend,
+            &worm_dir,
+            "PgAlpha",
+            DatabaseEngine::PostgreSql,
+            BackupKind::Full,
+            "dump",
+            b"PGDMP-ALPHA-STANDBY",
+            t0,
+            None,
+        )
+        .await;
+        publish_raw_test_backup(
+            &backend,
+            &worm_dir,
+            "PgBeta",
+            DatabaseEngine::PostgreSql,
+            BackupKind::Full,
+            "dump",
+            b"PGDMP-BETA-STANDBY",
+            t0,
+            None,
+        )
+        .await;
+
+        let pg_conn = DbmsConnectionConfig {
+            id: "pg-sb-prog".to_string(),
+            name: "Standby PG".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "10.0.0.63".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let coord = crate::JobCoordinator::new();
+
+        // 1) Single-DB PG standby: initial sync under RestoreCommitting + isolated force_verify
+        let single_task = RestoreMirrorTaskConfig {
+            id: "rt-pg-prog".to_string(),
+            name: "PG Standby".to_string(),
+            enabled: true,
+            source_job_id: None,
+            source_database: "PgAlpha".to_string(),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_connection_id: "pg-sb-prog".to_string(),
+            target_database_name: None,
+            restore_mode: RestoreMirrorMode::Recovery,
+            relocate_data_dir: None,
+            overwrite_existing: true,
+            run_after_backup: false,
+            poll_interval_minutes: 10,
+            verify_checkdb: true,
+            checkdb_hour_utc: None,
+        };
+        let mock1 = MockStandbyExecutor::new();
+        let op1 = OperationId::new();
+        let cancel1 = crate::JobCancelHandle::new();
+        let prog1 = coord.make_progress_handle(op1, cancel1.clone());
+        let mut hooked1 = HookedStandbyExecutor::new(&mock1);
+        hooked1.assert_ponr_on_pg = Some(cancel1);
+        let sum1 = execute_standby_task_with_executor_and_progress(
+            &single_task,
+            &pg_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked1,
+            false,
+            op1,
+            Some(&prog1),
+        )
+        .await;
+        assert!(!sum1.cancelled);
+        assert!(sum1.failed_dbs.is_empty());
+        assert_eq!(sum1.succeeded_dbs, vec!["PgAlpha".to_string()]);
+
+        // Up-to-date + force_verify cancelled during dump download before isolated check DB commit
+        let mock2 = MockStandbyExecutor::new();
+        let op2 = OperationId::new();
+        let cancel2 = crate::JobCancelHandle::new();
+        let prog2 = coord.make_progress_handle(op2, cancel2.clone());
+        let cancel_backend2 = CancelOnReadBackend {
+            inner: &backend,
+            needle: "PgAlpha_FULL_".to_string(),
+            cancel_handle: cancel2,
+        };
+        let sum2 = execute_standby_task_with_executor_and_progress(
+            &single_task,
+            &pg_conn,
+            &cancel_backend2,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &mock2,
+            true,
+            op2,
+            Some(&prog2),
+        )
+        .await;
+        assert!(sum2.cancelled);
+        assert!(mock2.pg_calls.lock().unwrap().is_empty());
+
+        // Up-to-date + force_verify happy path executes isolated check DB under RestoreCommitting
+        let op3 = OperationId::new();
+        let cancel3 = crate::JobCancelHandle::new();
+        let prog3 = coord.make_progress_handle(op3, cancel3.clone());
+        let mut hooked3 = HookedStandbyExecutor::new(&mock2);
+        hooked3.assert_ponr_on_pg = Some(cancel3);
+        let sum3 = execute_standby_task_with_executor_and_progress(
+            &single_task,
+            &pg_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked3,
+            true,
+            op3,
+            Some(&prog3),
+        )
+        .await;
+        assert!(!sum3.cancelled);
+        assert!(sum3.failed_dbs.is_empty());
+        assert_eq!(mock2.pg_calls.lock().unwrap().len(), 1);
+        assert!(mock2.pg_calls.lock().unwrap()[0].2);
+
+        // 2) Wildcard `*` standby: DB 1 (PgAlpha) succeeds, DB 2 (PgBeta) cancels pre-commit!
+        let wild_task = RestoreMirrorTaskConfig {
+            id: "rt-pg-wild".to_string(),
+            source_database: "*".to_string(),
+            ..single_task
+        };
+        let mock_w = MockStandbyExecutor::new();
+        let op_w = OperationId::new();
+        let cancel_w = crate::JobCancelHandle::new();
+        let prog_w = coord.make_progress_handle(op_w, cancel_w.clone());
+        let mut hooked_w = HookedStandbyExecutor::new(&mock_w);
+        hooked_w.assert_ponr_on_pg = Some(cancel_w.clone());
+        let cancel_backend_w = CancelOnReadBackend {
+            inner: &backend,
+            needle: "PgBeta_FULL_".to_string(),
+            cancel_handle: cancel_w,
+        };
+        let sum_w = execute_standby_task_with_executor_and_progress(
+            &wild_task,
+            &pg_conn,
+            &cancel_backend_w,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &hooked_w,
+            false,
+            op_w,
+            Some(&prog_w),
+        )
+        .await;
+        assert!(sum_w.cancelled);
+        assert_eq!(sum_w.alert_decision, "cancelled");
+        assert!(sum_w.failed_dbs.is_empty());
+        assert_eq!(sum_w.succeeded_dbs, vec!["PgAlpha".to_string()]);
+        assert_eq!(mock_w.pg_calls.lock().unwrap().len(), 1);
+        assert!(
+            !data_dir
+                .join("standby_work")
+                .join(format!("{op_w}_PgBeta"))
+                .exists()
+        );
+    }
 }
