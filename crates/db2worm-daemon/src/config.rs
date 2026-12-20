@@ -1116,11 +1116,16 @@ trust_server_certificate = true\n"
         );
 
         // TailscaleStrict + AutoInTailscale + literal Tailscale IPv4 or IPv6 succeeds
-        let mut ok_v4 = DaemonConfig::default();
-        ok_v4.network_profile = NetworkProfile::TailscaleStrict;
-        ok_v4.storage.smb_unc = Some(r"\\100.64.12.34\sqlbackup".to_string());
-        ok_v4.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
-        ok_v4.storage.remote_verify_mode = RemoteVerifyMode::SizeAndManifestOnly;
+        let ok_v4 = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            storage: StorageTargetConfig {
+                smb_unc: Some(r"\\100.64.12.34\sqlbackup".to_string()),
+                smb_transport_encryption: SmbTransportEncryption::AutoInTailscale,
+                remote_verify_mode: RemoteVerifyMode::SizeAndManifestOnly,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(ok_v4.validate().is_ok());
         let roundtrip: DaemonConfig = toml::from_str(&ok_v4.to_pretty_toml().unwrap()).unwrap();
         assert_eq!(
@@ -1158,19 +1163,29 @@ trust_server_certificate = true\n"
         assert!(blank_s3.validate().is_err());
 
         // Local or S3 target under TailscaleStrict does not fail SMB Tailscale-IP check
-        let mut local_ok = DaemonConfig::default();
-        local_ok.network_profile = NetworkProfile::TailscaleStrict;
-        local_ok.storage.local_path = Some(PathBuf::from("/tmp/worm"));
-        local_ok.storage.smb_unc = None;
-        local_ok.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
+        let local_ok = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            storage: StorageTargetConfig {
+                local_path: Some(PathBuf::from("/tmp/worm")),
+                smb_unc: None,
+                smb_transport_encryption: SmbTransportEncryption::AutoInTailscale,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(local_ok.validate().is_ok());
 
-        let mut s3_ok = DaemonConfig::default();
-        s3_ok.network_profile = NetworkProfile::TailscaleStrict;
-        s3_ok.storage.smb_unc = None;
-        s3_ok.storage.s3_endpoint = Some("https://s3.eu-central-1.amazonaws.com".to_string());
-        s3_ok.storage.s3_bucket = Some("worm-bucket".to_string());
-        s3_ok.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
+        let s3_ok = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            storage: StorageTargetConfig {
+                smb_unc: None,
+                s3_endpoint: Some("https://s3.eu-central-1.amazonaws.com".to_string()),
+                s3_bucket: Some("worm-bucket".to_string()),
+                smb_transport_encryption: SmbTransportEncryption::AutoInTailscale,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(s3_ok.validate().is_ok());
     }
 }

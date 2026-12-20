@@ -5593,8 +5593,10 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         // 1. Defense-in-depth runtime SMB3 encryption guard
-        let mut cfg = DaemonConfig::default();
-        cfg.network_profile = NetworkProfile::TailscaleStrict;
+        let mut cfg = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            ..Default::default()
+        };
         cfg.storage.smb_unc = Some(r"\\100.64.10.20\sqlbackup".to_string());
         cfg.storage.smb_transport_encryption = SmbTransportEncryption::Required;
         assert!(effective_smb_require_encryption(&cfg));
@@ -5740,6 +5742,7 @@ mod tests {
             WormProtectionLevel::Configured,
             &guard,
             &PipelineExecutionOptions {
+                archive_format: ArchiveFormat::None,
                 preflight_already_verified: true,
                 ..Default::default()
             },

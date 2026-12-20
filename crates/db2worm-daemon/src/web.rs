@@ -15090,8 +15090,10 @@ mod tests {
         );
 
         // 4. Wizard fail-safe helper resets `AutoInTailscale` -> `Required` when switching to OfflineLan
-        let mut wiz_cfg = DaemonConfig::default();
-        wiz_cfg.network_profile = NetworkProfile::TailscaleStrict;
+        let mut wiz_cfg = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            ..Default::default()
+        };
         wiz_cfg.storage.smb_unc = Some(r"\\100.64.10.20\sqlbackup".to_string());
         wiz_cfg.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
         apply_wizard_storage_and_notify(
