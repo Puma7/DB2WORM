@@ -89,6 +89,9 @@ pub struct UploadOptions {
     pub subfolder_per_database: bool,
     /// Optional local path to the verified recovery sidecar (`.lzf` / `.lzr`) when `manifest.recovery_sidecar` is `Some`.
     pub local_recovery_sidecar_path: Option<PathBuf>,
+    /// Explicitly permits idempotent verification/reuse of already-published WORM objects on crash-recovery
+    /// replay (`replay_pending_uploads`). Fresh uploads keep this `false` so duplicate destinations always fail closed (#50).
+    pub allow_idempotent_retry: bool,
 }
 
 impl Default for UploadOptions {
@@ -102,6 +105,7 @@ impl Default for UploadOptions {
             verify_remote_archive_sha256: true,
             subfolder_per_database: true,
             local_recovery_sidecar_path: None,
+            allow_idempotent_retry: false,
         }
     }
 }
@@ -235,9 +239,9 @@ pub async fn upload_backup_atomic_with_options(
     };
 
     // Idempotent completion after a crash between publishing `.manifest.json` and clearing the
-    // local `pending_uploads` journal: if the exact same manifest is already committed remotely,
-    // verify the full archive (+ optional sidecar) contents by SHA-256 before returning success.
-    if backend.file_size(&manifest_rel).await?.is_some() {
+    // local `pending_uploads` journal: only enabled when `options.allow_idempotent_retry` is set,
+    // preserving fail-closed duplicate rejection (#50) for normal uploads.
+    if options.allow_idempotent_retry && backend.file_size(&manifest_rel).await?.is_some() {
         let remote_manifest = read_remote_manifest_checked(backend, &manifest_rel)
             .await
             .map_err(|_| StorageError::AlreadyExists(manifest_rel.clone()))?;
@@ -274,7 +278,7 @@ pub async fn upload_backup_atomic_with_options(
         });
     }
 
-    let allow_pair_reuse = sidecar_plan.is_some();
+    let allow_pair_reuse = options.allow_idempotent_retry && sidecar_plan.is_some();
 
     let archive_sha_verified = upload_single_object_atomic(
         backend,
@@ -2015,17 +2019,27 @@ mod protocol_tests {
             Err(StorageError::RemoteChecksumMismatch { .. })
         ));
 
-        // 5. WORM idempotent pair retry: archive already exists without manifest -> retry succeeds!
+        // 5. WORM idempotent pair retry (`allow_idempotent_retry = true`): archive already exists
+        //    without manifest -> retry verifies existing archive SHA-256 and finishes pair + manifest!
+        let retry_opts = UploadOptions {
+            allow_idempotent_retry: true,
+            ..opts.clone()
+        };
         let nas_retry = LocalStorageBackend::new(dir.path().join("nas_retry")).unwrap();
         nas_retry.ensure_dir("DB2WORM/erp/FULL").await.unwrap();
         nas_retry
             .write_file_from_local(&archive, "DB2WORM/erp/FULL/orders.7z")
             .await
             .unwrap();
-        let retry_out =
-            upload_backup_atomic_with_options(&nas_retry, "DB2WORM", &archive, &manifest, &opts)
-                .await
-                .unwrap();
+        let retry_out = upload_backup_atomic_with_options(
+            &nas_retry,
+            "DB2WORM",
+            &archive,
+            &manifest,
+            &retry_opts,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             retry_out.recovery_sidecar_rel_path.as_deref(),
             Some("DB2WORM/erp/FULL/orders.7z.lzf")
@@ -2039,11 +2053,21 @@ mod protocol_tests {
         );
 
         // 6. Full post-manifest idempotent retry succeeds when archive+sidecar+manifest already exist
-        //    and match, but rejects a conflicting BackupId or corrupted existing object!
-        let post_manifest_out =
+        //    and match, rejects non-retry duplicates, and rejects conflicting BackupId or corrupt sidecar!
+        assert!(matches!(
             upload_backup_atomic_with_options(&nas_retry, "DB2WORM", &archive, &manifest, &opts)
-                .await
-                .unwrap();
+                .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+        let post_manifest_out = upload_backup_atomic_with_options(
+            &nas_retry,
+            "DB2WORM",
+            &archive,
+            &manifest,
+            &retry_opts,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             post_manifest_out.manifest_rel_path,
             "DB2WORM/erp/FULL/orders.7z.manifest.json"
@@ -2056,8 +2080,14 @@ mod protocol_tests {
         let mut conflicting = manifest.clone();
         conflicting.backup_id = BackupId::new();
         assert!(matches!(
-            upload_backup_atomic_with_options(&nas_retry, "DB2WORM", &archive, &conflicting, &opts)
-                .await,
+            upload_backup_atomic_with_options(
+                &nas_retry,
+                "DB2WORM",
+                &archive,
+                &conflicting,
+                &retry_opts
+            )
+            .await,
             Err(StorageError::AlreadyExists(_))
         ));
 
@@ -2075,8 +2105,14 @@ mod protocol_tests {
         )
         .unwrap();
         assert!(matches!(
-            upload_backup_atomic_with_options(&nas_post_bad, "DB2WORM", &archive, &manifest, &opts)
-                .await,
+            upload_backup_atomic_with_options(
+                &nas_post_bad,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &retry_opts
+            )
+            .await,
             Err(StorageError::RemoteChecksumMismatch { .. })
         ));
 
@@ -2095,15 +2131,27 @@ mod protocol_tests {
         )
         .unwrap();
         assert!(matches!(
-            upload_backup_atomic_with_options(&s3_retry, "DB2WORM", &archive, &manifest, &opts)
-                .await,
+            upload_backup_atomic_with_options(
+                &s3_retry,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &retry_opts
+            )
+            .await,
             Err(StorageError::RemoteChecksumMismatch { .. })
         ));
         // Wrong-size pre-existing archive on pair retry -> RemoteSizeMismatch!
         std::fs::write(s3_retry_dir.join("DB2WORM/erp/FULL/orders.7z"), b"short").unwrap();
         assert!(matches!(
-            upload_backup_atomic_with_options(&s3_retry, "DB2WORM", &archive, &manifest, &opts)
-                .await,
+            upload_backup_atomic_with_options(
+                &s3_retry,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &retry_opts
+            )
+            .await,
             Err(StorageError::RemoteSizeMismatch { .. })
         ));
     }

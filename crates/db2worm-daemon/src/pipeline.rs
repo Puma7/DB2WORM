@@ -1933,6 +1933,7 @@ pub async fn replay_pending_uploads_with_disk_guard(
                 verify_remote_archive_sha256: cfg.storage.remote_verify_mode
                     == RemoteVerifyMode::FullSha256,
                 local_recovery_sidecar_path: local_sidecar_path.clone(),
+                allow_idempotent_retry: true,
                 ..Default::default()
             };
             let upload_started = Instant::now();
@@ -6585,14 +6586,14 @@ mod tests {
             None,
             &catalog,
             "LzBetaDB",
-            Some("mssql:localhost:1433:-:LzBetaDB"),
+            lzl_out.manifest.source_id.as_deref(),
             None,
             None,
             None,
         )
         .await
         .unwrap();
-        assert!(test_rec.passed);
+        assert!(test_rec.passed, "restore test failed: {test_rec:?}");
         let events = catalog.lock().unwrap().list_audit_events(None, 20).unwrap();
         assert!(
             events
