@@ -1936,7 +1936,7 @@ mod tests {
         // 4) Real 7-Zip archive extraction & pre-extract cancellation (both MS SQL & PostgreSQL)
         if let Ok(cfg) = db2worm_archiver::SevenZipConfig::discover() {
             let archiver = SevenZipArchiver::new(cfg).unwrap();
-            let pw = SecretString::from("HookTestPassword!2026");
+            let pw = SecretString::new("HookTestPassword!2026");
 
             // 4a) PostgreSQL encrypted .7z happy path + cancel on "extracting"
             let pg_src = dir.path().join("HookPg7z.dump");
