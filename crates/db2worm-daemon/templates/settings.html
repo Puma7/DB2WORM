@@ -497,7 +497,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           {% if is_de %}Netzwerkprofil{% else %}Network Profile{% endif %}
           <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Tailscale Strict' prüft vor jeder Verbindung, ob Tailscale aktiv ist und die Ziel-IP passt. Ohne Tailscale (lokales LAN) 'Air-Gapped Offline LAN' wählen.{% else %}'Tailscale Strict' verifies Tailscale tunnel & target IP before every transfer. Choose 'Air-Gapped Offline LAN' when testing without Tailscale.{% endif %}">?</span>
         </label>
-        <select id="network_profile" name="network_profile">
+        <select id="network_profile" name="network_profile" onchange="syncSmbTransportEncryptionGuard()">
           <option value="tailscale_strict"{% if cfg_network_profile == "tailscale_strict" %} selected{% endif %}>Tailscale Strict (100.64/10)</option>
           <option value="offline_lan"{% if cfg_network_profile == "offline_lan" %} selected{% endif %}>Air-Gapped Offline LAN</option>
         </select>
@@ -542,6 +542,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           </label>
           <input id="smb_username" type="text" name="smb_username" value="{{ cfg_smb_username }}" placeholder="sqlbackup" />
         </div>
+      </div>
+      <div class="field" style="margin-top:10px;">
+        <label class="field-label" for="smb_transport_encryption">
+          {% if is_de %}SMB3-Transportverschlüsselung{% else %}SMB3 Transport Encryption{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Erforderlich' erzwingt SMB3-AES-GCM auf jeder Freigabe (Standard). 'Auto im Tailscale-Tunnel' vermeidet doppelte/dreifache Verschlüsselung (7-Zip AES-256 + Tailscale WireGuard + SMB3 AES-GCM) auf Synology/Samba-Freigaben mit Einstellung 'Auto', um die NAS-CPU zu entlasten und den Upload zu beschleunigen — erfordert zwingend 'Tailscale Strict' sowie eine direkte Tailscale-IP (100.x.y.z) im SMB UNC Share. Freigaben mit 'Erzwingen' bleiben trotzdem verschlüsselt.{% else %}'Required' enforces SMB3 AES-GCM on every share (safe default). 'Auto inside Tailscale' avoids redundant triple encryption (7-Zip AES-256 + Tailscale WireGuard + SMB3 AES-GCM) on Synology/Samba shares set to 'Auto' to lower NAS CPU load and boost upload throughput — strictly requires 'Tailscale Strict' and a literal Tailscale IP (100.x.y.z) in SMB UNC Share. Shares configured as 'Force' still negotiate SMB3 encryption.{% endif %}">?</span>
+        </label>
+        <select id="smb_transport_encryption" name="smb_transport_encryption">
+          <option value="required"{% if cfg_smb_transport_encryption == "required" %} selected{% endif %}>{% if is_de %}Erforderlich — SMB3 AES-GCM immer erzwingen (Standard){% else %}Required — Always Enforce SMB3 AES-GCM (Default){% endif %}</option>
+          <option value="auto_in_tailscale"{% if cfg_smb_transport_encryption == "auto_in_tailscale" %} selected{% endif %}>{% if is_de %}Auto im Tailscale-Tunnel — Schneller über WireGuard (Synology/Samba Auto){% else %}Auto inside Tailscale — Faster over WireGuard (Synology/Samba Auto){% endif %}</option>
+        </select>
       </div>
       <div class="vault-inline-box">
         <label class="field-label" for="storage_smb_password_once">
@@ -626,6 +636,17 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </label>
         <input id="local_path" type="text" name="local_path" value="{{ cfg_local_path }}" placeholder="/mnt/worm-backup" />
       </div>
+    </div>
+
+    <div class="field" style="margin-top:12px;">
+      <label class="field-label" for="remote_verify_mode">
+        {% if is_de %}Remote-Integritätsprüfung nach Upload (SMB / Lokal){% else %}Post-Upload Remote Verification (SMB / Local){% endif %}
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Volles SHA-256-Rücklesen' liest das gesamte Archiv vom NAS zurück und prüft den SHA-256-Hash vor Veröffentlichung des Manifests (maximale Sicherheit, verdoppelt jedoch die Übertragungsdauer bei langsamer NAS-Upload-Leitung). 'Schnell (Größe + Manifest)' prüft Remote-Dateigröße (.part &amp; final) und Manifest-Lesbarkeit ohne vollständiges WAN-Rücklesen — ideal in Kombination mit dem lokalen NAS-Wächter (db2worm-watch). S3 prüft SHA-256 immer direkt serverseitig.{% else %}'Full SHA-256 Readback' downloads the entire archive back from the NAS to verify SHA-256 before publishing the manifest (maximum integrity, but doubles transfer time over slow NAS return links). 'Fast (Size + Manifest)' verifies remote .part &amp; final file sizes plus manifest readability without full WAN readback — recommended when running db2worm-watch locally on the NAS. S3 always enforces server-side SHA-256 checksums.{% endif %}">?</span>
+      </label>
+      <select id="remote_verify_mode" name="remote_verify_mode">
+        <option value="full_sha256"{% if cfg_remote_verify_mode == "full_sha256" %} selected{% endif %}>{% if is_de %}Volles SHA-256-Rücklesen (Maximale Sicherheit, Standard){% else %}Full SHA-256 Readback (Maximum Integrity, Default){% endif %}</option>
+        <option value="size_and_manifest_only"{% if cfg_remote_verify_mode == "size_and_manifest_only" %} selected{% endif %}>{% if is_de %}Schnell: Größe + Manifest (spart WAN-Rücklesen — empfohlen mit NAS-Watcher){% else %}Fast: Size + Manifest Only (skips WAN readback — recommended with NAS Watcher){% endif %}</option>
+      </select>
     </div>
 
     <div class="btn-row">
@@ -1877,6 +1898,21 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
+  function syncSmbTransportEncryptionGuard() {
+    const netEl = document.getElementById('network_profile');
+    const encEl = document.getElementById('smb_transport_encryption');
+    if (!netEl || !encEl) return;
+    const allowAuto = netEl.value === 'tailscale_strict';
+    const autoOpt = encEl.querySelector('option[value="auto_in_tailscale"]');
+    if (autoOpt) {
+      autoOpt.disabled = !allowAuto;
+    }
+    if (!allowAuto && encEl.value === 'auto_in_tailscale') {
+      encEl.value = 'required';
+    }
+  }
+  syncSmbTransportEncryptionGuard();
+
   async function testStorageConnection() {
     const btn = document.getElementById('btn-test-storage');
     btn.disabled = true;
@@ -1890,6 +1926,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         vendor_profile: document.getElementById('vendor_profile').value,
         smb_unc: document.getElementById('smb_unc').value,
         smb_username: document.getElementById('smb_username').value,
+        smb_transport_encryption: document.getElementById('smb_transport_encryption')?.value || 'required',
         smb_password_once: document.getElementById('storage_smb_password_once').value,
         local_path: document.getElementById('local_path').value,
         s3_endpoint: document.getElementById('s3_endpoint').value,

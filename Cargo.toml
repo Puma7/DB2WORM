@@ -75,7 +75,7 @@ db2worm-watch = { path = "crates/db2worm-watch" }
 db2worm-restore = { path = "crates/db2worm-restore" }
 db2worm-daemon = { path = "crates/db2worm-daemon" }
 
-# Lightweight production release binaries (I/O-bound daemon & CLIs; keep crypto hot paths at opt-level 3)
+# Lightweight production release binaries (I/O-bound daemon & CLIs; keep crypto & SMB3 hot paths at opt-level 3)
 [profile.release]
 opt-level = "s"
 lto = "fat"
@@ -86,4 +86,31 @@ strip = "symbols"
 opt-level = 3
 
 [profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.ccm]
+opt-level = 3
+
+[profile.release.package.cmac]
+opt-level = 3
+
+[profile.release.package.ctr]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.smb]
+opt-level = 3
+
+[profile.release.package.smb-transport]
 opt-level = 3

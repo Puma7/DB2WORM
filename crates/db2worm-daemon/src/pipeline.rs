@@ -34,7 +34,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
 
-use crate::config::DaemonConfig;
+use crate::config::{
+    DaemonConfig, RemoteVerifyMode, SmbTransportEncryption, extract_tailscale_ip_from_storage,
+};
 use crate::jobs::{ArchiveFormat, render_backup_filename};
 
 #[derive(Debug, Error)]
@@ -671,8 +673,33 @@ pub async fn open_configured_storage(
             "SMB password missing (set `DB2WORM_SMB_PASSWORD`).".to_string(),
         )
     })?;
-    let smb_cfg = Smb3Config::new(unc, user, pass.clone());
+    let mut smb_cfg = Smb3Config::new(unc, user, pass.clone());
+    smb_cfg.require_encryption = effective_smb_require_encryption(cfg);
     Ok(Box::new(Smb3StorageBackend::connect(&smb_cfg).await?))
+}
+
+/// Defense-in-depth runtime guard for SMB3 transport encryption:
+/// only allows `EncryptionMode::Allowed` (`require_encryption = false`) when ALL three invariants hold:
+/// 1. `network_profile == TailscaleStrict`,
+/// 2. `storage.smb_transport_encryption == AutoInTailscale`, and
+/// 3. `storage.smb_unc` targets a literal Tailscale CGNAT/ULA IP.
+#[must_use]
+pub fn effective_smb_require_encryption(cfg: &DaemonConfig) -> bool {
+    !(cfg.network_profile == NetworkProfile::TailscaleStrict
+        && cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
+        && extract_tailscale_ip_from_storage(&cfg.storage).is_some())
+}
+
+/// Formats transfer throughput in decimal SI units (`MB/s (Mbit/s)`) matching NIC/WAN link ratings.
+#[must_use]
+pub fn format_transfer_throughput(bytes: u64, elapsed: std::time::Duration) -> String {
+    if bytes == 0 {
+        return "0.0 MB/s (0.0 Mbit/s)".to_string();
+    }
+    let secs = elapsed.as_secs_f64().max(0.001);
+    let mb_per_sec = (bytes as f64) / 1_000_000.0 / secs;
+    let mbit_per_sec = (bytes as f64) * 8.0 / 1_000_000.0 / secs;
+    format!("{mb_per_sec:.1} MB/s ({mbit_per_sec:.1} Mbit/s)")
 }
 
 /// Extracts the configured remote storage host (from `s3_endpoint` or `smb_unc`) when `local_path` is unset (#70).
@@ -1548,6 +1575,7 @@ pub async fn replay_pending_uploads_with_disk_guard(
         let archive_rel = db2worm_storage::join_rel(&target_dir, &manifest.archive_file_name);
         let manifest_rel = db2worm_storage::join_rel(&target_dir, &manifest.manifest_file_name());
 
+        let mut replay_throughput: Option<String> = None;
         if backend.file_size(&archive_rel).await? == Some(manifest.archive_size_bytes) {
             let (remote_sha, _) = backend.compute_remote_sha256(&archive_rel).await?;
             if !remote_sha.eq_ignore_ascii_case(&manifest.archive_sha256) {
@@ -1609,8 +1637,11 @@ pub async fn replay_pending_uploads_with_disk_guard(
         } else {
             let upload_opts = UploadOptions {
                 subfolder_per_database: rec.subfolder_per_database,
+                verify_remote_archive_sha256: cfg.storage.remote_verify_mode
+                    == RemoteVerifyMode::FullSha256,
                 ..Default::default()
             };
+            let upload_started = Instant::now();
             let _ = upload_backup_atomic_with_options(
                 backend,
                 &cfg.storage.subdir,
@@ -1619,6 +1650,20 @@ pub async fn replay_pending_uploads_with_disk_guard(
                 &upload_opts,
             )
             .await?;
+            let upload_elapsed = upload_started.elapsed();
+            let throughput =
+                format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
+            info!(
+                operation_id = %op_id,
+                db = %manifest.database_name,
+                archive = %manifest.archive_file_name,
+                size_bytes = manifest.archive_size_bytes,
+                upload_elapsed_ms = upload_elapsed.as_millis() as u64,
+                throughput = %throughput,
+                remote_verify_mode = cfg.storage.remote_verify_mode.as_str(),
+                "Pending backup archive upload completed"
+            );
+            replay_throughput = Some(throughput);
         }
 
         // 3) Dual-check remote presence before deleting staging & pending journal record!
@@ -1630,14 +1675,18 @@ pub async fn replay_pending_uploads_with_disk_guard(
 
         if let Ok(cat) = catalog.lock() {
             cat.record_backup(&cfg.storage.target_id, &archive_rel, &manifest)?;
+            let speed_note = replay_throughput
+                .as_deref()
+                .map_or_else(String::new, |tp| format!(", {tp}"));
             let _ = cat.record_audit_event(&AuditEvent::success(
                 op_id,
                 "backup.pending_replayed",
                 format!(
-                    "Replayed interrupted {} segment '{}' ({})",
+                    "Replayed interrupted {} segment '{}' ({}{})",
                     manifest.backup_kind.as_str(),
                     manifest.database_name,
-                    manifest.archive_file_name
+                    manifest.archive_file_name,
+                    speed_note
                 ),
             ));
         }
@@ -2336,8 +2385,11 @@ pub async fn execute_backup_pipeline_with_options(
     }
     let upload_opts = UploadOptions {
         subfolder_per_database: opts.subfolder_per_database,
+        verify_remote_archive_sha256: cfg.storage.remote_verify_mode
+            == RemoteVerifyMode::FullSha256,
         ..Default::default()
     };
+    let upload_started = Instant::now();
     let uploaded = upload_backup_atomic_with_options(
         backend,
         &cfg.storage.subdir,
@@ -2346,6 +2398,19 @@ pub async fn execute_backup_pipeline_with_options(
         &upload_opts,
     )
     .await?;
+    let upload_elapsed = upload_started.elapsed();
+    let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
+    let upload_throughput = format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
+    info!(
+        operation_id = %op_id,
+        db = %manifest.database_name,
+        archive = %uploaded.archive_rel_path,
+        size_bytes = manifest.archive_size_bytes,
+        upload_elapsed_ms,
+        throughput = %upload_throughput,
+        remote_verify_mode = cfg.storage.remote_verify_mode.as_str(),
+        "Backup archive upload throughput recorded"
+    );
 
     // 5b. Optional secondary local backup folder copy: atomic `.part` -> rename on a blocking thread,
     // strictly best-effort so a full/unmounted USB drive NEVER aborts post-WORM cataloging/cleanup (#89, #115).
@@ -2471,10 +2536,13 @@ pub async fn execute_backup_pipeline_with_options(
             op_id,
             "backup.complete",
             format!(
-                "{} {} uploaded ({} B, worm={:?})",
+                "{} {} uploaded ({} B in {:.1}s, {}, verify={}, worm={:?})",
                 manifest.database_name,
                 manifest.backup_kind.as_str(),
                 manifest.archive_size_bytes,
+                upload_elapsed.as_secs_f64(),
+                upload_throughput,
+                cfg.storage.remote_verify_mode.as_str(),
                 verified_worm
             ),
         ))?;
@@ -2700,6 +2768,8 @@ pub struct StorageTestUploadReport {
     pub size_bytes: u64,
     pub sha256: String,
     pub verified_remote_sha256: bool,
+    pub upload_elapsed_ms: u64,
+    pub throughput_summary: String,
     pub preflight_warnings: Vec<String>,
 }
 
@@ -2810,6 +2880,7 @@ pub async fn upload_worm_test_file_to_backend(
     backend.ensure_dir(&probe_dir).await?;
     let final_rel = join_rel(&probe_dir, &file_name);
 
+    let upload_started = Instant::now();
     if backend.supports_atomic_direct_put() {
         backend
             .write_file_from_local(&local_path, &final_rel)
@@ -2843,8 +2914,13 @@ pub async fn upload_worm_test_file_to_backend(
             return Err(PipelineError::Storage(err));
         }
     }
+    let upload_elapsed = upload_started.elapsed();
+    let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
+    let throughput_summary = format_transfer_throughput(local_len, upload_elapsed);
 
+    let verify_started = Instant::now();
     let (remote_sha, remote_len) = backend.compute_remote_sha256(&final_rel).await?;
+    let verify_elapsed_ms = verify_started.elapsed().as_millis() as u64;
     if remote_sha != local_sha || remote_len != local_len {
         return Err(PipelineError::RemoteVerificationFailed(format!(
             "Remote SHA-256 verification failed for '{final_rel}' (expected {local_sha}/{local_len} B, got {remote_sha}/{remote_len} B)"
@@ -2855,6 +2931,9 @@ pub async fn upload_worm_test_file_to_backend(
         operation_id = %op_id,
         remote = %final_rel,
         size_bytes = local_len,
+        upload_elapsed_ms,
+        throughput = %throughput_summary,
+        verify_elapsed_ms,
         sha256 = %local_sha,
         "WORM storage test file uploaded and SHA-256 verified"
     );
@@ -2865,6 +2944,8 @@ pub async fn upload_worm_test_file_to_backend(
         size_bytes: local_len,
         sha256: local_sha,
         verified_remote_sha256: true,
+        upload_elapsed_ms,
+        throughput_summary,
         preflight_warnings,
     })
 }
@@ -5506,5 +5587,182 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn smb_encryption_guard_throughput_telemetry_and_fast_verify_pipeline() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Defense-in-depth runtime SMB3 encryption guard
+        let mut cfg = DaemonConfig::default();
+        cfg.network_profile = NetworkProfile::TailscaleStrict;
+        cfg.storage.smb_unc = Some(r"\\100.64.10.20\sqlbackup".to_string());
+        cfg.storage.smb_transport_encryption = SmbTransportEncryption::Required;
+        assert!(effective_smb_require_encryption(&cfg));
+
+        cfg.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
+        assert!(!effective_smb_require_encryption(&cfg));
+
+        let mut offline_cfg = cfg.clone();
+        offline_cfg.network_profile = NetworkProfile::OfflineLan;
+        assert!(effective_smb_require_encryption(&offline_cfg));
+
+        let mut lan_ip_cfg = cfg.clone();
+        lan_ip_cfg.storage.smb_unc = Some(r"\\192.168.1.10\sqlbackup".to_string());
+        assert!(effective_smb_require_encryption(&lan_ip_cfg));
+
+        let mut host_cfg = cfg.clone();
+        host_cfg.storage.smb_unc = Some(r"\\synology.local\sqlbackup".to_string());
+        assert!(effective_smb_require_encryption(&host_cfg));
+
+        // 2. Throughput formatting (zero bytes, normal speed, sub-ms floor)
+        assert_eq!(
+            format_transfer_throughput(0, std::time::Duration::from_secs(2)),
+            "0.0 MB/s (0.0 Mbit/s)"
+        );
+        assert_eq!(
+            format_transfer_throughput(50_000_000, std::time::Duration::from_secs(1)),
+            "50.0 MB/s (400.0 Mbit/s)"
+        );
+        assert_eq!(
+            format_transfer_throughput(1_000_000, std::time::Duration::ZERO),
+            "1000.0 MB/s (8000.0 Mbit/s)"
+        );
+
+        // 3. Pipeline with `RemoteVerifyMode::SizeAndManifestOnly` skips remote SHA-256 readback
+        //    and records throughput + verify mode in `backup.complete` audit telemetry.
+        struct CountingVerifyBackend {
+            inner: LocalStorageBackend,
+            sha_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl StorageBackend for CountingVerifyBackend {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(d).await
+            }
+            async fn list_dir(
+                &self,
+                d: &str,
+            ) -> Result<Vec<db2worm_storage::RemoteEntry>, StorageError> {
+                self.inner.list_dir(d).await
+            }
+            async fn write_file_from_local(&self, l: &Path, r: &str) -> Result<u64, StorageError> {
+                self.inner.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.inner.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(r).await
+            }
+            async fn compute_remote_sha256(&self, r: &str) -> Result<(String, u64), StorageError> {
+                self.sha_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.compute_remote_sha256(r).await
+            }
+            async fn file_size(&self, r: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(r).await
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(r, d).await
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(r).await
+            }
+        }
+
+        struct FastVerifyProducer;
+        #[async_trait]
+        impl BackupProducer for FastVerifyProducer {
+            fn engine(&self) -> DatabaseEngine {
+                DatabaseEngine::MsSql
+            }
+            async fn produce(
+                &self,
+                db_name: &str,
+                _kind: BackupKind,
+                _copy_only: bool,
+                staging_dir: &Path,
+            ) -> Result<ProducedBackup, String> {
+                let p = staging_dir.join(format!("{db_name}_FULL.bak"));
+                let payload = vec![0x42u8; 4096];
+                std::fs::write(&p, &payload).map_err(|e| e.to_string())?;
+                Ok(ProducedBackup {
+                    database_name: db_name.to_string(),
+                    local_file_path: p,
+                    original_size_bytes: payload.len() as u64,
+                    mssql_lsn: None,
+                    sidecar_files: Vec::new(),
+                    pg_globals_status: None,
+                    source_id: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worm_dir).unwrap();
+
+        let mut pipe_cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        pipe_cfg.storage.local_path = Some(worm_dir.clone());
+        pipe_cfg.storage.smb_unc = None;
+        pipe_cfg.storage.remote_verify_mode = RemoteVerifyMode::SizeAndManifestOnly;
+
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+        let backend = CountingVerifyBackend {
+            inner: LocalStorageBackend::new(&worm_dir).unwrap(),
+            sha_calls: AtomicUsize::new(0),
+        };
+        let guard = DiskGuardConfig::with_min_free_gb(0, 150);
+
+        let outcome = execute_backup_pipeline_with_options(
+            &pipe_cfg,
+            &FastVerifyProducer,
+            None,
+            &backend,
+            &catalog,
+            "FastTelemetryDB",
+            BackupKind::Full,
+            true,
+            4096,
+            None,
+            WormProtectionLevel::Configured,
+            &guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(outcome.staging_cleaned);
+        assert_eq!(backend.sha_calls.load(Ordering::SeqCst), 0);
+
+        let events = catalog.lock().unwrap().list_recent_events(10).unwrap();
+        assert!(
+            events.iter().any(|e| e.action == "backup.complete"
+                && e.detail.contains("MB/s")
+                && e.detail.contains("Mbit/s")
+                && e.detail.contains("verify=size_and_manifest_only")),
+            "backup.complete audit event must record throughput and verify mode: {events:?}"
+        );
+
+        // 4. StorageTestUploadReport includes throughput telemetry
+        let report =
+            upload_worm_test_file_to_backend(&pipe_cfg, &backend, None, Some("speed"), Vec::new())
+                .await
+                .unwrap();
+        assert!(report.throughput_summary.contains("MB/s"));
+        assert!(report.throughput_summary.contains("Mbit/s"));
     }
 }

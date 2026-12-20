@@ -17,7 +17,9 @@ use db2worm_storage::{join_rel, normalize_rel_path};
 use serde::Serialize;
 
 use crate::benchmark::CompressionBenchmarkStore;
-use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
+use crate::config::{
+    DaemonConfig, DatabaseTargetConfig, OperatingMode, RemoteVerifyMode, SmbTransportEncryption,
+};
 use crate::executor::{
     RestoreTestTargetKind, describe_restore_test_target, format_restore_test_target_label,
 };
@@ -25,7 +27,9 @@ use crate::jobs::{
     DatabaseSelectionMode, DbmsConnectionConfig, ServerRole, estimate_daemon_worm_locked_space,
     format_worm_locked_space_summary, next_job_action_after,
 };
-use crate::pipeline::{check_network_gate, open_configured_storage};
+use crate::pipeline::{
+    check_network_gate, effective_smb_require_encryption, open_configured_storage,
+};
 use crate::scheduler::{ScheduledAction, next_due_action_after};
 use crate::secrets::{ADMIN_TOKEN_VAULT_KEY, SecretVault, vault_file_path};
 
@@ -740,6 +744,63 @@ pub async fn run_doctor_with_options(
                 status: CheckStatus::Fail,
                 detail: err.to_string(),
             }),
+        }
+    }
+
+    // 5a. Storage transport encryption & post-upload remote verification policy visibility
+    let is_local_storage = cfg.storage.local_path.is_some();
+    let is_s3_storage = !is_local_storage
+        && cfg
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty());
+    if !is_local_storage
+        && !is_s3_storage
+        && cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
+    {
+        if !effective_smb_require_encryption(cfg) {
+            let archive_encryption_active = cfg.encrypt_archives
+                || (!cfg.jobs.is_empty()
+                    && cfg
+                        .jobs
+                        .iter()
+                        .filter(|j| j.enabled)
+                        .all(|j| j.compression.encrypt));
+            checks.push(DoctorCheck {
+                name: "storage_transport".to_string(),
+                status: if archive_encryption_active {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warn
+                },
+                detail: if archive_encryption_active {
+                    "SMB3 transport encryption set to auto_in_tailscale (negotiates inside verified Tailscale WireGuard tunnel; avoids redundant triple encryption while shares set to Force still encrypt)".to_string()
+                } else {
+                    "SMB3 transport encryption set to auto_in_tailscale inside Tailscale WireGuard while archive encryption is disabled (consider enabling 7-Zip AES-256 encryption)".to_string()
+                },
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "storage_transport".to_string(),
+                status: CheckStatus::Warn,
+                detail: "SMB3 transport encryption requested auto_in_tailscale, but runtime guard enforces required because network_profile != tailscale_strict or smb_unc is not a literal Tailscale IP".to_string(),
+            });
+        }
+    }
+    if cfg.storage.remote_verify_mode == RemoteVerifyMode::SizeAndManifestOnly {
+        if is_s3_storage {
+            checks.push(DoctorCheck {
+                name: "remote_verify".to_string(),
+                status: CheckStatus::Ok,
+                detail: "Remote verify mode is size_and_manifest_only (S3 still enforces server-side x-amz-checksum-sha256 on every upload)".to_string(),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "remote_verify".to_string(),
+                status: CheckStatus::Warn,
+                detail: "Remote verify mode is size_and_manifest_only (skips full WAN SHA-256 readback while verifying remote size + manifest; run db2worm-watch locally on the NAS for periodic SHA-256 audits)".to_string(),
+            });
         }
     }
 
@@ -2308,6 +2369,111 @@ mod tests {
                 && c.detail.contains("estimated DB size")),
             "estimated_db_size_gb should feed worm_locked_space projection: {:?}",
             rep.checks
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_surfaces_smb_transport_encryption_and_remote_verify_checks() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worm_dir).unwrap();
+
+        // 1. Local/SMB `SizeAndManifestOnly` surfaces Warn recommending NAS `db2worm-watch`
+        let mut local_cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
+        local_cfg.storage.local_path = Some(worm_dir);
+        local_cfg.storage.smb_unc = None;
+        local_cfg.storage.remote_verify_mode = RemoteVerifyMode::SizeAndManifestOnly;
+        let rep_local = run_doctor(&local_cfg, Locale::En).await;
+        assert!(
+            rep_local.checks.iter().any(|c| c.name == "remote_verify"
+                && c.status == CheckStatus::Warn
+                && c.detail.contains("db2worm-watch")),
+            "expected remote_verify Warn for local/SMB SizeAndManifestOnly: {:?}",
+            rep_local.checks
+        );
+
+        // 2. S3 `SizeAndManifestOnly` reports Ok because S3 enforces server-side SHA-256
+        let mut s3_cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
+        s3_cfg.storage.local_path = None;
+        s3_cfg.storage.smb_unc = None;
+        s3_cfg.storage.s3_endpoint = Some("https://s3.eu-central-1.amazonaws.com".to_string());
+        s3_cfg.storage.s3_bucket = Some("worm-bucket".to_string());
+        s3_cfg.storage.remote_verify_mode = RemoteVerifyMode::SizeAndManifestOnly;
+        let rep_s3 = run_doctor_with_options(
+            &s3_cfg,
+            Locale::En,
+            &DoctorRunOptions {
+                storage_exfil_block_reason: Some("skip live S3".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            rep_s3.checks.iter().any(|c| c.name == "remote_verify"
+                && c.status == CheckStatus::Ok
+                && c.detail.contains("x-amz-checksum-sha256")),
+            "expected remote_verify Ok for S3: {:?}",
+            rep_s3.checks
+        );
+
+        // 3. SMB `AutoInTailscale` under `TailscaleStrict` + literal Tailscale IP reports Ok when
+        //    archive encryption is active, Warn when archive encryption is disabled, and Warn when
+        //    invalidly paired with `OfflineLan`.
+        let mut smb_enc = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::TailscaleStrict,
+            encrypt_archives: true,
+            ..Default::default()
+        };
+        smb_enc.storage.local_path = None;
+        smb_enc.storage.smb_unc = Some(r"\\100.64.10.20\sqlbackup".to_string());
+        smb_enc.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
+        let skip_opts = DoctorRunOptions {
+            storage_exfil_block_reason: Some("skip live SMB".to_string()),
+            ..Default::default()
+        };
+        let rep_enc = run_doctor_with_options(&smb_enc, Locale::En, &skip_opts).await;
+        assert!(
+            rep_enc.checks.iter().any(|c| c.name == "storage_transport"
+                && c.status == CheckStatus::Ok
+                && c.detail.contains("auto_in_tailscale")),
+            "expected storage_transport Ok: {:?}",
+            rep_enc.checks
+        );
+
+        let mut smb_plain = smb_enc.clone();
+        smb_plain.encrypt_archives = false;
+        let rep_plain = run_doctor_with_options(&smb_plain, Locale::En, &skip_opts).await;
+        assert!(
+            rep_plain
+                .checks
+                .iter()
+                .any(|c| c.name == "storage_transport"
+                    && c.status == CheckStatus::Warn
+                    && c.detail.contains("archive encryption is disabled")),
+            "expected storage_transport Warn when archive encryption disabled: {:?}",
+            rep_plain.checks
+        );
+
+        let mut smb_offline = smb_enc.clone();
+        smb_offline.network_profile = NetworkProfile::OfflineLan;
+        let rep_off = run_doctor_with_options(&smb_offline, Locale::En, &skip_opts).await;
+        assert!(
+            rep_off.checks.iter().any(|c| c.name == "storage_transport"
+                && c.status == CheckStatus::Warn
+                && c.detail.contains("runtime guard enforces required")),
+            "expected storage_transport Warn when runtime guard overrides invalid OfflineLan combo: {:?}",
+            rep_off.checks
         );
     }
 }

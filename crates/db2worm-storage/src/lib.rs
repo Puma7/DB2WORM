@@ -1595,6 +1595,22 @@ mod tests {
                                 .into_bytes()
                             } else {
                                 let mp = guard.multiparts.remove(&uid).unwrap();
+                                // Assert `<CompleteMultipartUpload>` lists `<PartNumber>` in strict ascending order!
+                                let xml_body = String::from_utf8_lossy(&body);
+                                let mut seen_parts = Vec::new();
+                                let mut rest = xml_body.as_ref();
+                                while let Some(idx) = rest.find("<PartNumber>") {
+                                    rest = &rest[idx + "<PartNumber>".len()..];
+                                    if let Some(end) = rest.find("</PartNumber>") {
+                                        seen_parts.push(rest[..end].parse::<usize>().unwrap());
+                                        rest = &rest[end..];
+                                    }
+                                }
+                                let expected_parts: Vec<usize> = (1..=mp.parts.len()).collect();
+                                assert_eq!(
+                                    seen_parts, expected_parts,
+                                    "CompleteMultipartUpload parts must be sorted ascending: {xml_body}"
+                                );
                                 let mut combined = Vec::new();
                                 for part_bytes in mp.parts.values() {
                                     combined.extend_from_slice(part_bytes);
@@ -1621,21 +1637,23 @@ mod tests {
                             // Strictly assert valid `x-amz-checksum-sha256` on every part (#26)
                             let (_, expected_b64) = sha256_hex_and_base64(&body);
                             assert_eq!(checksum_sha256.as_deref(), Some(expected_b64.as_str()));
+                            // Delay odd parts slightly so concurrent multipart uploads finish out of order.
+                            if !pnum.is_multiple_of(2) {
+                                tokio::time::sleep(Duration::from_millis(8)).await;
+                            }
                             let mut guard = st.lock().unwrap();
                             if guard.fail_part_number == Some(pnum) {
                                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     .to_vec()
-                            } else {
-                                guard
-                                    .multiparts
-                                    .get_mut(&uid)
-                                    .unwrap()
-                                    .parts
-                                    .insert(pnum, body);
+                            } else if let Some(mp) = guard.multiparts.get_mut(&uid) {
+                                mp.parts.insert(pnum, body);
                                 format!(
                                     "HTTP/1.1 200 OK\r\nETag: \"p{pnum}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 )
                                 .into_bytes()
+                            } else {
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_vec()
                             }
                         }
                         "PUT" => {
@@ -1794,9 +1812,9 @@ mod tests {
         });
 
         let staging = tempdir().unwrap();
-        // Multi-part payload (> 1024 B part_size -> 3 parts!) verifying #26, #27, #28, #43!
+        // Multi-part payload (> 4 × 1024 B part_size -> 7 parts!) verifying concurrent uploads, sorting & #26-#28/#43!
         let archive = staging.path().join("s3_multipart.7z");
-        let payload: Vec<u8> = (0..2600u32).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..6200u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&archive, &payload).unwrap();
         let manifest = sample_manifest(&archive, "eazybusiness_FULL_s3.7z");
 
