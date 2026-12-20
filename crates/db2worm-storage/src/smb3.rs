@@ -1690,50 +1690,49 @@ where
     let stream_count = streams.len();
     let depth = per_stream_depth.max(1);
     let mut in_flight_per_stream = vec![0usize; stream_count];
-    let mut in_flight: FuturesUnordered<
-        tokio::task::JoinHandle<(usize, u64, Result<usize, StorageError>)>,
-    > = FuturesUnordered::new();
+    type SmbWriteTaskOutcome = (usize, u64, Result<usize, StorageError>);
+    let mut in_flight: FuturesUnordered<tokio::task::JoinHandle<SmbWriteTaskOutcome>> =
+        FuturesUnordered::new();
     let mut abort_handles: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
     let mut offset = start_offset;
     let mut total_acked = start_offset;
     let mut first_err: Option<StorageError> = None;
 
-    let settle =
-        |done: Result<(usize, u64, Result<usize, StorageError>), tokio::task::JoinError>,
-         in_flight_per_stream: &mut [usize],
-         abort_handles: &mut HashMap<u64, tokio::task::AbortHandle>,
-         tracker: &mut ContiguousProgressTracker,
-         total_acked: &mut u64,
-         first_err: &mut Option<StorageError>,
-         on_progress: &mut P| {
-            match done {
-                Ok((sid, chunk_off, Ok(written))) => {
-                    abort_handles.remove(&chunk_off);
-                    if let Some(slot) = in_flight_per_stream.get_mut(sid) {
-                        *slot = slot.saturating_sub(1);
-                    }
-                    tracker.record(chunk_off, written as u64);
-                    *total_acked = total_acked.saturating_add(written as u64);
-                    on_progress(*total_acked);
+    let settle = |done: Result<SmbWriteTaskOutcome, tokio::task::JoinError>,
+                  in_flight_per_stream: &mut [usize],
+                  abort_handles: &mut HashMap<u64, tokio::task::AbortHandle>,
+                  tracker: &mut ContiguousProgressTracker,
+                  total_acked: &mut u64,
+                  first_err: &mut Option<StorageError>,
+                  on_progress: &mut P| {
+        match done {
+            Ok((sid, chunk_off, Ok(written))) => {
+                abort_handles.remove(&chunk_off);
+                if let Some(slot) = in_flight_per_stream.get_mut(sid) {
+                    *slot = slot.saturating_sub(1);
                 }
-                Ok((sid, chunk_off, Err(err))) => {
-                    abort_handles.remove(&chunk_off);
-                    if let Some(slot) = in_flight_per_stream.get_mut(sid) {
-                        *slot = slot.saturating_sub(1);
-                    }
-                    if first_err.is_none() {
-                        *first_err = Some(err);
-                    }
+                tracker.record(chunk_off, written as u64);
+                *total_acked = total_acked.saturating_add(written as u64);
+                on_progress(*total_acked);
+            }
+            Ok((sid, chunk_off, Err(err))) => {
+                abort_handles.remove(&chunk_off);
+                if let Some(slot) = in_flight_per_stream.get_mut(sid) {
+                    *slot = slot.saturating_sub(1);
                 }
-                Err(join_err) => {
-                    if first_err.is_none() {
-                        *first_err = Some(StorageError::Smb(format!(
-                            "SMB3 write worker failed: {join_err}"
-                        )));
-                    }
+                if first_err.is_none() {
+                    *first_err = Some(err);
                 }
             }
-        };
+            Err(join_err) => {
+                if first_err.is_none() {
+                    *first_err = Some(StorageError::Smb(format!(
+                        "SMB3 write worker failed: {join_err}"
+                    )));
+                }
+            }
+        }
+    };
 
     loop {
         while let Some(Some(done)) = in_flight.next().now_or_never() {

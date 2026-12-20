@@ -106,7 +106,8 @@ pub struct S3Config {
     pub retention_days: u32,
     /// Must be explicitly `true` to permit plaintext `http://` endpoints (e.g. local Tailscale/test mocks, #43).
     pub allow_insecure_http: bool,
-    /// Part size in bytes for streaming S3 Multipart Uploads (defaults to 8 MiB, #27).
+    /// Part size in bytes for streaming S3 Multipart Uploads (`0` = automatic adaptive default:
+    /// `8 MiB` below `10 GiB`, `16 MiB` for archives `>= 10 GiB`, #27).
     pub multipart_part_size_bytes: usize,
 }
 
@@ -728,9 +729,9 @@ impl S3ObjectLockBackend {
                             Ok(part_resp) => {
                                 let status = part_resp.status();
                                 if is_retryable_s3_part_status(status)
-                                    && attempt < S3_PART_UPLOAD_MAX_RETRIES
+                                    && let Some(backoff_ms) =
+                                        S3_PART_RETRY_BACKOFF_MS.get(attempt).copied()
                                 {
-                                    let backoff_ms = S3_PART_RETRY_BACKOFF_MS[attempt];
                                     warn!(
                                         path = %rel_dest,
                                         part = this_part_num,
@@ -769,8 +770,9 @@ impl S3ObjectLockBackend {
                                 ));
                             }
                             Err(err) => {
-                                if attempt < S3_PART_UPLOAD_MAX_RETRIES {
-                                    let backoff_ms = S3_PART_RETRY_BACKOFF_MS[attempt];
+                                if let Some(backoff_ms) =
+                                    S3_PART_RETRY_BACKOFF_MS.get(attempt).copied()
+                                {
                                     warn!(
                                         path = %rel_dest,
                                         part = this_part_num,

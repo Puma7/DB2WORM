@@ -32,10 +32,10 @@ use db2worm_restore::{
     stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{
-    DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
-    S3ObjectLockMode, SMB_MAX_PARALLEL_STREAMS, Smb3Config, Smb3NegotiatedInfo, Smb3StorageBackend,
-    StorageBackend, StorageError, TransferDirection, TransferProgressCallback, UploadOptions,
-    extract_host_from_endpoint, join_rel, normalize_rel_path, upload_backup_atomic_with_progress,
+    LocalStorageBackend, S3Config, S3ObjectLockBackend, S3ObjectLockMode, SMB_MAX_PARALLEL_STREAMS,
+    Smb3Config, Smb3NegotiatedInfo, Smb3StorageBackend, StorageBackend, StorageError,
+    TransferDirection, TransferProgressCallback, UploadOptions, extract_host_from_endpoint,
+    join_rel, normalize_rel_path, upload_backup_atomic_with_progress,
 };
 use db2worm_tailscale::{PreflightReport, TailscaleConfig, run_preflight};
 use serde::{Deserialize, Serialize};
@@ -690,7 +690,8 @@ pub async fn open_configured_storage(
             object_lock_mode: lock_mode,
             retention_days: cfg.storage.worm_lock_days,
             allow_insecure_http: false,
-            multipart_part_size_bytes: DEFAULT_S3_MULTIPART_PART_BYTES,
+            // `0` activates adaptive S3 multipart sizing (8 MiB < 10 GiB, 16 MiB >= 10 GiB).
+            multipart_part_size_bytes: 0,
         })?;
         return Ok(Box::new(s3));
     }
