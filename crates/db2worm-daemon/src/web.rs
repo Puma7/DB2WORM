@@ -2234,20 +2234,19 @@ async fn list_jobs_handler(State(state): State<Arc<AppState>>, headers: HeaderMa
         return err.into_response();
     }
     let st_bg = Arc::clone(&state);
-    let jobs = tokio::task::spawn_blocking(move || st_bg.coordinator.list_jobs_with_live_stats(30))
+    let snap = tokio::task::spawn_blocking(move || st_bg.coordinator.list_jobs_snapshot(30))
         .await
-        .unwrap_or_default();
-    let running_count = jobs
-        .iter()
-        .filter(|j| matches!(j.state.as_str(), "running" | "cancelling"))
-        .count();
-    let queued_count = jobs.iter().filter(|j| j.state == "queued").count();
+        .unwrap_or(crate::LiveJobsSnapshot {
+            jobs: Vec::new(),
+            running_count: 0,
+            queued_count: 0,
+        });
     let body = serde_json::json!({
         "ok": true,
-        "running_count": running_count,
-        "queued_count": queued_count,
+        "running_count": snap.running_count,
+        "queued_count": snap.queued_count,
         "server_now_utc": Utc::now().to_rfc3339(),
-        "jobs": jobs,
+        "jobs": snap.jobs,
     })
     .to_string();
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
@@ -2271,17 +2270,20 @@ async fn cancel_job_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, parsed_csrf.as_deref()) {
         return err.into_response();
     }
+    let op_id = OperationId::new();
     match state.coordinator.cancel_job(&id, &state.catalog) {
         CancelJobOutcome::CancelledImmediately => Json(serde_json::json!({
             "ok": true,
             "state": "cancelled",
-            "message": "Queued job cancelled immediately."
+            "operation_id": op_id.to_string(),
+            "message": format!("Queued job '{id}' cancelled immediately. (operation_id={op_id})")
         }))
         .into_response(),
         CancelJobOutcome::CancellationRequested => Json(serde_json::json!({
             "ok": true,
             "state": "cancelling",
-            "message": "Cancellation requested. Active process will stop and temporary FULL/DIFF staging files will be cleaned up automatically."
+            "operation_id": op_id.to_string(),
+            "message": format!("Cancellation requested for '{id}'. Active process will stop and temporary FULL/DIFF staging files will be cleaned up automatically. (operation_id={op_id})")
         }))
         .into_response(),
         CancelJobOutcome::ProtectedActiveLog => (
@@ -2289,7 +2291,28 @@ async fn cancel_job_handler(
             Json(serde_json::json!({
                 "ok": false,
                 "code": "PROTECTED_ACTIVE_LOG",
-                "error": "Cannot abort while an irreplaceable Transaction Log backup is committing to SQL Server — wait a few seconds so the LSN chain remains intact."
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_PROTECTED_LOG] Cannot abort job '{id}' while an irreplaceable Transaction Log backup is committing to SQL Server. Next step: Wait a few seconds for the log upload to complete so the LSN chain remains intact, then inspect /history. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
+        CancelJobOutcome::ProtectedRegularFull => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "PROTECTED_REGULAR_FULL",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_PROTECTED_FULL] Cannot abort job '{id}' because the committed regular SQL Server FULL backup already updated the differential base and must finish publishing to WORM storage. Next step: Wait for publication to complete so subsequent DIFF backups stay restorable, or use COPY_ONLY for cancellable ad-hoc backups. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
+        CancelJobOutcome::ProtectedUploading => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "PROTECTED_UPLOADING",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_PROTECTED_UPLOAD] Cannot abort job '{id}' while finalizing atomic WORM upload or cleanup. Next step: Wait for the transfer to finish so no partial WORM file is stranded, then inspect /history?q={id}. (operation_id={op_id})")
             })),
         )
             .into_response(),
@@ -2298,7 +2321,8 @@ async fn cancel_job_handler(
             Json(serde_json::json!({
                 "ok": false,
                 "code": "ALREADY_FINISHED",
-                "error": format!("Job already finished with state '{st}'.")
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_ALREADY_FINISHED] Job '{id}' already finished with state '{st}'. Next step: Refresh Live Activity or inspect /history?q={id} for the final outcome. (operation_id={op_id})")
             })),
         )
             .into_response(),
@@ -2307,7 +2331,8 @@ async fn cancel_job_handler(
             Json(serde_json::json!({
                 "ok": false,
                 "code": "NOT_CANCELLABLE",
-                "error": "This operation cannot be cancelled mid-flight."
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_NOT_SUPPORTED] Operation '{id}' is in a non-cancellable phase (restore test, hotspare sync, or atomic cutover). Next step: Wait for the operation to finish and inspect /history?q={id}. (operation_id={op_id})")
             })),
         )
             .into_response(),
@@ -2316,7 +2341,8 @@ async fn cancel_job_handler(
             Json(serde_json::json!({
                 "ok": false,
                 "code": "NOT_FOUND",
-                "error": format!("Unknown job id '{id}'.")
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_NOT_FOUND] Unknown background job '{id}'. Next step: Refresh Live Activity to view active operations or search /history for completed runs. (operation_id={op_id})")
             })),
         )
             .into_response(),
@@ -14392,7 +14418,7 @@ mod tests {
         assert_eq!(cancel_json["ok"], true);
         assert_eq!(cancel_json["state"], "cancelled");
 
-        // Re-cancelling an already finished/cancelled job returns 409 ALREADY_FINISHED
+        // Re-cancelling an already finished/cancelled job returns 409 ALREADY_FINISHED with Next step & operation_id
         let cancel_again = client
             .post(format!("{base}/api/jobs/{full_id_1}/cancel"))
             .header(header::ORIGIN, &base)
@@ -14402,8 +14428,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cancel_again.status(), StatusCode::CONFLICT);
+        let again_json: serde_json::Value = cancel_again.json().await.unwrap();
+        assert_eq!(again_json["code"], "ALREADY_FINISHED");
+        assert!(again_json["error"].as_str().unwrap().contains("Next step:"));
+        assert!(
+            again_json["error"]
+                .as_str()
+                .unwrap()
+                .contains("operation_id=")
+        );
 
-        // Protected active LOG refuses cancellation (409 PROTECTED_ACTIVE_LOG)
+        // Cancel remaining queued log_id before releasing execution_lock
         let _ = client
             .post(format!("{base}/api/jobs/{log_id}/cancel"))
             .header(header::ORIGIN, &base)
@@ -14416,8 +14451,9 @@ mod tests {
 
         // 6. Save backup job with level=2 and threads=4, verify rendered HTML & persisted TOML
         {
-            let mut cfg = state.config.lock().unwrap();
-            cfg.connections.push(DbmsConnectionConfig {
+            let mut cfg_guard = state.config.lock().unwrap();
+            let cfg_mut = Arc::make_mut(&mut *cfg_guard);
+            cfg_mut.connections.push(DbmsConnectionConfig {
                 id: "sql-main".to_string(),
                 name: "SQL Main".to_string(),
                 engine: DatabaseEngine::MsSql,

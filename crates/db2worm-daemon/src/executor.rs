@@ -670,9 +670,19 @@ pub async fn execute_scheduled_action_with_job_options(
         let source_id = build_source_id(db, &db.name);
         match action {
             ScheduledAction::RestoreTest => {
+                struct RestoreTestPhaseGuard(Option<crate::JobProgressHandle>);
+                impl Drop for RestoreTestPhaseGuard {
+                    fn drop(&mut self) {
+                        if let Some(ref p) = self.0 {
+                            p.set_protected_phase(None);
+                        }
+                    }
+                }
                 if let Some(ref p) = job_opts.progress {
+                    p.set_protected_phase(Some(crate::ProtectedCancelPhase::RestoreTest));
                     p.set_phase("restore_test", Some(db.name.clone()));
                 }
+                let _rt_guard = RestoreTestPhaseGuard(job_opts.progress.clone());
                 let allow_source = job_opts.allow_restore_test_on_source_server
                     || (job_opts.job_id_slug.is_none()
                         && cfg.schedule.allow_restore_test_on_source_server);
@@ -814,6 +824,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     estimated_db_bytes: estimated_bytes,
                     disk_guard,
                     published_anchor_guid,
+                    progress: job_opts.progress.clone(),
                 };
                 let producer = build_producer_with_options(db, prod_opts);
                 let pipe_opts = PipelineExecutionOptions {
@@ -931,7 +942,17 @@ pub async fn execute_scheduled_action_with_job_options(
 
     let _ = backend.close().await;
 
+    if !cancelled_by_operator
+        && job_opts
+            .progress
+            .as_ref()
+            .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        cancelled_by_operator = true;
+    }
+
     if let Some(ref p) = job_opts.progress {
+        p.set_protected_phase(None);
         p.set_current_db(None, succeeded_dbs.len(), total_dbs);
     }
     if cancelled_by_operator {

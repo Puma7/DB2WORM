@@ -18,7 +18,7 @@ pub mod web;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -217,6 +217,54 @@ impl BackgroundJobStatus {
         self.finished_at_utc.is_none()
             && matches!(self.state.as_str(), "queued" | "running" | "cancelling")
     }
+
+    #[must_use]
+    fn activity_sort_rank(&self) -> u8 {
+        if self.finished_at_utc.is_some() {
+            0
+        } else if matches!(self.state.as_str(), "running" | "cancelling") {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Non-interruptible commit/finalization phases where operator cancellation is refused cleanly
+/// so database LSN/differential chains and WORM artifacts stay intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProtectedCancelPhase {
+    /// Non-copy-only `BACKUP LOG` is in flight or finalizing — aborting risks an LSN gap.
+    ActiveLog = 1,
+    /// Regular (non-copy-only) MS SQL `BACKUP DATABASE` already updated SQL Server's differential
+    /// base and must finish publishing so subsequent DIFF backups remain restorable.
+    CommittedRegularFull = 2,
+    /// Atomic WORM `.part` upload/rename or dual-check cleanup is in flight.
+    Uploading = 3,
+    /// Restore test execution does not observe cancellation mid-step.
+    RestoreTest = 4,
+}
+
+impl ProtectedCancelPhase {
+    fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ActiveLog),
+            2 => Some(Self::CommittedRegularFull),
+            3 => Some(Self::Uploading),
+            4 => Some(Self::RestoreTest),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot returned by [`JobCoordinator::list_jobs_snapshot`] with full-set aggregate counters
+/// computed BEFORE display truncation so running jobs never vanish behind long queues.
+#[derive(Debug, Clone)]
+pub struct LiveJobsSnapshot {
+    pub jobs: Vec<BackgroundJobStatus>,
+    pub running_count: usize,
+    pub queued_count: usize,
 }
 
 /// Cooperative cancellation signal shared between `JobCoordinator`, `executor`, `pipeline`, and `archiver`.
@@ -224,9 +272,8 @@ impl BackgroundJobStatus {
 pub struct JobCancelHandle {
     cancelled: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    /// Set `true` while an irreplaceable non-copy-only `BACKUP LOG` is in flight so operator
-    /// cancellation can never interrupt a log truncation or leave an LSN gap.
-    irreplaceable_log_active: Arc<AtomicBool>,
+    /// Encoded `Option<ProtectedCancelPhase>` (`0` = cancellable, `1..=4` = protected phase).
+    protected_phase: Arc<AtomicU8>,
 }
 
 impl Default for JobCancelHandle {
@@ -241,7 +288,7 @@ impl JobCancelHandle {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
-            irreplaceable_log_active: Arc::new(AtomicBool::new(false)),
+            protected_phase: Arc::new(AtomicU8::new(0)),
         }
     }
 
@@ -265,14 +312,27 @@ impl JobCancelHandle {
         Arc::clone(&self.notify)
     }
 
+    pub fn set_protected_phase(&self, phase: Option<ProtectedCancelPhase>) {
+        let code = phase.map_or(0, |p| p as u8);
+        self.protected_phase.store(code, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn protected_phase(&self) -> Option<ProtectedCancelPhase> {
+        ProtectedCancelPhase::from_u8(self.protected_phase.load(Ordering::Acquire))
+    }
+
     pub fn set_irreplaceable_log_active(&self, active: bool) {
-        self.irreplaceable_log_active
-            .store(active, Ordering::Release);
+        if active {
+            self.set_protected_phase(Some(ProtectedCancelPhase::ActiveLog));
+        } else if self.protected_phase() == Some(ProtectedCancelPhase::ActiveLog) {
+            self.set_protected_phase(None);
+        }
     }
 
     #[must_use]
     pub fn is_irreplaceable_log_active(&self) -> bool {
-        self.irreplaceable_log_active.load(Ordering::Acquire)
+        self.protected_phase() == Some(ProtectedCancelPhase::ActiveLog)
     }
 
     pub async fn wait_cancelled(&self) {
@@ -311,6 +371,26 @@ impl JobProgressHandle {
 
     pub async fn wait_cancelled(&self) {
         self.cancel.wait_cancelled().await;
+    }
+
+    /// Waits for operator cancellation ONLY while no protected commit phase is active.
+    pub async fn wait_cancelled_while_unprotected(&self) {
+        loop {
+            self.cancel.wait_cancelled().await;
+            if self.cancel.protected_phase().is_none() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+
+    pub fn set_protected_phase(&self, phase: Option<ProtectedCancelPhase>) {
+        self.cancel.set_protected_phase(phase);
+    }
+
+    #[must_use]
+    pub fn protected_phase(&self) -> Option<ProtectedCancelPhase> {
+        self.cancel.protected_phase()
     }
 
     pub fn set_irreplaceable_log_active(&self, active: bool) {
@@ -369,9 +449,13 @@ pub enum CancelJobOutcome {
     CancellationRequested,
     /// Job is currently inside an irreplaceable non-copy-only `BACKUP LOG` commit window and cannot be aborted.
     ProtectedActiveLog,
+    /// Regular (non-copy-only) MS SQL `FULL` has already updated the differential base and must finish publishing.
+    ProtectedRegularFull,
+    /// Atomic WORM upload/cleanup is in flight and cannot be interrupted without risking a locked `.part` file.
+    ProtectedUploading,
     /// Job already finished with the given terminal state.
     AlreadyFinished(String),
-    /// Job is not cancellable (e.g., an internal atomic cutover/promote step).
+    /// Job is not cancellable (e.g., an internal atomic cutover/promote or restore-test phase).
     NotCancellable,
     /// No tracked job matches the provided operation ID.
     NotFound,
@@ -635,10 +719,11 @@ impl JobCoordinator {
         Some(status)
     }
 
-    /// Lists up to `limit` tracked coordinator jobs, ordered with active/queued jobs first and
-    /// newest entries at the top, enriched with live staging-folder byte progress.
+    /// Lists up to `limit` tracked coordinator jobs, pinning running/cancelling entries strictly
+    /// above queued entries and newest finished entries, while returning accurate `running_count`
+    /// and `queued_count` across the full tracked set before truncation.
     #[must_use]
-    pub fn list_jobs_with_live_stats(&self, limit: usize) -> Vec<BackgroundJobStatus> {
+    pub fn list_jobs_snapshot(&self, limit: usize) -> LiveJobsSnapshot {
         let mut list: Vec<BackgroundJobStatus> = {
             let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             let order = self.job_order.lock().unwrap_or_else(|p| p.into_inner());
@@ -648,16 +733,36 @@ impl JobCoordinator {
                 .filter_map(|k| jobs.get(k).cloned())
                 .collect()
         };
+        let running_count = list
+            .iter()
+            .filter(|j| {
+                j.finished_at_utc.is_none() && matches!(j.state.as_str(), "running" | "cancelling")
+            })
+            .count();
+        let queued_count = list
+            .iter()
+            .filter(|j| j.finished_at_utc.is_none() && j.state == "queued")
+            .count();
         list.sort_by(|a, b| {
-            b.is_active()
-                .cmp(&a.is_active())
+            b.activity_sort_rank()
+                .cmp(&a.activity_sort_rank())
                 .then_with(|| b.started_at_utc.cmp(&a.started_at_utc))
         });
         list.truncate(limit);
         for item in &mut list {
             Self::hydrate_live_staging_stats(item);
         }
-        list
+        LiveJobsSnapshot {
+            jobs: list,
+            running_count,
+            queued_count,
+        }
+    }
+
+    /// Lists up to `limit` tracked coordinator jobs enriched with live staging-folder progress.
+    #[must_use]
+    pub fn list_jobs_with_live_stats(&self, limit: usize) -> Vec<BackgroundJobStatus> {
+        self.list_jobs_snapshot(limit).jobs
     }
 
     fn hydrate_live_staging_stats(status: &mut BackgroundJobStatus) {
@@ -698,8 +803,15 @@ impl JobCoordinator {
             let Some(handle) = cancel_opt else {
                 return CancelJobOutcome::AlreadyFinished(entry.state.clone());
             };
-            if handle.is_irreplaceable_log_active() {
-                return CancelJobOutcome::ProtectedActiveLog;
+            if let Some(protected) = handle.protected_phase() {
+                return match protected {
+                    ProtectedCancelPhase::ActiveLog => CancelJobOutcome::ProtectedActiveLog,
+                    ProtectedCancelPhase::CommittedRegularFull => {
+                        CancelJobOutcome::ProtectedRegularFull
+                    }
+                    ProtectedCancelPhase::Uploading => CancelJobOutcome::ProtectedUploading,
+                    ProtectedCancelPhase::RestoreTest => CancelJobOutcome::NotCancellable,
+                };
             }
             handle.request_cancel();
             entry.cancel_requested = true;
@@ -1941,6 +2053,47 @@ mod watermark_tests {
             CancelJobOutcome::ProtectedActiveLog
         );
         assert!(!cancel_handle.is_cancelled());
+
+        // Committed regular FULL, active upload, and RestoreTest phases refuse cancellation cleanly
+        cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::CommittedRegularFull));
+        assert_eq!(
+            coord.cancel_job(&log_op.to_string(), &cat),
+            CancelJobOutcome::ProtectedRegularFull
+        );
+        cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::Uploading));
+        assert_eq!(
+            coord.cancel_job(&log_op.to_string(), &cat),
+            CancelJobOutcome::ProtectedUploading
+        );
+        cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::RestoreTest));
+        assert_eq!(
+            coord.cancel_job(&log_op.to_string(), &cat),
+            CancelJobOutcome::NotCancellable
+        );
+        assert!(!cancel_handle.is_cancelled());
+
+        // Pin running job above >30 newer queued jobs and preserve full aggregate counts
+        let mut queue_guards = Vec::new();
+        for idx in 0..35usize {
+            let q_op = OperationId::new();
+            let q_handle = JobCancelHandle::new();
+            let mut q_status = BackgroundJobStatus::new_queued(
+                q_op,
+                ScheduledAction::Log,
+                Some(format!("q-{idx}")),
+                Some(format!("Queued {idx}")),
+                true,
+            );
+            q_status.started_at_utc = Utc::now() + chrono::Duration::seconds(idx as i64 + 1);
+            coord.record_job_entry(q_op, q_status);
+            queue_guards.push(coord.make_run_guard(q_op, format!("q:{idx}"), None, None, q_handle));
+        }
+        let snap = coord.list_jobs_snapshot(30);
+        assert_eq!(snap.running_count, 1);
+        assert_eq!(snap.queued_count, 35);
+        assert_eq!(snap.jobs.len(), 30);
+        assert_eq!(snap.jobs[0].operation_id, log_op);
+        drop(queue_guards);
 
         // Non-cancellable task refuses cancellation cleanly
         let nc_op = OperationId::new();

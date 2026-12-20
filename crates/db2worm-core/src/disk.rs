@@ -42,7 +42,7 @@ impl DiskGuardConfig {
         let log_reserve = if min_free_disk_gb == 0 {
             0
         } else {
-            min_free_disk_gb.min(5).max(1).saturating_mul(GIB)
+            min_free_disk_gb.clamp(1, 5).saturating_mul(GIB)
         };
         Self {
             full_reserve_bytes: reserve,

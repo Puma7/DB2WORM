@@ -179,27 +179,26 @@ pub fn cleanup_stale_staging_dirs(data_dir: &Path, extra_staging_roots: &[PathBu
 
     // Fail-closed: only inspect regular per-operation backup staging dirs if `pending_uploads`
     // parses cleanly without corrupt/unreadable journals.
-    let pending_protected: Option<std::collections::HashSet<PathBuf>> = match load_pending_records(
-        data_dir, None, None,
-    ) {
-        Ok(records) => {
-            let mut set = std::collections::HashSet::new();
-            for rec in records {
-                set.insert(rec.staging_dir.clone());
-                if let Ok(canon) = std::fs::canonicalize(&rec.staging_dir) {
-                    set.insert(canon);
+    let pending_protected: Option<std::collections::HashSet<PathBuf>> =
+        match list_pending_uploads_checked(data_dir, None, None) {
+            Ok(records) => {
+                let mut set = std::collections::HashSet::new();
+                for rec in records {
+                    set.insert(rec.staging_dir.clone());
+                    if let Ok(canon) = std::fs::canonicalize(&rec.staging_dir) {
+                        set.insert(canon);
+                    }
                 }
+                Some(set)
             }
-            Some(set)
-        }
-        Err(err) => {
-            warn!(
-                error = %err,
-                "Skipping orphaned backup staging cleanup because pending_uploads could not be parsed cleanly"
-            );
-            None
-        }
-    };
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Skipping orphaned backup staging cleanup because pending_uploads could not be parsed cleanly"
+                );
+                None
+            }
+        };
 
     let mut staging_roots: Vec<PathBuf> = vec![data_dir.join("staging")];
     for extra in extra_staging_roots {
@@ -1353,7 +1352,7 @@ pub async fn execute_backup_pipeline_with_options(
             if let Some(ref p) = self.0 {
                 p.set_active_pid(None);
                 p.set_staging_dir(None);
-                p.set_irreplaceable_log_active(false);
+                p.set_protected_phase(None);
             }
         }
     }
@@ -1417,7 +1416,7 @@ pub async fn execute_backup_pipeline_with_options(
     {
         tokio::select! {
             biased;
-            () = p.wait_cancelled() => Err(PipelineError::Cancelled),
+            () = p.wait_cancelled_while_unprotected() => Err(PipelineError::Cancelled),
             res = produce_fut => res,
         }
     } else {
@@ -1472,9 +1471,17 @@ pub async fn execute_backup_pipeline_with_options(
 
     let now = Utc::now();
     let is_irreplaceable_log = produced.backup_kind == BackupKind::Log && !produced.is_copy_only;
+    // Regular (non-copy-only) MS SQL FULL backups advance SQL Server's differential base upon commit;
+    // protect them from mid-compression/verification cancellation until published so subsequent DIFFs stay valid.
+    let is_committed_regular_mssql_full = produced.engine == DatabaseEngine::MsSql
+        && produced.backup_kind == BackupKind::Full
+        && !produced.is_copy_only;
+    let is_protected_commit = is_irreplaceable_log || is_committed_regular_mssql_full;
     if is_irreplaceable_log && let Some(ref p) = opts.progress {
-        p.set_irreplaceable_log_active(true);
-    } else if !is_irreplaceable_log
+        p.set_protected_phase(Some(crate::ProtectedCancelPhase::ActiveLog));
+    } else if is_committed_regular_mssql_full && let Some(ref p) = opts.progress {
+        p.set_protected_phase(Some(crate::ProtectedCancelPhase::CommittedRegularFull));
+    } else if !is_protected_commit
         && opts
             .progress
             .as_ref()
@@ -1557,7 +1564,7 @@ pub async fn execute_backup_pipeline_with_options(
                 p.set_phase("verifying", Some(fname.clone()));
             }
             let hash_path = native_path.clone();
-            let cancel_for_hash = (!is_irreplaceable_log)
+            let cancel_for_hash = (!is_protected_commit)
                 .then(|| {
                     opts.progress
                         .as_ref()
@@ -1635,14 +1642,14 @@ pub async fn execute_backup_pipeline_with_options(
             };
             let emergency_floor = disk_guard.emergency_floor_bytes();
             let hooks = ArchiveProgressHooks {
-                cancel_flag: (!is_irreplaceable_log)
+                cancel_flag: (!is_protected_commit)
                     .then(|| {
                         opts.progress
                             .as_ref()
                             .map(|p| p.cancel_handle().cancel_flag())
                     })
                     .flatten(),
-                cancel_notify: (!is_irreplaceable_log)
+                cancel_notify: (!is_protected_commit)
                     .then(|| {
                         opts.progress
                             .as_ref()
@@ -1747,7 +1754,7 @@ pub async fn execute_backup_pipeline_with_options(
     }
 
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
-    if !is_irreplaceable_log
+    if !is_protected_commit
         && opts
             .progress
             .as_ref()
@@ -1756,6 +1763,9 @@ pub async fn execute_backup_pipeline_with_options(
         return Err(PipelineError::Cancelled);
     }
     if let Some(ref p) = opts.progress {
+        if !is_protected_commit {
+            p.set_protected_phase(Some(crate::ProtectedCancelPhase::Uploading));
+        }
         p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
     }
     let upload_opts = UploadOptions {

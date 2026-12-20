@@ -121,7 +121,7 @@
   <h1 id="cancel-job-title">{% if is_de %}Laufenden Job sicher abbrechen?{% else %}Cancel background job?{% endif %}</h1>
   <p id="cancel-job-desc" class="small muted"></p>
   <p class="small" style="margin-top:8px;">
-    {% if is_de %}DB2WORM beendet den laufenden SQL-/7-Zip-Prozess und räumt temporäre FULL-/DIFF-Staging-Dateien automatisch auf. Aktive reguläre Transaction-Log-Backups bleiben zum Schutz der LSN-Kette geschützt.{% else %}DB2WORM terminates the active SQL/7-Zip process and automatically deletes temporary FULL/DIFF staging files. Active regular Transaction Log commits stay protected so the LSN chain can never break.{% endif %}
+    {% if is_de %}DB2WORM beendet laufende COPY_ONLY-/DIFF-/PG-Backups oder 7-Zip-Prozesse und räumt temporäre Staging-Dateien automatisch auf. Reguläre Transaction-Log-Commits, bereits abgeschlossene reguläre MS-SQL-FULL-Basen sowie laufende atomare WORM-Uploads bleiben zum Schutz der Backup-Kette geschützt.{% else %}DB2WORM terminates active COPY_ONLY/DIFF/PG backups or 7-Zip processes and automatically cleans temporary staging files. Active regular Transaction Log commits, committed regular MS SQL FULL differential bases, and active atomic WORM uploads stay protected so backup chains never break.{% endif %}
   </p>
   <form method="dialog" class="dialog-actions">
     <button type="submit" value="keep" class="btn btn-secondary btn-sm" autofocus>{% if is_de %}Weiterlaufen lassen{% else %}Keep Running{% endif %}</button>

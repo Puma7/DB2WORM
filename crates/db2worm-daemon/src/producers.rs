@@ -42,6 +42,9 @@ pub struct ProducerExecutionOptions {
     /// Catalog `backup_set_guid` of DB2WORM's last *durably published* non-copy-only MS SQL anchor
     /// (`FULL` for `DIFF`, `FULL`/`LOG` for `LOG`) so unpublished healing `FULL`s never mask a gap (#66).
     pub published_anchor_guid: Option<String>,
+    /// Optional live progress handle used to protect committed regular MS SQL `FULL` backups from
+    /// cancellation during post-commit `VERIFYONLY`/metadata steps.
+    pub progress: Option<crate::JobProgressHandle>,
 }
 
 impl ProducerExecutionOptions {
@@ -64,6 +67,7 @@ impl ProducerExecutionOptions {
             estimated_db_bytes: 0,
             disk_guard: DiskGuardConfig::default(),
             published_anchor_guid: None,
+            progress: None,
         }
     }
 }
@@ -451,7 +455,9 @@ impl BackupProducer for MsSqlBackupProducer {
             SqlServerCompressionMode::ServerDefault => SqlCompressionArg::ServerDefault,
         };
         let is_irreplaceable_log = effective_kind == BackupKind::Log && !effective_copy_only;
+        let is_regular_full = effective_kind == BackupKind::Full && !effective_copy_only;
         let committed_path = daemon_file_path.clone();
+        let progress_for_commit = self.options.progress.clone();
         let header = client
             .backup_with_options_and_commit_hook(
                 database_name,
@@ -468,6 +474,12 @@ impl BackupProducer for MsSqlBackupProducer {
                         // Disarm staging cleanup immediately once BACKUP LOG finishes (before
                         // VERIFYONLY / header / filelist / metadata checks can fail, #13).
                         on_irreplaceable_log_committed(committed_path);
+                    } else if is_regular_full && let Some(ref p) = progress_for_commit {
+                        // Regular MS SQL FULL has now updated the differential base; protect it
+                        // from operator cancellation during VERIFYONLY / compression / upload.
+                        p.set_protected_phase(Some(
+                            crate::ProtectedCancelPhase::CommittedRegularFull,
+                        ));
                     }
                 },
             )
