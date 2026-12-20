@@ -15,9 +15,10 @@ pub use retention::{
     plan_retention,
 };
 pub use store::{
-    AuditEventQuery, AuditSortField, CatalogBackupRow, CatalogStore, CsvBackupRow, DatabaseSummary,
-    LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES,
-    RestoreTestRecord, SortDirection, audit_outcome_as_str, parse_audit_outcome_filter,
+    AuditEventQuery, AuditSortField, BackupWindowAggregate, CatalogBackupRow, CatalogStore,
+    CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE,
+    MAX_MANIFEST_BYTES, RestoreTestRecord, SortDirection, audit_outcome_as_str,
+    parse_audit_outcome_filter,
 };
 
 #[cfg(test)]
@@ -2785,6 +2786,105 @@ mod tests {
             audit_elapsed < std::time::Duration::from_secs(2),
             "query_audit_events() over {AUDIT_COUNT} rows took too long: {audit_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn window_aggregates_and_time_filtered_lists_return_exact_totals_above_list_limit() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let cutoff = now - Duration::days(7);
+
+        // 1 old backup outside 7d window + 1 deleted backup inside window (both must be excluded)
+        let old_m = mk_manifest_at(
+            "erp",
+            BackupKind::Full,
+            now - Duration::days(10),
+            9_999,
+            false,
+        );
+        store
+            .record_backup("nas-1", "DB2WORM/erp/FULL/old.7z", &old_m)
+            .unwrap();
+        let deleted_m = mk_manifest_at(
+            "erp",
+            BackupKind::Diff,
+            now - Duration::hours(5),
+            7_777,
+            false,
+        );
+        store
+            .record_backup("nas-1", "DB2WORM/erp/DIFF/del.7z", &deleted_m)
+            .unwrap();
+        store
+            .mark_backup_lifecycle(deleted_m.backup_id, "nas-1", LIFECYCLE_DELETED)
+            .unwrap();
+
+        // 1 FULL (archive=1000, orig=2000), 2 DIFF (archive=500 each), 5 LOG (archive=100 each) inside window
+        let mut in_window = Vec::new();
+        in_window.push(mk_manifest_at(
+            "erp",
+            BackupKind::Full,
+            now - Duration::hours(12),
+            1_000,
+            false,
+        ));
+        for idx in 0..2 {
+            in_window.push(mk_manifest_at(
+                "erp",
+                BackupKind::Diff,
+                now - Duration::hours(6 - idx),
+                500,
+                false,
+            ));
+        }
+        for idx in 0..5 {
+            in_window.push(mk_manifest_at(
+                "erp",
+                BackupKind::Log,
+                now - Duration::minutes(60 - idx * 10),
+                100,
+                false,
+            ));
+        }
+        let batch: Vec<(&str, &str, &BackupManifest)> = in_window
+            .iter()
+            .map(|m| ("nas-1", m.archive_file_name.as_str(), m))
+            .collect();
+        store.record_backups_batch(&batch).unwrap();
+
+        let agg = store.summarize_backups_since(cutoff.timestamp()).unwrap();
+        assert_eq!(agg.total_count, 8);
+        assert_eq!(agg.full_count, 1);
+        assert_eq!(agg.diff_count, 2);
+        assert_eq!(agg.log_count, 5);
+        assert_eq!(agg.total_archive_bytes, 2_500);
+        assert_eq!(agg.total_original_bytes, 5_000);
+
+        let listed = store.list_backups_since(cutoff.timestamp(), 3).unwrap();
+        assert_eq!(listed.len(), 3);
+        // Newest first (LOG backups)
+        assert_eq!(listed[0].manifest.backup_kind, BackupKind::Log);
+        assert!(listed[0].manifest.created_at_epoch >= listed[1].manifest.created_at_epoch);
+
+        // Audit events: 2 old + 5 in window, query with limit 2
+        let mut evs = Vec::new();
+        for idx in 0..2 {
+            let mut ev = AuditEvent::success(OperationId::new(), "old.ev", format!("old {idx}"));
+            ev.timestamp_utc = now - Duration::days(12 + idx);
+            evs.push(ev);
+        }
+        for idx in 0..5 {
+            let mut ev = AuditEvent::success(OperationId::new(), "new.ev", format!("new {idx}"));
+            ev.timestamp_utc = now - Duration::minutes(30 - idx * 5);
+            evs.push(ev);
+        }
+        store.record_audit_events_batch(&evs).unwrap();
+
+        assert_eq!(store.count_audit_events_since(cutoff).unwrap(), 5);
+        let recent_evs = store.list_audit_events_since(cutoff, 2).unwrap();
+        assert_eq!(recent_evs.len(), 2);
+        assert_eq!(recent_evs[0].detail, "new 4");
+        assert_eq!(recent_evs[1].detail, "new 3");
     }
 
     trait TempHelper {

@@ -1,14 +1,209 @@
-use std::io::Write;
+use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use chrono::Utc;
 
 pub const WINDOWS_SERVICE_NAME: &str = "DB2WORM";
 /// Rotate `db2worm-service.log` once it reaches 5 MiB, keeping one `.log.old` archive (#102).
 pub const MAX_SERVICE_LOG_BYTES: u64 = 5 * 1024 * 1024;
+/// Bounded in-memory tracing ring buffer line cap for live support bundles (zero extra disk I/O).
+pub const MAX_RING_LOG_LINES: usize = 1_500;
+/// Bounded in-memory tracing ring buffer RAM cap (384 KiB).
+pub const MAX_RING_LOG_BYTES: usize = 384 * 1024;
+const MAX_SINGLE_LOG_LINE_BYTES: usize = 4_096;
 
 static SERVICE_LOG_STATE: Mutex<Option<(PathBuf, std::fs::File, u64)>> = Mutex::new(None);
+
+#[derive(Default)]
+struct RingLogBuffer {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+    partial: String,
+}
+
+impl RingLogBuffer {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        for chunk in text.split_inclusive('\n') {
+            if let Some(done) = chunk.strip_suffix('\n') {
+                let mut line = std::mem::take(&mut self.partial);
+                line.push_str(done.strip_suffix('\r').unwrap_or(done));
+                self.push_line(line);
+            } else {
+                self.partial.push_str(chunk);
+                if self.partial.len() > MAX_SINGLE_LOG_LINE_BYTES {
+                    let truncated = truncate_utf8(&self.partial, MAX_SINGLE_LOG_LINE_BYTES);
+                    let line = truncated.to_string();
+                    self.partial.clear();
+                    self.push_line(line);
+                }
+            }
+        }
+    }
+
+    fn push_line(&mut self, mut line: String) {
+        if line.is_empty() {
+            return;
+        }
+        if line.len() > MAX_SINGLE_LOG_LINE_BYTES {
+            line = truncate_utf8(&line, MAX_SINGLE_LOG_LINE_BYTES).to_string();
+        }
+        self.total_bytes = self.total_bytes.saturating_add(line.len());
+        self.lines.push_back(line);
+        while self.lines.len() > MAX_RING_LOG_LINES || self.total_bytes > MAX_RING_LOG_BYTES {
+            if let Some(evicted) = self.lines.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn snapshot(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let extra = usize::from(!self.partial.trim().is_empty());
+        let total = self.lines.len().saturating_add(extra);
+        let skip = total.saturating_sub(max_lines);
+        let mut out: Vec<String> = self.lines.iter().skip(skip).cloned().collect();
+        if extra == 1 && out.len() < max_lines {
+            out.push(self.partial.trim_end_matches('\r').to_string());
+        }
+        out
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+static RING_LOG_BUFFER: LazyLock<Mutex<RingLogBuffer>> =
+    LazyLock::new(|| Mutex::new(RingLogBuffer::default()));
+
+/// Appends raw log bytes into the bounded in-memory ring buffer (`<= 1,500 lines / 384 KiB`).
+pub fn push_ring_log_bytes(bytes: &[u8]) {
+    let mut guard = RING_LOG_BUFFER.lock().unwrap_or_else(|p| p.into_inner());
+    guard.push_bytes(bytes);
+}
+
+/// Returns up to `max_lines` most recent log lines from the in-memory tracing ring buffer.
+#[must_use]
+pub fn snapshot_ring_log_lines(max_lines: usize) -> Vec<String> {
+    let guard = RING_LOG_BUFFER.lock().unwrap_or_else(|p| p.into_inner());
+    guard.snapshot(max_lines)
+}
+
+/// Reads the bounded tail of `<config_dir>/db2worm-service.log.old` and
+/// `<config_dir>/db2worm-service.log` (using `SeekFrom::End` so multi-MiB logs never bloat RAM),
+/// falling back to the in-memory ring buffer when no persistent service log exists on disk.
+///
+/// Returns `(sources, lines, truncated)`.
+#[must_use]
+pub fn read_service_log_tail(
+    config_path: &Path,
+    max_bytes: usize,
+    max_lines: usize,
+) -> (Vec<String>, Vec<String>, bool) {
+    let ring = snapshot_ring_log_lines(max_lines);
+    read_service_log_tail_with_ring(config_path, max_bytes, max_lines, &ring)
+}
+
+#[must_use]
+fn read_service_log_tail_with_ring(
+    config_path: &Path,
+    max_bytes: usize,
+    max_lines: usize,
+    ring: &[String],
+) -> (Vec<String>, Vec<String>, bool) {
+    let log_path = service_log_path_for_config(config_path);
+    let mut old_name = log_path.as_os_str().to_os_string();
+    old_name.push(".old");
+    let old_path = PathBuf::from(old_name);
+
+    let mut sources = Vec::new();
+    let mut raw_chunks: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    let mut remaining_bytes = max_bytes;
+
+    // Read newest file first (`db2worm-service.log`), then fill remaining budget from `.old`.
+    for (label, path) in [
+        ("db2worm-service.log", &log_path),
+        ("db2worm-service.log.old", &old_path),
+    ] {
+        if remaining_bytes == 0 || !path.is_file() {
+            continue;
+        }
+        if let Ok(mut f) = std::fs::File::open(path)
+            && let Ok(meta) = f.metadata()
+        {
+            let file_len = meta.len();
+            if file_len == 0 {
+                continue;
+            }
+            let read_len = (remaining_bytes as u64).min(file_len);
+            let file_truncated = file_len > read_len;
+            let start_pos = file_len.saturating_sub(read_len);
+            if f.seek(SeekFrom::Start(start_pos)).is_ok() {
+                let mut buf = vec![0u8; read_len as usize];
+                if let Ok(n) = f.read(&mut buf) {
+                    buf.truncate(n);
+                    // Drop partial leading line when we started mid-file.
+                    if file_truncated && let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                        buf.drain(..=nl);
+                    }
+                    remaining_bytes = remaining_bytes.saturating_sub(buf.len());
+                    raw_chunks.push((label.to_string(), buf, file_truncated));
+                }
+            }
+        }
+    }
+
+    // Reverse back into chronological order (`.old` -> `.log`).
+    raw_chunks.reverse();
+    let mut truncated = false;
+    let mut all_lines = Vec::new();
+    for (label, buf, file_trunc) in raw_chunks {
+        sources.push(label);
+        truncated |= file_trunc;
+        let text = String::from_utf8_lossy(&buf);
+        for line in text.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if !trimmed.is_empty() {
+                all_lines.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if all_lines.is_empty() {
+        if !ring.is_empty() {
+            sources.push("in_memory_ring_buffer".to_string());
+            all_lines = ring.to_vec();
+        }
+    } else if !ring.is_empty() && all_lines.last() != ring.last() {
+        sources.push("in_memory_ring_buffer".to_string());
+        all_lines.extend(ring.iter().cloned());
+    }
+
+    if all_lines.len() > max_lines {
+        let drop_n = all_lines.len() - max_lines;
+        all_lines.drain(..drop_n);
+        truncated = true;
+    }
+
+    (sources, all_lines, truncated)
+}
 
 /// Maps daemon startup/runtime error messages to meaningful Win32 exit codes so Windows SCM
 /// and Event Viewer show the real failure class instead of misleading `ServiceSpecific(1)`
@@ -180,6 +375,7 @@ pub struct ServiceLogGuard {
 
 impl Write for ServiceLogGuard {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        push_ring_log_bytes(buf);
         write_service_log_bytes(&self.config_path, buf);
         Ok(buf.len())
     }
@@ -200,6 +396,32 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ServiceLogMakeWriter {
         ServiceLogGuard {
             config_path: self.config_path.clone(),
         }
+    }
+}
+
+/// `tracing_subscriber` writer for interactive / systemd `serve` mode that writes to `stderr`
+/// AND mirrors lines into the bounded 384 KiB in-memory ring buffer for sanitized support bundles.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TeeStderrLogMakeWriter;
+
+pub struct TeeStderrLogGuard;
+
+impl Write for TeeStderrLogGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        push_ring_log_bytes(buf);
+        std::io::stderr().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeStderrLogMakeWriter {
+    type Writer = TeeStderrLogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeStderrLogGuard
     }
 }
 
@@ -695,6 +917,78 @@ mod tests {
         assert!(
             unit.contains("ReadWritePaths=\"/var/lib/db2worm data/%%state/$home\" \"/etc/db2worm %%cfg/$prod\"\n"),
             "ReadWritePaths must escape % -> %% while keeping literal $ intact:\n{unit}"
+        );
+    }
+
+    #[test]
+    fn ring_log_buffer_and_service_log_tail_respect_bounds_and_order() {
+        let mut buf = RingLogBuffer::default();
+        buf.push_bytes(b"2026-12-20T10:00:00Z INFO first line\r\n");
+        buf.push_bytes(b"2026-12-20T10:00:01Z WARN second ");
+        buf.push_bytes(b"continued\n");
+        buf.push_bytes(b"partial-line-without-newline");
+        let snap = buf.snapshot(10);
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap[0], "2026-12-20T10:00:00Z INFO first line");
+        assert_eq!(snap[1], "2026-12-20T10:00:01Z WARN second continued");
+        assert_eq!(snap[2], "partial-line-without-newline");
+        assert_eq!(buf.snapshot(1), vec!["partial-line-without-newline"]);
+        assert!(buf.snapshot(0).is_empty());
+
+        // Oversized line truncation respects UTF-8 boundaries
+        let utf8_big = "ä".repeat(MAX_SINGLE_LOG_LINE_BYTES);
+        let trunc = truncate_utf8(&utf8_big, MAX_SINGLE_LOG_LINE_BYTES);
+        assert!(trunc.len() <= MAX_SINGLE_LOG_LINE_BYTES);
+        assert!(std::str::from_utf8(trunc.as_bytes()).is_ok());
+
+        // Tail reader merges `.old` then `.log` chronologically and enforces max_bytes / max_lines
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let log_path = service_log_path_for_config(&cfg_path);
+        let old_path = PathBuf::from(format!("{}.old", log_path.display()));
+        std::fs::write(&old_path, "old-1\nold-2\n").unwrap();
+        std::fs::write(&log_path, "new-1\nnew-2\nnew-3\n").unwrap();
+        let (sources, lines, truncated) =
+            read_service_log_tail_with_ring(&cfg_path, 64 * 1024, 100, &[]);
+        assert_eq!(
+            sources,
+            vec!["db2worm-service.log.old", "db2worm-service.log"]
+        );
+        assert_eq!(lines, vec!["old-1", "old-2", "new-1", "new-2", "new-3"]);
+        assert!(!truncated);
+
+        let (_sources, capped_lines, capped_trunc) =
+            read_service_log_tail_with_ring(&cfg_path, 64 * 1024, 2, &[]);
+        assert_eq!(capped_lines, vec!["new-2", "new-3"]);
+        assert!(capped_trunc);
+
+        // Ring buffer appends when live serve lines differ from stale disk log tail
+        let extra_ring = vec!["live-serve-line".to_string()];
+        let (merged_sources, merged_lines, _) =
+            read_service_log_tail_with_ring(&cfg_path, 64 * 1024, 100, &extra_ring);
+        assert_eq!(
+            merged_sources,
+            vec![
+                "db2worm-service.log.old",
+                "db2worm-service.log",
+                "in_memory_ring_buffer"
+            ]
+        );
+        assert_eq!(
+            merged_lines.last().map(String::as_str),
+            Some("live-serve-line")
+        );
+
+        // Global ring buffer fallback when no service log files exist on disk
+        push_ring_log_bytes(b"2026-12-20T12:00:00Z INFO ring-fallback-marker\n");
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_cfg = empty_dir.path().join("db2worm.toml");
+        let (ring_sources, ring_lines, _) = read_service_log_tail(&empty_cfg, 64 * 1024, 50);
+        assert_eq!(ring_sources, vec!["in_memory_ring_buffer"]);
+        assert!(
+            ring_lines
+                .iter()
+                .any(|l| l.contains("ring-fallback-marker"))
         );
     }
 }

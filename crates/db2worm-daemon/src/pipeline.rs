@@ -107,6 +107,8 @@ struct StagingMarker {
     copy_only: bool,
     operation_id: OperationId,
     created_at_utc: chrono::DateTime<Utc>,
+    #[serde(default)]
+    engine: Option<DatabaseEngine>,
 }
 
 /// Updates (or writes) `.db2worm_staging.json` inside `dir` when a producer dynamically upgrades
@@ -122,11 +124,151 @@ pub(crate) fn update_staging_marker(dir: &Path, backup_kind: BackupKind, copy_on
             copy_only,
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
+            engine: None,
         });
     marker.backup_kind = backup_kind;
     marker.copy_only = copy_only;
     if let Ok(json) = serde_json::to_string(&marker) {
         let _ = std::fs::write(&path, json);
+    }
+}
+
+fn update_staging_marker_engine(dir: &Path, engine: DatabaseEngine) {
+    let path = dir.join(STAGING_MARKER_FILE);
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(mut marker) = serde_json::from_str::<StagingMarker>(&raw)
+    {
+        marker.engine = Some(engine);
+        if let Ok(json) = serde_json::to_string(&marker) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+}
+
+/// Flushes a single file's data and metadata to durable storage.
+fn sync_file_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // On Windows `FlushFileBuffers` (`sync_all`) requires write access on the handle.
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(windows))]
+    {
+        let f = std::fs::File::open(path)?;
+        f.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Flushes a file's containing directory entry on Unix so renames become crash-durable.
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Flushes a file's data and metadata (and on Unix its parent directory entry) to durable storage
+/// so power loss after a subsequent unlink cannot leave a missing or truncated replacement file.
+fn sync_file_and_parent_dir(path: &Path) -> std::io::Result<()> {
+    sync_file_only(path)?;
+    sync_parent_dir(path)
+}
+
+async fn sync_verified_archive_durable(
+    archive_format: ArchiveFormat,
+    local_archive_path: &Path,
+    local_native_path: &Path,
+    op_id: OperationId,
+    database_name: &str,
+) -> bool {
+    if archive_format == ArchiveFormat::None || local_archive_path == local_native_path {
+        return true;
+    }
+    if !local_archive_path.is_file() {
+        return false;
+    }
+    let path = local_archive_path.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || sync_file_and_parent_dir(&path)).await;
+    match res {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            warn!(
+                operation_id = %op_id,
+                db = database_name,
+                archive = %local_archive_path.display(),
+                error = %err,
+                "Failed syncing verified archive to durable storage; retaining raw native backup until upload finishes"
+            );
+            false
+        }
+        Err(err) => {
+            warn!(
+                operation_id = %op_id,
+                db = database_name,
+                archive = %local_archive_path.display(),
+                error = %err,
+                "Archive durability sync task panicked; retaining raw native backup until upload finishes"
+            );
+            false
+        }
+    }
+}
+
+/// Removes the raw native backup file (`.bak`/`.trn`/`.dump`) and optional sidecars immediately
+/// after 7-Zip/ZIP creation, `7z t` integrity verification, SHA-256 hashing, durable archive
+/// synchronization, and (for protected commits) durable `pending_uploads` journal persistence —
+/// freeing local staging disk space BEFORE starting the potentially slow WORM network upload.
+fn cleanup_native_after_verified_archive(
+    archive_format: ArchiveFormat,
+    local_archive_path: &Path,
+    local_native_path: &Path,
+    sidecar_files: &[PathBuf],
+    op_id: OperationId,
+    database_name: &str,
+) {
+    if archive_format == ArchiveFormat::None
+        || local_archive_path == local_native_path
+        || !local_archive_path.is_file()
+    {
+        return;
+    }
+    if local_native_path.is_file() {
+        match std::fs::remove_file(local_native_path) {
+            Ok(()) => {
+                info!(
+                    operation_id = %op_id,
+                    db = database_name,
+                    archive = %local_archive_path.display(),
+                    "Deleted raw native backup immediately after verified 7-Zip/ZIP creation before WORM upload"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    operation_id = %op_id,
+                    db = database_name,
+                    path = %local_native_path.display(),
+                    error = %err,
+                    "Failed removing raw native backup after archive verification (will clean up with staging dir)"
+                );
+            }
+        }
+    }
+    for sc in sidecar_files {
+        if sc != local_archive_path && sc.is_file() {
+            let _ = std::fs::remove_file(sc);
+        }
     }
 }
 
@@ -369,14 +511,16 @@ fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
         if m.backup_kind == BackupKind::Full {
             // Regular (non-copy-only) MS SQL FULL may have already changed the differential base.
             // Only remove when empty (crashed before any file was created) or strictly PostgreSQL
-            // (`.dump` present and no `.bak`), preserving any potentially-committed MS SQL FULL.
+            // (`engine == PostgreSql` or `.dump` present and no `.bak`), preserving any
+            // potentially-committed MS SQL FULL.
             let has_bak = other_files
                 .iter()
                 .any(|n| n.to_ascii_lowercase().ends_with(".bak"));
             let has_pg_dump = other_files
                 .iter()
                 .any(|n| n.to_ascii_lowercase().ends_with(".dump"));
-            return !has_bak && (other_files.is_empty() || has_pg_dump);
+            let is_pg = m.engine == Some(DatabaseEngine::PostgreSql);
+            return !has_bak && (other_files.is_empty() || has_pg_dump || is_pg);
         }
         return false;
     }
@@ -699,6 +843,10 @@ fn save_pending_record(data_dir: &Path, rec: &PendingUploadRecord) -> Result<(),
         f.sync_all()?;
     }
     db2worm_core::atomic_replace_file(&tmp, &path)?;
+    #[cfg(unix)]
+    {
+        std::fs::File::open(&dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -852,6 +1000,171 @@ pub async fn replay_pending_uploads_for_source(
     .await
 }
 
+/// Safely reconstructs a freed native backup + sidecars from a SHA-256-verified cached plaintext
+/// archive when `encrypt_archives` was switched from `false` to `true` before a pending upload
+/// could finish. Never removes the cached plaintext archive until the native files and updated
+/// pending journal are durably written to staging.
+async fn reconstruct_native_from_plaintext_archive(
+    cfg: &DaemonConfig,
+    rec: &mut PendingUploadRecord,
+    arch_path: &Path,
+    expected_archive_sha256: &str,
+    archiver: Option<&SevenZipArchiver>,
+    disk_guard: Option<&DiskGuardConfig>,
+    op_id: OperationId,
+) -> Result<(), PipelineError> {
+    let arch = archiver.ok_or_else(|| {
+        PipelineError::Producer(
+            "7-Zip archiver is required to reconstruct native backup from cached plaintext archive for encrypted replay"
+                .to_string(),
+        )
+    })?;
+
+    let hash_path = arch_path.to_path_buf();
+    let (actual_sha, _) = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
+        .await
+        .map_err(|e| PipelineError::Producer(format!("Hash task join failed: {e}")))??;
+    if !actual_sha.eq_ignore_ascii_case(expected_archive_sha256) {
+        return Err(PipelineError::Producer(format!(
+            "Cached plaintext pending archive '{}' failed SHA-256 verification before encryption upgrade (expected {expected_archive_sha256}, actual {actual_sha})",
+            arch_path.display()
+        )));
+    }
+
+    if let Some(dg) = disk_guard {
+        let tier_reserve = match rec.backup_kind {
+            BackupKind::Full => dg.full_reserve_bytes,
+            BackupKind::Diff => dg.diff_reserve_bytes,
+            BackupKind::Log => dg.log_reserve_bytes,
+        };
+        let required = tier_reserve.saturating_add(rec.original_size_bytes);
+        if let Err(err) = check_available_space(&rec.staging_dir, required) {
+            return match err {
+                db2worm_core::CoreError::InsufficientDiskSpace {
+                    mount,
+                    available_bytes,
+                    required_bytes,
+                } => Err(PipelineError::InsufficientStagingDisk {
+                    mount,
+                    available: available_bytes,
+                    required: required_bytes,
+                }),
+                other => Err(PipelineError::Core(other)),
+            };
+        }
+    }
+
+    let recover_dir = rec.staging_dir.join(format!(".reencrypt_{op_id}"));
+    struct RecoverDirGuard(PathBuf);
+    impl Drop for RecoverDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::create_dir_all(&recover_dir)?;
+    let _recover_guard = RecoverDirGuard(recover_dir.clone());
+
+    arch.extract_archive(arch_path, &recover_dir, None).await?;
+
+    let expected_native_name = rec
+        .local_native_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rec.original_file_name.as_str());
+    let extracted_native = recover_dir.join(expected_native_name);
+    let native_meta = std::fs::metadata(&extracted_native).map_err(|_| {
+        PipelineError::Producer(format!(
+            "Reconstructed plaintext archive '{}' did not contain expected native file '{expected_native_name}'",
+            arch_path.display()
+        ))
+    })?;
+    if native_meta.len() != rec.original_size_bytes {
+        return Err(PipelineError::Producer(format!(
+            "Reconstructed native file '{expected_native_name}' size {} B differs from expected {} B",
+            native_meta.len(),
+            rec.original_size_bytes
+        )));
+    }
+
+    let mut sidecar_moves: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(rec.sidecar_files.len());
+    for sc in &rec.sidecar_files {
+        let Some(sc_name) = sc
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(PipelineError::Producer(format!(
+                "Invalid sidecar path '{}' in pending upload record",
+                sc.display()
+            )));
+        };
+        let extracted_sc = recover_dir.join(sc_name);
+        if !extracted_sc.is_file() {
+            return Err(PipelineError::Producer(format!(
+                "Reconstructed plaintext archive '{}' is missing expected sidecar '{sc_name}'",
+                arch_path.display()
+            )));
+        }
+        sidecar_moves.push((extracted_sc, sc.clone()));
+    }
+
+    // Crash-safe ordering:
+    // 1) Sync every extracted file INSIDE the private temp dir BEFORE exposing any file at its
+    //    final staging path so power loss can never leave an unsynced/incomplete native file.
+    // 2) Rename sidecars first and the primary native file LAST so `local_native_path` never
+    //    appears until every sidecar is already durably in place.
+    // 3) Sync destination parent directories on Unix, then persist the updated pending journal,
+    //    and ONLY THEN remove the plaintext archive.
+    let mut pre_rename_sync = vec![extracted_native.clone()];
+    for (src, _) in &sidecar_moves {
+        pre_rename_sync.push(src.clone());
+    }
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        for p in pre_rename_sync {
+            sync_file_only(&p)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| PipelineError::Producer(format!("Extracted native sync task panicked: {e}")))??;
+
+    let mut parent_sync_targets: Vec<PathBuf> = Vec::with_capacity(sidecar_moves.len() + 1);
+    for (src, dst) in sidecar_moves {
+        if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        db2worm_core::atomic_replace_file(&src, &dst)?;
+        parent_sync_targets.push(dst);
+    }
+    if let Some(parent) = rec
+        .local_native_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    db2worm_core::atomic_replace_file(&extracted_native, &rec.local_native_path)?;
+    parent_sync_targets.push(rec.local_native_path.clone());
+
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        for p in parent_sync_targets {
+            sync_parent_dir(&p)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| PipelineError::Producer(format!("Restored dir sync task panicked: {e}")))??;
+
+    rec.local_archive_path = None;
+    rec.manifest = None;
+    save_pending_record(&cfg.data_dir, rec)?;
+    if arch_path != rec.local_native_path.as_path() {
+        let _ = std::fs::remove_file(arch_path);
+    }
+    Ok(())
+}
+
 /// Same as [`replay_pending_uploads_for_source`], optionally enforcing Layer 2 pre-compression
 /// DiskGuard and the 5-second emergency disk-floor watchdog when compressing pending `.trn`/`.bak`
 /// segments (such as a committed regular MS SQL `FULL` whose initial compression aborted on low disk).
@@ -883,27 +1196,66 @@ pub async fn replay_pending_uploads_with_disk_guard(
         if cfg.encrypt_archives && rec.archive_format == ArchiveFormat::None {
             return Err(PipelineError::UnencryptedArchiveRejected);
         }
-        // 1) Ensure encrypted/compressed archive (or raw native file) + manifest exist locally (never reuse plaintext cache when encryption is on, #98).
-        let cached_valid = match (&rec.local_archive_path, &rec.manifest) {
-            (Some(arch), Some(m)) if arch.is_file() => {
-                if cfg.encrypt_archives && !m.encrypted {
-                    if !rec.local_native_path.is_file() {
+        // 1) Ensure encrypted/compressed archive (or raw native file) + manifest exist locally
+        //    (never reuse a plaintext cache when encryption is enabled, #98).
+        let cached_pair = match (&rec.local_archive_path, &rec.manifest) {
+            (Some(arch), Some(m)) if arch.is_file() => Some((arch.clone(), m.clone())),
+            _ => None,
+        };
+        let cached_valid = match cached_pair {
+            Some((arch, m)) if cfg.encrypt_archives && !m.encrypted => {
+                let native_complete = rec.local_native_path.is_file()
+                    && std::fs::metadata(&rec.local_native_path)
+                        .is_ok_and(|meta| meta.len() == rec.original_size_bytes)
+                    && rec.sidecar_files.iter().all(|sc| sc.is_file());
+                if !native_complete {
+                    if arch == rec.local_native_path {
                         return Err(PipelineError::UnencryptedArchiveRejected);
                     }
                     warn!(
                         operation_id = %op_id,
                         backup_id = %rec.backup_id,
+                        "Cached pending archive is unencrypted while encrypt_archives = true and native input is absent/incomplete; reconstructing native input for encrypted recompression"
+                    );
+                    reconstruct_native_from_plaintext_archive(
+                        cfg,
+                        &mut rec,
+                        &arch,
+                        &m.archive_sha256,
+                        archiver,
+                        disk_guard,
+                        op_id,
+                    )
+                    .await?;
+                } else {
+                    warn!(
+                        operation_id = %op_id,
+                        backup_id = %rec.backup_id,
                         "Cached pending archive is unencrypted while encrypt_archives = true; re-compressing encrypted (#98)"
                     );
-                    if arch != &rec.local_native_path {
-                        let _ = std::fs::remove_file(arch);
+                    // Ensure native files & updated journal are durable before removing the plaintext archive.
+                    let mut durable_paths = vec![rec.local_native_path.clone()];
+                    durable_paths.extend(rec.sidecar_files.iter().cloned());
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        for p in durable_paths {
+                            sync_file_and_parent_dir(&p)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| {
+                        PipelineError::Producer(format!("Native sync task panicked: {e}"))
+                    })??;
+                    rec.local_archive_path = None;
+                    rec.manifest = None;
+                    save_pending_record(&cfg.data_dir, &rec)?;
+                    if arch != rec.local_native_path {
+                        let _ = std::fs::remove_file(&arch);
                     }
-                    None
-                } else {
-                    Some((arch.clone(), m.clone()))
                 }
+                None
             }
-            _ => None,
+            other => other,
         };
         let (local_archive_path, manifest) = match cached_valid {
             Some(pair) => pair,
@@ -1154,9 +1506,27 @@ pub async fn replay_pending_uploads_with_disk_guard(
                     source_id: rec.source_id.clone(),
                     pg_globals_status,
                 };
-                rec.local_archive_path = Some(arch_path.clone());
-                rec.manifest = Some(manifest.clone());
-                save_pending_record(&cfg.data_dir, &rec)?;
+                let archive_durable = sync_verified_archive_durable(
+                    rec.archive_format,
+                    &arch_path,
+                    &rec.local_native_path,
+                    op_id,
+                    &manifest.database_name,
+                )
+                .await;
+                if archive_durable {
+                    rec.local_archive_path = Some(arch_path.clone());
+                    rec.manifest = Some(manifest.clone());
+                    save_pending_record(&cfg.data_dir, &rec)?;
+                    cleanup_native_after_verified_archive(
+                        rec.archive_format,
+                        &arch_path,
+                        &rec.local_native_path,
+                        &rec.sidecar_files,
+                        op_id,
+                        &manifest.database_name,
+                    );
+                }
                 (arch_path, manifest)
             }
         };
@@ -1483,6 +1853,7 @@ pub async fn execute_backup_pipeline_with_options(
         copy_only,
         operation_id: op_id,
         created_at_utc: Utc::now(),
+        engine: None,
     };
     if let Ok(json) = serde_json::to_string(&marker_payload) {
         let _ = std::fs::write(staging_dir.join(STAGING_MARKER_FILE), json);
@@ -1639,6 +2010,7 @@ pub async fn execute_backup_pipeline_with_options(
     };
 
     let now = Utc::now();
+    update_staging_marker_engine(&staging_dir, produced.engine);
     let is_irreplaceable_log = produced.backup_kind == BackupKind::Log && !produced.is_copy_only;
     // Regular (non-copy-only) MS SQL FULL backups advance SQL Server's differential base upon commit;
     // protect them from mid-compression/verification cancellation until published so subsequent DIFFs stay valid.
@@ -1919,10 +2291,32 @@ pub async fn execute_backup_pipeline_with_options(
         pg_globals_status: effective_pg_globals,
     };
 
-    if let Some(ref mut rec) = pending_rec {
-        rec.local_archive_path = Some(local_archive_path.clone());
-        rec.manifest = Some(manifest.clone());
-        save_pending_record(&cfg.data_dir, rec)?;
+    // Persist the verified archive (file + parent dir) BEFORE updating `pending_uploads` or
+    // deleting the raw native backup so power loss during WORM upload can never leave a journal
+    // pointing to an unsynced/missing archive while the native backup was already removed.
+    let archive_durable = sync_verified_archive_durable(
+        opts.archive_format,
+        &local_archive_path,
+        &produced.local_file_path,
+        op_id,
+        &manifest.database_name,
+    )
+    .await;
+
+    if archive_durable {
+        if let Some(ref mut rec) = pending_rec {
+            rec.local_archive_path = Some(local_archive_path.clone());
+            rec.manifest = Some(manifest.clone());
+            save_pending_record(&cfg.data_dir, rec)?;
+        }
+        cleanup_native_after_verified_archive(
+            opts.archive_format,
+            &local_archive_path,
+            &produced.local_file_path,
+            &produced.sidecar_files,
+            op_id,
+            &manifest.database_name,
+        );
     }
 
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
@@ -4328,6 +4722,7 @@ mod tests {
                 copy_only: true,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4344,6 +4739,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4360,6 +4756,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4376,6 +4773,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4392,6 +4790,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4418,6 +4817,7 @@ mod tests {
                 copy_only: false,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4434,6 +4834,7 @@ mod tests {
                 copy_only: true,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4490,6 +4891,7 @@ mod tests {
                 copy_only: true,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4528,6 +4930,7 @@ mod tests {
                 copy_only: true,
                 operation_id: OperationId::new(),
                 created_at_utc: Utc::now(),
+                engine: None,
             })
             .unwrap(),
         )
@@ -4730,6 +5133,378 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn early_native_cleanup_deletes_bak_before_worm_upload_and_preserves_pending_replay() {
+        let Ok(sz_cfg) = db2worm_archiver::SevenZipConfig::discover() else {
+            return;
+        };
+        let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+        let dir = tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&worm_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let inner_backend = LocalStorageBackend::new(&worm_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: true,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir.clone());
+        let pw = SecretString::new("EarlyCleanupPass!2026");
+
+        struct SidecarProducer {
+            recorded_native: Arc<Mutex<Option<PathBuf>>>,
+            recorded_sidecar: Arc<Mutex<Option<PathBuf>>>,
+        }
+
+        #[async_trait]
+        impl BackupProducer for SidecarProducer {
+            async fn produce_backup(
+                &self,
+                database_name: &str,
+                backup_kind: BackupKind,
+                copy_only: bool,
+                staging_dir: &Path,
+            ) -> Result<ProducedBackup, PipelineError> {
+                let native = staging_dir.join(format!("{database_name}_FULL.bak"));
+                let sidecar = staging_dir.join(format!("{database_name}_extra.txt"));
+                std::fs::write(&native, b"RAW-120GB-SIMULATED-BACKUP-DATA").unwrap();
+                std::fs::write(&sidecar, b"SIDECAR-METADATA").unwrap();
+                *self.recorded_native.lock().unwrap() = Some(native.clone());
+                *self.recorded_sidecar.lock().unwrap() = Some(sidecar.clone());
+                Ok(ProducedBackup {
+                    engine: DatabaseEngine::MsSql,
+                    database_name: database_name.to_string(),
+                    backup_kind,
+                    is_copy_only: copy_only,
+                    local_file_path: native,
+                    sidecar_files: vec![sidecar],
+                    original_file_name: format!("{database_name}_FULL.bak"),
+                    original_size_bytes: b"RAW-120GB-SIMULATED-BACKUP-DATA".len() as u64,
+                    mssql_lsn: Some(MsSqlLsnMetadata {
+                        first_lsn: "100".to_string(),
+                        last_lsn: "200".to_string(),
+                        checkpoint_lsn: "150".to_string(),
+                        database_backup_lsn: "100".to_string(),
+                        backup_set_guid: "guid-early-clean".to_string(),
+                        differential_base_guid: None,
+                        recovery_fork_id: "fork-early-clean".to_string(),
+                        is_damaged: false,
+                        ..Default::default()
+                    }),
+                    source_id: None,
+                    pg_globals_status: None,
+                })
+            }
+        }
+
+        struct UploadCheckBackend<'a> {
+            inner: &'a LocalStorageBackend,
+            expected_deleted_native: Arc<Mutex<Option<PathBuf>>>,
+            expected_deleted_sidecar: Arc<Mutex<Option<PathBuf>>>,
+            native_was_deleted_before_upload: Arc<AtomicBool>,
+            fail_write: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl StorageBackend for UploadCheckBackend<'_> {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(
+                &self,
+                rel_dir: &str,
+            ) -> Result<Vec<db2worm_storage::RemoteEntry>, StorageError> {
+                self.inner.list_dir(rel_dir).await
+            }
+            async fn write_file_from_local(
+                &self,
+                local_path: &Path,
+                rel_dest: &str,
+            ) -> Result<u64, StorageError> {
+                let native_gone = self
+                    .expected_deleted_native
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| !p.exists());
+                let sidecar_gone = self
+                    .expected_deleted_sidecar
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| !p.exists());
+                if native_gone && sidecar_gone {
+                    self.native_was_deleted_before_upload
+                        .store(true, Ordering::Release);
+                }
+                if self.fail_write.load(Ordering::Acquire) {
+                    return Err(StorageError::Io(std::io::Error::other(
+                        "simulated NAS outage during upload",
+                    )));
+                }
+                self.inner.write_file_from_local(local_path, rel_dest).await
+            }
+            async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+                self.inner.write_bytes(rel_dest, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(rel_path).await
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(rel_path).await
+            }
+            async fn rename_no_replace(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(from_rel, to_rel).await
+            }
+            async fn overwrite_existing(
+                &self,
+                rel_path: &str,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(rel_path, data).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(rel_path).await
+            }
+        }
+
+        let rec_native = Arc::new(Mutex::new(None));
+        let rec_sidecar = Arc::new(Mutex::new(None));
+        let producer = SidecarProducer {
+            recorded_native: Arc::clone(&rec_native),
+            recorded_sidecar: Arc::clone(&rec_sidecar),
+        };
+        let native_deleted_before_upload = Arc::new(AtomicBool::new(false));
+        let fail_write = Arc::new(AtomicBool::new(false));
+        let check_backend = UploadCheckBackend {
+            inner: &inner_backend,
+            expected_deleted_native: Arc::clone(&rec_native),
+            expected_deleted_sidecar: Arc::clone(&rec_sidecar),
+            native_was_deleted_before_upload: Arc::clone(&native_deleted_before_upload),
+            fail_write: Arc::clone(&fail_write),
+        };
+        let guard = DiskGuardConfig::with_min_free_gb(0, 150);
+
+        // 1) Normal encrypted 7-Zip run: raw `.bak` + sidecar MUST be deleted BEFORE upload begins!
+        let out = execute_backup_pipeline_with_options(
+            &cfg,
+            &producer,
+            Some(&archiver),
+            &check_backend,
+            &catalog,
+            "EarlyCleanDB",
+            BackupKind::Full,
+            true,
+            1024,
+            Some(&pw),
+            WormProtectionLevel::Configured,
+            &guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.staging_cleaned);
+        assert!(
+            native_deleted_before_upload.load(Ordering::Acquire),
+            "raw .bak and sidecar must be deleted immediately after verified 7-Zip BEFORE upload starts"
+        );
+
+        // 2) Protected regular MS SQL FULL whose upload fails: `.bak` is ALREADY freed before
+        //    upload, `.7z` + pending_uploads survive, and replay publishes `.7z` cleanly!
+        native_deleted_before_upload.store(false, Ordering::Release);
+        fail_write.store(true, Ordering::Release);
+        let err = execute_backup_pipeline_with_options(
+            &cfg,
+            &producer,
+            Some(&archiver),
+            &check_backend,
+            &catalog,
+            "ProtectedEarlyDB",
+            BackupKind::Full,
+            false,
+            1024,
+            Some(&pw),
+            WormProtectionLevel::Configured,
+            &guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::Storage(_)));
+        assert!(native_deleted_before_upload.load(Ordering::Acquire));
+
+        let pending = list_pending_uploads(&data_dir, Some("ProtectedEarlyDB"));
+        assert_eq!(pending.len(), 1);
+        assert!(
+            !pending[0].local_native_path.exists(),
+            "raw .bak should already be freed after verified encrypted 7z + journal save"
+        );
+        assert!(
+            pending[0]
+                .local_archive_path
+                .as_ref()
+                .is_some_and(|p| p.is_file()),
+            "verified encrypted .7z must survive in staging until WORM upload succeeds"
+        );
+
+        // Once NAS recovers, replay publishes the cached `.7z` cleanly without needing `.bak`!
+        fail_write.store(false, Ordering::Release);
+        let replayed = replay_pending_uploads_with_disk_guard(
+            &cfg,
+            Some(&archiver),
+            &inner_backend,
+            &catalog,
+            Some("ProtectedEarlyDB"),
+            None,
+            Some(&pw),
+            WormProtectionLevel::Configured,
+            Some(&guard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, 1);
+        assert!(list_pending_uploads(&data_dir, Some("ProtectedEarlyDB")).is_empty());
+        assert!(!pending[0].staging_dir.exists());
+
+        // 3) Orphaned PostgreSQL FULL staging dir with only `.7z` left (raw `.dump` already freed)
+        //    IS safely cleaned by startup orphan cleanup thanks to `engine = PostgreSql` marker!
+        let pg_orphan = data_dir.join("staging").join(format!(
+            "{}_PgEarly_{}",
+            OperationId::new(),
+            BackupId::new()
+        ));
+        std::fs::create_dir_all(&pg_orphan).unwrap();
+        std::fs::write(
+            pg_orphan.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+                engine: Some(DatabaseEngine::PostgreSql),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(pg_orphan.join("PgEarly_FULL_1.7z"), b"orphaned-pg-7z").unwrap();
+        assert_eq!(cleanup_stale_staging_dirs(&data_dir, &[]), 1);
+        assert!(!pg_orphan.exists());
+
+        // 4) Encryption upgrade after early native cleanup: unencrypted regular MS SQL FULL fails
+        //    upload (`.bak` + sidecar already freed, plaintext `.7z` cached), then operator enables
+        //    `encrypt_archives = true` -> replay reconstructs `.bak` + sidecar from plaintext `.7z`,
+        //    recompresses AES-256 encrypted, frees `.bak` again, and uploads encrypted to WORM!
+        let mut plain_cfg = cfg.clone();
+        plain_cfg.encrypt_archives = false;
+        native_deleted_before_upload.store(false, Ordering::Release);
+        fail_write.store(true, Ordering::Release);
+        let err_plain = execute_backup_pipeline_with_options(
+            &plain_cfg,
+            &producer,
+            Some(&archiver),
+            &check_backend,
+            &catalog,
+            "UpgradeEncryptDB",
+            BackupKind::Full,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Configured,
+            &guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_plain, PipelineError::Storage(_)));
+        assert!(native_deleted_before_upload.load(Ordering::Acquire));
+
+        let pending_plain = list_pending_uploads(&data_dir, Some("UpgradeEncryptDB"));
+        assert_eq!(pending_plain.len(), 1);
+        assert!(!pending_plain[0].local_native_path.exists());
+        assert!(
+            pending_plain[0]
+                .manifest
+                .as_ref()
+                .is_some_and(|m| !m.encrypted)
+        );
+
+        // Now operator turns on encryption and NAS recovers -> replay MUST upgrade & succeed!
+        fail_write.store(false, Ordering::Release);
+        let upgraded = replay_pending_uploads_with_disk_guard(
+            &cfg,
+            Some(&archiver),
+            &inner_backend,
+            &catalog,
+            Some("UpgradeEncryptDB"),
+            None,
+            Some(&pw),
+            WormProtectionLevel::Configured,
+            Some(&guard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upgraded, 1);
+        assert!(list_pending_uploads(&data_dir, Some("UpgradeEncryptDB")).is_empty());
+        assert!(!pending_plain[0].staging_dir.exists());
+
+        let upgraded_rows = catalog
+            .lock()
+            .unwrap()
+            .list_backups(Some("UpgradeEncryptDB"), 10)
+            .unwrap();
+        assert_eq!(upgraded_rows.len(), 1);
+        assert!(upgraded_rows[0].manifest.encrypted);
+        assert!(upgraded_rows[0].manifest.header_encrypted);
+
+        // Verify the uploaded encrypted archive on WORM decrypts back to the exact original `.bak` + sidecar!
+        let verify_dir = dir.path().join("verify_upgraded");
+        let uploaded_arch = worm_dir.join(&upgraded_rows[0].rel_path);
+        assert!(uploaded_arch.is_file());
+        archiver
+            .extract_archive(&uploaded_arch, &verify_dir, Some(&pw))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(verify_dir.join("UpgradeEncryptDB_FULL.bak")).unwrap(),
+            b"RAW-120GB-SIMULATED-BACKUP-DATA"
+        );
+        assert_eq!(
+            std::fs::read(verify_dir.join("UpgradeEncryptDB_extra.txt")).unwrap(),
+            b"SIDECAR-METADATA"
+        );
+
+        // 5) Durability sync returns false if archive cannot be synced (e.g. missing path),
+        //    ensuring callers retain the raw native backup instead of deleting it prematurely.
+        assert!(
+            !sync_verified_archive_durable(
+                ArchiveFormat::SevenZip,
+                &dir.path().join("missing-archive.7z"),
+                &dir.path().join("raw.bak"),
+                OperationId::new(),
+                "SyncFailDB",
+            )
+            .await
         );
     }
 }

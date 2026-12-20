@@ -1067,10 +1067,18 @@ async fn chaos_interrupted_log_upload_persists_and_replays_without_lsn_gap() {
     .unwrap_err();
     assert!(matches!(err, PipelineError::Storage(_)));
 
-    // CRITICAL (#20): The `.trn` and pending record MUST still exist on disk!
+    // CRITICAL (#20): After verified + fsynced 7-Zip archival, the raw `.trn` is freed early
+    // to save staging disk while the durable encrypted `.7z` + pending record MUST survive!
     let pending = list_pending_uploads(&data_dir, Some("OrderDB"));
     assert_eq!(pending.len(), 1);
-    assert!(pending[0].local_native_path.is_file());
+    assert!(!pending[0].local_native_path.exists());
+    assert!(
+        pending[0]
+            .local_archive_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+    );
+    assert!(pending[0].manifest.is_some());
 
     // 3. Connectivity returns -> next LOG run (LSN 140..160) MUST replay LOG1 first, then upload LOG2!
     backend.fail_writes.store(false, Ordering::SeqCst);

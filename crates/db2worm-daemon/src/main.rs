@@ -5,14 +5,16 @@ use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, CompressionBenchmarkRequest, CompressionPriority, DEFAULT_PROJECTED_DB_GB,
-    DEFAULT_SAMPLE_MIB, DaemonConfig, OperatingMode, ScheduledAction, SecretSource,
-    ServiceLogMakeWriter, anchor_relative_data_dir, build_daemon_runtime,
+    DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, MAX_SUPPORT_BUNDLE_JSON_BYTES,
+    OperatingMode, ScheduledAction, SecretSource, ServiceLogMakeWriter, SupportBundleOptions,
+    TeeStderrLogMakeWriter, anchor_relative_data_dir, build_daemon_runtime,
     clear_admin_token_in_vault, collect_daemon_status, default_benchmark_profiles,
     execute_named_backup_job, execute_scheduled_action, execute_standby_mirror_task,
-    generate_secure_admin_token, render_benchmark_text, render_status_text, render_systemd_unit,
-    render_windows_service_commands, resolve_admin_token, run_compression_benchmark,
-    run_daemon_server, run_doctor, save_admin_token_in_vault, service::start_windows_service,
-    upload_worm_test_file, validate_action_for_mode,
+    generate_secure_admin_token, generate_support_bundle, render_benchmark_text,
+    render_status_text, render_systemd_unit, render_windows_service_commands, resolve_admin_token,
+    run_compression_benchmark, run_daemon_server, run_doctor, save_admin_token_in_vault,
+    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
+    write_support_bundle_file,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -150,6 +152,20 @@ enum Commands {
         #[arg(long, default_value = r"C:\ProgramData\DB2WORM\db2worm.toml")]
         config: PathBuf,
     },
+    /// Exports a sanitized, redacted diagnostic support bundle (zero passwords, tokens, or real IPs).
+    SupportBundle {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Number of historical days to include for backups & audit events (1..=30).
+        #[arg(long, default_value_t = DEFAULT_SUPPORT_WINDOW_DAYS)]
+        days: u16,
+        /// Skip live storage/database/Tailscale doctor probes for an instant offline export.
+        #[arg(long, default_value_t = false)]
+        skip_doctor: bool,
+        /// Optional file path to write the redacted JSON bundle (prints to stdout if omitted).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -191,6 +207,14 @@ fn main() -> ExitCode {
             .with_env_filter(env_filter)
             .with_ansi(false)
             .with_writer(ServiceLogMakeWriter::new(config.clone()))
+            .init();
+    } else if matches!(cli.command, Commands::Serve { .. }) {
+        // Interactive / systemd `serve`: log to stderr AND capture into the bounded 384 KiB ring buffer
+        // so sanitized support bundles include live daemon logs without extra disk writes.
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(false)
+            .with_writer(TeeStderrLogMakeWriter)
             .init();
     } else {
         // Route CLI logs to stderr so stdout stays pure for JSON output & `print-systemd` (#125).
@@ -692,6 +716,34 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
         }
         Commands::PrintWindowsService { binary, config } => {
             print!("{}", render_windows_service_commands(&binary, &config));
+            Ok(())
+        }
+        Commands::SupportBundle {
+            config: cfg_path,
+            days,
+            skip_doctor,
+            output,
+        } => {
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
+            let opts = SupportBundleOptions {
+                window_days: days,
+                include_doctor: !skip_doctor,
+                ..Default::default()
+            };
+            let mut bundle = generate_support_bundle(&cfg, &cfg_path, None, &opts).await;
+            let json = bundle.to_bounded_pretty_json(MAX_SUPPORT_BUNDLE_JSON_BYTES)?;
+            if let Some(out_path) = output {
+                let written = write_support_bundle_file(&out_path, &json)?;
+                println!(
+                    "Wrote sanitized support bundle ({} bytes, window={}d) to {}",
+                    json.len(),
+                    bundle.window_days,
+                    written.display()
+                );
+            } else {
+                println!("{json}");
+            }
             Ok(())
         }
     }

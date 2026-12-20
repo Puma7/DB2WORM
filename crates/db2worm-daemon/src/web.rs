@@ -2159,6 +2159,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/export/events.csv", get(export_events_csv))
         .route("/export/config.toml", get(export_config_toml))
         .route("/export/restore-tests.json", get(export_restore_tests_json))
+        .route(
+            "/export/support-bundle.json",
+            get(export_support_bundle_handler),
+        )
+        .route(
+            "/api/diagnostics/support-bundle",
+            get(export_support_bundle_handler),
+        )
         .route("/health", get(health_handler))
         .layer(DefaultBodyLimit::max(MAX_WEB_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -8625,6 +8633,82 @@ async fn export_restore_tests_json(
         .into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SupportBundleQuery {
+    days: Option<u16>,
+    include_doctor: Option<String>,
+    include_doctor_present: Option<String>,
+}
+
+async fn export_support_bundle_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<SupportBundleQuery>,
+) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    let include_doctor = match query
+        .include_doctor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => false,
+        Some(_) => true,
+        None => query.include_doctor_present.as_deref() != Some("1"),
+    };
+    let opts = crate::support::SupportBundleOptions {
+        window_days: query
+            .days
+            .unwrap_or(crate::support::DEFAULT_SUPPORT_WINDOW_DAYS),
+        include_doctor,
+        ..Default::default()
+    };
+    let cfg = state.config_arc();
+    let live_jobs = state.coordinator.list_jobs_snapshot(50);
+    let mut bundle =
+        crate::support::generate_support_bundle(&cfg, &state.config_path, Some(live_jobs), &opts)
+            .await;
+    let filename = crate::support::default_support_bundle_filename(bundle.generated_at_utc);
+    let body = match bundle.to_bounded_pretty_json(crate::support::MAX_SUPPORT_BUNDLE_JSON_BYTES) {
+        Ok(json) => json,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed serializing support bundle: {err}"),
+            )
+                .into_response();
+        }
+    };
+    if let Ok(cat) = state.catalog.lock() {
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            OperationId::new(),
+            "diagnostics.support_bundle_exported",
+            format!(
+                "Exported sanitized support bundle (window={}d, include_doctor={}, bytes={}, redacted_secrets={}, redacted_ips={})",
+                bundle.window_days,
+                include_doctor,
+                body.len(),
+                bundle.redaction_summary.secrets_redacted,
+                bundle.redaction_summary.ips_redacted
+                    + bundle.redaction_summary.tailscale_ips_redacted
+            ),
+        ));
+    }
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    resp
+}
+
 fn render_template<T: Template>(tmpl: T) -> Html<String> {
     match tmpl.render() {
         Ok(html) => Html(html),
@@ -14631,6 +14715,136 @@ mod tests {
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::OK);
         assert_eq!(state.config_snapshot().jobs[0].compression.threads, Some(4));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn export_support_bundle_endpoint_enforces_auth_and_redacts_secrets() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
+        cfg.server.server_name = "WEB-PROD-SQL01".to_string();
+        cfg.storage.local_path = Some(dir.path().join("worm"));
+        cfg.storage.smb_unc = None;
+        cfg.notify.webhook_urls = vec!["https://hooks.secret-corp.invalid/tok-999".to_string()];
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        catalog
+            .record_audit_event(&AuditEvent::failure(
+                OperationId::new(),
+                "backup.failed",
+                "E_TEST",
+                "Failed host 10.99.88.77 on WEB-PROD-SQL01 password=TopSecretValue!",
+            ))
+            .unwrap();
+        let state = Arc::new(AppState::new_with_token(
+            cfg,
+            catalog,
+            cfg_path,
+            Some("AdminTokenForSupportBundleTest123!".to_string()),
+        ));
+        let router = build_router(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1) Unauthenticated request MUST be rejected with 401
+        let unauth = client
+            .get(format!(
+                "{base}/api/diagnostics/support-bundle?days=7&include_doctor=false"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) Authenticated request returns sanitized attachment JSON with Cache-Control: no-store
+        let ok = client
+            .get(format!(
+                "{base}/api/diagnostics/support-bundle?days=7&include_doctor=false"
+            ))
+            .header(
+                header::AUTHORIZATION,
+                "Bearer AdminTokenForSupportBundleTest123!",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let disp = ok
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(disp.contains("attachment; filename=\"db2worm-support-"));
+        let body = ok.text().await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["window_days"], 7);
+        assert!(parsed["doctor"].is_null());
+        for forbidden in [
+            "WEB-PROD-SQL01",
+            "10.99.88.77",
+            "TopSecretValue!",
+            "hooks.secret-corp.invalid",
+            "AdminTokenForSupportBundleTest123!",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "HTTP support bundle leaked '{forbidden}'"
+            );
+        }
+
+        // 3) Settings and History HTML expose the Support Bundle download controls
+        let settings_html = client
+            .get(format!("{base}/settings"))
+            .header(
+                header::AUTHORIZATION,
+                "Bearer AdminTokenForSupportBundleTest123!",
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(settings_html.contains("id=\"section-support\""));
+        assert!(settings_html.contains("/api/diagnostics/support-bundle"));
+
+        let history_html = client
+            .get(format!("{base}/history"))
+            .header(
+                header::AUTHORIZATION,
+                "Bearer AdminTokenForSupportBundleTest123!",
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(history_html.contains("/api/diagnostics/support-bundle"));
 
         handle.abort();
     }
