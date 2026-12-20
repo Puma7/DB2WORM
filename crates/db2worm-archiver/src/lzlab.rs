@@ -14,6 +14,7 @@ use tracing::{debug, info};
 
 use crate::{
     ArchiveProgressHooks, DEFAULT_MAX_THREADS, DISK_FLOOR_CHECK_INTERVAL, read_stream_capped,
+    remove_file_with_retry,
 };
 
 #[cfg(windows)]
@@ -37,8 +38,10 @@ pub const LZLAB_EXPECTED_FILE_RECOVERY_FORMAT: &str = "LZRF01";
 pub const DEFAULT_LZLAB_TIMEOUT_SECS: u64 = 4 * 3600;
 /// Default wall-clock timeout for `lzlab --capabilities`, `plan`, and `self-test` (2 min).
 pub const DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS: u64 = 120;
-/// Upper bound on captured `lzlab` stdout (64 KiB).
+/// Upper bound on captured `lzlab` stdout (64 KiB for standard commands).
 const MAX_LZLAB_STDOUT_BYTES: usize = 64 * 1024;
+/// Upper bound on captured `lzlab assess` / `assess-file` JSON stdout (8 MiB for large multi-group reports).
+const MAX_LZLAB_ASSESS_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Upper bound on captured `lzlab` stderr (1 MiB).
 const MAX_LZLAB_STDERR_BYTES: usize = 1024 * 1024;
 
@@ -623,12 +626,12 @@ impl LzLabArchiver {
         {
             Ok(out) => out,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_lzf).await;
+                remove_file_with_retry(&tmp_lzf).await;
                 return Err(err);
             }
         };
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            remove_file_with_retry(&tmp_lzf).await;
             return Err(LzLabError::CommandFailed {
                 command: "protect-file".to_string(),
                 code: output.status.code(),
@@ -639,7 +642,7 @@ impl LzLabArchiver {
             u64::try_from(protect_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         if hooks.is_cancelled() {
-            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            remove_file_with_retry(&tmp_lzf).await;
             return Err(LzLabError::Cancelled);
         }
 
@@ -650,7 +653,7 @@ impl LzLabArchiver {
             .audit_file_verified(sealed_archive, &tmp_lzf, &expected_sha, hooks)
             .await
         {
-            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            remove_file_with_retry(&tmp_lzf).await;
             return Err(err);
         }
         let audit_duration_ms =
@@ -660,19 +663,19 @@ impl LzLabArchiver {
             match hash_file_with_cancel(&tmp_lzf, hooks).await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = tokio::fs::remove_file(&tmp_lzf).await;
+                    remove_file_with_retry(&tmp_lzf).await;
                     return Err(err);
                 }
             };
         if sidecar_size_bytes == 0 {
-            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            remove_file_with_retry(&tmp_lzf).await;
             return Err(LzLabError::VerificationFailed(
                 "LZLab protect-file produced an empty .lzf sidecar".to_string(),
             ));
         }
 
         if let Err(err) = atomic_replace_file(&tmp_lzf, output_lzf) {
-            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            remove_file_with_retry(&tmp_lzf).await;
             return Err(err.into());
         }
 
@@ -728,7 +731,13 @@ impl LzLabArchiver {
             .arg(lzf_sidecar)
             .arg(expected_archive_sha256);
         let output = self
-            .run_command(cmd, self.config.command_timeout, hooks, false)
+            .run_command_with_stdout_cap(
+                cmd,
+                self.config.command_timeout,
+                hooks,
+                false,
+                MAX_LZLAB_ASSESS_STDOUT_BYTES,
+            )
             .await?;
         if !output.status.success() {
             return Err(LzLabError::CommandFailed {
@@ -859,7 +868,13 @@ impl LzLabArchiver {
         self.push_global_options(&mut cmd);
         cmd.arg(archive).arg(sidecar).arg(&expected_sha);
         let output = self
-            .run_command(cmd, self.config.command_timeout, hooks, false)
+            .run_command_with_stdout_cap(
+                cmd,
+                self.config.command_timeout,
+                hooks,
+                false,
+                MAX_LZLAB_ASSESS_STDOUT_BYTES,
+            )
             .await?;
         let code = output.status.code();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1015,14 +1030,14 @@ impl LzLabArchiver {
         {
             Ok(out) => out,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_lzl).await;
-                let _ = tokio::fs::remove_file(&tmp_lzr).await;
+                remove_file_with_retry(&tmp_lzl).await;
+                remove_file_with_retry(&tmp_lzr).await;
                 return Err(err);
             }
         };
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_lzl).await;
-            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            remove_file_with_retry(&tmp_lzl).await;
+            remove_file_with_retry(&tmp_lzr).await;
             return Err(LzLabError::CommandFailed {
                 command: "pack-verified".to_string(),
                 code: output.status.code(),
@@ -1033,8 +1048,8 @@ impl LzLabArchiver {
             u64::try_from(pack_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         if hooks.is_cancelled() {
-            let _ = tokio::fs::remove_file(&tmp_lzl).await;
-            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            remove_file_with_retry(&tmp_lzl).await;
+            remove_file_with_retry(&tmp_lzr).await;
             return Err(LzLabError::Cancelled);
         }
 
@@ -1045,8 +1060,8 @@ impl LzLabArchiver {
             .audit_archive_verified(&tmp_lzl, &tmp_lzr, &original_sha256, hooks)
             .await
         {
-            let _ = tokio::fs::remove_file(&tmp_lzl).await;
-            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            remove_file_with_retry(&tmp_lzl).await;
+            remove_file_with_retry(&tmp_lzr).await;
             return Err(err);
         }
         let audit_duration_ms =
@@ -1056,8 +1071,8 @@ impl LzLabArchiver {
             match hash_file_with_cancel(&tmp_lzl, hooks).await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = tokio::fs::remove_file(&tmp_lzl).await;
-                    let _ = tokio::fs::remove_file(&tmp_lzr).await;
+                    remove_file_with_retry(&tmp_lzl).await;
+                    remove_file_with_retry(&tmp_lzr).await;
                     return Err(err);
                 }
             };
@@ -1065,27 +1080,27 @@ impl LzLabArchiver {
             match hash_file_with_cancel(&tmp_lzr, hooks).await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = tokio::fs::remove_file(&tmp_lzl).await;
-                    let _ = tokio::fs::remove_file(&tmp_lzr).await;
+                    remove_file_with_retry(&tmp_lzl).await;
+                    remove_file_with_retry(&tmp_lzr).await;
                     return Err(err);
                 }
             };
         if archive_size_bytes == 0 || sidecar_size_bytes == 0 {
-            let _ = tokio::fs::remove_file(&tmp_lzl).await;
-            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            remove_file_with_retry(&tmp_lzl).await;
+            remove_file_with_retry(&tmp_lzr).await;
             return Err(LzLabError::VerificationFailed(
                 "LZLab pack-verified produced an empty .lzl or .lzr file".to_string(),
             ));
         }
 
         if let Err(err) = atomic_replace_file(&tmp_lzl, output_lzl) {
-            let _ = tokio::fs::remove_file(&tmp_lzl).await;
-            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            remove_file_with_retry(&tmp_lzl).await;
+            remove_file_with_retry(&tmp_lzr).await;
             return Err(err.into());
         }
         if let Err(err) = atomic_replace_file(&tmp_lzr, output_lzr) {
-            let _ = tokio::fs::remove_file(&tmp_lzr).await;
-            let _ = tokio::fs::remove_file(output_lzl).await;
+            remove_file_with_retry(&tmp_lzr).await;
+            remove_file_with_retry(output_lzl).await;
             return Err(err.into());
         }
 
@@ -1157,7 +1172,13 @@ impl LzLabArchiver {
             .arg(archive_lzl)
             .arg(sidecar_lzr);
         let output = self
-            .run_command(cmd, self.config.command_timeout, hooks, false)
+            .run_command_with_stdout_cap(
+                cmd,
+                self.config.command_timeout,
+                hooks,
+                false,
+                MAX_LZLAB_ASSESS_STDOUT_BYTES,
+            )
             .await?;
         if !output.status.success() {
             return Err(LzLabError::CommandFailed {
@@ -1240,12 +1261,12 @@ impl LzLabArchiver {
         {
             Ok(out) => out,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_out).await;
+                remove_file_with_retry(&tmp_out).await;
                 return Err(err);
             }
         };
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
+            remove_file_with_retry(&tmp_out).await;
             return Err(LzLabError::CommandFailed {
                 command: "unpack-verified".to_string(),
                 code: output.status.code(),
@@ -1257,21 +1278,21 @@ impl LzLabArchiver {
         {
             Ok(pair) => pair,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_out).await;
+                remove_file_with_retry(&tmp_out).await;
                 return Err(err);
             }
         };
         if actual_size_bytes != expected_source_bytes
             || !actual_sha256.eq_ignore_ascii_case(&expected_sha)
         {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
+            remove_file_with_retry(&tmp_out).await;
             return Err(LzLabError::VerificationFailed(format!(
                 "unpacked output mismatch: expected {expected_source_bytes} B / {expected_sha}, got {actual_size_bytes} B / {actual_sha256}"
             )));
         }
 
         if let Err(err) = atomic_replace_file(&tmp_out, output_file) {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
+            remove_file_with_retry(&tmp_out).await;
             return Err(err.into());
         }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1394,12 +1415,12 @@ impl LzLabArchiver {
         {
             Ok(out) => out,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_repaired).await;
+                remove_file_with_retry(&tmp_repaired).await;
                 return Err(err);
             }
         };
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_repaired).await;
+            remove_file_with_retry(&tmp_repaired).await;
             return Err(LzLabError::CommandFailed {
                 command: subcommand.to_string(),
                 code: output.status.code(),
@@ -1411,19 +1432,19 @@ impl LzLabArchiver {
             match hash_file_with_cancel(&tmp_repaired, hooks).await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = tokio::fs::remove_file(&tmp_repaired).await;
+                    remove_file_with_retry(&tmp_repaired).await;
                     return Err(err);
                 }
             };
         if !actual_sha256.eq_ignore_ascii_case(&expected_sha) {
-            let _ = tokio::fs::remove_file(&tmp_repaired).await;
+            remove_file_with_retry(&tmp_repaired).await;
             return Err(LzLabError::VerificationFailed(format!(
                 "repaired file SHA-256 mismatch: expected {expected_sha}, got {actual_sha256}"
             )));
         }
 
         if let Err(err) = atomic_replace_file(&tmp_repaired, output_repaired) {
-            let _ = tokio::fs::remove_file(&tmp_repaired).await;
+            remove_file_with_retry(&tmp_repaired).await;
             return Err(err.into());
         }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1469,10 +1490,28 @@ impl LzLabArchiver {
 
     async fn run_command(
         &self,
+        cmd: Command,
+        timeout: Duration,
+        hooks: &ArchiveProgressHooks<'_>,
+        enforce_disk_floor: bool,
+    ) -> Result<std::process::Output, LzLabError> {
+        self.run_command_with_stdout_cap(
+            cmd,
+            timeout,
+            hooks,
+            enforce_disk_floor,
+            MAX_LZLAB_STDOUT_BYTES,
+        )
+        .await
+    }
+
+    async fn run_command_with_stdout_cap(
+        &self,
         mut cmd: Command,
         timeout: Duration,
         hooks: &ArchiveProgressHooks<'_>,
         enforce_disk_floor: bool,
+        max_stdout_bytes: usize,
     ) -> Result<std::process::Output, LzLabError> {
         Box::pin(async move {
             if hooks.is_cancelled() {
@@ -1495,19 +1534,8 @@ impl LzLabArchiver {
             };
 
             let timeout_secs = timeout.as_secs();
-            let fut = async move {
-                let stdout_pipe = child.stdout.take();
-                let stderr_pipe = child.stderr.take();
-                let read_stdout = read_stream_capped(stdout_pipe, MAX_LZLAB_STDOUT_BYTES);
-                let read_stderr = read_stream_capped(stderr_pipe, MAX_LZLAB_STDERR_BYTES);
-                let (status, stdout, stderr) =
-                    tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
-                Ok::<std::process::Output, std::io::Error>(std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                })
-            };
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
 
             let cancel_wait = async {
                 if let (Some(flag), Some(notify)) = (&hooks.cancel_flag, &hooks.cancel_notify) {
@@ -1560,15 +1588,66 @@ impl LzLabArchiver {
                 }
             };
 
-            tokio::select! {
-                res = tokio::time::timeout(timeout, fut) => {
-                    res.map_err(|_| LzLabError::Timeout(timeout_secs))?
-                        .map_err(LzLabError::ProcessIo)
+            enum SelectOutcome {
+                Completed(Result<std::process::Output, std::io::Error>),
+                TimedOut,
+                Cancelled,
+                DiskBreached {
+                    mount: String,
+                    available_bytes: u64,
+                    floor_bytes: u64,
+                },
+            }
+
+            let outcome = {
+                let fut = async {
+                    let read_stdout =
+                        read_stream_capped(stdout_pipe, max_stdout_bytes, "LZLab");
+                    let read_stderr =
+                        read_stream_capped(stderr_pipe, MAX_LZLAB_STDERR_BYTES, "LZLab");
+                    let (status, stdout, stderr) =
+                        tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
+                    Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    })
+                };
+
+                tokio::select! {
+                    res = tokio::time::timeout(timeout, fut) => match res {
+                        Ok(inner) => SelectOutcome::Completed(inner),
+                        Err(_) => SelectOutcome::TimedOut,
+                    },
+                    () = cancel_wait => SelectOutcome::Cancelled,
+                    (mount, available_bytes, floor_bytes) = disk_watch => SelectOutcome::DiskBreached {
+                        mount,
+                        available_bytes,
+                        floor_bytes,
+                    },
                 }
-                () = cancel_wait => {
+            };
+
+            match outcome {
+                SelectOutcome::Completed(Ok(output)) => Ok(output),
+                SelectOutcome::Completed(Err(err)) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.kill()).await;
+                    Err(LzLabError::ProcessIo(err))
+                }
+                SelectOutcome::TimedOut => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.kill()).await;
+                    Err(LzLabError::Timeout(timeout_secs))
+                }
+                SelectOutcome::Cancelled => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.kill()).await;
                     Err(LzLabError::Cancelled)
                 }
-                (mount, available_bytes, floor_bytes) = disk_watch => {
+                SelectOutcome::DiskBreached {
+                    mount,
+                    available_bytes,
+                    floor_bytes,
+                } => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.kill()).await;
                     Err(LzLabError::DiskFloorBreached {
                         mount,
                         available_bytes,
@@ -1591,7 +1670,7 @@ fn resolve_executable_path(raw: &Path) -> Result<PathBuf, LzLabError> {
     let candidate = if is_bare_name {
         let mut found = None;
         if let Some(path_var) = std::env::var_os("PATH") {
-            'outer: for dir in std::env::split_paths(&path_var) {
+            'outer: for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
                 let direct = dir.join(raw);
                 if direct.is_file() {
                     found = Some(direct);
@@ -1645,7 +1724,7 @@ pub fn find_lzlab_binary() -> Option<PathBuf> {
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+        for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
             let candidate = dir.join(exe_name);
             if candidate.is_file() {
                 return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));

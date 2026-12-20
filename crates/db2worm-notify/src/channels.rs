@@ -428,71 +428,87 @@ impl Notifier {
         has_webhook || has_smtp || has_telegram
     }
 
-    /// Sends a notification to all configured webhooks and SMTP recipients, returning
-    /// both delivery count and every per-channel / per-recipient failure (#34, #52).
+    /// Sends a notification to all configured webhooks, SMTP recipients, and Telegram concurrently,
+    /// returning both delivery count and every per-channel / per-recipient failure (#34, #52).
     pub async fn dispatch_report(&self, msg: &NotificationMessage) -> DispatchReport {
-        let mut report = DispatchReport::default();
-
-        for raw_url in &self.config.webhook_urls {
-            if raw_url.trim().is_empty() {
-                continue;
-            }
-            let safe_host = redact_url_for_log(raw_url);
-            let url =
-                match validate_notification_url(raw_url, self.config.allow_insecure_local_urls) {
-                    Ok(u) => u,
+        let webhook_fut = async {
+            let mut delivered = 0usize;
+            let mut errors = Vec::new();
+            for raw_url in &self.config.webhook_urls {
+                if raw_url.trim().is_empty() {
+                    continue;
+                }
+                let safe_host = redact_url_for_log(raw_url);
+                let url =
+                    match validate_notification_url(raw_url, self.config.allow_insecure_local_urls)
+                    {
+                        Ok(u) => u,
+                        Err(err) => {
+                            errors.push(err);
+                            continue;
+                        }
+                    };
+                let payload = serde_json::json!({
+                    "text": format!("[{}] {} (operation_id={})\n{}", msg.severity, msg.title, msg.operation_id, msg.body),
+                    "severity": msg.severity,
+                    "title": msg.title,
+                    "body": msg.body,
+                    "operation_id": msg.operation_id.to_string(),
+                });
+                let http = match shared_http_client(self.config.allow_insecure_local_urls) {
+                    Ok(c) => c,
                     Err(err) => {
-                        report.errors.push(err);
+                        errors.push(err);
                         continue;
                     }
                 };
-            let payload = serde_json::json!({
-                "text": format!("[{}] {} (operation_id={})\n{}", msg.severity, msg.title, msg.operation_id, msg.body),
-                "severity": msg.severity,
-                "title": msg.title,
-                "body": msg.body,
-                "operation_id": msg.operation_id.to_string(),
-            });
-            let http = match shared_http_client(self.config.allow_insecure_local_urls) {
-                Ok(c) => c,
-                Err(err) => {
-                    report.errors.push(err);
-                    continue;
-                }
-            };
-            match http.post(url).json(&payload).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    report.delivered_count += 1;
-                    info!(operation_id = %msg.operation_id, host = %safe_host, "Webhook alert delivered");
-                }
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    warn!(operation_id = %msg.operation_id, host = %safe_host, status, "Webhook returned non-2xx status");
-                    report.errors.push(NotifyError::HttpStatus {
-                        host: safe_host,
-                        status,
-                    });
-                }
-                Err(err) => {
-                    report.errors.push(classify_reqwest_error(safe_host, err));
+                match http.post(url).json(&payload).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        delivered += 1;
+                        info!(operation_id = %msg.operation_id, host = %safe_host, "Webhook alert delivered");
+                    }
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        warn!(operation_id = %msg.operation_id, host = %safe_host, status, "Webhook returned non-2xx status");
+                        errors.push(NotifyError::HttpStatus {
+                            host: safe_host,
+                            status,
+                        });
+                    }
+                    Err(err) => {
+                        errors.push(classify_reqwest_error(safe_host, err));
+                    }
                 }
             }
-        }
+            (delivered, errors)
+        };
 
-        if let Some(smtp) = &self.config.smtp {
-            let (sent, smtp_errs) =
-                send_smtp(smtp, self.config.allow_insecure_local_urls, msg).await;
-            report.delivered_count += sent;
-            report.errors.extend(smtp_errs);
-        }
+        let smtp_fut = async {
+            if let Some(smtp) = &self.config.smtp {
+                send_smtp(smtp, self.config.allow_insecure_local_urls, msg).await
+            } else {
+                (0, Vec::new())
+            }
+        };
 
-        if let Some(tg) = &self.config.telegram {
-            let (sent, tg_errs) =
-                send_telegram(tg, self.config.allow_insecure_local_urls, msg).await;
-            report.delivered_count += sent;
-            report.errors.extend(tg_errs);
-        }
+        let tg_fut = async {
+            if let Some(tg) = &self.config.telegram {
+                send_telegram(tg, self.config.allow_insecure_local_urls, msg).await
+            } else {
+                (0, Vec::new())
+            }
+        };
 
+        let ((wh_sent, wh_errs), (smtp_sent, smtp_errs), (tg_sent, tg_errs)) =
+            tokio::join!(webhook_fut, smtp_fut, tg_fut);
+
+        let mut report = DispatchReport {
+            delivered_count: wh_sent + smtp_sent + tg_sent,
+            errors: Vec::with_capacity(wh_errs.len() + smtp_errs.len() + tg_errs.len()),
+        };
+        report.errors.extend(wh_errs);
+        report.errors.extend(smtp_errs);
+        report.errors.extend(tg_errs);
         report
     }
 
@@ -668,10 +684,14 @@ async fn send_smtp(
                 continue;
             }
         };
+        let clean_subject: String = format!("[DB2WORM {}] {}", msg.severity, msg.title)
+            .chars()
+            .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+            .collect();
         let email = match Message::builder()
             .from(from_mbox.clone())
             .to(to_mbox)
-            .subject(format!("[DB2WORM {}] {}", msg.severity, msg.title))
+            .subject(clean_subject)
             .header(ContentType::TEXT_PLAIN)
             .body(format!("{}\n\noperation_id={}", msg.body, msg.operation_id))
         {
@@ -683,6 +703,7 @@ async fn send_smtp(
         };
 
         let mut delivered = false;
+        let mut saw_permanent = false;
         let mut last_err: Option<String> = None;
         for offset in 0..mailers.len() {
             let idx = (preferred_idx + offset) % mailers.len();
@@ -697,6 +718,7 @@ async fn send_smtp(
                     let permanent = e.is_permanent();
                     last_err = Some(e.to_string());
                     if permanent {
+                        saw_permanent = true;
                         break;
                     }
                 }
@@ -704,6 +726,11 @@ async fn send_smtp(
         }
         if !delivered && let Some(e) = last_err {
             errors.push(NotifyError::Smtp(format!("recipient '{recipient}': {e}")));
+            if !saw_permanent {
+                // Every resolved SMTP endpoint failed with a transport/timeout error; stop
+                // instead of multiplying the full connect timeout across remaining recipients.
+                break;
+            }
         }
     }
     (sent, errors)

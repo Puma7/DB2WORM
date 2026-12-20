@@ -4,6 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use db2worm_core::validate_single_filename;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::StorageError;
@@ -15,6 +16,21 @@ pub enum TransferDirection {
     Upload,
     /// Streaming a remote artifact back to verify its end-to-end SHA-256 digest.
     VerifyRead,
+    /// Streaming a remote archive or sidecar down to local staging for restore / Hotspare sync.
+    Download,
+}
+
+/// Backend-agnostic negotiated transport capabilities and most recent transfer telemetry
+/// (e.g., SMB3 dialect/cipher, adaptive Large-MTU chunk size, active parallel streams, resumes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTransferTelemetry {
+    pub protocol: String,
+    pub dialect: Option<String>,
+    pub encryption_cipher: Option<String>,
+    pub large_mtu: Option<bool>,
+    pub effective_chunk_bytes: usize,
+    pub active_streams: u8,
+    pub resumes_used: u32,
 }
 
 /// Live byte-level transfer progress event emitted during uploads and remote SHA-256 reads.
@@ -193,6 +209,25 @@ pub trait StorageBackend: Send + Sync {
         Ok(len)
     }
 
+    /// Streams a remote object directly into `local_dest` while emitting live byte-level
+    /// download progress (`TransferDirection::Download`).
+    async fn read_file_to_local_with_progress(
+        &self,
+        rel_path: &str,
+        local_dest: &Path,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<u64, StorageError> {
+        let written = self.read_file_to_local(rel_path, local_dest).await?;
+        if let Some(cb) = on_progress {
+            cb(TransferProgress {
+                direction: TransferDirection::Download,
+                bytes_done: written,
+                total_bytes: written,
+            });
+        }
+        Ok(written)
+    }
+
     /// Computes `(lowercase_sha256_hex, byte_len)` of a remote file by streaming it in bounded chunks (#37).
     async fn compute_remote_sha256(&self, rel_path: &str) -> Result<(String, u64), StorageError> {
         let bytes = self.read_bytes(rel_path).await?;
@@ -258,6 +293,12 @@ pub trait StorageBackend: Send + Sync {
         _rel_path: &str,
     ) -> Result<Option<db2worm_core::WormProtectionLevel>, StorageError> {
         Ok(None)
+    }
+
+    /// Returns negotiated transport capabilities and most recent transfer telemetry when supported
+    /// by the backend (e.g., SMB3 dialect/cipher/Large-MTU/streams/resumes).
+    async fn transport_telemetry(&self) -> Option<StorageTransferTelemetry> {
+        None
     }
 
     /// Cleanly releases underlying network sessions (e.g., SMB3 tree disconnect/logoff, #105).

@@ -253,7 +253,7 @@ pub fn format_mssql_actionable_error(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(r"NT SERVICE\MSSQLSERVER");
             format!(
-                "Grant Modify rights ONLY on the staging folder (keep the parent data/vault folder restricted): icacls '{staging_root}' /grant '{acct}:(OI)(CI)M'"
+                "Grant Modify rights ONLY on the staging folder (keep the parent data/vault folder restricted): PowerShell: icacls '{staging_root}' /grant '{acct}:(OI)(CI)M'"
             )
         } else {
             let acct = detected_service_account
@@ -679,7 +679,7 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                AND b.database_name = @P3 \
                AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
                AND b.backup_set_id > ISNULL(( \
-                   SELECT b2.backup_set_id \
+                   SELECT MAX(b2.backup_set_id) \
                    FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
                    WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type = 'D' \
                      AND @P4 <> N'' \
@@ -698,7 +698,7 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                AND b.database_name = @P3 \
                AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
                AND b.backup_set_id > ISNULL(( \
-                   SELECT b2.backup_set_id \
+                   SELECT MAX(b2.backup_set_id) \
                    FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
                    WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type IN ('D', 'L') \
                      AND @P4 <> N'' \

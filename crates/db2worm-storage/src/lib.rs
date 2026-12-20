@@ -8,8 +8,8 @@ pub mod s3;
 pub mod smb3;
 
 pub use backend::{
-    RemoteEntry, StorageBackend, TransferDirection, TransferProgress, TransferProgressCallback,
-    join_rel, normalize_rel_path,
+    RemoteEntry, StorageBackend, StorageTransferTelemetry, TransferDirection, TransferProgress,
+    TransferProgressCallback, join_rel, normalize_rel_path,
 };
 pub use error::StorageError;
 pub use local::LocalStorageBackend;
@@ -239,6 +239,7 @@ mod tests {
         let backend = MinimalBackend(LocalStorageBackend::new(dir.path().join("nas")).unwrap());
         assert!(!backend.supports_atomic_direct_put());
         assert!(!backend.supports_server_side_sha256());
+        assert!(backend.transport_telemetry().await.is_none());
         backend.close().await.unwrap();
 
         backend
@@ -2172,9 +2173,16 @@ mod tests {
             .unwrap();
         assert_eq!(got_sha, src_sha);
         assert_eq!(got_len, src_len);
+        let dl_default = dir.path().join("default_dl.7z");
+        let dl_len = wrap
+            .read_file_to_local_with_progress("a.7z", &dl_default, Some(Arc::clone(&cb)))
+            .await
+            .unwrap();
+        assert_eq!(dl_len, src_len);
+        assert_eq!(std::fs::read(&dl_default).unwrap(), payload);
         {
             let evs = events.lock().unwrap();
-            assert_eq!(evs.len(), 2);
+            assert_eq!(evs.len(), 3);
             assert_eq!(
                 evs[0],
                 TransferProgress {
@@ -2191,24 +2199,40 @@ mod tests {
                     total_bytes: src_len,
                 }
             );
+            assert_eq!(
+                evs[2],
+                TransferProgress {
+                    direction: TransferDirection::Download,
+                    bytes_done: src_len,
+                    total_bytes: src_len,
+                }
+            );
         }
 
-        // 2. Non-direct-put `upload_backup_atomic_with_progress` emits both Upload & VerifyRead events
+        // 2. Non-direct-put `upload_backup_atomic_with_progress` emits Upload, VerifyRead & Download events
         let local_backend = LocalStorageBackend::new(dir.path().join("local_root")).unwrap();
         let m1 = sample_manifest_kind(&src, "ProgDB", BackupKind::Full, "prog_full.7z");
         let local_events: Arc<Mutex<Vec<TransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
         let sink2 = Arc::clone(&local_events);
         let cb2: TransferProgressCallback = Arc::new(move |ev| sink2.lock().unwrap().push(ev));
-        upload_backup_atomic_with_progress(
+        let local_out = upload_backup_atomic_with_progress(
             &local_backend,
             "DB2WORM",
             &src,
             &m1,
             &UploadOptions::default(),
-            Some(cb2),
+            Some(Arc::clone(&cb2)),
         )
         .await
         .unwrap();
+        let local_dl = dir.path().join("local_dl.7z");
+        assert_eq!(
+            local_backend
+                .read_file_to_local_with_progress(&local_out.archive_rel_path, &local_dl, Some(cb2))
+                .await
+                .unwrap(),
+            src_len
+        );
         {
             let evs = local_events.lock().unwrap();
             assert!(
@@ -2219,6 +2243,10 @@ mod tests {
                 evs.iter().any(
                     |e| e.direction == TransferDirection::VerifyRead && e.bytes_done == src_len
                 )
+            );
+            assert!(
+                evs.iter()
+                    .any(|e| e.direction == TransferDirection::Download && e.bytes_done == src_len)
             );
         }
 

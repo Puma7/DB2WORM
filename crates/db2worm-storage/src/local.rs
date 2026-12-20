@@ -316,14 +316,27 @@ impl StorageBackend for LocalStorageBackend {
         rel_path: &str,
         local_dest: &Path,
     ) -> Result<u64, StorageError> {
+        self.read_file_to_local_with_progress(rel_path, local_dest, None)
+            .await
+    }
+
+    async fn read_file_to_local_with_progress(
+        &self,
+        rel_path: &str,
+        local_dest: &Path,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<u64, StorageError> {
         let (norm, full) = self.resolve(rel_path).await?;
         let mut reader = tokio::fs::File::open(&full)
             .await
             .map_err(|err| map_local_io(&norm, err))?;
+        let total_expected = reader.metadata().await.map(|m| m.len()).unwrap_or(0);
         if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
         let tmp_dest = temp_download_path(local_dest);
+        let mut throttle =
+            ProgressThrottle::new(on_progress, TransferDirection::Download, total_expected);
         let copy_res: Result<u64, StorageError> = async {
             let mut writer = tokio::fs::OpenOptions::new()
                 .write(true)
@@ -339,10 +352,12 @@ impl StorageBackend for LocalStorageBackend {
                 }
                 writer.write_all(&buf[..n]).await?;
                 total = total.saturating_add(n as u64);
+                throttle.on_bytes(total);
             }
             writer.sync_all().await?;
             drop(writer);
             tokio::fs::rename(&tmp_dest, local_dest).await?;
+            throttle.finish(total);
             Ok(total)
         }
         .await;

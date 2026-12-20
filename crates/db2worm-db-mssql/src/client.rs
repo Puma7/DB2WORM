@@ -1473,7 +1473,7 @@ fn extract_sql_int(row: &Row, col: &str, context: &str) -> Result<i32, MsSqlErro
         return Ok(opt.map(i32::from).unwrap_or(0));
     }
     if let Ok(opt) = row.try_get::<i64, _>(col) {
-        return Ok(opt.and_then(|v| i32::try_from(v).ok()).unwrap_or(i32::MAX));
+        return Ok(opt.map_or(0, |v| i32::try_from(v).unwrap_or(i32::MAX)));
     }
     Err(MsSqlError::MissingBackupHeader(format!(
         "{context}: failed to decode integer column '{col}' from DBCC CHECKDB output"
