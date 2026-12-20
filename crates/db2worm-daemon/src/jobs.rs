@@ -4515,8 +4515,15 @@ mod tests {
             engine: DatabaseEngine::MsSql,
             host: "127.0.0.1".to_string(),
             port: Some(1433),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("sa".to_string()),
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
             enabled: true,
-            ..Default::default()
         };
         let mut job = BackupJobConfig {
             id: "j1".to_string(),
