@@ -1916,6 +1916,9 @@ fn main() {
         ("empty_out", "audit") => {}
         ("bad_verify", "unpack-verified") => { let _ = fs::write(&args[3], b"tampered"); }
         ("bad_verify", "repair-file" | "repair") => { let _ = fs::write(&args[4], b"tampered"); }
+        ("slow_timeout", "protect-file" | "pack-verified" | "unpack-verified" | "repair-file") => {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
         _ => process::exit(1),
     }
 }
@@ -2286,9 +2289,13 @@ fn main() {
                 .is_err()
         );
 
-        // Command timeout propagation & temporary file cleanup across protect/pack/unpack/repair
-        let mut to_cfg = LzLabConfig::new(bin);
-        to_cfg.command_timeout = Duration::ZERO;
+        // Deterministic command timeout propagation & temporary file cleanup across protect/pack/unpack/repair
+        let slow_bin = dir
+            .path()
+            .join(format!("slow_timeout{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(&fault_base, &slow_bin).unwrap();
+        let mut to_cfg = LzLabConfig::new(slow_bin);
+        to_cfg.command_timeout = Duration::from_millis(50);
         let fast_timeout = LzLabArchiver::new(to_cfg).unwrap();
         assert!(matches!(
             fast_timeout

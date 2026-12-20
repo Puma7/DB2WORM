@@ -9,8 +9,8 @@ use db2worm_catalog::{
 };
 use db2worm_core::{
     ArchiveCodec, BackupKind, DatabaseEngine, GIB, LZLAB_DEFAULT_PARITY_K,
-    LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabProfile, db_name_key, lzlab_parity_overhead_bps,
-    sanitize_identifier, validate_lzlab_job_settings,
+    LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabProfile, db_name_key, estimate_lzlab_lzf_bytes,
+    lzlab_parity_overhead_bps, sanitize_identifier, validate_lzlab_job_settings,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1449,13 +1449,30 @@ fn manifest_matches_compression_profile(
     }
 }
 
-fn projected_archive_bytes_for_manifest(
+fn estimate_sidecar_bytes_for_artifact(archive_bytes: u64, parity_k: Option<u8>) -> u64 {
+    let Some(k) = parity_k else {
+        return 0;
+    };
+    if archive_bytes == 0 {
+        return 0;
+    }
+    estimate_lzlab_lzf_bytes(archive_bytes, k)
+        .unwrap_or_else(|_| archive_bytes.saturating_mul(lzlab_parity_overhead_bps(k)) / 10_000)
+}
+
+fn add_sidecar_to_artifact(archive_bytes: u64, parity_k: Option<u8>) -> u64 {
+    archive_bytes.saturating_add(estimate_sidecar_bytes_for_artifact(archive_bytes, parity_k))
+}
+
+fn projected_archive_and_protected_bytes(
     m: &db2worm_core::BackupManifest,
     target_format: ArchiveFormat,
     target_level: u8,
     target_ratio_pct: u8,
-) -> u64 {
-    if manifest_matches_compression_profile(m, target_format, target_level) {
+    target_parity_k: Option<u8>,
+) -> (u64, u64) {
+    let matches_profile = manifest_matches_compression_profile(m, target_format, target_level);
+    let base = if matches_profile {
         m.archive_size_bytes
     } else if m.original_size_bytes > 0 {
         (m.original_size_bytes
@@ -1464,32 +1481,65 @@ fn projected_archive_bytes_for_manifest(
             .max(1)
     } else {
         m.archive_size_bytes
-    }
+    };
+    let sidecar = match target_parity_k {
+        None => 0,
+        Some(k) => {
+            if matches_profile
+                && let Some(sc) = m.recovery_sidecar.as_ref()
+                && sc.parity_k == k
+            {
+                sc.size_bytes
+            } else {
+                estimate_sidecar_bytes_for_artifact(base, Some(k))
+            }
+        }
+    };
+    (base, base.saturating_add(sidecar))
 }
 
 type TimelineKey = (String, String, String);
 
 struct CatalogSizeSummary {
+    full_archive_base: u64,
     full_archive: u64,
     diff_archive: u64,
     log_archive: u64,
+    fallback_diff_total: u64,
+    fallback_log_total: u64,
     full_raw: u64,
     covered_full_dbs: usize,
 }
 
 fn aggregate_per_db_catalog_sizes(
-    latest_full: &HashMap<TimelineKey, (u64, u64)>,
+    latest_full: &HashMap<TimelineKey, (u64, u64, u64)>,
     latest_diff: &HashMap<TimelineKey, u64>,
     log_sums: &HashMap<TimelineKey, (u64, u64)>,
     logs_per_day: u32,
+    target_parity_k: Option<u8>,
 ) -> CatalogSizeSummary {
     let covered_full_dbs = latest_full.len();
+    let full_archive_base = latest_full
+        .values()
+        .fold(0u64, |acc, &(base, _, _)| acc.saturating_add(base));
     let full_archive = latest_full
         .values()
-        .fold(0u64, |acc, &(arch, _)| acc.saturating_add(arch));
+        .fold(0u64, |acc, &(_, prot, _)| acc.saturating_add(prot));
     let full_raw = latest_full
         .values()
-        .fold(0u64, |acc, &(_, raw)| acc.saturating_add(raw));
+        .fold(0u64, |acc, &(_, _, raw)| acc.saturating_add(raw));
+    let fallback_diff_total = latest_full.values().fold(0u64, |acc, &(base, _, _)| {
+        acc.saturating_add(add_sidecar_to_artifact(
+            fallback_diff_archive_bytes(base),
+            target_parity_k,
+        ))
+    });
+    let fallback_log_total = latest_full.values().fold(0u64, |acc, &(base, _, _)| {
+        acc.saturating_add(add_sidecar_to_artifact(
+            fallback_log_archive_bytes(base, logs_per_day),
+            target_parity_k,
+        ))
+    });
 
     // Fill missing per-database DIFF/LOG history from each uncovered database's FULL archive
     // before aggregating so partial DIFF/LOG history never drops newly added databases.
@@ -1499,9 +1549,12 @@ fn aggregate_per_db_catalog_sizes(
         let mut total = latest_diff
             .values()
             .fold(0u64, |acc, &arch| acc.saturating_add(arch));
-        for (key, &(full_arch, _)) in latest_full {
+        for (key, &(base_full, _, _)) in latest_full {
             if !latest_diff.contains_key(key) {
-                total = total.saturating_add(fallback_diff_archive_bytes(full_arch));
+                total = total.saturating_add(add_sidecar_to_artifact(
+                    fallback_diff_archive_bytes(base_full),
+                    target_parity_k,
+                ));
             }
         }
         total
@@ -1513,23 +1566,30 @@ fn aggregate_per_db_catalog_sizes(
         let mut total = log_sums.values().fold(0u64, |acc, &(sum, cnt)| {
             acc.saturating_add(sum / cnt.max(1))
         });
-        for (key, &(full_arch, _)) in latest_full {
+        for (key, &(base_full, _, _)) in latest_full {
             if !log_sums.contains_key(key) {
-                total = total.saturating_add(fallback_log_archive_bytes(full_arch, logs_per_day));
+                total = total.saturating_add(add_sidecar_to_artifact(
+                    fallback_log_archive_bytes(base_full, logs_per_day),
+                    target_parity_k,
+                ));
             }
         }
         total
     };
 
     CatalogSizeSummary {
+        full_archive_base,
         full_archive,
         diff_archive,
         log_archive,
+        fallback_diff_total,
+        fallback_log_total,
         full_raw,
         covered_full_dbs,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn catalog_archive_sizes_for_connection(
     rows: &[db2worm_catalog::CatalogBackupRow],
     conn: &DbmsConnectionConfig,
@@ -1537,9 +1597,10 @@ fn catalog_archive_sizes_for_connection(
     target_format: ArchiveFormat,
     target_level: u8,
     target_ratio_pct: u8,
+    target_parity_k: Option<u8>,
     logs_per_day: u32,
 ) -> CatalogSizeSummary {
-    let mut latest_full: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
+    let mut latest_full: HashMap<TimelineKey, (u64, u64, u64)> = HashMap::new();
     let mut latest_diff: HashMap<TimelineKey, u64> = HashMap::new();
     let mut log_sums: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
     for row in rows {
@@ -1572,28 +1633,41 @@ fn catalog_archive_sizes_for_connection(
         if src_key != expected {
             continue;
         }
-        let proj_bytes =
-            projected_archive_bytes_for_manifest(m, target_format, target_level, target_ratio_pct);
+        let (base_bytes, prot_bytes) = projected_archive_and_protected_bytes(
+            m,
+            target_format,
+            target_level,
+            target_ratio_pct,
+            target_parity_k,
+        );
         let map_key = (format!("{:?}", m.engine), src_key, dkey);
         match m.backup_kind {
             BackupKind::Full => {
-                latest_full
-                    .entry(map_key)
-                    .or_insert((proj_bytes, m.original_size_bytes));
+                latest_full.entry(map_key).or_insert((
+                    base_bytes,
+                    prot_bytes,
+                    m.original_size_bytes,
+                ));
             }
             BackupKind::Diff => {
-                latest_diff.entry(map_key).or_insert(proj_bytes);
+                latest_diff.entry(map_key).or_insert(prot_bytes);
             }
             BackupKind::Log => {
                 let entry = log_sums.entry(map_key).or_insert((0, 0));
                 if entry.1 < 24 {
-                    entry.0 = entry.0.saturating_add(proj_bytes);
+                    entry.0 = entry.0.saturating_add(prot_bytes);
                     entry.1 += 1;
                 }
             }
         }
     }
-    aggregate_per_db_catalog_sizes(&latest_full, &latest_diff, &log_sums, logs_per_day)
+    aggregate_per_db_catalog_sizes(
+        &latest_full,
+        &latest_diff,
+        &log_sums,
+        logs_per_day,
+        target_parity_k,
+    )
 }
 
 fn catalog_archive_sizes_for_legacy_targets(
@@ -1616,7 +1690,7 @@ fn catalog_archive_sizes_for_legacy_targets(
             )
         })
         .collect();
-    let mut latest_full: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
+    let mut latest_full: HashMap<TimelineKey, (u64, u64, u64)> = HashMap::new();
     let mut latest_diff: HashMap<TimelineKey, u64> = HashMap::new();
     let mut log_sums: HashMap<TimelineKey, (u64, u64)> = HashMap::new();
     for row in rows {
@@ -1638,9 +1712,11 @@ fn catalog_archive_sizes_for_legacy_targets(
         let map_key = (eng_key, src_key, dkey);
         match m.backup_kind {
             BackupKind::Full => {
-                latest_full
-                    .entry(map_key)
-                    .or_insert((m.archive_size_bytes, m.original_size_bytes));
+                latest_full.entry(map_key).or_insert((
+                    m.archive_size_bytes,
+                    m.archive_size_bytes,
+                    m.original_size_bytes,
+                ));
             }
             BackupKind::Diff => {
                 latest_diff.entry(map_key).or_insert(m.archive_size_bytes);
@@ -1654,7 +1730,7 @@ fn catalog_archive_sizes_for_legacy_targets(
             }
         }
     }
-    aggregate_per_db_catalog_sizes(&latest_full, &latest_diff, &log_sums, logs_per_day)
+    aggregate_per_db_catalog_sizes(&latest_full, &latest_diff, &log_sums, logs_per_day, None)
 }
 
 /// Maximum window size scanned directly day-by-day (10 years); bounds ring-buffer memory (`<= 87 KiB`).
@@ -1949,6 +2025,10 @@ fn estimate_job_worm_locked_space_with_rows(
         None
     };
 
+    let effective_parity_k = job.compression.recovery_parity_k.or_else(|| {
+        (job.compression.format == ArchiveFormat::LzLab).then_some(LZLAB_DEFAULT_PARITY_K)
+    });
+
     let cat = conn
         .map(|c| {
             catalog_archive_sizes_for_connection(
@@ -1956,15 +2036,19 @@ fn estimate_job_worm_locked_space_with_rows(
                 c,
                 allowed_keys.as_ref(),
                 job.compression.format,
-                job.compression.level,
+                effective_level,
                 ratio_pct,
+                effective_parity_k,
                 logs_per_day,
             )
         })
         .unwrap_or(CatalogSizeSummary {
+            full_archive_base: 0,
             full_archive: 0,
             diff_archive: 0,
             log_archive: 0,
+            fallback_diff_total: 0,
+            fallback_log_total: 0,
             full_raw: 0,
             covered_full_dbs: 0,
         });
@@ -1991,94 +2075,105 @@ fn estimate_job_worm_locked_space_with_rows(
             (b.max(1), bench.projected_db_gb)
         });
 
-    let (full_archive_bytes, base_diff_bytes, base_log_bytes, basis, basis_source_gb) =
-        if cat.full_archive > 0 && all_selected_covered {
+    let (total_full_base, basis, basis_source_gb) =
+        if cat.full_archive_base > 0 && all_selected_covered {
             let raw_gb = cat.full_raw.div_ceil(GIB).max(1);
             (
-                cat.full_archive,
-                cat.diff_archive,
-                cat.log_archive,
+                cat.full_archive_base,
                 WormEstimateBasis::CatalogHistory,
                 raw_gb,
             )
-        } else if cat.full_archive > 0 {
+        } else if cat.full_archive_base > 0 {
             // Partial catalog history (e.g. a large new DB was added alongside a small backed-up DB):
             // never drop the operator's total size estimate or benchmark fallback below what it projects!
             if let Some((u_bytes, est_gb)) = user_full_bytes
-                && u_bytes > cat.full_archive
+                && u_bytes > cat.full_archive_base
             {
-                (
-                    u_bytes,
-                    cat.diff_archive,
-                    cat.log_archive,
-                    WormEstimateBasis::UserEstimatedDbSize,
-                    est_gb,
-                )
+                (u_bytes, WormEstimateBasis::UserEstimatedDbSize, est_gb)
             } else if user_full_bytes.is_none()
                 && let Some((b_bytes, b_gb)) = bench_full_bytes
-                && b_bytes > cat.full_archive
+                && b_bytes > cat.full_archive_base
             {
-                (
-                    b_bytes,
-                    cat.diff_archive,
-                    cat.log_archive,
-                    WormEstimateBasis::BenchmarkProjection,
-                    b_gb,
-                )
+                (b_bytes, WormEstimateBasis::BenchmarkProjection, b_gb)
             } else {
                 let raw_gb = cat.full_raw.div_ceil(GIB).max(1);
                 (
-                    cat.full_archive,
-                    cat.diff_archive,
-                    cat.log_archive,
+                    cat.full_archive_base,
                     WormEstimateBasis::CatalogHistory,
                     raw_gb,
                 )
             }
         } else if let Some((u_bytes, est_gb)) = user_full_bytes {
-            (
-                u_bytes,
-                0,
-                0,
-                WormEstimateBasis::UserEstimatedDbSize,
-                est_gb,
-            )
+            (u_bytes, WormEstimateBasis::UserEstimatedDbSize, est_gb)
         } else if let Some((b_bytes, b_gb)) = bench_full_bytes {
-            (b_bytes, 0, 0, WormEstimateBasis::BenchmarkProjection, b_gb)
+            (b_bytes, WormEstimateBasis::BenchmarkProjection, b_gb)
         } else {
-            (0, 0, 0, WormEstimateBasis::NoneAvailable, 0)
+            (0, WormEstimateBasis::NoneAvailable, 0)
         };
 
-    // When total FULL bytes exceed catalog-covered FULL bytes (e.g. a newly selected DB with no
-    // FULL yet), also add FULL-based DIFF/LOG fallbacks for the uncovered portion whenever partial
-    // catalog DIFF/LOG history is present.
-    let uncovered_full = full_archive_bytes.saturating_sub(cat.full_archive);
-    let diff_archive_bytes = if base_diff_bytes > 0 && uncovered_full > 0 {
-        base_diff_bytes.saturating_add(fallback_diff_archive_bytes(uncovered_full))
-    } else {
-        base_diff_bytes
-    };
-    let log_archive_bytes = if base_log_bytes > 0 && uncovered_full > 0 {
-        base_log_bytes.saturating_add(fallback_log_archive_bytes(uncovered_full, logs_per_day))
-    } else {
-        base_log_bytes
-    };
-    let effective_parity_k = job.compression.recovery_parity_k.or_else(|| {
-        (job.compression.format == ArchiveFormat::LzLab).then_some(LZLAB_DEFAULT_PARITY_K)
-    });
-    let add_parity_overhead = |bytes: u64| -> u64 {
-        if let Some(k) = effective_parity_k
-            && bytes > 0
-        {
-            let bps = lzlab_parity_overhead_bps(k);
-            bytes.saturating_add(bytes.saturating_mul(bps) / 10_000)
+    // Account for LZLab minimum parity-group sizes (`estimate_lzlab_lzf_bytes`, ~1 MiB+ per small
+    // artifact) per database/artifact rather than percentage-only scaling so frequent small LOGs
+    // or partial catalog histories never understate locked WORM storage.
+    let uncovered_full_base = total_full_base.saturating_sub(cat.full_archive_base);
+    let uncovered_dbs = allowed_keys
+        .as_ref()
+        .map(|k| k.len().saturating_sub(cat.covered_full_dbs).max(1))
+        .unwrap_or(1) as u64;
+    let (uncovered_full_protected, uncovered_diff_protected, uncovered_log_protected) =
+        if uncovered_full_base == 0 {
+            (0, 0, 0)
+        } else if effective_parity_k.is_none() {
+            (
+                uncovered_full_base,
+                fallback_diff_archive_bytes(uncovered_full_base),
+                fallback_log_archive_bytes(uncovered_full_base, logs_per_day),
+            )
         } else {
-            bytes
-        }
+            let base_each = uncovered_full_base / uncovered_dbs;
+            let rem = uncovered_full_base % uncovered_dbs;
+            let first_full = base_each.saturating_add(rem);
+            let full_tot = add_sidecar_to_artifact(first_full, effective_parity_k).saturating_add(
+                uncovered_dbs
+                    .saturating_sub(1)
+                    .saturating_mul(add_sidecar_to_artifact(base_each, effective_parity_k)),
+            );
+            let diff_tot = add_sidecar_to_artifact(
+                fallback_diff_archive_bytes(first_full),
+                effective_parity_k,
+            )
+            .saturating_add(uncovered_dbs.saturating_sub(1).saturating_mul(
+                add_sidecar_to_artifact(fallback_diff_archive_bytes(base_each), effective_parity_k),
+            ));
+            let log_tot = add_sidecar_to_artifact(
+                fallback_log_archive_bytes(first_full, logs_per_day),
+                effective_parity_k,
+            )
+            .saturating_add(uncovered_dbs.saturating_sub(1).saturating_mul(
+                add_sidecar_to_artifact(
+                    fallback_log_archive_bytes(base_each, logs_per_day),
+                    effective_parity_k,
+                ),
+            ));
+            (full_tot, diff_tot, log_tot)
+        };
+
+    let full_archive_bytes = cat.full_archive.saturating_add(uncovered_full_protected);
+    let diff_archive_bytes = if cat.diff_archive > 0 {
+        cat.diff_archive.saturating_add(uncovered_diff_protected)
+    } else if effective_parity_k.is_some() && total_full_base > 0 {
+        cat.fallback_diff_total
+            .saturating_add(uncovered_diff_protected)
+    } else {
+        0
     };
-    let full_archive_bytes = add_parity_overhead(full_archive_bytes);
-    let diff_archive_bytes = add_parity_overhead(diff_archive_bytes);
-    let log_archive_bytes = add_parity_overhead(log_archive_bytes);
+    let log_archive_bytes = if cat.log_archive > 0 {
+        cat.log_archive.saturating_add(uncovered_log_protected)
+    } else if effective_parity_k.is_some() && total_full_base > 0 {
+        cat.fallback_log_total
+            .saturating_add(uncovered_log_protected)
+    } else {
+        0
+    };
     let effective_diff_bytes = if diff_archive_bytes > 0 {
         diff_archive_bytes
     } else {
@@ -4350,6 +4445,196 @@ mod tests {
         assert_eq!(
             benchmark_compression_ratio_pct(ArchiveFormat::LzLab, 2, &[bench_rec]),
             Some(40)
+        );
+    }
+
+    #[test]
+    fn worm_projection_accounts_for_lzlab_minimum_parity_group_and_recorded_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = CatalogStore::open(&dir.path().join("parity_proj.db")).unwrap();
+        let now = Utc::now();
+
+        let make_row = |kind: BackupKind,
+                        arch_bytes: u64,
+                        orig_bytes: u64,
+                        sc: Option<db2worm_core::RecoverySidecarMetadata>| {
+            let id = db2worm_core::BackupId::new();
+            let base = db2worm_core::BackupManifest::build_base_name("erp", kind, now, id);
+            db2worm_core::BackupManifest {
+                schema_version: if sc.is_some() {
+                    db2worm_core::MANIFEST_SCHEMA_VERSION_V2
+                } else {
+                    db2worm_core::MANIFEST_SCHEMA_VERSION
+                },
+                backup_id: id,
+                engine: DatabaseEngine::MsSql,
+                database_name: "erp".to_string(),
+                backup_kind: kind,
+                is_copy_only: false,
+                created_at_utc: now,
+                created_at_epoch: now.timestamp(),
+                archive_file_name: format!("{base}.7z"),
+                archive_size_bytes: arch_bytes,
+                archive_sha256: "a".repeat(64),
+                original_file_name: format!("{base}.bak"),
+                original_size_bytes: orig_bytes,
+                encrypted: true,
+                header_encrypted: true,
+                compression_level: 1,
+                server_free_bytes: 100 * GIB,
+                worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+                mssql_lsn: None,
+                pg_globals_status: None,
+                tool_version: "1.0.0-rc.17".to_string(),
+                source_id: Some("mssql:127.0.0.1:1433:-:erp".to_string()),
+                archive_codec: sc.as_ref().map(|_| ArchiveCodec::SevenZip),
+                original_sha256: sc.as_ref().map(|_| "b".repeat(64)),
+                recovery_sidecar: sc,
+            }
+        };
+
+        // 1. Small 64 KiB LOG archive without sidecar yet -> enabling K=32 must apply full 1,066,208 B parity-group floor!
+        let m_full = make_row(BackupKind::Full, 100 * 1024 * 1024, 300 * 1024 * 1024, None);
+        let m_log = make_row(BackupKind::Log, 65_536, 256 * 1024, None);
+        cat.record_backup(
+            "primary",
+            &format!("DB2WORM/erp/FULL/{}", m_full.archive_file_name),
+            &m_full,
+        )
+        .unwrap();
+        cat.record_backup(
+            "primary",
+            &format!("DB2WORM/erp/LOG/{}", m_log.archive_file_name),
+            &m_log,
+        )
+        .unwrap();
+
+        let conn = DbmsConnectionConfig {
+            id: "c1".to_string(),
+            name: "SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut job = BackupJobConfig {
+            id: "j1".to_string(),
+            name: "ERP".to_string(),
+            connection_id: "c1".to_string(),
+            enabled: true,
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: vec!["erp".to_string()],
+            ..Default::default()
+        };
+        job.compression.format = ArchiveFormat::SevenZip;
+        job.compression.level = 1;
+        job.compression.recovery_parity_k = Some(32);
+        job.schedule.diff_enabled = false;
+        job.schedule.log_enabled = true;
+        job.schedule.log_interval_minutes = 60; // 24 LOGs/day
+
+        let mut cfg = DaemonConfig {
+            mode: OperatingMode::Production,
+            connections: vec![conn],
+            jobs: vec![job.clone()],
+            ..Default::default()
+        };
+        cfg.storage.target_id = "primary".to_string();
+        cfg.storage.worm_lock_days = 1;
+        cfg.storage.quota_gb = 100;
+
+        let proj_est = estimate_job_worm_locked_space(
+            &cfg,
+            &job,
+            OperatingMode::Production,
+            Some(&cat),
+            0,
+            &[],
+        );
+        let expected_lzf_floor = estimate_lzlab_lzf_bytes(65_536, 32).unwrap();
+        assert_eq!(expected_lzf_floor, 1_066_208);
+        assert_eq!(proj_est.estimate.log_count, 24);
+        assert_eq!(
+            proj_est.estimate.log_locked_bytes,
+            24 * (65_536 + expected_lzf_floor)
+        );
+
+        // 2. Recorded matching K=32 sidecar size in catalog is used verbatim!
+        let cat_rec = CatalogStore::open(&dir.path().join("parity_recorded.db")).unwrap();
+        let sc_log = db2worm_core::RecoverySidecarMetadata {
+            file_name: "erp_log.7z.lzf".to_string(),
+            size_bytes: 1_234_567,
+            sha256: "c".repeat(64),
+            format: db2worm_core::RecoverySidecarFormat::Lzrf01,
+            parity_k: 32,
+            tool_version: "0.5.0".to_string(),
+            tool_sha256: None,
+            status: db2worm_core::RecoveryProtectionStatus::Verified,
+        };
+        let m_log_rec = make_row(BackupKind::Log, 65_536, 256 * 1024, Some(sc_log));
+        cat_rec
+            .record_backup(
+                "primary",
+                &format!("DB2WORM/erp/FULL/{}", m_full.archive_file_name),
+                &m_full,
+            )
+            .unwrap();
+        cat_rec
+            .record_backup(
+                "primary",
+                &format!("DB2WORM/erp/LOG/{}", m_log_rec.archive_file_name),
+                &m_log_rec,
+            )
+            .unwrap();
+
+        let proj_rec = estimate_job_worm_locked_space(
+            &cfg,
+            &job,
+            OperatingMode::Production,
+            Some(&cat_rec),
+            0,
+            &[],
+        );
+        assert_eq!(
+            proj_rec.estimate.log_locked_bytes,
+            24 * (65_536 + 1_234_567)
+        );
+
+        // Changing target K to 8 ignores the K=32 recorded size and estimates with K=8!
+        let mut job_k8 = job.clone();
+        job_k8.compression.recovery_parity_k = Some(8);
+        let proj_k8 = estimate_job_worm_locked_space(
+            &cfg,
+            &job_k8,
+            OperatingMode::Production,
+            Some(&cat_rec),
+            0,
+            &[],
+        );
+        let expected_k8_floor = estimate_lzlab_lzf_bytes(65_536, 8).unwrap();
+        assert_eq!(
+            proj_k8.estimate.log_locked_bytes,
+            24 * (65_536 + expected_k8_floor)
+        );
+
+        // 3. No-catalog multi-DB estimate with LZLab K=32 applies per-DB minimum parity floor to fallback LOGs!
+        let mut job_nocat = job;
+        job_nocat.selected_databases = vec!["DbA".to_string(), "DbB".to_string()];
+        job_nocat.estimated_db_size_gb = Some(1);
+        job_nocat.schedule.diff_enabled = true;
+        let proj_nocat = estimate_job_worm_locked_space(
+            &cfg,
+            &job_nocat,
+            OperatingMode::Production,
+            None,
+            0,
+            &[],
+        );
+        assert!(
+            proj_nocat.estimate.log_locked_bytes >= 24 * 2 * expected_lzf_floor,
+            "expected per-DB parity floor on fallback LOGs, got {}",
+            proj_nocat.estimate.log_locked_bytes
         );
     }
 }
