@@ -1481,6 +1481,8 @@ mod tests {
             fail_part_number: Option<usize>,
             fail_complete_invalid_part: bool,
             complete_attempts: usize,
+            active_part_uploads: usize,
+            abort_saw_in_flight_parts: bool,
         }
 
         let state = Arc::new(Mutex::new(MockS3State::default()));
@@ -1637,11 +1639,13 @@ mod tests {
                             // Strictly assert valid `x-amz-checksum-sha256` on every part (#26)
                             let (_, expected_b64) = sha256_hex_and_base64(&body);
                             assert_eq!(checksum_sha256.as_deref(), Some(expected_b64.as_str()));
+                            st.lock().unwrap().active_part_uploads += 1;
                             // Delay odd parts slightly so concurrent multipart uploads finish out of order.
                             if !pnum.is_multiple_of(2) {
                                 tokio::time::sleep(Duration::from_millis(8)).await;
                             }
                             let mut guard = st.lock().unwrap();
+                            guard.active_part_uploads -= 1;
                             if guard.fail_part_number == Some(pnum) {
                                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     .to_vec()
@@ -1779,6 +1783,9 @@ mod tests {
                         "DELETE" if query_param("uploadId").is_some() => {
                             let uid = query_param("uploadId").unwrap();
                             let mut guard = st.lock().unwrap();
+                            if guard.active_part_uploads > 0 {
+                                guard.abort_saw_in_flight_parts = true;
+                            }
                             guard.multiparts.remove(&uid);
                             guard.aborted_uploads.push(uid);
                             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2019,13 +2026,17 @@ mod tests {
             None
         );
 
-        // Interrupted multipart upload MUST call AbortMultipartUpload (#27)!
+        // Interrupted multipart upload MUST settle in-flight parts before calling AbortMultipartUpload (#27)!
         state.lock().unwrap().fail_part_number = Some(2);
         let fail_err = backend
             .write_file_from_local(&archive, "DB2WORM/eazybusiness/FULL/aborted_mp.7z")
             .await;
         assert!(fail_err.is_err());
         assert_eq!(state.lock().unwrap().aborted_uploads.len(), 3);
+        assert!(
+            !state.lock().unwrap().abort_saw_in_flight_parts,
+            "AbortMultipartUpload must wait for concurrent in-flight UploadPart requests to settle"
+        );
         state.lock().unwrap().fail_part_number = None;
 
         // `read_bytes_capped` enforces cap on S3 GET (#120)

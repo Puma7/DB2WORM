@@ -83,6 +83,71 @@ pub enum NetworkProfile {
     OfflineLan,
 }
 
+/// SMB3 transport encryption policy for NAS shares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmbTransportEncryption {
+    /// Enforce SMB3 AES-GCM transport encryption on every share (safe default, required on OfflineLan).
+    #[default]
+    Required,
+    /// Negotiate SMB3 encryption automatically (`EncryptionMode::Allowed`) strictly inside a
+    /// verified `tailscale_strict` WireGuard tunnel targeting a literal Tailscale IP so shares
+    /// set to "Auto" avoid redundant triple encryption while shares set to "Force" still encrypt.
+    AutoInTailscale,
+}
+
+impl SmbTransportEncryption {
+    #[must_use]
+    pub fn parse_or_default(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("auto_in_tailscale") {
+            Self::AutoInTailscale
+        } else {
+            Self::Required
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::AutoInTailscale => "auto_in_tailscale",
+        }
+    }
+}
+
+/// Post-upload remote integrity verification mode for SMB3/local WORM targets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteVerifyMode {
+    /// Re-read the full remote archive over SMB/local storage and verify SHA-256 before publishing
+    /// `.manifest.json` (maximum integrity, default). S3 always verifies SHA-256 server-side.
+    #[default]
+    FullSha256,
+    /// Verify remote `.part` size, post-rename final archive size, and `.manifest.json` readability
+    /// without downloading the full archive back over WAN (recommended with local NAS `db2worm-watch`).
+    /// S3 still verifies SHA-256 server-side on every PUT/UploadPart.
+    SizeAndManifestOnly,
+}
+
+impl RemoteVerifyMode {
+    #[must_use]
+    pub fn parse_or_default(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("size_and_manifest_only") {
+            Self::SizeAndManifestOnly
+        } else {
+            Self::FullSha256
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullSha256 => "full_sha256",
+            Self::SizeAndManifestOnly => "size_and_manifest_only",
+        }
+    }
+}
+
 /// Lexicographically sortable, collision-free backup identifier (`ULID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]

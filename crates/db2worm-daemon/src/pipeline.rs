@@ -678,16 +678,15 @@ pub async fn open_configured_storage(
     Ok(Box::new(Smb3StorageBackend::connect(&smb_cfg).await?))
 }
 
-/// Defense-in-depth runtime guard for SMB3 transport encryption:
-/// only allows `EncryptionMode::Allowed` (`require_encryption = false`) when ALL three invariants hold:
-/// 1. `network_profile == TailscaleStrict`,
-/// 2. `storage.smb_transport_encryption == AutoInTailscale`, and
-/// 3. `storage.smb_unc` targets a literal Tailscale CGNAT/ULA IP.
+/// Defense-in-depth runtime guard for SMB3 transport encryption delegating to `db2worm-core`'s
+/// Single Source of Truth policy (`smb_transport_requires_encryption`).
 #[must_use]
 pub fn effective_smb_require_encryption(cfg: &DaemonConfig) -> bool {
-    !(cfg.network_profile == NetworkProfile::TailscaleStrict
-        && cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
-        && extract_tailscale_ip_from_storage(&cfg.storage).is_some())
+    db2worm_core::smb_transport_requires_encryption(
+        cfg.network_profile,
+        cfg.storage.smb_transport_encryption,
+        extract_tailscale_ip_from_storage(&cfg.storage).is_some(),
+    )
 }
 
 /// Formats transfer throughput in decimal SI units (`MB/s (Mbit/s)`) matching NIC/WAN link ratings.
@@ -5677,25 +5676,27 @@ mod tests {
         struct FastVerifyProducer;
         #[async_trait]
         impl BackupProducer for FastVerifyProducer {
-            fn engine(&self) -> DatabaseEngine {
-                DatabaseEngine::MsSql
-            }
-            async fn produce(
+            async fn produce_backup(
                 &self,
-                db_name: &str,
-                _kind: BackupKind,
-                _copy_only: bool,
+                database_name: &str,
+                backup_kind: BackupKind,
+                copy_only: bool,
                 staging_dir: &Path,
-            ) -> Result<ProducedBackup, String> {
-                let p = staging_dir.join(format!("{db_name}_FULL.bak"));
+            ) -> Result<ProducedBackup, PipelineError> {
+                let fname = format!("{database_name}_FULL.bak");
+                let p = staging_dir.join(&fname);
                 let payload = vec![0x42u8; 4096];
-                std::fs::write(&p, &payload).map_err(|e| e.to_string())?;
+                std::fs::write(&p, &payload)?;
                 Ok(ProducedBackup {
-                    database_name: db_name.to_string(),
+                    engine: DatabaseEngine::MsSql,
+                    database_name: database_name.to_string(),
+                    backup_kind,
+                    is_copy_only: copy_only,
                     local_file_path: p,
+                    sidecar_files: Vec::new(),
+                    original_file_name: fname,
                     original_size_bytes: payload.len() as u64,
                     mssql_lsn: None,
-                    sidecar_files: Vec::new(),
                     pg_globals_status: None,
                     source_id: None,
                 })
@@ -5748,7 +5749,7 @@ mod tests {
         assert!(outcome.staging_cleaned);
         assert_eq!(backend.sha_calls.load(Ordering::SeqCst), 0);
 
-        let events = catalog.lock().unwrap().list_recent_events(10).unwrap();
+        let events = catalog.lock().unwrap().list_audit_events(None, 10).unwrap();
         assert!(
             events.iter().any(|e| e.action == "backup.complete"
                 && e.detail.contains("MB/s")

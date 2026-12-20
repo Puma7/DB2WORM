@@ -5274,27 +5274,7 @@ async fn test_storage_connection_handler(
             );
         }
 
-        if test_cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale {
-            if test_cfg.network_profile != NetworkProfile::TailscaleStrict {
-                return Err(
-                    "storage.smb_transport_encryption = auto_in_tailscale requires network_profile = tailscale_strict (OfflineLan must keep smb_transport_encryption = required)."
-                        .to_string(),
-                );
-            }
-            if test_cfg.storage.local_path.is_none()
-                && test_cfg
-                    .storage
-                    .s3_endpoint
-                    .as_deref()
-                    .is_none_or(|ep| ep.trim().is_empty())
-                && extract_tailscale_ip_from_storage(&test_cfg.storage).is_none()
-            {
-                return Err(
-                    "storage.smb_transport_encryption = auto_in_tailscale requires storage.smb_unc to target a literal Tailscale IP (100.64.0.0/10 or fd7a:115c:a1e0::/48)."
-                        .to_string(),
-                );
-            }
-        }
+        test_cfg.validate_smb_transport_policy()?;
 
         let preflight = check_network_gate(&test_cfg)
             .await

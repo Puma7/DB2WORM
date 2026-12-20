@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use db2worm_core::{DatabaseEngine, Locale, NetworkProfile};
+use db2worm_core::{
+    DatabaseEngine, Locale, NetworkProfile, validate_smb_transport_encryption_policy,
+};
+pub use db2worm_core::{RemoteVerifyMode, SmbTransportEncryption};
 use db2worm_notify::NotifyConfig;
 use db2worm_storage::{NasVendorProfile, S3ObjectLockMode};
 use serde::{Deserialize, Serialize};
@@ -160,69 +163,6 @@ impl Default for ScheduleConfig {
             restore_test_weekday: 7, // Sunday
             restore_test_hour_utc: 6,
             restore_test_minute_utc: 5,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SmbTransportEncryption {
-    /// Enforce SMB3 AES-GCM transport encryption on every share (safe default, required on OfflineLan).
-    #[default]
-    Required,
-    /// Negotiate SMB3 encryption automatically (`EncryptionMode::Allowed`) strictly inside a
-    /// verified `tailscale_strict` WireGuard tunnel targeting a literal Tailscale IP so shares
-    /// set to "Auto" avoid redundant triple encryption while shares set to "Force" still encrypt.
-    AutoInTailscale,
-}
-
-impl SmbTransportEncryption {
-    #[must_use]
-    pub fn parse_or_default(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("auto_in_tailscale") {
-            Self::AutoInTailscale
-        } else {
-            Self::Required
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Required => "required",
-            Self::AutoInTailscale => "auto_in_tailscale",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteVerifyMode {
-    /// Re-read the full remote archive over SMB/local storage and verify SHA-256 before publishing
-    /// `.manifest.json` (maximum integrity, default). S3 always verifies SHA-256 server-side.
-    #[default]
-    FullSha256,
-    /// Verify remote `.part` size, post-rename final archive size, and `.manifest.json` readability
-    /// without downloading the full archive back over WAN (recommended with local NAS `db2worm-watch`).
-    /// S3 still verifies SHA-256 server-side on every PUT/UploadPart.
-    SizeAndManifestOnly,
-}
-
-impl RemoteVerifyMode {
-    #[must_use]
-    pub fn parse_or_default(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("size_and_manifest_only") {
-            Self::SizeAndManifestOnly
-        } else {
-            Self::FullSha256
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FullSha256 => "full_sha256",
-            Self::SizeAndManifestOnly => "size_and_manifest_only",
         }
     }
 }
@@ -444,6 +384,23 @@ impl DaemonConfig {
         Ok(toml::to_string_pretty(self)?)
     }
 
+    /// Delegates SMB3 transport-encryption policy validation to `db2worm-core` (Single Source of Truth).
+    pub fn validate_smb_transport_policy(&self) -> Result<(), String> {
+        let smb_active = self.storage.local_path.is_none()
+            && self
+                .storage
+                .s3_endpoint
+                .as_deref()
+                .is_none_or(|ep| ep.trim().is_empty());
+        let literal_ts_ip = extract_tailscale_ip_from_storage(&self.storage).is_some();
+        validate_smb_transport_encryption_policy(
+            self.network_profile,
+            self.storage.smb_transport_encryption,
+            smb_active,
+            literal_ts_ip,
+        )
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.bind_addr.trim().is_empty() {
             return Err(ConfigError::Validation(
@@ -558,27 +515,8 @@ impl DaemonConfig {
         if let Some(env_name) = self.storage.s3_secret_key_env.as_deref() {
             validate_env_var_name("storage.s3_secret_key_env", env_name)?;
         }
-        if self.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale {
-            if self.network_profile != NetworkProfile::TailscaleStrict {
-                return Err(ConfigError::Validation(
-                    "storage.smb_transport_encryption = auto_in_tailscale requires network_profile = tailscale_strict (OfflineLan must keep smb_transport_encryption = required)"
-                        .to_string(),
-                ));
-            }
-            if self.storage.local_path.is_none()
-                && self
-                    .storage
-                    .s3_endpoint
-                    .as_deref()
-                    .is_none_or(|ep| ep.trim().is_empty())
-                && extract_tailscale_ip_from_storage(&self.storage).is_none()
-            {
-                return Err(ConfigError::Validation(
-                    "storage.smb_transport_encryption = auto_in_tailscale requires storage.smb_unc to target a literal Tailscale IP (100.64.0.0/10 or fd7a:115c:a1e0::/48) so SMB traffic is guaranteed to traverse WireGuard"
-                        .to_string(),
-                ));
-            }
-        }
+        self.validate_smb_transport_policy()
+            .map_err(ConfigError::Validation)?;
         let mut seen_names = std::collections::HashSet::new();
         for db in &self.databases {
             if db.name.trim().is_empty() || db.host.trim().is_empty() {
