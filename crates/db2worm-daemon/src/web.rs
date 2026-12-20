@@ -2312,6 +2312,16 @@ async fn cancel_job_handler(
             })),
         )
             .into_response(),
+        CancelJobOutcome::ProtectedRestoreCommitting => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "PROTECTED_RESTORE_COMMITTING",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_POINT_OF_NO_RETURN] Cannot abort restore job '{id}' because it has crossed the Point of No Return (disconnecting target sessions or executing SQL RESTORE / pg_restore / CHECKDB). Next step: Wait for the active database step to complete cleanly so the target database does not stay in RESTORING state, then inspect /history?q={id}. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
         CancelJobOutcome::AlreadyFinished(st) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -2328,7 +2338,7 @@ async fn cancel_job_handler(
                 "ok": false,
                 "code": "NOT_CANCELLABLE",
                 "operation_id": op_id.to_string(),
-                "error": format!("[E_CANCEL_NOT_SUPPORTED] Operation '{id}' is in a non-cancellable phase (restore test, hotspare sync, or atomic cutover). Next step: Wait for the operation to finish and inspect /history?q={id}. (operation_id={op_id})")
+                "error": format!("[E_CANCEL_NOT_SUPPORTED] Operation '{id}' is an atomic control operation (such as cutover or failover promote) and cannot be cancelled mid-flight. Next step: Wait for the operation to finish and inspect /history?q={id}. (operation_id={op_id})")
             })),
         )
             .into_response(),
@@ -14437,6 +14447,113 @@ mod tests {
         // Cancel remaining queued log_id before releasing execution_lock
         let _ = client
             .post(format!("{base}/api/jobs/{log_id}/cancel"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap();
+
+        // 5b. Queued Disaster Restore & Standby Sync jobs are cancellable before Point of No Return!
+        let dr_id = state.coordinator.spawn_disaster_restore(
+            Arc::clone(&state),
+            "sql-main".to_string(),
+            crate::DisasterRestoreRequest {
+                source_worm_subdir: "DB2WORM".to_string(),
+                source_database: "eazybusiness".to_string(),
+                source_id: None,
+                target_database: "eazybusiness_Recovered".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: true,
+            },
+            None,
+            None,
+        );
+        let sb_id = state.coordinator.spawn_standby_task(
+            Arc::clone(&state),
+            "rt-hotspare".to_string(),
+            false,
+        );
+        let dr_cancel_resp = client
+            .post(format!("{base}/api/jobs/{dr_id}/cancel"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dr_cancel_resp.status(), StatusCode::OK);
+        let dr_cancel_json: serde_json::Value = dr_cancel_resp.json().await.unwrap();
+        assert_eq!(dr_cancel_json["state"], "cancelled");
+
+        let sb_cancel_resp = client
+            .post(format!("{base}/api/jobs/{sb_id}/cancel"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sb_cancel_resp.status(), StatusCode::OK);
+        let sb_cancel_json: serde_json::Value = sb_cancel_resp.json().await.unwrap();
+        assert_eq!(sb_cancel_json["state"], "cancelled");
+
+        // 5c. Once a restore crosses Point of No Return (`RestoreCommitting`), `/api/jobs` hides
+        //     `cancellable` with `protected_reason = "restore_committing"` and `/cancel` returns 409!
+        let ponr_id = state.coordinator.spawn_disaster_restore(
+            Arc::clone(&state),
+            "sql-main".to_string(),
+            crate::DisasterRestoreRequest {
+                source_worm_subdir: "DB2WORM".to_string(),
+                source_database: "eazybusiness".to_string(),
+                source_id: None,
+                target_database: "eazybusiness_PONR".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: true,
+            },
+            None,
+            None,
+        );
+        assert!(
+            state.coordinator.enter_test_protected_phase(
+                ponr_id,
+                crate::ProtectedCancelPhase::RestoreCommitting
+            )
+        );
+        let ponr_status: serde_json::Value = client
+            .get(format!("{base}/jobs/{ponr_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ponr_status["cancellable"], false);
+        assert_eq!(ponr_status["protected_reason"], "restore_committing");
+        let ponr_cancel = client
+            .post(format!("{base}/api/jobs/{ponr_id}/cancel"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ponr_cancel.status(), StatusCode::CONFLICT);
+        let ponr_json: serde_json::Value = ponr_cancel.json().await.unwrap();
+        assert_eq!(ponr_json["code"], "PROTECTED_RESTORE_COMMITTING");
+        assert!(
+            ponr_json["error"]
+                .as_str()
+                .unwrap()
+                .contains("[E_CANCEL_POINT_OF_NO_RETURN]")
+        );
+        assert!(ponr_json["error"].as_str().unwrap().contains("Next step:"));
+        // Clear protected phase & cancel cleanly before releasing execution_lock
+        state.coordinator.clear_test_protected_phase(ponr_id);
+        let _ = client
+            .post(format!("{base}/api/jobs/{ponr_id}/cancel"))
             .header(header::ORIGIN, &base)
             .header("x-db2worm-csrf", &csrf)
             .json(&serde_json::json!({ "csrf_token": csrf }))

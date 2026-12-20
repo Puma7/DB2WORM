@@ -799,14 +799,42 @@ impl SevenZipArchiver {
         destination_dir: &Path,
         password: Option<&SecretString>,
     ) -> Result<Vec<ArchiveMemberInfo>, ArchiverError> {
+        self.extract_archive_with_hooks(
+            archive_path,
+            destination_dir,
+            password,
+            &ArchiveProgressHooks::default(),
+        )
+        .await
+    }
+
+    /// Same as [`Self::extract_archive`], with cooperative cancellation, live child PID, and
+    /// phase callbacks so long-running restore extractions abort immediately with `kill_on_drop`
+    /// and clean up temporary extraction files before any database commit starts.
+    pub async fn extract_archive_with_hooks(
+        &self,
+        archive_path: &Path,
+        destination_dir: &Path,
+        password: Option<&SecretString>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<Vec<ArchiveMemberInfo>, ArchiverError> {
+        if hooks.is_cancelled() {
+            return Err(ArchiverError::Cancelled);
+        }
         let valid_password = validate_optional_password(password)?;
         // Hash-verify the 7-Zip binary once per operation instead of re-hashing on list + extract (#105).
         self.verify_binary_async().await?;
+        if hooks.is_cancelled() {
+            return Err(ArchiverError::Cancelled);
+        }
         let listing = self
-            .list_archive_verified(archive_path, valid_password)
+            .list_archive_verified_with_hooks(archive_path, valid_password, hooks)
             .await?;
         let members = parse_slt_members_strict(&listing)?;
         validate_archive_members(&members, self.config.max_extract_bytes)?;
+        if hooks.is_cancelled() {
+            return Err(ArchiverError::Cancelled);
+        }
 
         tokio::fs::create_dir_all(destination_dir).await?;
         let tmp_stage =
@@ -815,7 +843,15 @@ impl SevenZipArchiver {
         struct TempExtractGuard(PathBuf);
         impl Drop for TempExtractGuard {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+                if std::fs::remove_dir_all(&self.0).is_err() {
+                    #[cfg(windows)]
+                    for _ in 0..4 {
+                        std::thread::sleep(Duration::from_millis(150));
+                        if std::fs::remove_dir_all(&self.0).is_ok() {
+                            break;
+                        }
+                    }
+                }
             }
         }
         let _stage_guard = TempExtractGuard(tmp_stage.clone());
@@ -830,14 +866,18 @@ impl SevenZipArchiver {
         }
         cmd.arg(out_arg).arg("--").arg(archive_path);
 
+        hooks.report_phase("extracting");
         let output = self
-            .run_command_with_stdin(cmd, valid_password, false)
+            .run_command_with_hooks(cmd, valid_password, false, hooks, false)
             .await?;
         if !output.status.success() {
             return Err(ArchiverError::CommandFailed {
                 code: output.status.code(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
+        }
+        if hooks.is_cancelled() {
+            return Err(ArchiverError::Cancelled);
         }
 
         // Enumerate EVERY extracted entry inside tmp_stage to enforce exact 1:1 regular-file correspondence & sizes (#116).
@@ -893,6 +933,9 @@ impl SevenZipArchiver {
                 )));
             }
         }
+        if hooks.is_cancelled() {
+            return Err(ArchiverError::Cancelled);
+        }
 
         // Move verified regular files from private staging subdir into destination_dir atomically (#34).
         for member in &members {
@@ -921,6 +964,20 @@ impl SevenZipArchiver {
         archive_path: &Path,
         valid_password: Option<&SecretString>,
     ) -> Result<String, ArchiverError> {
+        self.list_archive_verified_with_hooks(
+            archive_path,
+            valid_password,
+            &ArchiveProgressHooks::default(),
+        )
+        .await
+    }
+
+    async fn list_archive_verified_with_hooks(
+        &self,
+        archive_path: &Path,
+        valid_password: Option<&SecretString>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<String, ArchiverError> {
         let mut cmd = self.build_base_command();
         cmd.arg("l")
             .arg("-slt")
@@ -931,7 +988,7 @@ impl SevenZipArchiver {
             .arg(archive_path);
 
         let output = self
-            .run_command_with_stdin(cmd, valid_password, false)
+            .run_command_with_hooks(cmd, valid_password, false, hooks, false)
             .await?;
         if !output.status.success() {
             return Err(ArchiverError::CommandFailed {

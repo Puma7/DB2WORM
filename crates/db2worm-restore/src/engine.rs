@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
-use db2worm_archiver::SevenZipArchiver;
+use db2worm_archiver::{ArchiveProgressHooks, ArchiverError, SevenZipArchiver};
 use db2worm_core::{
     BackupId, BackupKind, BackupManifest, DatabaseEngine, MANIFEST_FILE_SUFFIX, MsSqlLogicalFile,
     PgGlobalsStatus, SecretString, check_available_space, is_internal_storage_dir,
-    sanitize_identifier, verify_file_sha256,
+    sanitize_identifier, sha256_file_with_cancel,
 };
 use db2worm_db_mssql::{
     BackupHeaderInfo, BestReachablePlan, RestorePlan, build_relocate_dest_path, quote_ident,
@@ -14,6 +17,7 @@ use db2worm_db_mssql::{
 };
 use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
 use thiserror::Error;
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 /// Maximum allowed `.manifest.json` size (4 MiB) to guard against OOM on corrupt/rogue files (#105).
@@ -54,8 +58,66 @@ pub enum RestoreError {
     #[error("Core error: {0}")]
     Core(#[from] db2worm_core::CoreError),
 
+    #[error("Restore operation cancelled by operator before database commit")]
+    Cancelled,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Callback reporting active child process PID (`Some(pid)` while running, `None` when stopped).
+pub type RestorePidCallback<'a> = &'a (dyn Fn(Option<u32>) + Send + Sync);
+
+/// Callback reporting live restore stage phase (`downloading`, `verifying`, `extracting`) and detail.
+pub type RestorePhaseCallback<'a> = &'a (dyn Fn(&str, Option<String>) + Send + Sync);
+
+/// Optional live observability & pre-commit cancellation hooks for restore download, hashing,
+/// and 7-Zip extraction stages (before any SQL `RESTORE DATABASE` / `pg_restore` begins).
+#[derive(Default)]
+pub struct RestoreStageHooks<'a> {
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub cancel_notify: Option<Arc<Notify>>,
+    pub on_pid: Option<RestorePidCallback<'a>>,
+    pub on_phase: Option<RestorePhaseCallback<'a>>,
+}
+
+impl RestoreStageHooks<'_> {
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    pub async fn wait_cancelled(&self) {
+        if let (Some(flag), Some(notify)) = (&self.cancel_flag, &self.cancel_notify) {
+            loop {
+                let notified = notify.notified();
+                if flag.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+                if flag.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+        } else if let Some(flag) = &self.cancel_flag {
+            loop {
+                if flag.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn report_phase(&self, phase: &str, detail: Option<String>) {
+        if let Some(cb) = self.on_phase {
+            cb(phase, detail);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,6 +565,38 @@ pub async fn stage_and_decrypt_chain_with_options(
     password: Option<&SecretString>,
     extract_dir: &Path,
 ) -> Result<Vec<(BackupKind, String)>, RestoreError> {
+    stage_and_decrypt_chain_with_hooks(
+        backend,
+        base_subdir,
+        manifests,
+        manifest_dirs,
+        plan,
+        archiver,
+        password,
+        extract_dir,
+        &RestoreStageHooks::default(),
+    )
+    .await
+}
+
+/// Same as [`stage_and_decrypt_chain_with_options`], supporting pre-commit cooperative
+/// cancellation, live download/verify/extract phase updates, and child PID tracking with
+/// guaranteed RAII cleanup of partial downloads and extracted files.
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_and_decrypt_chain_with_hooks(
+    backend: &dyn StorageBackend,
+    base_subdir: &str,
+    manifests: &[BackupManifest],
+    manifest_dirs: Option<&HashMap<BackupId, String>>,
+    plan: &RestorePlan,
+    archiver: Option<&SevenZipArchiver>,
+    password: Option<&SecretString>,
+    extract_dir: &Path,
+    hooks: &RestoreStageHooks<'_>,
+) -> Result<Vec<(BackupKind, String)>, RestoreError> {
+    if hooks.is_cancelled() {
+        return Err(RestoreError::Cancelled);
+    }
     if plan.steps.is_empty() {
         return Err(RestoreError::NoManifestsFound(plan.database_name.clone()));
     }
@@ -533,24 +627,64 @@ pub async fn stage_and_decrypt_chain_with_options(
 
     let root = normalize_rel_path(base_subdir)?;
     let db_dir = join_rel(&root, &sanitize_identifier(&plan.database_name));
-    let mut extracted_files = Vec::with_capacity(ordered_manifests.len());
+    let total_steps = ordered_manifests.len();
+    let mut extracted_files = Vec::with_capacity(total_steps);
 
     for (idx, manifest) in ordered_manifests.iter().enumerate() {
+        if hooks.is_cancelled() {
+            return Err(RestoreError::Cancelled);
+        }
         let tier_dir = manifest_dirs
             .and_then(|map| map.get(&manifest.backup_id))
             .cloned()
             .unwrap_or_else(|| join_rel(&db_dir, manifest.backup_kind.as_str()));
         let rel = join_rel(&tier_dir, &manifest.archive_file_name);
         let local_archive = archive_tmp.join(&manifest.archive_file_name);
-        backend.read_file_to_local(&rel, &local_archive).await?;
+        hooks.report_phase(
+            "downloading",
+            Some(format!(
+                "{} ({}/{})",
+                manifest.archive_file_name,
+                idx + 1,
+                total_steps
+            )),
+        );
+        let dl_res = tokio::select! {
+            biased;
+            () = hooks.wait_cancelled() => {
+                let _ = std::fs::remove_file(&local_archive);
+                return Err(RestoreError::Cancelled);
+            }
+            res = backend.read_file_to_local(&rel, &local_archive) => res,
+        };
+        dl_res?;
+        if hooks.is_cancelled() {
+            let _ = std::fs::remove_file(&local_archive);
+            return Err(RestoreError::Cancelled);
+        }
 
+        hooks.report_phase(
+            "verifying",
+            Some(format!(
+                "{} ({}/{})",
+                manifest.archive_file_name,
+                idx + 1,
+                total_steps
+            )),
+        );
         let hash_path = local_archive.clone();
         let expected_sha = manifest.archive_sha256.clone();
-        let hash_ok =
-            tokio::task::spawn_blocking(move || verify_file_sha256(&hash_path, &expected_sha))
-                .await
-                .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
-        if !hash_ok {
+        let cancel_flag = hooks.cancel_flag.clone();
+        let hash_opt = tokio::task::spawn_blocking(move || {
+            sha256_file_with_cancel(&hash_path, cancel_flag.as_deref())
+        })
+        .await
+        .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
+        let Some((actual_sha, _)) = hash_opt else {
+            let _ = std::fs::remove_file(&local_archive);
+            return Err(RestoreError::Cancelled);
+        };
+        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
             let _ = std::fs::remove_file(&local_archive);
             return Err(RestoreError::ChecksumMismatch(
                 manifest.archive_file_name.clone(),
@@ -569,15 +703,38 @@ pub async fn stage_and_decrypt_chain_with_options(
         } else {
             let arch = archiver.ok_or_else(|| {
                 let _ = std::fs::remove_file(&local_archive);
-                RestoreError::Archiver(db2worm_archiver::ArchiverError::BinaryNotFound)
+                RestoreError::Archiver(ArchiverError::BinaryNotFound)
             })?;
             let step_archiver = scoped_archiver_for_manifest(arch, manifest, 0)?;
+            hooks.report_phase(
+                "extracting",
+                Some(format!(
+                    "{} ({}/{})",
+                    manifest.original_file_name,
+                    idx + 1,
+                    total_steps
+                )),
+            );
+            let arch_hooks = ArchiveProgressHooks {
+                cancel_flag: hooks.cancel_flag.clone(),
+                cancel_notify: hooks.cancel_notify.clone(),
+                on_pid: hooks.on_pid,
+                on_phase: None,
+                disk_floor: None,
+            };
             let extract_res = step_archiver
-                .extract_archive(&local_archive, &step_dir, password)
+                .extract_archive_with_hooks(&local_archive, &step_dir, password, &arch_hooks)
                 .await;
             // Always delete temporary downloaded archive immediately to bound disk usage (#54, #65).
             let _ = std::fs::remove_file(&local_archive);
-            extract_res?;
+            match extract_res {
+                Ok(_) => {}
+                Err(ArchiverError::Cancelled) => return Err(RestoreError::Cancelled),
+                Err(err) => return Err(RestoreError::Archiver(err)),
+            }
+        }
+        if hooks.is_cancelled() {
+            return Err(RestoreError::Cancelled);
         }
 
         let actual_size = std::fs::metadata(&native_file)?.len();
@@ -594,6 +751,9 @@ pub async fn stage_and_decrypt_chain_with_options(
         extracted_files.push((manifest.backup_kind, native_path));
     }
 
+    if hooks.is_cancelled() {
+        return Err(RestoreError::Cancelled);
+    }
     cleanup_guard.disarm();
     let _ = std::fs::remove_dir(&archive_tmp);
     Ok(extracted_files)
@@ -633,7 +793,15 @@ impl Drop for RestoreCleanupGuard {
     fn drop(&mut self) {
         if self.armed {
             for p in &self.paths {
-                let _ = std::fs::remove_dir_all(p);
+                if std::fs::remove_dir_all(p).is_err() {
+                    #[cfg(windows)]
+                    for _ in 0..4 {
+                        std::thread::sleep(Duration::from_millis(150));
+                        if std::fs::remove_dir_all(p).is_ok() {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -898,6 +1066,36 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
     password: Option<&SecretString>,
     extract_dir: &Path,
 ) -> Result<(String, Option<String>), RestoreError> {
+    stage_and_decrypt_postgres_dump_with_hooks(
+        backend,
+        base_subdir,
+        manifest,
+        manifest_dirs,
+        archiver,
+        password,
+        extract_dir,
+        &RestoreStageHooks::default(),
+    )
+    .await
+}
+
+/// Same as [`stage_and_decrypt_postgres_dump_with_options`], supporting pre-commit cooperative
+/// cancellation, live download/verify/extract phase updates, and child PID tracking with
+/// guaranteed RAII cleanup of partial downloads and extracted files.
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_and_decrypt_postgres_dump_with_hooks(
+    backend: &dyn StorageBackend,
+    base_subdir: &str,
+    manifest: &BackupManifest,
+    manifest_dirs: Option<&HashMap<BackupId, String>>,
+    archiver: Option<&SevenZipArchiver>,
+    password: Option<&SecretString>,
+    extract_dir: &Path,
+    hooks: &RestoreStageHooks<'_>,
+) -> Result<(String, Option<String>), RestoreError> {
+    if hooks.is_cancelled() {
+        return Err(RestoreError::Cancelled);
+    }
     std::fs::create_dir_all(extract_dir)?;
     restrict_dir_permissions(extract_dir);
     let required_bytes = estimate_required_extract_bytes(&[manifest]);
@@ -917,15 +1115,35 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
     let rel = join_rel(&tier_dir, &manifest.archive_file_name);
 
     let local_archive = archive_tmp.join(&manifest.archive_file_name);
-    backend.read_file_to_local(&rel, &local_archive).await?;
+    hooks.report_phase("downloading", Some(manifest.archive_file_name.clone()));
+    let dl_res = tokio::select! {
+        biased;
+        () = hooks.wait_cancelled() => {
+            let _ = std::fs::remove_file(&local_archive);
+            return Err(RestoreError::Cancelled);
+        }
+        res = backend.read_file_to_local(&rel, &local_archive) => res,
+    };
+    dl_res?;
+    if hooks.is_cancelled() {
+        let _ = std::fs::remove_file(&local_archive);
+        return Err(RestoreError::Cancelled);
+    }
 
+    hooks.report_phase("verifying", Some(manifest.archive_file_name.clone()));
     let hash_path = local_archive.clone();
     let expected_sha = manifest.archive_sha256.clone();
-    let hash_ok =
-        tokio::task::spawn_blocking(move || verify_file_sha256(&hash_path, &expected_sha))
-            .await
-            .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
-    if !hash_ok {
+    let cancel_flag = hooks.cancel_flag.clone();
+    let hash_opt = tokio::task::spawn_blocking(move || {
+        sha256_file_with_cancel(&hash_path, cancel_flag.as_deref())
+    })
+    .await
+    .map_err(|e| RestoreError::Io(std::io::Error::other(e.to_string())))??;
+    let Some((actual_sha, _)) = hash_opt else {
+        let _ = std::fs::remove_file(&local_archive);
+        return Err(RestoreError::Cancelled);
+    };
+    if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
         let _ = std::fs::remove_file(&local_archive);
         return Err(RestoreError::ChecksumMismatch(
             manifest.archive_file_name.clone(),
@@ -944,16 +1162,31 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
     } else {
         let arch = archiver.ok_or_else(|| {
             let _ = std::fs::remove_file(&local_archive);
-            RestoreError::Archiver(db2worm_archiver::ArchiverError::BinaryNotFound)
+            RestoreError::Archiver(ArchiverError::BinaryNotFound)
         })?;
         // Allow up to 64 MiB slack for optional sibling `<db>_globals.sql` inside PG archives.
         let step_archiver = scoped_archiver_for_manifest(arch, manifest, 64 * 1024 * 1024)?;
+        hooks.report_phase("extracting", Some(manifest.original_file_name.clone()));
+        let arch_hooks = ArchiveProgressHooks {
+            cancel_flag: hooks.cancel_flag.clone(),
+            cancel_notify: hooks.cancel_notify.clone(),
+            on_pid: hooks.on_pid,
+            on_phase: None,
+            disk_floor: None,
+        };
         let extract_res = step_archiver
-            .extract_archive(&local_archive, &step_dir, password)
+            .extract_archive_with_hooks(&local_archive, &step_dir, password, &arch_hooks)
             .await;
         let _ = std::fs::remove_file(&local_archive);
         let _ = std::fs::remove_dir(&archive_tmp);
-        extract_res?;
+        match extract_res {
+            Ok(_) => {}
+            Err(ArchiverError::Cancelled) => return Err(RestoreError::Cancelled),
+            Err(err) => return Err(RestoreError::Archiver(err)),
+        }
+    }
+    if hooks.is_cancelled() {
+        return Err(RestoreError::Cancelled);
     }
 
     let actual_size = std::fs::metadata(&dump_file)?.len();
@@ -1162,7 +1395,7 @@ fn restrict_dir_permissions(path: &Path) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1349,5 +1582,598 @@ mod tests {
         .unwrap();
         assert!(script.contains("Legacy manifest lacks RESTORE FILELISTONLY"));
         assert!(!script.contains("MOVE N'PrimaryData'"));
+    }
+
+    #[tokio::test]
+    async fn stage_and_decrypt_precommit_cancel_aborts_and_cleans_all_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        let extract_dir = dir.path().join("extract");
+        std::fs::create_dir_all(&worm_dir).unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm_dir).unwrap();
+
+        let full_payload = b"RAW-MSSQL-FULL-PAYLOAD-FOR-CANCEL-TEST";
+        let log_payload = b"RAW-MSSQL-LOG-PAYLOAD-FOR-CANCEL-TEST";
+        let t0 = Utc::now() - chrono::Duration::minutes(10);
+        let t1 = Utc::now();
+
+        let full_id = BackupId::new();
+        let log_id = BackupId::new();
+        let full_name = format!("CancelDb_FULL_{full_id}.bak");
+        let log_name = format!("CancelDb_LOG_{log_id}.trn");
+
+        backend.ensure_dir("DB2WORM/CancelDb/FULL").await.unwrap();
+        backend.ensure_dir("DB2WORM/CancelDb/LOG").await.unwrap();
+        backend
+            .write_bytes(&format!("DB2WORM/CancelDb/FULL/{full_name}"), full_payload)
+            .await
+            .unwrap();
+        backend
+            .write_bytes(&format!("DB2WORM/CancelDb/LOG/{log_name}"), log_payload)
+            .await
+            .unwrap();
+        let (full_sha, _) =
+            db2worm_core::sha256_file(&worm_dir.join("DB2WORM/CancelDb/FULL").join(&full_name))
+                .unwrap();
+        let (log_sha, _) =
+            db2worm_core::sha256_file(&worm_dir.join("DB2WORM/CancelDb/LOG").join(&log_name))
+                .unwrap();
+
+        let m_full = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: full_id,
+            engine: DatabaseEngine::MsSql,
+            database_name: "CancelDb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: t0,
+            created_at_epoch: t0.timestamp(),
+            archive_file_name: full_name.clone(),
+            archive_size_bytes: full_payload.len() as u64,
+            archive_sha256: full_sha,
+            original_file_name: "CancelDb_FULL.bak".to_string(),
+            original_size_bytes: full_payload.len() as u64,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 0,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: Some(db2worm_core::MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "150".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-cancel-full".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-cancel".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+            tool_version: "1.0.0".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+        let m_log = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: log_id,
+            engine: DatabaseEngine::MsSql,
+            database_name: "CancelDb".to_string(),
+            backup_kind: BackupKind::Log,
+            is_copy_only: false,
+            created_at_utc: t1,
+            created_at_epoch: t1.timestamp(),
+            archive_file_name: log_name.clone(),
+            archive_size_bytes: log_payload.len() as u64,
+            archive_sha256: log_sha,
+            original_file_name: "CancelDb_LOG.trn".to_string(),
+            original_size_bytes: log_payload.len() as u64,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 0,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: Some(db2worm_core::MsSqlLsnMetadata {
+                first_lsn: "200".to_string(),
+                last_lsn: "300".to_string(),
+                checkpoint_lsn: "250".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-cancel-log".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-cancel".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+            tool_version: "1.0.0".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+        let manifests = vec![m_full.clone(), m_log.clone()];
+        let plan = build_mssql_plan_from_manifests(&manifests, None).unwrap();
+
+        // Trigger cancel via on_phase as soon as step 2/2 starts downloading: step 1/2 was already
+        // staged to disk, so RestoreCleanupGuard MUST delete both `_archives` AND `step_000_*`!
+        let flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let flag_cb = Arc::clone(&flag);
+        let notify_cb = Arc::clone(&notify);
+        let on_phase = move |phase: &str, detail: Option<String>| {
+            if phase == "downloading" && detail.as_deref().is_some_and(|d| d.contains("(2/2)")) {
+                flag_cb.store(true, Ordering::Release);
+                notify_cb.notify_waiters();
+            }
+        };
+        let hooks = RestoreStageHooks {
+            cancel_flag: Some(Arc::clone(&flag)),
+            cancel_notify: Some(Arc::clone(&notify)),
+            on_pid: None,
+            on_phase: Some(&on_phase),
+        };
+        let err = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            &manifests,
+            None,
+            &plan,
+            None,
+            None,
+            &extract_dir,
+            &hooks,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RestoreError::Cancelled));
+        let leftover_entries: usize = std::fs::read_dir(&extract_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(
+            leftover_entries, 0,
+            "all temporary download & extracted step directories must be cleaned on cancel"
+        );
+
+        // PostgreSQL dump staging also aborts cleanly when cancelled before start
+        let pg_extract = dir.path().join("pg_extract");
+        let pg_err = stage_and_decrypt_postgres_dump_with_hooks(
+            &backend,
+            "DB2WORM",
+            &m_full,
+            None,
+            None,
+            None,
+            &pg_extract,
+            &hooks,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(pg_err, RestoreError::Cancelled));
+        assert!(!pg_extract.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_stage_hooks_wait_pg_mid_cancel_and_7z_extract_hooks() {
+        use std::sync::Mutex;
+
+        // 1) wait_cancelled wakes via flag + Notify
+        let f1 = Arc::new(AtomicBool::new(false));
+        let n1 = Arc::new(Notify::new());
+        let h1 = RestoreStageHooks {
+            cancel_flag: Some(Arc::clone(&f1)),
+            cancel_notify: Some(Arc::clone(&n1)),
+            on_pid: None,
+            on_phase: None,
+        };
+        let f1_bg = Arc::clone(&f1);
+        let n1_bg = Arc::clone(&n1);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            f1_bg.store(true, Ordering::Release);
+            n1_bg.notify_waiters();
+        });
+        tokio::time::timeout(Duration::from_secs(2), h1.wait_cancelled())
+            .await
+            .expect("wait_cancelled (flag+notify) should wake promptly");
+
+        // 2) wait_cancelled wakes via flag-only polling fallback
+        let f2 = Arc::new(AtomicBool::new(false));
+        let h2 = RestoreStageHooks {
+            cancel_flag: Some(Arc::clone(&f2)),
+            cancel_notify: None,
+            on_pid: None,
+            on_phase: None,
+        };
+        let f2_bg = Arc::clone(&f2);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            f2_bg.store(true, Ordering::Release);
+        });
+        tokio::time::timeout(Duration::from_secs(2), h2.wait_cancelled())
+            .await
+            .expect("wait_cancelled (flag-only) should wake on poll tick");
+
+        // 3) PostgreSQL raw dump staging: mid-download cancel, mid-verify cancel, and happy path
+        let dir = tempfile::tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&worm_dir).unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm_dir).unwrap();
+        let pg_payload = b"PGDMP-RAW-HOOK-TEST-PAYLOAD-0123456789";
+        let pg_id = BackupId::new();
+        let pg_name = format!("HookPg_FULL_{pg_id}.dump");
+        backend.ensure_dir("DB2WORM/HookPg/FULL").await.unwrap();
+        backend
+            .write_bytes(&format!("DB2WORM/HookPg/FULL/{pg_name}"), pg_payload)
+            .await
+            .unwrap();
+        let (pg_sha, _) =
+            db2worm_core::sha256_file(&worm_dir.join("DB2WORM/HookPg/FULL").join(&pg_name))
+                .unwrap();
+        let now = Utc::now();
+        let pg_manifest = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: pg_id,
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "HookPg".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: pg_name,
+            archive_size_bytes: pg_payload.len() as u64,
+            archive_sha256: pg_sha,
+            original_file_name: "HookPg_FULL.dump".to_string(),
+            original_size_bytes: pg_payload.len() as u64,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 0,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+
+        // 3a) Cancel during PG downloading
+        let dl_flag = Arc::new(AtomicBool::new(false));
+        let dl_notify = Arc::new(Notify::new());
+        let dl_flag_cb = Arc::clone(&dl_flag);
+        let dl_notify_cb = Arc::clone(&dl_notify);
+        let on_dl = move |phase: &str, _detail: Option<String>| {
+            if phase == "downloading" {
+                dl_flag_cb.store(true, Ordering::Release);
+                dl_notify_cb.notify_waiters();
+            }
+        };
+        let pg_cancel_dl_dir = dir.path().join("pg_cancel_dl");
+        let err = stage_and_decrypt_postgres_dump_with_hooks(
+            &backend,
+            "DB2WORM",
+            &pg_manifest,
+            None,
+            None,
+            None,
+            &pg_cancel_dl_dir,
+            &RestoreStageHooks {
+                cancel_flag: Some(Arc::clone(&dl_flag)),
+                cancel_notify: Some(Arc::clone(&dl_notify)),
+                on_pid: None,
+                on_phase: Some(&on_dl),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RestoreError::Cancelled));
+        assert_eq!(
+            std::fs::read_dir(&pg_cancel_dl_dir)
+                .map(|rd| rd.count())
+                .unwrap_or(0),
+            0
+        );
+
+        // 3b) Cancel during PG verifying (before sha256 finishes)
+        let ver_flag = Arc::new(AtomicBool::new(false));
+        let ver_flag_cb = Arc::clone(&ver_flag);
+        let on_ver = move |phase: &str, _detail: Option<String>| {
+            if phase == "verifying" {
+                ver_flag_cb.store(true, Ordering::Release);
+            }
+        };
+        let pg_cancel_ver_dir = dir.path().join("pg_cancel_ver");
+        let err = stage_and_decrypt_postgres_dump_with_hooks(
+            &backend,
+            "DB2WORM",
+            &pg_manifest,
+            None,
+            None,
+            None,
+            &pg_cancel_ver_dir,
+            &RestoreStageHooks {
+                cancel_flag: Some(Arc::clone(&ver_flag)),
+                cancel_notify: None,
+                on_pid: None,
+                on_phase: Some(&on_ver),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RestoreError::Cancelled));
+        assert_eq!(
+            std::fs::read_dir(&pg_cancel_ver_dir)
+                .map(|rd| rd.count())
+                .unwrap_or(0),
+            0
+        );
+
+        // 3c) PG raw happy path with live phase tracking
+        let seen_phases: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen_phases);
+        let on_ok = move |phase: &str, _detail: Option<String>| {
+            seen_cb.lock().unwrap().push(phase.to_string());
+        };
+        let pg_ok_dir = dir.path().join("pg_ok");
+        let (dump_path, globals) = stage_and_decrypt_postgres_dump_with_hooks(
+            &backend,
+            "DB2WORM",
+            &pg_manifest,
+            None,
+            None,
+            None,
+            &pg_ok_dir,
+            &RestoreStageHooks {
+                cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+                cancel_notify: Some(Arc::new(Notify::new())),
+                on_pid: None,
+                on_phase: Some(&on_ok),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(Path::new(&dump_path).is_file());
+        assert!(globals.is_none());
+        assert_eq!(
+            *seen_phases.lock().unwrap(),
+            vec!["downloading".to_string(), "verifying".to_string()]
+        );
+
+        // 4) Real 7-Zip archive extraction & pre-extract cancellation (both MS SQL & PostgreSQL)
+        if let Ok(cfg) = db2worm_archiver::SevenZipConfig::discover() {
+            let archiver = SevenZipArchiver::new(cfg).unwrap();
+            let pw = SecretString::new("HookTestPassword!2026");
+
+            // 4a) PostgreSQL encrypted .7z happy path + cancel on "extracting"
+            let pg_src = dir.path().join("HookPg7z.dump");
+            std::fs::write(&pg_src, pg_payload).unwrap();
+            let pg_7z_id = BackupId::new();
+            let pg_7z_name = format!("HookPg7z_FULL_{pg_7z_id}.7z");
+            let pg_7z_local = dir.path().join(&pg_7z_name);
+            let pg_packed = archiver
+                .compress_file(&pg_src, &pg_7z_local, Some(&pw))
+                .await
+                .unwrap();
+            backend.ensure_dir("DB2WORM/HookPg7z/FULL").await.unwrap();
+            backend
+                .write_bytes(
+                    &format!("DB2WORM/HookPg7z/FULL/{pg_7z_name}"),
+                    &std::fs::read(&pg_7z_local).unwrap(),
+                )
+                .await
+                .unwrap();
+            let pg_7z_manifest = BackupManifest {
+                schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+                backup_id: pg_7z_id,
+                engine: DatabaseEngine::PostgreSql,
+                database_name: "HookPg7z".to_string(),
+                backup_kind: BackupKind::Full,
+                is_copy_only: false,
+                created_at_utc: now,
+                created_at_epoch: now.timestamp(),
+                archive_file_name: pg_7z_name,
+                archive_size_bytes: pg_packed.archive_size_bytes,
+                archive_sha256: pg_packed.archive_sha256,
+                original_file_name: "HookPg7z.dump".to_string(),
+                original_size_bytes: pg_payload.len() as u64,
+                encrypted: true,
+                header_encrypted: true,
+                compression_level: pg_packed.compression_level,
+                server_free_bytes: 0,
+                worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+                mssql_lsn: None,
+                tool_version: "1.0.0".to_string(),
+                source_id: None,
+                pg_globals_status: None,
+            };
+
+            let pids: Arc<Mutex<Vec<Option<u32>>>> = Arc::new(Mutex::new(Vec::new()));
+            let pids_cb = Arc::clone(&pids);
+            let on_pid = move |pid: Option<u32>| {
+                pids_cb.lock().unwrap().push(pid);
+            };
+            let phases_7z: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let phases_7z_cb = Arc::clone(&phases_7z);
+            let on_phase_7z = move |phase: &str, _detail: Option<String>| {
+                phases_7z_cb.lock().unwrap().push(phase.to_string());
+            };
+            let pg_7z_ok_dir = dir.path().join("pg_7z_ok");
+            let (staged_dump, _) = stage_and_decrypt_postgres_dump_with_hooks(
+                &backend,
+                "DB2WORM",
+                &pg_7z_manifest,
+                None,
+                Some(&archiver),
+                Some(&pw),
+                &pg_7z_ok_dir,
+                &RestoreStageHooks {
+                    cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+                    cancel_notify: Some(Arc::new(Notify::new())),
+                    on_pid: Some(&on_pid),
+                    on_phase: Some(&on_phase_7z),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(Path::new(&staged_dump).is_file());
+            assert_eq!(
+                *phases_7z.lock().unwrap(),
+                vec![
+                    "downloading".to_string(),
+                    "verifying".to_string(),
+                    "extracting".to_string()
+                ]
+            );
+            assert!(
+                pids.lock().unwrap().iter().any(Option::is_some),
+                "7-Zip extraction should report child PID"
+            );
+            assert_eq!(pids.lock().unwrap().last().copied(), Some(None));
+
+            // Cancel right as PG 7-Zip extraction begins -> ArchiverError::Cancelled -> RestoreError::Cancelled
+            let ext_flag = Arc::new(AtomicBool::new(false));
+            let ext_notify = Arc::new(Notify::new());
+            let ext_flag_cb = Arc::clone(&ext_flag);
+            let ext_notify_cb = Arc::clone(&ext_notify);
+            let on_ext_cancel = move |phase: &str, _detail: Option<String>| {
+                if phase == "extracting" {
+                    ext_flag_cb.store(true, Ordering::Release);
+                    ext_notify_cb.notify_waiters();
+                }
+            };
+            let pg_7z_cancel_dir = dir.path().join("pg_7z_cancel");
+            let pg_cancel_err = stage_and_decrypt_postgres_dump_with_hooks(
+                &backend,
+                "DB2WORM",
+                &pg_7z_manifest,
+                None,
+                Some(&archiver),
+                Some(&pw),
+                &pg_7z_cancel_dir,
+                &RestoreStageHooks {
+                    cancel_flag: Some(Arc::clone(&ext_flag)),
+                    cancel_notify: Some(Arc::clone(&ext_notify)),
+                    on_pid: Some(&on_pid),
+                    on_phase: Some(&on_ext_cancel),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(pg_cancel_err, RestoreError::Cancelled));
+            assert_eq!(
+                std::fs::read_dir(&pg_7z_cancel_dir)
+                    .map(|rd| rd.count())
+                    .unwrap_or(0),
+                0
+            );
+
+            // 4b) MS SQL encrypted .7z happy path + cancel on "extracting"
+            let ms_src = dir.path().join("HookMs7z.bak");
+            std::fs::write(&ms_src, b"MSSQL-7Z-HOOK-PAYLOAD").unwrap();
+            let ms_id = BackupId::new();
+            let ms_name = format!("HookMs7z_FULL_{ms_id}.7z");
+            let ms_local = dir.path().join(&ms_name);
+            let ms_packed = archiver
+                .compress_file(&ms_src, &ms_local, Some(&pw))
+                .await
+                .unwrap();
+            backend.ensure_dir("DB2WORM/HookMs7z/FULL").await.unwrap();
+            backend
+                .write_bytes(
+                    &format!("DB2WORM/HookMs7z/FULL/{ms_name}"),
+                    &std::fs::read(&ms_local).unwrap(),
+                )
+                .await
+                .unwrap();
+            let ms_manifest = BackupManifest {
+                schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+                backup_id: ms_id,
+                engine: DatabaseEngine::MsSql,
+                database_name: "HookMs7z".to_string(),
+                backup_kind: BackupKind::Full,
+                is_copy_only: false,
+                created_at_utc: now,
+                created_at_epoch: now.timestamp(),
+                archive_file_name: ms_name,
+                archive_size_bytes: ms_packed.archive_size_bytes,
+                archive_sha256: ms_packed.archive_sha256,
+                original_file_name: "HookMs7z.bak".to_string(),
+                original_size_bytes: b"MSSQL-7Z-HOOK-PAYLOAD".len() as u64,
+                encrypted: true,
+                header_encrypted: true,
+                compression_level: ms_packed.compression_level,
+                server_free_bytes: 0,
+                worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+                mssql_lsn: Some(db2worm_core::MsSqlLsnMetadata {
+                    first_lsn: "100".to_string(),
+                    last_lsn: "200".to_string(),
+                    checkpoint_lsn: "150".to_string(),
+                    database_backup_lsn: "100".to_string(),
+                    backup_set_guid: "guid-ms-7z-hook".to_string(),
+                    differential_base_guid: None,
+                    recovery_fork_id: "fork-ms-7z".to_string(),
+                    is_damaged: false,
+                    ..Default::default()
+                }),
+                tool_version: "1.0.0".to_string(),
+                source_id: None,
+                pg_globals_status: None,
+            };
+            let ms_manifests = vec![ms_manifest];
+            let ms_plan = build_mssql_plan_from_manifests(&ms_manifests, None).unwrap();
+            let ms_ok_dir = dir.path().join("ms_7z_ok");
+            let staged_ms = stage_and_decrypt_chain_with_hooks(
+                &backend,
+                "DB2WORM",
+                &ms_manifests,
+                None,
+                &ms_plan,
+                Some(&archiver),
+                Some(&pw),
+                &ms_ok_dir,
+                &RestoreStageHooks {
+                    cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+                    cancel_notify: Some(Arc::new(Notify::new())),
+                    on_pid: Some(&on_pid),
+                    on_phase: Some(&on_phase_7z),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(staged_ms.len(), 1);
+            assert!(Path::new(&staged_ms[0].1).is_file());
+
+            // Cancel on extracting for MS SQL chain too
+            let ms_flag = Arc::new(AtomicBool::new(false));
+            let ms_notify = Arc::new(Notify::new());
+            let ms_flag_cb = Arc::clone(&ms_flag);
+            let ms_notify_cb = Arc::clone(&ms_notify);
+            let on_ms_cancel = move |phase: &str, _detail: Option<String>| {
+                if phase == "extracting" {
+                    ms_flag_cb.store(true, Ordering::Release);
+                    ms_notify_cb.notify_waiters();
+                }
+            };
+            let ms_cancel_dir = dir.path().join("ms_7z_cancel");
+            let ms_err = stage_and_decrypt_chain_with_hooks(
+                &backend,
+                "DB2WORM",
+                &ms_manifests,
+                None,
+                &ms_plan,
+                Some(&archiver),
+                Some(&pw),
+                &ms_cancel_dir,
+                &RestoreStageHooks {
+                    cancel_flag: Some(Arc::clone(&ms_flag)),
+                    cancel_notify: Some(Arc::clone(&ms_notify)),
+                    on_pid: Some(&on_pid),
+                    on_phase: Some(&on_ms_cancel),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(ms_err, RestoreError::Cancelled));
+            assert_eq!(
+                std::fs::read_dir(&ms_cancel_dir)
+                    .map(|rd| rd.count())
+                    .unwrap_or(0),
+                0
+            );
+        }
     }
 }
