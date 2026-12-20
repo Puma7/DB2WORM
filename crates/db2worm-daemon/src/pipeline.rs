@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use db2worm_archiver::{ArchiveFormatKind, SevenZipArchiver};
+use db2worm_archiver::{ArchiveFormatKind, ArchiveProgressHooks, ArchiverError, SevenZipArchiver};
 use db2worm_catalog::{
     CatalogStore, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, RestoreTestRecord,
     RetentionPolicy, plan_retention,
@@ -14,8 +14,8 @@ use db2worm_catalog::{
 use db2worm_core::{
     AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, DiskGuardConfig,
     MANIFEST_SCHEMA_VERSION, MsSqlLsnMetadata, NetworkProfile, OperationId, PgGlobalsStatus,
-    SecretString, WormProtectionLevel, check_available_space, required_staging_bytes,
-    sanitize_identifier, sha256_file,
+    SecretString, WormProtectionLevel, check_available_space, required_compression_staging_bytes,
+    required_staging_bytes, sanitize_identifier, sha256_file, sha256_file_with_cancel,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, ReconstructedDbTimeline, build_mssql_plan_from_manifests,
@@ -88,8 +88,45 @@ pub enum PipelineError {
     #[error("Core error: {0}")]
     Core(#[from] db2worm_core::CoreError),
 
+    #[error("Backup operation cancelled by operator")]
+    Cancelled,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Marker filename written inside each per-operation staging directory so startup orphan cleanup
+/// can deterministically distinguish disposable FULL/DIFF/COPY_ONLY directories from irreplaceable
+/// non-copy-only `BACKUP LOG` directories.
+pub const STAGING_MARKER_FILE: &str = ".db2worm_staging.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagingMarker {
+    backup_kind: BackupKind,
+    copy_only: bool,
+    operation_id: OperationId,
+    created_at_utc: chrono::DateTime<Utc>,
+}
+
+/// Updates (or writes) `.db2worm_staging.json` inside `dir` when a producer dynamically upgrades
+/// the effective backup tier (for example `broken_chain_behavior = make_full_backup` upgrading a
+/// DIFF/LOG into a regular MS SQL FULL before dispatching `BACKUP DATABASE`).
+pub(crate) fn update_staging_marker(dir: &Path, backup_kind: BackupKind, copy_only: bool) {
+    let path = dir.join(STAGING_MARKER_FILE);
+    let mut marker = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StagingMarker>(&raw).ok())
+        .unwrap_or_else(|| StagingMarker {
+            backup_kind,
+            copy_only,
+            operation_id: OperationId::new(),
+            created_at_utc: Utc::now(),
+        });
+    marker.backup_kind = backup_kind;
+    marker.copy_only = copy_only;
+    if let Ok(json) = serde_json::to_string(&marker) {
+        let _ = std::fs::write(&path, json);
+    }
 }
 
 /// Output produced by a database engine adapter (MS SQL or PostgreSQL) into local staging.
@@ -136,13 +173,20 @@ pub trait LiveRestoreVerifier: Send + Sync {
 }
 
 /// Cleans up leftover transient restore-test, standby, and disaster-recovery directories under
-/// `<data_dir>/restore_tests` and `<data_dir>/staging/_{restore_test,standby,disaster}_*`, plus
-/// stale downloaded update artifacts under `<data_dir>/updates`, on daemon startup (#65, #114).
+/// `<data_dir>/restore_tests` and `<data_dir>/staging/_{restore_test,standby,disaster}_*`,
+/// orphaned non-LOG FULL/DIFF/COPY_ONLY staging directories, and stale downloaded update artifacts
+/// under `<data_dir>/updates` on daemon startup (#65, #114).
 ///
-/// Regular backup staging directories (`staging/<op>_<db>_<id>`) are intentionally NEVER deleted
-/// here: if the daemon crashed after a native `BACKUP LOG` succeeded but before `pending_uploads`
-/// was written, that directory may hold the only remaining `.trn` segment.
+/// Fail-safe LOG protection: any staging directory referenced by `<data_dir>/pending_uploads`,
+/// containing `ATTENTION_REQUIRED_LOG_COMMITTED.txt`, containing any `.trn` file, or marked as a
+/// non-copy-only `LOG` backup (or when `pending_uploads` cannot be parsed cleanly) is NEVER deleted.
 pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
+    cleanup_stale_staging_dirs(data_dir, &[])
+}
+
+/// Same as [`cleanup_stale_restore_test_dirs`], also inspecting optional custom per-job
+/// `temp_staging_dir` roots for orphaned DB2WORM-created FULL/DIFF/COPY_ONLY directories.
+pub fn cleanup_stale_staging_dirs(data_dir: &Path, extra_staging_roots: &[PathBuf]) -> usize {
     let mut removed = 0;
     let root = data_dir.join("restore_tests");
     if let Ok(rd) = std::fs::read_dir(&root) {
@@ -153,22 +197,191 @@ pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
             }
         }
     }
-    let staging = data_dir.join("staging");
-    if let Ok(rd) = std::fs::read_dir(&staging) {
+
+    // Fail-closed: only inspect regular per-operation backup staging dirs if `pending_uploads`
+    // parses cleanly without corrupt/unreadable journals.
+    let pending_protected: Option<std::collections::HashSet<PathBuf>> =
+        match list_pending_uploads_checked(data_dir, None, None) {
+            Ok(records) => {
+                let mut set = std::collections::HashSet::new();
+                for rec in records {
+                    set.insert(rec.staging_dir.clone());
+                    if let Ok(canon) = std::fs::canonicalize(&rec.staging_dir) {
+                        set.insert(canon);
+                    }
+                }
+                Some(set)
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Skipping orphaned backup staging cleanup because pending_uploads could not be parsed cleanly"
+                );
+                None
+            }
+        };
+
+    let mut staging_roots: Vec<PathBuf> = vec![data_dir.join("staging")];
+    for extra in extra_staging_roots {
+        if !extra.as_os_str().is_empty() && !staging_roots.iter().any(|existing| existing == extra)
+        {
+            staging_roots.push(extra.clone());
+        }
+    }
+
+    for (root_idx, staging) in staging_roots.iter().enumerate() {
+        let is_default_staging = root_idx == 0;
+        let Ok(rd) = std::fs::read_dir(staging) else {
+            continue;
+        };
         for entry in rd.flatten() {
             let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            let is_transient_dir = name_str.starts_with("_restore_test_")
-                || name_str.starts_with("_standby_")
-                || name_str.starts_with("_disaster_");
-            if p.is_dir() && is_transient_dir && std::fs::remove_dir_all(&p).is_ok() {
+            let is_transient_dir = is_default_staging
+                && (name_str.starts_with("_restore_test_")
+                    || name_str.starts_with("_standby_")
+                    || name_str.starts_with("_disaster_"));
+            if is_transient_dir {
+                if std::fs::remove_dir_all(&p).is_ok() {
+                    removed += 1;
+                }
+                continue;
+            }
+            let Some(ref protected) = pending_protected else {
+                continue;
+            };
+            if !is_db2worm_op_staging_dir_name(&name_str) {
+                continue;
+            }
+            if protected.contains(&p)
+                || std::fs::canonicalize(&p)
+                    .ok()
+                    .is_some_and(|canon| protected.contains(&canon))
+            {
+                continue;
+            }
+            if is_safe_orphaned_non_log_staging_dir(&p) && std::fs::remove_dir_all(&p).is_ok() {
+                warn!(
+                    staging_dir = %p.display(),
+                    "Removed orphaned non-LOG backup staging directory left by a prior crash/restart"
+                );
                 removed += 1;
             }
         }
     }
     crate::updater::cleanup_stale_update_downloads(data_dir);
     removed
+}
+
+fn is_ulid_token(raw: &str) -> bool {
+    raw.len() == 26 && raw.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Matches DB2WORM's per-operation staging directory pattern `<op_ulid>_<db>_<backup_ulid>` so
+/// user directories inside custom `temp_staging_dir` folders are never touched.
+fn is_db2worm_op_staging_dir_name(name: &str) -> bool {
+    let Some((first, rest)) = name.split_once('_') else {
+        return false;
+    };
+    let Some((middle, last)) = rest.rsplit_once('_') else {
+        return false;
+    };
+    !middle.is_empty() && is_ulid_token(first) && is_ulid_token(last)
+}
+
+fn is_recognized_legacy_non_anchor_artifact(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with("_diff.bak")
+        || lower.ends_with("_full.dump")
+        || lower.ends_with("_globals.sql")
+        || (lower.contains("_diff_") && (lower.ends_with(".7z") || lower.ends_with(".zip")))
+}
+
+/// Fail-safe predicate: returns `true` ONLY when `dir` is definitely an orphaned disposable
+/// staging directory (`COPY_ONLY`, `DIFF`, PostgreSQL `pg_dump`, or empty pre-backup dir) with
+/// zero `.trn` files, zero log-committed markers, zero symlinks, and zero potentially-committed
+/// regular MS SQL `FULL` base backups (whose deletion would orphan subsequent `DIFF` backups).
+fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut marker: Option<StagingMarker> = None;
+    let mut saw_marker_file = false;
+    let mut other_files: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return false;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case("ATTENTION_REQUIRED_LOG_COMMITTED.txt")
+            || name.eq_ignore_ascii_case("ATTENTION_REQUIRED_FULL_BASE_COMMITTED.txt")
+        {
+            return false;
+        }
+        if name.to_ascii_lowercase().ends_with(".trn") {
+            return false;
+        }
+        if name == STAGING_MARKER_FILE {
+            saw_marker_file = true;
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                return false;
+            };
+            let Ok(parsed) = serde_json::from_str::<StagingMarker>(&raw) else {
+                return false;
+            };
+            marker = Some(parsed);
+        } else {
+            other_files.push(name);
+        }
+    }
+    if saw_marker_file {
+        let Some(m) = marker else {
+            return false;
+        };
+        if m.copy_only {
+            return true;
+        }
+        let has_full_bak = other_files
+            .iter()
+            .any(|n| n.to_ascii_lowercase().ends_with("_full.bak"));
+        let has_full_archive = other_files.iter().any(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("_full_") && (lower.ends_with(".7z") || lower.ends_with(".zip"))
+        });
+        if m.backup_kind == BackupKind::Diff {
+            // Defense-in-depth: even if `broken_chain_behavior = make_full_backup` upgraded a
+            // DIFF into a regular MS SQL FULL before crashing, never delete a `*_FULL.bak` or
+            // FULL archive whose differential base may already be committed in SQL Server.
+            return !has_full_bak && !has_full_archive;
+        }
+        if m.backup_kind == BackupKind::Full {
+            // Regular (non-copy-only) MS SQL FULL may have already changed the differential base.
+            // Only remove when empty (crashed before any file was created) or strictly PostgreSQL
+            // (`.dump` present and no `.bak`), preserving any potentially-committed MS SQL FULL.
+            let has_bak = other_files
+                .iter()
+                .any(|n| n.to_ascii_lowercase().ends_with(".bak"));
+            let has_pg_dump = other_files
+                .iter()
+                .any(|n| n.to_ascii_lowercase().ends_with(".dump"));
+            return !has_bak && (other_files.is_empty() || has_pg_dump);
+        }
+        return false;
+    }
+    other_files
+        .iter()
+        .all(|name| is_recognized_legacy_non_anchor_artifact(name))
 }
 
 /// Pluggable backup producer (MS SQL, PostgreSQL, or deterministic test double).
@@ -624,6 +837,35 @@ pub async fn replay_pending_uploads_for_source(
     archive_password: Option<&SecretString>,
     observed_worm_level: WormProtectionLevel,
 ) -> Result<usize, PipelineError> {
+    replay_pending_uploads_with_disk_guard(
+        cfg,
+        archiver,
+        backend,
+        catalog,
+        database_name,
+        source_id,
+        archive_password,
+        observed_worm_level,
+        None,
+    )
+    .await
+}
+
+/// Same as [`replay_pending_uploads_for_source`], optionally enforcing Layer 2 pre-compression
+/// DiskGuard and the 5-second emergency disk-floor watchdog when compressing pending `.trn`/`.bak`
+/// segments (such as a committed regular MS SQL `FULL` whose initial compression aborted on low disk).
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_pending_uploads_with_disk_guard(
+    cfg: &DaemonConfig,
+    archiver: Option<&SevenZipArchiver>,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: Option<&str>,
+    source_id: Option<&str>,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: Option<&DiskGuardConfig>,
+) -> Result<usize, PipelineError> {
     let pending = list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?;
     if pending.is_empty() {
         return Ok(0);
@@ -743,10 +985,14 @@ pub async fn replay_pending_uploads_for_source(
                         if cfg.encrypt_archives {
                             return Err(PipelineError::UnencryptedArchiveRejected);
                         }
+                        let default_ext = match rec.backup_kind {
+                            BackupKind::Log => "trn",
+                            BackupKind::Full | BackupKind::Diff => "bak",
+                        };
                         let native_ext = Path::new(&rec.original_file_name)
                             .extension()
                             .and_then(|e| e.to_str())
-                            .unwrap_or("trn");
+                            .unwrap_or(default_ext);
                         let fname = format!("{base_stem}.{native_ext}");
                         let hash_path = rec.local_native_path.clone();
                         let (sha, size) =
@@ -802,17 +1048,72 @@ pub async fn replay_pending_uploads_for_source(
                             owned_replay_archiver = SevenZipArchiver::new(replay_cfg)?;
                             &owned_replay_archiver
                         };
+                        if let Some(dg) = disk_guard {
+                            let mut native_total_bytes = std::fs::metadata(&rec.local_native_path)
+                                .map(|m| m.len())
+                                .unwrap_or(rec.original_size_bytes);
+                            for sc in &rec.sidecar_files {
+                                if let Ok(m) = std::fs::metadata(sc) {
+                                    native_total_bytes = native_total_bytes.saturating_add(m.len());
+                                }
+                            }
+                            let comp_required = required_compression_staging_bytes(
+                                native_total_bytes,
+                                rec.backup_kind,
+                                replay_arch.config().compression_level,
+                                dg,
+                            );
+                            if let Err(err) = check_available_space(&rec.staging_dir, comp_required)
+                            {
+                                return match err {
+                                    db2worm_core::CoreError::InsufficientDiskSpace {
+                                        mount,
+                                        available_bytes,
+                                        required_bytes,
+                                    } => Err(PipelineError::InsufficientStagingDisk {
+                                        mount,
+                                        available: available_bytes,
+                                        required: required_bytes,
+                                    }),
+                                    other => Err(PipelineError::Core(other)),
+                                };
+                            }
+                        }
                         let fname = format!("{base_stem}.{ext}");
                         let out_path = rec.staging_dir.join(&fname);
                         let _ = std::fs::remove_file(&out_path);
-                        let packed = replay_arch
-                            .compress_files(
+                        let emergency_floor = disk_guard
+                            .map(DiskGuardConfig::emergency_floor_bytes)
+                            .unwrap_or(0);
+                        let replay_hooks = ArchiveProgressHooks {
+                            disk_floor: (emergency_floor > 0)
+                                .then_some((rec.staging_dir.as_path(), emergency_floor)),
+                            ..Default::default()
+                        };
+                        let packed = match replay_arch
+                            .compress_files_with_hooks(
                                 &rec.local_native_path,
                                 &rec.sidecar_files,
                                 &out_path,
                                 archive_password,
+                                &replay_hooks,
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(p) => p,
+                            Err(ArchiverError::DiskFloorBreached {
+                                mount,
+                                available_bytes,
+                                floor_bytes,
+                            }) => {
+                                return Err(PipelineError::InsufficientStagingDisk {
+                                    mount,
+                                    available: available_bytes,
+                                    required: floor_bytes,
+                                });
+                            }
+                            Err(err) => return Err(PipelineError::Archiver(err)),
+                        };
                         if cfg.encrypt_archives && !packed.encrypted {
                             return Err(PipelineError::UnencryptedArchiveRejected);
                         }
@@ -1015,8 +1316,19 @@ impl ConditionalStagingGuard {
 
 impl Drop for ConditionalStagingGuard {
     fn drop(&mut self) {
-        if self.armed && !self.committed.load(Ordering::Acquire) {
-            let _ = std::fs::remove_dir_all(&self.dir);
+        if self.armed
+            && !self.committed.load(Ordering::Acquire)
+            && std::fs::remove_dir_all(&self.dir).is_err()
+        {
+            // On Windows, a freshly-killed 7-Zip or aborted SQL Server session may hold a
+            // brief file handle for a few hundred ms; retry briefly so FULL staging cleans up.
+            #[cfg(windows)]
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if std::fs::remove_dir_all(&self.dir).is_ok() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1034,6 +1346,8 @@ pub struct PipelineExecutionOptions {
     pub local_backup_copy_dir: Option<PathBuf>,
     /// Skip redundant per-DB `check_network_gate` / `replay_pending_uploads` when already verified by caller batch.
     pub preflight_already_verified: bool,
+    /// Optional live coordinator handle for phase/PID/staging progress and cooperative cancellation.
+    pub progress: Option<crate::JobProgressHandle>,
 }
 
 impl Default for PipelineExecutionOptions {
@@ -1048,6 +1362,7 @@ impl Default for PipelineExecutionOptions {
             subfolder_per_database: true,
             local_backup_copy_dir: None,
             preflight_already_verified: false,
+            progress: None,
         }
     }
 }
@@ -1107,6 +1422,13 @@ pub async fn execute_backup_pipeline_with_options(
     opts: &PipelineExecutionOptions,
 ) -> Result<BackupJobOutcome, PipelineError> {
     let op_id = opts.operation_id.unwrap_or_default();
+    if opts
+        .progress
+        .as_ref()
+        .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return Err(PipelineError::Cancelled);
+    }
 
     // 1. Network Pre-Flight Gate (TailscaleStrict or OfflineLan)
     if !opts.preflight_already_verified {
@@ -1123,16 +1445,20 @@ pub async fn execute_backup_pipeline_with_options(
         }
     }
 
-    // 1c. Before taking a new regular LOG, replay any previously interrupted LOG segment for this DB (#20, #115)!
-    if !opts.preflight_already_verified && backup_kind == BackupKind::Log && !copy_only {
-        replay_pending_uploads(
+    // 1c. Before taking a new non-copy-only backup (LOG, DIFF, or FULL), replay any previously
+    // interrupted committed LOG or regular MS SQL FULL base for this DB so LSN and differential
+    // chains remain intact (#20, #115)!
+    if !opts.preflight_already_verified && !copy_only {
+        replay_pending_uploads_with_disk_guard(
             cfg,
             archiver,
             backend,
             catalog,
             Some(database_name),
+            None,
             archive_password,
             observed_worm_level,
+            Some(disk_guard),
         )
         .await?;
     }
@@ -1149,6 +1475,33 @@ pub async fn execute_backup_pipeline_with_options(
     ));
     std::fs::create_dir_all(&staging_dir)?;
     let mut staging_guard = ConditionalStagingGuard::new(staging_dir.clone());
+    // Write deterministic tier marker BEFORE producing files so startup cleanup can safely
+    // remove orphaned FULL/DIFF/COPY_ONLY directories while always preserving irreplaceable LOGs.
+    let marker_payload = StagingMarker {
+        backup_kind,
+        copy_only,
+        operation_id: op_id,
+        created_at_utc: Utc::now(),
+    };
+    if let Ok(json) = serde_json::to_string(&marker_payload) {
+        let _ = std::fs::write(staging_dir.join(STAGING_MARKER_FILE), json);
+    }
+
+    struct ProgressScopeGuard(Option<crate::JobProgressHandle>);
+    impl Drop for ProgressScopeGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                p.set_active_pid(None);
+                p.set_staging_dir(None);
+                p.set_protected_phase(None);
+            }
+        }
+    }
+    let _progress_guard = ProgressScopeGuard(opts.progress.clone());
+    if let Some(ref p) = opts.progress {
+        p.set_staging_dir(Some(staging_dir.clone()));
+    }
+
     let required = required_staging_bytes(estimated_db_bytes, backup_kind, disk_guard);
     let disk = match check_available_space(&staging_dir, required) {
         Ok(d) => d,
@@ -1179,45 +1532,93 @@ pub async fn execute_backup_pipeline_with_options(
             *slot = Some(native_path);
         }
     };
-    let produced = match producer
-        .produce_backup_with_commit_hook(
-            database_name,
-            backup_kind,
-            copy_only,
-            &staging_dir,
-            &on_irreplaceable_log_committed,
-        )
-        .await
+    let requested_irreplaceable_log = backup_kind == BackupKind::Log && !copy_only;
+    if let Some(ref p) = opts.progress {
+        if p.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
+        if requested_irreplaceable_log {
+            p.set_irreplaceable_log_active(true);
+        }
+        p.set_phase(
+            "sql_backup",
+            Some(format!("{database_name} ({})", backup_kind.as_str())),
+        );
+    }
+    let produce_fut = producer.produce_backup_with_commit_hook(
+        database_name,
+        backup_kind,
+        copy_only,
+        &staging_dir,
+        &on_irreplaceable_log_committed,
+    );
+    let produce_result = if let Some(ref p) = opts.progress
+        && !requested_irreplaceable_log
     {
+        tokio::select! {
+            biased;
+            () = p.wait_cancelled_while_unprotected() => Err(PipelineError::Cancelled),
+            res = produce_fut => res,
+        }
+    } else {
+        produce_fut.await
+    };
+    let produced = match produce_result {
         Ok(p) => p,
         Err(err) => {
             if committed_flag.load(Ordering::Acquire) {
                 staging_guard.disarm();
                 let preserved_path = committed_log_path.lock().ok().and_then(|s| s.clone());
+                let is_full_base = preserved_path
+                    .as_deref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bak"))
+                    || (backup_kind == BackupKind::Full && !copy_only);
                 let note_path = preserved_path
                     .as_deref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| staging_dir.display().to_string());
-                let marker = staging_dir.join("ATTENTION_REQUIRED_LOG_COMMITTED.txt");
-                let _ = std::fs::write(
-                    &marker,
-                    format!(
-                        "DB2WORM preserved this staging directory because BACKUP LOG completed (or timed out after dispatch) before a later step failed.\n\
-                         Database: {database_name}\n\
-                         Native file: {note_path}\n\
-                         Operation ID: {op_id}\n\
-                         Backup ID: {backup_id}\n\
-                         Error: {err}\n\
-                         Action required: inspect the .trn file before deleting; removing it creates an LSN gap.\n"
-                    ),
-                );
-                if let Ok(cat) = catalog.lock() {
-                    let _ = cat.record_audit_event(&AuditEvent::failure(
-                        op_id,
+                let (marker_name, audit_action, audit_code, note_body) = if is_full_base {
+                    (
+                        "ATTENTION_REQUIRED_FULL_BASE_COMMITTED.txt",
+                        "backup.full_base_preserved_after_post_backup_failure",
+                        "FULL_BASE_PRESERVED",
+                        format!(
+                            "DB2WORM preserved this staging directory because a regular BACKUP DATABASE (FULL) completed before a later step failed.\n\
+                             Database: {database_name}\n\
+                             Native file: {note_path}\n\
+                             Operation ID: {op_id}\n\
+                             Backup ID: {backup_id}\n\
+                             Error: {err}\n\
+                             Action required: inspect or archive this .bak before deleting; SQL Server already updated the differential base for subsequent DIFF backups.\n"
+                        ),
+                    )
+                } else {
+                    (
+                        "ATTENTION_REQUIRED_LOG_COMMITTED.txt",
                         "backup.log_preserved_after_post_backup_failure",
                         "LOG_PRESERVED",
                         format!(
-                            "Preserved staging dir '{}' for database '{database_name}' after post-BACKUP LOG failure: {err}",
+                            "DB2WORM preserved this staging directory because BACKUP LOG completed (or timed out after dispatch) before a later step failed.\n\
+                             Database: {database_name}\n\
+                             Native file: {note_path}\n\
+                             Operation ID: {op_id}\n\
+                             Backup ID: {backup_id}\n\
+                             Error: {err}\n\
+                             Action required: inspect the .trn file before deleting; removing it creates an LSN gap.\n"
+                        ),
+                    )
+                };
+                let marker = staging_dir.join(marker_name);
+                let _ = std::fs::write(&marker, note_body);
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        audit_action,
+                        audit_code,
+                        format!(
+                            "Preserved staging dir '{}' for database '{database_name}' after post-commit backup failure: {err}",
                             staging_dir.display()
                         ),
                     ));
@@ -1227,8 +1628,9 @@ pub async fn execute_backup_pipeline_with_options(
                     db = database_name,
                     staging_dir = %staging_dir.display(),
                     native_file = %note_path,
+                    is_full_base,
                     error = %err,
-                    "Disarmed staging cleanup because BACKUP LOG already ran; operator attention required (#13)"
+                    "Disarmed staging cleanup because SQL Server already committed an anchor backup; operator attention required (#13)"
                 );
             }
             return Err(err);
@@ -1237,9 +1639,30 @@ pub async fn execute_backup_pipeline_with_options(
 
     let now = Utc::now();
     let is_irreplaceable_log = produced.backup_kind == BackupKind::Log && !produced.is_copy_only;
-    let mut pending_rec = if is_irreplaceable_log {
-        // CRITICAL (#20): SQL Server has already truncated/marked this LOG range reusable.
-        // Disarm auto-cleanup and journal durably so compression/upload failure NEVER deletes the `.trn`!
+    // Regular (non-copy-only) MS SQL FULL backups advance SQL Server's differential base upon commit;
+    // protect them from mid-compression/verification cancellation until published so subsequent DIFFs stay valid.
+    let is_committed_regular_mssql_full = produced.engine == DatabaseEngine::MsSql
+        && produced.backup_kind == BackupKind::Full
+        && !produced.is_copy_only;
+    let is_protected_commit = is_irreplaceable_log || is_committed_regular_mssql_full;
+    if is_irreplaceable_log && let Some(ref p) = opts.progress {
+        p.set_protected_phase(Some(crate::ProtectedCancelPhase::ActiveLog));
+    } else if is_committed_regular_mssql_full && let Some(ref p) = opts.progress {
+        p.set_protected_phase(Some(crate::ProtectedCancelPhase::CommittedRegularFull));
+    } else if !is_protected_commit
+        && opts
+            .progress
+            .as_ref()
+            .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return Err(PipelineError::Cancelled);
+    }
+    let mut pending_rec = if is_protected_commit {
+        // CRITICAL (#20): SQL Server has already truncated/marked this regular LOG range reusable,
+        // OR a regular MS SQL FULL has already updated the differential base for subsequent DIFFs.
+        // Disarm auto-cleanup and journal durably BEFORE compression disk guards / 7-Zip / upload
+        // so low-disk aborts or NAS outages NEVER delete the committed `.trn`/`.bak` — once space
+        // or storage recovers, pending replay publishes it automatically!
         staging_guard.disarm();
         let rec = PendingUploadRecord {
             backup_id,
@@ -1308,10 +1731,26 @@ pub async fn execute_backup_pipeline_with_options(
                 .unwrap_or("bak");
             let fname = format!("{base_stem}.{native_ext}");
             let native_path = produced.local_file_path.clone();
+            if let Some(ref p) = opts.progress {
+                p.set_phase("verifying", Some(fname.clone()));
+            }
             let hash_path = native_path.clone();
-            let (sha, size) = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
-                .await
-                .map_err(|e| PipelineError::Producer(format!("Hash task join failed: {e}")))??;
+            let cancel_for_hash = (!is_protected_commit)
+                .then(|| {
+                    opts.progress
+                        .as_ref()
+                        .map(|p| p.cancel_handle().cancel_flag())
+                })
+                .flatten();
+            let (sha, size) = match tokio::task::spawn_blocking(move || {
+                sha256_file_with_cancel(&hash_path, cancel_for_hash.as_deref())
+            })
+            .await
+            .map_err(|e| PipelineError::Producer(format!("Hash task join failed: {e}")))??
+            {
+                Some(pair) => pair,
+                None => return Err(PipelineError::Cancelled),
+            };
             (fname, native_path, size, sha, false, false, 0u8)
         }
         ArchiveFormat::SevenZip | ArchiveFormat::Zip => {
@@ -1320,20 +1759,110 @@ pub async fn execute_backup_pipeline_with_options(
                     "7-Zip archiver is required for 7z/zip archive format".to_string(),
                 )
             })?;
+            // Layer 2 DiskGuard: verify remaining free disk space against the *actual* native
+            // `.bak`/`.dump` size BEFORE 7-Zip starts writing the sibling archive.
+            let mut native_total_bytes = produced.original_size_bytes;
+            for sc in &produced.sidecar_files {
+                if let Ok(m) = std::fs::metadata(sc) {
+                    native_total_bytes = native_total_bytes.saturating_add(m.len());
+                }
+            }
+            let comp_required = required_compression_staging_bytes(
+                native_total_bytes,
+                produced.backup_kind,
+                arch.config().compression_level,
+                disk_guard,
+            );
+            if let Err(err) = check_available_space(&staging_dir, comp_required) {
+                return match err {
+                    db2worm_core::CoreError::InsufficientDiskSpace {
+                        mount,
+                        available_bytes,
+                        required_bytes,
+                    } => Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: required_bytes,
+                    }),
+                    other => Err(PipelineError::Core(other)),
+                };
+            }
             let ext = match opts.archive_format {
                 ArchiveFormat::Zip => "zip",
                 ArchiveFormat::SevenZip | ArchiveFormat::None => "7z",
             };
             let fname = format!("{base_stem}.{ext}");
             let out_path = staging_dir.join(&fname);
-            let packed = arch
-                .compress_files(
+            let on_pid_cb = |pid: Option<u32>| {
+                if let Some(ref p) = opts.progress {
+                    p.set_active_pid(pid);
+                }
+            };
+            let on_phase_cb = |phase: &str| {
+                if let Some(ref p) = opts.progress {
+                    p.set_phase(
+                        phase,
+                        Some(format!(
+                            "{} (L{}, {}T)",
+                            produced.database_name,
+                            arch.config().compression_level,
+                            arch.config().max_threads.unwrap_or(2)
+                        )),
+                    );
+                }
+            };
+            let emergency_floor = disk_guard.emergency_floor_bytes();
+            let hooks = ArchiveProgressHooks {
+                cancel_flag: (!is_protected_commit)
+                    .then(|| {
+                        opts.progress
+                            .as_ref()
+                            .map(|p| p.cancel_handle().cancel_flag())
+                    })
+                    .flatten(),
+                cancel_notify: (!is_protected_commit)
+                    .then(|| {
+                        opts.progress
+                            .as_ref()
+                            .map(|p| p.cancel_handle().cancel_notify())
+                    })
+                    .flatten(),
+                on_pid: opts
+                    .progress
+                    .as_ref()
+                    .map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
+                on_phase: opts
+                    .progress
+                    .as_ref()
+                    .map(|_| &on_phase_cb as &(dyn Fn(&str) + Send + Sync)),
+                disk_floor: (emergency_floor > 0)
+                    .then_some((staging_dir.as_path(), emergency_floor)),
+            };
+            let packed = match arch
+                .compress_files_with_hooks(
                     &produced.local_file_path,
                     &produced.sidecar_files,
                     &out_path,
                     archive_password,
+                    &hooks,
                 )
-                .await?;
+                .await
+            {
+                Ok(p) => p,
+                Err(ArchiverError::Cancelled) => return Err(PipelineError::Cancelled),
+                Err(ArchiverError::DiskFloorBreached {
+                    mount,
+                    available_bytes,
+                    floor_bytes,
+                }) => {
+                    return Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: floor_bytes,
+                    });
+                }
+                Err(err) => return Err(PipelineError::Archiver(err)),
+            };
             if cfg.encrypt_archives && !packed.encrypted {
                 return Err(PipelineError::UnencryptedArchiveRejected);
             }
@@ -1396,6 +1925,20 @@ pub async fn execute_backup_pipeline_with_options(
     }
 
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
+    if !is_protected_commit
+        && opts
+            .progress
+            .as_ref()
+            .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return Err(PipelineError::Cancelled);
+    }
+    if let Some(ref p) = opts.progress {
+        if !is_protected_commit {
+            p.set_protected_phase(Some(crate::ProtectedCancelPhase::Uploading));
+        }
+        p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
+    }
     let upload_opts = UploadOptions {
         subfolder_per_database: opts.subfolder_per_database,
         ..Default::default()
@@ -1487,6 +2030,9 @@ pub async fn execute_backup_pipeline_with_options(
     }
 
     // 6. Dual-Check local staging cleanup (confirm remote archive & manifest size before delete!)
+    if let Some(ref p) = opts.progress {
+        p.set_phase("cleanup", Some(manifest.database_name.clone()));
+    }
     let remote_archive_size = backend.file_size(&uploaded.archive_rel_path).await?;
     let remote_manifest_size = backend.file_size(&uploaded.manifest_rel_path).await?;
     if remote_archive_size != Some(manifest.archive_size_bytes)
@@ -3624,5 +4170,437 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, PipelineError::Producer(_)));
+    }
+
+    #[tokio::test]
+    async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let staging = data_dir.join("staging");
+        let custom_staging = dir.path().join("custom_staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&custom_staging).unwrap();
+
+        let mk_name = |db: &str| format!("{}_{db}_{}", OperationId::new(), BackupId::new());
+
+        // 1. Orphaned COPY_ONLY FULL with `.db2worm_staging.json` -> MUST be cleaned
+        let copy_only_full_dir = staging.join(mk_name("eazy"));
+        std::fs::create_dir_all(&copy_only_full_dir).unwrap();
+        std::fs::write(copy_only_full_dir.join("eazy_FULL.bak"), b"full-bak").unwrap();
+        std::fs::write(
+            copy_only_full_dir.join(".db2worm_tmp_123.7z"),
+            b"partial-7z",
+        )
+        .unwrap();
+        std::fs::write(
+            copy_only_full_dir.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: true,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1b. Orphaned regular (non-copy-only) MS SQL FULL with `.bak` -> MUST be preserved!
+        let regular_mssql_full_dir = staging.join(mk_name("prod_full"));
+        std::fs::create_dir_all(&regular_mssql_full_dir).unwrap();
+        std::fs::write(regular_mssql_full_dir.join("prod_full_FULL.bak"), b"base").unwrap();
+        std::fs::write(
+            regular_mssql_full_dir.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1c. Orphaned PostgreSQL regular FULL (`.dump` + no `.bak`) -> MUST be cleaned
+        let pg_full_dir = staging.join(mk_name("pgshop"));
+        std::fs::create_dir_all(&pg_full_dir).unwrap();
+        std::fs::write(pg_full_dir.join("pgshop_FULL.dump"), b"PGDMP").unwrap();
+        std::fs::write(
+            pg_full_dir.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Orphaned DIFF with marker -> MUST be cleaned
+        let diff_dir = staging.join(mk_name("erp"));
+        std::fs::create_dir_all(&diff_dir).unwrap();
+        std::fs::write(diff_dir.join("erp_DIFF.bak"), b"diff-bak").unwrap();
+        std::fs::write(
+            diff_dir.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Diff,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2b. DIFF-marked dir that was upgraded mid-flight to a regular MS SQL FULL -> MUST be preserved!
+        let upgraded_diff_to_full = staging.join(mk_name("upgraded"));
+        std::fs::create_dir_all(&upgraded_diff_to_full).unwrap();
+        std::fs::write(upgraded_diff_to_full.join("upgraded_FULL.bak"), b"full-bak").unwrap();
+        std::fs::write(
+            upgraded_diff_to_full.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Diff,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Legacy pre-rc.16 orphaned FULL `.bak` without marker -> MUST be preserved (unknown copy_only)!
+        let legacy_full = staging.join(mk_name("legacy"));
+        std::fs::create_dir_all(&legacy_full).unwrap();
+        std::fs::write(legacy_full.join("legacy_FULL.bak"), b"bak").unwrap();
+        std::fs::write(legacy_full.join(".db2worm_tmp_abc.7z"), b"tmp").unwrap();
+
+        // 3b. Legacy pre-rc.16 orphaned DIFF `.bak` without marker -> MUST be cleaned
+        let legacy_diff = staging.join(mk_name("legacydiff"));
+        std::fs::create_dir_all(&legacy_diff).unwrap();
+        std::fs::write(legacy_diff.join("legacydiff_DIFF.bak"), b"diff").unwrap();
+
+        // 4. Orphaned regular LOG with marker -> MUST be preserved!
+        let regular_log = staging.join(mk_name("logdb"));
+        std::fs::create_dir_all(&regular_log).unwrap();
+        std::fs::write(
+            regular_log.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Log,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 5. Any directory with `.trn` file (even if marked Full!) -> MUST be preserved!
+        let trn_dir = staging.join(mk_name("trndb"));
+        std::fs::create_dir_all(&trn_dir).unwrap();
+        std::fs::write(trn_dir.join("trndb_LOG.trn"), b"irreplaceable-log").unwrap();
+        std::fs::write(
+            trn_dir.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: true,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 6. Directory with ATTENTION_REQUIRED_LOG_COMMITTED.txt -> MUST be preserved!
+        let attention_dir = staging.join(mk_name("attndb"));
+        std::fs::create_dir_all(&attention_dir).unwrap();
+        std::fs::write(
+            attention_dir.join("ATTENTION_REQUIRED_LOG_COMMITTED.txt"),
+            b"keep",
+        )
+        .unwrap();
+
+        // 7. Directory referenced by pending_uploads journal -> MUST be preserved!
+        let pending_dir = staging.join(mk_name("penddb"));
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        std::fs::write(pending_dir.join("penddb_FULL.bak"), b"pending").unwrap();
+        let pend_bid = BackupId::new();
+        save_pending_record(
+            &data_dir,
+            &PendingUploadRecord {
+                backup_id: pend_bid,
+                database_name: "penddb".to_string(),
+                engine: DatabaseEngine::MsSql,
+                backup_kind: BackupKind::Log,
+                is_copy_only: false,
+                staging_dir: pending_dir.clone(),
+                local_native_path: pending_dir.join("penddb_FULL.bak"),
+                original_file_name: "penddb_FULL.bak".to_string(),
+                original_size_bytes: 7,
+                sidecar_files: Vec::new(),
+                mssql_lsn: None,
+                source_id: None,
+                pg_globals_status: None,
+                archive_format: ArchiveFormat::None,
+                subfolder_per_database: true,
+                local_archive_path: None,
+                manifest: None,
+                server_free_bytes: 1024,
+                created_at_utc: Utc::now(),
+            },
+        )
+        .unwrap();
+
+        // 8. Custom staging dir: DB2WORM orphaned COPY_ONLY FULL cleaned, unrelated user folder preserved!
+        let custom_orphan = custom_staging.join(mk_name("custdb"));
+        std::fs::create_dir_all(&custom_orphan).unwrap();
+        std::fs::write(custom_orphan.join("custdb_FULL.bak"), b"bak").unwrap();
+        std::fs::write(
+            custom_orphan.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: true,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let user_folder = custom_staging.join("my_manual_exports");
+        std::fs::create_dir_all(&user_folder).unwrap();
+        std::fs::write(user_folder.join("notes.txt"), b"do not touch").unwrap();
+
+        let removed = cleanup_stale_staging_dirs(&data_dir, std::slice::from_ref(&custom_staging));
+        assert_eq!(
+            removed, 5,
+            "expected COPY_ONLY FULL, PG FULL, DIFF, legacy DIFF, and custom COPY_ONLY FULL cleaned"
+        );
+        assert!(!copy_only_full_dir.exists());
+        assert!(!pg_full_dir.exists());
+        assert!(!diff_dir.exists());
+        assert!(!legacy_diff.exists());
+        assert!(!custom_orphan.exists());
+        assert!(regular_mssql_full_dir.exists());
+        assert!(upgraded_diff_to_full.exists());
+        assert!(legacy_full.exists());
+        assert!(regular_log.exists());
+        assert!(trn_dir.exists());
+        assert!(attention_dir.exists());
+        assert!(pending_dir.exists());
+        assert!(user_folder.exists());
+
+        // 9. Fail-closed on corrupt pending_uploads journal: even an orphaned COPY_ONLY FULL is NOT deleted!
+        let full_dir_2 = staging.join(mk_name("eazy2"));
+        std::fs::create_dir_all(&full_dir_2).unwrap();
+        std::fs::write(full_dir_2.join("eazy2_FULL.bak"), b"bak").unwrap();
+        std::fs::write(
+            full_dir_2.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: true,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            pending_uploads_dir(&data_dir).join("broken.json"),
+            b"{corrupt",
+        )
+        .unwrap();
+        assert_eq!(cleanup_stale_staging_dirs(&data_dir, &[]), 0);
+        assert!(full_dir_2.exists());
+    }
+
+    #[tokio::test]
+    async fn pipeline_pre_compression_disk_guard_aborts_and_cleans_full_staging() {
+        let Ok(mut sz_cfg) = db2worm_archiver::SevenZipConfig::discover() else {
+            return;
+        };
+        sz_cfg.compression_level = 1;
+        let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worm_dir).unwrap();
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        cfg.network_profile = NetworkProfile::OfflineLan;
+        cfg.storage.local_path = Some(worm_dir.clone());
+        let backend = LocalStorageBackend::new(&worm_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+
+        struct HugeReportedProducer;
+        #[async_trait]
+        impl BackupProducer for HugeReportedProducer {
+            async fn produce_backup(
+                &self,
+                database_name: &str,
+                backup_kind: BackupKind,
+                copy_only: bool,
+                staging_dir: &Path,
+            ) -> Result<ProducedBackup, PipelineError> {
+                let file_name = format!("{database_name}_FULL.bak");
+                let path = staging_dir.join(&file_name);
+                std::fs::write(&path, b"tiny-test-payload")?;
+                Ok(ProducedBackup {
+                    engine: DatabaseEngine::MsSql,
+                    database_name: database_name.to_string(),
+                    backup_kind,
+                    is_copy_only: copy_only,
+                    local_file_path: path,
+                    sidecar_files: Vec::new(),
+                    original_file_name: file_name,
+                    // Simulated gigantic `.bak` (1 PB) so Layer 2 pre-compression DiskGuard trips deterministically.
+                    original_size_bytes: 1_000_000_000_000_000,
+                    mssql_lsn: None,
+                    source_id: None,
+                    pg_globals_status: None,
+                })
+            }
+        }
+
+        let zero_pre_guard = DiskGuardConfig {
+            full_reserve_bytes: 0,
+            diff_reserve_bytes: 0,
+            log_reserve_bytes: 0,
+            staging_multiplier_percent: 150,
+        };
+        let err = execute_backup_pipeline_with_options(
+            &cfg,
+            &HugeReportedProducer,
+            Some(&archiver),
+            &backend,
+            &catalog,
+            "GiantDB",
+            BackupKind::Full,
+            true,
+            0, // pre-backup passes with 0; Layer 2 pre-compression MUST trip on actual `.bak` size!
+            None,
+            WormProtectionLevel::Configured,
+            &zero_pre_guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::InsufficientStagingDisk { .. }));
+
+        // Staging dir MUST have been automatically removed by ConditionalStagingGuard for COPY_ONLY!
+        let staging_root = data_dir.join("staging");
+        let remaining: usize = std::fs::read_dir(&staging_root)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(
+            remaining, 0,
+            "COPY_ONLY FULL staging dir must be auto-cleaned after Layer 2 DiskGuard abort"
+        );
+        assert!(list_pending_uploads(&data_dir, Some("GiantDB")).is_empty());
+
+        // Part 2: Regular (non-copy-only) MS SQL FULL has already updated SQL Server's
+        // differential base upon commit — Layer 2 DiskGuard abort MUST preserve the `.bak` and
+        // journal it in `pending_uploads` so it publishes automatically once disk space recovers!
+        let regular_err = execute_backup_pipeline_with_options(
+            &cfg,
+            &HugeReportedProducer,
+            Some(&archiver),
+            &backend,
+            &catalog,
+            "RegularBaseDB",
+            BackupKind::Full,
+            false,
+            0,
+            None,
+            WormProtectionLevel::Configured,
+            &zero_pre_guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            regular_err,
+            PipelineError::InsufficientStagingDisk { .. }
+        ));
+        let pending = list_pending_uploads(&data_dir, Some("RegularBaseDB"));
+        assert_eq!(
+            pending.len(),
+            1,
+            "Committed regular MS SQL FULL must be journaled in pending_uploads on DiskGuard abort"
+        );
+        assert_eq!(pending[0].backup_kind, BackupKind::Full);
+        assert!(!pending[0].is_copy_only);
+        assert!(
+            pending[0].local_native_path.is_file(),
+            "Committed regular MS SQL FULL .bak must be preserved on disk"
+        );
+
+        // Replaying while disk space is STILL insufficient fails cleanly and preserves the `.bak`!
+        let tight_replay_guard = DiskGuardConfig {
+            full_reserve_bytes: 1_000_000_000_000_000,
+            diff_reserve_bytes: 1_000_000_000_000_000,
+            log_reserve_bytes: 0,
+            staging_multiplier_percent: 150,
+        };
+        let replay_blocked = replay_pending_uploads_with_disk_guard(
+            &cfg,
+            Some(&archiver),
+            &backend,
+            &catalog,
+            Some("RegularBaseDB"),
+            None,
+            None,
+            WormProtectionLevel::Configured,
+            Some(&tight_replay_guard),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            replay_blocked,
+            PipelineError::InsufficientStagingDisk { .. }
+        ));
+        assert!(pending[0].local_native_path.is_file());
+        assert_eq!(
+            list_pending_uploads(&data_dir, Some("RegularBaseDB")).len(),
+            1
+        );
+
+        // Once disk space recovers, replay compresses & uploads the preserved regular FULL to WORM,
+        // records it in the catalog, removes the pending journal, and cleans up staging!
+        let replayed = replay_pending_uploads_with_disk_guard(
+            &cfg,
+            Some(&archiver),
+            &backend,
+            &catalog,
+            Some("RegularBaseDB"),
+            None,
+            None,
+            WormProtectionLevel::Configured,
+            Some(&zero_pre_guard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, 1);
+        assert!(list_pending_uploads(&data_dir, Some("RegularBaseDB")).is_empty());
+        assert!(!pending[0].staging_dir.exists());
+        assert_eq!(
+            catalog
+                .lock()
+                .unwrap()
+                .list_backups(Some("RegularBaseDB"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

@@ -84,6 +84,51 @@
   {% endif %}
 </div>
 
+<!-- LIVE ACTIVITY & RECENT RUNS -->
+<div class="card" id="live-activity">
+  <div class="card-header">
+    <div>
+      <h2 id="live-jobs-heading">
+        {% if is_de %}Laufende &amp; Letzte Jobs{% else %}Live Activity &amp; Recent Runs{% endif %}
+        <span id="live-jobs-active-badge" class="badge badge-info hidden" style="margin-left:8px;"></span>
+      </h2>
+      <div class="card-subtitle">
+        {% if is_de %}Live-Fortschritt aktiver Backups (Phase, Datenbank, PID, geschriebene Staging-Bytes) und sicheres Abbrechen. Läuft ein 7-Zip- oder SQL-Backup, siehst du hier sofort, ob die Staging-Datei noch wächst.{% else %}Live status of running, queued, and recent background jobs (phase, active DB, subprocess PID, live staging bytes written) plus safe cancellation.{% endif %}
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <label class="check-row" style="margin:0; font-size:0.84rem;">
+        <input type="checkbox" id="live-jobs-only-active" onchange="renderLiveJobsCache()" />
+        <span>{% if is_de %}Nur aktive Jobs{% else %}Active only{% endif %}</span>
+      </label>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-live-jobs" onclick="refreshLiveJobs(true)">
+        {% if is_de %}Aktualisieren{% else %}Refresh{% endif %}
+      </button>
+    </div>
+  </div>
+
+  <div id="live-jobs-feedback" class="inline-result" role="status" aria-live="polite" style="margin-bottom:10px;"></div>
+
+  <div id="live-jobs-container" tabindex="0" role="region" aria-labelledby="live-jobs-heading" class="table-wrap">
+    <p class="muted small" id="live-jobs-placeholder">
+      {% if is_de %}Lade aktuellen Job-Status…{% else %}Loading live job status…{% endif %}
+    </p>
+  </div>
+</div>
+
+<!-- Native accessible confirmation modal for safe job cancellation -->
+<dialog id="cancel-job-dialog" class="confirm-dialog" aria-labelledby="cancel-job-title">
+  <h1 id="cancel-job-title">{% if is_de %}Laufenden Job sicher abbrechen?{% else %}Cancel background job?{% endif %}</h1>
+  <p id="cancel-job-desc" class="small muted"></p>
+  <p class="small" style="margin-top:8px;">
+    {% if is_de %}DB2WORM beendet laufende COPY_ONLY-/DIFF-/PG-Backups oder 7-Zip-Prozesse und räumt temporäre Staging-Dateien automatisch auf. Reguläre Transaction-Log-Commits, bereits abgeschlossene reguläre MS-SQL-FULL-Basen sowie laufende atomare WORM-Uploads bleiben zum Schutz der Backup-Kette geschützt.{% else %}DB2WORM terminates active COPY_ONLY/DIFF/PG backups or 7-Zip processes and automatically cleans temporary staging files. Active regular Transaction Log commits, committed regular MS SQL FULL differential bases, and active atomic WORM uploads stay protected so backup chains never break.{% endif %}
+  </p>
+  <form method="dialog" class="dialog-actions">
+    <button type="submit" value="keep" class="btn btn-secondary btn-sm" autofocus>{% if is_de %}Weiterlaufen lassen{% else %}Keep Running{% endif %}</button>
+    <button type="submit" value="confirm" class="btn btn-danger btn-sm">{% if is_de %}Job abbrechen{% else %}Cancel Job{% endif %}</button>
+  </form>
+</dialog>
+
 <!-- BACKUP JOB EDITOR -->
 {% if show_editor %}
 <div class="card" id="job-editor">
@@ -412,14 +457,35 @@
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="compression_level">{% if is_de %}Kompressionslevel{% else %}Compression Level{% endif %}</label>
+          <label class="field-label" for="compression_level">
+            {% if is_de %}Kompressionslevel (LZMA2){% else %}Compression Level (LZMA2){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}.7z nutzt bereits LZMA2. Level 1 (Fastest) ist auf 100+ GiB DBs 3–5× schneller als Level 3 bei fast gleicher Größe. Level 0 (Store) empfiehlt sich bei aktiver SQL Server Backup-Kompression.{% else %}.7z already uses LZMA2. Level 1 (Fastest) is 3–5x faster than Level 3 on 100+ GiB DBs with nearly identical ratio. Use Level 0 (Store) together with SQL Server native compression.{% endif %}">?</span>
+          </label>
           <select id="compression_level" name="compression_level">
-            <option value="0"{% if editing.compression_level == 0 %} selected{% endif %}>0 — Store (None)</option>
-            <option value="1"{% if editing.compression_level == 1 %} selected{% endif %}>1 — Fastest</option>
-            <option value="3"{% if editing.compression_level == 3 %} selected{% endif %}>3 — Fast (Recommended)</option>
-            <option value="5"{% if editing.compression_level == 5 %} selected{% endif %}>5 — Normal</option>
-            <option value="7"{% if editing.compression_level == 7 %} selected{% endif %}>7 — Maximum</option>
-            <option value="9"{% if editing.compression_level == 9 %} selected{% endif %}>9 — Ultra</option>
+            <option value="0"{% if editing.compression_level == 0 %} selected{% endif %}>0 — Store ({% if is_de %}Keine Kompression · optimal mit SQL-Kompression{% else %}None · ideal with SQL Compression{% endif %})</option>
+            <option value="1"{% if editing.compression_level == 1 %} selected{% endif %}>1 — Fastest (LZMA2 · {% if is_de %}Empfohlen{% else %}Recommended{% endif %})</option>
+            <option value="2"{% if editing.compression_level == 2 %} selected{% endif %}>2 — Faster (LZMA2)</option>
+            <option value="3"{% if editing.compression_level == 3 %} selected{% endif %}>3 — Fast (LZMA2)</option>
+            <option value="5"{% if editing.compression_level == 5 %} selected{% endif %}>5 — Normal (LZMA2)</option>
+            <option value="7"{% if editing.compression_level == 7 %} selected{% endif %}>7 — Maximum (LZMA2)</option>
+            <option value="9"{% if editing.compression_level == 9 %} selected{% endif %}>9 — Ultra (LZMA2)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="compression_threads">
+            {% if is_de %}CPU-Threads (-mmt){% else %}CPU Threads (-mmt){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Begrenzt die CPU-Threads von 7-Zip, damit SQL Server / PostgreSQL nie ausgebremst werden. Auto nutzt halbe CPU-Kerne (min. 2, max. 4).{% else %}Caps 7-Zip worker threads so live SQL Server / PostgreSQL instances are never starved. Auto uses half of host CPU cores (clamped to 2..4).{% endif %}">?</span>
+          </label>
+          <select id="compression_threads" name="compression_threads">
+            <option value=""{% if editing.compression_threads.is_empty() %} selected{% endif %}>{% if is_de %}Auto (Empfohlen · {{ auto_threads }} Threads){% else %}Auto (Recommended · {{ auto_threads }} threads){% endif %}</option>
+            <option value="1"{% if editing.compression_threads == "1" %} selected{% endif %}>1</option>
+            <option value="2"{% if editing.compression_threads == "2" %} selected{% endif %}>2</option>
+            <option value="4"{% if editing.compression_threads == "4" %} selected{% endif %}>4</option>
+            <option value="6"{% if editing.compression_threads == "6" %} selected{% endif %}>6</option>
+            <option value="8"{% if editing.compression_threads == "8" %} selected{% endif %}>8</option>
+            {% if !editing.compression_threads.is_empty() && editing.compression_threads != "1" && editing.compression_threads != "2" && editing.compression_threads != "4" && editing.compression_threads != "6" && editing.compression_threads != "8" %}
+            <option value="{{ editing.compression_threads }}" selected>{{ editing.compression_threads }} (Custom)</option>
+            {% endif %}
           </select>
         </div>
         <div class="field">
@@ -431,13 +497,14 @@
             <option value="high"{% if editing.compression_priority == "high" %} selected{% endif %}>High</option>
           </select>
         </div>
-        <div class="field">
-          <label class="field-label" for="split_volume_mb">
-            {% if is_de %}In Volumes teilen (derzeit deaktiviert){% else %}Split into Volumes (disabled){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Multi-Volume-Splitting ist zum Schutz vor unvollständigen WORM-Archiven deaktiviert. SMB3-Streaming und S3-Multipart unterstützen beliebig große Einzelarchive.{% else %}Multi-volume splitting is disabled to guarantee WORM single-archive integrity. SMB3 streaming and S3 Multipart handle arbitrarily large single archives natively.{% endif %}">?</span>
-          </label>
-          <input id="split_volume_mb" type="text" disabled value="{% if is_de %}Einzelarchiv-Streaming (SMB3 / S3 Multipart){% else %}Single-archive streaming (SMB3 / S3 Multipart){% endif %}" />
-        </div>
+      </div>
+
+      <div class="turbo-tip">
+        {% if is_de %}
+          <strong>100 GiB+ Turbo-Tipp:</strong> <code>.7z</code> nutzt automatisch <strong>LZMA2</strong>. Bei großen Datenbanken auf <strong>SQL Server Standard/Enterprise</strong> aktiviere unten in Abschnitt 8 <strong>SQL Server Backup-Kompression (<code>WITH COMPRESSION</code>)</strong> und wähle hier <strong>Level 0 — Store</strong> (für AES-256) oder <strong>Keine Kompression</strong> — das verkürzt 100+ GiB FULLs von &gt;1 Std. auf wenige Minuten und spart ~70–80 % lokalen Staging-Platz! Auf SQL Server Express wähle <strong>Level 1 — Fastest</strong> + <strong>Auto / 4 Threads</strong> und prüfe vorab mit dem <strong>Kompressions-Benchmark</strong>.
+        {% else %}
+          <strong>100 GiB+ Performance Tip:</strong> <code>.7z</code> already uses <strong>LZMA2</strong>. On <strong>SQL Server Standard/Enterprise</strong>, enable <strong>SQL Server Backup Compression (<code>WITH COMPRESSION</code>)</strong> in Section 8 below combined with <strong>Level 0 — Store</strong> (for AES-256) or <strong>None</strong> — shrinking 100+ GiB FULLs from &gt;1 hour to minutes while cutting local staging disk peak by ~70–80%. On SQL Server Express, use <strong>Level 1 — Fastest</strong> + <strong>Auto / 4 threads</strong> and measure with the <strong>Compression Benchmark</strong>.
+        {% endif %}
       </div>
 
       <div class="field-grid-3" style="margin-top:12px;">
@@ -673,7 +740,7 @@
                           <td class="small mono">{{ row.projected_archive_gb }}</td>
                           <td class="small mono">{{ row.projected_minutes }}</td>
                           <td class="cell-nowrap">
-                            <button type="button" class="btn btn-secondary btn-sm" data-bench-id="{{ rec.id }}" data-bench-fmt="{{ row.format_value }}" data-bench-lvl="{{ row.level }}" onclick="applyBenchmarkRow(this)">{% if is_de %}Übernehmen{% else %}Apply{% endif %}</button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-bench-id="{{ rec.id }}" data-bench-fmt="{{ row.format_value }}" data-bench-lvl="{{ row.level }}" data-bench-threads="{{ rec.threads }}" onclick="applyBenchmarkRow(this)">{% if is_de %}Übernehmen{% else %}Apply{% endif %}</button>
                           </td>
                         </tr>
                         {% endfor %}
@@ -915,6 +982,7 @@
       btn.dataset.benchId = rec.id;
       btn.dataset.benchFmt = row.format;
       btn.dataset.benchLvl = String(row.level);
+      btn.dataset.benchThreads = String(rec.threads || '');
       btn.textContent = JOB_IS_DE ? 'Übernehmen' : 'Apply';
       btn.addEventListener('click', function () { applyBenchmarkRow(btn); });
       tdAct.appendChild(btn);
@@ -1062,8 +1130,15 @@
     const jobId = document.getElementById('bench_job_id')?.value || '';
     const fmtSel = document.getElementById('archive_format');
     const lvlSel = document.getElementById('compression_level');
+    const thrSel = document.getElementById('compression_threads');
     if (fmtSel) fmtSel.value = fmt;
     if (lvlSel) lvlSel.value = String(lvl);
+    if (thrSel && btn.dataset.benchThreads) {
+      const want = String(btn.dataset.benchThreads);
+      if (Array.from(thrSel.options).some(function (o) { return o.value === want; })) {
+        thrSel.value = want;
+      }
+    }
     try {
       const resp = await fetch('/api/benchmark/compression/choose', {
         method: 'POST',
@@ -1223,7 +1298,7 @@
           run_weekdays: runWeekdays,
           days_of_month: daysOfMonth,
           archive_format: document.getElementById('archive_format')?.value || 'seven_zip',
-          compression_level: numOr(document.getElementById('compression_level'), 3)
+          compression_level: numOr(document.getElementById('compression_level'), 1)
         })
       });
       if (!resp.ok || seq !== JOB_WORM_EST_SEQ) return;
@@ -1257,5 +1332,382 @@
   })();
 
   toggleJobDbSelection();
+
+  // --- LIVE JOB MONITOR & SAFE CANCELLATION ---
+  const JOB_LANG = "{{ lang }}";
+  const JOB_THEME = "{{ theme }}";
+  let LIVE_JOBS_CACHE = [];
+  let LIVE_JOBS_SERVER_NOW_MS = Date.now();
+  let LIVE_JOBS_TIMER = null;
+  let PENDING_CANCEL_JOB = null;
+
+  function formatBytesHuman(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n < 1024) return n + ' B';
+    const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+    let v = n / 1024;
+    let idx = 0;
+    while (v >= 1024 && idx < units.length - 1) {
+      v /= 1024;
+      idx++;
+    }
+    return v.toFixed(v >= 100 ? 1 : 2) + ' ' + units[idx];
+  }
+
+  function formatDurationSecs(totalSecs) {
+    const s = Math.max(0, Math.floor(Number(totalSecs) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return h + 'h ' + m + 'm ' + rem + 's';
+    if (m > 0) return m + 'm ' + rem + 's';
+    return rem + 's';
+  }
+
+  function formatPhaseLabel(phase) {
+    const mapDe = {
+      queued: 'In Warteschlange',
+      preflight: 'Vorprüfung & Verbindung',
+      discovering: 'Datenbanken ermitteln',
+      sql_backup: 'SQL-Backup läuft',
+      compressing: '7-Zip Kompression',
+      verifying: 'Archivprüfung (7z t / SHA-256)',
+      uploading: 'WORM-Upload',
+      cleanup: 'Staging aufräumen',
+      restore_test: 'Restore-Test / Disaster Recovery',
+      standby: 'Hotspare-Sync / CHECKDB',
+      benchmark: 'Kompressions-Benchmark',
+      completed: 'Abgeschlossen',
+      failed: 'Fehlgeschlagen',
+      cancelled: 'Abgebrochen'
+    };
+    const mapEn = {
+      queued: 'Queued',
+      preflight: 'Preflight & Storage Connect',
+      discovering: 'Discovering Databases',
+      sql_backup: 'Database Backup',
+      compressing: '7-Zip Compressing',
+      verifying: 'Verifying (7z t / SHA-256)',
+      uploading: 'WORM Upload',
+      cleanup: 'Cleaning Staging',
+      restore_test: 'Restore Test / Disaster Recovery',
+      standby: 'Hotspare Sync / CHECKDB',
+      benchmark: 'Compression Benchmark',
+      completed: 'Completed',
+      failed: 'Failed',
+      cancelled: 'Cancelled'
+    };
+    const key = String(phase || '').toLowerCase();
+    return (JOB_IS_DE ? mapDe[key] : mapEn[key]) || (phase || '—');
+  }
+
+  function stateBadgeClass(state) {
+    if (state === 'completed') return 'badge-ok';
+    if (state === 'failed' || state === 'panicked') return 'badge-err';
+    if (state === 'cancelling' || state === 'cancelled' || state === 'queued') return 'badge-warn';
+    return 'badge-info';
+  }
+
+  function stateLabelText(state) {
+    if (!JOB_IS_DE) {
+      return state ? state.charAt(0).toUpperCase() + state.slice(1) : 'Unknown';
+    }
+    const map = {
+      queued: 'Wartend',
+      running: 'Läuft',
+      cancelling: 'Bricht ab…',
+      cancelled: 'Abgebrochen',
+      completed: 'Fertig',
+      failed: 'Fehler',
+      panicked: 'Abgestürzt'
+    };
+    return map[state] || state || 'Unbekannt';
+  }
+
+  function isActiveState(j) {
+    return !j.finished_at_utc && (j.state === 'running' || j.state === 'queued' || j.state === 'cancelling');
+  }
+
+  function openCancelJobDialog(job) {
+    const dlg = document.getElementById('cancel-job-dialog');
+    const desc = document.getElementById('cancel-job-desc');
+    if (!dlg || !desc) return;
+    PENDING_CANCEL_JOB = job;
+    const label = job.job_name || job.job_id || job.action || job.operation_id;
+    desc.textContent = JOB_IS_DE
+      ? ('Job: ' + label + ' (' + job.action + ', op=' + job.operation_id + ')')
+      : ('Job: ' + label + ' (' + job.action + ', op=' + job.operation_id + ')');
+    dlg.returnValue = '';
+    dlg.showModal();
+  }
+
+  async function executeCancelJob(job) {
+    const fb = document.getElementById('live-jobs-feedback');
+    if (fb) {
+      fb.className = 'inline-result show info';
+      fb.textContent = JOB_IS_DE ? 'Sende Abbruchsignal…' : 'Sending cancellation request…';
+    }
+    try {
+      const resp = await fetch('/api/jobs/' + encodeURIComponent(job.operation_id) + '/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
+        body: JSON.stringify({ csrf_token: JOB_CSRF })
+      });
+      const text = await resp.text();
+      let data = {};
+      try { data = JSON.parse(text); } catch (_) {}
+      if (!resp.ok || !data.ok) {
+        if (fb) {
+          fb.className = 'inline-result show err';
+          fb.textContent = data.error || ('HTTP ' + resp.status + ': ' + text);
+        }
+      } else if (fb) {
+        fb.className = 'inline-result show ok';
+        fb.textContent = data.message || (JOB_IS_DE ? 'Abbruch angefordert.' : 'Cancellation requested.');
+      }
+      await refreshLiveJobs(true);
+    } catch (e) {
+      if (fb) {
+        fb.className = 'inline-result show err';
+        fb.textContent = String(e);
+      }
+    }
+  }
+
+  (function wireCancelDialog() {
+    const dlg = document.getElementById('cancel-job-dialog');
+    if (!dlg) return;
+    dlg.addEventListener('close', function () {
+      const decision = dlg.returnValue;
+      dlg.returnValue = '';
+      const target = PENDING_CANCEL_JOB;
+      PENDING_CANCEL_JOB = null;
+      if (decision === 'confirm' && target) {
+        executeCancelJob(target);
+      }
+    });
+  })();
+
+  function renderLiveJobsCache() {
+    const wrap = document.getElementById('live-jobs-container');
+    const badge = document.getElementById('live-jobs-active-badge');
+    if (!wrap) return;
+    const onlyActive = !!document.getElementById('live-jobs-only-active')?.checked;
+    const activeTotal = LIVE_JOBS_CACHE.filter(isActiveState).length;
+    if (badge) {
+      if (activeTotal > 0) {
+        badge.textContent = JOB_IS_DE
+          ? (activeTotal === 1 ? '1 aktiv' : activeTotal + ' aktiv')
+          : (activeTotal === 1 ? '1 active' : activeTotal + ' active');
+        badge.classList.remove('hidden');
+      } else {
+        badge.classList.add('hidden');
+      }
+    }
+    if (typeof window.db2wormSetHeaderRunningCount === 'function') {
+      window.db2wormSetHeaderRunningCount(activeTotal);
+    }
+
+    const rows = onlyActive ? LIVE_JOBS_CACHE.filter(isActiveState) : LIVE_JOBS_CACHE;
+    wrap.textContent = '';
+    if (!rows.length) {
+      const p = document.createElement('p');
+      p.className = 'muted small';
+      p.textContent = onlyActive
+        ? (JOB_IS_DE ? 'Aktuell läuft kein Hintergrund-Job.' : 'No background jobs are currently active.')
+        : (JOB_IS_DE ? 'Seit dem Daemon-Start wurden noch keine Hintergrund-Jobs ausgeführt.' : 'No background jobs have run since daemon startup.');
+      wrap.appendChild(p);
+      return;
+    }
+
+    const tbl = document.createElement('table');
+    const cap = document.createElement('caption');
+    cap.className = 'visually-hidden';
+    cap.textContent = JOB_IS_DE ? 'Laufende und letzte Hintergrund-Jobs' : 'Active and recent background jobs';
+    tbl.appendChild(cap);
+
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    (JOB_IS_DE
+      ? ['Job & Vorgang', 'Status & Phase', 'Laufzeit & Fortschritt / Staging', 'Aktionen']
+      : ['Job & Operation', 'Status & Phase', 'Duration & Progress / Staging', 'Actions']
+    ).forEach(function (label) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = label;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    rows.forEach(function (j) {
+      const tr = document.createElement('tr');
+      const active = isActiveState(j);
+
+      // Col 1: Job & Operation
+      const tdJob = document.createElement('td');
+      tdJob.className = 'cell-wrap';
+      const title = document.createElement('strong');
+      title.textContent = j.job_name || j.job_id || j.action;
+      tdJob.appendChild(title);
+      const sub = document.createElement('div');
+      sub.className = 'small muted';
+      sub.textContent = j.action + ' · ' + String(j.operation_id || '').slice(0, 12) + '…';
+      tdJob.appendChild(sub);
+      tr.appendChild(tdJob);
+
+      // Col 2: Status & Phase
+      const tdPhase = document.createElement('td');
+      tdPhase.className = 'cell-wrap';
+      const stBadge = document.createElement('span');
+      stBadge.className = 'badge live-phase-pill ' + stateBadgeClass(j.state);
+      if (j.state === 'running' || j.state === 'cancelling') {
+        const dot = document.createElement('span');
+        dot.className = 'live-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        stBadge.appendChild(dot);
+      }
+      stBadge.appendChild(document.createTextNode(stateLabelText(j.state)));
+      tdPhase.appendChild(stBadge);
+
+      const phaseLine = document.createElement('div');
+      phaseLine.className = 'small';
+      phaseLine.style.marginTop = '4px';
+      let phaseTxt = formatPhaseLabel(j.phase || j.state);
+      if (j.current_db) {
+        phaseTxt += ' · ' + j.current_db;
+      }
+      if (j.total_dbs_count > 0) {
+        phaseTxt += ' (' + Math.min(j.completed_dbs_count + (active && j.current_db ? 1 : 0), j.total_dbs_count) + '/' + j.total_dbs_count + ' DBs)';
+      }
+      phaseLine.textContent = phaseTxt;
+      tdPhase.appendChild(phaseLine);
+
+      if (j.phase_detail || j.active_pid) {
+        const detLine = document.createElement('div');
+        detLine.className = 'small muted mono';
+        const parts = [];
+        if (j.phase_detail) parts.push(j.phase_detail);
+        if (j.active_pid) parts.push('PID ' + j.active_pid);
+        detLine.textContent = parts.join(' · ');
+        tdPhase.appendChild(detLine);
+      }
+      tr.appendChild(tdPhase);
+
+      // Col 3: Duration & Staging / Outcome
+      const tdProg = document.createElement('td');
+      tdProg.className = 'cell-wrap small';
+      const startMs = Date.parse(j.started_at_utc || '');
+      const endMs = j.finished_at_utc ? Date.parse(j.finished_at_utc) : LIVE_JOBS_SERVER_NOW_MS;
+      const elapsedSecs = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, (endMs - startMs) / 1000) : 0;
+      const durEl = document.createElement('div');
+      durEl.className = 'mono';
+      durEl.textContent = (JOB_IS_DE ? 'Laufzeit: ' : 'Elapsed: ') + formatDurationSecs(elapsedSecs);
+      tdProg.appendChild(durEl);
+
+      if (active && j.staging_bytes_written !== undefined && j.staging_bytes_written !== null) {
+        const stgEl = document.createElement('div');
+        stgEl.style.marginTop = '3px';
+        let stgTxt = (JOB_IS_DE ? 'Staging: ' : 'Staging: ') + formatBytesHuman(j.staging_bytes_written);
+        if (j.staging_file_count !== undefined && j.staging_file_count !== null) {
+          stgTxt += ' (' + j.staging_file_count + (JOB_IS_DE ? (j.staging_file_count === 1 ? ' Datei' : ' Dateien') : (j.staging_file_count === 1 ? ' file' : ' files')) + ')';
+        }
+        if (j.staging_last_modified_utc) {
+          const modMs = Date.parse(j.staging_last_modified_utc);
+          if (Number.isFinite(modMs)) {
+            const ageSecs = Math.max(0, Math.floor((LIVE_JOBS_SERVER_NOW_MS - modMs) / 1000));
+            stgTxt += JOB_IS_DE ? (' · geschrieben vor ' + formatDurationSecs(ageSecs)) : (' · wrote ' + formatDurationSecs(ageSecs) + ' ago');
+          }
+        }
+        stgEl.textContent = stgTxt;
+        tdProg.appendChild(stgEl);
+      } else if (j.summary) {
+        const sumEl = document.createElement('div');
+        sumEl.className = 'muted';
+        sumEl.style.marginTop = '3px';
+        const okCount = Array.isArray(j.summary.succeeded_dbs) ? j.summary.succeeded_dbs.length : 0;
+        const failList = Array.isArray(j.summary.failed_dbs) ? j.summary.failed_dbs : [];
+        if (failList.length > 0) {
+          const firstErr = Array.isArray(failList[0]) ? (failList[0][0] + ': ' + failList[0][1]) : String(failList[0]);
+          sumEl.textContent = (JOB_IS_DE ? 'OK: ' : 'OK: ') + okCount + ' · ' + (JOB_IS_DE ? 'Fehler: ' : 'Failed: ') + failList.length + ' — ' + firstErr.slice(0, 180);
+        } else if (j.state === 'cancelled') {
+          sumEl.textContent = JOB_IS_DE ? 'Vom Benutzer abgebrochen (Staging bereinigt).' : 'Cancelled by operator (staging cleaned).';
+        } else if (okCount > 0) {
+          sumEl.textContent = (JOB_IS_DE ? 'Erfolgreich: ' : 'Succeeded: ') + j.summary.succeeded_dbs.join(', ');
+        } else if (j.summary.alert_decision) {
+          sumEl.textContent = j.summary.alert_decision;
+        }
+        tdProg.appendChild(sumEl);
+      }
+      tr.appendChild(tdProg);
+
+      // Col 4: Actions
+      const tdAct = document.createElement('td');
+      tdAct.className = 'cell-nowrap';
+      const btnGroup = document.createElement('div');
+      btnGroup.style.display = 'flex';
+      btnGroup.style.gap = '6px';
+      btnGroup.style.flexWrap = 'wrap';
+      if (active && j.cancellable && !j.cancel_requested) {
+        const cBtn = document.createElement('button');
+        cBtn.type = 'button';
+        cBtn.className = 'btn btn-danger btn-sm';
+        cBtn.textContent = JOB_IS_DE ? 'Abbrechen' : 'Cancel';
+        cBtn.addEventListener('click', function () { openCancelJobDialog(j); });
+        btnGroup.appendChild(cBtn);
+      } else if (active && j.cancel_requested) {
+        const sp = document.createElement('span');
+        sp.className = 'badge badge-warn';
+        sp.textContent = JOB_IS_DE ? 'Wird gestoppt…' : 'Stopping…';
+        btnGroup.appendChild(sp);
+      }
+      const histLink = document.createElement('a');
+      histLink.className = 'btn btn-secondary btn-sm';
+      histLink.href = '/history?q=' + encodeURIComponent(j.operation_id || '') + '&lang=' + encodeURIComponent(JOB_LANG) + '&theme=' + encodeURIComponent(JOB_THEME);
+      histLink.textContent = JOB_IS_DE ? 'Verlauf' : 'History';
+      btnGroup.appendChild(histLink);
+      tdAct.appendChild(btnGroup);
+      tr.appendChild(tdAct);
+
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+  }
+
+  async function refreshLiveJobs(manual) {
+    clearTimeout(LIVE_JOBS_TIMER);
+    if (document.hidden && !manual) return;
+    let nextDelay = 15000;
+    try {
+      const resp = await fetch('/api/jobs', { cache: 'no-store' });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.ok && Array.isArray(data.jobs)) {
+          LIVE_JOBS_CACHE = data.jobs;
+          const srvNow = Date.parse(data.server_now_utc || '');
+          LIVE_JOBS_SERVER_NOW_MS = Number.isFinite(srvNow) ? srvNow : Date.now();
+          renderLiveJobsCache();
+          if ((data.running_count || 0) > 0 || (data.queued_count || 0) > 0) {
+            nextDelay = 3000;
+          }
+        }
+      }
+    } catch (_) {}
+    if (!document.hidden) {
+      LIVE_JOBS_TIMER = setTimeout(function () { refreshLiveJobs(false); }, nextDelay);
+    }
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      clearTimeout(LIVE_JOBS_TIMER);
+    } else {
+      refreshLiveJobs(false);
+    }
+  });
+  refreshLiveJobs(false);
 </script>
 {% endblock %}

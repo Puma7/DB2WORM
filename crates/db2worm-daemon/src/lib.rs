@@ -15,11 +15,10 @@ pub mod status;
 pub mod updater;
 pub mod web;
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ use db2worm_catalog::CatalogStore;
 use db2worm_core::{AuditEvent, OperationId};
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 pub use benchmark::{
@@ -60,11 +59,11 @@ pub use doctor::{
 pub use executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
     execute_named_backup_job, execute_named_backup_job_with_op_id,
-    execute_named_backup_job_with_options, execute_one_time_disaster_restore,
-    execute_scheduled_action, execute_scheduled_action_with_job_options,
-    execute_scheduled_action_with_options, execute_standby_mirror_task,
-    format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
-    save_observed_worm_level,
+    execute_named_backup_job_with_options, execute_named_backup_job_with_progress,
+    execute_one_time_disaster_restore, execute_scheduled_action,
+    execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
+    execute_standby_mirror_task, format_restore_test_target_label, load_observed_worm_level,
+    promote_standby_mirror_task, save_observed_worm_level,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -80,12 +79,13 @@ pub use jobs::{
 };
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
-    PipelineExecutionOptions, ProducedBackup, StorageTestUploadReport, check_network_gate,
-    cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs,
-    estimate_restore_test_local_work_bytes, execute_automated_restore_test,
-    execute_automated_restore_test_with_timelines, execute_backup_pipeline,
-    execute_backup_pipeline_with_options, list_pending_uploads, open_configured_storage,
-    replay_pending_uploads, upload_worm_test_file, upload_worm_test_file_to_backend,
+    PipelineExecutionOptions, ProducedBackup, STAGING_MARKER_FILE, StorageTestUploadReport,
+    check_network_gate, cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs,
+    cleanup_stale_staging_dirs, estimate_restore_test_local_work_bytes,
+    execute_automated_restore_test, execute_automated_restore_test_with_timelines,
+    execute_backup_pipeline, execute_backup_pipeline_with_options, list_pending_uploads,
+    open_configured_storage, replay_pending_uploads, upload_worm_test_file,
+    upload_worm_test_file_to_backend,
 };
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,
@@ -144,6 +144,386 @@ pub struct BackgroundJobStatus {
     pub started_at_utc: DateTime<Utc>,
     pub finished_at_utc: Option<DateTime<Utc>>,
     pub summary: Option<ActionRunSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_db: Option<String>,
+    #[serde(default)]
+    pub completed_dbs_count: usize,
+    #[serde(default)]
+    pub total_dbs_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_bytes_written: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_file_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_last_modified_utc: Option<DateTime<Utc>>,
+    /// Host-local active staging directory inspected on demand for byte progress; never serialized
+    /// over HTTP JSON so server filesystem paths are not disclosed.
+    #[serde(skip_serializing)]
+    pub active_staging_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub cancellable: bool,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_utc: Option<DateTime<Utc>>,
+}
+
+impl BackgroundJobStatus {
+    fn new_queued(
+        operation_id: OperationId,
+        action: ScheduledAction,
+        job_id: Option<String>,
+        job_name: Option<String>,
+        cancellable: bool,
+    ) -> Self {
+        let now = Utc::now();
+        Self {
+            operation_id,
+            action,
+            state: "queued".to_string(),
+            started_at_utc: now,
+            finished_at_utc: None,
+            summary: None,
+            job_id,
+            job_name,
+            phase: Some("queued".to_string()),
+            phase_detail: None,
+            current_db: None,
+            completed_dbs_count: 0,
+            total_dbs_count: 0,
+            active_pid: None,
+            staging_bytes_written: None,
+            staging_file_count: None,
+            staging_last_modified_utc: None,
+            active_staging_dir: None,
+            cancellable,
+            cancel_requested: false,
+            updated_at_utc: Some(now),
+        }
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.finished_at_utc.is_none()
+            && matches!(self.state.as_str(), "queued" | "running" | "cancelling")
+    }
+
+    #[must_use]
+    fn activity_sort_rank(&self) -> u8 {
+        if self.finished_at_utc.is_some() {
+            0
+        } else if matches!(self.state.as_str(), "running" | "cancelling") {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Non-interruptible commit/finalization phases where operator cancellation is refused cleanly
+/// so database LSN/differential chains and WORM artifacts stay intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProtectedCancelPhase {
+    /// Non-copy-only `BACKUP LOG` is in flight or finalizing — aborting risks an LSN gap.
+    ActiveLog = 1,
+    /// Regular (non-copy-only) MS SQL `BACKUP DATABASE` already updated SQL Server's differential
+    /// base and must finish publishing so subsequent DIFF backups remain restorable.
+    CommittedRegularFull = 2,
+    /// Atomic WORM `.part` upload/rename or dual-check cleanup is in flight.
+    Uploading = 3,
+    /// Restore test execution does not observe cancellation mid-step.
+    RestoreTest = 4,
+}
+
+impl ProtectedCancelPhase {
+    fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ActiveLog),
+            2 => Some(Self::CommittedRegularFull),
+            3 => Some(Self::Uploading),
+            4 => Some(Self::RestoreTest),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot returned by [`JobCoordinator::list_jobs_snapshot`] with full-set aggregate counters
+/// computed BEFORE display truncation so running jobs never vanish behind long queues.
+#[derive(Debug, Clone)]
+pub struct LiveJobsSnapshot {
+    pub jobs: Vec<BackgroundJobStatus>,
+    pub running_count: usize,
+    pub queued_count: usize,
+}
+
+/// Cooperative cancellation signal shared between `JobCoordinator`, `executor`, `pipeline`, and `archiver`.
+#[derive(Debug, Clone)]
+pub struct JobCancelHandle {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    /// Encoded `Option<ProtectedCancelPhase>` (`0` = cancellable, `1..=4` = protected phase).
+    protected_phase: Arc<AtomicU8>,
+}
+
+impl Default for JobCancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JobCancelHandle {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            protected_phase: Arc::new(AtomicU8::new(0)),
+        }
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    #[must_use]
+    pub fn cancel_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    pub fn set_protected_phase(&self, phase: Option<ProtectedCancelPhase>) {
+        let code = phase.map_or(0, |p| p as u8);
+        self.protected_phase.store(code, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn protected_phase(&self) -> Option<ProtectedCancelPhase> {
+        ProtectedCancelPhase::from_u8(self.protected_phase.load(Ordering::Acquire))
+    }
+
+    pub fn set_irreplaceable_log_active(&self, active: bool) {
+        if active {
+            self.set_protected_phase(Some(ProtectedCancelPhase::ActiveLog));
+        } else if self.protected_phase() == Some(ProtectedCancelPhase::ActiveLog) {
+            self.set_protected_phase(None);
+        }
+    }
+
+    #[must_use]
+    pub fn is_irreplaceable_log_active(&self) -> bool {
+        self.protected_phase() == Some(ProtectedCancelPhase::ActiveLog)
+    }
+
+    pub async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+            if self.is_cancelled() {
+                return;
+            }
+        }
+    }
+}
+
+/// Lightweight cloneable handle passed into running backup pipelines for live phase, DB, PID,
+/// staging-byte observability, and cooperative cancellation.
+#[derive(Debug, Clone)]
+pub struct JobProgressHandle {
+    op_id: OperationId,
+    jobs: Arc<Mutex<HashMap<String, BackgroundJobStatus>>>,
+    cancel: JobCancelHandle,
+}
+
+impl JobProgressHandle {
+    #[must_use]
+    pub fn cancel_handle(&self) -> &JobCancelHandle {
+        &self.cancel
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub async fn wait_cancelled(&self) {
+        self.cancel.wait_cancelled().await;
+    }
+
+    /// Waits for operator cancellation ONLY while no protected commit phase is active.
+    pub async fn wait_cancelled_while_unprotected(&self) {
+        loop {
+            self.cancel.wait_cancelled().await;
+            if self.cancel.protected_phase().is_none() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+
+    pub fn set_protected_phase(&self, phase: Option<ProtectedCancelPhase>) {
+        self.cancel.set_protected_phase(phase);
+    }
+
+    #[must_use]
+    pub fn protected_phase(&self) -> Option<ProtectedCancelPhase> {
+        self.cancel.protected_phase()
+    }
+
+    pub fn set_irreplaceable_log_active(&self, active: bool) {
+        self.cancel.set_irreplaceable_log_active(active);
+    }
+
+    pub fn set_phase(&self, phase: &str, detail: Option<String>) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.phase = Some(phase.to_string());
+            if detail.is_some() {
+                entry.phase_detail = detail;
+            }
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    pub fn set_current_db(&self, db: Option<String>, completed: usize, total: usize) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.current_db = db;
+            entry.completed_dbs_count = completed;
+            entry.total_dbs_count = total;
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    pub fn set_staging_dir(&self, dir: Option<PathBuf>) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.active_staging_dir = dir;
+            if entry.active_staging_dir.is_none() {
+                entry.staging_bytes_written = None;
+                entry.staging_file_count = None;
+                entry.staging_last_modified_utc = None;
+            }
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    pub fn set_active_pid(&self, pid: Option<u32>) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.active_pid = pid;
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+}
+
+/// Outcome returned by [`JobCoordinator::cancel_job`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelJobOutcome {
+    /// Job was still queued (had not started executing) and was cancelled immediately.
+    CancelledImmediately,
+    /// Job is actively executing and has been signalled to abort cleanly & clean staging.
+    CancellationRequested,
+    /// Job is currently inside an irreplaceable non-copy-only `BACKUP LOG` commit window and cannot be aborted.
+    ProtectedActiveLog,
+    /// Regular (non-copy-only) MS SQL `FULL` has already updated the differential base and must finish publishing.
+    ProtectedRegularFull,
+    /// Atomic WORM upload/cleanup is in flight and cannot be interrupted without risking a locked `.part` file.
+    ProtectedUploading,
+    /// Job already finished with the given terminal state.
+    AlreadyFinished(String),
+    /// Job is not cancellable (e.g., an internal atomic cutover/promote or restore-test phase).
+    NotCancellable,
+    /// No tracked job matches the provided operation ID.
+    NotFound,
+}
+
+/// Inspects an active per-operation staging directory (capped at 64 entries, non-recursive) to
+/// compute live bytes written, file count, and latest write timestamp without exposing server paths.
+#[must_use]
+pub fn inspect_staging_dir_progress(dir: &Path) -> Option<(u64, usize, Option<DateTime<Utc>>)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut total_bytes: u64 = 0;
+    let mut file_count: usize = 0;
+    let mut latest_mod: Option<DateTime<Utc>> = None;
+    for entry in entries.take(64).flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy() == STAGING_MARKER_FILE {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        file_count += 1;
+        if let Ok(mod_time) = meta.modified() {
+            let dt: DateTime<Utc> = mod_time.into();
+            if latest_mod.is_none_or(|prev| dt > prev) {
+                latest_mod = Some(dt);
+            }
+        }
+    }
+    Some((total_bytes, file_count, latest_mod))
+}
+
+fn non_overlap_key_for_action(
+    scope: &str,
+    action: ScheduledAction,
+    allow_cutover_override: bool,
+) -> Option<String> {
+    if allow_cutover_override {
+        return None;
+    }
+    match action {
+        ScheduledAction::FullCopyOnly | ScheduledAction::FullRegular => {
+            Some(format!("{scope}:full"))
+        }
+        ScheduledAction::Diff => Some(format!("{scope}:diff")),
+        ScheduledAction::RestoreTest => Some(format!("{scope}:restore_test")),
+        // LOGs only deduplicate while queued so an ongoing FULL never drops a scheduled LOG window.
+        ScheduledAction::Log => None,
+    }
+}
+
+fn infer_serialized_task_label(dedup_key: &str) -> String {
+    let lower = dedup_key.trim().to_ascii_lowercase();
+    if lower.starts_with("benchmark:") {
+        "Compression Benchmark".to_string()
+    } else if lower.starts_with("cutover:") {
+        "Guided Cutover".to_string()
+    } else if lower.starts_with("reconstruct:") {
+        "WORM Catalog Reconstruction".to_string()
+    } else if lower.starts_with("promote:") {
+        "Hotspare Failover Promote".to_string()
+    } else {
+        dedup_key.to_string()
+    }
 }
 
 const MAX_RETAINED_COORDINATOR_JOBS: usize = 256;
@@ -152,9 +532,12 @@ struct RunningCountGuard {
     counter: Arc<AtomicUsize>,
     jobs: Arc<Mutex<HashMap<String, BackgroundJobStatus>>>,
     queued_keys: Arc<Mutex<HashMap<String, OperationId>>>,
+    active_non_overlap_keys: Arc<Mutex<HashMap<String, OperationId>>>,
+    cancel_handles: Arc<Mutex<HashMap<String, JobCancelHandle>>>,
     active_standby_tasks: Arc<Mutex<HashSet<String>>>,
     op_id: OperationId,
     dedup_key: String,
+    non_overlap_key: Option<String>,
     standby_task_key: Option<String>,
     completed: bool,
 }
@@ -174,6 +557,19 @@ impl Drop for RunningCountGuard {
                 q.remove(&self.dedup_key);
             }
         }
+        if let Some(ref no_key) = self.non_overlap_key {
+            let mut active = self
+                .active_non_overlap_keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if active.get(no_key).copied() == Some(self.op_id) {
+                active.remove(no_key);
+            }
+        }
+        self.cancel_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.op_id.to_string());
         if let Some(ref sb_key) = self.standby_task_key {
             self.active_standby_tasks
                 .lock()
@@ -186,7 +582,11 @@ impl Drop for RunningCountGuard {
                 && entry.finished_at_utc.is_none()
             {
                 entry.state = "panicked".to_string();
+                entry.phase = Some("failed".to_string());
+                entry.active_pid = None;
+                entry.active_staging_dir = None;
                 entry.finished_at_utc = Some(Utc::now());
+                entry.updated_at_utc = entry.finished_at_utc;
             }
         }
     }
@@ -195,7 +595,9 @@ impl Drop for RunningCountGuard {
 /// Daemon-owned background job coordinator (#13, #60, #61, #62, #88, #104, #124):
 /// - Owns manual & scheduled backup jobs (legacy & named `[[jobs]]`), standby syncs, and operator
 ///   tasks so closing a browser tab never aborts an active run.
-/// - Serializes execution per job lock and atomically coalesces duplicate queued `(scope, action)` dispatches.
+/// - Serializes execution on `execution_lock`, atomically coalesces duplicate queued `(scope, action)`
+///   dispatches, and prevents overlapping FULL/DIFF/RestoreTest jobs from stacking behind an active run.
+/// - Tracks live phases, active DBs, subprocess PIDs, staging byte progress, and safe operator cancellation.
 /// - Caps retained job statuses (256) with O(1) lookup, panic-safe RAII `running_count`/key release,
 ///   and non-wedging eviction of finished entries.
 /// - Exposes last scheduler tick timestamp and running job count to `/health`.
@@ -205,6 +607,8 @@ pub struct JobCoordinator {
     jobs: Arc<Mutex<HashMap<String, BackgroundJobStatus>>>,
     job_order: Mutex<VecDeque<String>>,
     queued_keys: Arc<Mutex<HashMap<String, OperationId>>>,
+    active_non_overlap_keys: Arc<Mutex<HashMap<String, OperationId>>>,
+    cancel_handles: Arc<Mutex<HashMap<String, JobCancelHandle>>>,
     active_standby_tasks: Arc<Mutex<HashSet<String>>>,
     last_standby_dispatched: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     last_tick_utc: Mutex<Option<DateTime<Utc>>>,
@@ -226,6 +630,8 @@ impl JobCoordinator {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             job_order: Mutex::new(VecDeque::new()),
             queued_keys: Arc::new(Mutex::new(HashMap::new())),
+            active_non_overlap_keys: Arc::new(Mutex::new(HashMap::new())),
+            cancel_handles: Arc::new(Mutex::new(HashMap::new())),
             active_standby_tasks: Arc::new(Mutex::new(HashSet::new())),
             last_standby_dispatched: Arc::new(Mutex::new(HashMap::new())),
             last_tick_utc: Mutex::new(None),
@@ -304,25 +710,208 @@ impl JobCoordinator {
             .cloned()
     }
 
-    fn reserve_dedup_key(&self, dedup_key: &str) -> Result<OperationId, OperationId> {
-        let mut q = self.queued_keys.lock().unwrap_or_else(|p| p.into_inner());
-        match q.entry(dedup_key.to_string()) {
-            Entry::Occupied(occ) => Err(*occ.get()),
-            Entry::Vacant(vac) => {
-                let op_id = OperationId::new();
-                vac.insert(op_id);
-                Ok(op_id)
-            }
+    /// Returns a job status enriched with live staging-folder byte progress (blocking filesystem
+    /// stat — call via `spawn_blocking` from HTTP handlers).
+    #[must_use]
+    pub fn job_status_with_live_stats(&self, id: &str) -> Option<BackgroundJobStatus> {
+        let mut status = self.job_status_by_str(id)?;
+        Self::hydrate_live_staging_stats(&mut status);
+        Some(status)
+    }
+
+    /// Lists up to `limit` tracked coordinator jobs, pinning running/cancelling entries strictly
+    /// above queued entries and newest finished entries, while returning accurate `running_count`
+    /// and `queued_count` across the full tracked set before truncation.
+    #[must_use]
+    pub fn list_jobs_snapshot(&self, limit: usize) -> LiveJobsSnapshot {
+        let mut list: Vec<BackgroundJobStatus> = {
+            let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            let order = self.job_order.lock().unwrap_or_else(|p| p.into_inner());
+            order
+                .iter()
+                .rev()
+                .filter_map(|k| jobs.get(k).cloned())
+                .collect()
+        };
+        let running_count = list
+            .iter()
+            .filter(|j| {
+                j.finished_at_utc.is_none() && matches!(j.state.as_str(), "running" | "cancelling")
+            })
+            .count();
+        let queued_count = list
+            .iter()
+            .filter(|j| j.finished_at_utc.is_none() && j.state == "queued")
+            .count();
+        list.sort_by(|a, b| {
+            b.activity_sort_rank()
+                .cmp(&a.activity_sort_rank())
+                .then_with(|| b.started_at_utc.cmp(&a.started_at_utc))
+        });
+        list.truncate(limit);
+        for item in &mut list {
+            Self::hydrate_live_staging_stats(item);
         }
+        LiveJobsSnapshot {
+            jobs: list,
+            running_count,
+            queued_count,
+        }
+    }
+
+    /// Lists up to `limit` tracked coordinator jobs enriched with live staging-folder progress.
+    #[must_use]
+    pub fn list_jobs_with_live_stats(&self, limit: usize) -> Vec<BackgroundJobStatus> {
+        self.list_jobs_snapshot(limit).jobs
+    }
+
+    fn hydrate_live_staging_stats(status: &mut BackgroundJobStatus) {
+        if status.is_active()
+            && let Some(ref dir) = status.active_staging_dir
+            && let Some((bytes, count, last_mod)) = inspect_staging_dir_progress(dir)
+        {
+            status.staging_bytes_written = Some(bytes);
+            status.staging_file_count = Some(count);
+            status.staging_last_modified_utc = last_mod;
+        }
+    }
+
+    /// Requests safe cancellation of a queued or running job.
+    ///
+    /// Refuses cancellation when an irreplaceable non-copy-only `BACKUP LOG` is in flight so LSN
+    /// chains are never broken. Queued jobs cancel immediately without acquiring `execution_lock`.
+    pub fn cancel_job(&self, id: &str, catalog: &Mutex<CatalogStore>) -> CancelJobOutcome {
+        let key = id.trim();
+        let cancel_opt = self
+            .cancel_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned();
+
+        let (op_id, label, action, outcome) = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = jobs.get_mut(key) else {
+                return CancelJobOutcome::NotFound;
+            };
+            if entry.finished_at_utc.is_some() {
+                return CancelJobOutcome::AlreadyFinished(entry.state.clone());
+            }
+            if !entry.cancellable {
+                return CancelJobOutcome::NotCancellable;
+            }
+            let Some(handle) = cancel_opt else {
+                return CancelJobOutcome::AlreadyFinished(entry.state.clone());
+            };
+            if let Some(protected) = handle.protected_phase() {
+                return match protected {
+                    ProtectedCancelPhase::ActiveLog => CancelJobOutcome::ProtectedActiveLog,
+                    ProtectedCancelPhase::CommittedRegularFull => {
+                        CancelJobOutcome::ProtectedRegularFull
+                    }
+                    ProtectedCancelPhase::Uploading => CancelJobOutcome::ProtectedUploading,
+                    ProtectedCancelPhase::RestoreTest => CancelJobOutcome::NotCancellable,
+                };
+            }
+            handle.request_cancel();
+            entry.cancel_requested = true;
+            let now = Utc::now();
+            entry.updated_at_utc = Some(now);
+            let lbl = entry
+                .job_name
+                .clone()
+                .or_else(|| entry.job_id.clone())
+                .unwrap_or_else(|| format!("{:?}", entry.action));
+            let act = entry.action;
+            let oid = entry.operation_id;
+            let out = if entry.state == "queued" {
+                entry.state = "cancelled".to_string();
+                entry.phase = Some("cancelled".to_string());
+                entry.finished_at_utc = Some(now);
+                entry.summary = Some(ActionRunSummary {
+                    operation_id: oid,
+                    action: act,
+                    succeeded_dbs: Vec::new(),
+                    failed_dbs: Vec::new(),
+                    preflight_warnings: vec!["Cancelled by operator while queued".to_string()],
+                    alert_decision: "cancelled".to_string(),
+                    dead_man_pinged: false,
+                });
+                CancelJobOutcome::CancelledImmediately
+            } else {
+                entry.state = "cancelling".to_string();
+                CancelJobOutcome::CancellationRequested
+            };
+            (oid, lbl, act, out)
+        };
+
+        if outcome == CancelJobOutcome::CancelledImmediately {
+            self.queued_keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|_, v| *v != op_id);
+            self.active_non_overlap_keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|_, v| *v != op_id);
+        }
+
+        if let Ok(cat) = catalog.lock() {
+            let msg = match outcome {
+                CancelJobOutcome::CancelledImmediately => {
+                    format!("{label} ({action:?}) cancelled by operator while queued")
+                }
+                _ => format!("{label} ({action:?}) cancellation requested by operator"),
+            };
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "job.cancelled",
+                "CANCELLED",
+                msg,
+            ));
+        }
+        outcome
+    }
+
+    fn reserve_job_slot(
+        &self,
+        dedup_key: &str,
+        non_overlap_key: Option<&str>,
+    ) -> Result<OperationId, OperationId> {
+        let mut q = self.queued_keys.lock().unwrap_or_else(|p| p.into_inner());
+        let mut active = self
+            .active_non_overlap_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(&existing) = q.get(dedup_key) {
+            return Err(existing);
+        }
+        if let Some(no_key) = non_overlap_key
+            && let Some(&existing) = active.get(no_key)
+        {
+            return Err(existing);
+        }
+        let op_id = OperationId::new();
+        q.insert(dedup_key.to_string(), op_id);
+        if let Some(no_key) = non_overlap_key {
+            active.insert(no_key.to_string(), op_id);
+        }
+        Ok(op_id)
     }
 
     fn make_run_guard(
         &self,
         op_id: OperationId,
         dedup_key: String,
+        non_overlap_key: Option<String>,
         standby_task_key: Option<String>,
+        cancel_handle: JobCancelHandle,
     ) -> RunningCountGuard {
         self.running_count.fetch_add(1, Ordering::SeqCst);
+        self.cancel_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(op_id.to_string(), cancel_handle);
         if let Some(ref sb_key) = standby_task_key {
             self.active_standby_tasks
                 .lock()
@@ -333,11 +922,26 @@ impl JobCoordinator {
             counter: Arc::clone(&self.running_count),
             jobs: Arc::clone(&self.jobs),
             queued_keys: Arc::clone(&self.queued_keys),
+            active_non_overlap_keys: Arc::clone(&self.active_non_overlap_keys),
+            cancel_handles: Arc::clone(&self.cancel_handles),
             active_standby_tasks: Arc::clone(&self.active_standby_tasks),
             op_id,
             dedup_key,
+            non_overlap_key,
             standby_task_key,
             completed: false,
+        }
+    }
+
+    fn make_progress_handle(
+        &self,
+        op_id: OperationId,
+        cancel: JobCancelHandle,
+    ) -> JobProgressHandle {
+        JobProgressHandle {
+            op_id,
+            jobs: Arc::clone(&self.jobs),
+            cancel,
         }
     }
 
@@ -360,33 +964,87 @@ impl JobCoordinator {
         }
     }
 
-    fn mark_running(&self, op_id: OperationId, dedup_key: &str) {
+    fn mark_running(&self, op_id: OperationId, dedup_key: &str, catalog: &Mutex<CatalogStore>) {
         {
             let mut q = self.queued_keys.lock().unwrap_or_else(|p| p.into_inner());
             if q.get(dedup_key).copied() == Some(op_id) {
                 q.remove(dedup_key);
             }
         }
-        if let Some(entry) = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(&op_id.to_string())
+        let started_detail = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = jobs.get_mut(&op_id.to_string()) {
+                let now = Utc::now();
+                entry.state = "running".to_string();
+                entry.phase = Some("preflight".to_string());
+                entry.updated_at_utc = Some(now);
+                let label = entry
+                    .job_name
+                    .clone()
+                    .or_else(|| entry.job_id.clone())
+                    .unwrap_or_else(|| format!("{:?}", entry.action));
+                Some((label, entry.action))
+            } else {
+                None
+            }
+        };
+        if let Some((label, action)) = started_detail
+            && let Ok(cat) = catalog.lock()
         {
-            entry.state = "running".to_string();
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "job.started",
+                format!("{label} ({action:?}) started"),
+            ));
+        }
+    }
+
+    fn mark_cancelled_before_start(&self, op_id: OperationId, action: ScheduledAction) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&op_id.to_string())
+            && entry.finished_at_utc.is_none()
+        {
+            let now = Utc::now();
+            entry.state = "cancelled".to_string();
+            entry.phase = Some("cancelled".to_string());
+            entry.cancel_requested = true;
+            entry.active_pid = None;
+            entry.active_staging_dir = None;
+            entry.finished_at_utc = Some(now);
+            entry.updated_at_utc = Some(now);
+            entry.summary = Some(ActionRunSummary {
+                operation_id: op_id,
+                action,
+                succeeded_dbs: Vec::new(),
+                failed_dbs: Vec::new(),
+                preflight_warnings: vec!["Cancelled by operator before start".to_string()],
+                alert_decision: "cancelled".to_string(),
+                dead_man_pinged: false,
+            });
         }
     }
 
     fn finish_job_entry(&self, op_id: OperationId, summary: ActionRunSummary) {
-        let final_state = if summary.failed_dbs.is_empty() {
+        let is_cancelled = summary.alert_decision == "cancelled";
+        let final_state = if is_cancelled {
+            "cancelled"
+        } else if summary.failed_dbs.is_empty() {
             "completed"
         } else {
             "failed"
         };
+        let now = Utc::now();
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&op_id.to_string()) {
             entry.state = final_state.to_string();
-            entry.finished_at_utc = Some(Utc::now());
+            entry.phase = Some(final_state.to_string());
+            entry.active_pid = None;
+            entry.active_staging_dir = None;
+            entry.staging_bytes_written = None;
+            entry.staging_file_count = None;
+            entry.staging_last_modified_utc = None;
+            entry.finished_at_utc = Some(now);
+            entry.updated_at_utc = Some(now);
             entry.summary = Some(summary);
         }
     }
@@ -404,29 +1062,53 @@ impl JobCoordinator {
         allow_cutover_override: bool,
     ) -> OperationId {
         let dedup_key = format!("legacy:{action:?}:{allow_cutover_override}");
-        let op_id = match self.reserve_dedup_key(&dedup_key) {
+        let non_overlap_key = non_overlap_key_for_action("legacy", action, allow_cutover_override);
+        let op_id = match self.reserve_job_slot(&dedup_key, non_overlap_key.as_deref()) {
             Ok(id) => id,
             Err(existing) => return existing,
         };
+        let cancel_handle = JobCancelHandle::new();
         self.record_job_entry(
             op_id,
-            BackgroundJobStatus {
-                operation_id: op_id,
+            BackgroundJobStatus::new_queued(
+                op_id,
                 action,
-                state: "queued".to_string(),
-                started_at_utc: Utc::now(),
-                finished_at_utc: None,
-                summary: None,
-            },
+                None,
+                Some(format!("Legacy {action:?}")),
+                true,
+            ),
         );
-        let mut run_guard = self.make_run_guard(op_id, dedup_key.clone(), None);
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard = self.make_run_guard(
+            op_id,
+            dedup_key.clone(),
+            non_overlap_key,
+            None,
+            cancel_handle.clone(),
+        );
         let exec_lock = Arc::clone(&self.execution_lock);
         tokio::spawn(async move {
-            let _guard = exec_lock.lock().await;
-            state.coordinator.mark_running(op_id, &dedup_key);
+            let _guard = tokio::select! {
+                biased;
+                () = cancel_handle.wait_cancelled() => {
+                    state.coordinator.mark_cancelled_before_start(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
+                g = exec_lock.lock() => g,
+            };
+            if cancel_handle.is_cancelled() {
+                state.coordinator.mark_cancelled_before_start(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
+            state
+                .coordinator
+                .mark_running(op_id, &dedup_key, &state.catalog);
             let cfg_snap = state.config_snapshot();
             let opts = JobExecutionOptions {
                 operation_id: Some(op_id),
+                progress: Some(progress),
                 ..JobExecutionOptions::default()
             };
             let summary = execute_scheduled_action_with_job_options(
@@ -438,6 +1120,7 @@ impl JobCoordinator {
             )
             .await;
             let trigger_standby = !summary.succeeded_dbs.is_empty()
+                && summary.alert_decision != "cancelled"
                 && !matches!(action, ScheduledAction::RestoreTest);
             state.coordinator.finish_job_entry(op_id, summary);
             run_guard.mark_completed();
@@ -467,7 +1150,7 @@ impl JobCoordinator {
     }
 
     /// Spawns a daemon-owned named `[[jobs]]` execution serialized on `execution_lock`, tracked in
-    /// `/jobs/{id}` & `/health`, and drained cleanly on shutdown (#88).
+    /// `/jobs/{id}`, `/api/jobs`, & `/health`, and drained cleanly on shutdown (#88).
     pub fn spawn_named_job(
         &self,
         state: Arc<AppState>,
@@ -485,41 +1168,72 @@ impl JobCoordinator {
         action: ScheduledAction,
         allow_cutover_override: bool,
     ) -> OperationId {
-        let dedup_key = format!(
-            "job:{}:{action:?}:{allow_cutover_override}",
-            job_id.trim().to_ascii_lowercase()
-        );
-        let op_id = match self.reserve_dedup_key(&dedup_key) {
+        let job_slug = job_id.trim().to_ascii_lowercase();
+        let dedup_key = format!("job:{job_slug}:{action:?}:{allow_cutover_override}");
+        let non_overlap_key =
+            non_overlap_key_for_action(&format!("job:{job_slug}"), action, allow_cutover_override);
+        let op_id = match self.reserve_job_slot(&dedup_key, non_overlap_key.as_deref()) {
             Ok(id) => id,
             Err(existing) => return existing,
         };
+        let resolved_job_name = state
+            .config_snapshot()
+            .jobs
+            .iter()
+            .find(|j| j.id.eq_ignore_ascii_case(job_id.trim()))
+            .map(|j| j.name.clone())
+            .unwrap_or_else(|| job_id.clone());
+        let cancel_handle = JobCancelHandle::new();
         self.record_job_entry(
             op_id,
-            BackgroundJobStatus {
-                operation_id: op_id,
+            BackgroundJobStatus::new_queued(
+                op_id,
                 action,
-                state: "queued".to_string(),
-                started_at_utc: Utc::now(),
-                finished_at_utc: None,
-                summary: None,
-            },
+                Some(job_id.clone()),
+                Some(resolved_job_name),
+                true,
+            ),
         );
-        let mut run_guard = self.make_run_guard(op_id, dedup_key.clone(), None);
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard = self.make_run_guard(
+            op_id,
+            dedup_key.clone(),
+            non_overlap_key,
+            None,
+            cancel_handle.clone(),
+        );
         let exec_lock = Arc::clone(&self.execution_lock);
         tokio::spawn(async move {
-            let _guard = exec_lock.lock().await;
-            state.coordinator.mark_running(op_id, &dedup_key);
+            let _guard = tokio::select! {
+                biased;
+                () = cancel_handle.wait_cancelled() => {
+                    state.coordinator.mark_cancelled_before_start(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
+                g = exec_lock.lock() => g,
+            };
+            if cancel_handle.is_cancelled() {
+                state.coordinator.mark_cancelled_before_start(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
+            state
+                .coordinator
+                .mark_running(op_id, &dedup_key, &state.catalog);
             let cfg_snap = state.config_snapshot();
-            let summary = execute_named_backup_job_with_options(
+            let summary = execute_named_backup_job_with_progress(
                 &cfg_snap,
                 &state.catalog,
                 &job_id,
                 action,
                 op_id,
                 allow_cutover_override,
+                Some(progress),
             )
             .await;
             let trigger_standby = !summary.succeeded_dbs.is_empty()
+                && summary.alert_decision != "cancelled"
                 && !matches!(action, ScheduledAction::RestoreTest);
             state.coordinator.finish_job_entry(op_id, summary);
             run_guard.mark_completed();
@@ -567,26 +1281,33 @@ impl JobCoordinator {
             target_connection_id.trim().to_ascii_lowercase(),
             req.target_database.trim().to_ascii_lowercase()
         );
-        let op_id = match self.reserve_dedup_key(&dedup_key) {
+        let op_id = match self.reserve_job_slot(&dedup_key, None) {
             Ok(id) => id,
             Err(existing) => return existing,
         };
+        let cancel_handle = JobCancelHandle::new();
+        let label = format!("Disaster Restore ({})", req.target_database);
         self.record_job_entry(
             op_id,
-            BackgroundJobStatus {
-                operation_id: op_id,
-                action: ScheduledAction::RestoreTest,
-                state: "queued".to_string(),
-                started_at_utc: Utc::now(),
-                finished_at_utc: None,
-                summary: None,
-            },
+            BackgroundJobStatus::new_queued(
+                op_id,
+                ScheduledAction::RestoreTest,
+                Some(target_connection_id.clone()),
+                Some(label),
+                false,
+            ),
         );
-        let mut run_guard = self.make_run_guard(op_id, dedup_key.clone(), None);
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard =
+            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle);
         let exec_lock = Arc::clone(&self.execution_lock);
         tokio::spawn(async move {
             let _guard = exec_lock.lock().await;
-            state.coordinator.mark_running(op_id, &dedup_key);
+            state
+                .coordinator
+                .mark_running(op_id, &dedup_key, &state.catalog);
+            progress.set_phase("restore_test", Some(req.target_database.clone()));
+            progress.set_current_db(Some(req.target_database.clone()), 0, 1);
             let cfg_snap = state.config_snapshot();
             let outcome = execute_one_time_disaster_restore(
                 &cfg_snap,
@@ -644,27 +1365,44 @@ impl JobCoordinator {
     ) -> OperationId {
         let task_norm = task_id.trim().to_ascii_lowercase();
         let dedup_key = format!("standby:{task_norm}:{force_verify}");
-        let op_id = match self.reserve_dedup_key(&dedup_key) {
+        let op_id = match self.reserve_job_slot(&dedup_key, None) {
             Ok(id) => id,
             Err(existing) => return existing,
         };
+        let resolved_name = state
+            .config_snapshot()
+            .restore_tasks
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+            .map(|t| format!("Hotspare: {}", t.name))
+            .unwrap_or_else(|| format!("Hotspare: {task_id}"));
         self.record_standby_dispatch(&task_id, Utc::now());
+        let cancel_handle = JobCancelHandle::new();
         self.record_job_entry(
             op_id,
-            BackgroundJobStatus {
-                operation_id: op_id,
-                action: ScheduledAction::RestoreTest,
-                state: "queued".to_string(),
-                started_at_utc: Utc::now(),
-                finished_at_utc: None,
-                summary: None,
-            },
+            BackgroundJobStatus::new_queued(
+                op_id,
+                ScheduledAction::RestoreTest,
+                Some(task_id.clone()),
+                Some(resolved_name),
+                false,
+            ),
         );
-        let mut run_guard = self.make_run_guard(op_id, dedup_key.clone(), Some(task_norm));
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard = self.make_run_guard(
+            op_id,
+            dedup_key.clone(),
+            None,
+            Some(task_norm),
+            cancel_handle,
+        );
         let exec_lock = Arc::clone(&self.execution_lock);
         tokio::spawn(async move {
             let _guard = exec_lock.lock().await;
-            state.coordinator.mark_running(op_id, &dedup_key);
+            state
+                .coordinator
+                .mark_running(op_id, &dedup_key, &state.catalog);
+            progress.set_phase("standby", None);
             let cfg_snap = state.config_snapshot();
             let sb_summary = execute_standby_mirror_task(
                 &cfg_snap,
@@ -703,26 +1441,28 @@ impl JobCoordinator {
         F: FnOnce(Arc<AppState>, OperationId) -> Fut + Send + 'static,
         Fut: Future<Output = ActionRunSummary> + Send + 'static,
     {
-        let op_id = match self.reserve_dedup_key(&dedup_key) {
+        let op_id = match self.reserve_job_slot(&dedup_key, None) {
             Ok(id) => id,
             Err(existing) => return existing,
         };
+        let label = infer_serialized_task_label(&dedup_key);
+        let cancel_handle = JobCancelHandle::new();
         self.record_job_entry(
             op_id,
-            BackgroundJobStatus {
-                operation_id: op_id,
-                action,
-                state: "queued".to_string(),
-                started_at_utc: Utc::now(),
-                finished_at_utc: None,
-                summary: None,
-            },
+            BackgroundJobStatus::new_queued(op_id, action, None, Some(label), false),
         );
-        let mut run_guard = self.make_run_guard(op_id, dedup_key.clone(), None);
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard =
+            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle);
         let exec_lock = Arc::clone(&self.execution_lock);
         tokio::spawn(async move {
             let _guard = exec_lock.lock().await;
-            state.coordinator.mark_running(op_id, &dedup_key);
+            state
+                .coordinator
+                .mark_running(op_id, &dedup_key, &state.catalog);
+            if dedup_key.starts_with("benchmark:") {
+                progress.set_phase("benchmark", None);
+            }
             let summary = task_fn(Arc::clone(&state), op_id).await;
             state.coordinator.finish_job_entry(op_id, summary);
             run_guard.mark_completed();
@@ -957,14 +1697,29 @@ pub async fn run_daemon_server_with_ready(
         ready_cb();
     }
 
-    // Run stale restore-test/standby_work cleanup & old catalog pruning off the startup path,
-    // serialized under `execution_lock` so cleanup NEVER races with an active job (#102, #104, #124).
+    // Run stale restore-test/standby_work & orphaned FULL/DIFF staging cleanup & old catalog pruning
+    // off the startup path, serialized under `execution_lock` so cleanup NEVER races with an active job (#102, #104, #124).
+    let custom_staging_roots: Vec<PathBuf> = state
+        .config_snapshot()
+        .jobs
+        .iter()
+        .filter_map(|j| j.options.temp_staging_dir.clone())
+        .collect();
     let prune_state = Arc::clone(&state);
     tokio::spawn(async move {
         let _exec_guard = prune_state.coordinator.execution_lock().lock_owned().await;
         let prune_state_blocking = Arc::clone(&prune_state);
         let _ = tokio::task::spawn_blocking(move || {
-            cleanup_stale_restore_test_dirs(&cleanup_data_dir);
+            let cleaned = cleanup_stale_staging_dirs(&cleanup_data_dir, &custom_staging_roots);
+            if cleaned > 0
+                && let Ok(cat) = prune_state_blocking.catalog.lock()
+            {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "staging.orphan_cleaned",
+                    format!("Cleaned {cleaned} orphaned staging/transient directory(s) on startup"),
+                ));
+            }
             let _ = std::fs::remove_dir_all(cleanup_data_dir.join("standby_work"));
             if let Ok(cat) = prune_state_blocking.catalog.lock() {
                 let _ = cat.prune_old_records(90, 90, Utc::now());
@@ -1235,5 +1990,128 @@ mod watermark_tests {
         // Corrupt JSON recovers safely to None.
         std::fs::write(dir.path().join(SCHEDULER_WATERMARK_FILE), b"{corrupt").unwrap();
         assert!(load_scheduler_watermark(dir.path(), now).is_none());
+    }
+
+    #[test]
+    fn coordinator_cancel_protects_active_log_and_labels_tasks() {
+        assert_eq!(
+            infer_serialized_task_label("benchmark:123"),
+            "Compression Benchmark"
+        );
+        assert_eq!(infer_serialized_task_label("cutover:all"), "Guided Cutover");
+        assert_eq!(
+            infer_serialized_task_label("reconstruct:nas"),
+            "WORM Catalog Reconstruction"
+        );
+        assert_eq!(
+            infer_serialized_task_label("promote:t1"),
+            "Hotspare Failover Promote"
+        );
+        assert_eq!(infer_serialized_task_label("custom:op"), "custom:op");
+
+        assert_eq!(
+            non_overlap_key_for_action("job:erp", ScheduledAction::FullCopyOnly, false).as_deref(),
+            Some("job:erp:full")
+        );
+        assert_eq!(
+            non_overlap_key_for_action("job:erp", ScheduledAction::FullRegular, false).as_deref(),
+            Some("job:erp:full")
+        );
+        assert!(
+            non_overlap_key_for_action("job:erp", ScheduledAction::FullRegular, true).is_none()
+        );
+        assert!(non_overlap_key_for_action("job:erp", ScheduledAction::Log, false).is_none());
+
+        let coord = JobCoordinator::new();
+        let cat = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        assert_eq!(
+            coord.cancel_job("01MISSING00000000000000000", &cat),
+            CancelJobOutcome::NotFound
+        );
+
+        let log_op = OperationId::new();
+        let cancel_handle = JobCancelHandle::new();
+        cancel_handle.set_irreplaceable_log_active(true);
+        let mut status = BackgroundJobStatus::new_queued(
+            log_op,
+            ScheduledAction::Log,
+            Some("erp".to_string()),
+            Some("ERP Nightly".to_string()),
+            true,
+        );
+        status.state = "running".to_string();
+        coord.record_job_entry(log_op, status);
+        let _guard = coord.make_run_guard(
+            log_op,
+            "job:erp:Log:false".to_string(),
+            None,
+            None,
+            cancel_handle.clone(),
+        );
+        assert_eq!(
+            coord.cancel_job(&log_op.to_string(), &cat),
+            CancelJobOutcome::ProtectedActiveLog
+        );
+        assert!(!cancel_handle.is_cancelled());
+
+        // Committed regular FULL, active upload, and RestoreTest phases refuse cancellation cleanly
+        cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::CommittedRegularFull));
+        assert_eq!(
+            coord.cancel_job(&log_op.to_string(), &cat),
+            CancelJobOutcome::ProtectedRegularFull
+        );
+        cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::Uploading));
+        assert_eq!(
+            coord.cancel_job(&log_op.to_string(), &cat),
+            CancelJobOutcome::ProtectedUploading
+        );
+        cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::RestoreTest));
+        assert_eq!(
+            coord.cancel_job(&log_op.to_string(), &cat),
+            CancelJobOutcome::NotCancellable
+        );
+        assert!(!cancel_handle.is_cancelled());
+
+        // Pin running job above >30 newer queued jobs and preserve full aggregate counts
+        let mut queue_guards = Vec::new();
+        for idx in 0..35usize {
+            let q_op = OperationId::new();
+            let q_handle = JobCancelHandle::new();
+            let mut q_status = BackgroundJobStatus::new_queued(
+                q_op,
+                ScheduledAction::Log,
+                Some(format!("q-{idx}")),
+                Some(format!("Queued {idx}")),
+                true,
+            );
+            q_status.started_at_utc = Utc::now() + chrono::Duration::seconds(idx as i64 + 1);
+            coord.record_job_entry(q_op, q_status);
+            queue_guards.push(coord.make_run_guard(q_op, format!("q:{idx}"), None, None, q_handle));
+        }
+        let snap = coord.list_jobs_snapshot(30);
+        assert_eq!(snap.running_count, 1);
+        assert_eq!(snap.queued_count, 35);
+        assert_eq!(snap.jobs.len(), 30);
+        assert_eq!(snap.jobs[0].operation_id, log_op);
+        drop(queue_guards);
+
+        // Non-cancellable task refuses cancellation cleanly
+        let nc_op = OperationId::new();
+        let nc_handle = JobCancelHandle::new();
+        coord.record_job_entry(
+            nc_op,
+            BackgroundJobStatus::new_queued(
+                nc_op,
+                ScheduledAction::RestoreTest,
+                None,
+                Some("Guided Cutover".to_string()),
+                false,
+            ),
+        );
+        let _nc_guard = coord.make_run_guard(nc_op, "cutover:1".to_string(), None, None, nc_handle);
+        assert_eq!(
+            coord.cancel_job(&nc_op.to_string(), &cat),
+            CancelJobOutcome::NotCancellable
+        );
     }
 }

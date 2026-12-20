@@ -5,7 +5,7 @@ use chrono::Utc;
 use db2worm_archiver::{ArchiveFormatKind, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
-    AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, OperationId, WormProtectionLevel,
+    AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, OperationId, WormProtectionLevel,
 };
 use db2worm_notify::{
     AlertDecision, AlertState, NotificationMessage, Notifier, ProblemKey,
@@ -22,7 +22,7 @@ use crate::jobs::{
 use crate::pipeline::{
     LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
     execute_automated_restore_test_with_timelines, execute_backup_pipeline_with_options,
-    open_configured_storage, replay_pending_uploads_for_source,
+    open_configured_storage, replay_pending_uploads_with_disk_guard,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -42,6 +42,8 @@ pub struct JobExecutionOptions {
     pub alert_scope_prefix: Option<String>,
     pub archive_format: ArchiveFormat,
     pub compression_level: u8,
+    /// Optional explicit 7-Zip thread cap (`-mmt=N`). `None` uses `recommended_auto_threads()`.
+    pub compression_threads: Option<u8>,
     pub compression_priority: CompressionPriority,
     pub extra_7z_switches: Vec<String>,
     pub filename_template: Option<String>,
@@ -67,6 +69,11 @@ pub struct JobExecutionOptions {
     /// When true, suppresses the Dead-Man's-Switch ping inside `finalize_with_notify_opts` so
     /// `execute_named_backup_job_with_options` can fire it strictly AFTER `after_backup_script` (#37).
     pub defer_dms_ping: bool,
+    /// Optional per-DB estimated size floor (bytes) derived from `job.estimated_db_size_gb` when
+    /// `catalog.db` has no historical FULL size yet.
+    pub estimated_db_bytes_fallback: Option<u64>,
+    /// Optional live progress and cooperative cancellation handle from `JobCoordinator`.
+    pub progress: Option<crate::JobProgressHandle>,
 }
 
 impl Default for JobExecutionOptions {
@@ -75,7 +82,8 @@ impl Default for JobExecutionOptions {
             operation_id: None,
             alert_scope_prefix: None,
             archive_format: ArchiveFormat::SevenZip,
-            compression_level: 3,
+            compression_level: db2worm_archiver::DEFAULT_COMPRESSION_LEVEL,
+            compression_threads: None,
             compression_priority: CompressionPriority::BelowNormal,
             extra_7z_switches: Vec::new(),
             filename_template: None,
@@ -97,6 +105,8 @@ impl Default for JobExecutionOptions {
             notify_on_failure: true,
             allow_restore_test_on_source_server: false,
             defer_dms_ping: false,
+            estimated_db_bytes_fallback: None,
+            progress: None,
         }
     }
 }
@@ -127,6 +137,7 @@ fn pipeline_error_code(err: &PipelineError) -> &'static str {
         PipelineError::Catalog(_) => "E_CATALOG",
         PipelineError::Restore(_) => "E_RESTORE",
         PipelineError::Core(_) => "E_CORE",
+        PipelineError::Cancelled => "CANCELLED",
         PipelineError::Io(_) => "E_IO",
     }
 }
@@ -515,6 +526,11 @@ pub async fn execute_scheduled_action_with_job_options(
                 ArchiveFormat::SevenZip | ArchiveFormat::None => ArchiveFormatKind::SevenZip,
             };
             sz.compression_level = job_opts.compression_level.min(9);
+            sz.max_threads = Some(
+                job_opts
+                    .compression_threads
+                    .unwrap_or_else(db2worm_archiver::recommended_auto_threads),
+            );
             sz.low_priority = matches!(
                 job_opts.compression_priority,
                 CompressionPriority::Low | CompressionPriority::BelowNormal
@@ -584,13 +600,24 @@ pub async fn execute_scheduled_action_with_job_options(
         }
     };
 
-    let disk_guard = DiskGuardConfig::default();
+    let staging_multiplier = match job_opts.archive_format {
+        ArchiveFormat::None => 100,
+        ArchiveFormat::SevenZip | ArchiveFormat::Zip if job_opts.compression_level == 0 => 200,
+        ArchiveFormat::SevenZip | ArchiveFormat::Zip => 150,
+    };
+    let disk_guard =
+        DiskGuardConfig::with_min_free_gb(cfg.server.min_free_disk_gb, staging_multiplier);
     let mut msdb_cleaned_instances: std::collections::HashSet<(
         String,
         Option<u16>,
         Option<String>,
     )> = std::collections::HashSet::new();
     let mut skipped_offline_count = 0usize;
+    let mut cancelled_by_operator = false;
+    let total_dbs = applicable_dbs.len();
+    if let Some(ref p) = job_opts.progress {
+        p.set_current_db(None, 0, total_dbs);
+    }
 
     // Single WORM scan per RestoreTest batch instead of O(N) full scans (#126).
     let pre_scanned_timelines = if action == ScheduledAction::RestoreTest {
@@ -628,10 +655,34 @@ pub async fn execute_scheduled_action_with_job_options(
         None
     };
 
-    for db in &applicable_dbs {
+    for (db_idx, db) in applicable_dbs.iter().enumerate() {
+        if job_opts
+            .progress
+            .as_ref()
+            .is_some_and(crate::JobProgressHandle::is_cancelled)
+        {
+            cancelled_by_operator = true;
+            break;
+        }
+        if let Some(ref p) = job_opts.progress {
+            p.set_current_db(Some(db.name.clone()), db_idx, total_dbs);
+        }
         let source_id = build_source_id(db, &db.name);
         match action {
             ScheduledAction::RestoreTest => {
+                struct RestoreTestPhaseGuard(Option<crate::JobProgressHandle>);
+                impl Drop for RestoreTestPhaseGuard {
+                    fn drop(&mut self) {
+                        if let Some(ref p) = self.0 {
+                            p.set_protected_phase(None);
+                        }
+                    }
+                }
+                if let Some(ref p) = job_opts.progress {
+                    p.set_protected_phase(Some(crate::ProtectedCancelPhase::RestoreTest));
+                    p.set_phase("restore_test", Some(db.name.clone()));
+                }
+                let _rt_guard = RestoreTestPhaseGuard(job_opts.progress.clone());
                 let allow_source = job_opts.allow_restore_test_on_source_server
                     || (job_opts.job_id_slug.is_none()
                         && cfg.schedule.allow_restore_test_on_source_server);
@@ -708,14 +759,20 @@ pub async fn execute_scheduled_action_with_job_options(
                 };
 
                 let observed_worm = load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
-                let estimated_bytes = estimate_db_size_from_catalog(
+                let catalog_est = estimate_db_size_from_catalog(
                     catalog,
                     db.engine,
                     &db.name,
                     Some(source_id.as_str()),
                 );
-                // Replay any pending interrupted uploads for this DB/source — including `ArchiveFormat::None` (#20, #103, #115).
-                if let Err(err) = replay_pending_uploads_for_source(
+                let estimated_bytes = if catalog_est > 0 {
+                    catalog_est
+                } else {
+                    job_opts.estimated_db_bytes_fallback.unwrap_or(0)
+                };
+                // Replay any pending interrupted uploads for this DB/source (committed LOGs and
+                // regular MS SQL FULL differential bases) — including `ArchiveFormat::None` (#20, #103, #115).
+                if let Err(err) = replay_pending_uploads_with_disk_guard(
                     cfg,
                     archiver.as_ref(),
                     backend.as_ref(),
@@ -724,6 +781,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     Some(source_id.as_str()),
                     archive_pw.as_ref(),
                     observed_worm,
+                    Some(&disk_guard),
                 )
                 .await
                 {
@@ -768,6 +826,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     estimated_db_bytes: estimated_bytes,
                     disk_guard,
                     published_anchor_guid,
+                    progress: job_opts.progress.clone(),
                 };
                 let producer = build_producer_with_options(db, prod_opts);
                 let pipe_opts = PipelineExecutionOptions {
@@ -783,6 +842,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     subfolder_per_database: job_opts.subfolder_per_database,
                     local_backup_copy_dir: job_opts.local_backup_copy_dir.clone(),
                     preflight_already_verified: true,
+                    progress: job_opts.progress.clone(),
                 };
                 let result = Box::pin(execute_backup_pipeline_with_options(
                     cfg,
@@ -802,6 +862,11 @@ pub async fn execute_scheduled_action_with_job_options(
                 .await;
 
                 match result {
+                    Err(PipelineError::Cancelled) => {
+                        info!(operation_id = %op_id, db = %db.name, "Backup cancelled by operator");
+                        cancelled_by_operator = true;
+                        break;
+                    }
                     Err(PipelineError::DatabaseSkippedOffline(detail)) => {
                         skipped_offline_count += 1;
                         info!(operation_id = %op_id, db = %db.name, detail = %detail, "Skipped offline database");
@@ -878,6 +943,32 @@ pub async fn execute_scheduled_action_with_job_options(
     }
 
     let _ = backend.close().await;
+
+    if !cancelled_by_operator
+        && job_opts
+            .progress
+            .as_ref()
+            .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        cancelled_by_operator = true;
+    }
+
+    if let Some(ref p) = job_opts.progress {
+        p.set_protected_phase(None);
+        p.set_current_db(None, succeeded_dbs.len(), total_dbs);
+    }
+    if cancelled_by_operator {
+        preflight_warnings.push("Cancelled by operator".to_string());
+        return ActionRunSummary {
+            operation_id: op_id,
+            action,
+            succeeded_dbs,
+            failed_dbs,
+            preflight_warnings,
+            alert_decision: "cancelled".to_string(),
+            dead_man_pinged: false,
+        };
+    }
 
     // If every applicable database was skipped offline, do NOT emit a false ALL CLEAR recovery or ping DMS (#118)!
     if succeeded_dbs.is_empty() && failed_dbs.is_empty() && skipped_offline_count > 0 {
@@ -1166,6 +1257,28 @@ pub async fn execute_named_backup_job_with_options(
     op_id: OperationId,
     allow_cutover_override: bool,
 ) -> ActionRunSummary {
+    execute_named_backup_job_with_progress(
+        cfg,
+        catalog,
+        job_id,
+        action,
+        op_id,
+        allow_cutover_override,
+        None,
+    )
+    .await
+}
+
+/// Named-job entrypoint with live coordinator progress & cooperative cancellation support.
+pub async fn execute_named_backup_job_with_progress(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    job_id: &str,
+    action: ScheduledAction,
+    op_id: OperationId,
+    allow_cutover_override: bool,
+    progress: Option<crate::JobProgressHandle>,
+) -> ActionRunSummary {
     let scope_prefix = format!("job:{}", job_id.trim().to_ascii_lowercase());
     let fallback_scope = format!("{scope_prefix}:{action:?}");
 
@@ -1333,6 +1446,11 @@ pub async fn execute_named_backup_job_with_options(
 
     // Resolve target database list (`AllNonSystem` dynamic discovery OR explicit `Selected` checklist).
     // Propagate discovery errors explicitly instead of silently falling back to stale lists (#89).
+    if let Some(ref p) = progress
+        && job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem
+    {
+        p.set_phase("discovering", Some(job.name.clone()));
+    }
     let mut discovered_all_offline = false;
     let db_names = if job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem {
         let probe_target = conn.to_database_target("master", &job.options);
@@ -1480,11 +1598,18 @@ pub async fn execute_named_backup_job_with_options(
         .map(|name| conn.to_database_target(name, &job.options))
         .collect();
 
+    let db_count_u64 = (effective_cfg.databases.len() as u64).max(1);
+    let estimated_db_bytes_fallback = job
+        .estimated_db_size_gb
+        .filter(|&gb| gb > 0)
+        .map(|gb| gb.saturating_mul(GIB) / db_count_u64);
+
     let job_opts = JobExecutionOptions {
         operation_id: Some(op_id),
         alert_scope_prefix: Some(scope_prefix),
         archive_format: job.compression.format,
         compression_level: job.compression.level,
+        compression_threads: job.compression.threads,
         compression_priority: job.compression.priority,
         extra_7z_switches: job.compression.custom_7z_switches.clone(),
         filename_template: Some(job.compression.filename_template.clone()),
@@ -1514,6 +1639,8 @@ pub async fn execute_named_backup_job_with_options(
         notify_on_failure,
         allow_restore_test_on_source_server: job.schedule.allow_restore_test_on_source_server,
         defer_dms_ping: true,
+        estimated_db_bytes_fallback,
+        progress,
     };
 
     let mut summary = Box::pin(execute_scheduled_action_with_job_options(
@@ -1524,6 +1651,10 @@ pub async fn execute_named_backup_job_with_options(
         &job_opts,
     ))
     .await;
+
+    if summary.alert_decision == "cancelled" {
+        return summary;
+    }
 
     // Optional opted-in After-Backup OS script (runs ONLY when at least one DB succeeded and
     // never on RestoreTest, #67, #89). Skip the entire block on RestoreTest so an existing

@@ -44,6 +44,14 @@
            data-tip="{% if is_de %}{% if mode_label == "PRODUCTION" %}Produktivbetrieb aktiv (FULL + DIFF + LOG). Klicken, um Umstellung / Modus zu öffnen.{% else %}Sicherer Testmodus (nur COPY_ONLY FULL, keine LOG-Ketten-Konflikte). Klicken, um auf Produktivbetrieb umzuschalten.{% endif %}{% else %}{% if mode_label == "PRODUCTION" %}Production mode active (FULL + DIFF + LOG). Click to manage operating mode.{% else %}Safe Test mode (COPY_ONLY FULL only, no LOG chain conflicts). Click to switch to Production mode.{% endif %}{% endif %}">
           {{ mode_label }}
         </a>
+        <a id="header-live-jobs-pill"
+           class="badge badge-info live-pill hidden"
+           href="/backup-jobs?lang={{ lang }}&theme={{ theme }}#live-activity"
+           aria-live="polite"
+           data-tip="{% if is_de %}Aktive Hintergrund-Jobs — klicken für Live-Fortschritt, Staging-Größe und Abbruch{% else %}Active background jobs — click for live progress, staging bytes, and cancellation{% endif %}">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="header-live-jobs-text"></span>
+        </a>
       </div>
       <nav aria-label="Primary">
         <a href="/?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/" %}active{% endif %}">{{ nav_overview }}</a>

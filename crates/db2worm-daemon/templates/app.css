@@ -1239,3 +1239,85 @@ button.guide-os-tab.active:hover {
     align-items: flex-start;
   }
 }
+
+/* Live background-job activity indicator & native modal dialog */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.live-pill.hidden {
+  display: none;
+}
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  display: inline-block;
+  animation: db2worm-pulse 1.5s ease-in-out infinite;
+}
+@keyframes db2worm-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.8); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-dot { animation: none; }
+}
+.live-phase-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.turbo-tip {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--text);
+}
+dialog.confirm-dialog {
+  max-width: 480px;
+  width: calc(100% - 32px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  padding: 20px 22px;
+  box-shadow: var(--shadow-md);
+}
+dialog.confirm-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.confirm-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+dialog.confirm-dialog h1 {
+  font-size: 1.1rem;
+  margin-bottom: 8px;
+}
+dialog.confirm-dialog .dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+}

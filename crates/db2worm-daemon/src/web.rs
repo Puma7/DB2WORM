@@ -39,7 +39,6 @@ use db2worm_restore::{
 use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
 use serde::{Deserialize, Serialize};
 
-use crate::JobCoordinator;
 use crate::benchmark::{
     BenchmarkSampleSource, CompressionBenchmarkRecord, CompressionBenchmarkRequest,
     CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB, MAX_WEB_BENCHMARK_THREADS,
@@ -81,6 +80,7 @@ use crate::standby::{
     configured_scripts_dir, validate_script_path_in_root,
 };
 use crate::updater::{apply_verified_update, check_for_updates, detect_platform_install_mode};
+use crate::{CancelJobOutcome, JobCoordinator};
 
 const SESSION_COOKIE_NAME: &str = "db2worm_session";
 const THEME_COOKIE_NAME: &str = "db2worm_theme";
@@ -1557,6 +1557,7 @@ struct JobEditorView {
     dead_man_switch_url: String,
     archive_format: String,
     compression_level: u8,
+    compression_threads: String,
     compression_priority: String,
     filename_template: String,
     custom_7z_switches: String,
@@ -1793,6 +1794,7 @@ struct BackupJobsTemplate {
     archive_pw_set: bool,
     benchmark_history: Vec<BenchmarkRecordView>,
     default_projected_db_gb: u64,
+    auto_threads: u8,
     cfg_mode: String,
     cfg_quota_gb: u64,
     cfg_free_quota_gb: u64,
@@ -2151,6 +2153,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/actions/test-upload", post(test_upload_action_handler))
         .route("/actions/cutover", post(cutover_action_handler))
         .route("/jobs/{id}", get(job_status_handler))
+        .route("/api/jobs", get(list_jobs_handler))
+        .route("/api/jobs/{id}/cancel", post(cancel_job_handler))
         .route("/export/backups.csv", get(export_backups_csv))
         .route("/export/events.csv", get(export_events_csv))
         .route("/export/config.toml", get(export_config_toml))
@@ -2209,12 +2213,135 @@ async fn job_status_handler(
     if let Err(err) = verify_admin_token(&state, &headers) {
         return err.into_response();
     }
-    match state.coordinator.job_status_by_str(&id) {
+    let st_bg = Arc::clone(&state);
+    let id_bg = id.clone();
+    let status =
+        tokio::task::spawn_blocking(move || st_bg.coordinator.job_status_with_live_stats(&id_bg))
+            .await
+            .ok()
+            .flatten();
+    match status {
         Some(status) => {
             let body = serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_string());
             ([(header::CONTENT_TYPE, "application/json")], body).into_response()
         }
         None => (StatusCode::NOT_FOUND, format!("Unknown job id '{id}'")).into_response(),
+    }
+}
+
+async fn list_jobs_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    let st_bg = Arc::clone(&state);
+    let snap = tokio::task::spawn_blocking(move || st_bg.coordinator.list_jobs_snapshot(30))
+        .await
+        .unwrap_or(crate::LiveJobsSnapshot {
+            jobs: Vec::new(),
+            running_count: 0,
+            queued_count: 0,
+        });
+    let body = serde_json::json!({
+        "ok": true,
+        "running_count": snap.running_count,
+        "queued_count": snap.queued_count,
+        "server_now_utc": Utc::now().to_rfc3339(),
+        "jobs": snap.jobs,
+    })
+    .to_string();
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CancelJobRequest {
+    csrf_token: Option<String>,
+}
+
+async fn cancel_job_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CancelJobRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    match state.coordinator.cancel_job(&id, &state.catalog) {
+        CancelJobOutcome::CancelledImmediately => Json(serde_json::json!({
+            "ok": true,
+            "state": "cancelled",
+            "operation_id": op_id.to_string(),
+            "message": format!("Queued job '{id}' cancelled immediately. (operation_id={op_id})")
+        }))
+        .into_response(),
+        CancelJobOutcome::CancellationRequested => Json(serde_json::json!({
+            "ok": true,
+            "state": "cancelling",
+            "operation_id": op_id.to_string(),
+            "message": format!("Cancellation requested for '{id}'. Active process will stop and temporary FULL/DIFF staging files will be cleaned up automatically. (operation_id={op_id})")
+        }))
+        .into_response(),
+        CancelJobOutcome::ProtectedActiveLog => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "PROTECTED_ACTIVE_LOG",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_PROTECTED_LOG] Cannot abort job '{id}' while an irreplaceable Transaction Log backup is committing to SQL Server. Next step: Wait a few seconds for the log upload to complete so the LSN chain remains intact, then inspect /history. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
+        CancelJobOutcome::ProtectedRegularFull => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "PROTECTED_REGULAR_FULL",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_PROTECTED_FULL] Cannot abort job '{id}' because the committed regular SQL Server FULL backup already updated the differential base and must finish publishing to WORM storage. Next step: Wait for publication to complete so subsequent DIFF backups stay restorable, or use COPY_ONLY for cancellable ad-hoc backups. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
+        CancelJobOutcome::ProtectedUploading => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "PROTECTED_UPLOADING",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_PROTECTED_UPLOAD] Cannot abort job '{id}' while finalizing atomic WORM upload or cleanup. Next step: Wait for the transfer to finish so no partial WORM file is stranded, then inspect /history?q={id}. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
+        CancelJobOutcome::AlreadyFinished(st) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "ALREADY_FINISHED",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_ALREADY_FINISHED] Job '{id}' already finished with state '{st}'. Next step: Refresh Live Activity or inspect /history?q={id} for the final outcome. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
+        CancelJobOutcome::NotCancellable => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "NOT_CANCELLABLE",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_NOT_SUPPORTED] Operation '{id}' is in a non-cancellable phase (restore test, hotspare sync, or atomic cutover). Next step: Wait for the operation to finish and inspect /history?q={id}. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
+        CancelJobOutcome::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "NOT_FOUND",
+                "operation_id": op_id.to_string(),
+                "error": format!("[E_CANCEL_NOT_FOUND] Unknown background job '{id}'. Next step: Refresh Live Activity to view active operations or search /history for completed runs. (operation_id={op_id})")
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -8665,9 +8792,13 @@ fn build_job_summary_views(cfg: &DaemonConfig, locale: Locale) -> Vec<BackupJobS
                     || "—".to_string(),
                     |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
                 );
+            let thread_tag = match j.compression.threads {
+                Some(t) => format!("{t}T"),
+                None => "Auto".to_string(),
+            };
             let fmt_str = match j.compression.format {
-                ArchiveFormat::SevenZip => format!("7-Zip L{}", j.compression.level),
-                ArchiveFormat::Zip => format!("ZIP L{}", j.compression.level),
+                ArchiveFormat::SevenZip => format!("7-Zip L{} ({thread_tag})", j.compression.level),
+                ArchiveFormat::Zip => format!("ZIP L{} ({thread_tag})", j.compression.level),
                 ArchiveFormat::None => "None".to_string(),
             };
             let compression_label =
@@ -8679,6 +8810,9 @@ fn build_job_summary_views(cfg: &DaemonConfig, locale: Locale) -> Vec<BackupJobS
             let mut flags = Vec::new();
             if j.options.one_db_at_a_time {
                 flags.push("1-by-1");
+            }
+            if j.options.sql_compression == SqlServerCompressionMode::Compress {
+                flags.push("SQL COMPRESS");
             }
             if j.options.checksum {
                 flags.push("CHECKSUM");
@@ -8783,6 +8917,11 @@ fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
         }
         .to_string(),
         compression_level: job.compression.level,
+        compression_threads: job
+            .compression
+            .threads
+            .map(|t| t.to_string())
+            .unwrap_or_default(),
         compression_priority: match job.compression.priority {
             CompressionPriority::Low => "low",
             CompressionPriority::BelowNormal => "below_normal",
@@ -9205,6 +9344,7 @@ fn render_backup_jobs_page_with_draft_and_db_gb(
         archive_pw_set,
         benchmark_history: build_benchmark_record_views(&bench_records, locale),
         default_projected_db_gb,
+        auto_threads: db2worm_archiver::recommended_auto_threads(),
         cfg_mode: match cfg.mode {
             OperatingMode::Test => "test",
             OperatingMode::Production => "production",
@@ -9456,7 +9596,22 @@ async fn save_backup_job_handler(
                 Some("none") => ArchiveFormat::None,
                 _ => ArchiveFormat::SevenZip,
             },
-            level: parse_u32_field("compression_level", 3, &mut numeric_err).min(255) as u8,
+            level: parse_u32_field("compression_level", 1, &mut numeric_err).min(255) as u8,
+            threads: match get_s("compression_threads") {
+                None => None,
+                Some(raw) if raw.eq_ignore_ascii_case("auto") => None,
+                Some(raw) => match raw.parse::<u8>() {
+                    Ok(t) => Some(t),
+                    Err(_) => {
+                        if numeric_err.is_none() {
+                            numeric_err = Some(format!(
+                                "invalid integer for 'compression_threads': '{raw}'"
+                            ));
+                        }
+                        None
+                    }
+                },
+            },
             priority: match get_s("compression_priority").as_deref() {
                 Some("low") => CompressionPriority::Low,
                 Some("normal") => CompressionPriority::Normal,
@@ -9793,10 +9948,10 @@ async fn run_backup_job_handler(
             .spawn_named_job(Arc::clone(&state), id.trim().to_string(), action);
     let msg = match ui_locale {
         Locale::De => format!(
-            "Backup-Job '{id}' wurde im Hintergrund gestartet ({action:?}, op={op_id}). Status unter /jobs/{op_id} oder Verlauf."
+            "Backup-Job '{id}' wurde im Hintergrund gestartet ({action:?}, op={op_id}). Live-Fortschritt und Abbruch findest du direkt unten unter „Laufende & Letzte Jobs“."
         ),
         Locale::En => format!(
-            "Backup job '{id}' started in the background ({action:?}, op={op_id}). Inspect /jobs/{op_id} or History for progress."
+            "Backup job '{id}' started in the background ({action:?}, op={op_id}). Track live progress and cancellation directly below under 'Live Activity & Recent Runs'."
         ),
     };
     render_backup_jobs_page(
@@ -14171,5 +14326,195 @@ mod tests {
         assert!(rendered.contains("Next step:"));
         assert!(rendered.contains("db2wormd doctor"));
         assert!(rendered.contains(&format!("operation_id={op_id}")));
+    }
+
+    #[tokio::test]
+    async fn live_jobs_api_cancel_no_overlap_and_compression_controls() {
+        let (base, state, handle, dir) = spawn_test_web(None).await;
+        let client = reqwest::Client::new();
+        let csrf = state.csrf_token.clone();
+
+        // 1. Inspect staging dir helper ignores marker file and reports live byte totals
+        let stg_dir = dir.path().join("staging_probe");
+        std::fs::create_dir_all(&stg_dir).unwrap();
+        std::fs::write(stg_dir.join(crate::STAGING_MARKER_FILE), b"{}").unwrap();
+        std::fs::write(stg_dir.join("eazy_FULL.bak"), vec![0u8; 2048]).unwrap();
+        std::fs::write(stg_dir.join(".db2worm_tmp_1.7z"), vec![1u8; 512]).unwrap();
+        let (bytes, count, last_mod) = crate::inspect_staging_dir_progress(&stg_dir).unwrap();
+        assert_eq!(bytes, 2560);
+        assert_eq!(count, 2);
+        assert!(last_mod.is_some());
+
+        // 2. Hold execution_lock so queued jobs & no-overlap coalescing can be tested deterministically
+        let lock_guard = state.coordinator.execution_lock().lock_owned().await;
+        let full_id_1 = state.coordinator.spawn_named_job(
+            Arc::clone(&state),
+            "erp-nightly".to_string(),
+            ScheduledAction::FullCopyOnly,
+        );
+        // No-overlap coalescing: duplicate FULL (even FullRegular) for same job returns SAME OperationId!
+        let full_id_dup = state.coordinator.spawn_named_job(
+            Arc::clone(&state),
+            "erp-nightly".to_string(),
+            ScheduledAction::FullRegular,
+        );
+        assert_eq!(full_id_1, full_id_dup);
+
+        // LOG for the same job MUST still queue independently behind FULL
+        let log_id = state.coordinator.spawn_named_job(
+            Arc::clone(&state),
+            "erp-nightly".to_string(),
+            ScheduledAction::Log,
+        );
+        assert_ne!(full_id_1, log_id);
+
+        // 3. GET /api/jobs exposes both queued jobs without leaking server filesystem paths
+        let list_resp = client.get(format!("{base}/api/jobs")).send().await.unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_text = list_resp.text().await.unwrap();
+        assert!(!list_text.contains("active_staging_dir"));
+        let list_json: serde_json::Value = serde_json::from_str(&list_text).unwrap();
+        assert_eq!(list_json["ok"], true);
+        assert_eq!(list_json["queued_count"], 2);
+        assert_eq!(list_json["jobs"].as_array().unwrap().len(), 2);
+
+        // 4. Cancel without CSRF fails closed (403); unknown id returns 404
+        let no_csrf = client
+            .post(format!("{base}/api/jobs/{full_id_1}/cancel"))
+            .header(header::ORIGIN, &base)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        let missing_cancel = client
+            .post(format!(
+                "{base}/api/jobs/01NONEXISTENT00000000000000/cancel"
+            ))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_cancel.status(), StatusCode::NOT_FOUND);
+
+        // 5. Valid cancel of queued job succeeds immediately and records `job.cancelled` audit event
+        let cancel_ok = client
+            .post(format!("{base}/api/jobs/{full_id_1}/cancel"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel_ok.status(), StatusCode::OK);
+        let cancel_json: serde_json::Value = cancel_ok.json().await.unwrap();
+        assert_eq!(cancel_json["ok"], true);
+        assert_eq!(cancel_json["state"], "cancelled");
+
+        // Re-cancelling an already finished/cancelled job returns 409 ALREADY_FINISHED with Next step & operation_id
+        let cancel_again = client
+            .post(format!("{base}/api/jobs/{full_id_1}/cancel"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel_again.status(), StatusCode::CONFLICT);
+        let again_json: serde_json::Value = cancel_again.json().await.unwrap();
+        assert_eq!(again_json["code"], "ALREADY_FINISHED");
+        assert!(again_json["error"].as_str().unwrap().contains("Next step:"));
+        assert!(
+            again_json["error"]
+                .as_str()
+                .unwrap()
+                .contains("operation_id=")
+        );
+
+        // Cancel remaining queued log_id before releasing execution_lock
+        let _ = client
+            .post(format!("{base}/api/jobs/{log_id}/cancel"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({ "csrf_token": csrf }))
+            .send()
+            .await
+            .unwrap();
+        drop(lock_guard);
+
+        // 6. Save backup job with level=2 and threads=4, verify rendered HTML & persisted TOML
+        {
+            let mut cfg_guard = state.config.lock().unwrap();
+            let cfg_mut = Arc::make_mut(&mut *cfg_guard);
+            cfg_mut.connections.push(DbmsConnectionConfig {
+                id: "sql-main".to_string(),
+                name: "SQL Main".to_string(),
+                engine: DatabaseEngine::MsSql,
+                host: "127.0.0.1".to_string(),
+                port: Some(1433),
+                instance_name: None,
+                windows_auth: false,
+                username: Some("db2worm_backup".to_string()),
+                password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+                encrypt_connection: true,
+                trust_server_certificate: true,
+                ca_cert_path: None,
+                sql_server_staging_dir: None,
+                enabled: true,
+            });
+        }
+        let form = format!(
+            "csrf_token={csrf}&id=&editing_id=&name=Fast+136G+Job&enabled=true&connection_id=sql-main&selection_mode=selected&selected_databases_csv=eazybusiness&destination_label=WORM&full_interval_hours=24&full_hour_utc=1&full_minute_utc=5&diff_interval_hours=4&diff_start_hour_utc=5&diff_end_hour_utc=21&diff_minute_utc=5&log_interval_minutes=10&log_offset_minute=5&run_weekdays=1&restore_test_weekday=7&restore_test_hour_utc=6&restore_test_minute_utc=5&archive_format=seven_zip&compression_level=2&compression_threads=4&compression_priority=below_normal&filename_template=%7Bdb%7D_%7Bkind%7D_%7Btimestamp%7D&password_env=DB2WORM_7Z_PASSWORD&script_timeout_secs=300&sql_compression=compress&broken_chain_behavior=generate_error&one_db_at_a_time=true&subfolder_per_database=true&checksum=true&notify_on_failure=true"
+        );
+        let save_resp = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let html = save_resp.text().await.unwrap();
+        assert!(
+            html.contains("7-Zip L2 (4T)"),
+            "job summary must show level and threads"
+        );
+        assert!(
+            html.contains("SQL COMPRESS"),
+            "job summary must badge SQL COMPRESS"
+        );
+        assert!(
+            html.contains("id=\"live-activity\""),
+            "live activity monitor card must render"
+        );
+        assert!(
+            html.contains("id=\"cancel-job-dialog\""),
+            "cancel confirmation dialog must render"
+        );
+        let saved_cfg = state.config_snapshot();
+        assert_eq!(saved_cfg.jobs.len(), 1);
+        assert_eq!(saved_cfg.jobs[0].compression.level, 2);
+        assert_eq!(saved_cfg.jobs[0].compression.threads, Some(4));
+
+        // Invalid compression_threads (99) is rejected cleanly
+        let bad_form = format!(
+            "csrf_token={csrf}&id=fast-136g-job&editing_id=fast-136g-job&name=Fast+136G+Job&enabled=true&connection_id=sql-main&selection_mode=selected&selected_databases_csv=eazybusiness&destination_label=WORM&full_interval_hours=24&full_hour_utc=1&full_minute_utc=5&diff_interval_hours=4&diff_start_hour_utc=5&diff_end_hour_utc=21&diff_minute_utc=5&log_interval_minutes=10&log_offset_minute=5&run_weekdays=1&restore_test_weekday=7&restore_test_hour_utc=6&restore_test_minute_utc=5&archive_format=seven_zip&compression_level=1&compression_threads=99&compression_priority=below_normal&filename_template=%7Bdb%7D_%7Bkind%7D_%7Btimestamp%7D&password_env=DB2WORM_7Z_PASSWORD&script_timeout_secs=300&sql_compression=do_not_compress&broken_chain_behavior=generate_error&one_db_at_a_time=true&subfolder_per_database=true&checksum=true&notify_on_failure=true"
+        );
+        let bad_resp = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(bad_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::OK);
+        assert_eq!(state.config_snapshot().jobs[0].compression.threads, Some(4));
+
+        handle.abort();
     }
 }

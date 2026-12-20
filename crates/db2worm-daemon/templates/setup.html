@@ -2192,7 +2192,7 @@ ELSE
         }
         consecutiveErrors = 0;
         const job = await resp.json();
-        if (job.state === 'completed' || job.state === 'failed' || job.state === 'panicked') {
+        if (job.state === 'completed' || job.state === 'failed' || job.state === 'panicked' || job.state === 'cancelled') {
           const sum = job.summary || {};
           const failed = Array.isArray(sum.failed_dbs) && sum.failed_dbs.length > 0;
           const lines = [];
@@ -2202,15 +2202,26 @@ ELSE
           showBox(resId, !failed && job.state === 'completed', (IS_DE ? 'Hintergrund-Job beendet: ' : 'Background job finished: ') + job.state + ' (op=' + jobId + ')', lines);
           return;
         }
+        const liveParts = [];
+        if (job.phase) liveParts.push((IS_DE ? 'Phase: ' : 'Phase: ') + job.phase);
+        if (job.current_db) liveParts.push('DB: ' + job.current_db);
+        if (job.staging_bytes_written !== undefined && job.staging_bytes_written !== null) {
+          const mib = (Number(job.staging_bytes_written) / (1024 * 1024)).toFixed(1);
+          liveParts.push('Staging: ' + mib + ' MiB');
+        }
+        if (job.active_pid) liveParts.push('PID ' + job.active_pid);
+        if (liveParts.length) {
+          showBox(resId, null, (IS_DE ? 'Läuft im Hintergrund — Live-Monitor unter Backup-Jobs (#live-activity): ' : 'Running in background — live monitor under Backup Jobs (#live-activity): ') + liveParts.join(' · '), []);
+        }
       } catch (_) {
         consecutiveErrors += 1;
         if (consecutiveErrors >= 5) {
-          showBox(resId, false, (IS_DE ? 'Verbindung beim Polling verloren — bitte prüfen: /jobs/' : 'Connection lost while polling — check /jobs/') + jobId, []);
+          showBox(resId, false, (IS_DE ? 'Verbindung beim Polling verloren — bitte unter Backup-Jobs (#live-activity) prüfen (op=' : 'Connection lost while polling — inspect Backup Jobs (#live-activity) (op=') + jobId + ')', []);
           return;
         }
       }
     }
-    showBox(resId, null, (IS_DE ? 'Läuft noch im Hintergrund — Status unter /jobs/' : 'Still running in background — view /jobs/') + jobId, []);
+    showBox(resId, null, (IS_DE ? 'Läuft noch im Hintergrund — Live-Fortschritt & Abbruch unter Backup-Jobs (#live-activity), op=' : 'Still running in background — track live progress & cancel under Backup Jobs (#live-activity), op=') + jobId, []);
   }
 
   async function applyBackupWizard() {

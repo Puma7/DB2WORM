@@ -205,7 +205,7 @@ pub enum BrokenChainBehavior {
 }
 
 fn default_compression_level() -> u8 {
-    3
+    1
 }
 
 fn default_filename_template() -> String {
@@ -220,8 +220,11 @@ fn default_password_env() -> String {
 #[serde(default)]
 pub struct CompressionOptions {
     pub format: ArchiveFormat,
-    /// Compression level `0` (Store) .. `9` (Ultra).
+    /// Compression level `0` (Store) .. `9` (Ultra). Defaults to `1` (Fastest LZMA2).
     pub level: u8,
+    /// Optional explicit CPU thread count (`-mmt=N`, `1..=16`). `None` uses Auto (`clamp(cores/2, 2, 4)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u8>,
     pub priority: CompressionPriority,
     /// Optional split volume size in MiB (e.g., `4096` -> `-v4096m`).
     pub split_volume_mb: Option<u64>,
@@ -238,6 +241,7 @@ impl Default for CompressionOptions {
         Self {
             format: ArchiveFormat::SevenZip,
             level: default_compression_level(),
+            threads: None,
             priority: CompressionPriority::BelowNormal,
             split_volume_mb: None,
             filename_template: default_filename_template(),
@@ -1054,6 +1058,14 @@ pub fn validate_multi_server_config_with_legacy(
             return Err(format!(
                 "Backup job '{}' compression level {} out of range (0..=9)",
                 job.name, job.compression.level
+            ));
+        }
+        if let Some(threads) = job.compression.threads
+            && !(1..=16).contains(&threads)
+        {
+            return Err(format!(
+                "Backup job '{}' compression threads {} out of range (1..=16)",
+                job.name, threads
             ));
         }
         if job.compression.split_volume_mb.is_some() {
@@ -2736,6 +2748,43 @@ mod tests {
                 .is_err()
         );
 
+        let mut bad_threads_zero = job.clone();
+        bad_threads_zero.compression.threads = Some(0);
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[bad_threads_zero],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut bad_threads_hi = job.clone();
+        bad_threads_hi.compression.threads = Some(32);
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[bad_threads_hi],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut good_threads = job.clone();
+        good_threads.compression.level = 2;
+        good_threads.compression.threads = Some(4);
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[good_threads],
+                &[]
+            )
+            .is_ok()
+        );
+
         let mut bad_split = job.clone();
         bad_split.compression.split_volume_mb = Some(4096);
         assert!(
@@ -3503,7 +3552,7 @@ mod tests {
                 original_size_bytes: sz * 2,
                 encrypted: true,
                 header_encrypted: true,
-                compression_level: 3,
+                compression_level: default_compression_level(),
                 server_free_bytes: 200 * GIB,
                 worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
                 mssql_lsn: None,

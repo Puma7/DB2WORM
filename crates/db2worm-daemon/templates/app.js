@@ -215,4 +215,49 @@
       syncThemeControls(ev.newValue);
     }
   });
+
+  // Lightweight global running-job header indicator (polls /health, pauses when tab is hidden)
+  const livePill = document.getElementById('header-live-jobs-pill');
+  const livePillText = document.getElementById('header-live-jobs-text');
+  if (livePill && livePillText) {
+    let headerTimer = null;
+    function setHeaderRunningCount(count) {
+      const n = Number(count) || 0;
+      if (n > 0) {
+        livePillText.textContent = isDe
+          ? (n === 1 ? '1 Job aktiv' : n + ' Jobs aktiv')
+          : (n === 1 ? '1 Running' : n + ' Running');
+        livePill.classList.remove('hidden');
+      } else {
+        livePill.classList.add('hidden');
+        livePillText.textContent = '';
+      }
+      return n;
+    }
+    window.db2wormSetHeaderRunningCount = setHeaderRunningCount;
+    async function pollHeaderHealth() {
+      clearTimeout(headerTimer);
+      if (document.hidden) return;
+      let nextDelay = 12000;
+      try {
+        const resp = await fetch('/health', { cache: 'no-store' });
+        if (resp.ok) {
+          const data = await resp.json();
+          const n = setHeaderRunningCount(data && data.running_jobs);
+          nextDelay = n > 0 ? 3500 : 12000;
+        }
+      } catch (_) {}
+      if (!document.hidden) {
+        headerTimer = setTimeout(pollHeaderHealth, nextDelay);
+      }
+    }
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        clearTimeout(headerTimer);
+      } else {
+        pollHeaderHealth();
+      }
+    });
+    pollHeaderHealth();
+  }
 })();

@@ -32,6 +32,35 @@ impl Default for DiskGuardConfig {
     }
 }
 
+impl DiskGuardConfig {
+    /// Builds a `DiskGuardConfig` honoring `server.min_free_disk_gb` and a workload-specific
+    /// staging multiplier (e.g. `100` for raw unarchived uploads, `150` for compressed 7z/zip,
+    /// `200` for uncompressed `-mx=0` Store archives).
+    #[must_use]
+    pub fn with_min_free_gb(min_free_disk_gb: u64, staging_multiplier_percent: u64) -> Self {
+        let reserve = min_free_disk_gb.saturating_mul(GIB);
+        let log_reserve = if min_free_disk_gb == 0 {
+            0
+        } else {
+            min_free_disk_gb.clamp(1, 5).saturating_mul(GIB)
+        };
+        Self {
+            full_reserve_bytes: reserve,
+            diff_reserve_bytes: reserve,
+            log_reserve_bytes: log_reserve,
+            staging_multiplier_percent: staging_multiplier_percent.clamp(100, 300),
+        }
+    }
+
+    /// Hard emergency floor (bytes) enforced during long-running 7-Zip compression so an
+    /// incompressible database or concurrent host activity can never fill the volume to 0 bytes.
+    /// Returns `0` when reserves are explicitly disabled (e.g. in unit tests).
+    #[must_use]
+    pub fn emergency_floor_bytes(&self) -> u64 {
+        self.log_reserve_bytes.min(self.full_reserve_bytes)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskCheckResult {
     pub mount_point: PathBuf,
@@ -67,6 +96,38 @@ pub fn required_staging_bytes(
         }
         BackupKind::Log => config.log_reserve_bytes,
     }
+}
+
+/// Calculates required *remaining* free space on the staging volume AFTER the native `.bak`/`.dump`
+/// file is already written and BEFORE 7-Zip/ZIP creates the sibling archive file.
+///
+/// - Level `0` (Store) budgets `100%` of `native_file_bytes` plus tier reserve.
+/// - Compressed levels (`1..=9`) budget the archive fraction implied by `staging_multiplier_percent`
+///   (`max(25%, multiplier - 100%)`, default `50%`) plus tier reserve.
+#[must_use]
+pub fn required_compression_staging_bytes(
+    native_file_bytes: u64,
+    backup_kind: BackupKind,
+    compression_level: u8,
+    config: &DiskGuardConfig,
+) -> u64 {
+    let archive_pct = if compression_level == 0 {
+        100u64
+    } else {
+        config
+            .staging_multiplier_percent
+            .saturating_sub(100)
+            .max(25)
+    };
+    let projected_archive = (u128::from(native_file_bytes).saturating_mul(u128::from(archive_pct))
+        / 100)
+        .min(u128::from(u64::MAX)) as u64;
+    let reserve = match backup_kind {
+        BackupKind::Full => config.full_reserve_bytes,
+        BackupKind::Diff => config.diff_reserve_bytes,
+        BackupKind::Log => config.log_reserve_bytes,
+    };
+    projected_archive.saturating_add(reserve)
 }
 
 /// Checks available bytes on the actual volume hosting `target_path` (works on Windows & Linux).

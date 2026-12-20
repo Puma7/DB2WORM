@@ -42,6 +42,9 @@ pub struct ProducerExecutionOptions {
     /// Catalog `backup_set_guid` of DB2WORM's last *durably published* non-copy-only MS SQL anchor
     /// (`FULL` for `DIFF`, `FULL`/`LOG` for `LOG`) so unpublished healing `FULL`s never mask a gap (#66).
     pub published_anchor_guid: Option<String>,
+    /// Optional live progress handle used to protect committed regular MS SQL `FULL` backups from
+    /// cancellation during post-commit `VERIFYONLY`/metadata steps.
+    pub progress: Option<crate::JobProgressHandle>,
 }
 
 impl ProducerExecutionOptions {
@@ -64,6 +67,7 @@ impl ProducerExecutionOptions {
             estimated_db_bytes: 0,
             disk_guard: DiskGuardConfig::default(),
             published_anchor_guid: None,
+            progress: None,
         }
     }
 }
@@ -242,10 +246,12 @@ impl BackupProducer for MsSqlBackupProducer {
         })?;
         let mut effective_kind = backup_kind;
         let mut effective_copy_only = copy_only;
+        let mut effective_db_bytes = self.options.estimated_db_bytes;
         if let Some(db_info) = dbs
             .iter()
             .find(|d| d.name.eq_ignore_ascii_case(database_name))
         {
+            effective_db_bytes = effective_db_bytes.max(db_info.data_size_bytes);
             if self.options.ignore_offline_databases
                 && !db_info.state.eq_ignore_ascii_case("ONLINE")
             {
@@ -311,6 +317,31 @@ impl BackupProducer for MsSqlBackupProducer {
         }
         std::fs::create_dir_all(&daemon_dir)?;
 
+        // Layer 1 live DiskGuard: on the very first backup (or after significant DB growth),
+        // enforce staging free-space requirements against live `sys.master_files` size BEFORE
+        // SQL Server writes a single byte to disk.
+        if effective_db_bytes > self.options.estimated_db_bytes {
+            let live_required = required_staging_bytes(
+                effective_db_bytes,
+                effective_kind,
+                &self.options.disk_guard,
+            );
+            if let Err(err) = check_available_space(&daemon_dir, live_required) {
+                return match err {
+                    db2worm_core::CoreError::InsufficientDiskSpace {
+                        mount,
+                        available_bytes,
+                        required_bytes,
+                    } => Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: required_bytes,
+                    }),
+                    other => Err(PipelineError::Core(other)),
+                };
+            }
+        }
+
         // Detect competing foreign backup tools (e.g. SqlBak) scoped to this DB, backup type, & stable staging root (#35, #89, #66)!
         // Keep detection enabled for COPY_ONLY LOG backups too, since a competing regular LOG still
         // advances SQL Server's archive point and leaves a gap between copy-only LOGs.
@@ -359,9 +390,23 @@ impl BackupProducer for MsSqlBackupProducer {
                         effective_kind = BackupKind::Full;
                         // Upgraded FULL MUST be a real base anchor, not COPY_ONLY (#114)!
                         effective_copy_only = false;
+                        // Persist upgraded tier into `.db2worm_staging.json` BEFORE dispatching
+                        // `BACKUP DATABASE` so a crash during VERIFYONLY/metadata reads preserves it!
+                        crate::pipeline::update_staging_marker(
+                            staging_dir,
+                            effective_kind,
+                            effective_copy_only,
+                        );
+                        if daemon_dir != staging_dir {
+                            crate::pipeline::update_staging_marker(
+                                &daemon_dir,
+                                effective_kind,
+                                effective_copy_only,
+                            );
+                        }
                         // Re-check DiskGuard for full-database staging space BEFORE taking the upgraded FULL (#114)!
                         let full_required = required_staging_bytes(
-                            self.options.estimated_db_bytes,
+                            effective_db_bytes,
                             BackupKind::Full,
                             &self.options.disk_guard,
                         );
@@ -424,7 +469,9 @@ impl BackupProducer for MsSqlBackupProducer {
             SqlServerCompressionMode::ServerDefault => SqlCompressionArg::ServerDefault,
         };
         let is_irreplaceable_log = effective_kind == BackupKind::Log && !effective_copy_only;
+        let is_regular_full = effective_kind == BackupKind::Full && !effective_copy_only;
         let committed_path = daemon_file_path.clone();
+        let progress_for_commit = self.options.progress.clone();
         let header = client
             .backup_with_options_and_commit_hook(
                 database_name,
@@ -441,6 +488,16 @@ impl BackupProducer for MsSqlBackupProducer {
                         // Disarm staging cleanup immediately once BACKUP LOG finishes (before
                         // VERIFYONLY / header / filelist / metadata checks can fail, #13).
                         on_irreplaceable_log_committed(committed_path);
+                    } else if is_regular_full {
+                        // Regular MS SQL FULL has now updated the differential base; disarm staging
+                        // cleanup AND protect it from operator cancellation during VERIFYONLY /
+                        // compression / upload so subsequent DIFFs stay valid.
+                        on_irreplaceable_log_committed(committed_path);
+                        if let Some(ref p) = progress_for_commit {
+                            p.set_protected_phase(Some(
+                                crate::ProtectedCancelPhase::CommittedRegularFull,
+                            ));
+                        }
                     }
                 },
             )
@@ -590,6 +647,35 @@ impl BackupProducer for PostgresBackupProducer {
         staging_dir: &Path,
     ) -> Result<ProducedBackup, PipelineError> {
         let pg_cfg = self.build_pg_config()?;
+
+        // Layer 1 live DiskGuard for first-ever PostgreSQL backups when catalog has no prior size.
+        if self.options.estimated_db_bytes == 0
+            && self.options.disk_guard.full_reserve_bytes > 0
+            && let Ok(found) = db2worm_db_postgres::discover_postgres_databases(&pg_cfg).await
+            && let Some(db_info) = found.iter().find(|d| d.name == database_name)
+            && db_info.size_bytes > 0
+        {
+            let live_required = required_staging_bytes(
+                db_info.size_bytes,
+                BackupKind::Full,
+                &self.options.disk_guard,
+            );
+            if let Err(err) = check_available_space(staging_dir, live_required) {
+                return match err {
+                    db2worm_core::CoreError::InsufficientDiskSpace {
+                        mount,
+                        available_bytes,
+                        required_bytes,
+                    } => Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: required_bytes,
+                    }),
+                    other => Err(PipelineError::Core(other)),
+                };
+            }
+        }
+
         let file_name = format!(
             "{}_{}.dump",
             sanitize_identifier(database_name),
