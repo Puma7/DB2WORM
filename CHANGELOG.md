@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.19] - 2026-12-20
+
 ### Added
 - **Adaptive Large-MTU, Multi-Core, Multi-Stream & Resumable SMB3 Engine (`db2worm-storage::smb3`):**
   - **Adaptive Large-MTU (`64 KiB` → `256 KiB–1 MiB`) with Deadlock-Free Probe:** Performs a 1-credit `64 KiB` warmup followed by a 5-second timeout-guarded Large-MTU probe (automatically falling back to `64 KiB` without data loss if a low-credit NAS caps credits, scaling aggregate in-flight windows to `<= 16 MiB` while keeping per-connection credits within `credits_backlog = 256`), applied to both uploads and ordered downloads / SHA-256 readbacks.
