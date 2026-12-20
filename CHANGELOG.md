@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.18] - 2026-12-20
+
 ### Added
 - **Optional External LZLab 0.7.2 (CLI 3) Integration (Beta — `.lzf` Repair Parity & `.lzl + .lzr` Zstd 2 / Zstd Fast 1 / LZ4 Container across Core, Archiver, Storage, Restore, Watch, Benchmark, Doctor & Web UI):**
   - **Manifest V2 & Core Single Source of Truth (`db2worm-core`):** Added `ArchiveCodec` (`SevenZip`, `Zip`, `None`, `LzLabV1`), `LzLabProfile` (`Compact`, `Lean`, `Ratio`), `LzLabCodec` (`Zstd`, `ZstdFast1`, `Lz4`), `LzLabArchiveVariant` (optional V2 manifest metadata with `effective_lzlab_codec()` backwards-compatible default to `Zstd`), `RecoverySidecarFormat` (`Lzrf01`, `Lzlr01`), `RecoverySidecarMetadata`, `MANIFEST_SCHEMA_VERSION_V2 = 2`, strict V1/V2 manifest validation (zero JSON changes to existing V1 manifests), and shared validation & space-overhead formulas (`validate_lzlab_job_settings_with_codec`, `lzlab_parity_overhead_bps`, `estimate_lzlab_lzf_bytes`, `estimate_lzlab_lzl_and_lzr_upper_bounds`).
