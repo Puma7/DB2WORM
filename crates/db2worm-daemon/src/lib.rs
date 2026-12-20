@@ -85,13 +85,14 @@ pub use jobs::{
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
     PipelineExecutionOptions, ProducedBackup, STAGING_MARKER_FILE, StorageTestUploadReport,
-    check_network_gate, cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs,
-    cleanup_stale_staging_dirs, effective_smb_require_encryption,
-    estimate_restore_test_local_work_bytes, execute_automated_restore_test,
-    execute_automated_restore_test_with_timelines, execute_backup_pipeline,
-    execute_backup_pipeline_with_options, format_transfer_throughput, list_pending_uploads,
-    open_configured_storage, replay_pending_uploads, upload_worm_test_file,
-    upload_worm_test_file_to_backend,
+    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB, UPLOAD_AB_BENCHMARK_MIN_MIB,
+    UploadAbBenchmarkReport, UploadBenchmarkRunResult, check_network_gate,
+    cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs, cleanup_stale_staging_dirs,
+    effective_smb_require_encryption, estimate_restore_test_local_work_bytes,
+    execute_automated_restore_test, execute_automated_restore_test_with_timelines,
+    execute_backup_pipeline, execute_backup_pipeline_with_options, format_transfer_throughput,
+    list_pending_uploads, open_configured_storage, replay_pending_uploads,
+    run_storage_ab_upload_benchmark, upload_worm_test_file, upload_worm_test_file_to_backend,
 };
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,

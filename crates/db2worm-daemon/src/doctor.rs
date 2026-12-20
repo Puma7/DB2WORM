@@ -832,6 +832,16 @@ pub async fn run_doctor_with_options(
             .s3_endpoint
             .as_deref()
             .is_some_and(|e| !e.trim().is_empty());
+    if !is_local_storage && !is_s3_storage {
+        checks.push(DoctorCheck {
+            name: "smb3_streaming".to_string(),
+            status: CheckStatus::Ok,
+            detail: format!(
+                "SMB3 upload engine: adaptive_large_mtu={}, parallel_streams={} (multi-stream active for archives >= 8 MiB, resumable .part auto-reconnect enabled)",
+                cfg.storage.smb_adaptive_large_mtu, cfg.storage.smb_parallel_streams
+            ),
+        });
+    }
     if !is_local_storage
         && !is_s3_storage
         && cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
@@ -2525,6 +2535,14 @@ mod tests {
                 && c.status == CheckStatus::Ok
                 && c.detail.contains("auto_in_tailscale")),
             "expected storage_transport Ok: {:?}",
+            rep_enc.checks
+        );
+        assert!(
+            rep_enc.checks.iter().any(|c| c.name == "smb3_streaming"
+                && c.status == CheckStatus::Ok
+                && c.detail.contains("adaptive_large_mtu=true")
+                && c.detail.contains("parallel_streams=2")),
+            "expected smb3_streaming Ok: {:?}",
             rep_enc.checks
         );
 

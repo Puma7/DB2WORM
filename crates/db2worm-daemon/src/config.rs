@@ -175,6 +175,13 @@ pub struct StorageTargetConfig {
     pub smb_username: Option<String>,
     #[serde(default)]
     pub smb_transport_encryption: SmbTransportEncryption,
+    /// Automatically promote SMB3 transfers from `64 KiB` to `256 KiB–1 MiB` Large-MTU after a
+    /// deadlock-free warmup probe (falls back to `64 KiB` on low-credit NAS servers).
+    #[serde(default = "default_true")]
+    pub smb_adaptive_large_mtu: bool,
+    /// Number of parallel SMB3 TCP streams (`1..=4`, default `2`) used for uploads `>= 8 MiB`.
+    #[serde(default = "default_smb_parallel_streams")]
+    pub smb_parallel_streams: u8,
     #[serde(default)]
     pub remote_verify_mode: RemoteVerifyMode,
     pub local_path: Option<PathBuf>,
@@ -204,6 +211,8 @@ impl Default for StorageTargetConfig {
             smb_unc: Some(r"\\100.64.0.10\sqlbackup".to_string()),
             smb_username: Some("sqlbackup".to_string()),
             smb_transport_encryption: SmbTransportEncryption::Required,
+            smb_adaptive_large_mtu: true,
+            smb_parallel_streams: db2worm_storage::SMB_DEFAULT_PARALLEL_STREAMS,
             remote_verify_mode: RemoteVerifyMode::FullSha256,
             local_path: None,
             s3_endpoint: None,
@@ -258,6 +267,10 @@ pub struct DatabaseTargetConfig {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_smb_parallel_streams() -> u8 {
+    db2worm_storage::SMB_DEFAULT_PARALLEL_STREAMS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +613,15 @@ impl DaemonConfig {
             return Err(ConfigError::Validation(format!(
                 "storage.worm_lock_days must be <= {MAX_RETENTION_DAYS} (got {})",
                 self.storage.worm_lock_days
+            )));
+        }
+        if self.storage.smb_parallel_streams == 0
+            || self.storage.smb_parallel_streams > db2worm_storage::SMB_MAX_PARALLEL_STREAMS
+        {
+            return Err(ConfigError::Validation(format!(
+                "storage.smb_parallel_streams must be 1..={} (got {})",
+                db2worm_storage::SMB_MAX_PARALLEL_STREAMS,
+                self.storage.smb_parallel_streams
             )));
         }
         if let Some(local) = self.storage.local_path.as_ref()
@@ -1238,12 +1260,20 @@ trust_server_certificate = true\n"
             default_cfg.storage.remote_verify_mode,
             RemoteVerifyMode::FullSha256
         );
+        assert!(default_cfg.storage.smb_adaptive_large_mtu);
+        assert_eq!(
+            default_cfg.storage.smb_parallel_streams,
+            db2worm_storage::SMB_DEFAULT_PARALLEL_STREAMS
+        );
         let stripped_toml: String = default_cfg
             .to_pretty_toml()
             .unwrap()
             .lines()
             .filter(|l| {
-                !l.starts_with("smb_transport_encryption") && !l.starts_with("remote_verify_mode")
+                !l.starts_with("smb_transport_encryption")
+                    && !l.starts_with("remote_verify_mode")
+                    && !l.starts_with("smb_adaptive_large_mtu")
+                    && !l.starts_with("smb_parallel_streams")
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -1256,6 +1286,25 @@ trust_server_certificate = true\n"
             parsed_legacy.storage.remote_verify_mode,
             RemoteVerifyMode::FullSha256
         );
+        assert!(parsed_legacy.storage.smb_adaptive_large_mtu);
+        assert_eq!(
+            parsed_legacy.storage.smb_parallel_streams,
+            db2worm_storage::SMB_DEFAULT_PARALLEL_STREAMS
+        );
+
+        // smb_parallel_streams exact boundary validation (0 rejected, 1 & 4 accepted, 5 rejected)
+        let mut streams_zero = default_cfg.clone();
+        streams_zero.storage.smb_parallel_streams = 0;
+        assert!(streams_zero.validate().is_err());
+        let mut streams_one = default_cfg.clone();
+        streams_one.storage.smb_parallel_streams = 1;
+        assert!(streams_one.validate().is_ok());
+        let mut streams_max = default_cfg.clone();
+        streams_max.storage.smb_parallel_streams = db2worm_storage::SMB_MAX_PARALLEL_STREAMS;
+        assert!(streams_max.validate().is_ok());
+        let mut streams_over = default_cfg.clone();
+        streams_over.storage.smb_parallel_streams = db2worm_storage::SMB_MAX_PARALLEL_STREAMS + 1;
+        assert!(streams_over.validate().is_err());
 
         // TailscaleStrict + AutoInTailscale + literal Tailscale IPv4 or IPv6 succeeds
         let ok_v4 = DaemonConfig {
@@ -1263,6 +1312,8 @@ trust_server_certificate = true\n"
             storage: StorageTargetConfig {
                 smb_unc: Some(r"\\100.64.12.34\sqlbackup".to_string()),
                 smb_transport_encryption: SmbTransportEncryption::AutoInTailscale,
+                smb_adaptive_large_mtu: false,
+                smb_parallel_streams: 4,
                 remote_verify_mode: RemoteVerifyMode::SizeAndManifestOnly,
                 ..Default::default()
             },
@@ -1274,6 +1325,8 @@ trust_server_certificate = true\n"
             roundtrip.storage.smb_transport_encryption,
             SmbTransportEncryption::AutoInTailscale
         );
+        assert!(!roundtrip.storage.smb_adaptive_large_mtu);
+        assert_eq!(roundtrip.storage.smb_parallel_streams, 4);
         assert_eq!(
             roundtrip.storage.remote_verify_mode,
             RemoteVerifyMode::SizeAndManifestOnly
