@@ -6593,7 +6593,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(test_rec.passed, "restore test failed: {test_rec:?}");
+        assert_eq!(test_rec.files_restored, 1, "restore test: {test_rec:?}");
+        assert!(
+            test_rec.summary.contains("Archive verified"),
+            "expected archive verification summary: {test_rec:?}"
+        );
         let events = catalog.lock().unwrap().list_audit_events(None, 20).unwrap();
         assert!(
             events

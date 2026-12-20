@@ -278,7 +278,7 @@ pub async fn upload_backup_atomic_with_options(
         });
     }
 
-    let allow_pair_reuse = options.allow_idempotent_retry && sidecar_plan.is_some();
+    let allow_pair_reuse = options.allow_idempotent_retry;
 
     let archive_sha_verified = upload_single_object_atomic(
         backend,
@@ -2031,6 +2031,12 @@ mod protocol_tests {
             .write_file_from_local(&archive, "DB2WORM/erp/FULL/orders.7z")
             .await
             .unwrap();
+        // Fresh non-retry upload (`allow_idempotent_retry = false`) must fail closed on pre-existing archive.
+        assert!(matches!(
+            upload_backup_atomic_with_options(&nas_retry, "DB2WORM", &archive, &manifest, &opts)
+                .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
         let retry_out = upload_backup_atomic_with_options(
             &nas_retry,
             "DB2WORM",
@@ -2153,6 +2159,37 @@ mod protocol_tests {
             )
             .await,
             Err(StorageError::RemoteSizeMismatch { .. })
+        ));
+
+        // 8. Non-S3 fast-verify mode (`verify_remote_archive_sha256 = false`) verifies remote
+        //    sidecar size without full SHA-256 readback, while `true` rejects corrupted sidecar.
+        assert!(
+            verify_published_backup(
+                &nas_post_bad,
+                "DB2WORM/erp/FULL/orders.7z",
+                Some("DB2WORM/erp/FULL/orders.7z.lzf"),
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &manifest,
+                true,
+                false,
+                false,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_published_backup(
+                &nas_post_bad,
+                "DB2WORM/erp/FULL/orders.7z",
+                Some("DB2WORM/erp/FULL/orders.7z.lzf"),
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &manifest,
+                true,
+                false,
+                true,
+            )
+            .await,
+            Err(StorageError::RemoteChecksumMismatch { .. })
         ));
     }
 }
