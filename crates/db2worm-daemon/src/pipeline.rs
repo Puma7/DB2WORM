@@ -199,6 +199,14 @@ fn sync_file_and_parent_dir(path: &Path) -> std::io::Result<()> {
     sync_parent_dir(path)
 }
 
+const fn reserve_for_backup_kind(disk_guard: &DiskGuardConfig, kind: BackupKind) -> u64 {
+    match kind {
+        BackupKind::Full => disk_guard.full_reserve_bytes,
+        BackupKind::Diff => disk_guard.diff_reserve_bytes,
+        BackupKind::Log => disk_guard.log_reserve_bytes,
+    }
+}
+
 async fn sync_verified_archive_durable(
     archive_format: ArchiveFormat,
     local_archive_path: &Path,
@@ -1494,13 +1502,46 @@ pub async fn replay_pending_uploads_with_disk_guard(
                             )
                         })?;
                         let eff_k = rec.recovery_parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
+                        if let Some(dg) = disk_guard {
+                            let native_bytes = std::fs::metadata(&rec.local_native_path)
+                                .map(|m| m.len())
+                                .unwrap_or(rec.original_size_bytes);
+                            let (a_max, r_max) =
+                                estimate_lzlab_lzl_and_lzr_upper_bounds(native_bytes, eff_k)
+                                    .map_err(PipelineError::Producer)?;
+                            let lz_required = a_max
+                                .saturating_add(r_max.saturating_mul(2))
+                                .saturating_add(reserve_for_backup_kind(dg, rec.backup_kind));
+                            if let Err(err) = check_available_space(&rec.staging_dir, lz_required) {
+                                return match err {
+                                    db2worm_core::CoreError::InsufficientDiskSpace {
+                                        mount,
+                                        available_bytes,
+                                        required_bytes,
+                                    } => Err(PipelineError::InsufficientStagingDisk {
+                                        mount,
+                                        available: available_bytes,
+                                        required: required_bytes,
+                                    }),
+                                    other => Err(PipelineError::Core(other)),
+                                };
+                            }
+                        }
                         let fname = format!("{base_stem}.lzl");
                         let lzr_name = format!("{base_stem}.lzr");
                         let out_lzl = rec.staging_dir.join(&fname);
                         let out_lzr = rec.staging_dir.join(&lzr_name);
                         let _ = std::fs::remove_file(&out_lzl);
                         let _ = std::fs::remove_file(&out_lzr);
-                        let packed = lz
+                        let emergency_floor = disk_guard
+                            .map(DiskGuardConfig::emergency_floor_bytes)
+                            .unwrap_or(0);
+                        let replay_hooks = ArchiveProgressHooks {
+                            disk_floor: (emergency_floor > 0)
+                                .then_some((rec.staging_dir.as_path(), emergency_floor)),
+                            ..Default::default()
+                        };
+                        let packed = match lz
                             .pack_verified(
                                 &rec.local_native_path,
                                 &out_lzl,
@@ -1508,9 +1549,24 @@ pub async fn replay_pending_uploads_with_disk_guard(
                                 rec.lzlab_profile,
                                 rec.lzlab_zstd_level,
                                 eff_k,
-                                &ArchiveProgressHooks::default(),
+                                &replay_hooks,
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(p) => p,
+                            Err(LzLabError::DiskFloorBreached {
+                                mount,
+                                available_bytes,
+                                floor_bytes,
+                            }) => {
+                                return Err(PipelineError::InsufficientStagingDisk {
+                                    mount,
+                                    available: available_bytes,
+                                    required: floor_bytes,
+                                });
+                            }
+                            Err(err) => return Err(PipelineError::LzLab(err)),
+                        };
                         v2_codec = Some(ArchiveCodec::LzLabV1);
                         v2_orig_sha = Some(packed.original_sha256);
                         v2_sidecar = Some(RecoverySidecarMetadata {
@@ -1662,18 +1718,55 @@ pub async fn replay_pending_uploads_with_disk_guard(
                                 .to_string(),
                         )
                     })?;
+                    if let Some(dg) = disk_guard {
+                        let est_lzf = estimate_lzlab_lzf_bytes(packed_size, k)
+                            .map_err(PipelineError::Producer)?;
+                        let lzf_required =
+                            est_lzf.saturating_add(reserve_for_backup_kind(dg, rec.backup_kind));
+                        if let Err(err) = check_available_space(&rec.staging_dir, lzf_required) {
+                            return match err {
+                                db2worm_core::CoreError::InsufficientDiskSpace {
+                                    mount,
+                                    available_bytes,
+                                    required_bytes,
+                                } => Err(PipelineError::InsufficientStagingDisk {
+                                    mount,
+                                    available: available_bytes,
+                                    required: required_bytes,
+                                }),
+                                other => Err(PipelineError::Core(other)),
+                            };
+                        }
+                    }
                     let lzf_name = format!("{archive_file_name}.lzf");
                     let lzf_path = rec.staging_dir.join(&lzf_name);
                     let _ = std::fs::remove_file(&lzf_path);
-                    let sc = lz
-                        .protect_file(
-                            &arch_path,
-                            &lzf_path,
-                            k,
-                            &packed_sha256,
-                            &ArchiveProgressHooks::default(),
-                        )
-                        .await?;
+                    let emergency_floor = disk_guard
+                        .map(DiskGuardConfig::emergency_floor_bytes)
+                        .unwrap_or(0);
+                    let replay_lzf_hooks = ArchiveProgressHooks {
+                        disk_floor: (emergency_floor > 0)
+                            .then_some((rec.staging_dir.as_path(), emergency_floor)),
+                        ..Default::default()
+                    };
+                    let sc = match lz
+                        .protect_file(&arch_path, &lzf_path, k, &packed_sha256, &replay_lzf_hooks)
+                        .await
+                    {
+                        Ok(sc) => sc,
+                        Err(LzLabError::DiskFloorBreached {
+                            mount,
+                            available_bytes,
+                            floor_bytes,
+                        }) => {
+                            return Err(PipelineError::InsufficientStagingDisk {
+                                mount,
+                                available: available_bytes,
+                                required: floor_bytes,
+                            });
+                        }
+                        Err(err) => return Err(PipelineError::LzLab(err)),
+                    };
                     v2_codec = Some(match rec.archive_format {
                         ArchiveFormat::SevenZip => ArchiveCodec::SevenZip,
                         ArchiveFormat::Zip => ArchiveCodec::Zip,
@@ -2444,7 +2537,7 @@ pub async fn execute_backup_pipeline_with_options(
                     .map_err(PipelineError::Producer)?;
             let lz_required = a_max
                 .saturating_add(r_max.saturating_mul(2))
-                .saturating_add(disk_guard.min_free_bytes);
+                .saturating_add(reserve_for_backup_kind(disk_guard, produced.backup_kind));
             if let Err(err) = check_available_space(&staging_dir, lz_required) {
                 return match err {
                     db2worm_core::CoreError::InsufficientDiskSpace {
@@ -2695,7 +2788,8 @@ pub async fn execute_backup_pipeline_with_options(
         })?;
         let est_lzf =
             estimate_lzlab_lzf_bytes(packed_size, parity_k).map_err(PipelineError::Producer)?;
-        let lzf_required = est_lzf.saturating_add(disk_guard.min_free_bytes);
+        let lzf_required =
+            est_lzf.saturating_add(reserve_for_backup_kind(disk_guard, produced.backup_kind));
         if let Err(err) = check_available_space(&staging_dir, lzf_required) {
             return match err {
                 db2worm_core::CoreError::InsufficientDiskSpace {
@@ -6164,6 +6258,7 @@ mod tests {
             !sync_verified_archive_durable(
                 ArchiveFormat::SevenZip,
                 &dir.path().join("missing-archive.7z"),
+                None,
                 &dir.path().join("raw.bak"),
                 OperationId::new(),
                 "SyncFailDB",
@@ -6484,10 +6579,10 @@ mod tests {
         damaged[88] ^= 0xFF;
         std::fs::write(&remote_lzl_path, &damaged).unwrap();
 
-        let test_rec = run_automated_restore_test_with_hooks(
+        let test_rec = execute_automated_restore_test_with_timelines(
             &cfg,
-            None,
             &backend,
+            None,
             &catalog,
             "LzBetaDB",
             Some("mssql:localhost:1433:-:LzBetaDB"),

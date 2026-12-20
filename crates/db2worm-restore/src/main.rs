@@ -20,6 +20,10 @@ use db2worm_restore::{
     reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
     stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
 };
+#[cfg(test)]
+use db2worm_restore::{
+    stage_and_decrypt_chain_with_options, stage_and_decrypt_postgres_dump_with_options,
+};
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
     Smb3Config, Smb3StorageBackend, StorageBackend,

@@ -1540,6 +1540,10 @@ mod tests {
         bad_sc.recovery_sidecar.as_mut().unwrap().size_bytes = 0;
         assert!(bad_sc.validate().is_err());
 
+        let mut ok_max_sc = v2_7z.clone();
+        ok_max_sc.recovery_sidecar.as_mut().unwrap().size_bytes = i64::MAX as u64;
+        assert!(ok_max_sc.validate().is_ok());
+
         let mut bad_sc = v2_7z.clone();
         bad_sc.recovery_sidecar.as_mut().unwrap().size_bytes = i64::MAX as u64 + 1;
         assert!(bad_sc.validate().is_err());

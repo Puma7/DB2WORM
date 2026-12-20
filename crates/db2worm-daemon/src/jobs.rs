@@ -1368,8 +1368,10 @@ pub const fn default_compression_ratio_pct(format: ArchiveFormat, level: u8) -> 
     }
 }
 
-/// Looks up the latest measured compression ratio (percent of raw DB size, clamped to `5..=100`)
-/// matching `format` and `level` from recorded compression benchmarks, if available.
+/// Looks up the latest measured archive-only compression ratio (percent of raw DB size, clamped to
+/// `5..=100`) matching `format` and `level` from recorded compression benchmarks, if available.
+/// Any `.lzf`/`.lzr` parity sidecar bytes recorded on the benchmark row are subtracted so callers
+/// add the target job's configured parity overhead exactly once.
 #[must_use]
 pub fn benchmark_compression_ratio_pct(
     format: ArchiveFormat,
@@ -1382,7 +1384,15 @@ pub fn benchmark_compression_ratio_pct(
             .iter()
             .find(|r| r.format == format && r.level == level && r.compression_ratio_percent > 0.0)
         {
-            let pct = prof.compression_ratio_percent.round().clamp(5.0, 100.0) as u8;
+            let archive_only_ratio = if prof.sidecar_size_bytes > 0 && rec.sample_size_bytes > 0 {
+                let archive_only = prof
+                    .archive_size_bytes
+                    .saturating_sub(prof.sidecar_size_bytes);
+                (archive_only as f64 / rec.sample_size_bytes as f64) * 100.0
+            } else {
+                prof.compression_ratio_percent
+            };
+            let pct = archive_only_ratio.round().clamp(5.0, 100.0) as u8;
             return Some(pct);
         }
     }
@@ -4285,5 +4295,61 @@ mod tests {
         );
         assert_eq!(default_compression_ratio_pct(ArchiveFormat::Zip, 0), 100);
         assert_eq!(default_compression_ratio_pct(ArchiveFormat::Zip, 3), 60);
+        assert_eq!(default_compression_ratio_pct(ArchiveFormat::LzLab, 2), 38);
+
+        // Benchmark rows that include `.lzr`/`.lzf` sidecar bytes must return the archive-only
+        // ratio so WORM locked-space projection adds parity overhead exactly once!
+        let sample_bytes = 100 * 1024 * 1024u64; // 100 MiB
+        let archive_only = 40 * 1024 * 1024u64; // 40% archive-only
+        let sidecar_bytes = 10 * 1024 * 1024u64; // 10% sidecar -> 50% combined
+        let bench_rec = crate::benchmark::CompressionBenchmarkRecord {
+            id: db2worm_core::OperationId::new(),
+            created_at_utc: Utc::now(),
+            server_name: "srv".to_string(),
+            os: "linux".to_string(),
+            cpu_count: 4,
+            job_id: None,
+            job_name: None,
+            seven_zip_version: "26.06".to_string(),
+            seven_zip_sha256_prefix: "abcdef012345".to_string(),
+            sample_source: crate::benchmark::BenchmarkSampleSource::SyntheticDbPages,
+            sample_size_bytes: sample_bytes,
+            projected_db_gb: 100,
+            threads: 2,
+            priority: CompressionPriority::BelowNormal,
+            encrypted: false,
+            results: vec![crate::benchmark::BenchmarkProfileResult {
+                format: ArchiveFormat::LzLab,
+                level: 2,
+                label: "LZLab compact L2 + .lzr K8 [Beta]".to_string(),
+                archive_size_bytes: archive_only + sidecar_bytes,
+                compression_ratio_percent: 50.0,
+                space_savings_percent: 50.0,
+                duration_ms: 100,
+                throughput_mib_per_sec: 100.0,
+                projected_archive_gb: 50.0,
+                projected_duration_minutes: 1.0,
+                exceeds_timeout_budget: false,
+                is_beta: true,
+                lzlab_profile: Some(db2worm_core::LzLabProfile::Compact),
+                parity_k: Some(8),
+                sidecar_size_bytes: sidecar_bytes,
+                audit_ms: 10,
+            }],
+            recommendation: crate::benchmark::BenchmarkRecommendation {
+                format: ArchiveFormat::SevenZip,
+                level: 1,
+                reason_en: "ok".to_string(),
+                reason_de: "ok".to_string(),
+            },
+            chosen: None,
+            lzlab_version: Some("0.5.0".to_string()),
+            lzlab_sha256_prefix: Some("1234567890ab".to_string()),
+            lzlab_simd_path: Some("avx2".to_string()),
+        };
+        assert_eq!(
+            benchmark_compression_ratio_pct(ArchiveFormat::LzLab, 2, &[bench_rec]),
+            Some(40)
+        );
     }
 }

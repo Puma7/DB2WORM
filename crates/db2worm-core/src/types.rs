@@ -194,12 +194,18 @@ pub enum LzLabProfile {
 
 impl LzLabProfile {
     #[must_use]
-    pub fn parse_or_default(raw: &str) -> Self {
+    pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "lean" => Self::Lean,
-            "ratio" => Self::Ratio,
-            _ => Self::Compact,
+            "compact" => Some(Self::Compact),
+            "lean" => Some(Self::Lean),
+            "ratio" => Some(Self::Ratio),
+            _ => None,
         }
+    }
+
+    #[must_use]
+    pub fn parse_or_default(raw: &str) -> Self {
+        Self::parse(raw).unwrap_or(Self::Compact)
     }
 
     #[must_use]

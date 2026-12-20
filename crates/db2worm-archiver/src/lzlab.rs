@@ -136,11 +136,7 @@ impl LzLabConfig {
     }
 
     pub fn validate(&self) -> Result<(), LzLabError> {
-        if !self.binary_path.is_file() {
-            return Err(LzLabError::BinaryNotFound(
-                self.binary_path.display().to_string(),
-            ));
-        }
+        let _ = resolve_executable_path(&self.binary_path)?;
         if let Some(pin) = self.expected_sha256.as_deref()
             && !is_valid_sha256_hex(pin.trim())
         {
@@ -328,7 +324,10 @@ pub struct LzLabArchiver {
 }
 
 impl LzLabArchiver {
-    pub fn new(config: LzLabConfig) -> Result<Self, LzLabError> {
+    pub fn new(mut config: LzLabConfig) -> Result<Self, LzLabError> {
+        // Resolve relative or bare executable names to one canonical absolute path so `verify_binary`
+        // and `Command::new` are guaranteed to hash and execute the exact same file.
+        config.binary_path = resolve_executable_path(&config.binary_path)?;
         config.validate()?;
         Ok(Self { config })
     }
@@ -1161,6 +1160,52 @@ impl LzLabArchiver {
     }
 }
 
+/// Resolves a configured or discovered executable path to a single canonical absolute path so
+/// SHA-256 verification and `Command::new` never resolve different files across CWD vs `PATH`.
+fn resolve_executable_path(raw: &Path) -> Result<PathBuf, LzLabError> {
+    if raw.as_os_str().is_empty() {
+        return Err(LzLabError::BinaryNotFound(String::new()));
+    }
+    let is_bare_name = !raw.is_absolute() && raw.components().count() == 1;
+    let candidate = if is_bare_name {
+        let mut found = None;
+        if let Some(path_var) = std::env::var_os("PATH") {
+            'outer: for dir in std::env::split_paths(&path_var) {
+                let direct = dir.join(raw);
+                if direct.is_file() {
+                    found = Some(direct);
+                    break 'outer;
+                }
+                #[cfg(windows)]
+                if raw.extension().is_none() {
+                    let mut with_exe = raw.as_os_str().to_os_string();
+                    with_exe.push(".exe");
+                    let cand = dir.join(with_exe);
+                    if cand.is_file() {
+                        found = Some(cand);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        found.ok_or_else(|| LzLabError::BinaryNotFound(raw.display().to_string()))?
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| LzLabError::BinaryNotFound(raw.display().to_string()))?
+            .join(raw)
+    };
+    if !candidate.is_file() {
+        return Err(LzLabError::BinaryNotFound(raw.display().to_string()));
+    }
+    let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    if !canonical.is_file() {
+        return Err(LzLabError::BinaryNotFound(raw.display().to_string()));
+    }
+    Ok(canonical)
+}
+
 /// Optional convenience discovery of a user-installed external `lzlab` CLI binary next to the
 /// current executable or on `PATH`. Never activates LZLab unless explicitly enabled in config.
 #[must_use]
@@ -1171,18 +1216,18 @@ pub fn find_lzlab_binary() -> Option<PathBuf> {
     {
         let sibling = dir.join(exe_name);
         if sibling.is_file() {
-            return Some(sibling);
+            return Some(std::fs::canonicalize(&sibling).unwrap_or(sibling));
         }
         let bundled = dir.join("tools").join(exe_name);
         if bundled.is_file() {
-            return Some(bundled);
+            return Some(std::fs::canonicalize(&bundled).unwrap_or(bundled));
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe_name);
             if candidate.is_file() {
-                return Some(candidate);
+                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
             }
         }
     }
@@ -1535,13 +1580,14 @@ mod tests {
             Err(LzLabError::InvalidConfig(_))
         ));
 
-        // Valid pinned archiver
+        // Valid pinned archiver resolves to an absolute canonical path
         let archiver = LzLabArchiver::new(
             LzLabConfig::new(bin)
                 .with_expected_sha256(bin_sha.clone())
                 .with_max_threads(2),
         )
         .unwrap();
+        assert!(archiver.config().binary_path.is_absolute());
         let report = archiver.run_self_test().await.unwrap();
         assert_eq!(report.binary_sha256, bin_sha);
         assert_eq!(report.capabilities.version, LZLAB_EXPECTED_VERSION);

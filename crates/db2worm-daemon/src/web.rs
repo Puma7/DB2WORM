@@ -8387,7 +8387,7 @@ fn render_settings_page(
             && pin.is_none_or(|p| rep.binary_sha256.eq_ignore_ascii_case(p))
         {
             let short_sha: String = rep.binary_sha256.chars().take(12).collect();
-            let simd = rep.simd_path.as_deref().unwrap_or("portable");
+            let simd = rep.capabilities.simd_summary();
             (
                 true,
                 if locale == Locale::De {
@@ -9373,7 +9373,7 @@ fn build_benchmark_record_views(
                 .chosen
                 .as_ref()
                 .map(|c| {
-                    let lbl = format_spec_label(BenchmarkProfileSpec {
+                    let lbl = format_spec_label(&BenchmarkProfileSpec {
                         format: c.format,
                         level: c.level,
                         lzlab_profile: c.lzlab_profile,
@@ -14313,10 +14313,7 @@ async fn test_lzlab_handler(
                 }
             })
             .await;
-            let simd = report
-                .simd_path
-                .clone()
-                .unwrap_or_else(|| "portable".to_string());
+            let simd = report.capabilities.simd_summary();
             let short_sha: String = report.binary_sha256.chars().take(12).collect();
             let summary = format!(
                 "LZLab v{} OK (formats: {}/{}/{}, SIMD: {}, self-test {} ms, SHA-256 {}…)",

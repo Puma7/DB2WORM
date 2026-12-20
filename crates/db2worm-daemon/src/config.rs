@@ -320,19 +320,37 @@ pub fn resolve_lzlab_archiver(
 }
 
 /// Resolves the external LZLab 0.5.0 archiver for restore / hotspare / doctor even if `enabled_beta`
-/// was later disabled for new backups, so existing `.lzl`/`.lzf` archives remain restorable.
+/// was later disabled for new backups (including installations using automatic `PATH` discovery),
+/// so existing `.lzl`/`.lzf` archives remain restorable and repairable with their configured pin.
 pub fn resolve_lzlab_archiver_for_restore(
     cfg: &DaemonConfig,
 ) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
-    let has_path = cfg
+    resolve_lzlab_archiver_for_restore_with_discovery(cfg, db2worm_archiver::find_lzlab_binary)
+}
+
+fn resolve_lzlab_archiver_for_restore_with_discovery(
+    cfg: &DaemonConfig,
+    discover: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
+    let explicit_path = cfg
         .lzlab
         .binary_path
         .as_ref()
-        .is_some_and(|p| !p.as_os_str().is_empty());
-    if !cfg.lzlab.enabled_beta && !has_path {
+        .filter(|p| !p.as_os_str().is_empty());
+    let path = if let Some(p) = explicit_path {
+        p.clone()
+    } else if let Some(found) = discover() {
+        found
+    } else if cfg.lzlab.enabled_beta {
+        return Err(
+            "LZLab Beta is enabled, but no external `lzlab` 0.5.0 binary was found (set [lzlab].binary_path in Settings)".to_string(),
+        );
+    } else {
         return Ok(None);
-    }
-    build_lzlab_from_config(&cfg.lzlab, None, true).map(Some)
+    };
+    let mut effective = cfg.lzlab.clone();
+    effective.binary_path = Some(path);
+    build_lzlab_from_config(&effective, None, true).map(Some)
 }
 
 fn build_lzlab_from_config(
@@ -1329,7 +1347,7 @@ trust_server_certificate = true\n"
         };
         assert!(bad_sha.validate().is_err());
 
-        // Disabled beta returns None for backup resolution and restore resolution when no path set
+        // Disabled beta returns None for backup resolution and restore resolution when not installed
         let disabled = DaemonConfig::default();
         assert!(
             resolve_lzlab_archiver(&disabled, None, true)
@@ -1337,14 +1355,48 @@ trust_server_certificate = true\n"
                 .is_none()
         );
         assert!(
-            resolve_lzlab_archiver_for_restore(&disabled)
+            resolve_lzlab_archiver_for_restore_with_discovery(&disabled, || None)
                 .unwrap()
                 .is_none()
         );
 
-        // Restore resolution still works when enabled_beta=false if binary_path is configured
+        // Enabled beta with missing binary fails fast on restore resolution
+        let enabled_missing = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: true,
+                binary_path: None,
+                expected_sha256: None,
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_lzlab_archiver_for_restore_with_discovery(&enabled_missing, || None).is_err()
+        );
+
+        // Restore resolution still works when enabled_beta=false for BOTH explicit binary_path AND PATH discovery!
         let bin = mock_lzlab::build_mock_lzlab_binary();
         let (bin_sha, _) = sha256_file(&bin).unwrap();
+        let discovered_restore = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: None,
+                expected_sha256: Some(bin_sha.clone()),
+            },
+            ..Default::default()
+        };
+        let via_path =
+            resolve_lzlab_archiver_for_restore_with_discovery(&discovered_restore, || {
+                Some(bin.clone())
+            })
+            .unwrap()
+            .expect(
+                "restore archiver must still resolve via PATH discovery after Beta is disabled",
+            );
+        assert_eq!(
+            via_path.config().expected_sha256.as_deref(),
+            Some(bin_sha.as_str())
+        );
+
         let restore_only = DaemonConfig {
             lzlab: LzLabDaemonConfig {
                 enabled_beta: false,

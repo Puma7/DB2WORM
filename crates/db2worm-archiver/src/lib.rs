@@ -1,5 +1,7 @@
 pub mod lzlab;
 
+#[cfg(any(test, feature = "test-utils"))]
+pub use lzlab::mock_lzlab;
 pub use lzlab::{
     DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS, DEFAULT_LZLAB_TIMEOUT_SECS,
     LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_CLI, LZLAB_EXPECTED_FILE_RECOVERY_FORMAT,

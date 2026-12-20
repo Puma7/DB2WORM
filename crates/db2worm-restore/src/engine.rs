@@ -2506,7 +2506,7 @@ mod tests {
         let plan = build_mssql_plan_from_manifests(std::slice::from_ref(&m_lzf), None).unwrap();
 
         // 1a. Missing sidecar on intact archive NEVER blocks restore even without LZLab!
-        let intact_nas = nas_root.join(&up.recovery_sidecar_rel_path.clone().unwrap());
+        let intact_nas = nas_root.join(up.recovery_sidecar_rel_path.clone().unwrap());
         let saved_lzf_bytes = std::fs::read(&intact_nas).unwrap();
         std::fs::remove_file(&intact_nas).unwrap();
         let intact_out = dir.path().join("restore_intact_no_lzf");
