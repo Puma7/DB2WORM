@@ -13,6 +13,7 @@
       <a class="btn btn-secondary btn-sm" href="/export/backups.csv" data-tip="{% if is_de %}Alle aktiven Sicherungen als CSV-Tabelle herunterladen{% else %}Download all active backups as CSV{% endif %}">{% if is_de %}Backups CSV{% else %}Backups CSV{% endif %}</a>
       <a class="btn btn-secondary btn-sm" href="/export/restore-tests.json" data-tip="{% if is_de %}Protokoll aller Restore-Tests als JSON exportieren{% else %}Export restore test history as JSON{% endif %}">Restore JSON</a>
       <a class="btn btn-secondary btn-sm" href="/export/config.toml" data-tip="{% if is_de %}Bereinigte Konfiguration (ohne Passwörter) als TOML exportieren{% else %}Export sanitized configuration (no passwords) as TOML{% endif %}">Config TOML</a>
+      <a class="btn btn-secondary btn-sm" href="/api/diagnostics/support-bundle?days=7" data-tip="{% if is_de %}Bereinigtes 7-Tage-Diagnose- und Support-Paket (ohne Passwörter/Tokens/echte IPs) als lesbares JSON herunterladen{% else %}Download a sanitized 7-day support &amp; diagnostics bundle (no passwords, tokens, or real IPs) as plain JSON{% endif %}">{% if is_de %}Support-Paket JSON{% else %}Support Bundle JSON{% endif %}</a>
     </div>
   </div>
 

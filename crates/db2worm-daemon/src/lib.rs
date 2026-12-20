@@ -12,6 +12,7 @@ pub mod service;
 pub mod staging_acl;
 pub mod standby;
 pub mod status;
+pub mod support;
 pub mod updater;
 pub mod web;
 
@@ -104,9 +105,11 @@ pub use secrets::{
     secret_source, validate_secret_key,
 };
 pub use service::{
-    MAX_SERVICE_LOG_BYTES, ServiceLogMakeWriter, WINDOWS_SERVICE_NAME, append_service_log,
-    classify_service_error_win32, render_systemd_unit, render_windows_service_commands,
-    rotate_service_log_if_needed, service_log_path_for_config,
+    MAX_RING_LOG_BYTES, MAX_RING_LOG_LINES, MAX_SERVICE_LOG_BYTES, ServiceLogMakeWriter,
+    TeeStderrLogMakeWriter, WINDOWS_SERVICE_NAME, append_service_log, classify_service_error_win32,
+    push_ring_log_bytes, read_service_log_tail, render_systemd_unit,
+    render_windows_service_commands, rotate_service_log_if_needed, service_log_path_for_config,
+    snapshot_ring_log_lines,
 };
 pub use staging_acl::{
     StagingAclStatus, detect_local_mssql_service_account, ensure_mssql_staging_acl,
@@ -128,6 +131,12 @@ pub use standby::{
 };
 pub use status::{
     DaemonStatusReport, StatusDbRow, StatusNextRun, collect_daemon_status, render_status_text,
+};
+pub use support::{
+    DEFAULT_SUPPORT_WINDOW_DAYS, MAX_SUPPORT_BUNDLE_JSON_BYTES, MAX_SUPPORT_WINDOW_DAYS,
+    MIN_SUPPORT_WINDOW_DAYS, RedactionSummary, SUPPORT_BUNDLE_SCHEMA_VERSION, SupportBundle,
+    SupportBundleOptions, SupportRedactor, default_support_bundle_filename,
+    generate_support_bundle, write_support_bundle_file,
 };
 pub use updater::{
     GitHubAsset, GitHubRelease, MAX_UPDATE_ASSET_BYTES, SelectedRelease, SemVer, TargetPlatform,

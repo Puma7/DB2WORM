@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Sanitized Support & Diagnostics Bundle (`support.rs`, `service.rs`, `web.rs`, `main.rs`, `settings.html`, `history.html`):** Added 1-click export of a plain, inspectable JSON support bundle covering `1–30` days (default `7` days) via Web UI (**Settings -> Section 9** and **History** toolbar -> `GET /api/diagnostics/support-bundle?days=7`) and headless CLI (`db2wormd support-bundle --config db2worm.toml --days 7 --output db2worm-support.json`), backed by a bounded 384 KiB in-memory tracing ring buffer (`TeeStderrLogMakeWriter`) plus tail-reading of rotating `db2worm-service.log` / `.log.old` files. Includes system/disk/7-Zip info, allowlisted redacted config, secret presence inventory (never values), bounded live `doctor` checks, daemon status, live jobs, backup/restore/standby/benchmark history, audit events, and logs. `SupportRedactor` strips passwords, Vault secrets, Telegram bot tokens, auth headers, and webhook URLs while deterministically pseudonymizing real IPs (`IP_1`, `TS_IP_1`, `IPV6_1`), hostnames (`HOST_1`), UNC shares (`SHARE_1`), usernames (`USER_1`), emails (`EMAIL_1`), and database names (`DB_1`) across the entire bundle, bounded to 2 MiB JSON.
+
+### Changed
+- **Early Native Staging Cleanup Before WORM Upload (`pipeline.rs`):** Immediately deletes the raw native backup file (`.bak`/`.trn`/`.dump` and sidecars) right after verified 7-Zip/ZIP archive creation (`7z a` + `7z t` integrity check + SHA-256 + durable `pending_uploads` journal update for protected commits) and *before* starting the WORM upload, cutting local peak staging disk usage during network transfers while keeping protected `LOG`/regular `FULL` pending replay fully intact.
+
 ## [1.0.0-rc.17] - 2026-12-20
 
 ### Added

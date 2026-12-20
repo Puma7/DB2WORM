@@ -107,6 +107,8 @@ struct StagingMarker {
     copy_only: bool,
     operation_id: OperationId,
     created_at_utc: chrono::DateTime<Utc>,
+    #[serde(default)]
+    engine: Option<DatabaseEngine>,
 }
 
 /// Updates (or writes) `.db2worm_staging.json` inside `dir` when a producer dynamically upgrades
@@ -122,11 +124,70 @@ pub(crate) fn update_staging_marker(dir: &Path, backup_kind: BackupKind, copy_on
             copy_only,
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
+            engine: None,
         });
     marker.backup_kind = backup_kind;
     marker.copy_only = copy_only;
     if let Ok(json) = serde_json::to_string(&marker) {
         let _ = std::fs::write(&path, json);
+    }
+}
+
+fn update_staging_marker_engine(dir: &Path, engine: DatabaseEngine) {
+    let path = dir.join(STAGING_MARKER_FILE);
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(mut marker) = serde_json::from_str::<StagingMarker>(&raw)
+    {
+        marker.engine = Some(engine);
+        if let Ok(json) = serde_json::to_string(&marker) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+}
+
+/// Removes the raw native backup file (`.bak`/`.trn`/`.dump`) and optional sidecars immediately
+/// after 7-Zip/ZIP creation, `7z t` integrity verification, SHA-256 hashing, and (for protected
+/// commits) durable `pending_uploads` journal persistence — freeing local staging disk space
+/// BEFORE starting the potentially slow WORM network upload.
+fn cleanup_native_after_verified_archive(
+    archive_format: ArchiveFormat,
+    local_archive_path: &Path,
+    local_native_path: &Path,
+    sidecar_files: &[PathBuf],
+    op_id: OperationId,
+    database_name: &str,
+) {
+    if archive_format == ArchiveFormat::None
+        || local_archive_path == local_native_path
+        || !local_archive_path.is_file()
+    {
+        return;
+    }
+    if local_native_path.is_file() {
+        match std::fs::remove_file(local_native_path) {
+            Ok(()) => {
+                info!(
+                    operation_id = %op_id,
+                    db = database_name,
+                    archive = %local_archive_path.display(),
+                    "Deleted raw native backup immediately after verified 7-Zip/ZIP creation before WORM upload"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    operation_id = %op_id,
+                    db = database_name,
+                    path = %local_native_path.display(),
+                    error = %err,
+                    "Failed removing raw native backup after archive verification (will clean up with staging dir)"
+                );
+            }
+        }
+    }
+    for sc in sidecar_files {
+        if sc != local_archive_path && sc.is_file() {
+            let _ = std::fs::remove_file(sc);
+        }
     }
 }
 
@@ -369,14 +430,16 @@ fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
         if m.backup_kind == BackupKind::Full {
             // Regular (non-copy-only) MS SQL FULL may have already changed the differential base.
             // Only remove when empty (crashed before any file was created) or strictly PostgreSQL
-            // (`.dump` present and no `.bak`), preserving any potentially-committed MS SQL FULL.
+            // (`engine == PostgreSql` or `.dump` present and no `.bak`), preserving any
+            // potentially-committed MS SQL FULL.
             let has_bak = other_files
                 .iter()
                 .any(|n| n.to_ascii_lowercase().ends_with(".bak"));
             let has_pg_dump = other_files
                 .iter()
                 .any(|n| n.to_ascii_lowercase().ends_with(".dump"));
-            return !has_bak && (other_files.is_empty() || has_pg_dump);
+            let is_pg = m.engine == Some(DatabaseEngine::PostgreSql);
+            return !has_bak && (other_files.is_empty() || has_pg_dump || is_pg);
         }
         return false;
     }
@@ -1157,6 +1220,14 @@ pub async fn replay_pending_uploads_with_disk_guard(
                 rec.local_archive_path = Some(arch_path.clone());
                 rec.manifest = Some(manifest.clone());
                 save_pending_record(&cfg.data_dir, &rec)?;
+                cleanup_native_after_verified_archive(
+                    rec.archive_format,
+                    &arch_path,
+                    &rec.local_native_path,
+                    &rec.sidecar_files,
+                    op_id,
+                    &manifest.database_name,
+                );
                 (arch_path, manifest)
             }
         };
@@ -1483,6 +1554,7 @@ pub async fn execute_backup_pipeline_with_options(
         copy_only,
         operation_id: op_id,
         created_at_utc: Utc::now(),
+        engine: None,
     };
     if let Ok(json) = serde_json::to_string(&marker_payload) {
         let _ = std::fs::write(staging_dir.join(STAGING_MARKER_FILE), json);
@@ -1639,6 +1711,7 @@ pub async fn execute_backup_pipeline_with_options(
     };
 
     let now = Utc::now();
+    update_staging_marker_engine(&staging_dir, produced.engine);
     let is_irreplaceable_log = produced.backup_kind == BackupKind::Log && !produced.is_copy_only;
     // Regular (non-copy-only) MS SQL FULL backups advance SQL Server's differential base upon commit;
     // protect them from mid-compression/verification cancellation until published so subsequent DIFFs stay valid.
@@ -1924,6 +1997,18 @@ pub async fn execute_backup_pipeline_with_options(
         rec.manifest = Some(manifest.clone());
         save_pending_record(&cfg.data_dir, rec)?;
     }
+
+    // Free local staging disk space BEFORE starting the WORM upload: the archive has already
+    // passed `7z a` + `7z t` integrity verification + SHA-256 (and, for protected commits,
+    // `pending_uploads` has durably recorded `local_archive_path` + `manifest`).
+    cleanup_native_after_verified_archive(
+        opts.archive_format,
+        &local_archive_path,
+        &produced.local_file_path,
+        &produced.sidecar_files,
+        op_id,
+        &manifest.database_name,
+    );
 
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
     if !is_protected_commit
@@ -4731,5 +4816,278 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn early_native_cleanup_deletes_bak_before_worm_upload_and_preserves_pending_replay() {
+        let Ok(sz_cfg) = db2worm_archiver::SevenZipConfig::discover() else {
+            return;
+        };
+        let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+        let dir = tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&worm_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let inner_backend = LocalStorageBackend::new(&worm_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: true,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir.clone());
+        let pw = SecretString::new("EarlyCleanupPass!2026");
+
+        struct SidecarProducer {
+            recorded_native: Arc<Mutex<Option<PathBuf>>>,
+            recorded_sidecar: Arc<Mutex<Option<PathBuf>>>,
+        }
+
+        #[async_trait]
+        impl BackupProducer for SidecarProducer {
+            async fn produce_backup(
+                &self,
+                database_name: &str,
+                backup_kind: BackupKind,
+                copy_only: bool,
+                staging_dir: &Path,
+            ) -> Result<ProducedBackup, PipelineError> {
+                let native = staging_dir.join(format!("{database_name}_FULL.bak"));
+                let sidecar = staging_dir.join(format!("{database_name}_extra.txt"));
+                std::fs::write(&native, b"RAW-120GB-SIMULATED-BACKUP-DATA").unwrap();
+                std::fs::write(&sidecar, b"SIDECAR-METADATA").unwrap();
+                *self.recorded_native.lock().unwrap() = Some(native.clone());
+                *self.recorded_sidecar.lock().unwrap() = Some(sidecar.clone());
+                Ok(ProducedBackup {
+                    engine: DatabaseEngine::MsSql,
+                    database_name: database_name.to_string(),
+                    backup_kind,
+                    is_copy_only: copy_only,
+                    local_file_path: native,
+                    sidecar_files: vec![sidecar],
+                    original_file_name: format!("{database_name}_FULL.bak"),
+                    original_size_bytes: b"RAW-120GB-SIMULATED-BACKUP-DATA".len() as u64,
+                    mssql_lsn: Some(MsSqlLsnMetadata {
+                        first_lsn: "100".to_string(),
+                        last_lsn: "200".to_string(),
+                        checkpoint_lsn: "150".to_string(),
+                        database_backup_lsn: "100".to_string(),
+                        backup_set_guid: "guid-early-clean".to_string(),
+                        differential_base_guid: None,
+                        recovery_fork_id: "fork-early-clean".to_string(),
+                        is_damaged: false,
+                        ..Default::default()
+                    }),
+                    source_id: None,
+                    pg_globals_status: None,
+                })
+            }
+        }
+
+        struct UploadCheckBackend<'a> {
+            inner: &'a LocalStorageBackend,
+            expected_deleted_native: Arc<Mutex<Option<PathBuf>>>,
+            expected_deleted_sidecar: Arc<Mutex<Option<PathBuf>>>,
+            native_was_deleted_before_upload: Arc<AtomicBool>,
+            fail_write: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl StorageBackend for UploadCheckBackend<'_> {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(
+                &self,
+                rel_dir: &str,
+            ) -> Result<Vec<db2worm_storage::RemoteEntry>, StorageError> {
+                self.inner.list_dir(rel_dir).await
+            }
+            async fn write_file_from_local(
+                &self,
+                local_path: &Path,
+                rel_dest: &str,
+            ) -> Result<u64, StorageError> {
+                let native_gone = self
+                    .expected_deleted_native
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| !p.exists());
+                let sidecar_gone = self
+                    .expected_deleted_sidecar
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| !p.exists());
+                if native_gone && sidecar_gone {
+                    self.native_was_deleted_before_upload
+                        .store(true, Ordering::Release);
+                }
+                if self.fail_write.load(Ordering::Acquire) {
+                    return Err(StorageError::Io(std::io::Error::other(
+                        "simulated NAS outage during upload",
+                    )));
+                }
+                self.inner.write_file_from_local(local_path, rel_dest).await
+            }
+            async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+                self.inner.write_bytes(rel_dest, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(rel_path).await
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(rel_path).await
+            }
+            async fn rename_no_replace(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(from_rel, to_rel).await
+            }
+            async fn overwrite_existing(
+                &self,
+                rel_path: &str,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(rel_path, data).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(rel_path).await
+            }
+        }
+
+        let rec_native = Arc::new(Mutex::new(None));
+        let rec_sidecar = Arc::new(Mutex::new(None));
+        let producer = SidecarProducer {
+            recorded_native: Arc::clone(&rec_native),
+            recorded_sidecar: Arc::clone(&rec_sidecar),
+        };
+        let native_deleted_before_upload = Arc::new(AtomicBool::new(false));
+        let fail_write = Arc::new(AtomicBool::new(false));
+        let check_backend = UploadCheckBackend {
+            inner: &inner_backend,
+            expected_deleted_native: Arc::clone(&rec_native),
+            expected_deleted_sidecar: Arc::clone(&rec_sidecar),
+            native_was_deleted_before_upload: Arc::clone(&native_deleted_before_upload),
+            fail_write: Arc::clone(&fail_write),
+        };
+        let guard = DiskGuardConfig::with_min_free_gb(0, 150);
+
+        // 1) Normal encrypted 7-Zip run: raw `.bak` + sidecar MUST be deleted BEFORE upload begins!
+        let out = execute_backup_pipeline_with_options(
+            &cfg,
+            &producer,
+            Some(&archiver),
+            &check_backend,
+            &catalog,
+            "EarlyCleanDB",
+            BackupKind::Full,
+            true,
+            1024,
+            Some(&pw),
+            WormProtectionLevel::Configured,
+            &guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.staging_cleaned);
+        assert!(
+            native_deleted_before_upload.load(Ordering::Acquire),
+            "raw .bak and sidecar must be deleted immediately after verified 7-Zip BEFORE upload starts"
+        );
+
+        // 2) Protected regular MS SQL FULL whose upload fails: `.bak` is ALREADY freed before
+        //    upload, `.7z` + pending_uploads survive, and replay publishes `.7z` cleanly!
+        native_deleted_before_upload.store(false, Ordering::Release);
+        fail_write.store(true, Ordering::Release);
+        let err = execute_backup_pipeline_with_options(
+            &cfg,
+            &producer,
+            Some(&archiver),
+            &check_backend,
+            &catalog,
+            "ProtectedEarlyDB",
+            BackupKind::Full,
+            false,
+            1024,
+            Some(&pw),
+            WormProtectionLevel::Configured,
+            &guard,
+            &PipelineExecutionOptions {
+                preflight_already_verified: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::Storage(_)));
+        assert!(native_deleted_before_upload.load(Ordering::Acquire));
+
+        let pending = list_pending_uploads(&data_dir, Some("ProtectedEarlyDB"));
+        assert_eq!(pending.len(), 1);
+        assert!(
+            !pending[0].local_native_path.exists(),
+            "raw .bak should already be freed after verified encrypted 7z + journal save"
+        );
+        assert!(
+            pending[0]
+                .local_archive_path
+                .as_ref()
+                .is_some_and(|p| p.is_file()),
+            "verified encrypted .7z must survive in staging until WORM upload succeeds"
+        );
+
+        // Once NAS recovers, replay publishes the cached `.7z` cleanly without needing `.bak`!
+        fail_write.store(false, Ordering::Release);
+        let replayed = replay_pending_uploads_with_disk_guard(
+            &cfg,
+            Some(&archiver),
+            &inner_backend,
+            &catalog,
+            Some("ProtectedEarlyDB"),
+            None,
+            Some(&pw),
+            WormProtectionLevel::Configured,
+            Some(&guard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, 1);
+        assert!(list_pending_uploads(&data_dir, Some("ProtectedEarlyDB")).is_empty());
+        assert!(!pending[0].staging_dir.exists());
+
+        // 3) Orphaned PostgreSQL FULL staging dir with only `.7z` left (raw `.dump` already freed)
+        //    IS safely cleaned by startup orphan cleanup thanks to `engine = PostgreSql` marker!
+        let pg_orphan = data_dir.join("staging").join(format!(
+            "{}_PgEarly_{}",
+            OperationId::new(),
+            BackupId::new()
+        ));
+        std::fs::create_dir_all(&pg_orphan).unwrap();
+        std::fs::write(
+            pg_orphan.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+                engine: Some(DatabaseEngine::PostgreSql),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(pg_orphan.join("PgEarly_FULL_1.7z"), b"orphaned-pg-7z").unwrap();
+        assert_eq!(cleanup_stale_staging_dirs(&data_dir, &[]), 1);
+        assert!(!pg_orphan.exists());
     }
 }

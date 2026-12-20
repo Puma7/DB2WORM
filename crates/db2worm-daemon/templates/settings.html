@@ -1569,10 +1569,57 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   </div>
 </div>
 
-<!-- SECTION 9: COLLAPSIBLE SERVICE & CONFIG PANELS -->
+<!-- SECTION 9: DIAGNOSTICS & SANITIZED SUPPORT BUNDLE -->
+<div class="card" id="section-support">
+  <div class="card-header">
+    <div>
+      <h2>9. {% if is_de %}Diagnose- &amp; Support-Paket (bereinigt){% else %}Diagnostics &amp; Sanitized Support Bundle{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Erzeugt eine lesbare JSON-Datei mit Systeminfos, Live-Doctor, Backup-/Restore-/Standby-Historie, Audit-Events und Service-Logs für die gezielte Fehlersuche. Passwörter, Tresor-Werte, Bot-Tokens, Webhook-URLs, echte IPs, Hostnamen, UNC-Freigaben, Benutzer- und Datenbanknamen werden automatisch entfernt bzw. konsistent pseudonymisiert (<code>IP_1</code>, <code>TS_IP_1</code>, <code>HOST_1</code>, <code>DB_1</code>).{% else %}Exports a plain, readable JSON bundle containing system info, live Doctor checks, backup/restore/standby history, audit events, and rotating service/daemon logs for troubleshooting. Passwords, Vault secrets, bot tokens, webhook URLs, real IPs, hostnames, UNC shares, usernames, and database names are automatically stripped or deterministically pseudonymized (<code>IP_1</code>, <code>TS_IP_1</code>, <code>HOST_1</code>, <code>DB_1</code>).{% endif %}
+      </div>
+    </div>
+    <span class="badge badge-ok">{% if is_de %}Keine Geheimnisse · JSON prüfbar{% else %}Zero Secrets · Inspectable JSON{% endif %}</span>
+  </div>
+
+  <form method="get" action="/api/diagnostics/support-bundle">
+    <input type="hidden" name="include_doctor_present" value="1" />
+    <div class="field-grid-2" style="align-items:end;">
+      <div class="field">
+        <label class="field-label" for="support_window_days">
+          {% if is_de %}Zeitraum für Backups &amp; Audit-Protokoll{% else %}History Window (Backups &amp; Audit Events){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle z. B. 7 Tage für einen kompletten Wochenrückblick inklusive aller Fehlercodes, Laufzeiten und Service-Logs.{% else %}Choose e.g. 7 days for a full weekly operational review including error codes, timings, and service logs.{% endif %}">?</span>
+        </label>
+        <select id="support_window_days" name="days">
+          <option value="1">{% if is_de %}Letzte 24 Stunden (1 Tag){% else %}Last 24 hours (1 day){% endif %}</option>
+          <option value="7" selected>{% if is_de %}Letzte 7 Tage (empfohlen){% else %}Last 7 days (recommended){% endif %}</option>
+          <option value="14">{% if is_de %}Letzte 14 Tage{% else %}Last 14 days{% endif %}</option>
+          <option value="30">{% if is_de %}Letzte 30 Tage{% else %}Last 30 days{% endif %}</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="check-row" style="margin-bottom:8px;">
+          <input type="checkbox" name="include_doctor" value="true" checked />
+          <span>{% if is_de %}Live-Doctor-Prüfungen einschließen (Speicher, DB, Tailscale, ACLs){% else %}Include live Doctor checks (storage, DB, Tailscale, ACLs){% endif %}</span>
+        </label>
+      </div>
+    </div>
+    <div class="btn-row">
+      <button type="submit" data-tip="{% if is_de %}Lädt das bereinigte Diagnose-Paket direkt als lesbare JSON-Datei herunter — du kannst es vor dem Teilen in jedem Editor prüfen{% else %}Downloads the sanitized diagnostics bundle directly as a plain JSON file so you can inspect it in any editor before sharing{% endif %}">
+        {% if is_de %}Bereinigtes Support-Paket herunterladen (JSON){% else %}Download Sanitized Support Bundle (JSON){% endif %}
+      </button>
+    </div>
+  </form>
+
+  <div class="small muted" style="margin-top:10px;">
+    {% if is_de %}Auch ohne Web-UI per Konsole verfügbar:{% else %}Also available headless from the CLI:{% endif %}
+    <code>db2wormd support-bundle --config db2worm.toml --days 7 --output db2worm-support.json</code>
+  </div>
+</div>
+
+<!-- SECTION 10: COLLAPSIBLE SERVICE & CONFIG PANELS -->
 <div id="section-service">
   <details class="card-details">
-    <summary>{% if is_de %}9. Aktive Konfiguration (db2worm.toml, ohne Passwörter){% else %}9. Active Configuration (db2worm.toml, sanitized, no passwords){% endif %}</summary>
+    <summary>{% if is_de %}10. Aktive Konfiguration (db2worm.toml, ohne Passwörter){% else %}10. Active Configuration (db2worm.toml, sanitized, no passwords){% endif %}</summary>
     <pre>{{ config_toml }}</pre>
   </details>
   <details class="card-details">
