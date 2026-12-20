@@ -121,7 +121,7 @@
   <h1 id="cancel-job-title">{% if is_de %}Laufenden Job sicher abbrechen?{% else %}Cancel background job?{% endif %}</h1>
   <p id="cancel-job-desc" class="small muted"></p>
   <p class="small" style="margin-top:8px;">
-    {% if is_de %}DB2WORM beendet laufende COPY_ONLY-/DIFF-/PG-Backups oder 7-Zip-Prozesse und räumt temporäre Staging-Dateien automatisch auf. Reguläre Transaction-Log-Commits, bereits abgeschlossene reguläre MS-SQL-FULL-Basen sowie laufende atomare WORM-Uploads bleiben zum Schutz der Backup-Kette geschützt.{% else %}DB2WORM terminates active COPY_ONLY/DIFF/PG backups or 7-Zip processes and automatically cleans temporary staging files. Active regular Transaction Log commits, committed regular MS SQL FULL differential bases, and active atomic WORM uploads stay protected so backup chains never break.{% endif %}
+    {% if is_de %}DB2WORM beendet laufende COPY_ONLY-/DIFF-/PG-Backups, 7-Zip-Prozesse sowie Restore-/Hotspare-Downloads und -Entpackvorgänge (vor dem Point of No Return) und räumt temporäre Staging-Dateien sofort auf. Reguläre Transaction-Log-Commits, bereits abgeschlossene reguläre MS-SQL-FULL-Basen, aktive WORM-Uploads sowie bereits laufende SQL-RESTORE-/CHECKDB-Schritte bleiben geschützt.{% else %}DB2WORM terminates active COPY_ONLY/DIFF/PG backups, 7-Zip processes, and pre-commit restore/hotspare downloads &amp; extractions (up to the Point of No Return) and removes temporary staging files immediately. Committed regular Transaction Logs, committed regular MS SQL FULL bases, active WORM uploads, and running SQL RESTORE / CHECKDB commits remain protected.{% endif %}
   </p>
   <form method="dialog" class="dialog-actions">
     <button type="submit" value="keep" class="btn btn-secondary btn-sm" autofocus>{% if is_de %}Weiterlaufen lassen{% else %}Keep Running{% endif %}</button>
@@ -1375,6 +1375,11 @@
       verifying: 'Archivprüfung (7z t / SHA-256)',
       uploading: 'WORM-Upload',
       cleanup: 'Staging aufräumen',
+      reconstructing: 'WORM-Kette prüfen',
+      downloading: 'Download vom WORM-Speicher',
+      extracting: '7-Zip Entpacken & Entschlüsseln',
+      restoring_db: 'Datenbank-Restore läuft (Point of No Return)',
+      checkdb: 'Integritätsprüfung (DBCC CHECKDB)',
       restore_test: 'Restore-Test / Disaster Recovery',
       standby: 'Hotspare-Sync / CHECKDB',
       benchmark: 'Kompressions-Benchmark',
@@ -1391,6 +1396,11 @@
       verifying: 'Verifying (7z t / SHA-256)',
       uploading: 'WORM Upload',
       cleanup: 'Cleaning Staging',
+      reconstructing: 'Scanning WORM Chain',
+      downloading: 'Downloading from WORM Storage',
+      extracting: '7-Zip Extracting & Decrypting',
+      restoring_db: 'Restoring Database (Point of No Return)',
+      checkdb: 'Integrity Check (DBCC CHECKDB)',
       restore_test: 'Restore Test / Disaster Recovery',
       standby: 'Hotspare Sync / CHECKDB',
       benchmark: 'Compression Benchmark',
@@ -1400,6 +1410,23 @@
     };
     const key = String(phase || '').toLowerCase();
     return (JOB_IS_DE ? mapDe[key] : mapEn[key]) || (phase || '—');
+  }
+
+  function formatProtectedReasonLabel(reason) {
+    const key = String(reason || '').toLowerCase();
+    const mapDe = {
+      active_log: 'Geschützt: Log-Commit',
+      committed_regular_full: 'Geschützt: FULL-Basis',
+      uploading: 'Geschützt: WORM-Upload',
+      restore_committing: 'Point of No Return: DB-Restore'
+    };
+    const mapEn = {
+      active_log: 'Protected: Log Commit',
+      committed_regular_full: 'Protected: FULL Base',
+      uploading: 'Protected: WORM Upload',
+      restore_committing: 'Point of No Return: DB Restore'
+    };
+    return (JOB_IS_DE ? mapDe[key] : mapEn[key]) || (JOB_IS_DE ? 'Geschützt' : 'Protected');
   }
 
   function stateBadgeClass(state) {
@@ -1661,6 +1688,14 @@
         const sp = document.createElement('span');
         sp.className = 'badge badge-warn';
         sp.textContent = JOB_IS_DE ? 'Wird gestoppt…' : 'Stopping…';
+        btnGroup.appendChild(sp);
+      } else if (active && j.protected_reason) {
+        const sp = document.createElement('span');
+        sp.className = 'badge badge-info';
+        sp.textContent = formatProtectedReasonLabel(j.protected_reason);
+        sp.title = JOB_IS_DE
+          ? 'Point of No Return erreicht — Abbruch pausiert, damit Datenbank und Backup-Kette konsistent bleiben.'
+          : 'Point of No Return reached — cancellation paused so databases and backup chains stay consistent.';
         btnGroup.appendChild(sp);
       }
       const histLink = document.createElement('a');

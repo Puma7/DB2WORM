@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Point-of-No-Return Pre-Commit Restore Cancellation (`db2worm-archiver`, `db2worm-restore`, `db2worm-daemon`, `jobs.html`, `setup.html`):** Automated Restore Tests, Warm-Standby / Hotspare Syncs, and One-Time Disaster Recovery jobs can now be cancelled cleanly from both `/backup-jobs#live-activity` and the `/setup` wizard status card at any point BEFORE the database commit Point of No Return — including while queued, scanning WORM timelines, downloading from SMB3/S3, verifying SHA-256 checksums, or extracting with 7-Zip (`kill_on_drop`), with immediate RAII cleanup of all temporary downloaded/extracted files and zero changes to the target database or false failure alerts/records. An atomic CAS state machine (`JobCancelHandle::try_enter_protected_phase` / `try_request_cancel`) guarantees zero TOCTOU race between cancellation and crossing into SQL `RESTORE DATABASE` / `pg_restore` / `DBCC CHECKDB` (`409 Conflict` with `[E_CANCEL_POINT_OF_NO_RETURN]`). Also extended live staging byte progress (`inspect_staging_dir_progress`) to cover nested restore download/extraction work directories (bounded depth 3) and added live `reconstructing` → `downloading` → `extracting` → `restoring_db` → `checkdb` phase indicators plus `Point of No Return` badges.
+
 ## [1.0.0-rc.16] - 2026-12-20
 
 ### Added

@@ -21,8 +21,9 @@ use crate::jobs::{
 };
 use crate::pipeline::{
     LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
-    execute_automated_restore_test_with_timelines, execute_backup_pipeline_with_options,
-    open_configured_storage, replay_pending_uploads_with_disk_guard,
+    execute_automated_restore_test_with_timelines_and_progress,
+    execute_backup_pipeline_with_options, open_configured_storage,
+    replay_pending_uploads_with_disk_guard,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -31,8 +32,8 @@ use crate::producers::{
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 use crate::standby::{
     DisasterRestoreOutcome, DisasterRestoreRequest, StandbyPromoteSummary, StandbyTaskRunSummary,
-    execute_one_time_disaster_restore_with_executor, execute_standby_task_with_executor_opt,
-    promote_standby_task_with_executor,
+    execute_one_time_disaster_restore_with_executor_and_progress,
+    execute_standby_task_with_executor_and_progress, promote_standby_task_with_executor,
 };
 
 /// Per-job execution overrides threaded end-to-end from `BackupJobConfig` (#88, #89).
@@ -621,9 +622,42 @@ pub async fn execute_scheduled_action_with_job_options(
 
     // Single WORM scan per RestoreTest batch instead of O(N) full scans (#126).
     let pre_scanned_timelines = if action == ScheduledAction::RestoreTest {
-        match db2worm_restore::reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir)
-            .await
-        {
+        if let Some(ref p) = job_opts.progress {
+            if p.is_cancelled() {
+                let _ = backend.close().await;
+                return ActionRunSummary {
+                    operation_id: op_id,
+                    action,
+                    succeeded_dbs,
+                    failed_dbs,
+                    preflight_warnings,
+                    alert_decision: "cancelled".to_string(),
+                    dead_man_pinged: false,
+                };
+            }
+            p.set_phase("reconstructing", Some(cfg.storage.subdir.clone()));
+        }
+        let scan_res = if let Some(ref p) = job_opts.progress {
+            tokio::select! {
+                biased;
+                () = p.wait_cancelled_while_unprotected() => {
+                    let _ = backend.close().await;
+                    return ActionRunSummary {
+                        operation_id: op_id,
+                        action,
+                        succeeded_dbs,
+                        failed_dbs,
+                        preflight_warnings,
+                        alert_decision: "cancelled".to_string(),
+                        dead_man_pinged: false,
+                    };
+                }
+                res = db2worm_restore::reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir) => res,
+            }
+        } else {
+            db2worm_restore::reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir).await
+        };
+        match scan_res {
             Ok(timelines) => Some(timelines),
             Err(err) => {
                 let _ = backend.close().await;
@@ -670,19 +704,9 @@ pub async fn execute_scheduled_action_with_job_options(
         let source_id = build_source_id(db, &db.name);
         match action {
             ScheduledAction::RestoreTest => {
-                struct RestoreTestPhaseGuard(Option<crate::JobProgressHandle>);
-                impl Drop for RestoreTestPhaseGuard {
-                    fn drop(&mut self) {
-                        if let Some(ref p) = self.0 {
-                            p.set_protected_phase(None);
-                        }
-                    }
-                }
                 if let Some(ref p) = job_opts.progress {
-                    p.set_protected_phase(Some(crate::ProtectedCancelPhase::RestoreTest));
                     p.set_phase("restore_test", Some(db.name.clone()));
                 }
-                let _rt_guard = RestoreTestPhaseGuard(job_opts.progress.clone());
                 let allow_source = job_opts.allow_restore_test_on_source_server
                     || (job_opts.job_id_slug.is_none()
                         && cfg.schedule.allow_restore_test_on_source_server);
@@ -693,7 +717,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     job_opts.job_id_slug.as_deref(),
                     allow_source,
                 );
-                match Box::pin(execute_automated_restore_test_with_timelines(
+                match Box::pin(execute_automated_restore_test_with_timelines_and_progress(
                     cfg,
                     backend.as_ref(),
                     archiver.as_ref(),
@@ -705,6 +729,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         .as_ref()
                         .map(|v| v as &dyn LiveRestoreVerifier),
                     pre_scanned_timelines.as_deref(),
+                    job_opts.progress.as_ref(),
                 ))
                 .await
                 {
@@ -719,6 +744,11 @@ pub async fn execute_scheduled_action_with_job_options(
                             &action_scope,
                             "E_RESTORE_UNVERIFIED",
                         ));
+                    }
+                    Err(PipelineError::Cancelled) => {
+                        info!(operation_id = %op_id, db = %db.name, "Automated restore test cancelled by operator before DB commit");
+                        cancelled_by_operator = true;
+                        break;
                     }
                     Err(err) => {
                         error!(operation_id = %op_id, db = %db.name, error = %err, "Automated restore test failed");
@@ -2528,6 +2558,30 @@ pub async fn execute_standby_mirror_task(
     force_verify: bool,
     op_id: OperationId,
 ) -> StandbyTaskRunSummary {
+    execute_standby_mirror_task_with_progress(cfg, catalog, task_id, force_verify, op_id, None)
+        .await
+}
+
+/// Same as [`execute_standby_mirror_task`], with live phase/PID/staging reporting and race-free
+/// Point-of-No-Return cooperative cancellation (skips failure alerts when cancelled cleanly).
+pub async fn execute_standby_mirror_task_with_progress(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    task_id: &str,
+    force_verify: bool,
+    op_id: OperationId,
+    progress: Option<crate::JobProgressHandle>,
+) -> StandbyTaskRunSummary {
+    let make_cancelled = |name: String| StandbyTaskRunSummary {
+        operation_id: op_id,
+        task_id: task_id.to_string(),
+        task_name: name,
+        results: Vec::new(),
+        succeeded_dbs: Vec::new(),
+        failed_dbs: Vec::new(),
+        alert_decision: "cancelled".to_string(),
+        cancelled: true,
+    };
     let make_err = |name: String, db: String, msg: String| StandbyTaskRunSummary {
         operation_id: op_id,
         task_id: task_id.to_string(),
@@ -2536,6 +2590,7 @@ pub async fn execute_standby_mirror_task(
         succeeded_dbs: Vec::new(),
         failed_dbs: vec![(db, msg)],
         alert_decision: "none".to_string(),
+        cancelled: false,
     };
 
     let Some(task) = cfg
@@ -2552,6 +2607,13 @@ pub async fn execute_standby_mirror_task(
         )
         .await;
     };
+
+    if progress
+        .as_ref()
+        .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return make_cancelled(task.name);
+    }
 
     let Some(target_conn) = cfg
         .connections
@@ -2604,6 +2666,12 @@ pub async fn execute_standby_mirror_task(
         )
         .await;
     }
+    if progress
+        .as_ref()
+        .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return make_cancelled(task.name);
+    }
 
     // Discover 7-Zip lazily so `ArchiveFormat::None` raw native timelines sync even without 7-Zip (#115).
     let archiver = SevenZipConfig::discover()
@@ -2625,7 +2693,16 @@ pub async fn execute_standby_mirror_task(
     let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, pw_env_key)
         .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
 
-    let backend = match open_configured_storage(cfg, smb_pw.as_ref()).await {
+    let backend_res = if let Some(ref p) = progress {
+        tokio::select! {
+            biased;
+            () = p.wait_cancelled_while_unprotected() => return make_cancelled(task.name),
+            res = open_configured_storage(cfg, smb_pw.as_ref()) => res,
+        }
+    } else {
+        open_configured_storage(cfg, smb_pw.as_ref()).await
+    };
+    let backend = match backend_res {
         Ok(b) => b,
         Err(err) => {
             return finalize_standby_alerts(
@@ -2642,7 +2719,7 @@ pub async fn execute_standby_mirror_task(
     };
 
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
-    let summary = execute_standby_task_with_executor_opt(
+    let summary = Box::pin(execute_standby_task_with_executor_and_progress(
         &task,
         &target_conn,
         backend.as_ref(),
@@ -2653,9 +2730,14 @@ pub async fn execute_standby_mirror_task(
         &executor,
         force_verify,
         op_id,
-    )
+        progress.as_ref(),
+    ))
     .await;
     let _ = backend.close().await;
+
+    if summary.cancelled && summary.failed_dbs.is_empty() {
+        return summary;
+    }
 
     finalize_standby_alerts(cfg, catalog, summary).await
 }
@@ -2788,11 +2870,52 @@ pub async fn execute_one_time_disaster_restore(
     archive_password_override: Option<&db2worm_core::SecretString>,
     op_id: OperationId,
 ) -> DisasterRestoreOutcome {
+    execute_one_time_disaster_restore_with_progress(
+        cfg,
+        catalog,
+        target_connection_id,
+        req,
+        smb_password_override,
+        archive_password_override,
+        op_id,
+        None,
+    )
+    .await
+}
+
+/// Same as [`execute_one_time_disaster_restore`], with live phase/PID/staging reporting and
+/// race-free Point-of-No-Return cooperative cancellation.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_one_time_disaster_restore_with_progress(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    target_connection_id: &str,
+    req: &DisasterRestoreRequest,
+    smb_password_override: Option<&db2worm_core::SecretString>,
+    archive_password_override: Option<&db2worm_core::SecretString>,
+    op_id: OperationId,
+    progress: Option<crate::JobProgressHandle>,
+) -> DisasterRestoreOutcome {
+    let make_cancelled = || DisasterRestoreOutcome {
+        operation_id: op_id,
+        source_database: req.source_database.clone(),
+        target_database: req.target_database.clone(),
+        passed: false,
+        cancelled: true,
+        files_restored: 0,
+        duration_secs: 0,
+        covered_until_utc: None,
+        checkdb_passed: None,
+        summary: "Disaster restore cancelled by operator before database commit (staging cleaned)."
+            .to_string(),
+        error: None,
+    };
     let make_err = |msg: String| DisasterRestoreOutcome {
         operation_id: op_id,
         source_database: req.source_database.clone(),
         target_database: req.target_database.clone(),
         passed: false,
+        cancelled: false,
         files_restored: 0,
         duration_secs: 0,
         covered_until_utc: None,
@@ -2800,6 +2923,13 @@ pub async fn execute_one_time_disaster_restore(
         summary: msg.clone(),
         error: Some(msg),
     };
+
+    if progress
+        .as_ref()
+        .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return make_cancelled();
+    }
 
     let Some(target_conn) = cfg
         .connections
@@ -2817,6 +2947,12 @@ pub async fn execute_one_time_disaster_restore(
             "Network pre-flight gate blocked disaster restore: {err}"
         ));
     }
+    if progress
+        .as_ref()
+        .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return make_cancelled();
+    }
 
     let archiver = SevenZipConfig::discover()
         .and_then(SevenZipArchiver::new)
@@ -2828,7 +2964,16 @@ pub async fn execute_one_time_disaster_restore(
         .cloned()
         .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
 
-    let backend = match open_configured_storage(cfg, smb_pw.as_ref()).await {
+    let backend_res = if let Some(ref p) = progress {
+        tokio::select! {
+            biased;
+            () = p.wait_cancelled_while_unprotected() => return make_cancelled(),
+            res = open_configured_storage(cfg, smb_pw.as_ref()) => res,
+        }
+    } else {
+        open_configured_storage(cfg, smb_pw.as_ref()).await
+    };
+    let backend = match backend_res {
         Ok(b) => b,
         Err(err) => {
             let mut safe = err.to_string();
@@ -2844,16 +2989,19 @@ pub async fn execute_one_time_disaster_restore(
     };
 
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
-    let outcome = execute_one_time_disaster_restore_with_executor(
-        req,
-        &target_conn,
-        backend.as_ref(),
-        archiver.as_ref(),
-        catalog,
-        &cfg.data_dir,
-        archive_pw.as_ref(),
-        &executor,
-        op_id,
+    let outcome = Box::pin(
+        execute_one_time_disaster_restore_with_executor_and_progress(
+            req,
+            &target_conn,
+            backend.as_ref(),
+            archiver.as_ref(),
+            catalog,
+            &cfg.data_dir,
+            archive_pw.as_ref(),
+            &executor,
+            op_id,
+            progress.as_ref(),
+        ),
     )
     .await;
     let _ = backend.close().await;
@@ -2951,6 +3099,7 @@ mod tests {
                     .map(|e| vec![("ERP".to_string(), e.to_string())])
                     .unwrap_or_default(),
                 alert_decision: String::new(),
+                cancelled: false,
             };
 
         // Run 1: CHECKDB corruption -> send_new_alert on standby:t-corrupt:checkdb.
@@ -3048,6 +3197,7 @@ mod tests {
                 succeeded_dbs: vec!["CRM".to_string()],
                 failed_dbs: vec![("ERP".to_string(), "DBCC CHECKDB corruption".to_string())],
                 alert_decision: String::new(),
+                cancelled: false,
             },
         )
         .await;
@@ -3067,6 +3217,7 @@ mod tests {
                 succeeded_dbs: vec!["ERP".to_string(), "CRM".to_string()],
                 failed_dbs: Vec::new(),
                 alert_decision: String::new(),
+                cancelled: false,
             },
         )
         .await;
@@ -3094,6 +3245,7 @@ mod tests {
                 succeeded_dbs: vec!["ERP".to_string(), "CRM".to_string()],
                 failed_dbs: Vec::new(),
                 alert_decision: String::new(),
+                cancelled: false,
             },
         )
         .await;

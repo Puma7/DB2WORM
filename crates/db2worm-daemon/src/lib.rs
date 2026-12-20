@@ -60,10 +60,11 @@ pub use executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
     execute_named_backup_job, execute_named_backup_job_with_op_id,
     execute_named_backup_job_with_options, execute_named_backup_job_with_progress,
-    execute_one_time_disaster_restore, execute_scheduled_action,
-    execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
-    execute_standby_mirror_task, format_restore_test_target_label, load_observed_worm_level,
-    promote_standby_mirror_task, save_observed_worm_level,
+    execute_one_time_disaster_restore, execute_one_time_disaster_restore_with_progress,
+    execute_scheduled_action, execute_scheduled_action_with_job_options,
+    execute_scheduled_action_with_options, execute_standby_mirror_task,
+    execute_standby_mirror_task_with_progress, format_restore_test_target_label,
+    load_observed_worm_level, promote_standby_mirror_task, save_observed_worm_level,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -172,6 +173,13 @@ pub struct BackgroundJobStatus {
     pub active_staging_dir: Option<PathBuf>,
     #[serde(default)]
     pub cancellable: bool,
+    /// Inherent cancellability of the job type (preserved across temporary protected phases).
+    #[serde(skip)]
+    base_cancellable: bool,
+    /// Non-null when an active job has temporarily crossed a non-interruptible Point of No Return
+    /// (`active_log`, `committed_regular_full`, `uploading`, `restore_committing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_reason: Option<String>,
     #[serde(default)]
     pub cancel_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,6 +215,8 @@ impl BackgroundJobStatus {
             staging_last_modified_utc: None,
             active_staging_dir: None,
             cancellable,
+            base_cancellable: cancellable,
+            protected_reason: None,
             cancel_requested: false,
             updated_at_utc: Some(now),
         }
@@ -231,7 +241,7 @@ impl BackgroundJobStatus {
 }
 
 /// Non-interruptible commit/finalization phases where operator cancellation is refused cleanly
-/// so database LSN/differential chains and WORM artifacts stay intact.
+/// so database LSN/differential chains, WORM artifacts, and target databases stay intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ProtectedCancelPhase {
@@ -242,8 +252,9 @@ pub enum ProtectedCancelPhase {
     CommittedRegularFull = 2,
     /// Atomic WORM `.part` upload/rename or dual-check cleanup is in flight.
     Uploading = 3,
-    /// Restore test execution does not observe cancellation mid-step.
-    RestoreTest = 4,
+    /// Database restore (`RESTORE DATABASE` / `pg_restore` / `DBCC CHECKDB` / session disconnect)
+    /// has crossed the Point of No Return — interrupting mid-restore could leave a DB `RESTORING`.
+    RestoreCommitting = 4,
 }
 
 impl ProtectedCancelPhase {
@@ -252,11 +263,26 @@ impl ProtectedCancelPhase {
             1 => Some(Self::ActiveLog),
             2 => Some(Self::CommittedRegularFull),
             3 => Some(Self::Uploading),
-            4 => Some(Self::RestoreTest),
+            4 => Some(Self::RestoreCommitting),
             _ => None,
         }
     }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveLog => "active_log",
+            Self::CommittedRegularFull => "committed_regular_full",
+            Self::Uploading => "uploading",
+            Self::RestoreCommitting => "restore_committing",
+        }
+    }
 }
+
+/// Bit flag inside `JobCancelHandle::state` indicating operator cancellation was requested.
+const CANCEL_REQUESTED_BIT: u8 = 0x80;
+/// Mask for the encoded `ProtectedCancelPhase` (`0` = cancellable, `1..=4` = protected phase).
+const PROTECTED_PHASE_MASK: u8 = 0x0F;
 
 /// Snapshot returned by [`JobCoordinator::list_jobs_snapshot`] with full-set aggregate counters
 /// computed BEFORE display truncation so running jobs never vanish behind long queues.
@@ -267,13 +293,20 @@ pub struct LiveJobsSnapshot {
     pub queued_count: usize,
 }
 
-/// Cooperative cancellation signal shared between `JobCoordinator`, `executor`, `pipeline`, and `archiver`.
+/// Cooperative cancellation signal shared between `JobCoordinator`, `executor`, `pipeline`,
+/// `standby`, `restore`, and `archiver`.
+///
+/// Uses a single atomic CAS state word (`CANCEL_REQUESTED_BIT | PROTECTED_PHASE_MASK`) so crossing
+/// a Point of No Return (`try_enter_protected_phase`) and requesting cancellation
+/// (`try_request_cancel`) are mutually exclusive and completely free of TOCTOU races.
 #[derive(Debug, Clone)]
 pub struct JobCancelHandle {
+    /// Mirror boolean passed to lower-level crates (`db2worm-archiver`, `db2worm-restore`,
+    /// `sha256_file_with_cancel`); set atomically whenever `CANCEL_REQUESTED_BIT` transitions to 1.
     cancelled: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    /// Encoded `Option<ProtectedCancelPhase>` (`0` = cancellable, `1..=4` = protected phase).
-    protected_phase: Arc<AtomicU8>,
+    /// Combined atomic state: bit `0x80` = cancelled, bits `0x0F` = `Option<ProtectedCancelPhase>`.
+    state: Arc<AtomicU8>,
 }
 
 impl Default for JobCancelHandle {
@@ -288,18 +321,66 @@ impl JobCancelHandle {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
-            protected_phase: Arc::new(AtomicU8::new(0)),
+            state: Arc::new(AtomicU8::new(0)),
         }
     }
 
+    /// Unconditionally sets cancellation (primarily for tests); production handlers should prefer
+    /// [`Self::try_request_cancel`] so Point-of-No-Return transitions remain atomic.
     pub fn request_cancel(&self) {
+        let _ = self.state.fetch_or(CANCEL_REQUESTED_BIT, Ordering::AcqRel);
         self.cancelled.store(true, Ordering::Release);
         self.notify.notify_waiters();
     }
 
+    /// Atomically requests cancellation ONLY IF no `ProtectedCancelPhase` is currently active.
+    pub fn try_request_cancel(&self) -> Result<(), ProtectedCancelPhase> {
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            let phase_bits = cur & PROTECTED_PHASE_MASK;
+            if phase_bits != 0 {
+                return Err(ProtectedCancelPhase::from_u8(phase_bits)
+                    .unwrap_or(ProtectedCancelPhase::RestoreCommitting));
+            }
+            if cur & CANCEL_REQUESTED_BIT != 0 {
+                return Ok(());
+            }
+            let next = cur | CANCEL_REQUESTED_BIT;
+            if self
+                .state
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.cancelled.store(true, Ordering::Release);
+                self.notify.notify_waiters();
+                return Ok(());
+            }
+        }
+    }
+
+    /// Atomically enters a Point-of-No-Return phase ONLY IF operator cancellation has NOT been
+    /// requested yet. Returns `false` if already cancelled (caller MUST abort before DB commit).
+    #[must_use]
+    pub fn try_enter_protected_phase(&self, phase: ProtectedCancelPhase) -> bool {
+        let target = phase as u8;
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if cur & CANCEL_REQUESTED_BIT != 0 {
+                return false;
+            }
+            if self
+                .state
+                .compare_exchange(cur, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        (self.state.load(Ordering::Acquire) & CANCEL_REQUESTED_BIT) != 0
     }
 
     #[must_use]
@@ -313,13 +394,23 @@ impl JobCancelHandle {
     }
 
     pub fn set_protected_phase(&self, phase: Option<ProtectedCancelPhase>) {
-        let code = phase.map_or(0, |p| p as u8);
-        self.protected_phase.store(code, Ordering::Release);
+        let phase_bits = phase.map_or(0, |p| p as u8);
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            let next = (cur & CANCEL_REQUESTED_BIT) | phase_bits;
+            if self
+                .state
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 
     #[must_use]
     pub fn protected_phase(&self) -> Option<ProtectedCancelPhase> {
-        ProtectedCancelPhase::from_u8(self.protected_phase.load(Ordering::Acquire))
+        ProtectedCancelPhase::from_u8(self.state.load(Ordering::Acquire) & PROTECTED_PHASE_MASK)
     }
 
     pub fn set_irreplaceable_log_active(&self, active: bool) {
@@ -349,8 +440,8 @@ impl JobCancelHandle {
     }
 }
 
-/// Lightweight cloneable handle passed into running backup pipelines for live phase, DB, PID,
-/// staging-byte observability, and cooperative cancellation.
+/// Lightweight cloneable handle passed into running backup & restore pipelines for live phase, DB,
+/// PID, staging-byte observability, and race-free Point-of-No-Return cooperative cancellation.
 #[derive(Debug, Clone)]
 pub struct JobProgressHandle {
     op_id: OperationId,
@@ -384,8 +475,29 @@ impl JobProgressHandle {
         }
     }
 
+    /// Atomically enters a Point-of-No-Return phase (e.g. `RestoreCommitting`) iff not already
+    /// cancelled, immediately updating `cancellable = false` and `protected_reason` for the UI.
+    #[must_use]
+    pub fn try_enter_protected_phase(&self, phase: ProtectedCancelPhase) -> bool {
+        if !self.cancel.try_enter_protected_phase(phase) {
+            return false;
+        }
+        self.sync_protected_ui(Some(phase));
+        true
+    }
+
     pub fn set_protected_phase(&self, phase: Option<ProtectedCancelPhase>) {
         self.cancel.set_protected_phase(phase);
+        self.sync_protected_ui(phase);
+    }
+
+    fn sync_protected_ui(&self, phase: Option<ProtectedCancelPhase>) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.protected_reason = phase.map(|p| p.as_str().to_string());
+            entry.cancellable = entry.base_cancellable && phase.is_none();
+            entry.updated_at_utc = Some(Utc::now());
+        }
     }
 
     #[must_use]
@@ -395,6 +507,7 @@ impl JobProgressHandle {
 
     pub fn set_irreplaceable_log_active(&self, active: bool) {
         self.cancel.set_irreplaceable_log_active(active);
+        self.sync_protected_ui(self.cancel.protected_phase());
     }
 
     pub fn set_phase(&self, phase: &str, detail: Option<String>) {
@@ -453,43 +566,72 @@ pub enum CancelJobOutcome {
     ProtectedRegularFull,
     /// Atomic WORM upload/cleanup is in flight and cannot be interrupted without risking a locked `.part` file.
     ProtectedUploading,
+    /// Database restore (`RESTORE DATABASE` / `pg_restore` / `DBCC CHECKDB`) has already crossed
+    /// the Point of No Return and must finish cleanly so the target database stays consistent.
+    ProtectedRestoreCommitting,
     /// Job already finished with the given terminal state.
     AlreadyFinished(String),
-    /// Job is not cancellable (e.g., an internal atomic cutover/promote or restore-test phase).
+    /// Job is not cancellable (e.g., an internal atomic cutover or failover promote).
     NotCancellable,
     /// No tracked job matches the provided operation ID.
     NotFound,
 }
 
-/// Inspects an active per-operation staging directory (capped at 64 entries, non-recursive) to
-/// compute live bytes written, file count, and latest write timestamp without exposing server paths.
+/// Inspects an active per-operation staging/restore work directory (bounded to depth 3 and 128
+/// entries, never following symlinks) to compute live bytes written, file count, and latest write
+/// timestamp without exposing host filesystem paths.
 #[must_use]
 pub fn inspect_staging_dir_progress(dir: &Path) -> Option<(u64, usize, Option<DateTime<Utc>>)> {
-    let entries = std::fs::read_dir(dir).ok()?;
     let mut total_bytes: u64 = 0;
     let mut file_count: usize = 0;
     let mut latest_mod: Option<DateTime<Utc>> = None;
-    for entry in entries.take(64).flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy() == STAGING_MARKER_FILE {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
+    let mut visited: usize = 0;
+    let mut stack: Vec<(PathBuf, u8)> = vec![(dir.to_path_buf(), 0)];
+    let mut read_any_root = false;
+
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
+        if depth == 0 {
+            read_any_root = true;
         }
-        total_bytes = total_bytes.saturating_add(meta.len());
-        file_count += 1;
-        if let Ok(mod_time) = meta.modified() {
-            let dt: DateTime<Utc> = mod_time.into();
-            if latest_mod.is_none_or(|prev| dt > prev) {
-                latest_mod = Some(dt);
+        for entry in entries.flatten() {
+            if visited >= 128 {
+                break;
+            }
+            visited += 1;
+            let name = entry.file_name();
+            if name.to_string_lossy() == STAGING_MARKER_FILE {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < 3 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(meta.len());
+            file_count += 1;
+            if let Ok(mod_time) = meta.modified() {
+                let dt: DateTime<Utc> = mod_time.into();
+                if latest_mod.is_none_or(|prev| dt > prev) {
+                    latest_mod = Some(dt);
+                }
             }
         }
     }
-    Some((total_bytes, file_count, latest_mod))
+    read_any_root.then_some((total_bytes, file_count, latest_mod))
 }
 
 fn non_overlap_key_for_action(
@@ -797,23 +939,24 @@ impl JobCoordinator {
             if entry.finished_at_utc.is_some() {
                 return CancelJobOutcome::AlreadyFinished(entry.state.clone());
             }
-            if !entry.cancellable {
+            if !entry.base_cancellable {
                 return CancelJobOutcome::NotCancellable;
             }
             let Some(handle) = cancel_opt else {
                 return CancelJobOutcome::AlreadyFinished(entry.state.clone());
             };
-            if let Some(protected) = handle.protected_phase() {
+            if let Err(protected) = handle.try_request_cancel() {
                 return match protected {
                     ProtectedCancelPhase::ActiveLog => CancelJobOutcome::ProtectedActiveLog,
                     ProtectedCancelPhase::CommittedRegularFull => {
                         CancelJobOutcome::ProtectedRegularFull
                     }
                     ProtectedCancelPhase::Uploading => CancelJobOutcome::ProtectedUploading,
-                    ProtectedCancelPhase::RestoreTest => CancelJobOutcome::NotCancellable,
+                    ProtectedCancelPhase::RestoreCommitting => {
+                        CancelJobOutcome::ProtectedRestoreCommitting
+                    }
                 };
             }
-            handle.request_cancel();
             entry.cancel_requested = true;
             let now = Utc::now();
             entry.updated_at_utc = Some(now);
@@ -827,6 +970,8 @@ impl JobCoordinator {
             let out = if entry.state == "queued" {
                 entry.state = "cancelled".to_string();
                 entry.phase = Some("cancelled".to_string());
+                entry.cancellable = false;
+                entry.protected_reason = None;
                 entry.finished_at_utc = Some(now);
                 entry.summary = Some(ActionRunSummary {
                     operation_id: oid,
@@ -933,7 +1078,7 @@ impl JobCoordinator {
         }
     }
 
-    fn make_progress_handle(
+    pub(crate) fn make_progress_handle(
         &self,
         op_id: OperationId,
         cancel: JobCancelHandle,
@@ -942,6 +1087,39 @@ impl JobCoordinator {
             op_id,
             jobs: Arc::clone(&self.jobs),
             cancel,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enter_test_protected_phase(
+        &self,
+        op_id: OperationId,
+        phase: ProtectedCancelPhase,
+    ) -> bool {
+        let Some(handle) = self
+            .cancel_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&op_id.to_string())
+            .cloned()
+        else {
+            return false;
+        };
+        let progress = self.make_progress_handle(op_id, handle);
+        progress.try_enter_protected_phase(phase)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_protected_phase(&self, op_id: OperationId) {
+        if let Some(handle) = self
+            .cancel_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&op_id.to_string())
+            .cloned()
+        {
+            let progress = self.make_progress_handle(op_id, handle);
+            progress.set_protected_phase(None);
         }
     }
 
@@ -1008,6 +1186,8 @@ impl JobCoordinator {
             entry.state = "cancelled".to_string();
             entry.phase = Some("cancelled".to_string());
             entry.cancel_requested = true;
+            entry.cancellable = false;
+            entry.protected_reason = None;
             entry.active_pid = None;
             entry.active_staging_dir = None;
             entry.finished_at_utc = Some(now);
@@ -1043,6 +1223,8 @@ impl JobCoordinator {
             entry.staging_bytes_written = None;
             entry.staging_file_count = None;
             entry.staging_last_modified_utc = None;
+            entry.cancellable = false;
+            entry.protected_reason = None;
             entry.finished_at_utc = Some(now);
             entry.updated_at_utc = Some(now);
             entry.summary = Some(summary);
@@ -1294,22 +1476,39 @@ impl JobCoordinator {
                 ScheduledAction::RestoreTest,
                 Some(target_connection_id.clone()),
                 Some(label),
-                false,
+                true,
             ),
         );
         let progress = self.make_progress_handle(op_id, cancel_handle.clone());
         let mut run_guard =
-            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle);
+            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
         let exec_lock = Arc::clone(&self.execution_lock);
         tokio::spawn(async move {
-            let _guard = exec_lock.lock().await;
+            let _guard = tokio::select! {
+                biased;
+                () = cancel_handle.wait_cancelled() => {
+                    state
+                        .coordinator
+                        .mark_cancelled_before_start(op_id, ScheduledAction::RestoreTest);
+                    run_guard.mark_completed();
+                    return;
+                }
+                g = exec_lock.lock() => g,
+            };
+            if cancel_handle.is_cancelled() {
+                state
+                    .coordinator
+                    .mark_cancelled_before_start(op_id, ScheduledAction::RestoreTest);
+                run_guard.mark_completed();
+                return;
+            }
             state
                 .coordinator
                 .mark_running(op_id, &dedup_key, &state.catalog);
-            progress.set_phase("restore_test", Some(req.target_database.clone()));
+            progress.set_phase("reconstructing", Some(req.target_database.clone()));
             progress.set_current_db(Some(req.target_database.clone()), 0, 1);
             let cfg_snap = state.config_snapshot();
-            let outcome = execute_one_time_disaster_restore(
+            let outcome = execute_one_time_disaster_restore_with_progress(
                 &cfg_snap,
                 &state.catalog,
                 &target_connection_id,
@@ -1317,6 +1516,7 @@ impl JobCoordinator {
                 smb_password_override.as_ref(),
                 archive_password_override.as_ref(),
                 op_id,
+                Some(progress),
             )
             .await;
             let summary = ActionRunSummary {
@@ -1333,7 +1533,7 @@ impl JobCoordinator {
                 } else {
                     Vec::new()
                 },
-                failed_dbs: if outcome.passed {
+                failed_dbs: if outcome.passed || outcome.cancelled {
                     Vec::new()
                 } else {
                     vec![(
@@ -1341,7 +1541,9 @@ impl JobCoordinator {
                         outcome.error.unwrap_or_else(|| outcome.summary.clone()),
                     )]
                 },
-                alert_decision: if outcome.passed {
+                alert_decision: if outcome.cancelled {
+                    "cancelled".to_string()
+                } else if outcome.passed {
                     "disaster_restore_ok".to_string()
                 } else {
                     "disaster_restore_failed".to_string()
@@ -1385,7 +1587,7 @@ impl JobCoordinator {
                 ScheduledAction::RestoreTest,
                 Some(task_id.clone()),
                 Some(resolved_name),
-                false,
+                true,
             ),
         );
         let progress = self.make_progress_handle(op_id, cancel_handle.clone());
@@ -1394,22 +1596,40 @@ impl JobCoordinator {
             dedup_key.clone(),
             None,
             Some(task_norm),
-            cancel_handle,
+            cancel_handle.clone(),
         );
         let exec_lock = Arc::clone(&self.execution_lock);
         tokio::spawn(async move {
-            let _guard = exec_lock.lock().await;
+            let _guard = tokio::select! {
+                biased;
+                () = cancel_handle.wait_cancelled() => {
+                    state
+                        .coordinator
+                        .mark_cancelled_before_start(op_id, ScheduledAction::RestoreTest);
+                    run_guard.mark_completed();
+                    return;
+                }
+                g = exec_lock.lock() => g,
+            };
+            if cancel_handle.is_cancelled() {
+                state
+                    .coordinator
+                    .mark_cancelled_before_start(op_id, ScheduledAction::RestoreTest);
+                run_guard.mark_completed();
+                return;
+            }
             state
                 .coordinator
                 .mark_running(op_id, &dedup_key, &state.catalog);
-            progress.set_phase("standby", None);
+            progress.set_phase("reconstructing", None);
             let cfg_snap = state.config_snapshot();
-            let sb_summary = execute_standby_mirror_task(
+            let sb_summary = execute_standby_mirror_task_with_progress(
                 &cfg_snap,
                 &state.catalog,
                 &task_id,
                 force_verify,
                 op_id,
+                Some(progress),
             )
             .await;
             let action_summary = ActionRunSummary {
@@ -1417,8 +1637,16 @@ impl JobCoordinator {
                 action: ScheduledAction::RestoreTest,
                 succeeded_dbs: sb_summary.succeeded_dbs,
                 failed_dbs: sb_summary.failed_dbs,
-                preflight_warnings: Vec::new(),
-                alert_decision: sb_summary.alert_decision,
+                preflight_warnings: if sb_summary.cancelled {
+                    vec!["Cancelled by operator before database restore commit".to_string()]
+                } else {
+                    Vec::new()
+                },
+                alert_decision: if sb_summary.cancelled {
+                    "cancelled".to_string()
+                } else {
+                    sb_summary.alert_decision
+                },
                 dead_man_pinged: false,
             };
             state.coordinator.finish_job_entry(op_id, action_summary);
@@ -2054,7 +2282,7 @@ mod watermark_tests {
         );
         assert!(!cancel_handle.is_cancelled());
 
-        // Committed regular FULL, active upload, and RestoreTest phases refuse cancellation cleanly
+        // Committed regular FULL, active upload, and RestoreCommitting phases refuse cancellation cleanly
         cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::CommittedRegularFull));
         assert_eq!(
             coord.cancel_job(&log_op.to_string(), &cat),
@@ -2065,12 +2293,44 @@ mod watermark_tests {
             coord.cancel_job(&log_op.to_string(), &cat),
             CancelJobOutcome::ProtectedUploading
         );
-        cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::RestoreTest));
+        cancel_handle.set_protected_phase(Some(ProtectedCancelPhase::RestoreCommitting));
         assert_eq!(
             coord.cancel_job(&log_op.to_string(), &cat),
-            CancelJobOutcome::NotCancellable
+            CancelJobOutcome::ProtectedRestoreCommitting
         );
         assert!(!cancel_handle.is_cancelled());
+
+        // Atomic CAS mutual exclusion: once cancelled, try_enter_protected_phase MUST fail!
+        let cas_handle = JobCancelHandle::new();
+        assert!(cas_handle.try_request_cancel().is_ok());
+        assert!(!cas_handle.try_enter_protected_phase(ProtectedCancelPhase::RestoreCommitting));
+
+        // Conversely, once entered into RestoreCommitting, try_request_cancel MUST fail with exact phase!
+        let ponr_handle = JobCancelHandle::new();
+        assert!(ponr_handle.try_enter_protected_phase(ProtectedCancelPhase::RestoreCommitting));
+        assert_eq!(
+            ponr_handle.try_request_cancel(),
+            Err(ProtectedCancelPhase::RestoreCommitting)
+        );
+        assert!(!ponr_handle.is_cancelled());
+        // Clearing protected phase restores cancellability (e.g. between DBs in multi-DB restore)
+        ponr_handle.set_protected_phase(None);
+        assert!(ponr_handle.try_request_cancel().is_ok());
+        assert!(ponr_handle.is_cancelled());
+
+        // Nested restore work directory byte progress inspection (depth <= 3, skips marker file)
+        let nested_root = tempfile::tempdir().unwrap();
+        std::fs::write(nested_root.path().join(STAGING_MARKER_FILE), b"{}").unwrap();
+        let archives_sub = nested_root.path().join("sync").join("_archives");
+        let step_sub = nested_root.path().join("sync").join("step_000_test");
+        std::fs::create_dir_all(&archives_sub).unwrap();
+        std::fs::create_dir_all(&step_sub).unwrap();
+        std::fs::write(archives_sub.join("part.7z"), vec![1u8; 400]).unwrap();
+        std::fs::write(step_sub.join("db_FULL.bak"), vec![2u8; 600]).unwrap();
+        let (bytes, files, mod_ts) = inspect_staging_dir_progress(nested_root.path()).unwrap();
+        assert_eq!(bytes, 1000);
+        assert_eq!(files, 2);
+        assert!(mod_ts.is_some());
 
         // Pin running job above >30 newer queued jobs and preserve full aggregate counts
         let mut queue_guards = Vec::new();

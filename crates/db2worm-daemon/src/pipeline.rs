@@ -18,10 +18,10 @@ use db2worm_core::{
     required_staging_bytes, sanitize_identifier, sha256_file, sha256_file_with_cancel,
 };
 use db2worm_restore::{
-    MsSqlRestoreScriptOptions, ReconstructedDbTimeline, build_mssql_plan_from_manifests,
-    generate_mssql_restore_script_with_options, generate_postgres_restore_script,
-    reconstruct_all_timelines, select_latest_postgres_manifest,
-    stage_and_decrypt_chain_with_options, stage_and_decrypt_postgres_dump_with_options,
+    MsSqlRestoreScriptOptions, ReconstructedDbTimeline, RestoreError, RestoreStageHooks,
+    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
+    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
+    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
@@ -2524,7 +2524,15 @@ struct DirCleanupGuard(PathBuf);
 
 impl Drop for DirCleanupGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            #[cfg(windows)]
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if std::fs::remove_dir_all(&self.0).is_ok() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2648,6 +2656,41 @@ pub async fn execute_automated_restore_test_with_timelines(
     verifier: Option<&dyn LiveRestoreVerifier>,
     pre_scanned_timelines: Option<&[ReconstructedDbTimeline]>,
 ) -> Result<RestoreTestRecord, PipelineError> {
+    execute_automated_restore_test_with_timelines_and_progress(
+        cfg,
+        backend,
+        archiver,
+        catalog,
+        database_name,
+        source_id,
+        archive_password,
+        verifier,
+        pre_scanned_timelines,
+        None,
+    )
+    .await
+}
+
+/// Same as [`execute_automated_restore_test_with_timelines`], with live phase/PID/staging
+/// reporting and race-free Point-of-No-Return cooperative cancellation: operator cancellation
+/// aborts immediately and deletes temporary files during reconstruction, download, SHA-256
+/// verification, and 7-Zip extraction, while protecting the live SQL `RESTORE` / `CHECKDB` step.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_automated_restore_test_with_timelines_and_progress(
+    cfg: &DaemonConfig,
+    backend: &dyn StorageBackend,
+    archiver: Option<&SevenZipArchiver>,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    source_id: Option<&str>,
+    archive_password: Option<&SecretString>,
+    verifier: Option<&dyn LiveRestoreVerifier>,
+    pre_scanned_timelines: Option<&[ReconstructedDbTimeline]>,
+    progress: Option<&crate::JobProgressHandle>,
+) -> Result<RestoreTestRecord, PipelineError> {
+    if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+        return Err(PipelineError::Cancelled);
+    }
     let op_id = OperationId::new();
     let started = Instant::now();
     let work_parent = verifier
@@ -2655,17 +2698,62 @@ pub async fn execute_automated_restore_test_with_timelines(
         .unwrap_or_else(|| cfg.data_dir.join("restore_tests"));
     let work_dir = work_parent.join(format!("_restore_test_{op_id}"));
     let _cleanup_guard = DirCleanupGuard(work_dir.clone());
+    struct RestoreProgressGuard<'a>(Option<&'a crate::JobProgressHandle>);
+    impl Drop for RestoreProgressGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(p) = self.0 {
+                p.set_active_pid(None);
+                p.set_staging_dir(None);
+                p.set_protected_phase(None);
+            }
+        }
+    }
+    let _progress_guard = RestoreProgressGuard(progress);
+
+    let on_pid_cb = |pid: Option<u32>| {
+        if let Some(p) = progress {
+            p.set_active_pid(pid);
+        }
+    };
+    let on_phase_cb = |phase: &str, detail: Option<String>| {
+        if let Some(p) = progress {
+            p.set_phase(phase, detail);
+        }
+    };
+    let stage_hooks = RestoreStageHooks {
+        cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
+        cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
+        on_pid: progress.map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
+        on_phase: progress.map(|_| &on_phase_cb as &(dyn Fn(&str, Option<String>) + Send + Sync)),
+    };
 
     let run_res: Result<RestoreTestRecord, PipelineError> = async {
         check_network_gate(cfg).await?;
+        if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+            return Err(PipelineError::Cancelled);
+        }
         let owned_timelines: Vec<ReconstructedDbTimeline>;
         let timelines: &[ReconstructedDbTimeline] = match pre_scanned_timelines {
             Some(pre) => pre,
             None => {
-                owned_timelines = reconstruct_all_timelines(backend, &cfg.storage.subdir).await?;
+                if let Some(p) = progress {
+                    p.set_phase("reconstructing", Some(database_name.to_string()));
+                }
+                owned_timelines = if let Some(p) = progress {
+                    tokio::select! {
+                        biased;
+                        () = p.wait_cancelled_while_unprotected() => return Err(PipelineError::Cancelled),
+                        res = reconstruct_all_timelines(backend, &cfg.storage.subdir) => res?,
+                    }
+                } else {
+                    reconstruct_all_timelines(backend, &cfg.storage.subdir).await?
+                };
                 &owned_timelines
             }
         };
+        if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+            return Err(PipelineError::Cancelled);
+        }
         let clean_source = source_id.map(str::trim).filter(|s| !s.is_empty());
         let timeline = timelines
             .iter()
@@ -2691,12 +2779,13 @@ pub async fn execute_automated_restore_test_with_timelines(
             })
             .cloned()
             .ok_or_else(|| {
-                PipelineError::Restore(db2worm_restore::RestoreError::NoManifestsFound(
-                    database_name.to_string(),
-                ))
+                PipelineError::Restore(RestoreError::NoManifestsFound(database_name.to_string()))
             })?;
 
         std::fs::create_dir_all(&work_dir)?;
+        if let Some(p) = progress {
+            p.set_staging_dir(Some(work_dir.clone()));
+        }
         let is_pg = timeline.engine == DatabaseEngine::PostgreSql;
 
         if is_pg {
@@ -2706,7 +2795,7 @@ pub async fn execute_automated_restore_test_with_timelines(
                 &[manifest],
                 cfg.server.min_free_disk_gb,
             )?;
-            let (dump_path, globals_path) = stage_and_decrypt_postgres_dump_with_options(
+            let (dump_path, globals_path) = match stage_and_decrypt_postgres_dump_with_hooks(
                 backend,
                 &cfg.storage.subdir,
                 manifest,
@@ -2714,8 +2803,17 @@ pub async fn execute_automated_restore_test_with_timelines(
                 archiver,
                 archive_password,
                 &work_dir,
+                &stage_hooks,
             )
-            .await?;
+            .await
+            {
+                Ok(pair) => pair,
+                Err(RestoreError::Cancelled) => return Err(PipelineError::Cancelled),
+                Err(err) => return Err(PipelineError::Restore(err)),
+            };
+            if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+                return Err(PipelineError::Cancelled);
+            }
             let test_db = crate::standby::build_safe_verification_db_name(
                 &manifest.database_name,
                 DatabaseEngine::PostgreSql,
@@ -2747,6 +2845,14 @@ pub async fn execute_automated_restore_test_with_timelines(
             }
             let files_restored = if globals_path.is_some() { 2 } else { 1 };
             let (passed, checkdb_passed, summary) = if let Some(live) = verifier {
+                // POINT OF NO RETURN: atomically lock out cancellation before pg_restore touches the DB!
+                if let Some(p) = progress {
+                    if !p.try_enter_protected_phase(crate::ProtectedCancelPhase::RestoreCommitting)
+                    {
+                        return Err(PipelineError::Cancelled);
+                    }
+                    p.set_phase("restoring_db", Some(test_db.clone()));
+                }
                 let live_detail = live
                     .verify_postgres_restore(&test_db, &dump_path, globals_path.as_deref())
                     .await?;
@@ -2810,7 +2916,7 @@ pub async fn execute_automated_restore_test_with_timelines(
                 &plan_manifests,
                 cfg.server.min_free_disk_gb,
             )?;
-            let extracted = stage_and_decrypt_chain_with_options(
+            let extracted = match stage_and_decrypt_chain_with_hooks(
                 backend,
                 &cfg.storage.subdir,
                 &timeline.manifests,
@@ -2819,8 +2925,17 @@ pub async fn execute_automated_restore_test_with_timelines(
                 archiver,
                 archive_password,
                 &work_dir,
+                &stage_hooks,
             )
-            .await?;
+            .await
+            {
+                Ok(files) => files,
+                Err(RestoreError::Cancelled) => return Err(PipelineError::Cancelled),
+                Err(err) => return Err(PipelineError::Restore(err)),
+            };
+            if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+                return Err(PipelineError::Cancelled);
+            }
 
             let test_db = crate::standby::build_safe_verification_db_name(
                 &plan.database_name,
@@ -2851,6 +2966,14 @@ pub async fn execute_automated_restore_test_with_timelines(
                 },
             )?;
             let (passed, checkdb_passed, summary) = if let Some(live) = verifier {
+                // POINT OF NO RETURN: atomically lock out cancellation before SQL Server RESTORE / CHECKDB!
+                if let Some(p) = progress {
+                    if !p.try_enter_protected_phase(crate::ProtectedCancelPhase::RestoreCommitting)
+                    {
+                        return Err(PipelineError::Cancelled);
+                    }
+                    p.set_phase("restoring_db", Some(test_db.clone()));
+                }
                 let live_detail = live
                     .verify_mssql_restore(&test_db, &extracted, &sql)
                     .await?;
@@ -2914,6 +3037,11 @@ pub async fn execute_automated_restore_test_with_timelines(
                 ))?;
             }
             Ok(rec)
+        }
+        Err(PipelineError::Cancelled) => {
+            // Operator intentionally cancelled before the DB restore Point of No Return:
+            // do NOT pollute restore_test history with a fake failure record.
+            Err(PipelineError::Cancelled)
         }
         Err(err) => {
             // Always persist failed restore test attempts so older passing records cannot mask failures (#4)!

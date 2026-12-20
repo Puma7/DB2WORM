@@ -1391,6 +1391,18 @@ ELSE
   </div>
 </section>
 
+<dialog id="wiz-cancel-job-dialog" class="confirm-dialog" aria-labelledby="wiz-cancel-job-title">
+  <h1 id="wiz-cancel-job-title">{% if is_de %}Laufenden Vorgang sicher abbrechen?{% else %}Cancel active operation?{% endif %}</h1>
+  <p id="wiz-cancel-job-desc" class="small muted"></p>
+  <p class="small" style="margin-top:8px;">
+    {% if is_de %}Beendet den Vorgang sauber vor dem Point of No Return (Download, Prüfung, 7-Zip) und löscht alle temporären Staging-/Entpackdateien sofort. Sobald der eigentliche Datenbank-Restore gestartet ist, bleibt er geschützt.{% else %}Terminates the operation cleanly before the Point of No Return (download, verification, 7-Zip) and removes all temporary staging/extraction files immediately. Once the live database restore commits, it stays protected.{% endif %}
+  </p>
+  <form method="dialog" class="dialog-actions">
+    <button type="submit" value="keep" class="btn btn-secondary btn-sm" autofocus>{% if is_de %}Weiterlaufen lassen{% else %}Keep Running{% endif %}</button>
+    <button type="submit" value="confirm" class="btn btn-danger btn-sm">{% if is_de %}Abbrechen{% else %}Cancel Job{% endif %}</button>
+  </form>
+</dialog>
+
 <script>
   const BOOT = document.getElementById('wizard-bootstrap');
   const CSRF = BOOT.dataset.csrf || '';
@@ -2171,6 +2183,75 @@ ELSE
     document.getElementById('w3-confirm-overwrite-wrap')?.classList.toggle('hidden', !(on || sameAsSource));
   }
 
+  let PENDING_WIZ_CANCEL = null;
+
+  (function wireWizCancelDialog() {
+    const dlg = document.getElementById('wiz-cancel-job-dialog');
+    if (!dlg) return;
+    dlg.addEventListener('close', async function () {
+      const decision = dlg.returnValue;
+      dlg.returnValue = '';
+      const target = PENDING_WIZ_CANCEL;
+      PENDING_WIZ_CANCEL = null;
+      if (decision !== 'confirm' || !target) return;
+      try {
+        const resp = await fetch('/api/jobs/' + encodeURIComponent(target.jobId) + '/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF },
+          body: JSON.stringify({ csrf_token: CSRF })
+        });
+        const text = await resp.text();
+        let data = {};
+        try { data = JSON.parse(text); } catch (_) {}
+        if (!resp.ok || !data.ok) {
+          showBox(target.resId, false, data.error || ('HTTP ' + resp.status + ': ' + text), []);
+        } else {
+          showBox(target.resId, null, data.message || (IS_DE ? 'Abbruch angefordert — räume temporäre Dateien auf…' : 'Cancellation requested — cleaning temporary files…'), []);
+        }
+      } catch (e) {
+        showBox(target.resId, false, String(e), []);
+      }
+    });
+  })();
+
+  function attachWizCancelControls(resId, jobId, job) {
+    const box = document.getElementById(resId);
+    if (!box) return;
+    const row = document.createElement('div');
+    row.style.marginTop = '8px';
+    row.style.display = 'flex';
+    row.style.gap = '8px';
+    row.style.alignItems = 'center';
+    row.style.flexWrap = 'wrap';
+    if (job.cancellable && !job.cancel_requested) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-danger btn-sm';
+      btn.textContent = IS_DE ? 'Vorgang abbrechen' : 'Cancel Operation';
+      btn.addEventListener('click', function () {
+        const dlg = document.getElementById('wiz-cancel-job-dialog');
+        const desc = document.getElementById('wiz-cancel-job-desc');
+        if (!dlg || !desc) return;
+        PENDING_WIZ_CANCEL = { jobId: jobId, resId: resId };
+        desc.textContent = 'op=' + jobId + (job.phase ? (' · ' + job.phase) : '');
+        dlg.returnValue = '';
+        dlg.showModal();
+      });
+      row.appendChild(btn);
+    } else if (job.cancel_requested) {
+      const sp = document.createElement('span');
+      sp.className = 'badge badge-warn';
+      sp.textContent = IS_DE ? 'Wird sauber gestoppt…' : 'Stopping cleanly…';
+      row.appendChild(sp);
+    } else if (job.protected_reason) {
+      const sp = document.createElement('span');
+      sp.className = 'badge badge-info';
+      sp.textContent = IS_DE ? 'Point of No Return erreicht — geschützt' : 'Point of No Return reached — protected';
+      row.appendChild(sp);
+    }
+    if (row.childNodes.length) box.appendChild(row);
+  }
+
   async function pollBackgroundJob(jobId, resId) {
     const startedAt = Date.now();
     const maxDurationMs = 20 * 60 * 1000;
@@ -2210,9 +2291,11 @@ ELSE
           liveParts.push('Staging: ' + mib + ' MiB');
         }
         if (job.active_pid) liveParts.push('PID ' + job.active_pid);
-        if (liveParts.length) {
-          showBox(resId, null, (IS_DE ? 'Läuft im Hintergrund — Live-Monitor unter Backup-Jobs (#live-activity): ' : 'Running in background — live monitor under Backup Jobs (#live-activity): ') + liveParts.join(' · '), []);
-        }
+        const statusMsg = liveParts.length
+          ? ((IS_DE ? 'Läuft im Hintergrund — Live-Monitor unter Backup-Jobs (#live-activity): ' : 'Running in background — live monitor under Backup Jobs (#live-activity): ') + liveParts.join(' · '))
+          : (IS_DE ? 'Läuft im Hintergrund (op=' + jobId + ')…' : 'Running in background (op=' + jobId + ')…');
+        showBox(resId, null, statusMsg, []);
+        attachWizCancelControls(resId, jobId, job);
       } catch (_) {
         consecutiveErrors += 1;
         if (consecutiveErrors >= 5) {
