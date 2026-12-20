@@ -5,6 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Adaptive Large-MTU, Multi-Core, Multi-Stream & Resumable SMB3 Engine (`db2worm-storage::smb3`):**
+  - **Adaptive Large-MTU (`64 KiB` → `256 KiB–1 MiB`) with Deadlock-Free Probe:** Performs a 1-credit `64 KiB` warmup followed by a 5-second timeout-guarded Large-MTU probe (automatically falling back to `64 KiB` without data loss if a low-credit NAS caps credits, scaling aggregate in-flight windows to `<= 16 MiB` while keeping per-connection credits within `credits_backlog = 256`), applied to both uploads and ordered downloads / SHA-256 readbacks.
+  - **Multi-Core Spawned SMB3 Encryption Workers & Multi-Stream TCP Striping (`1..=4`, default `2` for `>= 8 MiB`):** Distributes synchronous SMB3 AES-GCM/CCM encryption and packet consolidation across Tokio worker threads via `tokio::spawn` and dynamically stripes large uploads across up to `4` independent SMB3 TCP connections (gracefully degrading to fewer streams if a NAS rejects concurrent write handles; `SHARE_DELETE` remains denied and all handles flush & close before atomic rename).
+  - **Leaf-First `ensure_dir` & Resumable `.part` Auto-Reconnect:** Confirms existing remote subdirectories in a single WAN RTT before falling back to segment creation, and recovers automatically from transient mid-upload TCP/network drops (`3×` reconnect with `2s`/`5s`/`10s` backoff, gap-free `ContiguousProgressTracker` offset tracking, fail-closed byte-exact 64 KiB remote tail verification, and atomic active-client swap so post-upload `file_size`/`rename_no_replace` reuse the healthy session).
+  - **Negotiated Diagnostics & Telemetry (`Smb3NegotiatedInfo`, `Smb3UploadTelemetry`):** Captures negotiated SMB3 dialect, encryption cipher (`Aes128Ccm` / `Aes128Gcm`), `large_mtu`, `max_write_size`, `max_read_size`, effective chunk size, active stream count, and resume count.
+- **Resilient S3 Multipart Streaming (`db2worm-storage::s3`):** Increased multipart concurrency to `6` (`pool_max_idle_per_host = 12`), added automatic `16 MiB` adaptive part sizing for archives `>= 10 GiB` when using the default part size, and added per-part `3×` exponential-backoff retries (`1s`/`2s`/`4s`) on transient transport / HTTP `408`/`429`/`5xx` errors without aborting multi-GB uploads.
+- **Live A/B Upload Speed Benchmark & SMB3 Tuning Controls (`db2worm-daemon`, Settings UI EN/DE, `doctor`, Support Bundle):** Added `storage.smb_adaptive_large_mtu` (default `true`) and `storage.smb_parallel_streams` (`1..=4`, default `2`) with backwards-compatible TOML defaults, validation, `doctor` (`smb3_streaming`) visibility, and redacted Support Bundle fields; added `run_storage_ab_upload_benchmark` and CSRF/Admin-Token/`#92`-guarded `POST /api/storage/benchmark-upload` streaming `16 / 32 / 64 MiB` incompressible `.part` payloads into `_worm_probes/` with immediate deletion (no WORM lock) to compare **Profile A (`64 KiB × 1`)** vs **Profile B (`Adaptive Large-MTU × N`)** live in **Settings -> Section 1**.
+
 ## [1.0.0-rc.18] - 2026-12-20
 
 ### Added

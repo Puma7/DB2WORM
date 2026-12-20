@@ -33,9 +33,9 @@ use db2worm_restore::{
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
-    S3ObjectLockMode, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError,
-    TransferDirection, TransferProgressCallback, UploadOptions, extract_host_from_endpoint,
-    join_rel, normalize_rel_path, upload_backup_atomic_with_progress,
+    S3ObjectLockMode, SMB_MAX_PARALLEL_STREAMS, Smb3Config, Smb3NegotiatedInfo, Smb3StorageBackend,
+    StorageBackend, StorageError, TransferDirection, TransferProgressCallback, UploadOptions,
+    extract_host_from_endpoint, join_rel, normalize_rel_path, upload_backup_atomic_with_progress,
 };
 use db2worm_tailscale::{PreflightReport, TailscaleConfig, run_preflight};
 use serde::{Deserialize, Serialize};
@@ -712,6 +712,11 @@ pub async fn open_configured_storage(
     })?;
     let mut smb_cfg = Smb3Config::new(unc, user, pass.clone());
     smb_cfg.require_encryption = effective_smb_require_encryption(cfg);
+    smb_cfg.adaptive_large_mtu = cfg.storage.smb_adaptive_large_mtu;
+    smb_cfg.parallel_streams = cfg
+        .storage
+        .smb_parallel_streams
+        .clamp(1, SMB_MAX_PARALLEL_STREAMS);
     Ok(Box::new(Smb3StorageBackend::connect(&smb_cfg).await?))
 }
 
@@ -3538,6 +3543,342 @@ pub struct StorageTestUploadReport {
     pub preflight_warnings: Vec<String>,
 }
 
+/// Default synthetic payload size (`16 MiB`) for the A/B storage upload speed benchmark.
+pub const UPLOAD_AB_BENCHMARK_DEFAULT_MIB: u32 = 16;
+/// Minimum allowed payload size (`1 MiB`) for the A/B upload speed benchmark.
+pub const UPLOAD_AB_BENCHMARK_MIN_MIB: u32 = 1;
+/// Maximum allowed payload size (`64 MiB`) for the A/B upload speed benchmark.
+pub const UPLOAD_AB_BENCHMARK_MAX_MIB: u32 = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadBenchmarkRunResult {
+    pub label: String,
+    pub adaptive_large_mtu: bool,
+    pub requested_streams: u8,
+    pub effective_chunk_bytes: usize,
+    pub active_streams: u8,
+    pub resumes_used: u32,
+    pub bytes_uploaded: u64,
+    pub elapsed_ms: u64,
+    pub mb_per_sec: f64,
+    pub mbit_per_sec: f64,
+    pub cleanup_ok: bool,
+    pub cleanup_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadAbBenchmarkReport {
+    pub operation_id: OperationId,
+    pub backend_kind: String,
+    pub payload_mib: u32,
+    pub payload_bytes: u64,
+    pub negotiated: Option<Smb3NegotiatedInfo>,
+    pub tailscale_link_mode: Option<String>,
+    pub smb_encryption_enforced: Option<bool>,
+    pub profile_a: UploadBenchmarkRunResult,
+    pub profile_b: UploadBenchmarkRunResult,
+    pub speedup_factor: f64,
+    pub preflight_warnings: Vec<String>,
+}
+
+fn generate_incompressible_benchmark_file(
+    path: &Path,
+    total_bytes: u64,
+) -> Result<(), std::io::Error> {
+    use std::io::Write as _;
+    let raw = std::fs::File::create(path)?;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, raw);
+    // Deterministic SplitMix64 stream so NAS Btrfs/ZFS inline compression cannot skew throughput.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ total_bytes;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut remaining = total_bytes;
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let mut idx = 0usize;
+        while idx < want {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            let take = (want - idx).min(8);
+            buf[idx..idx + take].copy_from_slice(&bytes[..take]);
+            idx += take;
+        }
+        writer.write_all(&buf[..want])?;
+        remaining -= want as u64;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn compute_mb_and_mbit_per_sec(bytes: u64, elapsed: std::time::Duration) -> (f64, f64) {
+    if bytes == 0 {
+        return (0.0, 0.0);
+    }
+    let secs = elapsed.as_secs_f64().max(0.001);
+    let mb_s = (bytes as f64) / 1_000_000.0 / secs;
+    let mbit_s = (bytes as f64) * 8.0 / 1_000_000.0 / secs;
+    ((mb_s * 10.0).round() / 10.0, (mbit_s * 10.0).round() / 10.0)
+}
+
+/// Runs a live A/B upload throughput benchmark against the configured storage target using an
+/// incompressible synthetic `.part` payload (`1..=64 MiB`, default `16 MiB`) inside
+/// `<subdir>/_worm_probes/`, deleting each `.part` file immediately after flush+close so WORM
+/// auto-lock never locks benchmark data.
+///
+/// For SMB3 targets:
+/// - **Profile A (Baseline):** `64 KiB` fixed chunks × `1` TCP stream
+/// - **Profile B (Optimized):** configured `smb_adaptive_large_mtu` (`256 KiB–1 MiB`) × `smb_parallel_streams` (`1..=4`)
+pub async fn run_storage_ab_upload_benchmark(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+    payload_mib: u32,
+) -> Result<UploadAbBenchmarkReport, PipelineError> {
+    let op_id = OperationId::new();
+    let clamped_mib = payload_mib.clamp(UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB);
+    let payload_bytes = u64::from(clamped_mib) * 1024 * 1024;
+
+    cfg.validate_smb_transport_policy()
+        .map_err(PipelineError::InvalidStorageConfig)?;
+    let preflight = check_network_gate(cfg).await?;
+    let tailscale_link_mode = preflight
+        .target_link_mode
+        .as_ref()
+        .map(|m| m.summary_label());
+
+    let tmp = tempfile::tempdir()?;
+    let payload_path = tmp.path().join(format!("db2worm_ab_payload_{op_id}.bin"));
+    let payload_path_build = payload_path.clone();
+    tokio::task::spawn_blocking(move || {
+        generate_incompressible_benchmark_file(&payload_path_build, payload_bytes)
+    })
+    .await
+    .map_err(|e| PipelineError::Producer(format!("Benchmark payload generator panicked: {e}")))??;
+
+    let root = normalize_rel_path(&cfg.storage.subdir)?;
+    let probe_dir = join_rel(&root, "_worm_probes");
+    let rel_a = join_rel(&probe_dir, &format!("db2worm_speedtest_{op_id}_a.part"));
+    let rel_b = join_rel(&probe_dir, &format!("db2worm_speedtest_{op_id}_b.part"));
+
+    let is_local = cfg.storage.local_path.is_some();
+    let is_s3 = !is_local
+        && cfg
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty());
+
+    if !is_local && !is_s3 {
+        let unc = cfg.storage.smb_unc.as_deref().ok_or_else(|| {
+            PipelineError::InvalidStorageConfig("Configure `storage.smb_unc`.".to_string())
+        })?;
+        let user = cfg.storage.smb_username.as_deref().ok_or_else(|| {
+            PipelineError::InvalidStorageConfig("Configure `storage.smb_username`.".to_string())
+        })?;
+        let pass = smb_password.ok_or_else(|| {
+            PipelineError::InvalidStorageConfig(
+                "SMB password missing (set `DB2WORM_SMB_PASSWORD` or save in Secret Vault)."
+                    .to_string(),
+            )
+        })?;
+        let require_enc = effective_smb_require_encryption(cfg);
+
+        // Profile A: Baseline 64 KiB × 1 stream
+        let mut cfg_a = Smb3Config::new(unc, user, pass.clone());
+        cfg_a.require_encryption = require_enc;
+        cfg_a.adaptive_large_mtu = false;
+        cfg_a.parallel_streams = 1;
+        let backend_a = Smb3StorageBackend::connect(&cfg_a).await?;
+        let negotiated = backend_a.negotiated_info().await;
+        if let Err(err) = backend_a.ensure_dir(&probe_dir).await {
+            let _ = backend_a.close().await;
+            return Err(PipelineError::Storage(err));
+        }
+        let started_a = Instant::now();
+        let bytes_a = match backend_a.write_file_from_local(&payload_path, &rel_a).await {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = backend_a.delete_file(&rel_a).await;
+                let _ = backend_a.close().await;
+                return Err(PipelineError::Storage(err));
+            }
+        };
+        let elapsed_a = started_a.elapsed();
+        let tel_a = backend_a.last_upload_telemetry();
+        let (cleanup_ok_a, cleanup_warn_a) = match backend_a.delete_file(&rel_a).await {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(format!("Failed to delete '{rel_a}': {err}"))),
+        };
+        let _ = backend_a.close().await;
+        let (mb_a, mbit_a) = compute_mb_and_mbit_per_sec(bytes_a, elapsed_a);
+        let profile_a = UploadBenchmarkRunResult {
+            label: "Baseline (64 KiB × 1 stream)".to_string(),
+            adaptive_large_mtu: false,
+            requested_streams: 1,
+            effective_chunk_bytes: tel_a.effective_chunk_bytes,
+            active_streams: tel_a.active_streams,
+            resumes_used: tel_a.resumes_used,
+            bytes_uploaded: bytes_a,
+            elapsed_ms: u64::try_from(elapsed_a.as_millis()).unwrap_or(u64::MAX),
+            mb_per_sec: mb_a,
+            mbit_per_sec: mbit_a,
+            cleanup_ok: cleanup_ok_a,
+            cleanup_warning: cleanup_warn_a,
+        };
+
+        // Profile B: Configured Adaptive Large-MTU × N parallel streams
+        let target_streams = cfg
+            .storage
+            .smb_parallel_streams
+            .clamp(1, SMB_MAX_PARALLEL_STREAMS);
+        let mut cfg_b = Smb3Config::new(unc, user, pass.clone());
+        cfg_b.require_encryption = require_enc;
+        cfg_b.adaptive_large_mtu = cfg.storage.smb_adaptive_large_mtu;
+        cfg_b.parallel_streams = target_streams;
+        let backend_b = Smb3StorageBackend::connect(&cfg_b).await?;
+        let started_b = Instant::now();
+        let bytes_b = match backend_b.write_file_from_local(&payload_path, &rel_b).await {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = backend_b.delete_file(&rel_b).await;
+                let _ = backend_b.close().await;
+                return Err(PipelineError::Storage(err));
+            }
+        };
+        let elapsed_b = started_b.elapsed();
+        let tel_b = backend_b.last_upload_telemetry();
+        let (cleanup_ok_b, cleanup_warn_b) = match backend_b.delete_file(&rel_b).await {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(format!("Failed to delete '{rel_b}': {err}"))),
+        };
+        let _ = backend_b.close().await;
+        let (mb_b, mbit_b) = compute_mb_and_mbit_per_sec(bytes_b, elapsed_b);
+        let profile_b = UploadBenchmarkRunResult {
+            label: format!(
+                "{} × {} stream(s)",
+                if cfg.storage.smb_adaptive_large_mtu {
+                    "Adaptive Large-MTU"
+                } else {
+                    "64 KiB"
+                },
+                target_streams
+            ),
+            adaptive_large_mtu: cfg.storage.smb_adaptive_large_mtu,
+            requested_streams: target_streams,
+            effective_chunk_bytes: tel_b.effective_chunk_bytes,
+            active_streams: tel_b.active_streams,
+            resumes_used: tel_b.resumes_used,
+            bytes_uploaded: bytes_b,
+            elapsed_ms: u64::try_from(elapsed_b.as_millis()).unwrap_or(u64::MAX),
+            mb_per_sec: mb_b,
+            mbit_per_sec: mbit_b,
+            cleanup_ok: cleanup_ok_b,
+            cleanup_warning: cleanup_warn_b,
+        };
+
+        let raw_speedup = if elapsed_b.as_secs_f64() > 0.0 {
+            elapsed_a.as_secs_f64() / elapsed_b.as_secs_f64()
+        } else {
+            1.0
+        };
+        let speedup_factor = (raw_speedup * 100.0).round() / 100.0;
+
+        return Ok(UploadAbBenchmarkReport {
+            operation_id: op_id,
+            backend_kind: "smb3".to_string(),
+            payload_mib: clamped_mib,
+            payload_bytes,
+            negotiated,
+            tailscale_link_mode,
+            smb_encryption_enforced: Some(require_enc),
+            profile_a,
+            profile_b,
+            speedup_factor,
+            preflight_warnings: preflight.warnings,
+        });
+    }
+
+    // Local or S3 backend: execute two clean back-to-back `.part` passes with immediate cleanup.
+    let backend = open_configured_storage(cfg, smb_password).await?;
+    if let Err(err) = backend.ensure_dir(&probe_dir).await {
+        let _ = backend.close().await;
+        return Err(PipelineError::Storage(err));
+    }
+    let backend_kind = if is_s3 { "s3" } else { "local" }.to_string();
+
+    let run_generic = |rel: String, label: String| {
+        let payload_ref = payload_path.clone();
+        let b = backend.as_ref();
+        async move {
+            let started = Instant::now();
+            let bytes = match b.write_file_from_local(&payload_ref, &rel).await {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = b.delete_all_versions(&rel).await;
+                    return Err(PipelineError::Storage(err));
+                }
+            };
+            let elapsed = started.elapsed();
+            let (cleanup_ok, cleanup_warning) = match b.delete_all_versions(&rel).await {
+                Ok(_) => (true, None),
+                Err(err) => (false, Some(format!("Failed to delete '{rel}': {err}"))),
+            };
+            let (mb_s, mbit_s) = compute_mb_and_mbit_per_sec(bytes, elapsed);
+            Ok((
+                UploadBenchmarkRunResult {
+                    label,
+                    adaptive_large_mtu: false,
+                    requested_streams: 1,
+                    effective_chunk_bytes: 0,
+                    active_streams: 1,
+                    resumes_used: 0,
+                    bytes_uploaded: bytes,
+                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    mb_per_sec: mb_s,
+                    mbit_per_sec: mbit_s,
+                    cleanup_ok,
+                    cleanup_warning,
+                },
+                elapsed,
+            ))
+        }
+    };
+
+    let res_a = run_generic(rel_a, format!("Pass A ({backend_kind})")).await;
+    let (profile_a, elapsed_a) = match res_a {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = backend.close().await;
+            return Err(err);
+        }
+    };
+    let res_b = run_generic(rel_b, format!("Pass B ({backend_kind})")).await;
+    let _ = backend.close().await;
+    let (profile_b, elapsed_b) = res_b?;
+    let raw_speedup = if elapsed_b.as_secs_f64() > 0.0 {
+        elapsed_a.as_secs_f64() / elapsed_b.as_secs_f64()
+    } else {
+        1.0
+    };
+    let speedup_factor = (raw_speedup * 100.0).round() / 100.0;
+
+    Ok(UploadAbBenchmarkReport {
+        operation_id: op_id,
+        backend_kind,
+        payload_mib: clamped_mib,
+        payload_bytes,
+        negotiated: None,
+        tailscale_link_mode,
+        smb_encryption_enforced: None,
+        profile_a,
+        profile_b,
+        speedup_factor,
+        preflight_warnings: preflight.warnings,
+    })
+}
+
 /// Uploads a small test file (either generated or user-supplied via `--file`) atomically into
 /// `<subdir>/_worm_probes/` without needing any database server, then streams it back to verify SHA-256.
 /// `_worm_probes` is ignored by `db2worm-watch` and `db2worm-restore` so production chains stay clean.
@@ -4993,6 +5334,32 @@ mod tests {
         assert_eq!(
             cleanup_expired_worm_probes(&ok_backend, &cfg, future).await,
             1
+        );
+
+        // 5. Live A/B upload speed benchmark streams incompressible `.part` payloads and deletes both cleanly.
+        let ab_dir = tempdir().unwrap();
+        let mut ab_cfg = DaemonConfig {
+            network_profile: NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
+        ab_cfg.storage.local_path = Some(ab_dir.path().to_path_buf());
+        ab_cfg.storage.smb_unc = None;
+        let ab_report = run_storage_ab_upload_benchmark(&ab_cfg, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(ab_report.backend_kind, "local");
+        assert_eq!(ab_report.payload_mib, 1);
+        assert_eq!(ab_report.payload_bytes, 1024 * 1024);
+        assert!(ab_report.profile_a.cleanup_ok);
+        assert!(ab_report.profile_b.cleanup_ok);
+        assert_eq!(ab_report.profile_a.bytes_uploaded, 1024 * 1024);
+        assert_eq!(ab_report.profile_b.bytes_uploaded, 1024 * 1024);
+        let probe_entries: Vec<_> = std::fs::read_dir(ab_dir.path().join("DB2WORM/_worm_probes"))
+            .unwrap()
+            .collect();
+        assert!(
+            probe_entries.is_empty(),
+            "benchmark .part files must be deleted immediately"
         );
     }
 

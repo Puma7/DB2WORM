@@ -69,7 +69,10 @@ use crate::jobs::{
     estimate_daemon_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
     parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
-use crate::pipeline::{check_network_gate, open_configured_storage, upload_worm_test_file};
+use crate::pipeline::{
+    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, check_network_gate,
+    open_configured_storage, run_storage_ab_upload_benchmark, upload_worm_test_file,
+};
 use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
 };
@@ -1285,6 +1288,9 @@ pub struct SettingsForm {
     pub smb_unc: Option<String>,
     pub smb_username: Option<String>,
     pub smb_transport_encryption: Option<String>,
+    pub smb_adaptive_large_mtu_present: Option<String>,
+    pub smb_adaptive_large_mtu: Option<String>,
+    pub smb_parallel_streams: Option<String>,
     pub remote_verify_mode: Option<String>,
     pub local_path: Option<String>,
     pub s3_endpoint: Option<String>,
@@ -1345,6 +1351,23 @@ struct StorageTestResponse {
     warnings: Vec<String>,
     elapsed_ms: u64,
     operation_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StorageBenchmarkRequest {
+    pub csrf_token: Option<String>,
+    pub payload_mib: Option<u32>,
+    pub profile_b_adaptive_large_mtu: Option<bool>,
+    pub profile_b_parallel_streams: Option<u8>,
+    pub smb_password_once: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct StorageBenchmarkResponse {
+    ok: bool,
+    summary: String,
+    operation_id: String,
+    report: Option<UploadAbBenchmarkReport>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2066,6 +2089,8 @@ struct SettingsTemplate {
     cfg_smb_unc: String,
     cfg_smb_username: String,
     cfg_smb_transport_encryption: String,
+    cfg_smb_adaptive_large_mtu: bool,
+    cfg_smb_parallel_streams: u8,
     cfg_remote_verify_mode: String,
     cfg_local_path: String,
     cfg_s3_endpoint: String,
@@ -2160,6 +2185,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/updates/apply", post(apply_update_handler))
         .route("/api/lzlab/test", post(test_lzlab_handler))
         .route("/api/storage/test", post(test_storage_connection_handler))
+        .route(
+            "/api/storage/benchmark-upload",
+            post(benchmark_storage_upload_handler),
+        )
         .route("/api/smtp/test", post(test_smtp_handler))
         .route("/api/telegram/test", post(test_telegram_handler))
         .route("/api/webhooks/test", post(test_webhooks_handler))
@@ -4065,6 +4094,11 @@ async fn save_settings_handler(
             parse_required_u32(&form.retention_days, "retention_days")?;
         candidate.storage.worm_lock_days =
             parse_required_u32(&form.worm_lock_days, "worm_lock_days")?;
+        if let Some(v) =
+            parse_optional_u32(form.smb_parallel_streams.as_deref(), "smb_parallel_streams")?
+        {
+            candidate.storage.smb_parallel_streams = u8::try_from(v).unwrap_or(u8::MAX);
+        }
         candidate.schedule.full_hour_utc =
             parse_required_u32(&form.full_hour_utc, "full_hour_utc")?;
         candidate.schedule.full_minute_utc =
@@ -4186,6 +4220,12 @@ async fn save_settings_handler(
     }
     if let Some(enc) = form.smb_transport_encryption.as_deref() {
         candidate.storage.smb_transport_encryption = SmbTransportEncryption::parse_or_default(enc);
+    }
+    if form.smb_adaptive_large_mtu_present.as_deref() == Some("1") {
+        candidate.storage.smb_adaptive_large_mtu = form
+            .smb_adaptive_large_mtu
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1");
     }
     if let Some(verify) = form.remote_verify_mode.as_deref() {
         candidate.storage.remote_verify_mode = RemoteVerifyMode::parse_or_default(verify);
@@ -5469,6 +5509,111 @@ async fn test_storage_connection_handler(
                 warnings: Vec::new(),
                 elapsed_ms,
                 operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+    }
+}
+
+/// Runs a live A/B storage upload speed benchmark (`POST /api/storage/benchmark-upload`) strictly
+/// against the **saved** storage target (#92 anti-exfiltration: never sends stored Vault/env secrets
+/// to arbitrary unsaved hosts), comparing Baseline (`64 KiB × 1 stream`) vs Paket A+B
+/// (`Adaptive Large-MTU × 1..=4 streams`) with immediate `.part` cleanup before WORM Auto-Lock.
+async fn benchmark_storage_upload_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<StorageBenchmarkRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let saved_cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&saved_cfg, &headers, None);
+    let mut bench_cfg = saved_cfg.clone();
+    if let Some(adaptive) = req.profile_b_adaptive_large_mtu {
+        bench_cfg.storage.smb_adaptive_large_mtu = adaptive;
+    }
+    if let Some(streams) = req.profile_b_parallel_streams {
+        bench_cfg.storage.smb_parallel_streams =
+            streams.clamp(1, db2worm_storage::SMB_MAX_PARALLEL_STREAMS);
+    }
+    let payload_mib = req
+        .payload_mib
+        .filter(|&v| v > 0)
+        .unwrap_or(UPLOAD_AB_BENCHMARK_DEFAULT_MIB);
+
+    let smb_pw = if let Some(pw) = req.smb_password_once.filter(|s| !s.is_empty()) {
+        Some(SecretString::new(pw))
+    } else {
+        let dd = saved_cfg.data_dir.clone();
+        tokio::task::spawn_blocking(move || resolve_secret(&dd, "DB2WORM_SMB_PASSWORD"))
+            .await
+            .ok()
+            .flatten()
+    };
+
+    match run_storage_ab_upload_benchmark(&bench_cfg, smb_pw.as_ref(), payload_mib).await {
+        Ok(report) => {
+            let summary = match ui_locale {
+                Locale::De => format!(
+                    "A/B-Benchmark ({} MiB): Basis {:.1} MB/s ({:.1} Mbit/s) → Optimiert {:.1} MB/s ({:.1} Mbit/s) · Faktor {:.2}×",
+                    report.payload_mib,
+                    report.profile_a.mb_per_sec,
+                    report.profile_a.mbit_per_sec,
+                    report.profile_b.mb_per_sec,
+                    report.profile_b.mbit_per_sec,
+                    report.speedup_factor
+                ),
+                Locale::En => format!(
+                    "A/B Benchmark ({} MiB): Baseline {:.1} MB/s ({:.1} Mbit/s) → Optimized {:.1} MB/s ({:.1} Mbit/s) · {:.2}×",
+                    report.payload_mib,
+                    report.profile_a.mb_per_sec,
+                    report.profile_a.mbit_per_sec,
+                    report.profile_b.mb_per_sec,
+                    report.profile_b.mbit_per_sec,
+                    report.speedup_factor
+                ),
+            };
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    report.operation_id,
+                    "storage.ab_benchmark",
+                    format!(
+                        "{} ({}, chunk_b={} B, streams_b={})",
+                        summary,
+                        report.backend_kind,
+                        report.profile_b.effective_chunk_bytes,
+                        report.profile_b.active_streams
+                    ),
+                ));
+            }
+            let op_id = report.operation_id.to_string();
+            Json(StorageBenchmarkResponse {
+                ok: true,
+                summary,
+                operation_id: op_id,
+                report: Some(report),
+            })
+            .into_response()
+        }
+        Err(err) => {
+            let op_id = OperationId::new();
+            let safe_err = redact_secret(&err.to_string(), smb_pw.as_ref());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "storage.ab_benchmark",
+                    "E_STORAGE_BENCHMARK",
+                    safe_err.clone(),
+                ));
+            }
+            Json(StorageBenchmarkResponse {
+                ok: false,
+                summary: safe_err,
+                operation_id: op_id.to_string(),
+                report: None,
             })
             .into_response()
         }
@@ -8539,6 +8684,8 @@ fn render_settings_page(
         cfg_smb_unc: cfg.storage.smb_unc.clone().unwrap_or_default(),
         cfg_smb_username: cfg.storage.smb_username.clone().unwrap_or_default(),
         cfg_smb_transport_encryption: cfg.storage.smb_transport_encryption.as_str().to_string(),
+        cfg_smb_adaptive_large_mtu: cfg.storage.smb_adaptive_large_mtu,
+        cfg_smb_parallel_streams: cfg.storage.smb_parallel_streams,
         cfg_remote_verify_mode: cfg.storage.remote_verify_mode.as_str().to_string(),
         cfg_local_path: cfg
             .storage
@@ -15422,6 +15569,8 @@ mod tests {
             ("smb_unc", r"\\100.64.10.20\sqlbackup"),
             ("smb_username", "sqlbackup"),
             ("smb_transport_encryption", "auto_in_tailscale"),
+            ("smb_adaptive_large_mtu_present", "1"),
+            ("smb_parallel_streams", "4"),
             ("remote_verify_mode", "size_and_manifest_only"),
             ("subdir", "DB2WORM"),
         ]);
@@ -15439,6 +15588,8 @@ mod tests {
             snap.storage.smb_transport_encryption,
             SmbTransportEncryption::AutoInTailscale
         );
+        assert!(!snap.storage.smb_adaptive_large_mtu);
+        assert_eq!(snap.storage.smb_parallel_streams, 4);
         assert_eq!(
             snap.storage.remote_verify_mode,
             RemoteVerifyMode::SizeAndManifestOnly
@@ -15454,6 +15605,8 @@ mod tests {
             .unwrap();
         assert!(html.contains("value=\"auto_in_tailscale\" selected"));
         assert!(html.contains("value=\"size_and_manifest_only\" selected"));
+        assert!(html.contains("value=\"4\" selected"));
+        assert!(html.contains("btn-ab-benchmark"));
 
         // 2. Submitting `auto_in_tailscale` under `offline_lan` MUST be rejected in BOTH
         //    `/settings/save` AND `/api/storage/test`!
@@ -15565,6 +15718,37 @@ mod tests {
             upload_body.contains("MB/s") && upload_body.contains("Mbit/s"),
             "test-upload banner must display upload throughput"
         );
+
+        // 3b. Live A/B Upload Speed Benchmark endpoint enforces CSRF and cleans up `.part` files
+        let bench_no_csrf = client
+            .post(format!("{base}/api/storage/benchmark-upload"))
+            .header(header::ORIGIN, &base)
+            .json(&serde_json::json!({ "payload_mib": 1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bench_no_csrf.status(), StatusCode::FORBIDDEN);
+
+        let bench_ok: serde_json::Value = client
+            .post(format!("{base}/api/storage/benchmark-upload"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "payload_mib": 1,
+                "profile_b_adaptive_large_mtu": true,
+                "profile_b_parallel_streams": 2
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bench_ok["ok"], true, "bench response: {bench_ok}");
+        assert_eq!(bench_ok["report"]["payload_mib"], 1);
+        assert_eq!(bench_ok["report"]["profile_a"]["cleanup_ok"], true);
+        assert_eq!(bench_ok["report"]["profile_b"]["cleanup_ok"], true);
 
         // 4. Wizard fail-safe helper resets `AutoInTailscale` -> `Required` when switching to OfflineLan
         let mut wiz_cfg = DaemonConfig {

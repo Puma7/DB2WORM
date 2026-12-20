@@ -36,8 +36,19 @@ const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 300;
 /// Default S3 multipart part size (8 MiB: above AWS's 5 MiB minimum and bounded RAM, #27).
 pub const DEFAULT_S3_MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
-/// Number of concurrent S3 Multipart `UploadPart` requests (`4 × 8 MiB = 32 MiB` RAM ceiling).
-const S3_MULTIPART_CONCURRENCY: usize = 4;
+/// Adaptive S3 multipart part size (`16 MiB`) automatically selected for archives `>= 10 GiB`
+/// when no explicit custom part size was configured (halves HTTP requests on 10–160 GiB backups).
+const S3_LARGE_ARCHIVE_PART_BYTES: usize = 16 * 1024 * 1024;
+/// File size threshold (`10 GiB`) above which default S3 multipart uploads promote from 8 MiB to 16 MiB parts.
+const S3_LARGE_ARCHIVE_ADAPTIVE_THRESHOLD_BYTES: u64 = 10 * db2worm_core::GIB;
+/// Number of concurrent S3 Multipart `UploadPart` requests (`6 × 8 MiB = 48 MiB` or `6 × 16 MiB = 96 MiB` ceiling).
+const S3_MULTIPART_CONCURRENCY: usize = 6;
+/// Maximum per-part retry attempts on transient transport / HTTP 408/429/5xx errors without aborting the multipart upload.
+const S3_PART_UPLOAD_MAX_RETRIES: usize = 3;
+#[cfg(not(test))]
+const S3_PART_RETRY_BACKOFF_MS: [u64; S3_PART_UPLOAD_MAX_RETRIES] = [1_000, 2_000, 4_000];
+#[cfg(test)]
+const S3_PART_RETRY_BACKOFF_MS: [u64; S3_PART_UPLOAD_MAX_RETRIES] = [5, 10, 20];
 /// Upper clamp for configured multipart part size so a misconfigured value cannot buffer hundreds of MiB.
 const MAX_CONFIGURED_S3_PART_BYTES: usize = 64 * 1024 * 1024;
 const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
@@ -53,7 +64,7 @@ fn shared_s3_http_client() -> Result<reqwest::Client, StorageError> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS))
         .read_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(12)
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| StorageError::S3(format!("S3 HTTP client init failed: {e}")))?;
@@ -193,6 +204,7 @@ pub struct S3ObjectLockBackend {
     endpoint: ParsedEndpoint,
     encoded_bucket: String,
     part_size: usize,
+    using_default_part_size: bool,
 }
 
 impl S3ObjectLockBackend {
@@ -212,7 +224,8 @@ impl S3ObjectLockBackend {
             )));
         }
         let encoded_bucket = rfc3986_percent_encode(bucket);
-        let part_size = if config.multipart_part_size_bytes == 0 {
+        let using_default_part_size = config.multipart_part_size_bytes == 0;
+        let part_size = if using_default_part_size {
             DEFAULT_S3_MULTIPART_PART_BYTES
         } else {
             config
@@ -226,6 +239,7 @@ impl S3ObjectLockBackend {
             endpoint,
             encoded_bucket,
             part_size,
+            using_default_part_size,
         })
     }
 
@@ -576,7 +590,8 @@ impl S3ObjectLockBackend {
         expected_sha256: Option<&str>,
         on_progress: Option<TransferProgressCallback>,
     ) -> Result<u64, StorageError> {
-        let effective_part_size = compute_effective_part_size(file_len, self.part_size)?;
+        let effective_part_size =
+            choose_adaptive_s3_part_size(file_len, self.part_size, self.using_default_part_size)?;
         let key = self.non_empty_object_key(rel_dest)?;
         let uri = self.canonical_object_uri(&key);
         let now = Utc::now();
@@ -676,59 +691,107 @@ impl S3ObjectLockBackend {
                     ),
                     ("x-amz-checksum-sha256".to_string(), part_b64.clone()),
                 ];
-                let part_headers = match build_sigv4_headers(
-                    "PUT",
-                    &uri,
-                    &part_query,
-                    &self.endpoint.host_header,
-                    &self.config.region,
-                    &self.config.access_key_id,
-                    self.config.secret_access_key.expose(),
-                    &part_hex,
-                    &part_extra,
-                    Utc::now(),
-                ) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        first_err = Some(err);
-                        break;
-                    }
-                };
                 let http = self.http.clone();
+                let uri_ref = uri.clone();
+                let host_header = self.endpoint.host_header.clone();
+                let region = self.config.region.clone();
+                let access_key_id = self.config.access_key_id.clone();
+                let secret_key = self.config.secret_access_key.clone();
                 let this_part_num = part_number;
                 let part_len = filled as u64;
+                // Convert `Vec<u8>` into a reusable `Bytes`-backed RequestBuilder once so retries
+                // clone in O(1) without copying multi-MiB part buffers while re-signing SigV4 headers.
+                let base_req = http.put(&part_url).body(part_bytes);
                 in_flight.push(async move {
-                    let part_resp = http
-                        .put(&part_url)
-                        .headers(part_headers)
-                        .body(part_bytes)
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            StorageError::S3(format!(
-                                "S3 UploadPart {this_part_num} failed: {e}"
-                            ))
-                        })?;
-                    let part_resp =
-                        map_s3_status_response("S3 UploadPart", rel_dest, part_resp, true).await?;
-                    let etag = part_resp
-                        .headers()
-                        .get("etag")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            StorageError::S3(format!(
-                                "S3 UploadPart {this_part_num} returned missing or empty ETag for '{rel_dest}'"
-                            ))
-                        })?
-                        .to_string();
-                    Ok::<(usize, String, String, u64), StorageError>((
-                        this_part_num,
-                        etag,
-                        part_b64,
-                        part_len,
-                    ))
+                    for attempt in 0..=S3_PART_UPLOAD_MAX_RETRIES {
+                        let part_headers = build_sigv4_headers(
+                            "PUT",
+                            &uri_ref,
+                            &part_query,
+                            &host_header,
+                            &region,
+                            &access_key_id,
+                            secret_key.expose(),
+                            &part_hex,
+                            &part_extra,
+                            Utc::now(),
+                        )?;
+                        let attempt_req = base_req
+                            .try_clone()
+                            .ok_or_else(|| {
+                                StorageError::S3(format!(
+                                    "S3 UploadPart {this_part_num} request clone failed"
+                                ))
+                            })?
+                            .headers(part_headers);
+                        match attempt_req.send().await {
+                            Ok(part_resp) => {
+                                let status = part_resp.status();
+                                if is_retryable_s3_part_status(status)
+                                    && attempt < S3_PART_UPLOAD_MAX_RETRIES
+                                {
+                                    let backoff_ms = S3_PART_RETRY_BACKOFF_MS[attempt];
+                                    warn!(
+                                        path = %rel_dest,
+                                        part = this_part_num,
+                                        status = %status,
+                                        attempt = attempt + 1,
+                                        backoff_ms,
+                                        "Transient S3 UploadPart status; retrying part"
+                                    );
+                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                    continue;
+                                }
+                                let part_resp = map_s3_status_response(
+                                    "S3 UploadPart",
+                                    rel_dest,
+                                    part_resp,
+                                    true,
+                                )
+                                .await?;
+                                let etag = part_resp
+                                    .headers()
+                                    .get("etag")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        StorageError::S3(format!(
+                                            "S3 UploadPart {this_part_num} returned missing or empty ETag for '{rel_dest}'"
+                                        ))
+                                    })?
+                                    .to_string();
+                                return Ok::<(usize, String, String, u64), StorageError>((
+                                    this_part_num,
+                                    etag,
+                                    part_b64,
+                                    part_len,
+                                ));
+                            }
+                            Err(err) => {
+                                if attempt < S3_PART_UPLOAD_MAX_RETRIES {
+                                    let backoff_ms = S3_PART_RETRY_BACKOFF_MS[attempt];
+                                    warn!(
+                                        path = %rel_dest,
+                                        part = this_part_num,
+                                        error = %err,
+                                        attempt = attempt + 1,
+                                        backoff_ms,
+                                        "Transient S3 UploadPart transport error; retrying part"
+                                    );
+                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                    continue;
+                                }
+                                return Err(StorageError::S3(format!(
+                                    "S3 UploadPart {this_part_num} failed after {} attempts: {err}",
+                                    attempt + 1
+                                )));
+                            }
+                        }
+                    }
+                    Err(StorageError::S3(format!(
+                        "S3 UploadPart {this_part_num} exhausted retries for '{rel_dest}'"
+                    )))
                 });
                 if in_flight.len() >= S3_MULTIPART_CONCURRENCY
                     && let Some(done) = in_flight.next().await
@@ -1003,6 +1066,25 @@ fn check_s3_status(op: &str, path: &str, status: reqwest::StatusCode) -> Result<
         return Err(StorageError::S3(format!("{op} returned HTTP {status}")));
     }
     Ok(())
+}
+
+fn is_retryable_s3_part_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+fn choose_adaptive_s3_part_size(
+    file_len: u64,
+    configured_part_size: usize,
+    using_default_part_size: bool,
+) -> Result<usize, StorageError> {
+    let base = if using_default_part_size && file_len >= S3_LARGE_ARCHIVE_ADAPTIVE_THRESHOLD_BYTES {
+        configured_part_size.max(S3_LARGE_ARCHIVE_PART_BYTES)
+    } else {
+        configured_part_size
+    };
+    compute_effective_part_size(file_len, base)
 }
 
 /// Scales the multipart part size dynamically for archives above `10_000 * configured_part_size`
@@ -2293,5 +2375,193 @@ mod tests {
             prefixed.rename_no_replace("", "b").await,
             Err(StorageError::InvalidPath(_))
         ));
+    }
+
+    #[test]
+    fn adaptive_part_size_and_retryable_status_classification_work() {
+        assert_eq!(S3_MULTIPART_CONCURRENCY, 6);
+        assert_eq!(
+            choose_adaptive_s3_part_size(
+                5 * db2worm_core::GIB,
+                DEFAULT_S3_MULTIPART_PART_BYTES,
+                true
+            )
+            .expect("5 GiB"),
+            DEFAULT_S3_MULTIPART_PART_BYTES
+        );
+        assert_eq!(
+            choose_adaptive_s3_part_size(
+                10 * db2worm_core::GIB,
+                DEFAULT_S3_MULTIPART_PART_BYTES,
+                true
+            )
+            .expect("10 GiB default"),
+            S3_LARGE_ARCHIVE_PART_BYTES
+        );
+        // Explicit custom part size stays honored unless S3's 10,000-part limit requires scaling.
+        assert_eq!(
+            choose_adaptive_s3_part_size(
+                20 * db2worm_core::GIB,
+                DEFAULT_S3_MULTIPART_PART_BYTES,
+                false
+            )
+            .expect("20 GiB explicit"),
+            DEFAULT_S3_MULTIPART_PART_BYTES
+        );
+
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::REQUEST_TIMEOUT
+        ));
+        assert!(is_retryable_s3_part_status(
+            reqwest::StatusCode::BAD_GATEWAY
+        ));
+        assert!(!is_retryable_s3_part_status(reqwest::StatusCode::FORBIDDEN));
+        assert!(!is_retryable_s3_part_status(
+            reqwest::StatusCode::BAD_REQUEST
+        ));
+        assert!(!is_retryable_s3_part_status(
+            reqwest::StatusCode::PRECONDITION_FAILED
+        ));
+    }
+
+    #[tokio::test]
+    async fn s3_multipart_retries_transient_503_part_without_aborting_upload() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock s3");
+        let addr = listener.local_addr().expect("addr");
+        let part2_attempts = Arc::new(AtomicUsize::new(0));
+        let abort_hits = Arc::new(AtomicUsize::new(0));
+        let p2_srv = Arc::clone(&part2_attempts);
+        let abort_srv = Arc::clone(&abort_hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p2 = Arc::clone(&p2_srv);
+                let aborts = Arc::clone(&abort_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let first_line = head_str.lines().next().unwrap_or_default().to_string();
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                    }
+
+                    let resp = if first_line.starts_with("POST ") && first_line.contains("uploads=")
+                    {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-retry-1</UploadId></InitiateMultipartUploadResult>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                            xml.len()
+                        )
+                    } else if first_line.starts_with("PUT ") && first_line.contains("partNumber=2")
+                    {
+                        let attempt = p2.fetch_add(1, Ordering::SeqCst);
+                        if attempt < 2 {
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        } else {
+                            "HTTP/1.1 200 OK\r\nETag: \"etag-part-2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                    } else if first_line.starts_with("PUT ") && first_line.contains("partNumber=") {
+                        "HTTP/1.1 200 OK\r\nETag: \"etag-part-ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else if first_line.starts_with("POST ")
+                        && first_line.contains("uploadId=up-retry-1")
+                    {
+                        let xml = "<CompleteMultipartUploadResult><ETag>\"final-etag\"</ETag></CompleteMultipartUploadResult>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                            xml.len()
+                        )
+                    } else if first_line.starts_with("DELETE ") {
+                        aborts.fetch_add(1, Ordering::SeqCst);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("retry_test.7z");
+        let payload = vec![0x5Au8; 2500];
+        let expected_sha = sha256_hex(&payload);
+        std::fs::write(&file_path, &payload).expect("write test file");
+
+        let backend = S3ObjectLockBackend::new(S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "eu-central-1".to_string(),
+            bucket: "worm".to_string(),
+            prefix: "db2worm".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: None,
+            retention_days: 0,
+            allow_insecure_http: true,
+            multipart_part_size_bytes: 1000,
+        })
+        .expect("backend");
+
+        let uploaded = backend
+            .write_file_from_local_with_progress(
+                &file_path,
+                "db/test.7z",
+                Some(&expected_sha),
+                None,
+            )
+            .await
+            .expect("multipart upload should succeed after part-2 503 retries");
+        assert_eq!(uploaded, payload.len() as u64);
+        assert_eq!(part2_attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(abort_hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
     }
 }

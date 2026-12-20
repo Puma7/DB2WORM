@@ -553,6 +553,30 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <option value="auto_in_tailscale"{% if cfg_smb_transport_encryption == "auto_in_tailscale" %} selected{% endif %}>{% if is_de %}Auto im Tailscale-Tunnel — Schneller über WireGuard (Synology/Samba Auto){% else %}Auto inside Tailscale — Faster over WireGuard (Synology/Samba Auto){% endif %}</option>
         </select>
       </div>
+      <div class="field-grid-2" style="margin-top:10px;">
+        <div class="field">
+          <label class="field-label" for="smb_parallel_streams">
+            {% if is_de %}SMB3 Parallele Streams (Multi-Stream){% else %}SMB3 Parallel Streams (Multi-Stream){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl paralleler SMB3-TCP-Verbindungen (1–4, Standard: 2) für Archive ab 8 MiB. Umgeht Ein-Stream-TCP-Bremse über WAN/Tailscale. Falls das NAS gleichzeitige Schreib-Handles ablehnt, fällt DB2WORM automatisch auf 1 Stream zurück.{% else %}Number of parallel SMB3 TCP connections (1–4, default: 2) for archives >= 8 MiB. Overcomes single-TCP-stream throughput limits over WAN/Tailscale. Automatically degrades to 1 stream if the NAS rejects concurrent write handles.{% endif %}">?</span>
+          </label>
+          <select id="smb_parallel_streams" name="smb_parallel_streams">
+            <option value="1"{% if cfg_smb_parallel_streams == 1 %} selected{% endif %}>{% if is_de %}1 Stream — Einzelverbindung (konservativ){% else %}1 Stream — Single TCP connection (conservative){% endif %}</option>
+            <option value="2"{% if cfg_smb_parallel_streams == 2 %} selected{% endif %}>{% if is_de %}2 Streams — Empfohlener Standard (≥ 8 MiB){% else %}2 Streams — Recommended Default (≥ 8 MiB){% endif %}</option>
+            <option value="3"{% if cfg_smb_parallel_streams == 3 %} selected{% endif %}>{% if is_de %}3 Streams — Hoher WAN-Durchsatz{% else %}3 Streams — High WAN throughput{% endif %}</option>
+            <option value="4"{% if cfg_smb_parallel_streams == 4 %} selected{% endif %}>{% if is_de %}4 Streams — Maximaler Durchsatz (1 Gbit/s+){% else %}4 Streams — Maximum throughput (1 Gbit/s+){% endif %}</option>
+          </select>
+        </div>
+        <div class="field" style="display:flex; flex-direction:column; justify-content:center;">
+          <input type="hidden" name="smb_adaptive_large_mtu_present" value="1" />
+          <label class="check-row" for="smb_adaptive_large_mtu" style="margin-top:18px;">
+            <input id="smb_adaptive_large_mtu" type="checkbox" name="smb_adaptive_large_mtu" value="true"{% if cfg_smb_adaptive_large_mtu %} checked{% endif %} />
+            <span>
+              {% if is_de %}Adaptives SMB3 Large-MTU (bis 1 MiB) + Resume{% else %}Adaptive SMB3 Large-MTU (up to 1 MiB) + Resume{% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Steigert Blockgröße nach 64-KiB-Warmup und 5-Sekunden-Credit-Probe automatisch auf 256 KiB–1 MiB (16× weniger SMB2-Frames &amp; Multi-Core-AES), mit automatischem Fallback auf 64 KiB und unterbrechungsfreiem .part-Resume bei Netzabbruch.{% else %}Automatically promotes block size from 64 KiB warmup to 256 KiB–1 MiB after a 5s credit-safe probe (16× fewer SMB2 frames &amp; multi-core AES), with automatic 64 KiB fallback and byte-verified .part resume on network resets.{% endif %}">?</span>
+            </span>
+          </label>
+        </div>
+      </div>
       <div class="vault-inline-box">
         <label class="field-label" for="storage_smb_password_once">
           {% if is_de %}SMB-Passwort (sicher im verschlüsselten Tresor hinterlegen oder nur für Einmal-Test nutzen){% else %}SMB Password (store securely in Encrypted Vault or use once for testing){% endif %}
@@ -656,6 +680,28 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <button type="submit" data-tip="{% if is_de %}Speichert alle Einstellungen atomar in db2worm.toml (Passwörter werden nie gespeichert){% else %}Atomically saves all settings into db2worm.toml (passwords are never persisted){% endif %}">{{ btn_save }}</button>
     </div>
     <div id="storage-test-result" class="inline-result" role="status"></div>
+
+    <div class="vault-inline-box" style="margin-top:14px;">
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+        <div>
+          <strong>{% if is_de %}A/B Upload-Speed-Benchmark (64 KiB × 1 vs. Large-MTU × Multi-Stream){% else %}A/B Upload Speed Benchmark (64 KiB × 1 vs. Large-MTU × Multi-Stream){% endif %}</strong>
+          <div class="field-hint" style="margin-top:2px;">
+            {% if is_de %}Testet den <strong>gespeicherten</strong> Zielspeicher mit nicht-komprimierbaren <code>.part</code>-Testdaten in <code>_worm_probes/</code> und löscht beide sofort nach dem Lauf (kein WORM-Lock). Nutzt die oben gewählten Streams &amp; Large-MTU-Option für Profil B.{% else %}Benchmarks the <strong>saved</strong> storage target with incompressible <code>.part</code> payloads in <code>_worm_probes/</code> and deletes both immediately after upload (no WORM lock). Uses the selected Streams &amp; Large-MTU options above for Profile B.{% endif %}
+          </div>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <select id="ab_benchmark_mib" aria-label="Benchmark Size" style="width:auto; min-width:105px;">
+            <option value="16" selected>16 MiB</option>
+            <option value="32">32 MiB</option>
+            <option value="64">64 MiB</option>
+          </select>
+          <button type="button" class="btn-secondary btn-sm" id="btn-ab-benchmark" onclick="runStorageAbBenchmark()">
+            {% if is_de %}A/B-Benchmark starten{% else %}Run A/B Benchmark{% endif %}
+          </button>
+        </div>
+      </div>
+      <div id="storage-benchmark-result" class="inline-result" role="status" aria-live="polite"></div>
+    </div>
   </div>
 
   <!-- SECTION 2: SCHEDULE & RETENTION (still inside #settings-form so Save saves everything atomically) -->
@@ -2011,6 +2057,78 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       showInlineResult('storage-test-result', !!data.ok, data.summary || 'Done', extra);
     } catch (e) {
       showInlineResult('storage-test-result', false, (IS_DE ? 'Verbindungstest fehlgeschlagen: ' : 'Connection test failed: ') + e, []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function runStorageAbBenchmark() {
+    const btn = document.getElementById('btn-ab-benchmark');
+    if (!btn) return;
+    btn.disabled = true;
+    const mib = parseInt(document.getElementById('ab_benchmark_mib')?.value || '16', 10) || 16;
+    const streams = parseInt(document.getElementById('smb_parallel_streams')?.value || '2', 10) || 2;
+    const adaptive = !!document.getElementById('smb_adaptive_large_mtu')?.checked;
+    showInlineResult(
+      'storage-benchmark-result',
+      null,
+      IS_DE
+        ? ('A/B Upload-Benchmark (' + mib + ' MiB × 2 Läufe) läuft… bitte warten.')
+        : ('Running A/B upload benchmark (' + mib + ' MiB × 2 passes)… please wait.'),
+      []
+    );
+    try {
+      const payload = {
+        csrf_token: CSRF_TOKEN,
+        payload_mib: mib,
+        profile_b_adaptive_large_mtu: adaptive,
+        profile_b_parallel_streams: streams,
+        smb_password_once: document.getElementById('storage_smb_password_once')?.value || ''
+      };
+      const resp = await fetch('/api/storage/benchmark-upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify(payload)
+      });
+      const data = await parseJsonResponse(resp);
+      if (!data.ok || !data.report) {
+        showInlineResult(
+          'storage-benchmark-result',
+          false,
+          data.summary || (IS_DE ? 'A/B-Benchmark fehlgeschlagen' : 'A/B benchmark failed'),
+          data.operation_id ? ['op=' + data.operation_id] : []
+        );
+        return;
+      }
+      const r = data.report;
+      const a = r.profile_a;
+      const b = r.profile_b;
+      const lines = [
+        (IS_DE ? 'Profil A (' : 'Profile A (') + a.label + '): ' + a.mb_per_sec + ' MB/s (' + a.mbit_per_sec + ' Mbit/s) · ' + a.elapsed_ms + ' ms' + (a.effective_chunk_bytes ? (' · ' + Math.round(a.effective_chunk_bytes / 1024) + ' KiB × ' + a.active_streams + ' Stream(s)') : ''),
+        (IS_DE ? 'Profil B (' : 'Profile B (') + b.label + '): ' + b.mb_per_sec + ' MB/s (' + b.mbit_per_sec + ' Mbit/s) · ' + b.elapsed_ms + ' ms' + (b.effective_chunk_bytes ? (' · ' + Math.round(b.effective_chunk_bytes / 1024) + ' KiB × ' + b.active_streams + ' Stream(s)') : '')
+      ];
+      if (r.negotiated) {
+        lines.push(
+          'SMB3: ' + r.negotiated.dialect + ' · Cipher=' + (r.negotiated.encryption_cipher || 'none') +
+          ' · large_mtu=' + r.negotiated.large_mtu +
+          ' · max_write=' + Math.round(r.negotiated.max_write_size / 1024) + ' KiB'
+        );
+      }
+      if (r.tailscale_link_mode) {
+        lines.push((IS_DE ? 'Netzwerkpfad: ' : 'Network Path: ') + r.tailscale_link_mode);
+      }
+      if (!a.cleanup_ok || !b.cleanup_ok) {
+        lines.push((IS_DE ? 'Warnung Bereinigung: ' : 'Cleanup warning: ') + [a.cleanup_warning, b.cleanup_warning].filter(Boolean).join('; '));
+      } else {
+        lines.push(IS_DE ? 'Bereinigung: Beide .part-Testdateien sofort gelöscht (kein WORM-Lock).' : 'Cleanup: Both .part benchmark files deleted immediately (no WORM lock).');
+      }
+      (r.preflight_warnings || []).forEach(function (w) {
+        lines.push((IS_DE ? 'Warnung: ' : 'Warning: ') + w);
+      });
+      lines.push('op=' + r.operation_id);
+      showInlineResult('storage-benchmark-result', true, data.summary, lines);
+    } catch (e) {
+      showInlineResult('storage-benchmark-result', false, (IS_DE ? 'A/B-Benchmark fehlgeschlagen: ' : 'A/B benchmark failed: ') + e, []);
     } finally {
       btn.disabled = false;
     }
