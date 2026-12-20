@@ -2128,15 +2128,15 @@ pub struct PipelineExecutionOptions {
     pub preflight_already_verified: bool,
     /// Optional live coordinator handle for phase/PID/staging progress and cooperative cancellation.
     pub progress: Option<crate::JobProgressHandle>,
-    /// LZLab 0.7.1 compression profile (`compact`/`lean`/`ratio`) when `archive_format = LzLab` (Beta).
+    /// LZLab 0.7.2 compression profile (`compact`/`lean`/`ratio`) when `archive_format = LzLab` (Beta).
     pub lzlab_profile: LzLabProfile,
-    /// LZLab 0.7.1 codec preset (`zstd`/`zstd_fast1`/`lz4`) when `archive_format = LzLab` (Beta).
+    /// LZLab 0.7.2 codec preset (`zstd`/`zstd_fast1`/`lz4`) when `archive_format = LzLab` (Beta).
     pub lzlab_codec: LzLabCodec,
     /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab` (Beta).
     pub lzlab_zstd_level: u8,
     /// Optional LZLab parity group size `K` (`8`/`16`/`32`/`64`) generating `.lzf` or `.lzr` sidecar (Beta).
     pub recovery_parity_k: Option<u8>,
-    /// Optional pre-resolved external LZLab 0.7.1 (CLI 3) binary adapter.
+    /// Optional pre-resolved external LZLab 0.7.2 (CLI 3) binary adapter.
     pub lzlab: Option<LzLabArchiver>,
 }
 
@@ -2263,7 +2263,7 @@ pub async fn execute_backup_pipeline_with_options(
                     .map_err(PipelineError::Producer)?
                     .ok_or_else(|| {
                         PipelineError::Producer(
-                        "LZLab Beta is requested, but no external `lzlab` 0.7.1 CLI is configured"
+                        "LZLab Beta is requested, but no external `lzlab` 0.7.2 CLI is configured"
                             .to_string(),
                     )
                     })?,
@@ -2632,7 +2632,7 @@ pub async fn execute_backup_pipeline_with_options(
                     estimated_mib = plan.estimated_mib,
                     extra_disk_bytes = plan.extra_disk_bytes,
                     workers = plan.workers,
-                    "LZLab 0.7.1 preflight plan verified"
+                    "LZLab 0.7.2 preflight plan verified"
                 );
             }
             let lz_required = planned_extra
@@ -2876,7 +2876,7 @@ pub async fn execute_backup_pipeline_with_options(
         }
     };
 
-    // Path 1 (LZLab 0.7.1 Beta): Attach detached `.lzf` (`LZRF01`) parity protection to an existing
+    // Path 1 (LZLab 0.7.2 Beta): Attach detached `.lzf` (`LZRF01`) parity protection to an existing
     // sealed `.7z`/`.zip`/raw backup without touching encryption or modifying the archive bytes.
     if opts.archive_format != ArchiveFormat::LzLab
         && let Some(parity_k) = opts.recovery_parity_k

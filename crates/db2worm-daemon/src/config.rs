@@ -287,18 +287,18 @@ pub struct DaemonConfig {
     pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
     #[serde(default)]
     pub updates: UpdateConfig,
-    /// Optional external LZLab 0.7.1 (CLI 3) integration (Beta — `.lzf` repair parity & `.lzl` Zstd/Fast1/LZ4 container).
+    /// Optional external LZLab 0.7.2 (CLI 3) integration (Beta — `.lzf` repair parity & `.lzl` Zstd/Fast1/LZ4 container).
     #[serde(default)]
     pub lzlab: LzLabDaemonConfig,
 }
 
-/// Configuration for the optional, user-supplied external `lzlab` 0.7.1 (CLI 3) binary (Beta).
+/// Configuration for the optional, user-supplied external `lzlab` 0.7.2 (CLI 3) binary (Beta).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LzLabDaemonConfig {
-    /// Explicit opt-in enabling LZLab 0.7.1 Beta features in jobs and benchmarks.
+    /// Explicit opt-in enabling LZLab 0.7.2 Beta features in jobs and benchmarks.
     pub enabled_beta: bool,
-    /// Path to the user-supplied external `lzlab` 0.7.1 binary (never bundled in public DB2WORM).
+    /// Path to the user-supplied external `lzlab` 0.7.2 binary (never bundled in public DB2WORM).
     pub binary_path: Option<PathBuf>,
     /// Optional 64-char hex SHA-256 digest pinning the exact external `lzlab` binary.
     pub expected_sha256: Option<String>,
@@ -307,7 +307,7 @@ pub struct LzLabDaemonConfig {
 /// Filename of the cached per-binary-SHA-256 `lzlab self-test` verification receipt inside `<data_dir>/`.
 pub const LZLAB_SELFTEST_CACHE_FILE: &str = "lzlab_selftest.json";
 
-/// Resolves the configured external LZLab 0.7.1 archiver for new backups / benchmarks (requires `enabled_beta = true`).
+/// Resolves the configured external LZLab 0.7.2 archiver for new backups / benchmarks (requires `enabled_beta = true`).
 pub fn resolve_lzlab_archiver(
     cfg: &DaemonConfig,
     threads_override: Option<u8>,
@@ -319,7 +319,7 @@ pub fn resolve_lzlab_archiver(
     build_lzlab_from_config(&cfg.lzlab, threads_override, low_priority).map(Some)
 }
 
-/// Resolves the external LZLab 0.7.1 archiver for restore / hotspare / doctor even if `enabled_beta`
+/// Resolves the external LZLab 0.7.2 archiver for restore / hotspare / doctor even if `enabled_beta`
 /// was later disabled for new backups (including installations using automatic `PATH` discovery),
 /// so existing `.lzl`/`.lzf` archives remain restorable and repairable with their configured pin.
 pub fn resolve_lzlab_archiver_for_restore(
@@ -343,7 +343,7 @@ fn resolve_lzlab_archiver_for_restore_with_discovery(
         found
     } else if cfg.lzlab.enabled_beta {
         return Err(
-            "LZLab Beta is enabled, but no external `lzlab` 0.7.1 binary was found (set [lzlab].binary_path in Settings)".to_string(),
+            "LZLab Beta is enabled, but no external `lzlab` 0.7.2 binary was found (set [lzlab].binary_path in Settings)".to_string(),
         );
     } else {
         return Ok(None);
@@ -364,7 +364,7 @@ fn build_lzlab_from_config(
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(db2worm_archiver::find_lzlab_binary)
         .ok_or_else(|| {
-            "LZLab Beta is enabled, but no external `lzlab` 0.7.1 binary was found (set [lzlab].binary_path in Settings)".to_string()
+            "LZLab Beta is enabled, but no external `lzlab` 0.7.2 binary was found (set [lzlab].binary_path in Settings)".to_string()
         })?;
     let mut lcfg = db2worm_archiver::LzLabConfig::new(path);
     lcfg.low_priority = low_priority;

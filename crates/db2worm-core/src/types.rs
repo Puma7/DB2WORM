@@ -156,7 +156,7 @@ pub enum ArchiveCodec {
     SevenZip,
     Zip,
     None,
-    /// LZLab 0.7.1 Zstandard/LZ4 container (`LZLAB01`, `.lzl`, Beta — unencrypted).
+    /// LZLab 0.7.2 Zstandard/LZ4 container (`LZLAB01`, `.lzl`, Beta — unencrypted).
     LzLabV1,
 }
 
@@ -182,7 +182,7 @@ impl ArchiveCodec {
     }
 }
 
-/// LZLab 0.7.1 compression profile (`compact` recommended for regular operation).
+/// LZLab 0.7.2 compression profile (`compact` recommended for regular operation).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LzLabProfile {
@@ -218,7 +218,7 @@ impl LzLabProfile {
     }
 }
 
-/// LZLab 0.7.1 compression codec variant for `.lzl` (`LZLAB01`) archives (Beta).
+/// LZLab 0.7.2 compression codec variant for `.lzl` (`LZLAB01`) archives (Beta).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LzLabCodec {
@@ -279,7 +279,7 @@ pub struct LzLabArchiveVariant {
     pub codec: LzLabCodec,
 }
 
-/// Wire format of a detached LZLab 0.7.1 (CLI 3) parity recovery sidecar.
+/// Wire format of a detached LZLab 0.7.2 (CLI 3) parity recovery sidecar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum RecoverySidecarFormat {

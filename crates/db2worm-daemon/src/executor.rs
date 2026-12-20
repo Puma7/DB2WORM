@@ -76,9 +76,9 @@ pub struct JobExecutionOptions {
     pub estimated_db_bytes_fallback: Option<u64>,
     /// Optional live progress and cooperative cancellation handle from `JobCoordinator`.
     pub progress: Option<crate::JobProgressHandle>,
-    /// LZLab 0.7.1 compression profile when `archive_format = LzLab` (Beta).
+    /// LZLab 0.7.2 compression profile when `archive_format = LzLab` (Beta).
     pub lzlab_profile: LzLabProfile,
-    /// LZLab 0.7.1 codec preset (`zstd`, `zstd_fast1`, `lz4`) when `archive_format = LzLab` (Beta).
+    /// LZLab 0.7.2 codec preset (`zstd`, `zstd_fast1`, `lz4`) when `archive_format = LzLab` (Beta).
     pub lzlab_codec: LzLabCodec,
     /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab` (Beta).
     pub lzlab_zstd_level: u8,

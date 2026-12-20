@@ -101,7 +101,7 @@ enum Commands {
         /// File containing the 7-Zip passphrase (or set env `DB2WORM_7Z_PASSWORD`; plaintext CLI flag removed, #48).
         #[arg(long)]
         archive_password_file: Option<PathBuf>,
-        /// Optional path to external `lzlab` 0.7.1 (CLI 3) binary for auto-repairing `.lzf`/`.lzr` and unpacking `.lzl` (Beta).
+        /// Optional path to external `lzlab` 0.7.2 (CLI 3) binary for auto-repairing `.lzf`/`.lzr` and unpacking `.lzl` (Beta).
         #[arg(long)]
         lzlab_bin: Option<PathBuf>,
         /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
@@ -125,7 +125,7 @@ enum Commands {
         /// Sidecar format override (`lzf` for external archives, `lzl` for `.lzl` + `.lzr`; auto-detected from extension if omitted).
         #[arg(long)]
         format: Option<String>,
-        /// Optional path to external `lzlab` 0.7.1 (CLI 3) binary (auto-discovered next to executable or on PATH if omitted).
+        /// Optional path to external `lzlab` 0.7.2 (CLI 3) binary (auto-discovered next to executable or on PATH if omitted).
         #[arg(long)]
         lzlab_bin: Option<PathBuf>,
         /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
@@ -596,7 +596,7 @@ async fn run_offline_repair(
         .into());
     }
     let lzlab = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256)?
-        .ok_or("External lzlab 0.7.1 (CLI 3) binary not found; pass --lzlab-bin <PATH>")?;
+        .ok_or("External lzlab 0.7.2 (CLI 3) binary not found; pass --lzlab-bin <PATH>")?;
     let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref f) if f == "lzf" || f == "lzrf01" => false,
         Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,

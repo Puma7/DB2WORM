@@ -2940,7 +2940,7 @@ mod tests {
                 exit_codes: 1,
                 repair_requires_identity_or_opt_out: true,
                 best_effort_scan: true,
-                version: "0.7.1".to_string(),
+                version: "0.7.2".to_string(),
                 archive: "LZLAB01".to_string(),
                 default_codec: "zstd".to_string(),
                 default_level: 2,
@@ -3309,7 +3309,7 @@ mod tests {
         assert!(bundle.config.lzlab.sha256_pinned);
         assert_eq!(
             bundle.config.lzlab.cached_selftest_version.as_deref(),
-            Some("0.7.1")
+            Some("0.7.2")
         );
         assert_eq!(
             bundle.config.lzlab.cached_selftest_simd.as_deref(),
