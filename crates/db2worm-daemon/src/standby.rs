@@ -1821,7 +1821,7 @@ pub async fn execute_standby_task_with_executor(
     force_verify: bool,
     op_id: OperationId,
 ) -> StandbyTaskRunSummary {
-    execute_standby_task_with_executor_opt(
+    Box::pin(execute_standby_task_with_executor_opt(
         task,
         target_conn,
         backend,
@@ -1832,7 +1832,7 @@ pub async fn execute_standby_task_with_executor(
         executor,
         force_verify,
         op_id,
-    )
+    ))
     .await
 }
 

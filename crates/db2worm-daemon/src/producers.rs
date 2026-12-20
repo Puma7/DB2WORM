@@ -474,12 +474,16 @@ impl BackupProducer for MsSqlBackupProducer {
                         // Disarm staging cleanup immediately once BACKUP LOG finishes (before
                         // VERIFYONLY / header / filelist / metadata checks can fail, #13).
                         on_irreplaceable_log_committed(committed_path);
-                    } else if is_regular_full && let Some(ref p) = progress_for_commit {
-                        // Regular MS SQL FULL has now updated the differential base; protect it
-                        // from operator cancellation during VERIFYONLY / compression / upload.
-                        p.set_protected_phase(Some(
-                            crate::ProtectedCancelPhase::CommittedRegularFull,
-                        ));
+                    } else if is_regular_full {
+                        // Regular MS SQL FULL has now updated the differential base; disarm staging
+                        // cleanup AND protect it from operator cancellation during VERIFYONLY /
+                        // compression / upload so subsequent DIFFs stay valid.
+                        on_irreplaceable_log_committed(committed_path);
+                        if let Some(ref p) = progress_for_commit {
+                            p.set_protected_phase(Some(
+                                crate::ProtectedCancelPhase::CommittedRegularFull,
+                            ));
+                        }
                     }
                 },
             )

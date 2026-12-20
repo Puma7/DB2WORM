@@ -22,7 +22,7 @@ use crate::jobs::{
 use crate::pipeline::{
     LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
     execute_automated_restore_test_with_timelines, execute_backup_pipeline_with_options,
-    open_configured_storage, replay_pending_uploads_for_source,
+    open_configured_storage, replay_pending_uploads_with_disk_guard,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -770,8 +770,9 @@ pub async fn execute_scheduled_action_with_job_options(
                 } else {
                     job_opts.estimated_db_bytes_fallback.unwrap_or(0)
                 };
-                // Replay any pending interrupted uploads for this DB/source — including `ArchiveFormat::None` (#20, #103, #115).
-                if let Err(err) = replay_pending_uploads_for_source(
+                // Replay any pending interrupted uploads for this DB/source (committed LOGs and
+                // regular MS SQL FULL differential bases) — including `ArchiveFormat::None` (#20, #103, #115).
+                if let Err(err) = replay_pending_uploads_with_disk_guard(
                     cfg,
                     archiver.as_ref(),
                     backend.as_ref(),
@@ -780,6 +781,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     Some(source_id.as_str()),
                     archive_pw.as_ref(),
                     observed_worm,
+                    Some(&disk_guard),
                 )
                 .await
                 {

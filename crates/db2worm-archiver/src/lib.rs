@@ -983,126 +983,131 @@ impl SevenZipArchiver {
         hooks: &ArchiveProgressHooks<'_>,
         enforce_disk_floor: bool,
     ) -> Result<std::process::Output, ArchiverError> {
-        if hooks.is_cancelled() {
-            return Err(ArchiverError::Cancelled);
-        }
-        let mut child = cmd.spawn()?;
-        hooks.report_pid(child.id());
-        struct PidResetGuard<'a> {
-            on_pid: Option<&'a (dyn Fn(Option<u32>) + Send + Sync)>,
-        }
-        impl Drop for PidResetGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(cb) = self.on_pid {
-                    cb(None);
+        // Heap-allocate the multi-branch `tokio::select!` state machine so deep async callers
+        // (standby sync, pipeline, Windows service threads) stay well within Windows' 1 MiB stack.
+        Box::pin(async move {
+            if hooks.is_cancelled() {
+                return Err(ArchiverError::Cancelled);
+            }
+            let mut child = cmd.spawn()?;
+            hooks.report_pid(child.id());
+            struct PidResetGuard<'a> {
+                on_pid: Option<&'a (dyn Fn(Option<u32>) + Send + Sync)>,
+            }
+            impl Drop for PidResetGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(cb) = self.on_pid {
+                        cb(None);
+                    }
                 }
             }
-        }
-        let _pid_guard = PidResetGuard {
-            on_pid: hooks.on_pid,
-        };
+            let _pid_guard = PidResetGuard {
+                on_pid: hooks.on_pid,
+            };
 
-        let timeout_secs = self.config.command_timeout.as_secs();
-        let fut = async move {
-            if let Some(mut stdin) = child.stdin.take() {
-                if let Some(secret) = password {
-                    let mut payload =
-                        Zeroizing::new(Vec::with_capacity(secret.expose().len() * 2 + 2));
-                    payload.extend_from_slice(secret.expose().as_bytes());
-                    payload.push(b'\n');
-                    if repeat_for_confirmation {
-                        // Some 7-Zip builds prompt twice (Enter + Reenter) when `-p` reads from stdin.
+            let timeout_secs = self.config.command_timeout.as_secs();
+            let fut = async move {
+                if let Some(mut stdin) = child.stdin.take() {
+                    if let Some(secret) = password {
+                        let mut payload =
+                            Zeroizing::new(Vec::with_capacity(secret.expose().len() * 2 + 2));
                         payload.extend_from_slice(secret.expose().as_bytes());
                         payload.push(b'\n');
+                        if repeat_for_confirmation {
+                            // Some 7-Zip builds prompt twice (Enter + Reenter) when `-p` reads from stdin.
+                            payload.extend_from_slice(secret.expose().as_bytes());
+                            payload.push(b'\n');
+                        }
+                        // Ignore BrokenPipe if 7-Zip already rejected or didn't need a second confirmation prompt.
+                        let _ = stdin.write_all(&payload).await;
+                        let _ = stdin.flush().await;
                     }
-                    // Ignore BrokenPipe if 7-Zip already rejected or didn't need a second confirmation prompt.
-                    let _ = stdin.write_all(&payload).await;
-                    let _ = stdin.flush().await;
+                    // Close stdin immediately so 7-Zip never blocks waiting for interactive input.
+                    drop(stdin);
                 }
-                // Close stdin immediately so 7-Zip never blocks waiting for interactive input.
-                drop(stdin);
-            }
-            let stdout_pipe = child.stdout.take();
-            let stderr_pipe = child.stderr.take();
-            let read_stdout = read_stream_capped(stdout_pipe, MAX_SEVEN_ZIP_STDOUT_BYTES);
-            let read_stderr = read_stream_capped(stderr_pipe, MAX_SEVEN_ZIP_STDERR_BYTES);
-            let (status, stdout, stderr) =
-                tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
-            Ok::<std::process::Output, std::io::Error>(std::process::Output {
-                status,
-                stdout,
-                stderr,
-            })
-        };
-
-        let cancel_wait = async {
-            if let (Some(flag), Some(notify)) = (&hooks.cancel_flag, &hooks.cancel_notify) {
-                loop {
-                    let notified = notify.notified();
-                    if flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                    notified.await;
-                    if flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                }
-            } else if let Some(flag) = &hooks.cancel_flag {
-                loop {
-                    if flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-
-        let disk_floor_opt = if enforce_disk_floor {
-            hooks.disk_floor.filter(|(_, floor)| *floor > 0)
-        } else {
-            None
-        };
-        let disk_watch = async {
-            if let Some((dir, floor_bytes)) = disk_floor_opt {
-                let dir_buf = dir.to_path_buf();
-                loop {
-                    tokio::time::sleep(DISK_FLOOR_CHECK_INTERVAL).await;
-                    let check_dir = dir_buf.clone();
-                    let avail =
-                        tokio::task::spawn_blocking(move || available_space_bytes(&check_dir))
-                            .await
-                            .ok()
-                            .and_then(Result::ok);
-                    if let Some(available_bytes) = avail
-                        && available_bytes < floor_bytes
-                    {
-                        return (dir_buf.display().to_string(), available_bytes, floor_bytes);
-                    }
-                }
-            } else {
-                std::future::pending::<(String, u64, u64)>().await
-            }
-        };
-
-        tokio::select! {
-            res = tokio::time::timeout(self.config.command_timeout, fut) => {
-                res.map_err(|_| ArchiverError::Timeout(timeout_secs))?
-                    .map_err(ArchiverError::ProcessIo)
-            }
-            () = cancel_wait => {
-                // Dropping `fut` drops `child`, which has `kill_on_drop(true)` -> terminates 7-Zip immediately.
-                Err(ArchiverError::Cancelled)
-            }
-            (mount, available_bytes, floor_bytes) = disk_watch => {
-                Err(ArchiverError::DiskFloorBreached {
-                    mount,
-                    available_bytes,
-                    floor_bytes,
+                let stdout_pipe = child.stdout.take();
+                let stderr_pipe = child.stderr.take();
+                let read_stdout = read_stream_capped(stdout_pipe, MAX_SEVEN_ZIP_STDOUT_BYTES);
+                let read_stderr = read_stream_capped(stderr_pipe, MAX_SEVEN_ZIP_STDERR_BYTES);
+                let (status, stdout, stderr) =
+                    tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
+                Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
                 })
+            };
+
+            let cancel_wait = async {
+                if let (Some(flag), Some(notify)) = (&hooks.cancel_flag, &hooks.cancel_notify) {
+                    loop {
+                        let notified = notify.notified();
+                        if flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        notified.await;
+                        if flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                    }
+                } else if let Some(flag) = &hooks.cancel_flag {
+                    loop {
+                        if flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            let disk_floor_opt = if enforce_disk_floor {
+                hooks.disk_floor.filter(|(_, floor)| *floor > 0)
+            } else {
+                None
+            };
+            let disk_watch = async {
+                if let Some((dir, floor_bytes)) = disk_floor_opt {
+                    let dir_buf = dir.to_path_buf();
+                    loop {
+                        tokio::time::sleep(DISK_FLOOR_CHECK_INTERVAL).await;
+                        let check_dir = dir_buf.clone();
+                        let avail =
+                            tokio::task::spawn_blocking(move || available_space_bytes(&check_dir))
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
+                        if let Some(available_bytes) = avail
+                            && available_bytes < floor_bytes
+                        {
+                            return (dir_buf.display().to_string(), available_bytes, floor_bytes);
+                        }
+                    }
+                } else {
+                    std::future::pending::<(String, u64, u64)>().await
+                }
+            };
+
+            tokio::select! {
+                res = tokio::time::timeout(self.config.command_timeout, fut) => {
+                    res.map_err(|_| ArchiverError::Timeout(timeout_secs))?
+                        .map_err(ArchiverError::ProcessIo)
+                }
+                () = cancel_wait => {
+                    // Dropping `fut` drops `child`, which has `kill_on_drop(true)` -> terminates 7-Zip immediately.
+                    Err(ArchiverError::Cancelled)
+                }
+                (mount, available_bytes, floor_bytes) = disk_watch => {
+                    Err(ArchiverError::DiskFloorBreached {
+                        mount,
+                        available_bytes,
+                        floor_bytes,
+                    })
+                }
             }
-        }
+        })
+        .await
     }
 }
 
@@ -1121,7 +1126,7 @@ where
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = vec![0u8; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
