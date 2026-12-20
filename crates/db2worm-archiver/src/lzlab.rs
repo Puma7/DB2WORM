@@ -1851,5 +1851,488 @@ mod tests {
         let mut c = valid.clone();
         c.block_bytes = 1024;
         assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.classifier = "avx2".to_string();
+        assert_eq!(c.simd_summary(), "classifier=avx2");
+
+        let mut c = valid;
+        c.parity = "sse2".to_string();
+        assert_eq!(c.simd_summary(), "parity=sse2");
+    }
+
+    #[tokio::test]
+    async fn lzlab_error_paths_hooks_timeouts_and_path_resolution() {
+        use std::sync::Mutex;
+        use tokio::sync::Notify;
+
+        let dir = tempdir().unwrap();
+
+        // Executable path resolution: empty, nonexistent relative, directory, bare PATH name, relative file.
+        assert!(matches!(
+            resolve_executable_path(Path::new("")),
+            Err(LzLabError::BinaryNotFound(_))
+        ));
+        assert!(matches!(
+            resolve_executable_path(Path::new("./no_such_dir_lzlab/lzlab")),
+            Err(LzLabError::BinaryNotFound(_))
+        ));
+        assert!(matches!(
+            resolve_executable_path(dir.path()),
+            Err(LzLabError::BinaryNotFound(_))
+        ));
+        let rustc_resolved = resolve_executable_path(Path::new("rustc")).unwrap();
+        assert!(rustc_resolved.is_absolute() && rustc_resolved.is_file());
+        let rel_cargo = resolve_executable_path(Path::new("./Cargo.toml")).unwrap();
+        assert!(rel_cargo.is_absolute() && rel_cargo.is_file());
+        let _ = find_lzlab_binary();
+
+        // `rustc --capabilities` exits non-zero -> covers probe_capabilities CommandFailed branch.
+        let rustc_arch = LzLabArchiver::new(LzLabConfig::new(PathBuf::from("rustc"))).unwrap();
+        assert!(matches!(
+            rustc_arch.probe_capabilities().await,
+            Err(LzLabError::CommandFailed { command, .. }) if command == "--capabilities"
+        ));
+
+        // Compile one tiny fault-injecting helper to exercise independent Rust verification & parse errors.
+        let fault_src = r##"
+use std::{env, fs, process};
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mode = std::path::Path::new(&args[0]).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
+    let valid_caps = r#"{"cli":1,"version":"0.5.0","archive":"LZLAB01","recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock"}"#;
+    match (mode, cmd) {
+        ("bad_json", "--capabilities") => println!("not-json"),
+        (_, "--capabilities") => println!("{valid_caps}"),
+        ("fail_selftest", "self-test") => { eprintln!("selftest failed"); process::exit(1); }
+        ("fail_selftest", "protect-file") => { let _ = fs::write(&args[3], b"x"); }
+        ("fail_selftest", "audit-file") => { eprintln!("audit failed"); process::exit(1); }
+        ("fail_selftest", "pack-verified") => { let _ = fs::write(&args[6], b"x"); let _ = fs::write(&args[7], b"y"); }
+        ("fail_selftest", "audit") => { eprintln!("audit failed"); process::exit(1); }
+        ("empty_out", "protect-file") => { let _ = fs::write(&args[3], b""); }
+        ("empty_out", "audit-file") => {}
+        ("empty_out", "pack-verified") => { let _ = fs::write(&args[6], b""); let _ = fs::write(&args[7], b""); }
+        ("empty_out", "audit") => {}
+        ("bad_verify", "unpack-verified") => { let _ = fs::write(&args[3], b"tampered"); }
+        ("bad_verify", "repair-file" | "repair") => { let _ = fs::write(&args[4], b"tampered"); }
+        _ => process::exit(1),
+    }
+}
+"##;
+        let fault_rs = dir.path().join("fault_lzlab.rs");
+        let fault_base = dir
+            .path()
+            .join(format!("fault_base{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&fault_rs, fault_src).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let st = std::process::Command::new(rustc)
+            .arg(&fault_rs)
+            .arg("-o")
+            .arg(&fault_base)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let make_fault_arch = |stem: &str| {
+            let p = dir
+                .path()
+                .join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::copy(&fault_base, &p).unwrap();
+            LzLabArchiver::new(LzLabConfig::new(p)).unwrap()
+        };
+
+        let sample = dir.path().join("sample.7z");
+        std::fs::write(&sample, b"sample-archive-payload-bytes-0123456789").unwrap();
+        let (sample_sha, sample_len) = sha256_file(&sample).unwrap();
+        let fake_sc = dir.path().join("fake.lzf");
+        std::fs::write(&fake_sc, b"not-a-valid-lzf-sidecar").unwrap();
+        let hooks = ArchiveProgressHooks::default();
+
+        // bad_json -> CapabilitiesParse
+        assert!(matches!(
+            make_fault_arch("bad_json").probe_capabilities().await,
+            Err(LzLabError::CapabilitiesParse(_))
+        ));
+
+        // fail_selftest -> self-test CommandFailed, protect_file post-audit failure, pack_verified post-audit failure
+        let fail_st = make_fault_arch("fail_selftest");
+        assert!(matches!(
+            fail_st.run_self_test().await,
+            Err(LzLabError::CommandFailed { command, .. }) if command == "self-test"
+        ));
+        assert!(matches!(
+            fail_st
+                .protect_file(&sample, &dir.path().join("f1.lzf"), 32, &sample_sha, &hooks)
+                .await,
+            Err(LzLabError::CommandFailed { command, .. }) if command == "audit-file"
+        ));
+        assert!(matches!(
+            fail_st
+                .pack_verified(
+                    &sample,
+                    &dir.path().join("f1.lzl"),
+                    &dir.path().join("f1.lzr"),
+                    LzLabProfile::Compact,
+                    2,
+                    32,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::CommandFailed { command, .. }) if command == "audit"
+        ));
+
+        // empty_out -> independent non-empty VerificationFailed guards in protect_file & pack_verified
+        let empty_out = make_fault_arch("empty_out");
+        assert!(matches!(
+            empty_out
+                .protect_file(&sample, &dir.path().join("e1.lzf"), 32, &sample_sha, &hooks)
+                .await,
+            Err(LzLabError::VerificationFailed(_))
+        ));
+        assert!(matches!(
+            empty_out
+                .pack_verified(
+                    &sample,
+                    &dir.path().join("e1.lzl"),
+                    &dir.path().join("e1.lzr"),
+                    LzLabProfile::Compact,
+                    2,
+                    32,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::VerificationFailed(_))
+        ));
+
+        // bad_verify -> independent Rust SHA-256 verification catches tampered unpack & repair output!
+        let bad_verify = make_fault_arch("bad_verify");
+        assert!(matches!(
+            bad_verify
+                .unpack_verified(
+                    &sample,
+                    &dir.path().join("u_bad.bak"),
+                    sample_len,
+                    &sample_sha,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::VerificationFailed(_))
+        ));
+        assert!(matches!(
+            bad_verify
+                .repair_file(
+                    &sample,
+                    &fake_sc,
+                    &dir.path().join("r_bad.7z"),
+                    &sample_sha,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::VerificationFailed(_))
+        ));
+
+        // Real mock_lzlab: hooks (PID reset, phase callbacks, cancel_notify, polling cancel_flag, disk_floor)
+        let bin = mock_lzlab::build_mock_lzlab_binary();
+        let archiver = LzLabArchiver::new(LzLabConfig::new(bin.clone())).unwrap();
+        let pids: Mutex<Vec<Option<u32>>> = Mutex::new(Vec::new());
+        let phases: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let on_pid = |p: Option<u32>| pids.lock().unwrap().push(p);
+        let on_phase = |ph: &str| phases.lock().unwrap().push(ph.to_string());
+        let live_flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let full_hooks = ArchiveProgressHooks {
+            cancel_flag: Some(live_flag.clone()),
+            cancel_notify: Some(notify),
+            on_pid: Some(&on_pid),
+            on_phase: Some(&on_phase),
+            disk_floor: Some((dir.path(), 1)),
+        };
+        let lzf_ok = dir.path().join("hooked.7z.lzf");
+        archiver
+            .protect_file(&sample, &lzf_ok, 16, &sample_sha, &full_hooks)
+            .await
+            .unwrap();
+        assert!(pids.lock().unwrap().iter().any(Option::is_some));
+        assert_eq!(pids.lock().unwrap().last().copied(), Some(None));
+        assert!(phases.lock().unwrap().iter().any(|p| p == "protecting"));
+        assert!(
+            phases
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "auditing_parity")
+        );
+
+        // Polling cancel_flag without cancel_notify
+        let poll_hooks = ArchiveProgressHooks {
+            cancel_flag: Some(live_flag),
+            ..Default::default()
+        };
+        archiver
+            .audit_file(&sample, &lzf_ok, &sample_sha, &poll_hooks)
+            .await
+            .unwrap();
+
+        // Pre-cancelled hooks across all operations + hash_file_with_cancel
+        let cancel_hooks = ArchiveProgressHooks {
+            cancel_flag: Some(Arc::new(AtomicBool::new(true))),
+            ..Default::default()
+        };
+        assert!(matches!(
+            archiver
+                .protect_file(&sample, &lzf_ok, 32, &sample_sha, &cancel_hooks)
+                .await,
+            Err(LzLabError::Cancelled)
+        ));
+        assert!(matches!(
+            archiver
+                .audit_file(&sample, &lzf_ok, &sample_sha, &cancel_hooks)
+                .await,
+            Err(LzLabError::Cancelled)
+        ));
+        assert!(matches!(
+            archiver
+                .unpack_verified(
+                    &sample,
+                    &dir.path().join("u_c.bak"),
+                    sample_len,
+                    &sample_sha,
+                    &cancel_hooks,
+                )
+                .await,
+            Err(LzLabError::Cancelled)
+        ));
+        assert!(matches!(
+            archiver
+                .repair_file(
+                    &sample,
+                    &lzf_ok,
+                    &dir.path().join("r_c.7z"),
+                    &sample_sha,
+                    &cancel_hooks,
+                )
+                .await,
+            Err(LzLabError::Cancelled)
+        ));
+        assert!(matches!(
+            archiver
+                .salvage_archive(&sample, &lzf_ok, &dir.path().join("s_c"), &cancel_hooks)
+                .await,
+            Err(LzLabError::Cancelled)
+        ));
+        assert!(matches!(
+            hash_file_with_cancel(&sample, &cancel_hooks).await,
+            Err(LzLabError::Cancelled)
+        ));
+
+        // Argument validation, missing/dir inputs, non-zero CLI failures, and directory-target replace errors
+        assert!(matches!(
+            archiver
+                .protect_file(&sample, &lzf_ok, 12, &sample_sha, &hooks)
+                .await,
+            Err(LzLabError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            archiver
+                .protect_file(&sample, &lzf_ok, 32, "short", &hooks)
+                .await,
+            Err(LzLabError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            archiver
+                .protect_file(
+                    &dir.path().join("missing.7z"),
+                    &lzf_ok,
+                    32,
+                    &sample_sha,
+                    &hooks
+                )
+                .await,
+            Err(LzLabError::InputNotFound(_))
+        ));
+        assert!(matches!(
+            archiver
+                .protect_file(dir.path(), &lzf_ok, 32, &sample_sha, &hooks)
+                .await,
+            Err(LzLabError::InputNotFound(_))
+        ));
+        assert!(matches!(
+            archiver
+                .protect_file(&sample, &dir.path().join("w.lzf"), 32, &"f".repeat(64), &hooks)
+                .await,
+            Err(LzLabError::CommandFailed { command, .. }) if command == "protect-file"
+        ));
+        let blocking_dir = dir.path().join("existing_dir_target");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        assert!(
+            archiver
+                .protect_file(&sample, &blocking_dir, 32, &sample_sha, &hooks)
+                .await
+                .is_err()
+        );
+
+        let empty_src = dir.path().join("empty.bak");
+        std::fs::write(&empty_src, b"").unwrap();
+        assert!(matches!(
+            archiver
+                .pack_verified(
+                    &empty_src,
+                    &dir.path().join("empty.lzl"),
+                    &dir.path().join("empty.lzr"),
+                    LzLabProfile::Compact,
+                    2,
+                    32,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::InvalidConfig(_))
+        ));
+        assert!(
+            archiver
+                .pack_verified(
+                    &sample,
+                    &blocking_dir,
+                    &dir.path().join("dir_lzl.lzr"),
+                    LzLabProfile::Compact,
+                    2,
+                    32,
+                    &hooks,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            archiver
+                .pack_verified(
+                    &sample,
+                    &dir.path().join("dir_lzr.lzl"),
+                    &blocking_dir,
+                    LzLabProfile::Compact,
+                    2,
+                    32,
+                    &hooks,
+                )
+                .await
+                .is_err()
+        );
+
+        let valid_lzl = dir.path().join("valid.lzl");
+        let valid_lzr = dir.path().join("valid.lzr");
+        let packed = archiver
+            .pack_verified(
+                &sample,
+                &valid_lzl,
+                &valid_lzr,
+                LzLabProfile::Compact,
+                2,
+                32,
+                &hooks,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            archiver
+                .unpack_verified(
+                    &valid_lzl,
+                    &dir.path().join("zero.bak"),
+                    0,
+                    &packed.original_sha256,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            archiver
+                .unpack_verified(
+                    &valid_lzl,
+                    &dir.path().join("wrong_len.bak"),
+                    packed.original_size_bytes + 1,
+                    &packed.original_sha256,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::CommandFailed { command, .. }) if command == "unpack-verified"
+        ));
+        assert!(
+            archiver
+                .unpack_verified(
+                    &valid_lzl,
+                    &blocking_dir,
+                    packed.original_size_bytes,
+                    &packed.original_sha256,
+                    &hooks,
+                )
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            archiver
+                .repair_file(
+                    &sample,
+                    &fake_sc,
+                    &dir.path().join("rep_fail.7z"),
+                    &sample_sha,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::CommandFailed { command, .. }) if command == "repair-file"
+        ));
+        assert!(
+            archiver
+                .repair_file(&sample, &lzf_ok, &blocking_dir, &sample_sha, &hooks)
+                .await
+                .is_err()
+        );
+
+        // Command timeout propagation & temporary file cleanup across protect/pack/unpack/repair
+        let mut to_cfg = LzLabConfig::new(bin);
+        to_cfg.command_timeout = Duration::ZERO;
+        let fast_timeout = LzLabArchiver::new(to_cfg).unwrap();
+        assert!(matches!(
+            fast_timeout
+                .protect_file(&sample, &dir.path().join("to.lzf"), 32, &sample_sha, &hooks)
+                .await,
+            Err(LzLabError::Timeout(_))
+        ));
+        assert!(matches!(
+            fast_timeout
+                .pack_verified(
+                    &sample,
+                    &dir.path().join("to.lzl"),
+                    &dir.path().join("to.lzr"),
+                    LzLabProfile::Compact,
+                    2,
+                    32,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::Timeout(_))
+        ));
+        assert!(matches!(
+            fast_timeout
+                .unpack_verified(
+                    &valid_lzl,
+                    &dir.path().join("to_u.bak"),
+                    packed.original_size_bytes,
+                    &packed.original_sha256,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::Timeout(_))
+        ));
+        assert!(matches!(
+            fast_timeout
+                .repair_file(
+                    &sample,
+                    &lzf_ok,
+                    &dir.path().join("to_r.7z"),
+                    &sample_sha,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::Timeout(_))
+        ));
     }
 }

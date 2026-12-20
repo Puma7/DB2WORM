@@ -2191,5 +2191,129 @@ mod protocol_tests {
             .await,
             Err(StorageError::RemoteChecksumMismatch { .. })
         ));
+
+        // 9. Edge-case error paths in read_remote_manifest_checked, verify_existing_remote_object,
+        //    verify_published_backup (missing sidecar path, size mismatch, manifest identity mismatch),
+        //    and post-manifest retry with corrupt remote manifest or no sidecar.
+        let edge_dir = dir.path().join("nas_edges");
+        let nas_edge = LocalStorageBackend::new(&edge_dir).unwrap();
+        nas_edge.ensure_dir("DB2WORM/erp/FULL").await.unwrap();
+        std::fs::write(
+            edge_dir.join("DB2WORM/erp/FULL/non_utf8.manifest.json"),
+            [0xFFu8, 0xFE, 0x00, 0x80],
+        )
+        .unwrap();
+        assert!(matches!(
+            read_remote_manifest_checked(&nas_edge, "DB2WORM/erp/FULL/non_utf8.manifest.json")
+                .await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+        std::fs::write(
+            edge_dir.join("DB2WORM/erp/FULL/bad_json.manifest.json"),
+            b"{not-json",
+        )
+        .unwrap();
+        assert!(matches!(
+            read_remote_manifest_checked(&nas_edge, "DB2WORM/erp/FULL/bad_json.manifest.json")
+                .await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+        assert!(matches!(
+            verify_existing_remote_object(&nas_edge, "DB2WORM/erp/FULL/missing.7z", 10, &arch_sha)
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+
+        assert!(matches!(
+            verify_published_backup(
+                &nas_post_bad,
+                "DB2WORM/erp/FULL/orders.7z",
+                None,
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &manifest,
+                true,
+                false,
+                false,
+            )
+            .await,
+            Err(StorageError::NotFound(_))
+        ));
+        std::fs::write(
+            dir.path()
+                .join("nas_post_bad/DB2WORM/erp/FULL/orders.7z.lzf"),
+            b"short",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_published_backup(
+                &nas_post_bad,
+                "DB2WORM/erp/FULL/orders.7z",
+                Some("DB2WORM/erp/FULL/orders.7z.lzf"),
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &manifest,
+                true,
+                false,
+                false,
+            )
+            .await,
+            Err(StorageError::RemoteSizeMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_published_backup(
+                &nas_retry,
+                "DB2WORM/erp/FULL/orders.7z",
+                Some("DB2WORM/erp/FULL/orders.7z.lzf"),
+                "DB2WORM/erp/FULL/orders.7z.manifest.json",
+                &conflicting,
+                true,
+                true,
+                false,
+            )
+            .await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+
+        // Corrupt remote manifest on post-manifest retry -> AlreadyExists
+        std::fs::write(
+            edge_dir.join("DB2WORM/erp/FULL/orders.7z.manifest.json"),
+            b"{corrupt",
+        )
+        .unwrap();
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &nas_edge,
+                "DB2WORM",
+                &archive,
+                &manifest,
+                &retry_opts,
+            )
+            .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+
+        // Post-manifest idempotent retry without recovery_sidecar succeeds cleanly
+        let mut m_plain = manifest.clone();
+        m_plain.schema_version = db2worm_core::MANIFEST_SCHEMA_VERSION;
+        m_plain.archive_codec = None;
+        m_plain.original_sha256 = None;
+        m_plain.recovery_sidecar = None;
+        let nas_plain = LocalStorageBackend::new(dir.path().join("nas_plain_retry")).unwrap();
+        let plain_opts = UploadOptions::default();
+        upload_backup_atomic_with_options(&nas_plain, "DB2WORM", &archive, &m_plain, &plain_opts)
+            .await
+            .unwrap();
+        let plain_retry = upload_backup_atomic_with_options(
+            &nas_plain,
+            "DB2WORM",
+            &archive,
+            &m_plain,
+            &UploadOptions {
+                allow_idempotent_retry: true,
+                ..UploadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(plain_retry.recovery_sidecar_rel_path.is_none());
     }
 }

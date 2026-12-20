@@ -2925,6 +2925,38 @@ mod tests {
         cfg.storage.s3_endpoint = Some("https://minio.internal-corp.local:9000".to_string());
         cfg.storage.s3_bucket = Some("corp-worm-bucket".to_string());
         cfg.storage.s3_region = Some("eu-central-1".to_string());
+        cfg.lzlab = crate::config::LzLabDaemonConfig {
+            enabled_beta: true,
+            binary_path: Some(PathBuf::from("/opt/secret-corp-lzlab/lzlab")),
+            expected_sha256: Some("a".repeat(64)),
+        };
+        let fake_st = db2worm_archiver::LzLabSelfTestReport {
+            binary_sha256: "a".repeat(64),
+            capabilities: db2worm_archiver::LzLabCapabilities {
+                cli: 1,
+                version: "0.5.0".to_string(),
+                archive: "LZLAB01".to_string(),
+                recovery: "LZLR01".to_string(),
+                pack_protected: true,
+                pack_verified: true,
+                unpack_verified: true,
+                file_recovery: "LZRF01".to_string(),
+                encryption: false,
+                authentication: false,
+                block_bytes: db2worm_core::LZLAB_BLOCK_BYTES,
+                extra_parity_threads: 1,
+                zstd: "1.5.7".to_string(),
+                classifier: "avx2".to_string(),
+                parity: "avx2".to_string(),
+            },
+            duration_ms: 12,
+            stdout_summary: "ok".to_string(),
+        };
+        std::fs::write(
+            data_dir.join(crate::config::LZLAB_SELFTEST_CACHE_FILE),
+            serde_json::to_string_pretty(&fake_st).unwrap(),
+        )
+        .unwrap();
         cfg.notify.telegram = Some(TelegramConfig {
             chat_id: "-10011223344".to_string(),
             bot_token_env: "DB2WORM_TELEGRAM_BOT_TOKEN".to_string(),
@@ -3244,6 +3276,17 @@ mod tests {
         assert_eq!(bundle.config.storage.remote_verify_mode, "full_sha256");
         assert!(bundle.config.notify.telegram_configured);
         assert!(bundle.config.notify.smtp_configured);
+        assert!(bundle.config.lzlab.enabled_beta);
+        assert!(bundle.config.lzlab.binary_configured);
+        assert!(bundle.config.lzlab.sha256_pinned);
+        assert_eq!(
+            bundle.config.lzlab.cached_selftest_version.as_deref(),
+            Some("0.5.0")
+        );
+        assert_eq!(
+            bundle.config.lzlab.cached_selftest_simd.as_deref(),
+            Some("classifier=avx2, parity=avx2")
+        );
         assert_eq!(bundle.standby_state.len(), 1);
         assert_eq!(bundle.compression_benchmarks.len(), 1);
         assert_eq!(bundle.live_jobs.len(), 3);
@@ -3281,6 +3324,7 @@ mod tests {
             "AcmeHotspareTask",
             "198.51.100.9",
             "198.51.100.10",
+            "secret-corp-lzlab",
         ] {
             assert!(
                 !json.contains(forbidden),

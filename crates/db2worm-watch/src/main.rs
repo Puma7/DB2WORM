@@ -1549,23 +1549,42 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = WatchConfig {
+        let mut cfg = WatchConfig {
             backup_root: nas.clone(),
             state_dir: tmp.path().join("state_v2"),
             required_databases: vec!["erp".to_string()],
             check_diffs: false,
             check_logs: false,
-            verify_scrub_ttl_hours: 0,
+            verify_scrub_ttl_hours: 168,
             ..Default::default()
         };
 
-        // 1. Intact pair -> completely healthy, 0 orphans, 0 degraded sidecars
+        // 1. Intact pair -> completely healthy, 0 orphans, 0 degraded sidecars; 2nd run hits sidecar cache!
         let ok = run_nas_audit(&cfg, now).unwrap();
         assert!(ok.healthy, "expected healthy audit, got: {:?}", ok.problems);
         assert_eq!(ok.degraded_sidecars, 0);
         assert_eq!(ok.orphaned_archives, 0);
+        assert_eq!(ok.manifests_verified_now, 1);
 
-        // 2. Corrupted `.lzf` -> degraded parity warning, archive NOT falsely marked missing
+        let cached_ok = run_nas_audit(&cfg, now + chrono::Duration::minutes(1)).unwrap();
+        assert!(cached_ok.healthy);
+        assert_eq!(cached_ok.degraded_sidecars, 0);
+        assert_eq!(cached_ok.manifests_verified_now, 0);
+
+        // 2. Wrong-size `.lzf` -> degraded parity size-mismatch warning
+        std::fs::write(&sc, b"short").unwrap();
+        let wrong_size = run_nas_audit(&cfg, now).unwrap();
+        assert!(!wrong_size.healthy);
+        assert_eq!(wrong_size.degraded_sidecars, 1);
+        assert!(
+            wrong_size
+                .problems
+                .iter()
+                .any(|p| p.contains("Degraded parity protection") && p.contains("size mismatch"))
+        );
+
+        // 3. Same-size corrupted `.lzf` -> degraded parity SHA-256 warning, archive NOT falsely marked missing
+        cfg.verify_scrub_ttl_hours = 0;
         std::fs::write(&sc, b"LZRF01-parity-sidecar-CORR!").unwrap();
         let corrupt = run_nas_audit(&cfg, now).unwrap();
         assert!(!corrupt.healthy);
@@ -1583,7 +1602,7 @@ mod tests {
                 .any(|p| p.contains("no backup manifests found"))
         );
 
-        // 3. Missing `.lzf` -> degraded parity warning
+        // 4. Missing `.lzf` -> degraded parity warning + cache entry pruned
         std::fs::remove_file(&sc).unwrap();
         let missing = run_nas_audit(&cfg, now).unwrap();
         assert!(!missing.healthy);
@@ -1594,5 +1613,17 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("Degraded parity protection") && p.contains("missing"))
         );
+
+        // 5. Orphaned `.lzl` & `.lzr` past grace window + cooperative cancellation check
+        std::fs::write(full_dir.join("orphan.lzl"), b"orphan-lzl").unwrap();
+        std::fs::write(full_dir.join("orphan.lzr"), b"orphan-lzr").unwrap();
+        let orphan_rep = run_nas_audit(&cfg, now + chrono::Duration::hours(2)).unwrap();
+        assert_eq!(orphan_rep.orphaned_archives, 2);
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(matches!(
+            db2worm_watch::run_nas_audit_planned_with_cancel(&cfg, now, Some(&cancel)),
+            Err(db2worm_watch::WatchError::Cancelled)
+        ));
     }
 }

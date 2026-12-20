@@ -1441,5 +1441,46 @@ trust_server_certificate = true\n"
             .await
             .unwrap();
         assert_eq!(second.binary_sha256, bin_sha);
+
+        // Stale cache SHA-256 must invalidate and re-run self-test
+        let mut stale = first;
+        stale.binary_sha256 = "f".repeat(64);
+        std::fs::write(
+            dir.path().join(LZLAB_SELFTEST_CACHE_FILE),
+            serde_json::to_string_pretty(&stale).unwrap(),
+        )
+        .unwrap();
+        let refreshed = ensure_lzlab_self_tested(dir.path(), &resolved_restore)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.binary_sha256, bin_sha);
+
+        // Enabled beta with nonexistent binary_path fails fast
+        let missing_bin = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: true,
+                binary_path: Some(PathBuf::from("/nonexistent/path/to/lzlab_missing_bin")),
+                expected_sha256: None,
+            },
+            ..Default::default()
+        };
+        assert!(resolve_lzlab_archiver(&missing_bin, None, true).is_err());
+
+        // Job using LzLab with encrypt=true must be rejected by DaemonConfig::validate
+        let mut bad_lzl_enc = DaemonConfig {
+            connections: vec![sample_conn()],
+            ..Default::default()
+        };
+        let mut bad_job = BackupJobConfig {
+            id: "j-lzl".to_string(),
+            name: "LZLab Encrypted".to_string(),
+            connection_id: "c1".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        bad_job.compression.format = crate::jobs::ArchiveFormat::LzLab;
+        bad_job.compression.encrypt = true;
+        bad_lzl_enc.jobs = vec![bad_job];
+        assert!(bad_lzl_enc.validate().is_err());
     }
 }

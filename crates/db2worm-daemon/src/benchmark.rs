@@ -1164,9 +1164,59 @@ mod tests {
         bad_fmt.profiles = vec![BenchmarkProfileSpec::simple(ArchiveFormat::None, 0)];
         assert!(validate_benchmark_request(&bad_fmt, MAX_SAMPLE_MIB).is_err());
 
-        let mut bad_lvl = ok;
+        let mut bad_lvl = ok.clone();
         bad_lvl.profiles = vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 10)];
         assert!(validate_benchmark_request(&bad_lvl, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_lz_low = ok.clone();
+        bad_lz_low.profiles = vec![BenchmarkProfileSpec::simple(ArchiveFormat::LzLab, 0)];
+        assert!(validate_benchmark_request(&bad_lz_low, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_lz_high = ok.clone();
+        bad_lz_high.profiles = vec![BenchmarkProfileSpec::simple(ArchiveFormat::LzLab, 20)];
+        assert!(validate_benchmark_request(&bad_lz_high, MAX_SAMPLE_MIB).is_err());
+
+        let mut bad_parity = ok.clone();
+        bad_parity.profiles = vec![BenchmarkProfileSpec {
+            format: ArchiveFormat::SevenZip,
+            level: 1,
+            lzlab_profile: None,
+            parity_k: Some(12),
+        }];
+        assert!(validate_benchmark_request(&bad_parity, MAX_SAMPLE_MIB).is_err());
+
+        let mut valid_lz = ok;
+        valid_lz.profiles = vec![BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Compact),
+            parity_k: Some(32),
+        }];
+        assert!(validate_benchmark_request(&valid_lz, MAX_SAMPLE_MIB).is_ok());
+
+        assert_eq!(format_profile_label(ArchiveFormat::LzLab, 2), "LZLab L2");
+        assert_eq!(
+            format_spec_label(&BenchmarkProfileSpec {
+                format: ArchiveFormat::SevenZip,
+                level: 1,
+                lzlab_profile: None,
+                parity_k: Some(32),
+            }),
+            "7z L1 +.lzf K32 [Beta]"
+        );
+        assert_eq!(
+            format_spec_label(&BenchmarkProfileSpec::simple(ArchiveFormat::Zip, 1)),
+            "zip L1"
+        );
+        assert_eq!(
+            format_spec_label(&BenchmarkProfileSpec {
+                format: ArchiveFormat::LzLab,
+                level: 2,
+                lzlab_profile: None,
+                parity_k: None,
+            }),
+            "LZLab compact L2 +K32 [Beta]"
+        );
     }
 
     #[test]
@@ -1371,6 +1421,93 @@ mod tests {
             )
             .is_err()
         );
+
+        let last_id_str = last_id.to_string();
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+                tmp.path(),
+                &last_id_str,
+                ArchiveFormat::LzLab,
+                0,
+                None,
+                Some(32),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+                tmp.path(),
+                &last_id_str,
+                ArchiveFormat::LzLab,
+                20,
+                None,
+                Some(32),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+                tmp.path(),
+                &last_id_str,
+                ArchiveFormat::LzLab,
+                2,
+                Some(LzLabProfile::Compact),
+                Some(12),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        let lz_default_prof = CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+            tmp.path(),
+            &last_id_str,
+            ArchiveFormat::LzLab,
+            2,
+            None,
+            Some(32),
+            Some("job-lz".to_string()),
+            Some("LZ".to_string()),
+        )
+        .unwrap();
+        let chosen_lz = lz_default_prof.chosen.unwrap();
+        assert_eq!(chosen_lz.format, ArchiveFormat::LzLab);
+        assert_eq!(chosen_lz.lzlab_profile, Some(LzLabProfile::Compact));
+        assert_eq!(chosen_lz.parity_k, Some(32));
+
+        let lz_lean = CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+            tmp.path(),
+            &last_id_str,
+            ArchiveFormat::LzLab,
+            3,
+            Some(LzLabProfile::Lean),
+            Some(16),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            lz_lean.chosen.as_ref().unwrap().lzlab_profile,
+            Some(LzLabProfile::Lean)
+        );
+        assert_eq!(lz_lean.chosen.as_ref().unwrap().parity_k, Some(16));
+
+        let sz_lzf = CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+            tmp.path(),
+            &last_id_str,
+            ArchiveFormat::SevenZip,
+            1,
+            Some(LzLabProfile::Ratio),
+            Some(32),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sz_lzf.chosen.as_ref().unwrap().lzlab_profile, None);
+        assert_eq!(sz_lzf.chosen.as_ref().unwrap().parity_k, Some(32));
     }
 
     #[tokio::test]
@@ -1487,5 +1624,42 @@ mod tests {
         let txt_de = render_benchmark_text(&rec, Locale::De);
         assert!(txt_en.contains("LZLab [Beta]: v0.5.0"));
         assert!(txt_de.contains("LZLab [Beta]: v0.5.0"));
+
+        // Requesting LZLab profiles without a configured external binary fails cleanly.
+        let missing_lz_req = CompressionBenchmarkRequest {
+            lzlab: None,
+            ..req.clone()
+        };
+        assert!(
+            run_compression_benchmark(tmp.path(), &missing_lz_req)
+                .await
+                .is_err()
+        );
+
+        // When 7-Zip is present, exercise `include_lzlab_beta: true` (default_lzlab_beta_profiles + Path 1 `.lzf` + Path 2 `.lzl`)!
+        if SevenZipConfig::discover().is_ok() {
+            let mixed_req = CompressionBenchmarkRequest {
+                profiles: vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 1)],
+                encrypted: true,
+                include_lzlab_beta: true,
+                ..req
+            };
+            let mixed = run_compression_benchmark(tmp.path(), &mixed_req)
+                .await
+                .unwrap();
+            assert_eq!(mixed.results.len(), 5);
+            assert!(
+                mixed
+                    .results
+                    .iter()
+                    .any(|r| r.format == ArchiveFormat::SevenZip
+                        && r.parity_k == Some(32)
+                        && r.is_beta
+                        && r.sidecar_size_bytes > 0)
+            );
+            assert_eq!(mixed.recommendation.format, ArchiveFormat::SevenZip);
+            assert!(render_benchmark_text(&mixed, Locale::En).contains("7z L1 +.lzf K32 [Beta]"));
+            assert!(render_benchmark_text(&mixed, Locale::De).contains("7z L1 +.lzf K32 [Beta]"));
+        }
     }
 }

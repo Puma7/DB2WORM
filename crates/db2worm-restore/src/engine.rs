@@ -2665,5 +2665,175 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&restored_dump).unwrap(), pg_bytes);
         assert_eq!(warnings.lock().unwrap().len(), 2);
+
+        // 3. Failure & cancellation paths for LZLab repair and unpack
+        // 3a. Damaged `.bak` without configured LZLab fails with ChecksumMismatch.
+        let no_lz_damaged = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            std::slice::from_ref(&m_lzf),
+            None,
+            &plan,
+            None,
+            None,
+            &dir.path().join("restore_damaged_no_lz"),
+            &RestoreStageHooks::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(no_lz_damaged, RestoreError::ChecksumMismatch(_)));
+
+        // 3b. Damaged `.bak` with corrupted `.lzf` sidecar fails cleanly with ChecksumMismatch.
+        std::fs::write(&intact_nas, b"corrupted-lzf-sidecar-bytes").unwrap();
+        let bad_lzf_err = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            std::slice::from_ref(&m_lzf),
+            None,
+            &plan,
+            None,
+            None,
+            &dir.path().join("restore_corrupt_lzf"),
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(bad_lzf_err, RestoreError::ChecksumMismatch(_)));
+
+        // 3c. Damaged `.bak` with missing `.lzf` sidecar fails download cleanly with ChecksumMismatch.
+        std::fs::remove_file(&intact_nas).unwrap();
+        let missing_lzf_err = stage_and_decrypt_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            std::slice::from_ref(&m_lzf),
+            None,
+            &plan,
+            None,
+            None,
+            &dir.path().join("restore_missing_lzf"),
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(missing_lzf_err, RestoreError::ChecksumMismatch(_)));
+
+        // 3d. `.lzl` manifest missing `original_sha256` fails validation cleanly.
+        let no_orig_copy = dir.path().join("no_orig_shop.lzl");
+        std::fs::copy(&pg_lzl, &no_orig_copy).unwrap();
+        let mut m_pg_no_orig = m_pg.clone();
+        m_pg_no_orig.original_sha256 = None;
+        let no_orig_err = extract_verified_archive_step(
+            &no_orig_copy,
+            &dir.path().join("no_orig_step"),
+            &dir.path().join("no_orig_step").join("shop.dump"),
+            &m_pg_no_orig,
+            None,
+            None,
+            0,
+            "shop.dump",
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            no_orig_err,
+            RestoreError::Core(db2worm_core::CoreError::InvalidManifest(_))
+        ));
+
+        // 3e. `.lzl` unpack cancellation & unpack error propagation.
+        let cancel_copy = dir.path().join("cancel_shop.lzl");
+        std::fs::copy(&pg_lzl, &cancel_copy).unwrap();
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancel_hooks = RestoreStageHooks {
+            cancel_flag: Some(cancel_flag),
+            lzlab: Some(&lzlab),
+            ..Default::default()
+        };
+        assert!(matches!(
+            extract_verified_archive_step(
+                &cancel_copy,
+                &dir.path().join("cancel_step"),
+                &dir.path().join("cancel_step").join("shop.dump"),
+                &m_pg,
+                None,
+                None,
+                0,
+                "shop.dump",
+                &cancel_hooks,
+            )
+            .await,
+            Err(RestoreError::Cancelled)
+        ));
+
+        let bad_len_copy = dir.path().join("bad_len_shop.lzl");
+        std::fs::copy(&pg_lzl, &bad_len_copy).unwrap();
+        let mut m_pg_bad_len = m_pg.clone();
+        m_pg_bad_len.original_size_bytes += 1;
+        assert!(matches!(
+            extract_verified_archive_step(
+                &bad_len_copy,
+                &dir.path().join("bad_len_step"),
+                &dir.path().join("bad_len_step").join("shop.dump"),
+                &m_pg_bad_len,
+                None,
+                None,
+                0,
+                "shop.dump",
+                &RestoreStageHooks {
+                    lzlab: Some(&lzlab),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(RestoreError::LzLab(_))
+        ));
+
+        // 3f. `.7z` step without SevenZipArchiver fails with ArchiverError::BinaryNotFound.
+        let fake_7z = dir.path().join("missing_7z_bin.7z");
+        std::fs::write(&fake_7z, b"7z").unwrap();
+        let mut m_7z = m_lzf.clone();
+        m_7z.archive_file_name = "missing_7z_bin.7z".to_string();
+        m_7z.archive_codec = Some(ArchiveCodec::SevenZip);
+        assert!(matches!(
+            extract_verified_archive_step(
+                &fake_7z,
+                &dir.path().join("no_7z_step"),
+                &dir.path().join("no_7z_step").join("orders.bak"),
+                &m_7z,
+                None,
+                None,
+                0,
+                "orders.bak",
+                &RestoreStageHooks::default(),
+            )
+            .await,
+            Err(RestoreError::Archiver(ArchiverError::BinaryNotFound))
+        ));
+
+        // 3g. Pre-cancelled verify_or_repair_downloaded_archive returns Cancelled cleanly.
+        let verify_cancel_copy = dir.path().join("verify_cancel.lzl");
+        std::fs::copy(&pg_lzl, &verify_cancel_copy).unwrap();
+        assert!(matches!(
+            verify_or_repair_downloaded_archive(
+                &backend,
+                "DB2WORM/shop/FULL",
+                dir.path(),
+                &verify_cancel_copy,
+                &m_pg,
+                "shop.lzl",
+                &cancel_hooks,
+            )
+            .await,
+            Err(RestoreError::Cancelled)
+        ));
     }
 }
