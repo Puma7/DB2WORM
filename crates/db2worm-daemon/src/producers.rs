@@ -390,6 +390,20 @@ impl BackupProducer for MsSqlBackupProducer {
                         effective_kind = BackupKind::Full;
                         // Upgraded FULL MUST be a real base anchor, not COPY_ONLY (#114)!
                         effective_copy_only = false;
+                        // Persist upgraded tier into `.db2worm_staging.json` BEFORE dispatching
+                        // `BACKUP DATABASE` so a crash during VERIFYONLY/metadata reads preserves it!
+                        crate::pipeline::update_staging_marker(
+                            staging_dir,
+                            effective_kind,
+                            effective_copy_only,
+                        );
+                        if daemon_dir != staging_dir {
+                            crate::pipeline::update_staging_marker(
+                                &daemon_dir,
+                                effective_kind,
+                                effective_copy_only,
+                            );
+                        }
                         // Re-check DiskGuard for full-database staging space BEFORE taking the upgraded FULL (#114)!
                         let full_required = required_staging_bytes(
                             effective_db_bytes,

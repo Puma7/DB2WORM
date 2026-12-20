@@ -108,6 +108,27 @@ struct StagingMarker {
     created_at_utc: chrono::DateTime<Utc>,
 }
 
+/// Updates (or writes) `.db2worm_staging.json` inside `dir` when a producer dynamically upgrades
+/// the effective backup tier (for example `broken_chain_behavior = make_full_backup` upgrading a
+/// DIFF/LOG into a regular MS SQL FULL before dispatching `BACKUP DATABASE`).
+pub(crate) fn update_staging_marker(dir: &Path, backup_kind: BackupKind, copy_only: bool) {
+    let path = dir.join(STAGING_MARKER_FILE);
+    let mut marker = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StagingMarker>(&raw).ok())
+        .unwrap_or_else(|| StagingMarker {
+            backup_kind,
+            copy_only,
+            operation_id: OperationId::new(),
+            created_at_utc: Utc::now(),
+        });
+    marker.backup_kind = backup_kind;
+    marker.copy_only = copy_only;
+    if let Ok(json) = serde_json::to_string(&marker) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
 /// Output produced by a database engine adapter (MS SQL or PostgreSQL) into local staging.
 #[derive(Debug, Clone)]
 pub struct ProducedBackup {
@@ -328,8 +349,21 @@ fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
         let Some(m) = marker else {
             return false;
         };
-        if m.copy_only || m.backup_kind == BackupKind::Diff {
+        if m.copy_only {
             return true;
+        }
+        let has_full_bak = other_files
+            .iter()
+            .any(|n| n.to_ascii_lowercase().ends_with("_full.bak"));
+        let has_full_archive = other_files.iter().any(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("_full_") && (lower.ends_with(".7z") || lower.ends_with(".zip"))
+        });
+        if m.backup_kind == BackupKind::Diff {
+            // Defense-in-depth: even if `broken_chain_behavior = make_full_backup` upgraded a
+            // DIFF into a regular MS SQL FULL before crashing, never delete a `*_FULL.bak` or
+            // FULL archive whose differential base may already be committed in SQL Server.
+            return !has_full_bak && !has_full_archive;
         }
         if m.backup_kind == BackupKind::Full {
             // Regular (non-copy-only) MS SQL FULL may have already changed the differential base.
@@ -4218,6 +4252,22 @@ mod tests {
         )
         .unwrap();
 
+        // 2b. DIFF-marked dir that was upgraded mid-flight to a regular MS SQL FULL -> MUST be preserved!
+        let upgraded_diff_to_full = staging.join(mk_name("upgraded"));
+        std::fs::create_dir_all(&upgraded_diff_to_full).unwrap();
+        std::fs::write(upgraded_diff_to_full.join("upgraded_FULL.bak"), b"full-bak").unwrap();
+        std::fs::write(
+            upgraded_diff_to_full.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Diff,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
         // 3. Legacy pre-rc.16 orphaned FULL `.bak` without marker -> MUST be preserved (unknown copy_only)!
         let legacy_full = staging.join(mk_name("legacy"));
         std::fs::create_dir_all(&legacy_full).unwrap();
@@ -4330,6 +4380,7 @@ mod tests {
         assert!(!legacy_diff.exists());
         assert!(!custom_orphan.exists());
         assert!(regular_mssql_full_dir.exists());
+        assert!(upgraded_diff_to_full.exists());
         assert!(legacy_full.exists());
         assert!(regular_log.exists());
         assert!(trn_dir.exists());
@@ -4546,7 +4597,7 @@ mod tests {
             catalog
                 .lock()
                 .unwrap()
-                .list_backups_for_db("RegularBaseDB", 10)
+                .list_backups(Some("RegularBaseDB"), 10)
                 .unwrap()
                 .len(),
             1
