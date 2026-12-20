@@ -19,8 +19,8 @@ use db2worm_catalog::{
 };
 use db2worm_core::{
     ActionableError, AuditEvent, BackupKind, DatabaseEngine, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
-    LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, Locale, LzLabProfile, NetworkProfile, OperationId,
-    PgGlobalsStatus, SecretString, WormProtectionLevel, is_valid_lzlab_parity_k,
+    LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, Locale, LzLabCodec, LzLabProfile, NetworkProfile,
+    OperationId, PgGlobalsStatus, SecretString, WormProtectionLevel, is_valid_lzlab_parity_k,
     is_valid_sha256_hex, sanitize_identifier,
 };
 use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
@@ -1568,6 +1568,7 @@ struct JobEditorView {
     archive_format: String,
     compression_level: u8,
     lzlab_profile: String,
+    lzlab_codec: String,
     lzlab_zstd_level: u8,
     recovery_parity_k: String,
     compression_threads: String,
@@ -1752,6 +1753,7 @@ struct BenchmarkResultRowView {
     format_value: String,
     level: u8,
     lzlab_profile: String,
+    lzlab_codec: String,
     parity_k: String,
     sidecar_mib: String,
     is_beta: bool,
@@ -2457,6 +2459,7 @@ struct WormEstimateRequest {
     days_of_month: Option<Vec<u32>>,
     archive_format: Option<String>,
     compression_level: Option<u8>,
+    lzlab_codec: Option<String>,
     lzlab_zstd_level: Option<u8>,
     recovery_parity_k: Option<u8>,
     schedule_preset: Option<String>,
@@ -2734,6 +2737,11 @@ async fn worm_estimate_api_handler(
             }
             if let Some(lvl) = req.compression_level {
                 job.compression.level = lvl;
+            }
+            if let Some(codec_raw) = req.lzlab_codec.as_deref()
+                && let Some(codec) = LzLabCodec::parse(codec_raw)
+            {
+                job.compression.lzlab_codec = codec;
             }
             if let Some(zlvl) = req.lzlab_zstd_level {
                 job.compression.lzlab_zstd_level = zlvl;
@@ -9015,10 +9023,14 @@ fn build_job_summary_views(cfg: &DaemonConfig, locale: Locale) -> Vec<BackupJobS
                         .compression
                         .recovery_parity_k
                         .unwrap_or(db2worm_core::LZLAB_DEFAULT_PARITY_K);
+                    let codec_tag = match j.compression.lzlab_codec {
+                        LzLabCodec::Zstd => format!("Zstd L{}", j.compression.lzlab_zstd_level),
+                        LzLabCodec::ZstdFast1 => "Fast1".to_string(),
+                        LzLabCodec::Lz4 => "LZ4".to_string(),
+                    };
                     format!(
-                        "LZLab {} L{} + .lzr K{k} ({thread_tag}) [Beta · Unencrypted]",
+                        "LZLab {} {codec_tag} + .lzr K{k} ({thread_tag}) [Beta · Unencrypted]",
                         j.compression.lzlab_profile.as_str(),
-                        j.compression.lzlab_zstd_level
                     )
                 }
             };
@@ -9148,6 +9160,7 @@ fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
         .to_string(),
         compression_level: job.compression.level,
         lzlab_profile: job.compression.lzlab_profile.as_str().to_string(),
+        lzlab_codec: job.compression.lzlab_codec.as_str().to_string(),
         lzlab_zstd_level: job.compression.lzlab_zstd_level,
         recovery_parity_k: job
             .compression
@@ -9377,6 +9390,7 @@ fn build_benchmark_record_views(
                         format: c.format,
                         level: c.level,
                         lzlab_profile: c.lzlab_profile,
+                        lzlab_codec: c.lzlab_codec,
                         parity_k: c.parity_k,
                     });
                     match c.job_name.as_deref() {
@@ -9393,6 +9407,7 @@ fn build_benchmark_record_views(
                         c.format == r.format
                             && c.level == r.level
                             && c.lzlab_profile == r.lzlab_profile
+                            && c.lzlab_codec == r.lzlab_codec
                             && c.parity_k == r.parity_k
                     });
                     BenchmarkResultRowView {
@@ -9401,6 +9416,10 @@ fn build_benchmark_record_views(
                         lzlab_profile: r
                             .lzlab_profile
                             .map(|p| p.as_str().to_string())
+                            .unwrap_or_default(),
+                        lzlab_codec: r
+                            .lzlab_codec
+                            .map(|c| c.as_str().to_string())
                             .unwrap_or_default(),
                         parity_k: r.parity_k.map(|k| k.to_string()).unwrap_or_default(),
                         sidecar_mib: if r.sidecar_size_bytes > 0 {
@@ -9864,6 +9883,10 @@ async fn save_backup_job_handler(
                 Some("ratio") => LzLabProfile::Ratio,
                 _ => LzLabProfile::Compact,
             },
+            lzlab_codec: get_s("lzlab_codec")
+                .as_deref()
+                .and_then(LzLabCodec::parse)
+                .unwrap_or(LzLabCodec::Zstd),
             lzlab_zstd_level: parse_u32_field(
                 "lzlab_zstd_level",
                 u32::from(LZLAB_DEFAULT_ZSTD_LEVEL),
@@ -14199,7 +14222,7 @@ struct TestLzLabRequest {
     expected_sha256: Option<String>,
 }
 
-/// Live external LZLab 0.5.0 Beta verification endpoint (`--capabilities` + `self-test` + SHA-256 pin check).
+/// Live external LZLab 0.7.1 (CLI 3) Beta verification endpoint (`--capabilities` + `self-test` + SHA-256 pin check).
 async fn test_lzlab_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -14235,7 +14258,7 @@ async fn test_lzlab_handler(
                 return Json(serde_json::json!({
                     "ok": false,
                     "operation_id": op_id.to_string(),
-                    "error": "No external lzlab 0.5.0 binary configured or found in PATH. Enter the path to your external lzlab binary."
+                    "error": "No external lzlab 0.7.1 binary configured or found in PATH. Enter the path to your external lzlab binary."
                 }))
                 .into_response();
             }
@@ -14314,10 +14337,12 @@ async fn test_lzlab_handler(
             })
             .await;
             let simd = report.capabilities.simd_summary();
+            let codecs_str = report.capabilities.codecs_summary();
             let short_sha: String = report.binary_sha256.chars().take(12).collect();
             let summary = format!(
-                "LZLab v{} OK (formats: {}/{}/{}, SIMD: {}, self-test {} ms, SHA-256 {}…)",
+                "LZLab v{} (CLI {}) OK (codecs: {codecs_str}, formats: {}/{}/{}, SIMD: {}, self-test {} ms, SHA-256 {}…)",
                 report.capabilities.version,
+                report.capabilities.cli,
                 report.capabilities.archive,
                 report.capabilities.recovery,
                 report.capabilities.file_recovery,
@@ -14336,6 +14361,10 @@ async fn test_lzlab_handler(
                 "ok": true,
                 "operation_id": op_id.to_string(),
                 "version": report.capabilities.version,
+                "cli": report.capabilities.cli,
+                "codecs": report.capabilities.codecs,
+                "supports_lz4": report.capabilities.supports_lz4(),
+                "supports_fast1": report.capabilities.supports_fast1(),
                 "binary_sha256": report.binary_sha256,
                 "simd_path": simd,
                 "duration_ms": report.duration_ms,
@@ -14388,6 +14417,7 @@ struct BenchmarkChooseRequest {
     format: String,
     level: u8,
     lzlab_profile: Option<String>,
+    lzlab_codec: Option<String>,
     parity_k: Option<u8>,
     job_id: Option<String>,
 }
@@ -14466,7 +14496,7 @@ async fn benchmark_run_handler(
             Ok(None) => {
                 return Json(serde_json::json!({
                     "ok": false,
-                    "error": "LZLab Beta is disabled. Enable LZLab 0.5.0 (Beta) under Settings first."
+                    "error": "LZLab Beta is disabled. Enable LZLab 0.7.1 (Beta) under Settings first."
                 }))
                 .into_response();
             }
@@ -14584,8 +14614,24 @@ async fn benchmark_choose_handler(
             .into_response();
         }
     };
+    let lzlab_codec = match req.lzlab_codec.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match LzLabCodec::parse(raw) {
+            Some(c) => Some(c),
+            None => {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Unsupported LZLab codec '{raw}' (expected zstd, zstd_fast1, or lz4)")
+                }))
+                .into_response();
+            }
+        },
+    };
+    let eff_lzlab_codec = lzlab_codec.unwrap_or_default();
     if format == ArchiveFormat::LzLab {
-        if !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&req.level) {
+        if eff_lzlab_codec == LzLabCodec::Zstd
+            && !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&req.level)
+        {
             return Json(serde_json::json!({
                 "ok": false,
                 "error": format!("LZLab Zstandard level {} out of range ({LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL})", req.level)
@@ -14612,6 +14658,16 @@ async fn benchmark_choose_handler(
             }
         },
     };
+    if format == ArchiveFormat::LzLab
+        && lzlab_profile == Some(LzLabProfile::Ratio)
+        && eff_lzlab_codec != LzLabCodec::Zstd
+    {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": "LZLab 0.7.1 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+        }))
+        .into_response();
+    }
     let parity_k = match req.parity_k {
         None | Some(0) => None,
         Some(k) if is_valid_lzlab_parity_k(k) => Some(k),
@@ -14639,6 +14695,7 @@ async fn benchmark_choose_handler(
             format,
             lvl,
             lzlab_profile,
+            lzlab_codec,
             parity_k,
             job_id,
             job_name,
@@ -15645,7 +15702,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_test["ok"], true, "unexpected error: {ok_test}");
-        assert_eq!(ok_test["version"], "0.5.0");
+        assert_eq!(ok_test["version"], "0.7.1");
+        assert_eq!(ok_test["cli"], 3);
+        assert_eq!(ok_test["supports_lz4"], true);
+        assert_eq!(ok_test["supports_fast1"], true);
         assert_eq!(ok_test["encryption"], false);
         let pin = ok_test["binary_sha256"].as_str().unwrap().to_string();
         assert_eq!(pin.len(), 64);
@@ -15750,6 +15810,7 @@ mod tests {
                 ("selected_databases_csv", "OrdersDB"),
                 ("archive_format", "lz_lab"),
                 ("lzlab_profile", "lean"),
+                ("lzlab_codec", "zstd_fast1"),
                 ("lzlab_zstd_level", "2"),
                 ("recovery_parity_k", "32"),
             ]))
@@ -15764,6 +15825,7 @@ mod tests {
             .find(|j| j.compression.format == ArchiveFormat::LzLab)
             .expect("LZLab job saved");
         assert_eq!(lzl_job.compression.lzlab_profile, LzLabProfile::Lean);
+        assert_eq!(lzl_job.compression.lzlab_codec, LzLabCodec::ZstdFast1);
         assert_eq!(lzl_job.compression.lzlab_zstd_level, 2);
         assert_eq!(lzl_job.compression.recovery_parity_k, Some(32));
         assert!(!lzl_job.compression.encrypt);

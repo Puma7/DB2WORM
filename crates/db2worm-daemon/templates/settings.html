@@ -903,7 +903,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <div class="sub-panel" id="section-lzlab-beta">
       <div class="sub-panel-title">
         <span>
-          {% if is_de %}LZLab 0.5.0 Integration (Optionaler externer CLI-Adapter){% else %}LZLab 0.5.0 Integration (Optional External CLI Adapter){% endif %}
+          {% if is_de %}LZLab 0.7.1 Integration (Optionaler externer CLI-3-Adapter){% else %}LZLab 0.7.1 Integration (Optional External CLI 3 Adapter){% endif %}
           <span class="badge badge-warn" style="margin-left:6px;">BETA</span>
         </span>
         <span id="badge-lzlab-selftest" class="badge {% if lzlab_selftest_ok %}badge-ok{% else if cfg_lzlab_enabled_beta %}badge-warn{% else %}badge-info{% endif %}">
@@ -918,28 +918,28 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
       <div class="small muted" id="lzlab-beta-desc" style="margin-bottom:10px;">
         {% if is_de %}
-          <strong>Zwei optionale Beta-Pfade mit externer <code>lzlab</code>-0.5.0-Binary (nicht in DB2WORM enthalten):</strong>
+          <strong>Zwei optionale Beta-Pfade mit externer <code>lzlab</code>-0.7.1-Binary (CLI 3 · nicht in DB2WORM enthalten):</strong>
           <strong>Pfad 1 (Empfohlen · <code>.lzf</code> Parität):</strong> Schützt bestehende AES-256-verschlüsselte <code>.7z</code>/<code>.zip</code>-Archive mit zusätzlicher Reparatur-Parität, ohne das Archiv zu verändern oder das Passwort an LZLab zu übergeben — intakte <code>.7z</code>-Dateien bleiben 100 % unabhängig mit 7-Zip wiederherstellbar.
-          <strong>Pfad 2 (Test/Benchmark · <code>.lzl + .lzr</code>):</strong> Schneller Zstandard-Container + Parität (<em>LZLab 0.5.0 enthält noch keine Verschlüsselung — nur bei explizit deaktivierter Job-Verschlüsselung wählbar</em>).
+          <strong>Pfad 2 (Test/Benchmark · <code>.lzl + .lzr</code>):</strong> Schneller Container mit <strong>Zstd 2 (Standard)</strong>, <strong>Zstd Fast 1</strong> oder <strong>LZ4</strong> + Parität (<em>LZLab 0.7.1 enthält noch keine Verschlüsselung — nur bei explizit deaktivierter Job-Verschlüsselung wählbar</em>).
         {% else %}
-          <strong>Two optional Beta paths powered by your own external <code>lzlab</code> 0.5.0 CLI (not bundled with DB2WORM):</strong>
+          <strong>Two optional Beta paths powered by your own external <code>lzlab</code> 0.7.1 binary (CLI 3 · not bundled with DB2WORM):</strong>
           <strong>Path 1 (Recommended · <code>.lzf</code> parity):</strong> Protects existing AES-256-encrypted <code>.7z</code>/<code>.zip</code> archives with detached repair parity without modifying the archive or passing any password to LZLab — intact <code>.7z</code> files remain 100% restorable with 7-Zip alone.
-          <strong>Path 2 (Benchmark/Eval · <code>.lzl + .lzr</code>):</strong> Fast Zstandard container + paired parity (<em>LZLab 0.5.0 has no encryption yet — strictly blocked unless job encryption is explicitly turned off</em>).
+          <strong>Path 2 (Benchmark/Eval · <code>.lzl + .lzr</code>):</strong> Fast container supporting <strong>Zstd 2 (Default)</strong>, <strong>Zstd Fast 1</strong>, or <strong>LZ4</strong> + paired parity (<em>LZLab 0.7.1 has no encryption yet — strictly blocked unless job encryption is explicitly turned off</em>).
         {% endif %}
       </div>
 
       <input type="hidden" name="lzlab_enabled_beta_present" value="1" />
       <label class="check-row">
         <input id="lzlab_enabled_beta" type="checkbox" name="lzlab_enabled_beta" value="true"{% if cfg_lzlab_enabled_beta %} checked{% endif %} aria-describedby="lzlab-beta-desc" onchange="toggleLzLabSettings()" />
-        <span><strong>{% if is_de %}LZLab 0.5.0 Beta-Integration aktivieren (Opt-In für Paritätsschutz &amp; Benchmarks){% else %}Enable LZLab 0.5.0 Beta integration (opt-in for parity protection &amp; benchmarks){% endif %}</strong></span>
+        <span><strong>{% if is_de %}LZLab 0.7.1 Beta-Integration aktivieren (Opt-In für Paritätsschutz &amp; Benchmarks){% else %}Enable LZLab 0.7.1 Beta integration (opt-in for parity protection &amp; benchmarks){% endif %}</strong></span>
       </label>
 
       <div id="lzlab-controls-wrap" class="vault-inline-box{% if !cfg_lzlab_enabled_beta %} optional-dim{% endif %}">
         <div class="field-grid-2">
           <div class="field">
             <label class="field-label" for="lzlab_binary_path">
-              {% if is_de %}Pfad zur externen <code>lzlab</code>-Binary (0.5.0){% else %}External <code>lzlab</code> 0.5.0 Binary Path{% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Vollständiger Pfad zur selbst bereitgestellten lzlab-0.5.0-Datei (z. B. C:\Tools\lzlab\lzlab.exe oder /usr/local/bin/lzlab). Leer = automatische Suche im PATH.{% else %}Absolute path to your user-supplied lzlab 0.5.0 executable (e.g. C:\Tools\lzlab\lzlab.exe or /usr/local/bin/lzlab). Leave blank to search PATH.{% endif %}">?</span>
+              {% if is_de %}Pfad zur externen <code>lzlab</code>-Binary (0.7.1){% else %}External <code>lzlab</code> 0.7.1 Binary Path{% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Vollständiger Pfad zur selbst bereitgestellten lzlab-0.7.1-Datei (CLI 3, z. B. C:\Tools\lzlab\lzlab.exe oder /usr/local/bin/lzlab). Leer = automatische Suche im PATH.{% else %}Absolute path to your user-supplied lzlab 0.7.1 (CLI 3) executable (e.g. C:\Tools\lzlab\lzlab.exe or /usr/local/bin/lzlab). Leave blank to search PATH.{% endif %}">?</span>
             </label>
             <input id="lzlab_binary_path" type="text" name="lzlab_binary_path" value="{{ cfg_lzlab_binary_path }}" placeholder="C:\Tools\lzlab\lzlab.exe / /usr/local/bin/lzlab" autocorrect="off" autocapitalize="none" spellcheck="false" />
           </div>
@@ -2750,8 +2750,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         badge.className = 'badge badge-ok';
         badge.textContent = IS_DE ? '✓ Self-Test verifiziert' : '✓ Self-Test Verified';
       }
+      const codecsTxt = Array.isArray(data.codecs) && data.codecs.length ? data.codecs.join(', ') : 'zstd';
       showInlineResult('lzlab-test-result', true, data.summary || 'LZLab OK', [
-        'Version: ' + (data.version || '?') + ' · SIMD: ' + (data.simd_path || 'portable'),
+        'Version: ' + (data.version || '?') + ' (CLI ' + (data.cli || '?') + ') · Codecs: ' + codecsTxt + ' · SIMD: ' + (data.simd_path || 'portable'),
         'SHA-256: ' + (data.binary_sha256 || '—'),
         'op=' + (data.operation_id || '')
       ]);

@@ -16,13 +16,13 @@ use db2worm_catalog::{
 };
 use db2worm_core::{
     ArchiveCodec, AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine,
-    DiskGuardConfig, LZLAB_DEFAULT_PARITY_K, LZLAB_DEFAULT_ZSTD_LEVEL, LzLabProfile,
-    MANIFEST_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION_V2, MsSqlLsnMetadata, NetworkProfile,
-    OperationId, PgGlobalsStatus, RecoveryProtectionStatus, RecoverySidecarFormat,
-    RecoverySidecarMetadata, SecretString, WormProtectionLevel, check_available_space,
-    estimate_lzlab_lzf_bytes, estimate_lzlab_lzl_and_lzr_upper_bounds,
+    DiskGuardConfig, LZLAB_DEFAULT_PARITY_K, LZLAB_DEFAULT_ZSTD_LEVEL, LzLabArchiveVariant,
+    LzLabCodec, LzLabProfile, MANIFEST_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION_V2,
+    MsSqlLsnMetadata, NetworkProfile, OperationId, PgGlobalsStatus, RecoveryProtectionStatus,
+    RecoverySidecarFormat, RecoverySidecarMetadata, SecretString, WormProtectionLevel,
+    check_available_space, estimate_lzlab_lzf_bytes, estimate_lzlab_lzl_and_lzr_upper_bounds,
     required_compression_staging_bytes, required_staging_bytes, sanitize_identifier, sha256_file,
-    sha256_file_with_cancel, validate_lzlab_job_settings,
+    sha256_file_with_cancel, validate_lzlab_job_settings_with_codec,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, ReconstructedDbTimeline, RestoreError, RestorePhaseCallback,
@@ -33,8 +33,9 @@ use db2worm_restore::{
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
-    S3ObjectLockMode, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError, UploadOptions,
-    extract_host_from_endpoint, join_rel, normalize_rel_path, upload_backup_atomic_with_options,
+    S3ObjectLockMode, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError,
+    TransferDirection, TransferProgressCallback, UploadOptions, extract_host_from_endpoint,
+    join_rel, normalize_rel_path, upload_backup_atomic_with_progress,
 };
 use db2worm_tailscale::{PreflightReport, TailscaleConfig, run_preflight};
 use serde::{Deserialize, Serialize};
@@ -885,6 +886,8 @@ pub struct PendingUploadRecord {
     pub local_recovery_sidecar_path: Option<PathBuf>,
     #[serde(default)]
     pub lzlab_profile: LzLabProfile,
+    #[serde(default)]
+    pub lzlab_codec: LzLabCodec,
     #[serde(default = "default_pending_lzlab_zstd_level")]
     pub lzlab_zstd_level: u8,
     #[serde(default)]
@@ -1239,6 +1242,19 @@ async fn reconstruct_native_from_plaintext_archive(
     Ok(())
 }
 
+fn make_transfer_progress_callback(
+    progress: Option<&crate::JobProgressHandle>,
+    archive_label: String,
+) -> Option<TransferProgressCallback> {
+    let handle = progress?.clone();
+    Some(Arc::new(move |ev| {
+        if ev.direction == TransferDirection::VerifyRead && ev.bytes_done == 0 {
+            handle.set_phase("verifying_remote", Some(archive_label.clone()));
+        }
+        handle.update_transfer_progress(ev.direction, ev.bytes_done, ev.total_bytes);
+    }))
+}
+
 /// Same as [`replay_pending_uploads_for_source`], optionally enforcing Layer 2 pre-compression
 /// DiskGuard and the 5-second emergency disk-floor watchdog when compressing pending `.trn`/`.bak`
 /// segments (such as a committed regular MS SQL `FULL` whose initial compression aborted on low disk).
@@ -1253,6 +1269,36 @@ pub async fn replay_pending_uploads_with_disk_guard(
     archive_password: Option<&SecretString>,
     observed_worm_level: WormProtectionLevel,
     disk_guard: Option<&DiskGuardConfig>,
+) -> Result<usize, PipelineError> {
+    replay_pending_uploads_with_disk_guard_and_progress(
+        cfg,
+        archiver,
+        backend,
+        catalog,
+        database_name,
+        source_id,
+        archive_password,
+        observed_worm_level,
+        disk_guard,
+        None,
+    )
+    .await
+}
+
+/// Same as [`replay_pending_uploads_with_disk_guard`], additionally publishing live upload &
+/// remote SHA-256 verification progress to `progress` so replayed multi-GB segments remain visible in the UI.
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_pending_uploads_with_disk_guard_and_progress(
+    cfg: &DaemonConfig,
+    archiver: Option<&SevenZipArchiver>,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: Option<&str>,
+    source_id: Option<&str>,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: Option<&DiskGuardConfig>,
+    progress: Option<&crate::JobProgressHandle>,
 ) -> Result<usize, PipelineError> {
     let pending = list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?;
     if pending.is_empty() {
@@ -1542,11 +1588,12 @@ pub async fn replay_pending_uploads_with_disk_guard(
                             ..Default::default()
                         };
                         let packed = match lz
-                            .pack_verified(
+                            .pack_verified_with_codec(
                                 &rec.local_native_path,
                                 &out_lzl,
                                 &out_lzr,
                                 rec.lzlab_profile,
+                                rec.lzlab_codec,
                                 rec.lzlab_zstd_level,
                                 eff_k,
                                 &replay_hooks,
@@ -1820,6 +1867,12 @@ pub async fn replay_pending_uploads_with_disk_guard(
                     archive_codec: v2_codec,
                     original_sha256: v2_orig_sha,
                     recovery_sidecar: v2_sidecar,
+                    lzlab_variant: (v2_codec == Some(ArchiveCodec::LzLabV1)).then_some(
+                        LzLabArchiveVariant {
+                            profile: rec.lzlab_profile,
+                            codec: rec.lzlab_codec,
+                        },
+                    ),
                 };
                 let archive_durable = sync_verified_archive_durable(
                     rec.archive_format,
@@ -1936,15 +1989,27 @@ pub async fn replay_pending_uploads_with_disk_guard(
                 allow_idempotent_retry: true,
                 ..Default::default()
             };
+            let replay_label = format!("Replay: {}", manifest.archive_file_name);
+            if let Some(p) = progress {
+                p.set_protected_phase(Some(crate::ProtectedCancelPhase::Uploading));
+                p.set_phase("uploading", Some(replay_label.clone()));
+            }
             let upload_started = Instant::now();
-            let _ = upload_backup_atomic_with_options(
+            let progress_cb = make_transfer_progress_callback(progress, replay_label);
+            let upload_res = upload_backup_atomic_with_progress(
                 backend,
                 &cfg.storage.subdir,
                 &local_archive_path,
                 &manifest,
                 &upload_opts,
+                progress_cb,
             )
-            .await?;
+            .await;
+            if let Some(p) = progress {
+                p.clear_transfer_progress();
+                p.set_protected_phase(None);
+            }
+            let _ = upload_res?;
             let upload_elapsed = upload_started.elapsed();
             let throughput =
                 format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
@@ -2063,13 +2128,15 @@ pub struct PipelineExecutionOptions {
     pub preflight_already_verified: bool,
     /// Optional live coordinator handle for phase/PID/staging progress and cooperative cancellation.
     pub progress: Option<crate::JobProgressHandle>,
-    /// LZLab 0.5.0 compression profile (`compact`/`lean`/`ratio`) when `archive_format = LzLab` (Beta).
+    /// LZLab 0.7.1 compression profile (`compact`/`lean`/`ratio`) when `archive_format = LzLab` (Beta).
     pub lzlab_profile: LzLabProfile,
+    /// LZLab 0.7.1 codec preset (`zstd`/`zstd_fast1`/`lz4`) when `archive_format = LzLab` (Beta).
+    pub lzlab_codec: LzLabCodec,
     /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab` (Beta).
     pub lzlab_zstd_level: u8,
     /// Optional LZLab parity group size `K` (`8`/`16`/`32`/`64`) generating `.lzf` or `.lzr` sidecar (Beta).
     pub recovery_parity_k: Option<u8>,
-    /// Optional pre-resolved external LZLab 0.5.0 CLI adapter.
+    /// Optional pre-resolved external LZLab 0.7.1 (CLI 3) binary adapter.
     pub lzlab: Option<LzLabArchiver>,
 }
 
@@ -2087,6 +2154,7 @@ impl Default for PipelineExecutionOptions {
             preflight_already_verified: false,
             progress: None,
             lzlab_profile: LzLabProfile::Compact,
+            lzlab_codec: LzLabCodec::Zstd,
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
             recovery_parity_k: None,
             lzlab: None,
@@ -2159,7 +2227,10 @@ pub async fn execute_backup_pipeline_with_options(
 
     // 1. Network Pre-Flight Gate (TailscaleStrict or OfflineLan)
     if !opts.preflight_already_verified {
-        check_network_gate(cfg).await?;
+        let report = check_network_gate(cfg).await?;
+        if let (Some(p), Some(mode)) = (&opts.progress, &report.target_link_mode) {
+            p.set_network_path(Some(mode.summary_label()), mode.is_relayed());
+        }
     }
 
     // 1b. Fail-closed encryption & LZLab Beta gates BEFORE touching database or staging disk (#58, #89)
@@ -2174,9 +2245,11 @@ pub async fn execute_backup_pipeline_with_options(
             return Err(PipelineError::MissingArchivePassword);
         }
     }
-    validate_lzlab_job_settings(
+    validate_lzlab_job_settings_with_codec(
         opts.archive_format == ArchiveFormat::LzLab,
         cfg.encrypt_archives,
+        opts.lzlab_profile,
+        opts.lzlab_codec,
         opts.lzlab_zstd_level,
         opts.recovery_parity_k,
         cfg.lzlab.enabled_beta,
@@ -2190,7 +2263,7 @@ pub async fn execute_backup_pipeline_with_options(
                     .map_err(PipelineError::Producer)?
                     .ok_or_else(|| {
                         PipelineError::Producer(
-                        "LZLab Beta is requested, but no external `lzlab` 0.5.0 CLI is configured"
+                        "LZLab Beta is requested, but no external `lzlab` 0.7.1 CLI is configured"
                             .to_string(),
                     )
                     })?,
@@ -2207,7 +2280,7 @@ pub async fn execute_backup_pipeline_with_options(
     // interrupted committed LOG or regular MS SQL FULL base for this DB so LSN and differential
     // chains remain intact (#20, #115)!
     if !opts.preflight_already_verified && !copy_only {
-        replay_pending_uploads_with_disk_guard(
+        replay_pending_uploads_with_disk_guard_and_progress(
             cfg,
             archiver,
             backend,
@@ -2217,6 +2290,7 @@ pub async fn execute_backup_pipeline_with_options(
             archive_password,
             observed_worm_level,
             Some(disk_guard),
+            opts.progress.as_ref(),
         )
         .await?;
     }
@@ -2252,6 +2326,7 @@ pub async fn execute_backup_pipeline_with_options(
             if let Some(ref p) = self.0 {
                 p.set_active_pid(None);
                 p.set_staging_dir(None);
+                p.clear_transfer_progress();
                 p.set_protected_phase(None);
             }
         }
@@ -2443,6 +2518,7 @@ pub async fn execute_backup_pipeline_with_options(
             local_archive_path: None,
             local_recovery_sidecar_path: None,
             lzlab_profile: opts.lzlab_profile,
+            lzlab_codec: opts.lzlab_codec,
             lzlab_zstd_level: opts.lzlab_zstd_level,
             recovery_parity_k: opts.recovery_parity_k,
             manifest: None,
@@ -2532,12 +2608,34 @@ pub async fn execute_backup_pipeline_with_options(
                 )
             })?;
             let eff_k = opts.recovery_parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
-            // Enforce conservative `.lzl` + 2×`.lzr` staging space ceiling BEFORE spawning `lzlab`.
+            // Enforce conservative `.lzl` + 2×`.lzr` staging space ceiling (and query `lzlab plan`
+            // preflight for exact RAM/disk ceilings) BEFORE spawning `lzlab pack-verified`.
             let (a_max, r_max) =
                 estimate_lzlab_lzl_and_lzr_upper_bounds(produced.original_size_bytes, eff_k)
                     .map_err(PipelineError::Producer)?;
-            let lz_required = a_max
-                .saturating_add(r_max.saturating_mul(2))
+            let mut planned_extra = a_max.saturating_add(r_max.saturating_mul(2));
+            if let Ok(plan) = lz
+                .plan_pack(
+                    opts.lzlab_profile,
+                    opts.lzlab_codec,
+                    opts.lzlab_zstd_level,
+                    produced.original_size_bytes,
+                    eff_k,
+                )
+                .await
+            {
+                planned_extra = planned_extra.max(plan.extra_disk_bytes);
+                info!(
+                    op_id = %op_id,
+                    db = %produced.database_name,
+                    codec = %plan.codec,
+                    estimated_mib = plan.estimated_mib,
+                    extra_disk_bytes = plan.extra_disk_bytes,
+                    workers = plan.workers,
+                    "LZLab 0.7.1 preflight plan verified"
+                );
+            }
+            let lz_required = planned_extra
                 .saturating_add(reserve_for_backup_kind(disk_guard, produced.backup_kind));
             if let Err(err) = check_available_space(&staging_dir, lz_required) {
                 return match err {
@@ -2567,10 +2665,10 @@ pub async fn execute_backup_pipeline_with_options(
                     p.set_phase(
                         phase,
                         Some(format!(
-                            "{} (LZLab {} L{}, K={eff_k})",
+                            "{} (LZLab {} {}, K={eff_k})",
                             produced.database_name,
                             opts.lzlab_profile.as_str(),
-                            opts.lzlab_zstd_level
+                            opts.lzlab_codec.cli_token(opts.lzlab_zstd_level),
                         )),
                     );
                 }
@@ -2603,11 +2701,12 @@ pub async fn execute_backup_pipeline_with_options(
                     .then_some((staging_dir.as_path(), emergency_floor)),
             };
             let packed = match lz
-                .pack_verified(
+                .pack_verified_with_codec(
                     &produced.local_file_path,
                     &lzl_path,
                     &lzr_path,
                     opts.lzlab_profile,
+                    opts.lzlab_codec,
                     opts.lzlab_zstd_level,
                     eff_k,
                     &hooks,
@@ -2777,7 +2876,7 @@ pub async fn execute_backup_pipeline_with_options(
         }
     };
 
-    // Path 1 (LZLab 0.5.0 Beta): Attach detached `.lzf` (`LZRF01`) parity protection to an existing
+    // Path 1 (LZLab 0.7.1 Beta): Attach detached `.lzf` (`LZRF01`) parity protection to an existing
     // sealed `.7z`/`.zip`/raw backup without touching encryption or modifying the archive bytes.
     if opts.archive_format != ArchiveFormat::LzLab
         && let Some(parity_k) = opts.recovery_parity_k
@@ -2941,6 +3040,12 @@ pub async fn execute_backup_pipeline_with_options(
         archive_codec: v2_archive_codec,
         original_sha256: v2_original_sha256,
         recovery_sidecar: v2_recovery_sidecar,
+        lzlab_variant: (v2_archive_codec == Some(ArchiveCodec::LzLabV1)).then_some(
+            LzLabArchiveVariant {
+                profile: opts.lzlab_profile,
+                codec: opts.lzlab_codec,
+            },
+        ),
     };
 
     // Persist the verified archive (+ optional parity sidecar) BEFORE updating `pending_uploads` or
@@ -2996,14 +3101,20 @@ pub async fn execute_backup_pipeline_with_options(
         ..Default::default()
     };
     let upload_started = Instant::now();
-    let uploaded = upload_backup_atomic_with_options(
+    let progress_cb =
+        make_transfer_progress_callback(opts.progress.as_ref(), manifest.archive_file_name.clone());
+    let uploaded = upload_backup_atomic_with_progress(
         backend,
         &cfg.storage.subdir,
         &local_archive_path,
         &manifest,
         &upload_opts,
+        progress_cb,
     )
     .await?;
+    if let Some(ref p) = opts.progress {
+        p.clear_transfer_progress();
+    }
     let upload_elapsed = upload_started.elapsed();
     let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
     let upload_throughput = format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
@@ -5362,17 +5473,19 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         let upload_opts = UploadOptions {
             subfolder_per_database: true,
             ..Default::default()
         };
-        let _ = upload_backup_atomic_with_options(
+        let _ = upload_backup_atomic_with_progress(
             &backend,
             "DB2WORM",
             &tmp_local,
             &manifest,
             &upload_opts,
+            None,
         )
         .await
         .unwrap();
@@ -5398,6 +5511,7 @@ mod tests {
             local_archive_path: None,
             local_recovery_sidecar_path: None,
             lzlab_profile: LzLabProfile::Compact,
+            lzlab_codec: LzLabCodec::Zstd,
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
             recovery_parity_k: None,
             manifest: Some(manifest),
@@ -5630,6 +5744,7 @@ mod tests {
                 local_archive_path: None,
                 local_recovery_sidecar_path: None,
                 lzlab_profile: LzLabProfile::Compact,
+                lzlab_codec: LzLabCodec::Zstd,
                 lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
                 recovery_parity_k: None,
                 manifest: None,
@@ -6550,6 +6665,7 @@ mod tests {
             &PipelineExecutionOptions {
                 archive_format: ArchiveFormat::LzLab,
                 lzlab_profile: LzLabProfile::Compact,
+                lzlab_codec: LzLabCodec::ZstdFast1,
                 lzlab_zstd_level: 2,
                 recovery_parity_k: Some(32),
                 local_backup_copy_dir: Some(mirror_dir.clone()),
@@ -6561,6 +6677,10 @@ mod tests {
         .unwrap();
         assert_eq!(lzl_out.manifest.schema_version, MANIFEST_SCHEMA_VERSION_V2);
         assert_eq!(lzl_out.manifest.archive_codec, Some(ArchiveCodec::LzLabV1));
+        assert_eq!(
+            lzl_out.manifest.effective_lzlab_codec(),
+            Some(LzLabCodec::ZstdFast1)
+        );
         assert!(lzl_out.manifest.original_sha256.is_some());
         let lzr_meta = lzl_out.manifest.recovery_sidecar.as_ref().unwrap();
         assert_eq!(lzr_meta.format, RecoverySidecarFormat::Lzlr01);

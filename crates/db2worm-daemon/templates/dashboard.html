@@ -35,6 +35,23 @@
 </div>
 {% endif %}
 
+<!-- LIVE ACTIVE BACKUP / UPLOAD PROGRESS BANNER (auto-hidden when idle) -->
+<section id="dashboard-live-transfer-banner" class="card live-transfer-banner hidden" role="status" aria-live="polite">
+  <div class="live-transfer-banner-head">
+    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+      <span class="badge badge-info live-phase-pill">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span id="dash-live-banner-count">{% if is_de %}Aktiver Job{% else %}Active Job{% endif %}</span>
+      </span>
+      <strong id="dash-live-banner-title">{% if is_de %}Live-Fortschritt &amp; WORM-Übertragung{% else %}Live Progress &amp; WORM Transfer{% endif %}</strong>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}#live-activity">
+      {% if is_de %}Alle Live-Jobs öffnen →{% else %}Open Live Monitor →{% endif %}
+    </a>
+  </div>
+  <div id="dash-live-banner-items" class="live-transfer-banner-items"></div>
+</section>
+
 <!-- SERVER OVERVIEW & HEALTH CHECK CARD -->
 <div class="card">
   <div class="card-header">
@@ -423,5 +440,142 @@
       btn.disabled = false;
     }
   }
+
+  // Live WORM upload & background job banner on Overview
+  (function initDashboardLiveBanner() {
+    const DASH_IS_DE = {% if is_de %}true{% else %}false{% endif %};
+    const banner = document.getElementById('dashboard-live-transfer-banner');
+    const itemsEl = document.getElementById('dash-live-banner-items');
+    const countEl = document.getElementById('dash-live-banner-count');
+    if (!banner || !itemsEl) return;
+    let pollTimer = null;
+
+    function fmtBytes(b) {
+      const n = Number(b);
+      if (!Number.isFinite(n) || n < 0) return '—';
+      if (n < 1024) return n + ' B';
+      const u = ['KiB', 'MiB', 'GiB', 'TiB'];
+      let v = n / 1024, i = 0;
+      while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+      return v.toFixed(v >= 100 ? 1 : 2) + ' ' + u[i];
+    }
+    function fmtDur(secs) {
+      const s = Math.max(0, Math.floor(Number(secs) || 0));
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+      if (h > 0) return h + 'h ' + m + 'm ' + r + 's';
+      if (m > 0) return m + 'm ' + r + 's';
+      return r + 's';
+    }
+    function renderBanner(jobs, serverNowMs) {
+      const active = (jobs || []).filter(function (j) {
+        return !j.finished_at_utc && (j.state === 'running' || j.state === 'queued' || j.state === 'cancelling');
+      });
+      if (!active.length) {
+        banner.classList.add('hidden');
+        banner.classList.remove('is-stalled', 'is-relayed');
+        itemsEl.textContent = '';
+        return false;
+      }
+      let anyStalled = false;
+      let anyRelayed = false;
+      if (countEl) {
+        countEl.textContent = DASH_IS_DE
+          ? (active.length === 1 ? '1 Job aktiv' : active.length + ' Jobs aktiv')
+          : (active.length === 1 ? '1 active job' : active.length + ' active jobs');
+      }
+      itemsEl.textContent = '';
+      active.slice(0, 3).forEach(function (j) {
+        const card = document.createElement('div');
+        card.className = 'live-transfer-item';
+        const top = document.createElement('div');
+        top.className = 'transfer-meta';
+        const name = document.createElement('strong');
+        name.textContent = j.job_name || j.job_id || j.action;
+        top.appendChild(name);
+        const phase = document.createElement('span');
+        phase.className = 'muted';
+        const startMs = Date.parse(j.started_at_utc || '');
+        const elap = Number.isFinite(startMs) ? Math.max(0, (serverNowMs - startMs) / 1000) : 0;
+        phase.textContent = (j.phase || j.state) + (j.current_db ? ' · ' + j.current_db : '') + ' · ' + fmtDur(elap);
+        top.appendChild(phase);
+        const netPath = (j.transfer && j.transfer.network_path) || j.network_path;
+        const netRelayed = Boolean((j.transfer && j.transfer.network_relayed) || j.network_relayed);
+        if (netRelayed) anyRelayed = true;
+        if (netPath) {
+          const np = document.createElement('span');
+          np.className = 'badge ' + (netRelayed ? 'badge-warn' : 'badge-ok');
+          np.textContent = (netRelayed ? '⚠ ' : '') + netPath;
+          top.appendChild(np);
+        }
+        card.appendChild(top);
+
+        if (j.transfer) {
+          const tr = j.transfer;
+          if (tr.stalled) anyStalled = true;
+          const pct = Math.max(0, Math.min(100, Number(tr.percent || 0)));
+          const bar = document.createElement('progress');
+          bar.className = 'transfer-progress' + (tr.stalled ? ' is-stalled' : (netRelayed ? ' is-relayed' : ''));
+          bar.max = 100;
+          bar.value = pct;
+          bar.style.marginTop = '6px';
+          bar.setAttribute('aria-label', (j.job_name || 'Transfer') + ' ' + pct.toFixed(1) + '%');
+          card.appendChild(bar);
+
+          const meta = document.createElement('div');
+          meta.className = 'transfer-meta mono';
+          meta.style.marginTop = '4px';
+          const lbl = tr.direction === 'verify_read' ? 'Verify' : 'Upload';
+          let txt = lbl + ': ' + fmtBytes(tr.bytes_done) + ' / ' + fmtBytes(tr.total_bytes) + ' (' + pct.toFixed(1) + '%)';
+          const spd = Number(tr.throughput_mb_s || 0);
+          if (spd > 0) txt += ' · ' + spd.toFixed(1) + ' MB/s (' + Number(tr.throughput_mbit_s || 0).toFixed(0) + ' Mbit/s)';
+          if (!tr.stalled && tr.eta_secs !== undefined && tr.eta_secs !== null) txt += ' · ETA ' + fmtDur(tr.eta_secs);
+          const s = document.createElement('span');
+          s.textContent = txt;
+          meta.appendChild(s);
+          if (tr.stalled) {
+            const st = document.createElement('span');
+            st.className = 'badge badge-err';
+            st.textContent = DASH_IS_DE ? ('Stockt (' + fmtDur(tr.stall_secs || 0) + ')') : ('Stalled (' + fmtDur(tr.stall_secs || 0) + ')');
+            meta.appendChild(st);
+          }
+          card.appendChild(meta);
+        } else if (j.phase_detail) {
+          const det = document.createElement('div');
+          det.className = 'small muted mono';
+          det.style.marginTop = '4px';
+          det.textContent = j.phase_detail;
+          card.appendChild(det);
+        }
+        itemsEl.appendChild(card);
+      });
+      banner.classList.toggle('is-stalled', anyStalled);
+      banner.classList.toggle('is-relayed', !anyStalled && anyRelayed);
+      banner.classList.remove('hidden');
+      return true;
+    }
+
+    async function poll() {
+      clearTimeout(pollTimer);
+      if (document.hidden) return;
+      let delay = 15000;
+      try {
+        const resp = await fetch('/api/jobs', { cache: 'no-store' });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.ok && Array.isArray(data.jobs)) {
+            const srvNow = Date.parse(data.server_now_utc || '');
+            const hasActive = renderBanner(data.jobs, Number.isFinite(srvNow) ? srvNow : Date.now());
+            if (hasActive) delay = 3000;
+          }
+        }
+      } catch (_) {}
+      if (!document.hidden) pollTimer = setTimeout(poll, delay);
+    }
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) clearTimeout(pollTimer);
+      else poll();
+    });
+    poll();
+  })();
 </script>
 {% endblock %}

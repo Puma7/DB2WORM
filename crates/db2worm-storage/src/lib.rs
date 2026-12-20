@@ -2,18 +2,22 @@ pub mod backend;
 pub mod error;
 pub mod local;
 pub mod profiles;
+mod progress;
 pub mod protocol;
 pub mod s3;
 pub mod smb3;
 
-pub use backend::{RemoteEntry, StorageBackend, join_rel, normalize_rel_path};
+pub use backend::{
+    RemoteEntry, StorageBackend, TransferDirection, TransferProgress, TransferProgressCallback,
+    join_rel, normalize_rel_path,
+};
 pub use error::StorageError;
 pub use local::LocalStorageBackend;
 pub use profiles::{NasVendorProfile, ProfileAssessment};
 pub use protocol::{
     DEFAULT_MAX_STUCK_PART_BYTES, DEFAULT_PART_STALE_AGE_SECS, UploadOptions, UploadOutcome,
     WormProbeResult, reconstruct_manifests_in_dir, run_worm_probe, upload_backup_atomic,
-    upload_backup_atomic_with_options,
+    upload_backup_atomic_with_options, upload_backup_atomic_with_progress,
 };
 pub use s3::{
     DEFAULT_S3_MULTIPART_PART_BYTES, ListObjectsPage, ObjectLockStatus, ObjectVersionEntry,
@@ -74,6 +78,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         }
     }
 
@@ -2074,5 +2079,176 @@ mod tests {
         assert_eq!(rebuilt[0], manifest);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn storage_progress_callbacks_cover_default_trait_local_and_direct_put_paths() {
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        // Minimal wrapper relying strictly on `StorageBackend`'s default `_with_progress` methods
+        // (and configurable direct-put mode) so every default branch in `backend.rs` & `protocol.rs` is exercised.
+        struct DefaultTraitWrapper {
+            inner: LocalStorageBackend,
+            direct_put: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for DefaultTraitWrapper {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.inner.list_dir(rel_dir).await
+            }
+            async fn write_file_from_local(
+                &self,
+                local_path: &Path,
+                rel_dest: &str,
+            ) -> Result<u64, StorageError> {
+                self.inner.write_file_from_local(local_path, rel_dest).await
+            }
+            async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+                self.inner.write_bytes(rel_dest, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(rel_path).await
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(rel_path).await
+            }
+            async fn rename_no_replace(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(from_rel, to_rel).await
+            }
+            async fn overwrite_existing(
+                &self,
+                rel_path: &str,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(rel_path, data).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(rel_path).await
+            }
+            fn supports_atomic_direct_put(&self) -> bool {
+                self.direct_put
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("prog_full.7z");
+        let payload = vec![0x5Au8; 160 * 1024];
+        std::fs::write(&src, &payload).unwrap();
+        let (src_sha, src_len) = sha256_file(&src).unwrap();
+
+        // 1. Default trait methods emit exact Upload + VerifyRead completion events
+        let wrap = DefaultTraitWrapper {
+            inner: LocalStorageBackend::new(dir.path().join("default_root")).unwrap(),
+            direct_put: false,
+        };
+        let events: Arc<Mutex<Vec<TransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let cb: TransferProgressCallback = Arc::new(move |ev| sink.lock().unwrap().push(ev));
+        let written = wrap
+            .write_file_from_local_with_progress(
+                &src,
+                "a.7z",
+                Some(&src_sha),
+                Some(Arc::clone(&cb)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(written, src_len);
+        let (got_sha, got_len) = wrap
+            .compute_remote_sha256_with_progress("a.7z", Some(Arc::clone(&cb)))
+            .await
+            .unwrap();
+        assert_eq!(got_sha, src_sha);
+        assert_eq!(got_len, src_len);
+        {
+            let evs = events.lock().unwrap();
+            assert_eq!(evs.len(), 2);
+            assert_eq!(
+                evs[0],
+                TransferProgress {
+                    direction: TransferDirection::Upload,
+                    bytes_done: src_len,
+                    total_bytes: src_len,
+                }
+            );
+            assert_eq!(
+                evs[1],
+                TransferProgress {
+                    direction: TransferDirection::VerifyRead,
+                    bytes_done: src_len,
+                    total_bytes: src_len,
+                }
+            );
+        }
+
+        // 2. Non-direct-put `upload_backup_atomic_with_progress` emits both Upload & VerifyRead events
+        let local_backend = LocalStorageBackend::new(dir.path().join("local_root")).unwrap();
+        let m1 = sample_manifest_kind(&src, "ProgDB", BackupKind::Full, "prog_full.7z");
+        let local_events: Arc<Mutex<Vec<TransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink2 = Arc::clone(&local_events);
+        let cb2: TransferProgressCallback = Arc::new(move |ev| sink2.lock().unwrap().push(ev));
+        upload_backup_atomic_with_progress(
+            &local_backend,
+            "DB2WORM",
+            &src,
+            &m1,
+            &UploadOptions::default(),
+            Some(cb2),
+        )
+        .await
+        .unwrap();
+        {
+            let evs = local_events.lock().unwrap();
+            assert!(
+                evs.iter()
+                    .any(|e| e.direction == TransferDirection::Upload && e.bytes_done == src_len)
+            );
+            assert!(
+                evs.iter().any(
+                    |e| e.direction == TransferDirection::VerifyRead && e.bytes_done == src_len
+                )
+            );
+        }
+
+        // 3. Direct-put `upload_backup_atomic_with_progress` emits Upload AND post-publish VerifyRead events!
+        let direct_wrap = DefaultTraitWrapper {
+            inner: LocalStorageBackend::new(dir.path().join("direct_root")).unwrap(),
+            direct_put: true,
+        };
+        let m2 = sample_manifest_kind(&src, "DirectDB", BackupKind::Full, "direct_full.7z");
+        let direct_events: Arc<Mutex<Vec<TransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink3 = Arc::clone(&direct_events);
+        let cb3: TransferProgressCallback = Arc::new(move |ev| sink3.lock().unwrap().push(ev));
+        upload_backup_atomic_with_progress(
+            &direct_wrap,
+            "DB2WORM",
+            &src,
+            &m2,
+            &UploadOptions::default(),
+            Some(cb3),
+        )
+        .await
+        .unwrap();
+        {
+            let evs = direct_events.lock().unwrap();
+            assert!(
+                evs.iter()
+                    .any(|e| e.direction == TransferDirection::Upload && e.bytes_done == src_len)
+            );
+            assert!(
+                evs.iter().any(
+                    |e| e.direction == TransferDirection::VerifyRead && e.bytes_done == src_len
+                )
+            );
+        }
     }
 }

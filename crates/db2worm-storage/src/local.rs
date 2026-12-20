@@ -8,8 +8,12 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path, temp_download_path};
+use crate::backend::{
+    RemoteEntry, StorageBackend, TransferDirection, TransferProgressCallback, normalize_rel_path,
+    temp_download_path,
+};
 use crate::error::StorageError;
+use crate::progress::ProgressThrottle;
 
 const LOCAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -168,8 +172,20 @@ impl StorageBackend for LocalStorageBackend {
         local_path: &Path,
         rel_dest: &str,
     ) -> Result<u64, StorageError> {
+        self.write_file_from_local_with_progress(local_path, rel_dest, None, None)
+            .await
+    }
+
+    async fn write_file_from_local_with_progress(
+        &self,
+        local_path: &Path,
+        rel_dest: &str,
+        _expected_sha256: Option<&str>,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<u64, StorageError> {
         // Open source file FIRST so a missing local file never creates an empty remote `.part` (#50).
         let mut reader = tokio::fs::File::open(local_path).await?;
+        let total_expected = reader.metadata().await.map(|m| m.len()).unwrap_or(0);
         let (norm, full) = self.resolve(rel_dest).await?;
         if let Some(parent) = full.parent() {
             tokio::fs::create_dir_all(parent)
@@ -185,6 +201,8 @@ impl StorageBackend for LocalStorageBackend {
             .await
             .map_err(|err| map_local_io(&norm, err))?;
 
+        let mut throttle =
+            ProgressThrottle::new(on_progress, TransferDirection::Upload, total_expected);
         let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
         let mut total: u64 = 0;
         let copy_res: Result<(), StorageError> = async {
@@ -197,10 +215,12 @@ impl StorageBackend for LocalStorageBackend {
                     .await
                     .map_err(|err| map_local_io(&norm, err))?;
                 total = total.saturating_add(n as u64);
+                throttle.on_bytes(total);
             }
             dest.sync_all()
                 .await
                 .map_err(|err| map_local_io(&norm, err))?;
+            throttle.finish(total);
             Ok(())
         }
         .await;
@@ -334,10 +354,22 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     async fn compute_remote_sha256(&self, rel_path: &str) -> Result<(String, u64), StorageError> {
+        self.compute_remote_sha256_with_progress(rel_path, None)
+            .await
+    }
+
+    async fn compute_remote_sha256_with_progress(
+        &self,
+        rel_path: &str,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<(String, u64), StorageError> {
         let (norm, full) = self.resolve(rel_path).await?;
         let mut reader = tokio::fs::File::open(&full)
             .await
             .map_err(|err| map_local_io(&norm, err))?;
+        let total_expected = reader.metadata().await.map(|m| m.len()).unwrap_or(0);
+        let mut throttle =
+            ProgressThrottle::new(on_progress, TransferDirection::VerifyRead, total_expected);
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
         let mut total: u64 = 0;
@@ -348,7 +380,9 @@ impl StorageBackend for LocalStorageBackend {
             }
             hasher.update(&buf[..n]);
             total = total.saturating_add(n as u64);
+            throttle.on_bytes(total);
         }
+        throttle.finish(total);
         Ok((hex::encode(hasher.finalize()), total))
     }
 

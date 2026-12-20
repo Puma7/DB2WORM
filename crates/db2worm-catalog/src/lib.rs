@@ -69,6 +69,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         }
     }
 
@@ -2280,6 +2281,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
 
         let ms_upper = mk("Sales", DatabaseEngine::MsSql, BackupKind::Full, 60);

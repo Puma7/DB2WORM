@@ -202,7 +202,7 @@ jobs:
             fi
           fi
 
-          # Define all 8 critical mutation targets (db2worm-daemon split into scheduler & config for parallel speed).
+          # Define all 8 critical mutation targets (4 slowest sharded via `cargo-mutants --shard k/N` for ~3.5x faster wall time).
           # Each watch_regex covers BOTH the mutated production files AND every test file that exercises them so
           # weakened test assertions always trigger that crate's full mutation suite (AGENTS.md zero-surviving-mutants).
           read -r -d '' ALL_TARGETS <<'JSON' || true
@@ -213,14 +213,25 @@ jobs:
               "crate": "db2worm-core",
               "files": "--file crates/db2worm-core/src/manifest.rs --file crates/db2worm-core/src/hash.rs --file crates/db2worm-core/src/i18n.rs --file crates/db2worm-core/src/observability.rs",
               "extra_mutants_args": "",
+              "shard": "",
               "watch_regex": "^crates/db2worm-core/(src|tests)/"
             },
             {
-              "label": "db2worm-storage",
+              "label": "db2worm-storage (1/2)",
               "cache_key": "storage",
               "crate": "db2worm-storage",
               "files": "--file crates/db2worm-storage/src/protocol.rs --file crates/db2worm-storage/src/backend.rs --file crates/db2worm-storage/src/profiles.rs",
               "extra_mutants_args": "",
+              "shard": "0/2",
+              "watch_regex": "^crates/db2worm-storage/(src|tests)/"
+            },
+            {
+              "label": "db2worm-storage (2/2)",
+              "cache_key": "storage",
+              "crate": "db2worm-storage",
+              "files": "--file crates/db2worm-storage/src/protocol.rs --file crates/db2worm-storage/src/backend.rs --file crates/db2worm-storage/src/profiles.rs",
+              "extra_mutants_args": "",
+              "shard": "1/2",
               "watch_regex": "^crates/db2worm-storage/(src|tests)/"
             },
             {
@@ -229,6 +240,7 @@ jobs:
               "crate": "db2worm-db-mssql",
               "files": "--file crates/db2worm-db-mssql/src/chain.rs --file crates/db2worm-db-mssql/src/maintenance.rs",
               "extra_mutants_args": "",
+              "shard": "",
               "watch_regex": "^crates/db2worm-db-mssql/(src|tests)/"
             },
             {
@@ -237,14 +249,25 @@ jobs:
               "crate": "db2worm-db-postgres",
               "files": "--file crates/db2worm-db-postgres/src/chain.rs",
               "extra_mutants_args": "",
+              "shard": "",
               "watch_regex": "^crates/db2worm-db-postgres/(src|tests)/"
             },
             {
-              "label": "db2worm-catalog",
+              "label": "db2worm-catalog (1/2)",
               "cache_key": "catalog",
               "crate": "db2worm-catalog",
               "files": "--file crates/db2worm-catalog/src/forecast.rs --file crates/db2worm-catalog/src/retention.rs",
               "extra_mutants_args": "",
+              "shard": "0/2",
+              "watch_regex": "^crates/db2worm-catalog/(src|tests)/"
+            },
+            {
+              "label": "db2worm-catalog (2/2)",
+              "cache_key": "catalog",
+              "crate": "db2worm-catalog",
+              "files": "--file crates/db2worm-catalog/src/forecast.rs --file crates/db2worm-catalog/src/retention.rs",
+              "extra_mutants_args": "",
+              "shard": "1/2",
               "watch_regex": "^crates/db2worm-catalog/(src|tests)/"
             },
             {
@@ -253,22 +276,52 @@ jobs:
               "crate": "db2worm-notify",
               "files": "--file crates/db2worm-notify/src/dedup.rs",
               "extra_mutants_args": "",
+              "shard": "",
               "watch_regex": "^crates/db2worm-notify/(src|tests)/"
             },
             {
-              "label": "db2worm-daemon (scheduler)",
+              "label": "db2worm-daemon (scheduler 1/2)",
               "cache_key": "daemon-scheduler",
               "crate": "db2worm-daemon",
               "files": "--file crates/db2worm-daemon/src/scheduler.rs",
               "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-arg=--test --cargo-arg=e2e_chaos --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
+              "shard": "0/2",
               "watch_regex": "^crates/db2worm-daemon/(src/(scheduler|main)\\.rs|tests/e2e_chaos\\.rs)$"
             },
             {
-              "label": "db2worm-daemon (config)",
+              "label": "db2worm-daemon (scheduler 2/2)",
+              "cache_key": "daemon-scheduler",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/scheduler.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-arg=--test --cargo-arg=e2e_chaos --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
+              "shard": "1/2",
+              "watch_regex": "^crates/db2worm-daemon/(src/(scheduler|main)\\.rs|tests/e2e_chaos\\.rs)$"
+            },
+            {
+              "label": "db2worm-daemon (config 1/3)",
               "cache_key": "daemon-config",
               "crate": "db2worm-daemon",
               "files": "--file crates/db2worm-daemon/src/config.rs",
               "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "shard": "0/3",
+              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+            },
+            {
+              "label": "db2worm-daemon (config 2/3)",
+              "cache_key": "daemon-config",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/config.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "shard": "1/3",
+              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+            },
+            {
+              "label": "db2worm-daemon (config 3/3)",
+              "cache_key": "daemon-config",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/config.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "shard": "2/3",
               "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
             }
           ]
@@ -400,7 +453,7 @@ jobs:
   mutation-tests:
     name: Mutation Testing (${{ matrix.label }})
     needs: detect-changes
-    if: needs.detect-changes.outputs.has_mutations == 'true'
+    if: needs.detect-changes.outputs.has_mutations == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -412,10 +465,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
+      - name: Install fast linker (mold + clang)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold clang
+
       - name: Cache Cargo registry and mutation target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: mutants-${{ matrix.cache_key }}
+          shared-key: mutants-mold-${{ matrix.cache_key }}
+          save-if: ${{ matrix.shard == '' || startsWith(matrix.shard, '0/') }}
 
       - name: Install cargo-mutants and cargo-nextest
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
@@ -428,9 +485,12 @@ jobs:
           # Step-level override wins after dtolnay/rust-toolchain and Swatinem/rust-cache
           # (both write CARGO_INCREMENTAL=0 into $GITHUB_ENV), making per-mutant rebuilds ~10x faster.
           CARGO_INCREMENTAL: "1"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
           MUT_CRATE: ${{ matrix.crate }}
           MUT_FILES: ${{ matrix.files }}
           MUT_EXTRA_ARGS: ${{ matrix.extra_mutants_args }}
+          MUT_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
 
@@ -442,6 +502,9 @@ jobs:
           fi
 
           cmd=(cargo mutants --in-place --test-tool=nextest -p "$MUT_CRATE" "${file_args[@]}" --timeout 60)
+          if [[ -n "$MUT_SHARD" ]]; then
+            cmd+=(--shard "$MUT_SHARD")
+          fi
           if [[ "${#extra_args[@]}" -gt 0 ]]; then
             cmd+=("${extra_args[@]}")
           fi

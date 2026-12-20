@@ -150,6 +150,132 @@ pub use updater::{
 };
 pub use web::{AppState, build_router, csv_escape_field};
 
+/// Threshold (seconds without byte advance) after which an active storage transfer is flagged stalled.
+pub const TRANSFER_STALL_THRESHOLD_SECS: u64 = 30;
+/// Rolling window (seconds) used to calculate responsive live upload/verify throughput.
+const TRANSFER_RATE_WINDOW_SECS: i64 = 15;
+
+/// Live byte-level transfer telemetry for active WORM uploads and remote SHA-256 verification.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferProgressSnapshot {
+    /// `"upload"` or `"verify_read"`.
+    pub direction: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    /// Rolling throughput in MB/s (10^6 B/s).
+    pub throughput_mb_s: f64,
+    /// Rolling throughput in Mbit/s (`throughput_mb_s * 8.0`).
+    pub throughput_mbit_s: f64,
+    /// Estimated remaining seconds (`None` while stalled or throughput < 0.01 MB/s).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
+    /// Timestamp of the most recent byte increase.
+    pub last_progress_utc: DateTime<Utc>,
+    /// True when no byte advance occurred for >= [`TRANSFER_STALL_THRESHOLD_SECS`] while incomplete.
+    pub stalled: bool,
+    /// Seconds elapsed since `last_progress_utc`.
+    pub stall_secs: u64,
+    /// Observed network path (e.g. `"Direct (192.168.1.50:41641)"`, `"DERP Relay (fra)"`, `"Offline LAN"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_path: Option<String>,
+    /// True when Tailscale traffic is routed through a DERP relay.
+    pub network_relayed: bool,
+    /// Internal rolling `(timestamp, bytes)` samples; never serialized.
+    #[serde(skip)]
+    samples: VecDeque<(DateTime<Utc>, u64)>,
+    #[serde(skip)]
+    started_at_utc: DateTime<Utc>,
+}
+
+impl TransferProgressSnapshot {
+    fn new(
+        direction: &str,
+        bytes_done: u64,
+        total_bytes: u64,
+        now: DateTime<Utc>,
+        network_path: Option<String>,
+        network_relayed: bool,
+    ) -> Self {
+        let mut samples = VecDeque::with_capacity(64);
+        samples.push_back((now, bytes_done));
+        let eff_total = total_bytes.max(bytes_done);
+        let percent = if eff_total > 0 {
+            ((bytes_done as f64 / eff_total as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        Self {
+            direction: direction.to_string(),
+            bytes_done,
+            total_bytes: eff_total,
+            percent,
+            throughput_mb_s: 0.0,
+            throughput_mbit_s: 0.0,
+            eta_secs: None,
+            last_progress_utc: now,
+            stalled: false,
+            stall_secs: 0,
+            network_path,
+            network_relayed,
+            samples,
+            started_at_utc: now,
+        }
+    }
+
+    fn record_sample(&mut self, bytes_done: u64, total_bytes: u64, now: DateTime<Utc>) {
+        if bytes_done > self.bytes_done {
+            self.last_progress_utc = now;
+        }
+        self.bytes_done = bytes_done;
+        self.total_bytes = total_bytes.max(bytes_done);
+        self.percent = if self.total_bytes > 0 {
+            ((self.bytes_done as f64 / self.total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        self.samples.push_back((now, bytes_done));
+        let cutoff = now - chrono::Duration::seconds(TRANSFER_RATE_WINDOW_SECS);
+        while self.samples.len() > 2 && self.samples.get(1).is_some_and(|(ts, _)| *ts <= cutoff) {
+            self.samples.pop_front();
+        }
+        let (anchor_ts, anchor_bytes) = self
+            .samples
+            .front()
+            .copied()
+            .unwrap_or((self.started_at_utc, 0));
+        let dt_ms = (now - anchor_ts).num_milliseconds().max(0) as f64;
+        let delta_bytes = bytes_done.saturating_sub(anchor_bytes) as f64;
+        if dt_ms >= 100.0 && delta_bytes > 0.0 {
+            let secs = dt_ms / 1000.0;
+            let mb_s = (delta_bytes / 1_000_000.0) / secs;
+            self.throughput_mb_s = (mb_s * 100.0).round() / 100.0;
+            self.throughput_mbit_s = (mb_s * 8.0 * 10.0).round() / 10.0;
+            let remaining = self.total_bytes.saturating_sub(bytes_done) as f64;
+            if remaining == 0.0 {
+                self.eta_secs = Some(0);
+            } else if mb_s >= 0.01 {
+                self.eta_secs = Some((remaining / (mb_s * 1_000_000.0)).ceil() as u64);
+            } else {
+                self.eta_secs = None;
+            }
+        } else if bytes_done >= self.total_bytes && self.total_bytes > 0 {
+            self.eta_secs = Some(0);
+        }
+        self.refresh_stall(now, true);
+    }
+
+    fn refresh_stall(&mut self, now: DateTime<Utc>, is_active: bool) {
+        let elapsed = (now - self.last_progress_utc).num_seconds().max(0) as u64;
+        self.stall_secs = elapsed;
+        let incomplete = self.total_bytes == 0 || self.bytes_done < self.total_bytes;
+        self.stalled = is_active && incomplete && elapsed >= TRANSFER_STALL_THRESHOLD_SECS;
+        if self.stalled {
+            self.eta_secs = None;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BackgroundJobStatus {
     pub operation_id: OperationId,
@@ -197,6 +323,15 @@ pub struct BackgroundJobStatus {
     pub cancel_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_utc: Option<DateTime<Utc>>,
+    /// Live byte-level upload / remote SHA-256 verification telemetry when transferring to WORM storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<TransferProgressSnapshot>,
+    /// Observed network path from Tailscale / Offline-LAN preflight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_path: Option<String>,
+    /// True when Tailscale is routing via a DERP relay.
+    #[serde(default)]
+    pub network_relayed: bool,
 }
 
 impl BackgroundJobStatus {
@@ -232,6 +367,9 @@ impl BackgroundJobStatus {
             protected_reason: None,
             cancel_requested: false,
             updated_at_utc: Some(now),
+            transfer: None,
+            network_path: None,
+            network_relayed: false,
         }
     }
 
@@ -561,6 +699,62 @@ impl JobProgressHandle {
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
             entry.active_pid = pid;
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    pub fn set_network_path(&self, path: Option<String>, relayed: bool) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.network_path = path.clone();
+            entry.network_relayed = relayed;
+            if let Some(ref mut tr) = entry.transfer {
+                tr.network_path = path;
+                tr.network_relayed = relayed;
+            }
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    pub fn update_transfer_progress(
+        &self,
+        direction: db2worm_storage::TransferDirection,
+        bytes_done: u64,
+        total_bytes: u64,
+    ) {
+        let dir_str = match direction {
+            db2worm_storage::TransferDirection::Upload => "upload",
+            db2worm_storage::TransferDirection::VerifyRead => "verify_read",
+        };
+        let now = Utc::now();
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            let need_reset = entry
+                .transfer
+                .as_ref()
+                .is_none_or(|tr| tr.direction != dir_str || bytes_done < tr.bytes_done);
+            if need_reset {
+                entry.transfer = Some(TransferProgressSnapshot::new(
+                    dir_str,
+                    bytes_done,
+                    total_bytes,
+                    now,
+                    entry.network_path.clone(),
+                    entry.network_relayed,
+                ));
+            } else if let Some(ref mut tr) = entry.transfer {
+                tr.network_path = entry.network_path.clone();
+                tr.network_relayed = entry.network_relayed;
+                tr.record_sample(bytes_done, total_bytes, now);
+            }
+            entry.updated_at_utc = Some(now);
+        }
+    }
+
+    pub fn clear_transfer_progress(&self) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.transfer = None;
             entry.updated_at_utc = Some(Utc::now());
         }
     }
@@ -921,13 +1115,17 @@ impl JobCoordinator {
     }
 
     fn hydrate_live_staging_stats(status: &mut BackgroundJobStatus) {
-        if status.is_active()
+        let active = status.is_active();
+        if active
             && let Some(ref dir) = status.active_staging_dir
             && let Some((bytes, count, last_mod)) = inspect_staging_dir_progress(dir)
         {
             status.staging_bytes_written = Some(bytes);
             status.staging_file_count = Some(count);
             status.staging_last_modified_utc = last_mod;
+        }
+        if let Some(ref mut tr) = status.transfer {
+            tr.refresh_stall(Utc::now(), active);
         }
     }
 
@@ -1203,6 +1401,7 @@ impl JobCoordinator {
             entry.protected_reason = None;
             entry.active_pid = None;
             entry.active_staging_dir = None;
+            entry.transfer = None;
             entry.finished_at_utc = Some(now);
             entry.updated_at_utc = Some(now);
             entry.summary = Some(ActionRunSummary {
@@ -1236,6 +1435,7 @@ impl JobCoordinator {
             entry.staging_bytes_written = None;
             entry.staging_file_count = None;
             entry.staging_last_modified_utc = None;
+            entry.transfer = None;
             entry.cancellable = false;
             entry.protected_reason = None;
             entry.finished_at_utc = Some(now);
@@ -2386,5 +2586,77 @@ mod watermark_tests {
             coord.cancel_job(&nc_op.to_string(), &cat),
             CancelJobOutcome::NotCancellable
         );
+    }
+
+    #[test]
+    fn transfer_progress_tracks_throughput_eta_stall_and_direction_reset() {
+        let base = Utc::now();
+        let mut tr = TransferProgressSnapshot::new(
+            "upload",
+            0,
+            100_000_000,
+            base,
+            Some("DERP Relay (fra)".to_string()),
+            true,
+        );
+        assert_eq!(tr.percent, 0.0);
+        assert!(tr.network_relayed);
+        assert!(!tr.stalled);
+
+        // 20 MB transferred in 2.0s => 10.0 MB/s (80.0 Mbit/s), 80 MB remaining => ETA 8s
+        tr.record_sample(20_000_000, 100_000_000, base + chrono::Duration::seconds(2));
+        assert!((tr.percent - 20.0).abs() < 0.01);
+        assert!((tr.throughput_mb_s - 10.0).abs() < 0.05);
+        assert!((tr.throughput_mbit_s - 80.0).abs() < 0.2);
+        assert_eq!(tr.eta_secs, Some(8));
+        assert!(!tr.stalled);
+
+        // 35 seconds with no progress => stalled = true, eta_secs cleared!
+        tr.refresh_stall(base + chrono::Duration::seconds(37), true);
+        assert!(tr.stalled);
+        assert_eq!(tr.stall_secs, 35);
+        assert_eq!(tr.eta_secs, None);
+
+        // Completed transfer is never marked stalled
+        tr.record_sample(
+            100_000_000,
+            100_000_000,
+            base + chrono::Duration::seconds(40),
+        );
+        tr.refresh_stall(base + chrono::Duration::seconds(100), true);
+        assert!(!tr.stalled);
+        assert_eq!(tr.eta_secs, Some(0));
+
+        // JobProgressHandle roundtrip + direction transition + clear
+        let coord = JobCoordinator::new();
+        let op = OperationId::new();
+        let cancel = JobCancelHandle::new();
+        coord.record_job_entry(
+            op,
+            BackgroundJobStatus::new_queued(op, ScheduledAction::FullRegular, None, None, true),
+        );
+        let progress = coord.make_progress_handle(op, cancel);
+        progress.set_network_path(Some("Direct (192.168.1.50:41641)".to_string()), false);
+        progress.update_transfer_progress(db2worm_storage::TransferDirection::Upload, 50, 100);
+        let st1 = coord.job_status_with_live_stats(&op.to_string()).unwrap();
+        let t1 = st1.transfer.unwrap();
+        assert_eq!(t1.direction, "upload");
+        assert_eq!(t1.bytes_done, 50);
+        assert_eq!(
+            t1.network_path.as_deref(),
+            Some("Direct (192.168.1.50:41641)")
+        );
+        assert!(!t1.network_relayed);
+
+        // Switching to VerifyRead resets transfer snapshot cleanly
+        progress.update_transfer_progress(db2worm_storage::TransferDirection::VerifyRead, 10, 100);
+        let st2 = coord.job_status_with_live_stats(&op.to_string()).unwrap();
+        let t2 = st2.transfer.unwrap();
+        assert_eq!(t2.direction, "verify_read");
+        assert_eq!(t2.bytes_done, 10);
+
+        progress.clear_transfer_progress();
+        let st3 = coord.job_status_with_live_stats(&op.to_string()).unwrap();
+        assert!(st3.transfer.is_none());
     }
 }

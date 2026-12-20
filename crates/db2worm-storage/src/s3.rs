@@ -22,9 +22,11 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::backend::{
-    RemoteEntry, StorageBackend, join_rel, normalize_rel_path, temp_download_path,
+    RemoteEntry, StorageBackend, TransferDirection, TransferProgressCallback, join_rel,
+    normalize_rel_path, temp_download_path,
 };
 use crate::error::StorageError;
+use crate::progress::ProgressThrottle;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -572,6 +574,7 @@ impl S3ObjectLockBackend {
         rel_dest: &str,
         file_len: u64,
         expected_sha256: Option<&str>,
+        on_progress: Option<TransferProgressCallback>,
     ) -> Result<u64, StorageError> {
         let effective_part_size = compute_effective_part_size(file_len, self.part_size)?;
         let key = self.non_empty_object_key(rel_dest)?;
@@ -614,6 +617,8 @@ impl S3ObjectLockBackend {
 
         // Step 2: Stream file in bounded `effective_part_size` chunks, computing full SHA-256 and
         // aborting multipart upload on any error or checksum mismatch (#27, #120).
+        let mut throttle = ProgressThrottle::new(on_progress, TransferDirection::Upload, file_len);
+        let mut settled_bytes: u64 = 0;
         let upload_res: Result<u64, StorageError> = async {
             let mut reader = tokio::fs::File::open(local_path).await?;
             let mut part_number: usize = 0;
@@ -691,6 +696,7 @@ impl S3ObjectLockBackend {
                 };
                 let http = self.http.clone();
                 let this_part_num = part_number;
+                let part_len = filled as u64;
                 in_flight.push(async move {
                     let part_resp = http
                         .put(&part_url)
@@ -717,13 +723,22 @@ impl S3ObjectLockBackend {
                             ))
                         })?
                         .to_string();
-                    Ok::<(usize, String, String), StorageError>((this_part_num, etag, part_b64))
+                    Ok::<(usize, String, String, u64), StorageError>((
+                        this_part_num,
+                        etag,
+                        part_b64,
+                        part_len,
+                    ))
                 });
                 if in_flight.len() >= S3_MULTIPART_CONCURRENCY
                     && let Some(done) = in_flight.next().await
                 {
                     match done {
-                        Ok(part) => completed_parts.push(part),
+                        Ok((num, etag, b64, len)) => {
+                            completed_parts.push((num, etag, b64));
+                            settled_bytes = settled_bytes.saturating_add(len);
+                            throttle.on_bytes(settled_bytes);
+                        }
                         Err(err) => {
                             first_err = Some(err);
                             break;
@@ -742,7 +757,11 @@ impl S3ObjectLockBackend {
             } else {
                 while let Some(done) = in_flight.next().await {
                     match done {
-                        Ok(part) => completed_parts.push(part),
+                        Ok((num, etag, b64, len)) => {
+                            completed_parts.push((num, etag, b64));
+                            settled_bytes = settled_bytes.saturating_add(len);
+                            throttle.on_bytes(settled_bytes);
+                        }
                         Err(err) => {
                             first_err = Some(err);
                             drain_timed_out =
@@ -889,6 +908,7 @@ impl S3ObjectLockBackend {
                 &complete_xml,
                 "CompleteMultipartUploadResult",
             )?;
+            throttle.finish(total_bytes);
             Ok(total_bytes)
         }
         .await;
@@ -1144,17 +1164,30 @@ impl StorageBackend for S3ObjectLockBackend {
         rel_dest: &str,
         expected_sha256: Option<&str>,
     ) -> Result<u64, StorageError> {
+        self.write_file_from_local_with_progress(local_path, rel_dest, expected_sha256, None)
+            .await
+    }
+
+    async fn write_file_from_local_with_progress(
+        &self,
+        local_path: &Path,
+        rel_dest: &str,
+        expected_sha256: Option<&str>,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<u64, StorageError> {
         let meta = tokio::fs::metadata(local_path).await?;
         let file_len = meta.len();
         if file_len > self.part_size as u64 {
             return self
-                .upload_file_multipart(local_path, rel_dest, file_len, expected_sha256)
+                .upload_file_multipart(local_path, rel_dest, file_len, expected_sha256, on_progress)
                 .await;
         }
+        let mut throttle = ProgressThrottle::new(on_progress, TransferDirection::Upload, file_len);
         let data = tokio::fs::read(local_path).await?;
         let len = data.len() as u64;
         self.put_object_with_mode(rel_dest, data, true, expected_sha256)
             .await?;
+        throttle.finish(len);
         Ok(len)
     }
 

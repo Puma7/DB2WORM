@@ -156,7 +156,7 @@ pub enum ArchiveCodec {
     SevenZip,
     Zip,
     None,
-    /// LZLab 0.5.0 Zstandard container (`LZLAB01`, `.lzl`, Beta — unencrypted).
+    /// LZLab 0.7.1 Zstandard/LZ4 container (`LZLAB01`, `.lzl`, Beta — unencrypted).
     LzLabV1,
 }
 
@@ -182,7 +182,7 @@ impl ArchiveCodec {
     }
 }
 
-/// LZLab 0.5.0 compression profile (`compact` recommended for regular operation).
+/// LZLab 0.7.1 compression profile (`compact` recommended for regular operation).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LzLabProfile {
@@ -218,7 +218,68 @@ impl LzLabProfile {
     }
 }
 
-/// Wire format of a detached LZLab 0.5.0 parity recovery sidecar.
+/// LZLab 0.7.1 compression codec variant for `.lzl` (`LZLAB01`) archives (Beta).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LzLabCodec {
+    /// Balanced Zstandard (`default` / levels `1..=19`, recommended default `2`).
+    #[default]
+    Zstd,
+    /// Fast Zstandard negative level (`fast1` / Zstd `-1`) for tight backup windows.
+    ZstdFast1,
+    /// Maximum pack speed (`lz4`; requires LZLab 0.7+ with methods `0, 6, 7, 8`).
+    Lz4,
+}
+
+impl LzLabCodec {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "zstd" | "default" => Some(Self::Zstd),
+            "zstd_fast1" | "zstd-fast1" | "fast1" | "-1" => Some(Self::ZstdFast1),
+            "lz4" => Some(Self::Lz4),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn parse_or_default(raw: &str) -> Self {
+        Self::parse(raw).unwrap_or(Self::Zstd)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::ZstdFast1 => "zstd_fast1",
+            Self::Lz4 => "lz4",
+        }
+    }
+
+    /// Returns the exact CLI 3 codec token passed to `lzlab pack-verified` / `lzlab plan`.
+    #[must_use]
+    pub fn cli_token(self, zstd_level: u8) -> String {
+        match self {
+            Self::Zstd => zstd_level.to_string(),
+            Self::ZstdFast1 => "fast1".to_string(),
+            Self::Lz4 => "lz4".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub const fn requires_lz4_methods(self) -> bool {
+        matches!(self, Self::Lz4)
+    }
+}
+
+/// Recorded LZLab `.lzl` profile and codec variant in V2 manifests (omitted in V1 and pre-0.7.1 V2 manifests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LzLabArchiveVariant {
+    pub profile: LzLabProfile,
+    pub codec: LzLabCodec,
+}
+
+/// Wire format of a detached LZLab 0.7.1 (CLI 3) parity recovery sidecar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum RecoverySidecarFormat {

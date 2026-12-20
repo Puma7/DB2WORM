@@ -1399,6 +1399,7 @@ pub struct RedactedJobSummary {
     pub custom_7z_switches: Vec<String>,
     pub encrypt: bool,
     pub lzlab_profile: String,
+    pub lzlab_codec: String,
     pub lzlab_zstd_level: u8,
     pub recovery_parity_k: Option<u8>,
     pub sql_compression: String,
@@ -1888,6 +1889,7 @@ fn build_redacted_config(
             custom_7z_switches: j.compression.custom_7z_switches.clone(),
             encrypt: j.compression.encrypt,
             lzlab_profile: j.compression.lzlab_profile.as_str().to_string(),
+            lzlab_codec: j.compression.lzlab_codec.as_str().to_string(),
             lzlab_zstd_level: j.compression.lzlab_zstd_level,
             recovery_parity_k: j.compression.recovery_parity_k,
             sql_compression: format!("{:?}", j.options.sql_compression),
@@ -2799,6 +2801,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             }
         };
         let recent_m = make_manifest(
@@ -2933,9 +2936,16 @@ mod tests {
         let fake_st = db2worm_archiver::LzLabSelfTestReport {
             binary_sha256: "a".repeat(64),
             capabilities: db2worm_archiver::LzLabCapabilities {
-                cli: 1,
-                version: "0.5.0".to_string(),
+                cli: 3,
+                exit_codes: 1,
+                repair_requires_identity_or_opt_out: true,
+                best_effort_scan: true,
+                version: "0.7.1".to_string(),
                 archive: "LZLAB01".to_string(),
+                default_codec: "zstd".to_string(),
+                default_level: 2,
+                codecs: vec!["zstd".to_string(), "fast1".to_string(), "lz4".to_string()],
+                methods: vec![0, 1, 3, 5, 6, 7, 8],
                 recovery: "LZLR01".to_string(),
                 pack_protected: true,
                 pack_verified: true,
@@ -2948,6 +2958,13 @@ mod tests {
                 zstd: "1.5.7".to_string(),
                 classifier: "avx2".to_string(),
                 parity: "avx2".to_string(),
+                fallback: false,
+                audit_threads: 1,
+                plan: true,
+                assess: true,
+                salvage_scan: true,
+                rebuild: true,
+                tail: true,
             },
             duration_ms: 12,
             stdout_summary: "ok".to_string(),
@@ -3065,6 +3082,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             });
         }
         let batch_items: Vec<(&str, &str, &BackupManifest)> = many_manifests
@@ -3115,6 +3133,7 @@ mod tests {
                 format: crate::jobs::ArchiveFormat::SevenZip,
                 level: 1,
                 lzlab_profile: None,
+                lzlab_codec: None,
                 parity_k: None,
                 job_id: Some("job-1".to_string()),
                 job_name: Some("Nightly".to_string()),
@@ -3172,6 +3191,9 @@ mod tests {
                     protected_reason: None,
                     cancel_requested: false,
                     updated_at_utc: Some(Utc::now()),
+                    transfer: None,
+                    network_path: None,
+                    network_relayed: false,
                 },
                 // Live first-ever backup of a brand-new `AllNonSystem` database (absent from config & catalog)
                 BackgroundJobStatus {
@@ -3201,6 +3223,9 @@ mod tests {
                     protected_reason: None,
                     cancel_requested: false,
                     updated_at_utc: Some(Utc::now()),
+                    transfer: None,
+                    network_path: None,
+                    network_relayed: false,
                 },
                 // Live short (3-char) newly discovered database embedded in archive filename
                 BackgroundJobStatus {
@@ -3229,6 +3254,9 @@ mod tests {
                     protected_reason: None,
                     cancel_requested: false,
                     updated_at_utc: Some(Utc::now()),
+                    transfer: None,
+                    network_path: None,
+                    network_relayed: false,
                 },
             ],
             running_count: 2,
@@ -3281,7 +3309,7 @@ mod tests {
         assert!(bundle.config.lzlab.sha256_pinned);
         assert_eq!(
             bundle.config.lzlab.cached_selftest_version.as_deref(),
-            Some("0.5.0")
+            Some("0.7.1")
         );
         assert_eq!(
             bundle.config.lzlab.cached_selftest_simd.as_deref(),

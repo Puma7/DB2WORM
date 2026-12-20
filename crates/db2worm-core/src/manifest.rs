@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::types::{
-    ArchiveCodec, BackupId, BackupKind, DatabaseEngine, RecoveryProtectionStatus,
-    RecoverySidecarFormat, WormProtectionLevel,
+    ArchiveCodec, BackupId, BackupKind, DatabaseEngine, LzLabArchiveVariant, LzLabCodec,
+    LzLabProfile, RecoveryProtectionStatus, RecoverySidecarFormat, WormProtectionLevel,
 };
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -131,6 +131,9 @@ pub struct BackupManifest {
     /// Optional detached parity sidecar metadata (`.lzf` / `.lzr`) recorded in V2 manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_sidecar: Option<RecoverySidecarMetadata>,
+    /// Optional LZLab `.lzl` profile & codec variant (V2 manifests; absent on legacy pre-0.7.1 `.lzl` backups).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_variant: Option<LzLabArchiveVariant>,
 }
 
 impl BackupManifest {
@@ -177,6 +180,16 @@ impl BackupManifest {
         }
     }
 
+    /// Resolves the LZLab compression codec for `.lzl` backups (legacy pre-0.7.1 `.lzl` manifests
+    /// without `lzlab_variant` cleanly default to `LzLabCodec::Zstd`).
+    #[must_use]
+    pub fn effective_lzlab_codec(&self) -> Option<LzLabCodec> {
+        if self.effective_codec() != ArchiveCodec::LzLabV1 {
+            return None;
+        }
+        Some(self.lzlab_variant.map_or(LzLabCodec::Zstd, |v| v.codec))
+    }
+
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.schema_version != MANIFEST_SCHEMA_VERSION
             && self.schema_version != MANIFEST_SCHEMA_VERSION_V2
@@ -189,10 +202,11 @@ impl BackupManifest {
         if self.schema_version == MANIFEST_SCHEMA_VERSION
             && (self.archive_codec.is_some()
                 || self.original_sha256.is_some()
-                || self.recovery_sidecar.is_some())
+                || self.recovery_sidecar.is_some()
+                || self.lzlab_variant.is_some())
         {
             return Err(CoreError::InvalidManifest(
-                "schema_version 1 must not carry V2 fields (archive_codec, original_sha256, recovery_sidecar); use schema_version 2"
+                "schema_version 1 must not carry V2 fields (archive_codec, original_sha256, recovery_sidecar, lzlab_variant); use schema_version 2"
                     .to_string(),
             ));
         }
@@ -257,6 +271,18 @@ impl BackupManifest {
             {
                 return Err(CoreError::InvalidManifest(
                     "LZLab V1 manifest archive_file_name must end with '.lzl'".to_string(),
+                ));
+            }
+        }
+        if let Some(variant) = self.lzlab_variant {
+            if self.effective_codec() != ArchiveCodec::LzLabV1 {
+                return Err(CoreError::InvalidManifest(
+                    "lzlab_variant is only valid when archive_codec is lzlab_v1".to_string(),
+                ));
+            }
+            if variant.profile == LzLabProfile::Ratio && variant.codec != LzLabCodec::Zstd {
+                return Err(CoreError::InvalidManifest(
+                    "LZLab ratio profile only supports Zstandard codec".to_string(),
                 ));
             }
         }

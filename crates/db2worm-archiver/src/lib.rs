@@ -4,10 +4,12 @@ pub mod lzlab;
 pub use lzlab::mock_lzlab;
 pub use lzlab::{
     DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS, DEFAULT_LZLAB_TIMEOUT_SECS,
-    LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_CLI, LZLAB_EXPECTED_FILE_RECOVERY_FORMAT,
-    LZLAB_EXPECTED_RECOVERY_FORMAT, LZLAB_EXPECTED_VERSION, LzLabArchiver, LzLabCapabilities,
-    LzLabConfig, LzLabError, LzLabPackOutcome, LzLabRepairOutcome, LzLabSalvageReport,
-    LzLabSelfTestReport, LzLabSidecarOutcome, LzLabUnpackOutcome, find_lzlab_binary,
+    LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_CLI, LZLAB_EXPECTED_EXIT_CODES,
+    LZLAB_EXPECTED_FILE_RECOVERY_FORMAT, LZLAB_EXPECTED_RECOVERY_FORMAT, LZLAB_EXPECTED_VERSION,
+    LZLAB_LZ4_REQUIRED_METHODS, LzLabArchiver, LzLabAssessReport, LzLabCapabilities, LzLabConfig,
+    LzLabError, LzLabPackOutcome, LzLabPlanReport, LzLabRepairOutcome, LzLabSalvageReport,
+    LzLabSelfTestReport, LzLabSidecarOutcome, LzLabUnpackOutcome, classify_lzlab_exit_code,
+    find_lzlab_binary,
 };
 
 use std::ffi::OsString;

@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -6,6 +7,26 @@ use db2worm_core::validate_single_filename;
 use sha2::{Digest, Sha256};
 
 use crate::error::StorageError;
+
+/// Direction of a live storage byte transfer reported via [`TransferProgressCallback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDirection {
+    /// Streaming a local archive or sidecar up to the WORM storage backend.
+    Upload,
+    /// Streaming a remote artifact back to verify its end-to-end SHA-256 digest.
+    VerifyRead,
+}
+
+/// Live byte-level transfer progress event emitted during uploads and remote SHA-256 reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub direction: TransferDirection,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+}
+
+/// Thread-safe callback receiving live storage transfer progress snapshots.
+pub type TransferProgressCallback = Arc<dyn Fn(TransferProgress) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
@@ -85,6 +106,28 @@ pub trait StorageBackend: Send + Sync {
         self.write_file_from_local(local_path, rel_dest).await
     }
 
+    /// Streams `local_path` to `rel_dest` with optional SHA-256 checking and live byte-level
+    /// progress reporting (`TransferDirection::Upload`).
+    async fn write_file_from_local_with_progress(
+        &self,
+        local_path: &Path,
+        rel_dest: &str,
+        expected_sha256: Option<&str>,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<u64, StorageError> {
+        let written = self
+            .write_file_from_local_checked(local_path, rel_dest, expected_sha256)
+            .await?;
+        if let Some(cb) = on_progress {
+            cb(TransferProgress {
+                direction: TransferDirection::Upload,
+                bytes_done: written,
+                total_bytes: written,
+            });
+        }
+        Ok(written)
+    }
+
     async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError>;
 
     async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError>;
@@ -157,6 +200,23 @@ pub trait StorageBackend: Send + Sync {
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         Ok((hex::encode(hasher.finalize()), len))
+    }
+
+    /// Computes remote SHA-256 while emitting live byte-level progress (`TransferDirection::VerifyRead`).
+    async fn compute_remote_sha256_with_progress(
+        &self,
+        rel_path: &str,
+        on_progress: Option<TransferProgressCallback>,
+    ) -> Result<(String, u64), StorageError> {
+        let (sha, len) = self.compute_remote_sha256(rel_path).await?;
+        if let Some(cb) = on_progress {
+            cb(TransferProgress {
+                direction: TransferDirection::VerifyRead,
+                bytes_done: len,
+                total_bytes: len,
+            });
+        }
+        Ok((sha, len))
     }
 
     async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError>;

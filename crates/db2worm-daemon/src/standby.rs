@@ -1947,7 +1947,7 @@ pub async fn execute_standby_task_with_executor_and_progress(
 }
 
 /// Same as [`execute_standby_task_with_executor_and_progress`], also accepting an optional
-/// external LZLab 0.5.0 CLI adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
+/// external LZLab 0.7.1 (CLI 3) adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_standby_task_with_executor_and_lzlab(
     task: &RestoreMirrorTaskConfig,
@@ -4032,7 +4032,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_progress(
 }
 
 /// Same as [`execute_one_time_disaster_restore_with_executor_and_progress`], also accepting an
-/// optional external LZLab 0.5.0 CLI adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
+/// optional external LZLab 0.7.1 (CLI 3) adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
     req: &DisasterRestoreRequest,
@@ -4765,6 +4765,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         }
     }
 
@@ -5313,6 +5314,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         db2worm_storage::upload_backup_atomic(backend, subdir, &archive_path, &manifest)
             .await
@@ -6476,6 +6478,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
             db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &raw_file, &m)
                 .await
@@ -7218,6 +7221,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
             std::fs::write(
                 folder.join(format!("{fname}.manifest.json")),
@@ -7685,6 +7689,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         std::fs::write(
             pg_folder.join("shopdb_srv2_full.dump.manifest.json"),
@@ -7920,6 +7925,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
             (m, tmp_f)
         };
@@ -8297,6 +8303,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
             (m, tmp_f)
         };
@@ -8589,6 +8596,7 @@ mod tests {
                 archive_codec: None,
                 original_sha256: None,
                 recovery_sidecar: None,
+                lzlab_variant: None,
             };
             (m, tmp_f)
         };
@@ -8822,6 +8830,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         let mut pg_rb_prev = StandbyDbState::empty(
             "t-pgrec",
@@ -9155,6 +9164,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         backend
             .write_bytes(
@@ -9483,6 +9493,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         backend
             .write_bytes(

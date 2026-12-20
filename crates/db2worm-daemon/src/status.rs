@@ -532,6 +532,7 @@ mod tests {
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
         };
         store
             .record_backup("nas", "DB2WORM/erp_prod/FULL/erp.7z", &manifest)
