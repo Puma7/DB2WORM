@@ -34,9 +34,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
 
-use crate::config::{
-    DaemonConfig, RemoteVerifyMode, SmbTransportEncryption, extract_tailscale_ip_from_storage,
-};
+use crate::config::{DaemonConfig, RemoteVerifyMode, extract_tailscale_ip_from_storage};
 use crate::jobs::{ArchiveFormat, render_backup_filename};
 
 #[derive(Debug, Error)]
@@ -5591,6 +5589,8 @@ mod tests {
     #[tokio::test]
     async fn smb_encryption_guard_throughput_telemetry_and_fast_verify_pipeline() {
         use std::sync::atomic::AtomicUsize;
+
+        use crate::config::SmbTransportEncryption;
 
         // 1. Defense-in-depth runtime SMB3 encryption guard
         let mut cfg = DaemonConfig {
