@@ -5647,13 +5647,51 @@ mod tests {
             "DB #2 cleanup MUST NEVER delete DB #1's pending .trn (#114)!"
         );
 
-        // 3) Replay DB #1's pending `ArchiveFormat::None` LOG with `archiver = None` — first
-        //    verify stuck `.part` circuit breaker blocks replay without explicit override, then
-        //    succeeds when `override_stuck_part_breaker = true` (#115).
-        let log_tier_dir = db2worm_storage::join_rel(cfg.storage.subdir.as_str(), "LOG");
-        backend.ensure_dir(&log_tier_dir).await.unwrap();
+        // 3) Replay DB #1's pending `ArchiveFormat::None` LOG with `archiver = None` -> succeeds
+        //    (LOG backups bypass the stuck-`.part` breaker so LSN chains are never broken, #115)!
+        let replayed = replay_pending_uploads(
+            &cfg,
+            None,
+            &backend,
+            &catalog,
+            Some("db_one"),
+            None,
+            WormProtectionLevel::Configured,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, 1);
+        assert!(list_pending_uploads(&cfg.data_dir, Some("db_one")).is_empty());
+
+        // 3b) A regular MS SQL FULL committed into `pending_uploads` IS blocked by 3 stuck `.part`
+        //     files on default replay, and succeeds when `override_stuck_part_breaker = true`!
+        backend.fail_next_write.store(true, Ordering::SeqCst);
+        let full_fail_err = execute_backup_pipeline_with_options(
+            &cfg,
+            &producer,
+            None,
+            &backend,
+            &catalog,
+            "db_full_breaker",
+            BackupKind::Full,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Configured,
+            &guard,
+            &raw_flat_opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(full_fail_err, PipelineError::Storage(_)));
+        assert_eq!(
+            list_pending_uploads(&cfg.data_dir, Some("db_full_breaker")).len(),
+            1
+        );
+        let full_tier_dir = db2worm_storage::join_rel(cfg.storage.subdir.as_str(), "FULL");
+        backend.ensure_dir(&full_tier_dir).await.unwrap();
         for idx in 1..=3 {
-            let stuck_rel = db2worm_storage::join_rel(&log_tier_dir, &format!("stuck_{idx}.part"));
+            let stuck_rel = db2worm_storage::join_rel(&full_tier_dir, &format!("stuck_{idx}.part"));
             backend.write_bytes(&stuck_rel, b"locked").await.unwrap();
         }
         let breaker_err = replay_pending_uploads(
@@ -5661,7 +5699,7 @@ mod tests {
             None,
             &backend,
             &catalog,
-            Some("db_one"),
+            Some("db_full_breaker"),
             None,
             WormProtectionLevel::Configured,
         )
@@ -5671,12 +5709,12 @@ mod tests {
             breaker_err,
             PipelineError::Storage(db2worm_storage::StorageError::CircuitBreakerTripped { .. })
         ));
-        let replayed = replay_pending_uploads_with_options(
+        let full_replayed = replay_pending_uploads_with_options(
             &cfg,
             None,
             &backend,
             &catalog,
-            Some("db_one"),
+            Some("db_full_breaker"),
             None,
             None,
             WormProtectionLevel::Configured,
@@ -5686,8 +5724,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(replayed, 1);
-        assert!(list_pending_uploads(&cfg.data_dir, Some("db_one")).is_empty());
+        assert_eq!(full_replayed, 1);
+        assert!(list_pending_uploads(&cfg.data_dir, Some("db_full_breaker")).is_empty());
 
         // 4) Automated restore test on flat `ArchiveFormat::None` backup works with `archiver = None` (#115)!
         let rt = execute_automated_restore_test_with_timelines(

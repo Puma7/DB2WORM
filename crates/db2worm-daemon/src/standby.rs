@@ -10441,7 +10441,7 @@ mod tests {
                 source_id: None,
                 source_worm_subdir: "DB2WORM".to_string(),
                 target_database: "PitrErp_PitrFail".to_string(),
-                stop_at_utc: Some(t1 + chrono::Duration::minutes(2)),
+                stop_at_utc: Some(t0 + chrono::Duration::minutes(2)),
                 allow_overwrite: false,
                 run_checkdb: false,
             },
