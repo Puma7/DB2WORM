@@ -80,6 +80,11 @@ pub struct UploadOptions {
     pub override_stuck_part_breaker: bool,
     /// Verify remote archive SHA-256 and manifest readability before returning `Ok` (#37).
     pub verify_remote_content: bool,
+    /// Re-read the remote archive over SMB/local storage to verify full SHA-256 before publishing
+    /// `.manifest.json` (default `true`). When `false` (and `verify_remote_content = true`),
+    /// final remote archive size and `.manifest.json` readability/metadata are still verified
+    /// while avoiding a full WAN readback pass (S3 always verifies SHA-256 server-side).
+    pub verify_remote_archive_sha256: bool,
     /// When `true` (default), publish under `<subdir>/<db>/<TIER>/`; when `false`, publish flat under `<subdir>/<TIER>/` (#115).
     pub subfolder_per_database: bool,
 }
@@ -92,6 +97,7 @@ impl Default for UploadOptions {
             max_stuck_part_bytes: DEFAULT_MAX_STUCK_PART_BYTES,
             override_stuck_part_breaker: false,
             verify_remote_content: true,
+            verify_remote_archive_sha256: true,
             subfolder_per_database: true,
         }
     }
@@ -264,7 +270,10 @@ pub async fn upload_backup_atomic_with_options(
 
         // Verify remote archive SHA-256 BEFORE publishing `.manifest.json` so a bitflip or NAS write
         // corruption never commits a corrupt backup with a visible manifest on WORM storage (#61).
-        if options.verify_remote_content && !backend.supports_server_side_sha256() {
+        if options.verify_remote_content
+            && options.verify_remote_archive_sha256
+            && !backend.supports_server_side_sha256()
+        {
             match backend.compute_remote_sha256(&archive_rel).await {
                 Ok((actual_sha, _))
                     if actual_sha.eq_ignore_ascii_case(&manifest.archive_sha256) =>
@@ -317,6 +326,7 @@ pub async fn upload_backup_atomic_with_options(
             &manifest_rel,
             manifest,
             archive_sha_verified,
+            options.verify_remote_archive_sha256,
         )
         .await?;
     }
@@ -344,10 +354,12 @@ async fn verify_published_backup(
     manifest_rel: &str,
     expected: &BackupManifest,
     archive_already_verified: bool,
+    verify_remote_archive_sha256: bool,
 ) -> Result<(), StorageError> {
-    if backend.supports_server_side_sha256() {
-        // S3 already verified x-amz-checksum-sha256 server-side on PUT/UploadPart; avoid doubling
-        // backup duration & egress fees by confirming HEAD size + remote manifest integrity (#105).
+    if backend.supports_server_side_sha256() || !verify_remote_archive_sha256 {
+        // Either S3 already verified x-amz-checksum-sha256 server-side on PUT/UploadPart, or the
+        // operator explicitly configured fast size+manifest verification (e.g. asymmetric WAN +
+        // local NAS `db2worm-watch` SHA-256 audits). Always confirm final remote size + manifest!
         let remote_size = backend.file_size(archive_rel).await?.unwrap_or(0);
         if remote_size != expected.archive_size_bytes {
             return Err(StorageError::RemoteSizeMismatch {
@@ -782,6 +794,7 @@ mod protocol_tests {
             &outcome.manifest_rel_path,
             &s3_m,
             false,
+            true,
         )
         .await
         .unwrap();
@@ -797,6 +810,7 @@ mod protocol_tests {
                 &outcome.manifest_rel_path,
                 &s3_m,
                 false,
+                true,
             )
             .await,
             Err(StorageError::RemoteSizeMismatch { .. })
@@ -1338,12 +1352,161 @@ mod protocol_tests {
             .unwrap();
 
         assert!(matches!(
-            verify_published_backup(&backend, archive_rel, manifest_rel, &m, false).await,
+            verify_published_backup(&backend, archive_rel, manifest_rel, &m, false, true).await,
             Err(StorageError::RemoteChecksumMismatch { .. })
         ));
-        verify_published_backup(&backend, archive_rel, manifest_rel, &m, true)
+        verify_published_backup(&backend, archive_rel, manifest_rel, &m, true, true)
             .await
             .unwrap();
+        // Fast size+manifest mode (`verify_remote_archive_sha256 = false`) skips archive SHA-256
+        // readback while still enforcing remote size + manifest validity.
+        verify_published_backup(&backend, archive_rel, manifest_rel, &m, false, false)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_size_and_manifest_mode_skips_sha256_readback_but_enforces_size_and_manifest() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackend {
+            inner: LocalStorageBackend,
+            sha_calls: AtomicUsize,
+            corrupt_manifest: bool,
+            wrong_final_size: bool,
+        }
+
+        #[async_trait]
+        impl StorageBackend for CountingBackend {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.inner.list_dir(d).await
+            }
+            async fn write_file_from_local(&self, l: &Path, r: &str) -> Result<u64, StorageError> {
+                self.inner.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                if self.corrupt_manifest && r.contains(".manifest.json") {
+                    self.inner.write_bytes(r, b"{corrupt-manifest").await
+                } else {
+                    self.inner.write_bytes(r, d).await
+                }
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(r).await
+            }
+            async fn compute_remote_sha256(&self, r: &str) -> Result<(String, u64), StorageError> {
+                self.sha_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.compute_remote_sha256(r).await
+            }
+            async fn file_size(&self, r: &str) -> Result<Option<u64>, StorageError> {
+                if self.wrong_final_size && r.ends_with(".7z") {
+                    return Ok(Some(999_999));
+                }
+                self.inner.file_size(r).await
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(r, d).await
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(r).await
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let archive = staging.join("fast.7z");
+        std::fs::write(&archive, b"fast-verify-archive-bytes").unwrap();
+        let (sha, len) = db2worm_core::sha256_file(&archive).unwrap();
+        let now = Utc::now();
+        let m = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "fast.7z".to_string(),
+            archive_size_bytes: len,
+            archive_sha256: sha,
+            original_file_name: "fast.bak".to_string(),
+            original_size_bytes: len,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 1,
+            server_free_bytes: 1_000_000,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.17".to_string(),
+            source_id: None,
+        };
+
+        let fast_opts = UploadOptions {
+            verify_remote_content: true,
+            verify_remote_archive_sha256: false,
+            ..UploadOptions::default()
+        };
+
+        // 1. Healthy upload skips `compute_remote_sha256` completely while verifying size + manifest.
+        let ok_backend = CountingBackend {
+            inner: LocalStorageBackend::new(dir.path().join("nas_ok")).unwrap(),
+            sha_calls: AtomicUsize::new(0),
+            corrupt_manifest: false,
+            wrong_final_size: false,
+        };
+        upload_backup_atomic_with_options(&ok_backend, "DB2WORM", &archive, &m, &fast_opts)
+            .await
+            .unwrap();
+        assert_eq!(ok_backend.sha_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Final remote archive size mismatch STILL fails with RemoteSizeMismatch!
+        let bad_size_backend = CountingBackend {
+            inner: LocalStorageBackend::new(dir.path().join("nas_bad_size")).unwrap(),
+            sha_calls: AtomicUsize::new(0),
+            corrupt_manifest: false,
+            wrong_final_size: true,
+        };
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &bad_size_backend,
+                "DB2WORM",
+                &archive,
+                &m,
+                &fast_opts
+            )
+            .await,
+            Err(StorageError::RemoteSizeMismatch { .. })
+        ));
+        assert_eq!(bad_size_backend.sha_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Corrupt remote manifest STILL fails with RemoteManifestInvalid!
+        let bad_manifest_backend = CountingBackend {
+            inner: LocalStorageBackend::new(dir.path().join("nas_bad_manifest")).unwrap(),
+            sha_calls: AtomicUsize::new(0),
+            corrupt_manifest: true,
+            wrong_final_size: false,
+        };
+        assert!(matches!(
+            upload_backup_atomic_with_options(
+                &bad_manifest_backend,
+                "DB2WORM",
+                &archive,
+                &m,
+                &fast_opts
+            )
+            .await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+        assert_eq!(bad_manifest_backend.sha_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

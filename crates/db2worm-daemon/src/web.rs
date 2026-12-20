@@ -46,8 +46,8 @@ use crate::benchmark::{
     validate_benchmark_request,
 };
 use crate::config::{
-    DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel,
-    extract_tailscale_ip_from_storage, is_loopback_bind,
+    DaemonConfig, DatabaseTargetConfig, OperatingMode, RemoteVerifyMode, SmbTransportEncryption,
+    Theme, UpdateChannel, extract_tailscale_ip_from_storage, is_loopback_bind,
 };
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
 use crate::doctor::{
@@ -1277,6 +1277,8 @@ pub struct SettingsForm {
     pub storage_type: Option<String>,
     pub smb_unc: Option<String>,
     pub smb_username: Option<String>,
+    pub smb_transport_encryption: Option<String>,
+    pub remote_verify_mode: Option<String>,
     pub local_path: Option<String>,
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
@@ -1320,6 +1322,7 @@ pub struct StorageTestRequest {
     pub storage_type: Option<String>,
     pub smb_unc: Option<String>,
     pub smb_username: Option<String>,
+    pub smb_transport_encryption: Option<String>,
     pub smb_password_once: Option<String>,
     pub local_path: Option<String>,
     pub s3_endpoint: Option<String>,
@@ -2037,6 +2040,8 @@ struct SettingsTemplate {
     cfg_vendor_profile: String,
     cfg_smb_unc: String,
     cfg_smb_username: String,
+    cfg_smb_transport_encryption: String,
+    cfg_remote_verify_mode: String,
     cfg_local_path: String,
     cfg_s3_endpoint: String,
     cfg_s3_region: String,
@@ -4125,6 +4130,12 @@ async fn save_settings_handler(
     if form.smb_username.is_some() {
         candidate.storage.smb_username = clean_opt(form.smb_username);
     }
+    if let Some(enc) = form.smb_transport_encryption.as_deref() {
+        candidate.storage.smb_transport_encryption = SmbTransportEncryption::parse_or_default(enc);
+    }
+    if let Some(verify) = form.remote_verify_mode.as_deref() {
+        candidate.storage.remote_verify_mode = RemoteVerifyMode::parse_or_default(verify);
+    }
     if form.local_path.is_some() {
         candidate.storage.local_path = clean_opt(form.local_path).map(PathBuf::from);
     }
@@ -5161,6 +5172,9 @@ async fn test_storage_connection_handler(
     if req.smb_username.is_some() {
         test_cfg.storage.smb_username = clean_opt(req.smb_username);
     }
+    if let Some(enc) = req.smb_transport_encryption.as_deref() {
+        test_cfg.storage.smb_transport_encryption = SmbTransportEncryption::parse_or_default(enc);
+    }
     if req.local_path.is_some() {
         test_cfg.storage.local_path = clean_opt(req.local_path).map(PathBuf::from);
     }
@@ -5259,6 +5273,8 @@ async fn test_storage_connection_handler(
                     .to_string(),
             );
         }
+
+        test_cfg.validate_smb_transport_policy()?;
 
         let preflight = check_network_gate(&test_cfg)
             .await
@@ -7944,8 +7960,11 @@ async fn test_upload_action_handler(
                     report.operation_id,
                     "storage.test_upload",
                     format!(
-                        "Uploaded & SHA-256 verified WORM test file '{}' ({} B)",
-                        report.remote_rel_path, report.size_bytes
+                        "Uploaded & SHA-256 verified WORM test file '{}' ({} B in {} ms, {})",
+                        report.remote_rel_path,
+                        report.size_bytes,
+                        report.upload_elapsed_ms,
+                        report.throughput_summary
                     ),
                 ));
             }
@@ -7956,16 +7975,20 @@ async fn test_upload_action_handler(
             };
             let msg = match ui_locale {
                 Locale::En => format!(
-                    "WORM test file uploaded & SHA-256 verified: {} ({} B, sha256={}..., op={}){warn_suffix}. Verify on your NAS that deletion is blocked once auto-lock expires.",
+                    "WORM test file uploaded & SHA-256 verified: {} ({} B in {} ms, {}, sha256={}..., op={}){warn_suffix}. Verify on your NAS that deletion is blocked once auto-lock expires.",
                     report.remote_rel_path,
                     report.size_bytes,
+                    report.upload_elapsed_ms,
+                    report.throughput_summary,
                     &report.sha256[..12],
                     report.operation_id
                 ),
                 Locale::De => format!(
-                    "WORM-Testdatei hochgeladen & SHA-256 verifiziert: {} ({} B, sha256={}..., op={}){warn_suffix}. Prüfe auf dem NAS, dass Löschen nach Ablauf der Auto-Lock-Frist blockiert ist.",
+                    "WORM-Testdatei hochgeladen & SHA-256 verifiziert: {} ({} B in {} ms, {}, sha256={}..., op={}){warn_suffix}. Prüfe auf dem NAS, dass Löschen nach Ablauf der Auto-Lock-Frist blockiert ist.",
                     report.remote_rel_path,
                     report.size_bytes,
+                    report.upload_elapsed_ms,
+                    report.throughput_summary,
                     &report.sha256[..12],
                     report.operation_id
                 ),
@@ -8416,6 +8439,8 @@ fn render_settings_page(
         cfg_vendor_profile: vendor_profile_slug(cfg.storage.vendor_profile).to_string(),
         cfg_smb_unc: cfg.storage.smb_unc.clone().unwrap_or_default(),
         cfg_smb_username: cfg.storage.smb_username.clone().unwrap_or_default(),
+        cfg_smb_transport_encryption: cfg.storage.smb_transport_encryption.as_str().to_string(),
+        cfg_remote_verify_mode: cfg.storage.remote_verify_mode.as_str().to_string(),
         cfg_local_path: cfg
             .storage
             .local_path
@@ -12459,6 +12484,12 @@ fn apply_wizard_storage_and_notify(candidate: &mut DaemonConfig, input: WizardSt
     {
         candidate.tailscale_target_ip = extract_tailscale_ip_from_storage(&candidate.storage);
     }
+    // Fail-safe tighten SMB3 encryption if the wizard moved away from TailscaleStrict or a literal Tailscale IP.
+    if candidate.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
+        && crate::pipeline::effective_smb_require_encryption(candidate)
+    {
+        candidate.storage.smb_transport_encryption = SmbTransportEncryption::Required;
+    }
     if let Some(raw_hooks) = input.webhook_urls {
         candidate.notify.webhook_urls = raw_hooks
             .lines()
@@ -14845,6 +14876,249 @@ mod tests {
             .await
             .unwrap();
         assert!(history_html.contains("/api/diagnostics/support-bundle"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn settings_ui_saves_and_validates_smb_encryption_remote_verify_and_test_upload_speed() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worm_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::TailscaleStrict,
+            tailscale_target_ip: Some("100.64.10.20".to_string()),
+            ..Default::default()
+        };
+        cfg.storage.smb_unc = Some(r"\\100.64.10.20\sqlbackup".to_string());
+        cfg.storage.smb_username = Some("sqlbackup".to_string());
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new(cfg, catalog, cfg_path));
+        let csrf = state.csrf_token.clone();
+        let router = build_router(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let encode_form = |pairs: &[(&str, &str)]| -> String {
+            pairs
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        percent_encode_query_value(k),
+                        percent_encode_query_value(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+
+        // 1. Valid save under `tailscale_strict` + literal Tailscale IP persists both new options!
+        let valid_form = encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("locale", "en"),
+            ("theme", "light"),
+            ("mode", "test"),
+            ("quota_gb", "4096"),
+            ("retention_days", "35"),
+            ("worm_lock_days", "30"),
+            ("full_hour_utc", "1"),
+            ("full_minute_utc", "5"),
+            ("log_interval_minutes", "10"),
+            ("network_profile", "tailscale_strict"),
+            ("tailscale_target_ip", "100.64.10.20"),
+            ("storage_type", "smb"),
+            ("smb_unc", r"\\100.64.10.20\sqlbackup"),
+            ("smb_username", "sqlbackup"),
+            ("smb_transport_encryption", "auto_in_tailscale"),
+            ("remote_verify_mode", "size_and_manifest_only"),
+            ("subdir", "DB2WORM"),
+        ]);
+        let save_ok = client
+            .post(format!("{base}/settings/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(valid_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_ok.status(), StatusCode::OK);
+        let snap = state.config_snapshot();
+        assert_eq!(
+            snap.storage.smb_transport_encryption,
+            SmbTransportEncryption::AutoInTailscale
+        );
+        assert_eq!(
+            snap.storage.remote_verify_mode,
+            RemoteVerifyMode::SizeAndManifestOnly
+        );
+
+        let html = client
+            .get(format!("{base}/settings"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("value=\"auto_in_tailscale\" selected"));
+        assert!(html.contains("value=\"size_and_manifest_only\" selected"));
+
+        // 2. Submitting `auto_in_tailscale` under `offline_lan` MUST be rejected in BOTH
+        //    `/settings/save` AND `/api/storage/test`!
+        let invalid_form = encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("locale", "en"),
+            ("theme", "light"),
+            ("mode", "test"),
+            ("quota_gb", "4096"),
+            ("retention_days", "35"),
+            ("worm_lock_days", "30"),
+            ("full_hour_utc", "1"),
+            ("full_minute_utc", "5"),
+            ("log_interval_minutes", "10"),
+            ("network_profile", "offline_lan"),
+            ("storage_type", "smb"),
+            ("smb_unc", r"\\100.64.10.20\sqlbackup"),
+            ("smb_username", "sqlbackup"),
+            ("smb_transport_encryption", "auto_in_tailscale"),
+            ("remote_verify_mode", "size_and_manifest_only"),
+            ("subdir", "DB2WORM"),
+        ]);
+        let save_rej = client
+            .post(format!("{base}/settings/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(invalid_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_rej.status(), StatusCode::OK);
+        let save_rej_body = save_rej.text().await.unwrap();
+        assert!(save_rej_body.contains("tailscale_strict"));
+        assert_eq!(
+            state.config_snapshot().network_profile,
+            NetworkProfile::TailscaleStrict
+        );
+
+        let test_rej: serde_json::Value = client
+            .post(format!("{base}/api/storage/test"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "storage_type": "smb",
+                "network_profile": "offline_lan",
+                "smb_unc": r"\\100.64.10.20\sqlbackup",
+                "smb_username": "sqlbackup",
+                "smb_transport_encryption": "auto_in_tailscale",
+                "subdir": "DB2WORM"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(test_rej["ok"], false);
+        assert!(
+            test_rej["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("tailscale_strict")
+        );
+
+        // 3. Switch to local + offline_lan and verify `/actions/test-upload` surfaces MB/s (Mbit/s)!
+        let local_form = encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("locale", "en"),
+            ("theme", "light"),
+            ("mode", "test"),
+            ("quota_gb", "4096"),
+            ("retention_days", "35"),
+            ("worm_lock_days", "30"),
+            ("full_hour_utc", "1"),
+            ("full_minute_utc", "5"),
+            ("log_interval_minutes", "10"),
+            ("network_profile", "offline_lan"),
+            ("storage_type", "local"),
+            ("local_path", worm_dir.to_str().unwrap()),
+            ("smb_transport_encryption", "required"),
+            ("remote_verify_mode", "full_sha256"),
+            ("subdir", "DB2WORM"),
+        ]);
+        client
+            .post(format!("{base}/settings/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(local_form)
+            .send()
+            .await
+            .unwrap();
+
+        let upload_body = client
+            .post(format!("{base}/actions/test-upload"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(encode_form(&[
+                ("csrf_token", csrf.as_str()),
+                ("note", "throughput-check"),
+            ]))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            upload_body.contains("MB/s") && upload_body.contains("Mbit/s"),
+            "test-upload banner must display upload throughput"
+        );
+
+        // 4. Wizard fail-safe helper resets `AutoInTailscale` -> `Required` when switching to OfflineLan
+        let mut wiz_cfg = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            ..Default::default()
+        };
+        wiz_cfg.storage.smb_unc = Some(r"\\100.64.10.20\sqlbackup".to_string());
+        wiz_cfg.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
+        apply_wizard_storage_and_notify(
+            &mut wiz_cfg,
+            WizardStorageNotifyInput {
+                network_profile: Some("offline_lan".to_string()),
+                tailscale_target_ip: None,
+                vendor_profile: None,
+                storage_type: Some("smb".to_string()),
+                smb_unc: Some(r"\\192.168.1.10\sqlbackup".to_string()),
+                smb_username: Some("sqlbackup".to_string()),
+                s3_endpoint: None,
+                s3_region: None,
+                s3_bucket: None,
+                local_path: None,
+                subdir: Some("DB2WORM".to_string()),
+                telegram_chat_id: None,
+                webhook_urls: None,
+            },
+        );
+        assert_eq!(
+            wiz_cfg.storage.smb_transport_encryption,
+            SmbTransportEncryption::Required
+        );
+        assert!(wiz_cfg.validate().is_ok());
 
         handle.abort();
     }

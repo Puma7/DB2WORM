@@ -26,8 +26,53 @@ pub use manifest::{
 };
 pub use observability::{ActionableError, AuditEvent, AuditOutcome, OperationId};
 pub use types::{
-    BackupId, BackupKind, DatabaseEngine, NetworkProfile, SecretString, WormProtectionLevel,
+    BackupId, BackupKind, DatabaseEngine, NetworkProfile, RemoteVerifyMode, SecretString,
+    SmbTransportEncryption, WormProtectionLevel,
 };
+
+/// Single Source of Truth validation for `storage.smb_transport_encryption` across config save,
+/// Web UI storage tests, wizards, and runtime SMB3 connections.
+pub fn validate_smb_transport_encryption_policy(
+    network_profile: NetworkProfile,
+    encryption: SmbTransportEncryption,
+    smb_target_is_active: bool,
+    smb_target_is_literal_tailscale_ip: bool,
+) -> Result<(), String> {
+    if encryption == SmbTransportEncryption::AutoInTailscale {
+        if network_profile != NetworkProfile::TailscaleStrict {
+            return Err(
+                "storage.smb_transport_encryption = auto_in_tailscale requires network_profile = tailscale_strict (OfflineLan must keep smb_transport_encryption = required)"
+                    .to_string(),
+            );
+        }
+        if smb_target_is_active && !smb_target_is_literal_tailscale_ip {
+            return Err(
+                "storage.smb_transport_encryption = auto_in_tailscale requires storage.smb_unc to target a literal Tailscale IP (100.64.0.0/10 or fd7a:115c:a1e0::/48) so SMB traffic is guaranteed to traverse WireGuard"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Single Source of Truth runtime decision for `Smb3Config::require_encryption`:
+/// returns `false` (`EncryptionMode::Allowed`) ONLY when `AutoInTailscale` is selected AND passes
+/// [`validate_smb_transport_encryption_policy`] for an active literal Tailscale IP SMB target.
+#[must_use]
+pub fn smb_transport_requires_encryption(
+    network_profile: NetworkProfile,
+    encryption: SmbTransportEncryption,
+    smb_target_is_literal_tailscale_ip: bool,
+) -> bool {
+    !(encryption == SmbTransportEncryption::AutoInTailscale
+        && validate_smb_transport_encryption_policy(
+            network_profile,
+            encryption,
+            true,
+            smb_target_is_literal_tailscale_ip,
+        )
+        .is_ok())
+}
 
 /// Normalizes a database instance endpoint tuple so loopback aliases (`127.0.0.1`, `localhost`,
 /// `::1`, `.`, `(local)`) and default ports compare identically (#27).
@@ -931,5 +976,124 @@ mod tests {
             normalize_db_instance_key(DatabaseEngine::MsSql, "127.0.0.1", None, Some("SQL2022"));
         assert_eq!(mssql_with.2, 0);
         assert_eq!(mssql_with.3, "sql2022");
+    }
+
+    #[test]
+    fn smb_transport_encryption_and_remote_verify_mode_single_source_of_truth() {
+        // Parse & as_str coverage (kills core mutants)
+        assert_eq!(
+            SmbTransportEncryption::parse_or_default("auto_in_tailscale"),
+            SmbTransportEncryption::AutoInTailscale
+        );
+        assert_eq!(
+            SmbTransportEncryption::parse_or_default("  AUTO_IN_TAILSCALE "),
+            SmbTransportEncryption::AutoInTailscale
+        );
+        assert_eq!(
+            SmbTransportEncryption::parse_or_default("required"),
+            SmbTransportEncryption::Required
+        );
+        assert_eq!(
+            SmbTransportEncryption::parse_or_default("other"),
+            SmbTransportEncryption::Required
+        );
+        assert_eq!(SmbTransportEncryption::Required.as_str(), "required");
+        assert_eq!(
+            SmbTransportEncryption::AutoInTailscale.as_str(),
+            "auto_in_tailscale"
+        );
+
+        assert_eq!(
+            RemoteVerifyMode::parse_or_default("size_and_manifest_only"),
+            RemoteVerifyMode::SizeAndManifestOnly
+        );
+        assert_eq!(
+            RemoteVerifyMode::parse_or_default(" SIZE_AND_MANIFEST_ONLY "),
+            RemoteVerifyMode::SizeAndManifestOnly
+        );
+        assert_eq!(
+            RemoteVerifyMode::parse_or_default("full_sha256"),
+            RemoteVerifyMode::FullSha256
+        );
+        assert_eq!(
+            RemoteVerifyMode::parse_or_default("unknown"),
+            RemoteVerifyMode::FullSha256
+        );
+        assert_eq!(RemoteVerifyMode::FullSha256.as_str(), "full_sha256");
+        assert_eq!(
+            RemoteVerifyMode::SizeAndManifestOnly.as_str(),
+            "size_and_manifest_only"
+        );
+
+        // Policy validation matrix
+        assert!(
+            validate_smb_transport_encryption_policy(
+                NetworkProfile::OfflineLan,
+                SmbTransportEncryption::Required,
+                true,
+                false,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_smb_transport_encryption_policy(
+                NetworkProfile::TailscaleStrict,
+                SmbTransportEncryption::AutoInTailscale,
+                true,
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_smb_transport_encryption_policy(
+                NetworkProfile::TailscaleStrict,
+                SmbTransportEncryption::AutoInTailscale,
+                false,
+                false,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_smb_transport_encryption_policy(
+                NetworkProfile::OfflineLan,
+                SmbTransportEncryption::AutoInTailscale,
+                true,
+                true,
+            )
+            .unwrap_err()
+            .contains("tailscale_strict")
+        );
+        assert!(
+            validate_smb_transport_encryption_policy(
+                NetworkProfile::TailscaleStrict,
+                SmbTransportEncryption::AutoInTailscale,
+                true,
+                false,
+            )
+            .unwrap_err()
+            .contains("literal Tailscale IP")
+        );
+
+        // Runtime require_encryption decision derived from the same policy
+        assert!(!smb_transport_requires_encryption(
+            NetworkProfile::TailscaleStrict,
+            SmbTransportEncryption::AutoInTailscale,
+            true,
+        ));
+        assert!(smb_transport_requires_encryption(
+            NetworkProfile::TailscaleStrict,
+            SmbTransportEncryption::Required,
+            true,
+        ));
+        assert!(smb_transport_requires_encryption(
+            NetworkProfile::OfflineLan,
+            SmbTransportEncryption::AutoInTailscale,
+            true,
+        ));
+        assert!(smb_transport_requires_encryption(
+            NetworkProfile::TailscaleStrict,
+            SmbTransportEncryption::AutoInTailscale,
+            false,
+        ));
     }
 }

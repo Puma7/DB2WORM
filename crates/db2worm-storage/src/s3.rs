@@ -8,6 +8,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use db2worm_core::{SecretString, WormProtectionLevel};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use hmac::{Hmac, Mac};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -32,6 +34,8 @@ const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 300;
 /// Default S3 multipart part size (8 MiB: above AWS's 5 MiB minimum and bounded RAM, #27).
 pub const DEFAULT_S3_MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Number of concurrent S3 Multipart `UploadPart` requests (`4 × 8 MiB = 32 MiB` RAM ceiling).
+const S3_MULTIPART_CONCURRENCY: usize = 4;
 /// Upper clamp for configured multipart part size so a misconfigured value cannot buffer hundreds of MiB.
 const MAX_CONFIGURED_S3_PART_BYTES: usize = 64 * 1024 * 1024;
 const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
@@ -47,7 +51,7 @@ fn shared_s3_http_client() -> Result<reqwest::Client, StorageError> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS))
         .read_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| StorageError::S3(format!("S3 HTTP client init failed: {e}")))?;
@@ -617,26 +621,39 @@ impl S3ObjectLockBackend {
             let mut full_hasher = Sha256::new();
             let mut completed_parts: Vec<(usize, String, String)> = Vec::new();
 
+            // Step 2: Upload parts concurrently (bounded to `S3_MULTIPART_CONCURRENCY`) while hashing
+            // the full stream in exact sequential read order before finalizing. On any failure,
+            // preserve the first error and settle all in-flight UploadPart requests before returning
+            // so `AbortMultipartUpload` never races with an in-progress S3 part.
+            let mut in_flight = FuturesUnordered::new();
+            let mut first_err: Option<StorageError> = None;
             loop {
                 // Allocate one buffer per part and move it directly into the HTTP body without an extra memcpy (#105).
                 let mut part_bytes = vec![0u8; effective_part_size];
                 let mut filled = 0usize;
                 while filled < part_bytes.len() {
-                    let n = reader.read(&mut part_bytes[filled..]).await?;
+                    let n = match reader.read(&mut part_bytes[filled..]).await {
+                        Ok(n) => n,
+                        Err(err) => {
+                            first_err = Some(StorageError::Io(err));
+                            break;
+                        }
+                    };
                     if n == 0 {
                         break;
                     }
                     filled += n;
                 }
-                if filled == 0 {
+                if first_err.is_some() || filled == 0 {
                     break;
                 }
                 part_bytes.truncate(filled);
                 part_number += 1;
                 if (part_number as u64) > MAX_S3_MULTIPART_PARTS {
-                    return Err(StorageError::S3(format!(
+                    first_err = Some(StorageError::S3(format!(
                         "S3 multipart upload exceeded {MAX_S3_MULTIPART_PARTS} parts for '{rel_dest}'"
                     )));
+                    break;
                 }
                 total_bytes = total_bytes.saturating_add(filled as u64);
                 full_hasher.update(&part_bytes);
@@ -654,7 +671,7 @@ impl S3ObjectLockBackend {
                     ),
                     ("x-amz-checksum-sha256".to_string(), part_b64.clone()),
                 ];
-                let part_headers = build_sigv4_headers(
+                let part_headers = match build_sigv4_headers(
                     "PUT",
                     &uri,
                     &part_query,
@@ -665,33 +682,92 @@ impl S3ObjectLockBackend {
                     &part_hex,
                     &part_extra,
                     Utc::now(),
-                )?;
-                let part_resp = self
-                    .http
-                    .put(&part_url)
-                    .headers(part_headers)
-                    .body(part_bytes)
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        StorageError::S3(format!("S3 UploadPart {part_number} failed: {e}"))
-                    })?;
-                let part_resp =
-                    map_s3_status_response("S3 UploadPart", rel_dest, part_resp, true).await?;
-                let etag = part_resp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        StorageError::S3(format!(
-                            "S3 UploadPart {part_number} returned missing or empty ETag for '{rel_dest}'"
-                        ))
-                    })?
-                    .to_string();
-                completed_parts.push((part_number, etag, part_b64));
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        first_err = Some(err);
+                        break;
+                    }
+                };
+                let http = self.http.clone();
+                let this_part_num = part_number;
+                in_flight.push(async move {
+                    let part_resp = http
+                        .put(&part_url)
+                        .headers(part_headers)
+                        .body(part_bytes)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            StorageError::S3(format!(
+                                "S3 UploadPart {this_part_num} failed: {e}"
+                            ))
+                        })?;
+                    let part_resp =
+                        map_s3_status_response("S3 UploadPart", rel_dest, part_resp, true).await?;
+                    let etag = part_resp
+                        .headers()
+                        .get("etag")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            StorageError::S3(format!(
+                                "S3 UploadPart {this_part_num} returned missing or empty ETag for '{rel_dest}'"
+                            ))
+                        })?
+                        .to_string();
+                    Ok::<(usize, String, String), StorageError>((this_part_num, etag, part_b64))
+                });
+                if in_flight.len() >= S3_MULTIPART_CONCURRENCY
+                    && let Some(done) = in_flight.next().await
+                {
+                    match done {
+                        Ok(part) => completed_parts.push(part),
+                        Err(err) => {
+                            first_err = Some(err);
+                            break;
+                        }
+                    }
+                }
             }
+
+            let mut drain_timed_out = false;
+            if first_err.is_some() {
+                drain_timed_out = tokio::time::timeout(Duration::from_secs(30), async {
+                    while in_flight.next().await.is_some() {}
+                })
+                .await
+                .is_err();
+            } else {
+                while let Some(done) = in_flight.next().await {
+                    match done {
+                        Ok(part) => completed_parts.push(part),
+                        Err(err) => {
+                            first_err = Some(err);
+                            drain_timed_out =
+                                tokio::time::timeout(Duration::from_secs(30), async {
+                                    while in_flight.next().await.is_some() {}
+                                })
+                                .await
+                                .is_err();
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                if drain_timed_out {
+                    warn!(
+                        path = %rel_dest,
+                        upload_id = %upload_id,
+                        "Timed out waiting for concurrent S3 UploadPart requests to settle before abort"
+                    );
+                }
+                return Err(err);
+            }
+            // S3 requires `<Part>` entries in CompleteMultipartUpload to be sorted by ascending PartNumber.
+            completed_parts.sort_by_key(|(num, _, _)| *num);
 
             if let Some(exp) = expected_sha256 {
                 let actual_full_sha = hex::encode(full_hasher.finalize());

@@ -44,8 +44,8 @@ pub use benchmark::{
 };
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig, OperatingMode,
-    ScheduleConfig, StorageTargetConfig, Theme, UpdateChannel, UpdateConfig,
-    extract_tailscale_ip_from_storage, is_loopback_bind,
+    RemoteVerifyMode, ScheduleConfig, SmbTransportEncryption, StorageTargetConfig, Theme,
+    UpdateChannel, UpdateConfig, extract_tailscale_ip_from_storage, is_loopback_bind,
 };
 pub use discovery::{
     DetectedDbServer, DetectedEngineKind, LocalDiscoveryReport, SqlBrowserInstance, SupportLevel,
@@ -83,9 +83,10 @@ pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
     PipelineExecutionOptions, ProducedBackup, STAGING_MARKER_FILE, StorageTestUploadReport,
     check_network_gate, cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs,
-    cleanup_stale_staging_dirs, estimate_restore_test_local_work_bytes,
-    execute_automated_restore_test, execute_automated_restore_test_with_timelines,
-    execute_backup_pipeline, execute_backup_pipeline_with_options, list_pending_uploads,
+    cleanup_stale_staging_dirs, effective_smb_require_encryption,
+    estimate_restore_test_local_work_bytes, execute_automated_restore_test,
+    execute_automated_restore_test_with_timelines, execute_backup_pipeline,
+    execute_backup_pipeline_with_options, format_transfer_throughput, list_pending_uploads,
     open_configured_storage, replay_pending_uploads, upload_worm_test_file,
     upload_worm_test_file_to_backend,
 };

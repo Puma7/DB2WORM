@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use db2worm_core::{DatabaseEngine, Locale, NetworkProfile};
+use db2worm_core::{
+    DatabaseEngine, Locale, NetworkProfile, validate_smb_transport_encryption_policy,
+};
+pub use db2worm_core::{RemoteVerifyMode, SmbTransportEncryption};
 use db2worm_notify::NotifyConfig;
 use db2worm_storage::{NasVendorProfile, S3ObjectLockMode};
 use serde::{Deserialize, Serialize};
@@ -170,6 +173,10 @@ pub struct StorageTargetConfig {
     pub vendor_profile: NasVendorProfile,
     pub smb_unc: Option<String>,
     pub smb_username: Option<String>,
+    #[serde(default)]
+    pub smb_transport_encryption: SmbTransportEncryption,
+    #[serde(default)]
+    pub remote_verify_mode: RemoteVerifyMode,
     pub local_path: Option<PathBuf>,
     #[serde(default)]
     pub s3_endpoint: Option<String>,
@@ -196,6 +203,8 @@ impl Default for StorageTargetConfig {
             vendor_profile: NasVendorProfile::SynologyWriteOnce,
             smb_unc: Some(r"\\100.64.0.10\sqlbackup".to_string()),
             smb_username: Some("sqlbackup".to_string()),
+            smb_transport_encryption: SmbTransportEncryption::Required,
+            remote_verify_mode: RemoteVerifyMode::FullSha256,
             local_path: None,
             s3_endpoint: None,
             s3_region: None,
@@ -375,6 +384,23 @@ impl DaemonConfig {
         Ok(toml::to_string_pretty(self)?)
     }
 
+    /// Delegates SMB3 transport-encryption policy validation to `db2worm-core` (Single Source of Truth).
+    pub fn validate_smb_transport_policy(&self) -> Result<(), String> {
+        let smb_active = self.storage.local_path.is_none()
+            && self
+                .storage
+                .s3_endpoint
+                .as_deref()
+                .is_none_or(|ep| ep.trim().is_empty());
+        let literal_ts_ip = extract_tailscale_ip_from_storage(&self.storage).is_some();
+        validate_smb_transport_encryption_policy(
+            self.network_profile,
+            self.storage.smb_transport_encryption,
+            smb_active,
+            literal_ts_ip,
+        )
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.bind_addr.trim().is_empty() {
             return Err(ConfigError::Validation(
@@ -489,6 +515,8 @@ impl DaemonConfig {
         if let Some(env_name) = self.storage.s3_secret_key_env.as_deref() {
             validate_env_var_name("storage.s3_secret_key_env", env_name)?;
         }
+        self.validate_smb_transport_policy()
+            .map_err(ConfigError::Validation)?;
         let mut seen_names = std::collections::HashSet::new();
         for db in &self.databases {
             if db.name.trim().is_empty() || db.host.trim().is_empty() {
@@ -1009,5 +1037,155 @@ trust_server_certificate = true\n"
         let msg = err.to_string();
         assert!(msg.contains("dup.toml"));
         assert!(msg.contains("duplicate key"));
+    }
+
+    #[test]
+    fn validates_smb_transport_encryption_and_remote_verify_mode_invariants() {
+        // Parse/as_str roundtrips (kills config.rs mutants)
+        assert_eq!(
+            SmbTransportEncryption::parse_or_default("auto_in_tailscale"),
+            SmbTransportEncryption::AutoInTailscale
+        );
+        assert_eq!(
+            SmbTransportEncryption::parse_or_default("  AUTO_IN_TAILSCALE  "),
+            SmbTransportEncryption::AutoInTailscale
+        );
+        assert_eq!(
+            SmbTransportEncryption::parse_or_default("required"),
+            SmbTransportEncryption::Required
+        );
+        assert_eq!(
+            SmbTransportEncryption::parse_or_default("invalid"),
+            SmbTransportEncryption::Required
+        );
+        assert_eq!(SmbTransportEncryption::Required.as_str(), "required");
+        assert_eq!(
+            SmbTransportEncryption::AutoInTailscale.as_str(),
+            "auto_in_tailscale"
+        );
+
+        assert_eq!(
+            RemoteVerifyMode::parse_or_default("size_and_manifest_only"),
+            RemoteVerifyMode::SizeAndManifestOnly
+        );
+        assert_eq!(
+            RemoteVerifyMode::parse_or_default("  SIZE_AND_MANIFEST_ONLY "),
+            RemoteVerifyMode::SizeAndManifestOnly
+        );
+        assert_eq!(
+            RemoteVerifyMode::parse_or_default("full_sha256"),
+            RemoteVerifyMode::FullSha256
+        );
+        assert_eq!(
+            RemoteVerifyMode::parse_or_default("other"),
+            RemoteVerifyMode::FullSha256
+        );
+        assert_eq!(RemoteVerifyMode::FullSha256.as_str(), "full_sha256");
+        assert_eq!(
+            RemoteVerifyMode::SizeAndManifestOnly.as_str(),
+            "size_and_manifest_only"
+        );
+
+        // Strict defaults & TOML backwards compatibility
+        let default_cfg = DaemonConfig::default();
+        assert_eq!(
+            default_cfg.storage.smb_transport_encryption,
+            SmbTransportEncryption::Required
+        );
+        assert_eq!(
+            default_cfg.storage.remote_verify_mode,
+            RemoteVerifyMode::FullSha256
+        );
+        let stripped_toml: String = default_cfg
+            .to_pretty_toml()
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                !l.starts_with("smb_transport_encryption") && !l.starts_with("remote_verify_mode")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed_legacy: DaemonConfig = toml::from_str(&stripped_toml).unwrap();
+        assert_eq!(
+            parsed_legacy.storage.smb_transport_encryption,
+            SmbTransportEncryption::Required
+        );
+        assert_eq!(
+            parsed_legacy.storage.remote_verify_mode,
+            RemoteVerifyMode::FullSha256
+        );
+
+        // TailscaleStrict + AutoInTailscale + literal Tailscale IPv4 or IPv6 succeeds
+        let ok_v4 = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            storage: StorageTargetConfig {
+                smb_unc: Some(r"\\100.64.12.34\sqlbackup".to_string()),
+                smb_transport_encryption: SmbTransportEncryption::AutoInTailscale,
+                remote_verify_mode: RemoteVerifyMode::SizeAndManifestOnly,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(ok_v4.validate().is_ok());
+        let roundtrip: DaemonConfig = toml::from_str(&ok_v4.to_pretty_toml().unwrap()).unwrap();
+        assert_eq!(
+            roundtrip.storage.smb_transport_encryption,
+            SmbTransportEncryption::AutoInTailscale
+        );
+        assert_eq!(
+            roundtrip.storage.remote_verify_mode,
+            RemoteVerifyMode::SizeAndManifestOnly
+        );
+
+        let mut ok_v6 = ok_v4.clone();
+        ok_v6.storage.smb_unc = Some(r"\\[fd7a:115c:a1e0::1]\sqlbackup".to_string());
+        assert!(ok_v6.validate().is_ok());
+
+        // OfflineLan + AutoInTailscale MUST be rejected
+        let mut bad_offline = ok_v4.clone();
+        bad_offline.network_profile = NetworkProfile::OfflineLan;
+        let err = bad_offline.validate().unwrap_err().to_string();
+        assert!(err.contains("tailscale_strict"), "got: {err}");
+
+        // TailscaleStrict + AutoInTailscale + non-Tailscale LAN IP or hostname MUST be rejected
+        let mut bad_lan_ip = ok_v4.clone();
+        bad_lan_ip.storage.smb_unc = Some(r"\\192.168.1.20\sqlbackup".to_string());
+        let err_lan = bad_lan_ip.validate().unwrap_err().to_string();
+        assert!(err_lan.contains("literal Tailscale IP"), "got: {err_lan}");
+
+        let mut bad_hostname = ok_v4.clone();
+        bad_hostname.storage.smb_unc = Some(r"\\nas.local\sqlbackup".to_string());
+        assert!(bad_hostname.validate().is_err());
+
+        // Blank s3_endpoint still treats SMB as active (kills `.trim().is_empty()` mutant)
+        let mut blank_s3 = bad_lan_ip.clone();
+        blank_s3.storage.s3_endpoint = Some("   ".to_string());
+        assert!(blank_s3.validate().is_err());
+
+        // Local or S3 target under TailscaleStrict does not fail SMB Tailscale-IP check
+        let local_ok = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            storage: StorageTargetConfig {
+                local_path: Some(PathBuf::from("/tmp/worm")),
+                smb_unc: None,
+                smb_transport_encryption: SmbTransportEncryption::AutoInTailscale,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(local_ok.validate().is_ok());
+
+        let s3_ok = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            storage: StorageTargetConfig {
+                smb_unc: None,
+                s3_endpoint: Some("https://s3.eu-central-1.amazonaws.com".to_string()),
+                s3_bucket: Some("worm-bucket".to_string()),
+                smb_transport_encryption: SmbTransportEncryption::AutoInTailscale,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(s3_ok.validate().is_ok());
     }
 }

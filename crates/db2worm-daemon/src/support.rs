@@ -1352,6 +1352,8 @@ pub struct RedactedStorageSummary {
     pub target_id_alias: String,
     pub smb_unc_redacted: Option<String>,
     pub smb_username_alias: Option<String>,
+    pub smb_transport_encryption: String,
+    pub remote_verify_mode: String,
     pub s3_endpoint_redacted: Option<String>,
     pub s3_region: Option<String>,
     pub s3_bucket_alias: Option<String>,
@@ -1799,6 +1801,8 @@ fn build_redacted_config(
             .smb_username
             .as_deref()
             .map(|u| redactor.alias_user(u)),
+        smb_transport_encryption: cfg.storage.smb_transport_encryption.as_str().to_string(),
+        remote_verify_mode: cfg.storage.remote_verify_mode.as_str().to_string(),
         s3_endpoint_redacted: cfg
             .storage
             .s3_endpoint
@@ -3181,6 +3185,8 @@ mod tests {
         assert!(bundle.backups_window.truncated);
 
         assert_eq!(bundle.config.storage.backend_kind, "s3");
+        assert_eq!(bundle.config.storage.smb_transport_encryption, "required");
+        assert_eq!(bundle.config.storage.remote_verify_mode, "full_sha256");
         assert!(bundle.config.notify.telegram_configured);
         assert!(bundle.config.notify.smtp_configured);
         assert_eq!(bundle.standby_state.len(), 1);
