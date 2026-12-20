@@ -238,19 +238,10 @@ pub async fn upload_backup_atomic_with_options(
     // local `pending_uploads` journal: if the exact same manifest is already committed remotely,
     // verify the full archive (+ optional sidecar) contents by SHA-256 before returning success.
     if backend.file_size(&manifest_rel).await?.is_some() {
-        let remote_bytes = backend.read_bytes(&manifest_rel).await?;
-        let remote_manifest = BackupManifest::from_json(&remote_bytes)
+        let remote_manifest = read_remote_manifest_checked(backend, &manifest_rel)
+            .await
             .map_err(|_| StorageError::AlreadyExists(manifest_rel.clone()))?;
-        let manifest_identity = |m: &BackupManifest| {
-            (
-                m.backup_id,
-                m.archive_file_name.as_str(),
-                m.archive_size_bytes,
-                m.archive_sha256.to_ascii_lowercase(),
-                &m.recovery_sidecar,
-            )
-        };
-        if manifest_identity(&remote_manifest) != manifest_identity(manifest) {
+        if !manifests_match_identity(&remote_manifest, manifest) {
             return Err(StorageError::AlreadyExists(manifest_rel));
         }
         verify_existing_remote_object(
@@ -375,6 +366,41 @@ pub async fn upload_backup_atomic_with_options(
         stuck_part_files,
         stuck_part_bytes,
         stuck_part_warning,
+    })
+}
+
+fn manifests_match_identity(a: &BackupManifest, b: &BackupManifest) -> bool {
+    (
+        a.backup_id,
+        a.archive_file_name.as_str(),
+        a.archive_size_bytes,
+        a.archive_sha256.to_ascii_lowercase(),
+        &a.recovery_sidecar,
+    ) == (
+        b.backup_id,
+        b.archive_file_name.as_str(),
+        b.archive_size_bytes,
+        b.archive_sha256.to_ascii_lowercase(),
+        &b.recovery_sidecar,
+    )
+}
+
+async fn read_remote_manifest_checked(
+    backend: &dyn StorageBackend,
+    manifest_rel: &str,
+) -> Result<BackupManifest, StorageError> {
+    let raw_manifest = backend
+        .read_bytes_capped(manifest_rel, MAX_REMOTE_MANIFEST_BYTES)
+        .await?;
+    validate_manifest_byte_len(raw_manifest.len(), manifest_rel)?;
+    let text =
+        String::from_utf8(raw_manifest).map_err(|e| StorageError::RemoteManifestInvalid {
+            path: manifest_rel.to_string(),
+            detail: format!("non-UTF-8 manifest content: {e}"),
+        })?;
+    BackupManifest::from_json(&text).map_err(|e| StorageError::RemoteManifestInvalid {
+        path: manifest_rel.to_string(),
+        detail: e.to_string(),
     })
 }
 
@@ -560,29 +586,11 @@ async fn verify_published_backup(
         }
     }
 
-    let raw_manifest = backend
-        .read_bytes_capped(manifest_rel, MAX_REMOTE_MANIFEST_BYTES)
-        .await?;
-    validate_manifest_byte_len(raw_manifest.len(), manifest_rel)?;
-    let text =
-        String::from_utf8(raw_manifest).map_err(|e| StorageError::RemoteManifestInvalid {
-            path: manifest_rel.to_string(),
-            detail: format!("non-UTF-8 manifest content: {e}"),
-        })?;
-    let parsed =
-        BackupManifest::from_json(&text).map_err(|e| StorageError::RemoteManifestInvalid {
-            path: manifest_rel.to_string(),
-            detail: e.to_string(),
-        })?;
-    if parsed.backup_id != expected.backup_id
-        || !parsed
-            .archive_sha256
-            .eq_ignore_ascii_case(&expected.archive_sha256)
-        || parsed.recovery_sidecar != expected.recovery_sidecar
-    {
+    let parsed = read_remote_manifest_checked(backend, manifest_rel).await?;
+    if !manifests_match_identity(&parsed, expected) {
         return Err(StorageError::RemoteManifestInvalid {
             path: manifest_rel.to_string(),
-            detail: "remote manifest backup_id, archive_sha256, or recovery_sidecar does not match uploaded manifest"
+            detail: "remote manifest backup_id, archive metadata, or recovery_sidecar does not match uploaded manifest"
                 .to_string(),
         });
     }
