@@ -259,6 +259,10 @@ impl SupportRedactor {
             self.summary.databases_redacted += 1;
         }
         self.register_known(trimmed, &alias);
+        let sanitized = db2worm_core::sanitize_identifier(trimmed);
+        if !sanitized.eq_ignore_ascii_case(trimmed) {
+            self.register_known(&sanitized, &alias);
+        }
         alias
     }
 
@@ -1129,6 +1133,45 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Recognizes DB2WORM-generated filename / staging-directory delimiters immediately following a
+/// short database identifier (e.g. `ERP_FULL_2026...7z`, `ERP_LOG.trn`, `ERP_globals.sql`,
+/// `ERP_20261220_010500.7z`, or `<ULID>_ERP_<ULID>`) without matching arbitrary snake_case prose.
+fn is_generated_filename_right_boundary(rest: &str) -> bool {
+    let b = rest.as_bytes();
+    if b.first() != Some(&b'_') {
+        return false;
+    }
+    for kw in ["_full", "_diff", "_log", "_globals", "_copy"] {
+        if b.len() >= kw.len()
+            && b[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+            && (b.len() == kw.len() || !b[kw.len()].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    if b.len() >= 5 && b[1..5].iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    if b.len() >= 27
+        && b[1..27].iter().all(u8::is_ascii_alphanumeric)
+        && (b.len() == 27 || !b[27].is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    false
+}
+
+/// Recognizes a `<26-char ULID>_` prefix used in DB2WORM staging directory names (`<op>_<db>_<bid>`).
+fn is_staging_ulid_left_boundary(prefix: &str) -> bool {
+    let b = prefix.as_bytes();
+    b.len() >= 27
+        && b[b.len() - 1] == b'_'
+        && b[b.len() - 27..b.len() - 1]
+            .iter()
+            .all(u8::is_ascii_alphanumeric)
+        && (b.len() == 27 || !b[b.len() - 28].is_ascii_alphanumeric())
+}
+
 fn replace_case_insensitive_ascii(
     haystack: &str,
     needle_lower: &str,
@@ -1152,19 +1195,19 @@ fn replace_case_insensitive_ascii(
                 break;
             }
         }
-        if eq {
+        if eq && haystack.is_char_boundary(i) && haystack.is_char_boundary(i + n_bytes.len()) {
             let boundary_ok = if require_boundary {
-                let left_ok = i == 0 || !is_word_byte(h_bytes[i - 1]);
-                let right_ok =
-                    i + n_bytes.len() == h_bytes.len() || !is_word_byte(h_bytes[i + n_bytes.len()]);
+                let left_ok = i == 0
+                    || !is_word_byte(h_bytes[i - 1])
+                    || is_staging_ulid_left_boundary(&haystack[..i]);
+                let right_ok = i + n_bytes.len() == h_bytes.len()
+                    || !is_word_byte(h_bytes[i + n_bytes.len()])
+                    || is_generated_filename_right_boundary(&haystack[i + n_bytes.len()..]);
                 left_ok && right_ok
             } else {
                 true
             };
-            if boundary_ok
-                && haystack.is_char_boundary(i)
-                && haystack.is_char_boundary(i + n_bytes.len())
-            {
+            if boundary_ok {
                 out.push_str(&haystack[last_emit..i]);
                 out.push_str(replacement);
                 *count += 1;
@@ -1207,21 +1250,25 @@ fn replace_case_insensitive_unicode(
             }
         }
         if eq {
+            let start_b = h_chars[ci].0;
+            let end_b = if ci + n_chars.len() < h_chars.len() {
+                h_chars[ci + n_chars.len()].0
+            } else {
+                haystack.len()
+            };
             let boundary_ok = if require_boundary {
-                let left_ok = ci == 0 || !h_chars[ci - 1].1.is_alphanumeric();
+                let left_ok = ci == 0
+                    || (!h_chars[ci - 1].1.is_alphanumeric() && h_chars[ci - 1].1 != '_')
+                    || is_staging_ulid_left_boundary(&haystack[..start_b]);
                 let right_ok = ci + n_chars.len() == h_chars.len()
-                    || !h_chars[ci + n_chars.len()].1.is_alphanumeric();
+                    || (!h_chars[ci + n_chars.len()].1.is_alphanumeric()
+                        && h_chars[ci + n_chars.len()].1 != '_')
+                    || is_generated_filename_right_boundary(&haystack[end_b..]);
                 left_ok && right_ok
             } else {
                 true
             };
             if boundary_ok {
-                let start_b = h_chars[ci].0;
-                let end_b = if ci + n_chars.len() < h_chars.len() {
-                    h_chars[ci + n_chars.len()].0
-                } else {
-                    haystack.len()
-                };
                 out.push_str(&haystack[last_byte..start_b]);
                 out.push_str(replacement);
                 *count += 1;
@@ -1888,7 +1935,7 @@ fn redact_live_jobs(
         .map(|j: BackgroundJobStatus| {
             let (succeeded_count, failed_count, failed_details) = match j.summary {
                 Some(sum) => {
-                    let details = sum
+                    let details: Vec<String> = sum
                         .failed_dbs
                         .into_iter()
                         .map(|(db, err)| {
@@ -1897,7 +1944,8 @@ fn redact_live_jobs(
                             format!("{db_a}: {err_r}")
                         })
                         .collect();
-                    (sum.succeeded_dbs.len(), sum.failed_dbs.len(), details)
+                    let failed_count = details.len();
+                    (sum.succeeded_dbs.len(), failed_count, details)
                 }
                 None => (0, 0, Vec::new()),
             };
@@ -2474,6 +2522,29 @@ mod tests {
                 "UTF-8 sweep leaked '{leaked}': {unicode_clean}"
             );
         }
+
+        // Short (3-5 char) database names embedded in generated archive filenames & staging dirs
+        // MUST be redacted without clobbering ordinary prose or unrelated snake_case identifiers!
+        let erp_alias = r.alias_db("ERP");
+        let oel_alias = r.alias_db("ÖlDB");
+        let fn_redacted = r.redact_text(
+            "uploading ERP_FULL_20261220T100000Z_01MA6NWRZ6BRS9HT10XQA3EY67.7z \
+             and ERP_20261220_010500.7z \
+             and 01MA6NWRZ6BRS9HT10XQA3EY67_ERP_01MA6NWRZ6BRS9HT10XQA3EY68/ERP_LOG.trn \
+             and ÖlDB_FULL_20261220T100000Z_01MA6NWRZ6BRS9HT10XQA3EY67.7z \
+             keeping enterprise and erp_worker_pool untouched",
+        );
+        assert!(fn_redacted.contains(&format!("{erp_alias}_FULL_20261220T100000Z_")));
+        assert!(fn_redacted.contains(&format!("{erp_alias}_20261220_010500.7z")));
+        assert!(fn_redacted.contains(&format!(
+            "01MA6NWRZ6BRS9HT10XQA3EY67_{erp_alias}_01MA6NWRZ6BRS9HT10XQA3EY68/{erp_alias}_LOG.trn"
+        )));
+        assert!(fn_redacted.contains(&format!("{oel_alias}_FULL_20261220T100000Z_")));
+        assert!(fn_redacted.contains("enterprise"));
+        assert!(fn_redacted.contains("erp_worker_pool"));
+        assert!(!fn_redacted.contains("ERP_FULL"));
+        assert!(!fn_redacted.contains("ERP_LOG"));
+        assert!(!fn_redacted.contains("ÖlDB_FULL"));
 
         // Doctor check name redaction covers every dynamic check prefix and keeps correlation!
         assert_eq!(r.redact_doctor_check_name("db:eazybusiness"), "db:DB_1");

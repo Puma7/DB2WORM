@@ -145,10 +145,73 @@ fn update_staging_marker_engine(dir: &Path, engine: DatabaseEngine) {
     }
 }
 
+/// Flushes a file's data and metadata (and on Unix its parent directory entry) to durable storage
+/// so power loss after a subsequent unlink cannot leave a missing or truncated replacement file.
+fn sync_file_and_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // On Windows `FlushFileBuffers` (`sync_all`) requires write access on the handle.
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(windows))]
+    {
+        let f = std::fs::File::open(path)?;
+        f.sync_all()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+async fn sync_verified_archive_durable(
+    archive_format: ArchiveFormat,
+    local_archive_path: &Path,
+    local_native_path: &Path,
+    op_id: OperationId,
+    database_name: &str,
+) -> bool {
+    if archive_format == ArchiveFormat::None || local_archive_path == local_native_path {
+        return true;
+    }
+    if !local_archive_path.is_file() {
+        return false;
+    }
+    let path = local_archive_path.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || sync_file_and_parent_dir(&path)).await;
+    match res {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            warn!(
+                operation_id = %op_id,
+                db = database_name,
+                archive = %local_archive_path.display(),
+                error = %err,
+                "Failed syncing verified archive to durable storage; retaining raw native backup until upload finishes"
+            );
+            false
+        }
+        Err(err) => {
+            warn!(
+                operation_id = %op_id,
+                db = database_name,
+                archive = %local_archive_path.display(),
+                error = %err,
+                "Archive durability sync task panicked; retaining raw native backup until upload finishes"
+            );
+            false
+        }
+    }
+}
+
 /// Removes the raw native backup file (`.bak`/`.trn`/`.dump`) and optional sidecars immediately
-/// after 7-Zip/ZIP creation, `7z t` integrity verification, SHA-256 hashing, and (for protected
-/// commits) durable `pending_uploads` journal persistence — freeing local staging disk space
-/// BEFORE starting the potentially slow WORM network upload.
+/// after 7-Zip/ZIP creation, `7z t` integrity verification, SHA-256 hashing, durable archive
+/// synchronization, and (for protected commits) durable `pending_uploads` journal persistence —
+/// freeing local staging disk space BEFORE starting the potentially slow WORM network upload.
 fn cleanup_native_after_verified_archive(
     archive_format: ArchiveFormat,
     local_archive_path: &Path,
@@ -762,6 +825,10 @@ fn save_pending_record(data_dir: &Path, rec: &PendingUploadRecord) -> Result<(),
         f.sync_all()?;
     }
     db2worm_core::atomic_replace_file(&tmp, &path)?;
+    #[cfg(unix)]
+    {
+        std::fs::File::open(&dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -947,7 +1014,12 @@ async fn reconstruct_native_from_plaintext_archive(
     }
 
     if let Some(dg) = disk_guard {
-        let required = dg.min_free_bytes.saturating_add(rec.original_size_bytes);
+        let tier_reserve = match rec.backup_kind {
+            BackupKind::Full => dg.full_reserve_bytes,
+            BackupKind::Diff => dg.diff_reserve_bytes,
+            BackupKind::Log => dg.log_reserve_bytes,
+        };
+        let required = tier_reserve.saturating_add(rec.original_size_bytes);
         if let Err(err) = check_available_space(&rec.staging_dir, required) {
             return match err {
                 db2worm_core::CoreError::InsufficientDiskSpace {
@@ -1027,12 +1099,23 @@ async fn reconstruct_native_from_plaintext_archive(
         std::fs::create_dir_all(parent)?;
     }
     db2worm_core::atomic_replace_file(&extracted_native, &rec.local_native_path)?;
+    let mut restored_paths = vec![rec.local_native_path.clone()];
     for (src, dst) in sidecar_moves {
         if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         db2worm_core::atomic_replace_file(&src, &dst)?;
+        restored_paths.push(dst);
     }
+
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        for p in restored_paths {
+            sync_file_and_parent_dir(&p)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| PipelineError::Producer(format!("Restored native sync task panicked: {e}")))??;
 
     rec.local_archive_path = None;
     rec.manifest = None;
@@ -1364,17 +1447,27 @@ pub async fn replay_pending_uploads_with_disk_guard(
                     source_id: rec.source_id.clone(),
                     pg_globals_status,
                 };
-                rec.local_archive_path = Some(arch_path.clone());
-                rec.manifest = Some(manifest.clone());
-                save_pending_record(&cfg.data_dir, &rec)?;
-                cleanup_native_after_verified_archive(
+                let archive_durable = sync_verified_archive_durable(
                     rec.archive_format,
                     &arch_path,
                     &rec.local_native_path,
-                    &rec.sidecar_files,
                     op_id,
                     &manifest.database_name,
-                );
+                )
+                .await;
+                if archive_durable {
+                    rec.local_archive_path = Some(arch_path.clone());
+                    rec.manifest = Some(manifest.clone());
+                    save_pending_record(&cfg.data_dir, &rec)?;
+                    cleanup_native_after_verified_archive(
+                        rec.archive_format,
+                        &arch_path,
+                        &rec.local_native_path,
+                        &rec.sidecar_files,
+                        op_id,
+                        &manifest.database_name,
+                    );
+                }
                 (arch_path, manifest)
             }
         };
@@ -2139,23 +2232,33 @@ pub async fn execute_backup_pipeline_with_options(
         pg_globals_status: effective_pg_globals,
     };
 
-    if let Some(ref mut rec) = pending_rec {
-        rec.local_archive_path = Some(local_archive_path.clone());
-        rec.manifest = Some(manifest.clone());
-        save_pending_record(&cfg.data_dir, rec)?;
-    }
-
-    // Free local staging disk space BEFORE starting the WORM upload: the archive has already
-    // passed `7z a` + `7z t` integrity verification + SHA-256 (and, for protected commits,
-    // `pending_uploads` has durably recorded `local_archive_path` + `manifest`).
-    cleanup_native_after_verified_archive(
+    // Persist the verified archive (file + parent dir) BEFORE updating `pending_uploads` or
+    // deleting the raw native backup so power loss during WORM upload can never leave a journal
+    // pointing to an unsynced/missing archive while the native backup was already removed.
+    let archive_durable = sync_verified_archive_durable(
         opts.archive_format,
         &local_archive_path,
         &produced.local_file_path,
-        &produced.sidecar_files,
         op_id,
         &manifest.database_name,
-    );
+    )
+    .await;
+
+    if archive_durable {
+        if let Some(ref mut rec) = pending_rec {
+            rec.local_archive_path = Some(local_archive_path.clone());
+            rec.manifest = Some(manifest.clone());
+            save_pending_record(&cfg.data_dir, rec)?;
+        }
+        cleanup_native_after_verified_archive(
+            opts.archive_format,
+            &local_archive_path,
+            &produced.local_file_path,
+            &produced.sidecar_files,
+            op_id,
+            &manifest.database_name,
+        );
+    }
 
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
     if !is_protected_commit
@@ -5330,6 +5433,19 @@ mod tests {
         assert_eq!(
             std::fs::read(verify_dir.join("UpgradeEncryptDB_extra.txt")).unwrap(),
             b"SIDECAR-METADATA"
+        );
+
+        // 5) Durability sync returns false if archive cannot be synced (e.g. missing path),
+        //    ensuring callers retain the raw native backup instead of deleting it prematurely.
+        assert!(
+            !sync_verified_archive_durable(
+                ArchiveFormat::SevenZip,
+                &dir.path().join("missing-archive.7z"),
+                &dir.path().join("raw.bak"),
+                OperationId::new(),
+                "SyncFailDB",
+            )
+            .await
         );
     }
 }
