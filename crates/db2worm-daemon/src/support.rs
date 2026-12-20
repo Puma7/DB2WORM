@@ -808,13 +808,49 @@ impl SupportRedactor {
                                     }
                                     (vs, ve)
                                 } else {
-                                    let vs = p;
+                                    let mut vs = p;
                                     let mut ve = vs;
                                     while ve < bytes.len()
                                         && !bytes[ve].is_ascii_whitespace()
                                         && !matches!(bytes[ve], b';' | b',' | b')' | b'}' | b'&')
                                     {
                                         ve += 1;
+                                    }
+                                    // Preserve HTTP auth scheme (`Authorization: Bearer <token>`)
+                                    // and redact the credential token that follows instead of only
+                                    // replacing the word `Bearer` and leaving the JWT exposed!
+                                    if key.eq_ignore_ascii_case("authorization")
+                                        && ve > vs
+                                        && matches!(
+                                            input[vs..ve].to_ascii_lowercase().as_str(),
+                                            "bearer"
+                                                | "basic"
+                                                | "token"
+                                                | "apikey"
+                                                | "digest"
+                                                | "aws4-hmac-sha256"
+                                        )
+                                    {
+                                        let mut after = ve;
+                                        while after < bytes.len() && bytes[after] == b' ' {
+                                            after += 1;
+                                        }
+                                        if after > ve && after < bytes.len() {
+                                            let mut tok_end = after;
+                                            while tok_end < bytes.len()
+                                                && !bytes[tok_end].is_ascii_whitespace()
+                                                && !matches!(
+                                                    bytes[tok_end],
+                                                    b';' | b',' | b')' | b'}' | b'"' | b'\''
+                                                )
+                                            {
+                                                tok_end += 1;
+                                            }
+                                            if tok_end > after {
+                                                vs = after;
+                                                ve = tok_end;
+                                            }
+                                        }
                                     }
                                     (vs, ve)
                                 };
@@ -1989,18 +2025,24 @@ pub async fn generate_support_bundle(
     let mut redactor = SupportRedactor::new();
     redactor.seed_from_config(cfg);
 
-    // Pre-seed catalog DB names & standby target DB names so every log line/error replaces them consistently.
+    // Pre-seed catalog DB names, standby DB names, live-job discovered DBs (e.g. first-ever
+    // `AllNonSystem` run), pending uploads, and restore tests BEFORE redacting any diagnostic text!
     let db_path = cfg.data_dir.join("catalog.db");
     let catalog_open = if db_path.is_file() {
         CatalogStore::open(&db_path).ok()
     } else {
         None
     };
-    if let Some(ref store) = catalog_open
-        && let Ok(summaries) = store.database_summaries()
-    {
-        for s in &summaries {
-            let _ = redactor.alias_db(&s.database_name);
+    if let Some(ref store) = catalog_open {
+        if let Ok(summaries) = store.database_summaries() {
+            for s in &summaries {
+                let _ = redactor.alias_db(&s.database_name);
+            }
+        }
+        if let Ok(rts) = store.list_restore_tests(DEFAULT_MAX_RESTORE_TESTS) {
+            for rt in &rts {
+                let _ = redactor.alias_db(&rt.database_name);
+            }
         }
     }
     let (sb_store, sb_err) = match StandbyStateStore::load_checked(&cfg.data_dir) {
@@ -2009,8 +2051,36 @@ pub async fn generate_support_bundle(
     };
     if let Some(ref s) = sb_store {
         for entry in s.entries.values() {
+            let _ = redactor.alias_task(&entry.task_id);
             let _ = redactor.alias_db(&entry.source_database);
             let _ = redactor.alias_db(&entry.target_database);
+        }
+    }
+    let raw_pending_uploads = list_pending_uploads(&cfg.data_dir, None);
+    for p in &raw_pending_uploads {
+        let _ = redactor.alias_db(&p.database_name);
+    }
+    if let Some(ref snap) = live_jobs {
+        for j in &snap.jobs {
+            if let Some(ref jid) = j.job_id {
+                let j_alias = redactor.alias_job(jid);
+                if let Some(ref jname) = j.job_name
+                    && !jname.trim().is_empty()
+                {
+                    redactor.register_known(jname, &j_alias);
+                }
+            }
+            if let Some(ref db) = j.current_db {
+                let _ = redactor.alias_db(db);
+            }
+            if let Some(ref sum) = j.summary {
+                for db in &sum.succeeded_dbs {
+                    let _ = redactor.alias_db(db);
+                }
+                for (db, _) in &sum.failed_dbs {
+                    let _ = redactor.alias_db(db);
+                }
+            }
         }
     }
 
@@ -2282,7 +2352,7 @@ pub async fn generate_support_bundle(
         .unwrap_or_default();
     let standby_state_error = sb_err.as_deref().map(|e| redactor.redact_text(e));
 
-    let pending_uploads: Vec<RedactedPendingUpload> = list_pending_uploads(&cfg.data_dir, None)
+    let pending_uploads: Vec<RedactedPendingUpload> = raw_pending_uploads
         .into_iter()
         .map(|p| RedactedPendingUpload {
             backup_id: p.backup_id.to_string(),
@@ -2612,6 +2682,7 @@ mod tests {
             mode: OperatingMode::Production,
             network_profile: NetworkProfile::OfflineLan,
             encrypt_archives: true,
+            recovery_key_confirmed: true,
             ..Default::default()
         };
         cfg.server.server_name = "ERP-HOST-LIVE".to_string();
@@ -2865,6 +2936,7 @@ mod tests {
             enabled: true,
             source_database: "JobSelectedSecretDb".to_string(),
             target_connection_id: "conn-secret-99".to_string(),
+            target_database_name: Some("JobSelectedSecretDb_Standby".to_string()),
             ..Default::default()
         });
         cfg.save(&cfg_path).unwrap();
@@ -2973,43 +3045,102 @@ mod tests {
             Some("GmbH_ÜbungDB -> minio.internal-corp.local".to_string()),
         );
         let live_snap = LiveJobsSnapshot {
-            jobs: vec![BackgroundJobStatus {
-                operation_id: op,
-                action: crate::ScheduledAction::FullCopyOnly,
-                state: "failed".to_string(),
-                started_at_utc: Utc::now(),
-                finished_at_utc: Some(Utc::now()),
-                summary: Some(crate::ActionRunSummary {
+            jobs: vec![
+                BackgroundJobStatus {
                     operation_id: op,
                     action: crate::ScheduledAction::FullCopyOnly,
-                    succeeded_dbs: Vec::new(),
-                    failed_dbs: vec![(
-                        "GmbH_ÜbungDB".to_string(),
-                        "timeout reaching minio.internal-corp.local".to_string(),
-                    )],
-                    preflight_warnings: Vec::new(),
-                    alert_decision: "send_new_alert".to_string(),
-                    dead_man_pinged: false,
-                }),
-                job_id: Some("job-1".to_string()),
-                job_name: Some("Primary".to_string()),
-                phase: Some("uploading".to_string()),
-                phase_detail: Some("GmbH_ÜbungDB -> minio.internal-corp.local".to_string()),
-                current_db: Some("GmbH_ÜbungDB".to_string()),
-                completed_dbs_count: 0,
-                total_dbs_count: 1,
-                active_pid: None,
-                staging_bytes_written: Some(4096),
-                staging_file_count: Some(1),
-                staging_last_modified_utc: None,
-                active_staging_dir: None,
-                cancellable: false,
-                base_cancellable: false,
-                protected_reason: None,
-                cancel_requested: false,
-                updated_at_utc: Some(Utc::now()),
-            }],
-            running_count: 0,
+                    state: "failed".to_string(),
+                    started_at_utc: Utc::now(),
+                    finished_at_utc: Some(Utc::now()),
+                    summary: Some(crate::ActionRunSummary {
+                        operation_id: op,
+                        action: crate::ScheduledAction::FullCopyOnly,
+                        succeeded_dbs: Vec::new(),
+                        failed_dbs: vec![(
+                            "GmbH_ÜbungDB".to_string(),
+                            "timeout reaching minio.internal-corp.local".to_string(),
+                        )],
+                        preflight_warnings: Vec::new(),
+                        alert_decision: "send_new_alert".to_string(),
+                        dead_man_pinged: false,
+                    }),
+                    job_id: Some("job-1".to_string()),
+                    job_name: Some("Primary".to_string()),
+                    phase: Some("uploading".to_string()),
+                    phase_detail: Some("GmbH_ÜbungDB -> minio.internal-corp.local".to_string()),
+                    current_db: Some("GmbH_ÜbungDB".to_string()),
+                    completed_dbs_count: 0,
+                    total_dbs_count: 1,
+                    active_pid: None,
+                    staging_bytes_written: Some(4096),
+                    staging_file_count: Some(1),
+                    staging_last_modified_utc: None,
+                    active_staging_dir: None,
+                    cancellable: false,
+                    base_cancellable: false,
+                    protected_reason: None,
+                    cancel_requested: false,
+                    updated_at_utc: Some(Utc::now()),
+                },
+                // Live first-ever backup of a brand-new `AllNonSystem` database (absent from config & catalog)
+                BackgroundJobStatus {
+                    operation_id: OperationId::new(),
+                    action: crate::ScheduledAction::FullRegular,
+                    state: "running".to_string(),
+                    started_at_utc: Utc::now(),
+                    finished_at_utc: None,
+                    summary: None,
+                    job_id: Some("job-all-nonsys".to_string()),
+                    job_name: Some("AllNonSystemDiscoveryJob".to_string()),
+                    phase: Some("uploading".to_string()),
+                    phase_detail: Some(
+                        "BrandNewAllNonSystemDb_FULL_20261220T100000Z_01MA6NWRZ6BRS9HT10XQA3EY67.7z"
+                            .to_string(),
+                    ),
+                    current_db: Some("BrandNewAllNonSystemDb".to_string()),
+                    completed_dbs_count: 0,
+                    total_dbs_count: 2,
+                    active_pid: None,
+                    staging_bytes_written: Some(8192),
+                    staging_file_count: Some(1),
+                    staging_last_modified_utc: None,
+                    active_staging_dir: None,
+                    cancellable: false,
+                    base_cancellable: false,
+                    protected_reason: None,
+                    cancel_requested: false,
+                    updated_at_utc: Some(Utc::now()),
+                },
+                // Live short (3-char) newly discovered database embedded in archive filename
+                BackgroundJobStatus {
+                    operation_id: OperationId::new(),
+                    action: crate::ScheduledAction::Log,
+                    state: "running".to_string(),
+                    started_at_utc: Utc::now(),
+                    finished_at_utc: None,
+                    summary: None,
+                    job_id: Some("job-all-nonsys".to_string()),
+                    job_name: Some("AllNonSystemDiscoveryJob".to_string()),
+                    phase: Some("uploading".to_string()),
+                    phase_detail: Some(
+                        "CRM_LOG_20261220T101000Z_01MA6NWRZ6BRS9HT10XQA3EY67.7z".to_string(),
+                    ),
+                    current_db: Some("CRM".to_string()),
+                    completed_dbs_count: 1,
+                    total_dbs_count: 2,
+                    active_pid: None,
+                    staging_bytes_written: Some(2048),
+                    staging_file_count: Some(1),
+                    staging_last_modified_utc: None,
+                    active_staging_dir: None,
+                    cancellable: false,
+                    base_cancellable: false,
+                    protected_reason: None,
+                    cancel_requested: false,
+                    updated_at_utc: Some(Utc::now()),
+                },
+            ],
+            running_count: 2,
             queued_count: 0,
         };
 
@@ -3054,7 +3185,7 @@ mod tests {
         assert!(bundle.config.notify.smtp_configured);
         assert_eq!(bundle.standby_state.len(), 1);
         assert_eq!(bundle.compression_benchmarks.len(), 1);
-        assert_eq!(bundle.live_jobs.len(), 1);
+        assert_eq!(bundle.live_jobs.len(), 3);
         assert!(
             bundle
                 .secret_inventory
@@ -3076,6 +3207,11 @@ mod tests {
             "-10011223344",
             "LegacySecretBillingDb",
             "JobSelectedSecretDb",
+            "JobSelectedSecretDb_Standby",
+            "BrandNewAllNonSystemDb",
+            "CRM_LOG",
+            "job-all-nonsys",
+            "AllNonSystemDiscoveryJob",
             "conn-secret-99",
             "AcmeProdSqlServer",
             "job-secret-99",

@@ -145,9 +145,8 @@ fn update_staging_marker_engine(dir: &Path, engine: DatabaseEngine) {
     }
 }
 
-/// Flushes a file's data and metadata (and on Unix its parent directory entry) to durable storage
-/// so power loss after a subsequent unlink cannot leave a missing or truncated replacement file.
-fn sync_file_and_parent_dir(path: &Path) -> std::io::Result<()> {
+/// Flushes a single file's data and metadata to durable storage.
+fn sync_file_only(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         // On Windows `FlushFileBuffers` (`sync_all`) requires write access on the handle.
@@ -161,11 +160,30 @@ fn sync_file_and_parent_dir(path: &Path) -> std::io::Result<()> {
     {
         let f = std::fs::File::open(path)?;
         f.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Flushes a file's containing directory entry on Unix so renames become crash-durable.
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::File::open(parent)?.sync_all()?;
         }
     }
+    #[cfg(windows)]
+    {
+        let _ = path;
+    }
     Ok(())
+}
+
+/// Flushes a file's data and metadata (and on Unix its parent directory entry) to durable storage
+/// so power loss after a subsequent unlink cannot leave a missing or truncated replacement file.
+fn sync_file_and_parent_dir(path: &Path) -> std::io::Result<()> {
+    sync_file_only(path)?;
+    sync_parent_dir(path)
 }
 
 async fn sync_verified_archive_durable(
@@ -1091,6 +1109,34 @@ async fn reconstruct_native_from_plaintext_archive(
         sidecar_moves.push((extracted_sc, sc.clone()));
     }
 
+    // Crash-safe ordering:
+    // 1) Sync every extracted file INSIDE the private temp dir BEFORE exposing any file at its
+    //    final staging path so power loss can never leave an unsynced/incomplete native file.
+    // 2) Rename sidecars first and the primary native file LAST so `local_native_path` never
+    //    appears until every sidecar is already durably in place.
+    // 3) Sync destination parent directories on Unix, then persist the updated pending journal,
+    //    and ONLY THEN remove the plaintext archive.
+    let mut pre_rename_sync = vec![extracted_native.clone()];
+    for (src, _) in &sidecar_moves {
+        pre_rename_sync.push(src.clone());
+    }
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        for p in pre_rename_sync {
+            sync_file_only(&p)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| PipelineError::Producer(format!("Extracted native sync task panicked: {e}")))??;
+
+    let mut parent_sync_targets: Vec<PathBuf> = Vec::with_capacity(sidecar_moves.len() + 1);
+    for (src, dst) in sidecar_moves {
+        if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        db2worm_core::atomic_replace_file(&src, &dst)?;
+        parent_sync_targets.push(dst);
+    }
     if let Some(parent) = rec
         .local_native_path
         .parent()
@@ -1099,23 +1145,16 @@ async fn reconstruct_native_from_plaintext_archive(
         std::fs::create_dir_all(parent)?;
     }
     db2worm_core::atomic_replace_file(&extracted_native, &rec.local_native_path)?;
-    let mut restored_paths = vec![rec.local_native_path.clone()];
-    for (src, dst) in sidecar_moves {
-        if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        db2worm_core::atomic_replace_file(&src, &dst)?;
-        restored_paths.push(dst);
-    }
+    parent_sync_targets.push(rec.local_native_path.clone());
 
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        for p in restored_paths {
-            sync_file_and_parent_dir(&p)?;
+        for p in parent_sync_targets {
+            sync_parent_dir(&p)?;
         }
         Ok(())
     })
     .await
-    .map_err(|e| PipelineError::Producer(format!("Restored native sync task panicked: {e}")))??;
+    .map_err(|e| PipelineError::Producer(format!("Restored dir sync task panicked: {e}")))??;
 
     rec.local_archive_path = None;
     rec.manifest = None;
@@ -1165,14 +1204,18 @@ pub async fn replay_pending_uploads_with_disk_guard(
         };
         let cached_valid = match cached_pair {
             Some((arch, m)) if cfg.encrypt_archives && !m.encrypted => {
-                if !rec.local_native_path.is_file() {
+                let native_complete = rec.local_native_path.is_file()
+                    && std::fs::metadata(&rec.local_native_path)
+                        .is_ok_and(|meta| meta.len() == rec.original_size_bytes)
+                    && rec.sidecar_files.iter().all(|sc| sc.is_file());
+                if !native_complete {
                     if arch == rec.local_native_path {
                         return Err(PipelineError::UnencryptedArchiveRejected);
                     }
                     warn!(
                         operation_id = %op_id,
                         backup_id = %rec.backup_id,
-                        "Cached pending archive is unencrypted while encrypt_archives = true and native file was already freed; reconstructing native input for encrypted recompression"
+                        "Cached pending archive is unencrypted while encrypt_archives = true and native input is absent/incomplete; reconstructing native input for encrypted recompression"
                     );
                     reconstruct_native_from_plaintext_archive(
                         cfg,
@@ -1190,6 +1233,22 @@ pub async fn replay_pending_uploads_with_disk_guard(
                         backup_id = %rec.backup_id,
                         "Cached pending archive is unencrypted while encrypt_archives = true; re-compressing encrypted (#98)"
                     );
+                    // Ensure native files & updated journal are durable before removing the plaintext archive.
+                    let mut durable_paths = vec![rec.local_native_path.clone()];
+                    durable_paths.extend(rec.sidecar_files.iter().cloned());
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        for p in durable_paths {
+                            sync_file_and_parent_dir(&p)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| {
+                        PipelineError::Producer(format!("Native sync task panicked: {e}"))
+                    })??;
+                    rec.local_archive_path = None;
+                    rec.manifest = None;
+                    save_pending_record(&cfg.data_dir, &rec)?;
                     if arch != rec.local_native_path {
                         let _ = std::fs::remove_file(&arch);
                     }
