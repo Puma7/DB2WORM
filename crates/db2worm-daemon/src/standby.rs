@@ -20,10 +20,11 @@ use db2worm_db_mssql::{
 };
 use db2worm_db_postgres::PgTargetDbOwnership;
 use db2worm_restore::{
-    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError, RestoreStageHooks,
-    build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
-    generate_mssql_restore_script_with_options, generate_postgres_restore_script_with_options,
-    reconstruct_all_timelines, select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
+    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError, RestorePhaseCallback,
+    RestorePidCallback, RestoreStageHooks, build_mssql_best_reachable_from_manifests,
+    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
+    generate_postgres_restore_script_with_options, reconstruct_all_timelines,
+    select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
     stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{StorageBackend, normalize_rel_path};
@@ -2153,7 +2154,7 @@ pub async fn execute_standby_task_with_executor_and_progress(
 
         let db_result = match target_conn.engine {
             DatabaseEngine::MsSql => {
-                execute_single_mssql_standby_db(
+                execute_single_mssql_standby_db_with_progress(
                     task,
                     &timeline.manifests,
                     &timeline.manifest_dirs,
@@ -2177,7 +2178,7 @@ pub async fn execute_standby_task_with_executor_and_progress(
                 .await
             }
             DatabaseEngine::PostgreSql => {
-                execute_single_postgres_standby_db(
+                execute_single_postgres_standby_db_with_progress(
                     task,
                     &timeline.manifests,
                     &timeline.manifest_dirs,
@@ -2233,8 +2234,54 @@ pub async fn execute_standby_task_with_executor_and_progress(
     summary
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn execute_single_mssql_standby_db(
+    task: &RestoreMirrorTaskConfig,
+    manifests: &[BackupManifest],
+    manifest_dirs: &HashMap<BackupId, String>,
+    source_db: &str,
+    source_key: &str,
+    target_db: &str,
+    prev_state: Option<StandbyDbState>,
+    state_store: &mut StandbyStateStore,
+    data_dir: &Path,
+    work_dir: &Path,
+    backend: &dyn StorageBackend,
+    archiver: Option<&SevenZipArchiver>,
+    catalog: &Mutex<CatalogStore>,
+    archive_password: Option<&SecretString>,
+    executor: &dyn StandbyTargetExecutor,
+    force_verify: bool,
+    now_utc: DateTime<Utc>,
+    op_id: OperationId,
+) -> StandbyDbRunResult {
+    execute_single_mssql_standby_db_with_progress(
+        task,
+        manifests,
+        manifest_dirs,
+        source_db,
+        source_key,
+        target_db,
+        prev_state,
+        state_store,
+        data_dir,
+        work_dir,
+        backend,
+        archiver,
+        catalog,
+        archive_password,
+        executor,
+        force_verify,
+        now_utc,
+        op_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_mssql_standby_db_with_progress(
     task: &RestoreMirrorTaskConfig,
     manifests: &[BackupManifest],
     manifest_dirs: &HashMap<BackupId, String>,
@@ -2282,8 +2329,8 @@ async fn execute_single_mssql_standby_db(
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
-        on_pid: progress.map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
-        on_phase: progress.map(|_| &on_phase_cb as &(dyn Fn(&str, Option<String>) + Send + Sync)),
+        on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
+        on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
     };
     let mut cur_state = prev_state.clone().unwrap_or_else(|| {
         StandbyDbState::empty(
@@ -3148,8 +3195,54 @@ async fn execute_single_mssql_standby_db(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn execute_single_postgres_standby_db(
+    task: &RestoreMirrorTaskConfig,
+    manifests: &[BackupManifest],
+    manifest_dirs: &HashMap<BackupId, String>,
+    source_db: &str,
+    source_key: &str,
+    target_db: &str,
+    prev_state: Option<StandbyDbState>,
+    state_store: &mut StandbyStateStore,
+    data_dir: &Path,
+    work_dir: &Path,
+    backend: &dyn StorageBackend,
+    archiver: Option<&SevenZipArchiver>,
+    catalog: &Mutex<CatalogStore>,
+    archive_password: Option<&SecretString>,
+    executor: &dyn StandbyTargetExecutor,
+    force_verify: bool,
+    now_utc: DateTime<Utc>,
+    op_id: OperationId,
+) -> StandbyDbRunResult {
+    execute_single_postgres_standby_db_with_progress(
+        task,
+        manifests,
+        manifest_dirs,
+        source_db,
+        source_key,
+        target_db,
+        prev_state,
+        state_store,
+        data_dir,
+        work_dir,
+        backend,
+        archiver,
+        catalog,
+        archive_password,
+        executor,
+        force_verify,
+        now_utc,
+        op_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_postgres_standby_db_with_progress(
     task: &RestoreMirrorTaskConfig,
     manifests: &[BackupManifest],
     manifest_dirs: &HashMap<BackupId, String>,
@@ -3197,8 +3290,8 @@ async fn execute_single_postgres_standby_db(
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
-        on_pid: progress.map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
-        on_phase: progress.map(|_| &on_phase_cb as &(dyn Fn(&str, Option<String>) + Send + Sync)),
+        on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
+        on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
     };
     let mut cur_state = prev_state.clone().unwrap_or_else(|| {
         StandbyDbState::empty(
@@ -3916,8 +4009,8 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_progress(
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
-        on_pid: progress.map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
-        on_phase: progress.map(|_| &on_phase_cb as &(dyn Fn(&str, Option<String>) + Send + Sync)),
+        on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
+        on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
     };
 
     let source_db = req.source_database.trim();

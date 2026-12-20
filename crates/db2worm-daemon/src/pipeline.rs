@@ -18,10 +18,11 @@ use db2worm_core::{
     required_staging_bytes, sanitize_identifier, sha256_file, sha256_file_with_cancel,
 };
 use db2worm_restore::{
-    MsSqlRestoreScriptOptions, ReconstructedDbTimeline, RestoreError, RestoreStageHooks,
-    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
-    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
-    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
+    MsSqlRestoreScriptOptions, ReconstructedDbTimeline, RestoreError, RestorePhaseCallback,
+    RestorePidCallback, RestoreStageHooks, build_mssql_plan_from_manifests,
+    generate_mssql_restore_script_with_options, generate_postgres_restore_script,
+    reconstruct_all_timelines, select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
+    stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
@@ -2723,8 +2724,8 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
-        on_pid: progress.map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
-        on_phase: progress.map(|_| &on_phase_cb as &(dyn Fn(&str, Option<String>) + Send + Sync)),
+        on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
+        on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
     };
 
     let run_res: Result<RestoreTestRecord, PipelineError> = async {

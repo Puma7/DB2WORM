@@ -65,14 +65,20 @@ pub enum RestoreError {
     Io(#[from] std::io::Error),
 }
 
+/// Callback reporting active child process PID (`Some(pid)` while running, `None` when stopped).
+pub type RestorePidCallback<'a> = &'a (dyn Fn(Option<u32>) + Send + Sync);
+
+/// Callback reporting live restore stage phase (`downloading`, `verifying`, `extracting`) and detail.
+pub type RestorePhaseCallback<'a> = &'a (dyn Fn(&str, Option<String>) + Send + Sync);
+
 /// Optional live observability & pre-commit cancellation hooks for restore download, hashing,
 /// and 7-Zip extraction stages (before any SQL `RESTORE DATABASE` / `pg_restore` begins).
 #[derive(Default)]
 pub struct RestoreStageHooks<'a> {
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub cancel_notify: Option<Arc<Notify>>,
-    pub on_pid: Option<&'a (dyn Fn(Option<u32>) + Send + Sync)>,
-    pub on_phase: Option<&'a (dyn Fn(&str, Option<String>) + Send + Sync)>,
+    pub on_pid: Option<RestorePidCallback<'a>>,
+    pub on_phase: Option<RestorePhaseCallback<'a>>,
 }
 
 impl RestoreStageHooks<'_> {
