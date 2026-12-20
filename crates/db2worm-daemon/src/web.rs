@@ -2261,13 +2261,9 @@ async fn cancel_job_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    body: String,
+    Json(req): Json<CancelJobRequest>,
 ) -> Response {
-    let parsed_csrf = serde_json::from_str::<CancelJobRequest>(&body)
-        .ok()
-        .and_then(|r| r.csrf_token)
-        .or_else(|| extract_urlencoded_field(&body, "csrf_token"));
-    if let Err(err) = verify_mutating_request(&state, &headers, parsed_csrf.as_deref()) {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
         return err.into_response();
     }
     let op_id = OperationId::new();
@@ -14386,7 +14382,7 @@ mod tests {
         let no_csrf = client
             .post(format!("{base}/api/jobs/{full_id_1}/cancel"))
             .header(header::ORIGIN, &base)
-            .body("{}")
+            .json(&serde_json::json!({}))
             .send()
             .await
             .unwrap();

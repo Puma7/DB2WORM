@@ -275,21 +275,18 @@ fn is_db2worm_op_staging_dir_name(name: &str) -> bool {
     !middle.is_empty() && is_ulid_token(first) && is_ulid_token(last)
 }
 
-fn is_recognized_legacy_non_log_artifact(file_name: &str) -> bool {
+fn is_recognized_legacy_non_anchor_artifact(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
-    lower.ends_with("_full.bak")
-        || lower.ends_with("_diff.bak")
+    lower.ends_with("_diff.bak")
         || lower.ends_with("_full.dump")
         || lower.ends_with("_globals.sql")
-        || (lower.starts_with(".db2worm_tmp_")
-            && (lower.ends_with(".7z") || lower.ends_with(".zip")))
-        || ((lower.contains("_full_") || lower.contains("_diff_"))
-            && (lower.ends_with(".7z") || lower.ends_with(".zip")))
+        || (lower.contains("_diff_") && (lower.ends_with(".7z") || lower.ends_with(".zip")))
 }
 
-/// Fail-safe predicate: returns `true` ONLY when `dir` is definitely an orphaned FULL, DIFF, or
-/// COPY_ONLY staging directory with zero `.trn` files, zero log-committed markers, and zero
-/// symlinks or unrecognized files.
+/// Fail-safe predicate: returns `true` ONLY when `dir` is definitely an orphaned disposable
+/// staging directory (`COPY_ONLY`, `DIFF`, PostgreSQL `pg_dump`, or empty pre-backup dir) with
+/// zero `.trn` files, zero log-committed markers, zero symlinks, and zero potentially-committed
+/// regular MS SQL `FULL` base backups (whose deletion would orphan subsequent `DIFF` backups).
 fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -329,11 +326,26 @@ fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
         let Some(m) = marker else {
             return false;
         };
-        return m.backup_kind != BackupKind::Log || m.copy_only;
+        if m.copy_only || m.backup_kind == BackupKind::Diff {
+            return true;
+        }
+        if m.backup_kind == BackupKind::Full {
+            // Regular (non-copy-only) MS SQL FULL may have already changed the differential base.
+            // Only remove when empty (crashed before any file was created) or strictly PostgreSQL
+            // (`.dump` present and no `.bak`), preserving any potentially-committed MS SQL FULL.
+            let has_bak = other_files
+                .iter()
+                .any(|n| n.to_ascii_lowercase().ends_with(".bak"));
+            let has_pg_dump = other_files
+                .iter()
+                .any(|n| n.to_ascii_lowercase().ends_with(".dump"));
+            return !has_bak && (other_files.is_empty() || has_pg_dump);
+        }
+        return false;
     }
     other_files
         .iter()
-        .all(|name| is_recognized_legacy_non_log_artifact(name))
+        .all(|name| is_recognized_legacy_non_anchor_artifact(name))
 }
 
 /// Pluggable backup producer (MS SQL, PostgreSQL, or deterministic test double).
@@ -1180,16 +1192,17 @@ impl ConditionalStagingGuard {
 
 impl Drop for ConditionalStagingGuard {
     fn drop(&mut self) {
-        if self.armed && !self.committed.load(Ordering::Acquire) {
-            if std::fs::remove_dir_all(&self.dir).is_err() {
-                // On Windows, a freshly-killed 7-Zip or aborted SQL Server session may hold a
-                // brief file handle for a few hundred ms; retry briefly so FULL staging cleans up.
-                #[cfg(windows)]
-                for _ in 0..4 {
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                    if std::fs::remove_dir_all(&self.dir).is_ok() {
-                        break;
-                    }
+        if self.armed
+            && !self.committed.load(Ordering::Acquire)
+            && std::fs::remove_dir_all(&self.dir).is_err()
+        {
+            // On Windows, a freshly-killed 7-Zip or aborted SQL Server session may hold a
+            // brief file handle for a few hundred ms; retry briefly so FULL staging cleans up.
+            #[cfg(windows)]
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if std::fs::remove_dir_all(&self.dir).is_ok() {
+                    break;
                 }
             }
         }
@@ -4012,13 +4025,49 @@ mod tests {
 
         let mk_name = |db: &str| format!("{}_{db}_{}", OperationId::new(), BackupId::new());
 
-        // 1. Orphaned FULL with `.db2worm_staging.json` -> MUST be cleaned
-        let full_dir = staging.join(mk_name("eazy"));
-        std::fs::create_dir_all(&full_dir).unwrap();
-        std::fs::write(full_dir.join("eazy_FULL.bak"), b"full-bak").unwrap();
-        std::fs::write(full_dir.join(".db2worm_tmp_123.7z"), b"partial-7z").unwrap();
+        // 1. Orphaned COPY_ONLY FULL with `.db2worm_staging.json` -> MUST be cleaned
+        let copy_only_full_dir = staging.join(mk_name("eazy"));
+        std::fs::create_dir_all(&copy_only_full_dir).unwrap();
+        std::fs::write(copy_only_full_dir.join("eazy_FULL.bak"), b"full-bak").unwrap();
         std::fs::write(
-            full_dir.join(STAGING_MARKER_FILE),
+            copy_only_full_dir.join(".db2worm_tmp_123.7z"),
+            b"partial-7z",
+        )
+        .unwrap();
+        std::fs::write(
+            copy_only_full_dir.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: true,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1b. Orphaned regular (non-copy-only) MS SQL FULL with `.bak` -> MUST be preserved!
+        let regular_mssql_full_dir = staging.join(mk_name("prod_full"));
+        std::fs::create_dir_all(&regular_mssql_full_dir).unwrap();
+        std::fs::write(regular_mssql_full_dir.join("prod_full_FULL.bak"), b"base").unwrap();
+        std::fs::write(
+            regular_mssql_full_dir.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1c. Orphaned PostgreSQL regular FULL (`.dump` + no `.bak`) -> MUST be cleaned
+        let pg_full_dir = staging.join(mk_name("pgshop"));
+        std::fs::create_dir_all(&pg_full_dir).unwrap();
+        std::fs::write(pg_full_dir.join("pgshop_FULL.dump"), b"PGDMP").unwrap();
+        std::fs::write(
+            pg_full_dir.join(STAGING_MARKER_FILE),
             serde_json::to_string(&StagingMarker {
                 backup_kind: BackupKind::Full,
                 copy_only: false,
@@ -4045,11 +4094,16 @@ mod tests {
         )
         .unwrap();
 
-        // 3. Legacy pre-rc.16 orphaned FULL without marker -> MUST be cleaned
+        // 3. Legacy pre-rc.16 orphaned FULL `.bak` without marker -> MUST be preserved (unknown copy_only)!
         let legacy_full = staging.join(mk_name("legacy"));
         std::fs::create_dir_all(&legacy_full).unwrap();
         std::fs::write(legacy_full.join("legacy_FULL.bak"), b"bak").unwrap();
         std::fs::write(legacy_full.join(".db2worm_tmp_abc.7z"), b"tmp").unwrap();
+
+        // 3b. Legacy pre-rc.16 orphaned DIFF `.bak` without marker -> MUST be cleaned
+        let legacy_diff = staging.join(mk_name("legacydiff"));
+        std::fs::create_dir_all(&legacy_diff).unwrap();
+        std::fs::write(legacy_diff.join("legacydiff_DIFF.bak"), b"diff").unwrap();
 
         // 4. Orphaned regular LOG with marker -> MUST be preserved!
         let regular_log = staging.join(mk_name("logdb"));
@@ -4122,33 +4176,58 @@ mod tests {
         )
         .unwrap();
 
-        // 8. Custom staging dir: DB2WORM orphaned FULL cleaned, unrelated user folder preserved!
+        // 8. Custom staging dir: DB2WORM orphaned COPY_ONLY FULL cleaned, unrelated user folder preserved!
         let custom_orphan = custom_staging.join(mk_name("custdb"));
         std::fs::create_dir_all(&custom_orphan).unwrap();
         std::fs::write(custom_orphan.join("custdb_FULL.bak"), b"bak").unwrap();
+        std::fs::write(
+            custom_orphan.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: true,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
         let user_folder = custom_staging.join("my_manual_exports");
         std::fs::create_dir_all(&user_folder).unwrap();
         std::fs::write(user_folder.join("notes.txt"), b"do not touch").unwrap();
 
-        let removed = cleanup_stale_staging_dirs(&data_dir, &[custom_staging.clone()]);
+        let removed = cleanup_stale_staging_dirs(&data_dir, std::slice::from_ref(&custom_staging));
         assert_eq!(
-            removed, 4,
-            "expected FULL, DIFF, legacy FULL, and custom FULL cleaned"
+            removed, 5,
+            "expected COPY_ONLY FULL, PG FULL, DIFF, legacy DIFF, and custom COPY_ONLY FULL cleaned"
         );
-        assert!(!full_dir.exists());
+        assert!(!copy_only_full_dir.exists());
+        assert!(!pg_full_dir.exists());
         assert!(!diff_dir.exists());
-        assert!(!legacy_full.exists());
+        assert!(!legacy_diff.exists());
         assert!(!custom_orphan.exists());
+        assert!(regular_mssql_full_dir.exists());
+        assert!(legacy_full.exists());
         assert!(regular_log.exists());
         assert!(trn_dir.exists());
         assert!(attention_dir.exists());
         assert!(pending_dir.exists());
         assert!(user_folder.exists());
 
-        // 9. Fail-closed on corrupt pending_uploads journal: even an orphaned FULL is NOT deleted!
+        // 9. Fail-closed on corrupt pending_uploads journal: even an orphaned COPY_ONLY FULL is NOT deleted!
         let full_dir_2 = staging.join(mk_name("eazy2"));
         std::fs::create_dir_all(&full_dir_2).unwrap();
         std::fs::write(full_dir_2.join("eazy2_FULL.bak"), b"bak").unwrap();
+        std::fs::write(
+            full_dir_2.join(STAGING_MARKER_FILE),
+            serde_json::to_string(&StagingMarker {
+                backup_kind: BackupKind::Full,
+                copy_only: true,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
         std::fs::write(
             pending_uploads_dir(&data_dir).join("broken.json"),
             b"{corrupt",
