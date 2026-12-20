@@ -1,3 +1,13 @@
+pub mod lzlab;
+
+pub use lzlab::{
+    DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS, DEFAULT_LZLAB_TIMEOUT_SECS,
+    LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_CLI, LZLAB_EXPECTED_FILE_RECOVERY_FORMAT,
+    LZLAB_EXPECTED_RECOVERY_FORMAT, LZLAB_EXPECTED_VERSION, LzLabArchiver, LzLabCapabilities,
+    LzLabConfig, LzLabError, LzLabPackOutcome, LzLabRepairOutcome, LzLabSalvageReport,
+    LzLabSelfTestReport, LzLabSidecarOutcome, LzLabUnpackOutcome, find_lzlab_binary,
+};
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -32,8 +42,8 @@ pub const DEFAULT_AUTO_MAX_THREADS: u8 = 4;
 pub const MAX_COMPRESSION_LEVEL: u8 = 9;
 /// Default safety timeout for a single 7-Zip subprocess invocation (4 hours for very large FULLs).
 pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 4 * 3600;
-/// Poll interval for the live emergency disk-floor watchdog during `7z a`.
-const DISK_FLOOR_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Poll interval for the live emergency disk-floor watchdog during `7z a` / `lzlab`.
+pub(crate) const DISK_FLOOR_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Minimum 7-Zip version free of CVE-2025-11001, CVE-2025-11002, and CVE-2025-55188.
 pub const MIN_SAFE_SEVEN_ZIP_VERSION: (u16, u16) = (25, 1);
 
@@ -46,7 +56,7 @@ pub fn recommended_auto_threads() -> u8 {
 }
 
 #[cfg(windows)]
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+pub(crate) const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 #[derive(Debug, Error)]
 pub enum ArchiverError {
@@ -1175,7 +1185,10 @@ fn build_temp_archive_path(output_archive: &Path, ext: &str) -> PathBuf {
 
 /// Reads a subprocess output pipe up to `max_bytes`, failing with `InvalidData` instead of
 /// buffering unbounded metadata into RAM (#34).
-async fn read_stream_capped<R>(pipe: Option<R>, max_bytes: usize) -> Result<Vec<u8>, std::io::Error>
+pub(crate) async fn read_stream_capped<R>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, std::io::Error>
 where
     R: tokio::io::AsyncRead + Unpin,
 {

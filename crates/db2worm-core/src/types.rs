@@ -148,6 +148,121 @@ impl RemoteVerifyMode {
     }
 }
 
+/// Explicit backup archive container codec recorded in V2 manifests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveCodec {
+    #[default]
+    SevenZip,
+    Zip,
+    None,
+    /// LZLab 0.5.0 Zstandard container (`LZLAB01`, `.lzl`, Beta — unencrypted).
+    LzLabV1,
+}
+
+impl ArchiveCodec {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SevenZip => "seven_zip",
+            Self::Zip => "zip",
+            Self::None => "none",
+            Self::LzLabV1 => "lzlab_v1",
+        }
+    }
+
+    #[must_use]
+    pub const fn file_extension(self) -> Option<&'static str> {
+        match self {
+            Self::SevenZip => Some("7z"),
+            Self::Zip => Some("zip"),
+            Self::None => None,
+            Self::LzLabV1 => Some("lzl"),
+        }
+    }
+}
+
+/// LZLab 0.5.0 compression profile (`compact` recommended for regular operation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LzLabProfile {
+    #[default]
+    Compact,
+    Lean,
+    Ratio,
+}
+
+impl LzLabProfile {
+    #[must_use]
+    pub fn parse_or_default(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lean" => Self::Lean,
+            "ratio" => Self::Ratio,
+            _ => Self::Compact,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Lean => "lean",
+            Self::Ratio => "ratio",
+        }
+    }
+}
+
+/// Wire format of a detached LZLab 0.5.0 parity recovery sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RecoverySidecarFormat {
+    /// Detached parity file (`.lzf`) protecting an external encrypted `.7z`/`.zip`/raw file.
+    Lzrf01,
+    /// Paired parity file (`.lzr`) protecting an LZLab `.lzl` archive.
+    Lzlr01,
+}
+
+impl RecoverySidecarFormat {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lzrf01 => "LZRF01",
+            Self::Lzlr01 => "LZLR01",
+        }
+    }
+
+    #[must_use]
+    pub const fn file_extension(self) -> &'static str {
+        match self {
+            Self::Lzrf01 => "lzf",
+            Self::Lzlr01 => "lzr",
+        }
+    }
+}
+
+/// Lifecycle state of detached parity repair protection on a backup artifact.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryProtectionStatus {
+    #[default]
+    Verified,
+    Degraded,
+    Pending,
+    Missing,
+}
+
+impl RecoveryProtectionStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Degraded => "degraded",
+            Self::Pending => "pending",
+            Self::Missing => "missing",
+        }
+    }
+}
+
 /// Lexicographically sortable, collision-free backup identifier (`ULID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]

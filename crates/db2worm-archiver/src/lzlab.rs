@@ -1,0 +1,1809 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use db2worm_core::{
+    CoreError, LZLAB_BLOCK_BYTES, LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, LzLabProfile,
+    OperationId, atomic_replace_file, available_space_bytes, is_valid_lzlab_parity_k,
+    is_valid_sha256_hex, sha256_file, sha256_file_with_cancel,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::process::Command;
+use tracing::{debug, info};
+
+use crate::{
+    ArchiveProgressHooks, DEFAULT_MAX_THREADS, DISK_FLOOR_CHECK_INTERVAL, read_stream_capped,
+};
+
+#[cfg(windows)]
+use crate::BELOW_NORMAL_PRIORITY_CLASS;
+
+/// Expected LZLab CLI protocol generation.
+pub const LZLAB_EXPECTED_CLI: u32 = 1;
+/// Exact supported LZLab release version (unknown versions are rejected cleanly).
+pub const LZLAB_EXPECTED_VERSION: &str = "0.5.0";
+/// Expected archive container wire format reported by `lzlab --capabilities`.
+pub const LZLAB_EXPECTED_ARCHIVE_FORMAT: &str = "LZLAB01";
+/// Expected paired archive recovery wire format reported by `lzlab --capabilities`.
+pub const LZLAB_EXPECTED_RECOVERY_FORMAT: &str = "LZLR01";
+/// Expected detached external-file recovery wire format reported by `lzlab --capabilities`.
+pub const LZLAB_EXPECTED_FILE_RECOVERY_FORMAT: &str = "LZRF01";
+/// Default wall-clock timeout for a single LZLab pack/protect/audit/repair/unpack invocation (4h).
+pub const DEFAULT_LZLAB_TIMEOUT_SECS: u64 = 4 * 3600;
+/// Default wall-clock timeout for `lzlab --capabilities` and `lzlab self-test` (2 min).
+pub const DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS: u64 = 120;
+/// Upper bound on captured `lzlab` stdout (64 KiB).
+const MAX_LZLAB_STDOUT_BYTES: usize = 64 * 1024;
+/// Upper bound on captured `lzlab` stderr (1 MiB).
+const MAX_LZLAB_STDERR_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum LzLabError {
+    #[error("LZLab binary not found at '{0}'")]
+    BinaryNotFound(String),
+
+    #[error("LZLab binary SHA-256 mismatch at '{path}': expected {expected}, got {actual}")]
+    BinaryHashMismatch {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("Invalid LZLab configuration: {0}")]
+    InvalidConfig(String),
+
+    #[error("Incompatible LZLab CLI contract: {0}")]
+    ContractMismatch(String),
+
+    #[error("Failed to parse `lzlab --capabilities` JSON: {0}")]
+    CapabilitiesParse(String),
+
+    #[error("Input file '{0}' does not exist")]
+    InputNotFound(String),
+
+    #[error("Output path '{0}' already exists (LZLab never overwrites existing outputs)")]
+    OutputAlreadyExists(String),
+
+    #[error("Independent LZLab post-verification failed: {0}")]
+    VerificationFailed(String),
+
+    #[error("LZLab timed out after {0}s")]
+    Timeout(u64),
+
+    #[error("LZLab operation cancelled by operator")]
+    Cancelled,
+
+    #[error(
+        "LZLab aborted to prevent disk full on '{mount}': available {available_bytes} B < emergency floor {floor_bytes} B"
+    )]
+    DiskFloorBreached {
+        mount: String,
+        available_bytes: u64,
+        floor_bytes: u64,
+    },
+
+    #[error("LZLab `{command}` exited with status {code:?}: {stderr}")]
+    CommandFailed {
+        command: String,
+        code: Option<i32>,
+        stderr: String,
+    },
+
+    #[error("Core error: {0}")]
+    Core(#[from] CoreError),
+
+    #[error("Failed to execute LZLab process: {0}")]
+    ProcessIo(#[from] std::io::Error),
+}
+
+/// Configuration for invoking an external, user-supplied `lzlab` 0.5.0 CLI binary.
+#[derive(Debug, Clone)]
+pub struct LzLabConfig {
+    pub binary_path: PathBuf,
+    /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
+    pub expected_sha256: Option<String>,
+    pub low_priority: bool,
+    /// Bounded compression/parity worker thread cap (`1..=16`) so DB servers stay responsive.
+    pub max_threads: Option<u8>,
+    pub command_timeout: Duration,
+    pub self_test_timeout: Duration,
+}
+
+impl LzLabConfig {
+    #[must_use]
+    pub fn new(binary_path: PathBuf) -> Self {
+        Self {
+            binary_path,
+            expected_sha256: None,
+            low_priority: true,
+            max_threads: Some(DEFAULT_MAX_THREADS),
+            command_timeout: Duration::from_secs(DEFAULT_LZLAB_TIMEOUT_SECS),
+            self_test_timeout: Duration::from_secs(DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS),
+        }
+    }
+
+    #[must_use]
+    pub fn with_expected_sha256(mut self, sha256_hex: impl Into<String>) -> Self {
+        self.expected_sha256 = Some(sha256_hex.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_threads(mut self, threads: u8) -> Self {
+        self.max_threads = Some(threads);
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), LzLabError> {
+        if !self.binary_path.is_file() {
+            return Err(LzLabError::BinaryNotFound(
+                self.binary_path.display().to_string(),
+            ));
+        }
+        if let Some(pin) = self.expected_sha256.as_deref()
+            && !is_valid_sha256_hex(pin.trim())
+        {
+            return Err(LzLabError::InvalidConfig(
+                "lzlab.expected_sha256 must be a 64-character hexadecimal SHA-256 digest"
+                    .to_string(),
+            ));
+        }
+        if self.max_threads.is_some_and(|t| !(1..=16).contains(&t)) {
+            return Err(LzLabError::InvalidConfig(format!(
+                "lzlab max_threads ({:?}) must be within 1..=16",
+                self.max_threads
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Capabilities JSON returned by `lzlab --capabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LzLabCapabilities {
+    pub cli: u32,
+    pub version: String,
+    pub archive: String,
+    pub recovery: String,
+    #[serde(default)]
+    pub pack_protected: bool,
+    pub pack_verified: bool,
+    pub unpack_verified: bool,
+    pub file_recovery: String,
+    pub encryption: bool,
+    pub authentication: bool,
+    pub block_bytes: u64,
+    #[serde(default)]
+    pub extra_parity_threads: u32,
+    #[serde(default)]
+    pub zstd: String,
+    #[serde(default)]
+    pub classifier: String,
+    #[serde(default)]
+    pub parity: String,
+}
+
+impl LzLabCapabilities {
+    /// Strictly validates the LZLab 0.5.0 CLI contract; unknown versions or changed encryption
+    /// semantics are rejected explicitly so DB2WORM never misinterprets an incompatible build.
+    pub fn validate_contract(&self) -> Result<(), LzLabError> {
+        if self.cli != LZLAB_EXPECTED_CLI {
+            return Err(LzLabError::ContractMismatch(format!(
+                "unsupported CLI protocol {} (expected {LZLAB_EXPECTED_CLI})",
+                self.cli
+            )));
+        }
+        if self.version != LZLAB_EXPECTED_VERSION {
+            return Err(LzLabError::ContractMismatch(format!(
+                "unsupported LZLab version '{}' (expected exact '{LZLAB_EXPECTED_VERSION}')",
+                self.version
+            )));
+        }
+        if self.archive != LZLAB_EXPECTED_ARCHIVE_FORMAT {
+            return Err(LzLabError::ContractMismatch(format!(
+                "unsupported archive format '{}' (expected '{LZLAB_EXPECTED_ARCHIVE_FORMAT}')",
+                self.archive
+            )));
+        }
+        if self.recovery != LZLAB_EXPECTED_RECOVERY_FORMAT {
+            return Err(LzLabError::ContractMismatch(format!(
+                "unsupported recovery format '{}' (expected '{LZLAB_EXPECTED_RECOVERY_FORMAT}')",
+                self.recovery
+            )));
+        }
+        if self.file_recovery != LZLAB_EXPECTED_FILE_RECOVERY_FORMAT {
+            return Err(LzLabError::ContractMismatch(format!(
+                "unsupported file_recovery format '{}' (expected '{LZLAB_EXPECTED_FILE_RECOVERY_FORMAT}')",
+                self.file_recovery
+            )));
+        }
+        if !self.pack_verified || !self.unpack_verified {
+            return Err(LzLabError::ContractMismatch(
+                "LZLab binary must advertise both pack_verified=true and unpack_verified=true"
+                    .to_string(),
+            ));
+        }
+        if self.encryption || self.authentication {
+            return Err(LzLabError::ContractMismatch(
+                "LZLab 0.5.0 contract requires encryption=false and authentication=false"
+                    .to_string(),
+            ));
+        }
+        if self.block_bytes != LZLAB_BLOCK_BYTES {
+            return Err(LzLabError::ContractMismatch(format!(
+                "unexpected block_bytes {} (expected {LZLAB_BLOCK_BYTES})",
+                self.block_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn simd_summary(&self) -> String {
+        match (self.classifier.trim(), self.parity.trim()) {
+            ("", "") => "portable".to_string(),
+            (c, "") => format!("classifier={c}"),
+            ("", p) => format!("parity={p}"),
+            (c, p) => format!("classifier={c}, parity={p}"),
+        }
+    }
+}
+
+/// Output of a verified `lzlab --capabilities` + `lzlab self-test` handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LzLabSelfTestReport {
+    pub binary_sha256: String,
+    pub capabilities: LzLabCapabilities,
+    pub duration_ms: u64,
+    pub stdout_summary: String,
+}
+
+/// Result of creating and auditing a detached `.lzf` (`LZRF01`) repair sidecar for an external archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LzLabSidecarOutcome {
+    pub sidecar_path: PathBuf,
+    pub sidecar_size_bytes: u64,
+    pub sidecar_sha256: String,
+    pub parity_k: u8,
+    pub tool_version: String,
+    pub tool_sha256: String,
+    pub protect_duration_ms: u64,
+    pub audit_duration_ms: u64,
+}
+
+/// Result of `pack-verified` + independent `audit` + Rust SHA-256 verification of `.lzl` + `.lzr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LzLabPackOutcome {
+    pub archive_path: PathBuf,
+    pub archive_size_bytes: u64,
+    pub archive_sha256: String,
+    pub sidecar_path: PathBuf,
+    pub sidecar_size_bytes: u64,
+    pub sidecar_sha256: String,
+    pub original_size_bytes: u64,
+    pub original_sha256: String,
+    pub profile: LzLabProfile,
+    pub zstd_level: u8,
+    pub parity_k: u8,
+    pub tool_version: String,
+    pub tool_sha256: String,
+    pub pack_duration_ms: u64,
+    pub audit_duration_ms: u64,
+}
+
+/// Result of repairing a damaged archive via `repair-file` (`.lzf`) or `repair` (`.lzr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LzLabRepairOutcome {
+    pub repaired_path: PathBuf,
+    pub repaired_size_bytes: u64,
+    pub repaired_sha256: String,
+    pub duration_ms: u64,
+}
+
+/// Result of unpacking a `.lzl` archive via `unpack-verified` plus independent Rust verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LzLabUnpackOutcome {
+    pub output_path: PathBuf,
+    pub output_size_bytes: u64,
+    pub output_sha256: String,
+    pub duration_ms: u64,
+}
+
+/// Result of manual forensic `salvage` (never used to release an automatic database restore).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LzLabSalvageReport {
+    pub output_dir: PathBuf,
+    pub exit_code: Option<i32>,
+    pub complete: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Strict, zero-shell, SHA-256-verifiable adapter around an external `lzlab` 0.5.0 CLI binary.
+/// Never receives any encryption password or database credential.
+#[derive(Debug, Clone)]
+pub struct LzLabArchiver {
+    config: LzLabConfig,
+}
+
+impl LzLabArchiver {
+    pub fn new(config: LzLabConfig) -> Result<Self, LzLabError> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &LzLabConfig {
+        &self.config
+    }
+
+    /// Computes and verifies the SHA-256 digest of the configured `lzlab` binary.
+    pub fn verify_binary(&self) -> Result<String, LzLabError> {
+        self.config.validate()?;
+        let (actual_hash, _) = sha256_file(&self.config.binary_path)?;
+        if let Some(expected) = &self.config.expected_sha256
+            && !actual_hash.eq_ignore_ascii_case(expected.trim())
+        {
+            return Err(LzLabError::BinaryHashMismatch {
+                path: self.config.binary_path.display().to_string(),
+                expected: expected.trim().to_string(),
+                actual: actual_hash,
+            });
+        }
+        Ok(actual_hash)
+    }
+
+    async fn verify_binary_async(&self) -> Result<String, LzLabError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.verify_binary())
+            .await
+            .map_err(|e| LzLabError::ProcessIo(std::io::Error::other(e.to_string())))?
+    }
+
+    /// Verifies the binary hash, invokes `lzlab --capabilities`, and enforces the exact 0.5.0 contract.
+    pub async fn probe_capabilities(&self) -> Result<(String, LzLabCapabilities), LzLabError> {
+        let binary_sha256 = self.verify_binary_async().await?;
+        let mut cmd = self.build_base_command();
+        cmd.arg("--capabilities");
+        let output = self
+            .run_command(
+                cmd,
+                self.config.self_test_timeout,
+                &ArchiveProgressHooks::default(),
+                false,
+            )
+            .await?;
+        if !output.status.success() {
+            return Err(LzLabError::CommandFailed {
+                command: "--capabilities".to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let caps: LzLabCapabilities = serde_json::from_str(stdout.trim())
+            .map_err(|e| LzLabError::CapabilitiesParse(e.to_string()))?;
+        caps.validate_contract()?;
+        Ok((binary_sha256, caps))
+    }
+
+    /// Runs `lzlab --capabilities` contract verification followed by `lzlab self-test`.
+    pub async fn run_self_test(&self) -> Result<LzLabSelfTestReport, LzLabError> {
+        let started = Instant::now();
+        let (binary_sha256, capabilities) = self.probe_capabilities().await?;
+        let mut cmd = self.build_base_command();
+        cmd.arg("self-test");
+        let output = self
+            .run_command(
+                cmd,
+                self.config.self_test_timeout,
+                &ArchiveProgressHooks::default(),
+                false,
+            )
+            .await?;
+        if !output.status.success() {
+            return Err(LzLabError::CommandFailed {
+                command: "self-test".to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let stdout_summary = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .take(4)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        info!(
+            version = %capabilities.version,
+            simd = %capabilities.simd_summary(),
+            duration_ms,
+            "LZLab CLI capabilities and self-test verified"
+        );
+        Ok(LzLabSelfTestReport {
+            binary_sha256,
+            capabilities,
+            duration_ms,
+            stdout_summary,
+        })
+    }
+
+    /// Generates and audits a detached `.lzf` (`LZRF01`) parity sidecar for an existing sealed
+    /// archive (such as an AES-256 encrypted `.7z` file) without altering or decrypting it.
+    pub async fn protect_file(
+        &self,
+        sealed_archive: &Path,
+        output_lzf: &Path,
+        parity_k: u8,
+        archive_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabSidecarOutcome, LzLabError> {
+        if hooks.is_cancelled() {
+            return Err(LzLabError::Cancelled);
+        }
+        validate_parity_k(parity_k)?;
+        let expected_sha = normalize_sha256_arg(archive_sha256, "archive_sha256")?;
+        ensure_regular_input(sealed_archive).await?;
+        let (binary_sha256, caps) = self.probe_capabilities().await?;
+
+        let tmp_lzf = build_temp_lzlab_path(output_lzf, "lzf");
+        let _ = tokio::fs::remove_file(&tmp_lzf).await;
+
+        let protect_started = Instant::now();
+        hooks.report_phase("protecting");
+        let mut cmd = self.build_base_command();
+        cmd.arg("protect-file")
+            .arg(sealed_archive)
+            .arg(&tmp_lzf)
+            .arg(parity_k.to_string())
+            .arg(&expected_sha);
+        let output = match self
+            .run_command(cmd, self.config.command_timeout, hooks, true)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_lzf).await;
+                return Err(err);
+            }
+        };
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            return Err(LzLabError::CommandFailed {
+                command: "protect-file".to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let protect_duration_ms =
+            u64::try_from(protect_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        if hooks.is_cancelled() {
+            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            return Err(LzLabError::Cancelled);
+        }
+
+        // Immediately audit the newly created sidecar against the sealed archive and SHA-256.
+        let audit_started = Instant::now();
+        hooks.report_phase("auditing_parity");
+        if let Err(err) = self
+            .audit_file_verified(sealed_archive, &tmp_lzf, &expected_sha, hooks)
+            .await
+        {
+            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            return Err(err);
+        }
+        let audit_duration_ms =
+            u64::try_from(audit_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let (sidecar_sha256, sidecar_size_bytes) =
+            match hash_file_with_cancel(&tmp_lzf, hooks).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_lzf).await;
+                    return Err(err);
+                }
+            };
+        if sidecar_size_bytes == 0 {
+            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            return Err(LzLabError::VerificationFailed(
+                "LZLab protect-file produced an empty .lzf sidecar".to_string(),
+            ));
+        }
+
+        if let Err(err) = atomic_replace_file(&tmp_lzf, output_lzf) {
+            let _ = tokio::fs::remove_file(&tmp_lzf).await;
+            return Err(err.into());
+        }
+
+        debug!(
+            archive = %sealed_archive.display(),
+            sidecar = %output_lzf.display(),
+            parity_k,
+            sidecar_size_bytes,
+            protect_duration_ms,
+            audit_duration_ms,
+            "LZLab .lzf parity sidecar created and audited"
+        );
+
+        Ok(LzLabSidecarOutcome {
+            sidecar_path: output_lzf.to_path_buf(),
+            sidecar_size_bytes,
+            sidecar_sha256,
+            parity_k,
+            tool_version: caps.version,
+            tool_sha256: binary_sha256,
+            protect_duration_ms,
+            audit_duration_ms,
+        })
+    }
+
+    /// Audits an existing sealed archive against its `.lzf` (`LZRF01`) sidecar and expected SHA-256.
+    pub async fn audit_file(
+        &self,
+        sealed_archive: &Path,
+        lzf_sidecar: &Path,
+        archive_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<(), LzLabError> {
+        let expected_sha = normalize_sha256_arg(archive_sha256, "archive_sha256")?;
+        ensure_regular_input(sealed_archive).await?;
+        ensure_regular_input(lzf_sidecar).await?;
+        let _ = self.probe_capabilities().await?;
+        self.audit_file_verified(sealed_archive, lzf_sidecar, &expected_sha, hooks)
+            .await
+    }
+
+    async fn audit_file_verified(
+        &self,
+        sealed_archive: &Path,
+        lzf_sidecar: &Path,
+        expected_archive_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<(), LzLabError> {
+        let mut cmd = self.build_base_command();
+        cmd.arg("audit-file")
+            .arg(sealed_archive)
+            .arg(lzf_sidecar)
+            .arg(expected_archive_sha256);
+        let output = self
+            .run_command(cmd, self.config.command_timeout, hooks, false)
+            .await?;
+        if !output.status.success() {
+            return Err(LzLabError::CommandFailed {
+                command: "audit-file".to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Repairs a damaged external archive copy using its `.lzf` (`LZRF01`) sidecar and verifies
+    /// the repaired output's SHA-256 independently in Rust before moving it to `output_repaired`.
+    pub async fn repair_file(
+        &self,
+        damaged_archive: &Path,
+        lzf_sidecar: &Path,
+        output_repaired: &Path,
+        expected_archive_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabRepairOutcome, LzLabError> {
+        self.repair_common(
+            "repair-file",
+            damaged_archive,
+            lzf_sidecar,
+            output_repaired,
+            expected_archive_sha256,
+            hooks,
+        )
+        .await
+    }
+
+    /// Compresses a single input file into `.lzl` (`LZLAB01`) + paired `.lzr` (`LZLR01`) using
+    /// `pack-verified`, then runs `audit` and independent Rust SHA-256 checks before publishing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pack_verified(
+        &self,
+        input_file: &Path,
+        output_lzl: &Path,
+        output_lzr: &Path,
+        profile: LzLabProfile,
+        zstd_level: u8,
+        parity_k: u8,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabPackOutcome, LzLabError> {
+        if hooks.is_cancelled() {
+            return Err(LzLabError::Cancelled);
+        }
+        if !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&zstd_level) {
+            return Err(LzLabError::InvalidConfig(format!(
+                "LZLab Zstandard level must be {LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL} (got {zstd_level})"
+            )));
+        }
+        validate_parity_k(parity_k)?;
+        ensure_regular_input(input_file).await?;
+        let (binary_sha256, caps) = self.probe_capabilities().await?;
+
+        hooks.report_phase("hashing_source");
+        let (original_sha256, original_size_bytes) =
+            hash_file_with_cancel(input_file, hooks).await?;
+        if original_size_bytes == 0 {
+            return Err(LzLabError::InvalidConfig(
+                "LZLab pack-verified requires a non-empty backup file".to_string(),
+            ));
+        }
+
+        let tmp_lzl = build_temp_lzlab_path(output_lzl, "lzl");
+        let tmp_lzr = build_temp_lzlab_path(output_lzr, "lzr");
+        let _ = tokio::fs::remove_file(&tmp_lzl).await;
+        let _ = tokio::fs::remove_file(&tmp_lzr).await;
+
+        let threads = self.config.max_threads.unwrap_or(DEFAULT_MAX_THREADS);
+        let pack_started = Instant::now();
+        hooks.report_phase("compressing");
+        let mut cmd = self.build_base_command();
+        cmd.arg("pack-verified")
+            .arg(profile.as_str())
+            .arg(zstd_level.to_string())
+            .arg(threads.to_string())
+            .arg(input_file)
+            .arg(&tmp_lzl)
+            .arg(&tmp_lzr)
+            .arg(parity_k.to_string())
+            .arg(&original_sha256);
+
+        let output = match self
+            .run_command(cmd, self.config.command_timeout, hooks, true)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_lzl).await;
+                let _ = tokio::fs::remove_file(&tmp_lzr).await;
+                return Err(err);
+            }
+        };
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&tmp_lzl).await;
+            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            return Err(LzLabError::CommandFailed {
+                command: "pack-verified".to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let pack_duration_ms =
+            u64::try_from(pack_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        if hooks.is_cancelled() {
+            let _ = tokio::fs::remove_file(&tmp_lzl).await;
+            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            return Err(LzLabError::Cancelled);
+        }
+
+        // Explicitly audit the archive + recovery pair against the independently computed source SHA-256.
+        let audit_started = Instant::now();
+        hooks.report_phase("verifying");
+        if let Err(err) = self
+            .audit_archive_verified(&tmp_lzl, &tmp_lzr, &original_sha256, hooks)
+            .await
+        {
+            let _ = tokio::fs::remove_file(&tmp_lzl).await;
+            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            return Err(err);
+        }
+        let audit_duration_ms =
+            u64::try_from(audit_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let (archive_sha256, archive_size_bytes) =
+            match hash_file_with_cancel(&tmp_lzl, hooks).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_lzl).await;
+                    let _ = tokio::fs::remove_file(&tmp_lzr).await;
+                    return Err(err);
+                }
+            };
+        let (sidecar_sha256, sidecar_size_bytes) =
+            match hash_file_with_cancel(&tmp_lzr, hooks).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_lzl).await;
+                    let _ = tokio::fs::remove_file(&tmp_lzr).await;
+                    return Err(err);
+                }
+            };
+        if archive_size_bytes == 0 || sidecar_size_bytes == 0 {
+            let _ = tokio::fs::remove_file(&tmp_lzl).await;
+            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            return Err(LzLabError::VerificationFailed(
+                "LZLab pack-verified produced an empty .lzl or .lzr file".to_string(),
+            ));
+        }
+
+        if let Err(err) = atomic_replace_file(&tmp_lzl, output_lzl) {
+            let _ = tokio::fs::remove_file(&tmp_lzl).await;
+            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            return Err(err.into());
+        }
+        if let Err(err) = atomic_replace_file(&tmp_lzr, output_lzr) {
+            let _ = tokio::fs::remove_file(&tmp_lzr).await;
+            let _ = tokio::fs::remove_file(output_lzl).await;
+            return Err(err.into());
+        }
+
+        info!(
+            archive = %output_lzl.display(),
+            sidecar = %output_lzr.display(),
+            profile = profile.as_str(),
+            zstd_level,
+            parity_k,
+            original_size_bytes,
+            archive_size_bytes,
+            sidecar_size_bytes,
+            pack_duration_ms,
+            audit_duration_ms,
+            "LZLab .lzl + .lzr pair packed and verified"
+        );
+
+        Ok(LzLabPackOutcome {
+            archive_path: output_lzl.to_path_buf(),
+            archive_size_bytes,
+            archive_sha256,
+            sidecar_path: output_lzr.to_path_buf(),
+            sidecar_size_bytes,
+            sidecar_sha256,
+            original_size_bytes,
+            original_sha256,
+            profile,
+            zstd_level,
+            parity_k,
+            tool_version: caps.version,
+            tool_sha256: binary_sha256,
+            pack_duration_ms,
+            audit_duration_ms,
+        })
+    }
+
+    /// Audits an `.lzl` archive together with its paired `.lzr` recovery file against `source_sha256`.
+    pub async fn audit_archive(
+        &self,
+        archive_lzl: &Path,
+        sidecar_lzr: &Path,
+        source_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<(), LzLabError> {
+        let expected_sha = normalize_sha256_arg(source_sha256, "source_sha256")?;
+        ensure_regular_input(archive_lzl).await?;
+        ensure_regular_input(sidecar_lzr).await?;
+        let _ = self.probe_capabilities().await?;
+        self.audit_archive_verified(archive_lzl, sidecar_lzr, &expected_sha, hooks)
+            .await
+    }
+
+    async fn audit_archive_verified(
+        &self,
+        archive_lzl: &Path,
+        sidecar_lzr: &Path,
+        expected_source_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<(), LzLabError> {
+        let mut cmd = self.build_base_command();
+        cmd.arg("audit")
+            .arg(archive_lzl)
+            .arg(sidecar_lzr)
+            .arg(expected_source_sha256);
+        let output = self
+            .run_command(cmd, self.config.command_timeout, hooks, false)
+            .await?;
+        if !output.status.success() {
+            return Err(LzLabError::CommandFailed {
+                command: "audit".to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Unpacks an `.lzl` (`LZLAB01`) archive via `unpack-verified` and independently verifies
+    /// exact byte length and SHA-256 in Rust before atomically publishing `output_file`.
+    pub async fn unpack_verified(
+        &self,
+        archive_lzl: &Path,
+        output_file: &Path,
+        expected_source_bytes: u64,
+        expected_source_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabUnpackOutcome, LzLabError> {
+        if hooks.is_cancelled() {
+            return Err(LzLabError::Cancelled);
+        }
+        if expected_source_bytes == 0 {
+            return Err(LzLabError::InvalidConfig(
+                "expected_source_bytes must be > 0".to_string(),
+            ));
+        }
+        let expected_sha = normalize_sha256_arg(expected_source_sha256, "expected_source_sha256")?;
+        ensure_regular_input(archive_lzl).await?;
+        let _ = self.probe_capabilities().await?;
+
+        if let Some(parent) = output_file.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp_out = build_temp_lzlab_path(output_file, "unpacked");
+        let _ = tokio::fs::remove_file(&tmp_out).await;
+
+        let started = Instant::now();
+        hooks.report_phase("extracting");
+        let mut cmd = self.build_base_command();
+        cmd.arg("unpack-verified")
+            .arg(archive_lzl)
+            .arg(&tmp_out)
+            .arg(expected_source_bytes.to_string())
+            .arg(&expected_sha);
+        let output = match self
+            .run_command(cmd, self.config.command_timeout, hooks, true)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_out).await;
+                return Err(err);
+            }
+        };
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&tmp_out).await;
+            return Err(LzLabError::CommandFailed {
+                command: "unpack-verified".to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        let (actual_sha256, actual_size_bytes) = match hash_file_with_cancel(&tmp_out, hooks).await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_out).await;
+                return Err(err);
+            }
+        };
+        if actual_size_bytes != expected_source_bytes
+            || !actual_sha256.eq_ignore_ascii_case(&expected_sha)
+        {
+            let _ = tokio::fs::remove_file(&tmp_out).await;
+            return Err(LzLabError::VerificationFailed(format!(
+                "unpacked output mismatch: expected {expected_source_bytes} B / {expected_sha}, got {actual_size_bytes} B / {actual_sha256}"
+            )));
+        }
+
+        if let Err(err) = atomic_replace_file(&tmp_out, output_file) {
+            let _ = tokio::fs::remove_file(&tmp_out).await;
+            return Err(err.into());
+        }
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(LzLabUnpackOutcome {
+            output_path: output_file.to_path_buf(),
+            output_size_bytes: actual_size_bytes,
+            output_sha256: actual_sha256,
+            duration_ms,
+        })
+    }
+
+    /// Repairs a damaged `.lzl` archive using its paired `.lzr` (`LZLR01`) recovery file and
+    /// verifies the repaired archive's SHA-256 independently in Rust.
+    /// Note: LZLab `repair` takes **ARCHIVE_SHA256** (the SHA-256 of the `.lzl` container).
+    pub async fn repair_archive(
+        &self,
+        damaged_lzl: &Path,
+        sidecar_lzr: &Path,
+        output_fixed_lzl: &Path,
+        expected_archive_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabRepairOutcome, LzLabError> {
+        self.repair_common(
+            "repair",
+            damaged_lzl,
+            sidecar_lzr,
+            output_fixed_lzl,
+            expected_archive_sha256,
+            hooks,
+        )
+        .await
+    }
+
+    /// Manual forensic salvage of intact blocks from a damaged `.lzl` + `.lzr` pair.
+    /// IMPORTANT: A partial salvage (`complete == false`) MUST NEVER be released as a database restore.
+    pub async fn salvage_archive(
+        &self,
+        damaged_lzl: &Path,
+        sidecar_lzr: &Path,
+        new_output_dir: &Path,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabSalvageReport, LzLabError> {
+        if hooks.is_cancelled() {
+            return Err(LzLabError::Cancelled);
+        }
+        ensure_regular_input(damaged_lzl).await?;
+        ensure_regular_input(sidecar_lzr).await?;
+        if tokio::fs::try_exists(new_output_dir).await? {
+            return Err(LzLabError::OutputAlreadyExists(
+                new_output_dir.display().to_string(),
+            ));
+        }
+        let _ = self.probe_capabilities().await?;
+
+        let mut cmd = self.build_base_command();
+        cmd.arg("salvage")
+            .arg(damaged_lzl)
+            .arg(sidecar_lzr)
+            .arg(new_output_dir);
+        let output = self
+            .run_command(cmd, self.config.command_timeout, hooks, true)
+            .await?;
+        Ok(LzLabSalvageReport {
+            output_dir: new_output_dir.to_path_buf(),
+            exit_code: output.status.code(),
+            complete: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
+    }
+
+    async fn repair_common(
+        &self,
+        subcommand: &str,
+        damaged_archive: &Path,
+        sidecar: &Path,
+        output_repaired: &Path,
+        expected_archive_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabRepairOutcome, LzLabError> {
+        if hooks.is_cancelled() {
+            return Err(LzLabError::Cancelled);
+        }
+        let expected_sha =
+            normalize_sha256_arg(expected_archive_sha256, "expected_archive_sha256")?;
+        ensure_regular_input(damaged_archive).await?;
+        ensure_regular_input(sidecar).await?;
+        let _ = self.probe_capabilities().await?;
+
+        if let Some(parent) = output_repaired.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp_repaired = build_temp_lzlab_path(output_repaired, "repaired");
+        let _ = tokio::fs::remove_file(&tmp_repaired).await;
+
+        let started = Instant::now();
+        hooks.report_phase("repairing");
+        let mut cmd = self.build_base_command();
+        cmd.arg(subcommand)
+            .arg(damaged_archive)
+            .arg(sidecar)
+            .arg(&tmp_repaired)
+            .arg(&expected_sha);
+        let output = match self
+            .run_command(cmd, self.config.command_timeout, hooks, true)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_repaired).await;
+                return Err(err);
+            }
+        };
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&tmp_repaired).await;
+            return Err(LzLabError::CommandFailed {
+                command: subcommand.to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        let (actual_sha256, repaired_size_bytes) =
+            match hash_file_with_cancel(&tmp_repaired, hooks).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_repaired).await;
+                    return Err(err);
+                }
+            };
+        if !actual_sha256.eq_ignore_ascii_case(&expected_sha) {
+            let _ = tokio::fs::remove_file(&tmp_repaired).await;
+            return Err(LzLabError::VerificationFailed(format!(
+                "repaired file SHA-256 mismatch: expected {expected_sha}, got {actual_sha256}"
+            )));
+        }
+
+        if let Err(err) = atomic_replace_file(&tmp_repaired, output_repaired) {
+            let _ = tokio::fs::remove_file(&tmp_repaired).await;
+            return Err(err.into());
+        }
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(LzLabRepairOutcome {
+            repaired_path: output_repaired.to_path_buf(),
+            repaired_size_bytes,
+            repaired_sha256: actual_sha256,
+            duration_ms,
+        })
+    }
+
+    fn build_base_command(&self) -> Command {
+        let mut cmd = Command::new(&self.config.binary_path);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        if self.config.low_priority {
+            cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        cmd
+    }
+
+    async fn run_command(
+        &self,
+        mut cmd: Command,
+        timeout: Duration,
+        hooks: &ArchiveProgressHooks<'_>,
+        enforce_disk_floor: bool,
+    ) -> Result<std::process::Output, LzLabError> {
+        Box::pin(async move {
+            if hooks.is_cancelled() {
+                return Err(LzLabError::Cancelled);
+            }
+            let mut child = cmd.spawn()?;
+            hooks.report_pid(child.id());
+            struct PidResetGuard<'a> {
+                on_pid: Option<&'a (dyn Fn(Option<u32>) + Send + Sync)>,
+            }
+            impl Drop for PidResetGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(cb) = self.on_pid {
+                        cb(None);
+                    }
+                }
+            }
+            let _pid_guard = PidResetGuard {
+                on_pid: hooks.on_pid,
+            };
+
+            let timeout_secs = timeout.as_secs();
+            let fut = async move {
+                let stdout_pipe = child.stdout.take();
+                let stderr_pipe = child.stderr.take();
+                let read_stdout = read_stream_capped(stdout_pipe, MAX_LZLAB_STDOUT_BYTES);
+                let read_stderr = read_stream_capped(stderr_pipe, MAX_LZLAB_STDERR_BYTES);
+                let (status, stdout, stderr) =
+                    tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
+                Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                })
+            };
+
+            let cancel_wait = async {
+                if let (Some(flag), Some(notify)) = (&hooks.cancel_flag, &hooks.cancel_notify) {
+                    loop {
+                        let notified = notify.notified();
+                        if flag.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        notified.await;
+                        if flag.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                    }
+                } else if let Some(flag) = &hooks.cancel_flag {
+                    loop {
+                        if flag.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            let disk_floor_opt = if enforce_disk_floor {
+                hooks.disk_floor.filter(|(_, floor)| *floor > 0)
+            } else {
+                None
+            };
+            let disk_watch = async {
+                if let Some((dir, floor_bytes)) = disk_floor_opt {
+                    let dir_buf = dir.to_path_buf();
+                    loop {
+                        tokio::time::sleep(DISK_FLOOR_CHECK_INTERVAL).await;
+                        let check_dir = dir_buf.clone();
+                        let avail =
+                            tokio::task::spawn_blocking(move || available_space_bytes(&check_dir))
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
+                        if let Some(available_bytes) = avail
+                            && available_bytes < floor_bytes
+                        {
+                            return (dir_buf.display().to_string(), available_bytes, floor_bytes);
+                        }
+                    }
+                } else {
+                    std::future::pending::<(String, u64, u64)>().await
+                }
+            };
+
+            tokio::select! {
+                res = tokio::time::timeout(timeout, fut) => {
+                    res.map_err(|_| LzLabError::Timeout(timeout_secs))?
+                        .map_err(LzLabError::ProcessIo)
+                }
+                () = cancel_wait => {
+                    Err(LzLabError::Cancelled)
+                }
+                (mount, available_bytes, floor_bytes) = disk_watch => {
+                    Err(LzLabError::DiskFloorBreached {
+                        mount,
+                        available_bytes,
+                        floor_bytes,
+                    })
+                }
+            }
+        })
+        .await
+    }
+}
+
+/// Optional convenience discovery of a user-installed external `lzlab` CLI binary next to the
+/// current executable or on `PATH`. Never activates LZLab unless explicitly enabled in config.
+#[must_use]
+pub fn find_lzlab_binary() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "lzlab.exe" } else { "lzlab" };
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(dir) = cur_exe.parent()
+    {
+        let sibling = dir.join(exe_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        let bundled = dir.join("tools").join(exe_name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn validate_parity_k(parity_k: u8) -> Result<(), LzLabError> {
+    if !is_valid_lzlab_parity_k(parity_k) {
+        return Err(LzLabError::InvalidConfig(format!(
+            "LZLab parity K must be 8, 16, 32, or 64 (got {parity_k})"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_sha256_arg(raw: &str, label: &str) -> Result<String, LzLabError> {
+    let trimmed = raw.trim();
+    if !is_valid_sha256_hex(trimmed) {
+        return Err(LzLabError::InvalidConfig(format!(
+            "{label} must be a 64-character hexadecimal SHA-256 digest"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+async fn ensure_regular_input(path: &Path) -> Result<u64, LzLabError> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|_| LzLabError::InputNotFound(path.display().to_string()))?;
+    if !meta.is_file() {
+        return Err(LzLabError::InputNotFound(path.display().to_string()));
+    }
+    Ok(meta.len())
+}
+
+async fn hash_file_with_cancel(
+    path: &Path,
+    hooks: &ArchiveProgressHooks<'_>,
+) -> Result<(String, u64), LzLabError> {
+    let p = path.to_path_buf();
+    let cancel = hooks.cancel_flag.clone();
+    match tokio::task::spawn_blocking(move || sha256_file_with_cancel(&p, cancel.as_deref()))
+        .await
+        .map_err(|e| LzLabError::ProcessIo(std::io::Error::other(e.to_string())))?
+    {
+        Ok(Some(pair)) => Ok(pair),
+        Ok(None) => Err(LzLabError::Cancelled),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn build_temp_lzlab_path(target: &Path, ext: &str) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".db2worm_lzlab_{}.{ext}", OperationId::new()))
+}
+
+/// Cross-platform native `rustc`-compiled mock `lzlab` 0.5.0 CLI helper for CI & unit tests
+/// (compiles once per test process, implements real FIPS-180-4 SHA-256 verification and
+/// byte-exact `.lzf`/`.lzr` repair without any private LZLab dependency).
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub mod mock_lzlab {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    static MOCK_BIN: OnceLock<PathBuf> = OnceLock::new();
+
+    const MOCK_SRC: &str = r##"
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process;
+
+const K: [u32; 64] = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+];
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 { msg.push(0); }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4*i], chunk[4*i+1], chunk[4*i+2], chunk[4*i+3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a,b,c,d,e,f,g,hh]) { *slot = slot.wrapping_add(delta); }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h { out.push_str(&format!("{word:08x}")); }
+    out
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("{msg}");
+    process::exit(1);
+}
+
+fn valid_k(raw: &str) -> u8 {
+    match raw.parse::<u8>() {
+        Ok(k @ (8 | 16 | 32 | 64)) => k,
+        _ => die("invalid K"),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 { die("missing command"); }
+    match args[1].as_str() {
+        "--capabilities" => {
+            if env::var("MOCK_LZLAB_BAD_VERSION").is_ok() {
+                println!(r#"{{"cli":1,"version":"0.6.0","archive":"LZLAB01","recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock"}}"#);
+            } else {
+                println!(r#"{{"cli":1,"version":"0.5.0","archive":"LZLAB01","recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"avx2","parity":"avx2"}}"#);
+            }
+        }
+        "self-test" => {
+            if env::var("MOCK_LZLAB_FAIL_SELFTEST").is_ok() {
+                die("mock self-test failure");
+            }
+            println!("self-test ok (mock lzlab 0.5.0)");
+        }
+        "protect-file" => {
+            if args.len() != 6 { die("usage: protect-file <in> <out.lzf> <K> <sha>"); }
+            let out_p = Path::new(&args[3]);
+            if out_p.exists() { die("output exists"); }
+            let k = valid_k(&args[4]);
+            let data = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let sha = sha256_hex(&data);
+            if !sha.eq_ignore_ascii_case(&args[5]) { die("archive sha mismatch"); }
+            let mut lzf = Vec::with_capacity(72 + data.len());
+            lzf.extend_from_slice(b"LZRF01\0");
+            lzf.push(k);
+            lzf.extend_from_slice(sha.as_bytes());
+            lzf.extend_from_slice(&data);
+            fs::write(out_p, &lzf).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        "audit-file" => {
+            if args.len() != 5 { die("usage: audit-file <in> <lzf> <sha>"); }
+            let data = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let lzf = fs::read(&args[3]).unwrap_or_else(|e| die(&e.to_string()));
+            if lzf.len() < 72 || &lzf[..7] != b"LZRF01\0" { die("bad lzf magic"); }
+            let stored_sha = std::str::from_utf8(&lzf[8..72]).unwrap_or("");
+            let stored_data = &lzf[72..];
+            let actual_sha = sha256_hex(&data);
+            if !actual_sha.eq_ignore_ascii_case(&args[4]) || !stored_sha.eq_ignore_ascii_case(&args[4]) || stored_data != data.as_slice() {
+                die("audit-file mismatch");
+            }
+        }
+        "repair-file" => {
+            if args.len() != 6 { die("usage: repair-file <damaged> <lzf> <new_out> <sha>"); }
+            let out_p = Path::new(&args[4]);
+            if out_p.exists() { die("output exists"); }
+            let _ = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let lzf = fs::read(&args[3]).unwrap_or_else(|e| die(&e.to_string()));
+            if lzf.len() < 72 || &lzf[..7] != b"LZRF01\0" { die("bad lzf magic"); }
+            let payload = &lzf[72..];
+            let sha = sha256_hex(payload);
+            if !sha.eq_ignore_ascii_case(&args[5]) { die("repaired sha mismatch"); }
+            fs::write(out_p, payload).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        "pack-verified" => {
+            if args.len() != 10 { die("usage: pack-verified <profile> <level> <threads> <in> <lzl> <lzr> <K> <sha>"); }
+            let p_byte: u8 = match args[2].as_str() { "compact" => 1, "lean" => 2, "ratio" => 3, _ => die("bad profile") };
+            let lvl: u8 = args[3].parse().unwrap_or(0);
+            if !(1..=19).contains(&lvl) { die("bad level"); }
+            let thr: u16 = args[4].parse().unwrap_or(0);
+            if !(1..=256).contains(&thr) { die("bad threads"); }
+            let lzl_p = Path::new(&args[6]);
+            let lzr_p = Path::new(&args[7]);
+            if lzl_p.exists() || lzr_p.exists() { die("output exists"); }
+            let k = valid_k(&args[8]);
+            let src = fs::read(&args[5]).unwrap_or_else(|e| die(&e.to_string()));
+            let src_sha = sha256_hex(&src);
+            if !src_sha.eq_ignore_ascii_case(&args[9]) { die("source sha mismatch"); }
+            let mut lzl = Vec::with_capacity(82 + src.len());
+            lzl.extend_from_slice(b"LZLAB01\0");
+            lzl.push(p_byte);
+            lzl.push(lvl);
+            lzl.extend_from_slice(&(src.len() as u64).to_le_bytes());
+            lzl.extend_from_slice(src_sha.as_bytes());
+            lzl.extend_from_slice(&src);
+            let lzl_sha = sha256_hex(&lzl);
+            let mut lzr = Vec::with_capacity(72 + lzl.len());
+            lzr.extend_from_slice(b"LZLR01\0");
+            lzr.push(k);
+            lzr.extend_from_slice(lzl_sha.as_bytes());
+            lzr.extend_from_slice(&lzl);
+            fs::write(lzr_p, &lzr).unwrap_or_else(|e| die(&e.to_string()));
+            fs::write(lzl_p, &lzl).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        "audit" => {
+            if args.len() != 5 { die("usage: audit <lzl> <lzr> <src_sha>"); }
+            let lzl = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let lzr = fs::read(&args[3]).unwrap_or_else(|e| die(&e.to_string()));
+            if lzl.len() < 82 || &lzl[..8] != b"LZLAB01\0" { die("bad lzl magic"); }
+            if lzr.len() < 72 || &lzr[..7] != b"LZLR01\0" { die("bad lzr magic"); }
+            let lzl_sha = sha256_hex(&lzl);
+            let stored_lzl_sha = std::str::from_utf8(&lzr[8..72]).unwrap_or("");
+            if !lzl_sha.eq_ignore_ascii_case(stored_lzl_sha) || &lzr[72..] != lzl.as_slice() {
+                die("audit lzl/lzr mismatch");
+            }
+            let src = &lzl[82..];
+            let src_sha = sha256_hex(src);
+            if !src_sha.eq_ignore_ascii_case(&args[4]) { die("audit src sha mismatch"); }
+        }
+        "unpack-verified" => {
+            if args.len() != 6 { die("usage: unpack-verified <lzl> <new_out> <bytes> <src_sha>"); }
+            let out_p = Path::new(&args[3]);
+            if out_p.exists() { die("output exists"); }
+            let expected_len: u64 = args[4].parse().unwrap_or(0);
+            let lzl = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            if lzl.len() < 82 || &lzl[..8] != b"LZLAB01\0" { die("bad lzl magic"); }
+            let payload = &lzl[82..];
+            if payload.len() as u64 != expected_len { die("source len mismatch"); }
+            let sha = sha256_hex(payload);
+            if !sha.eq_ignore_ascii_case(&args[5]) { die("source sha mismatch"); }
+            fs::write(out_p, payload).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        "repair" => {
+            if args.len() != 6 { die("usage: repair <damaged_lzl> <lzr> <new_fixed> <archive_sha>"); }
+            let out_p = Path::new(&args[4]);
+            if out_p.exists() { die("output exists"); }
+            let _ = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let lzr = fs::read(&args[3]).unwrap_or_else(|e| die(&e.to_string()));
+            if lzr.len() < 72 || &lzr[..7] != b"LZLR01\0" { die("bad lzr magic"); }
+            let fixed = &lzr[72..];
+            let sha = sha256_hex(fixed);
+            if !sha.eq_ignore_ascii_case(&args[5]) { die("repaired lzl sha mismatch"); }
+            fs::write(out_p, fixed).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        "salvage" => {
+            if args.len() != 5 { die("usage: salvage <lzl> <lzr> <new_dir>"); }
+            let out_dir = Path::new(&args[4]);
+            if out_dir.exists() { die("output dir exists"); }
+            fs::create_dir_all(out_dir).unwrap_or_else(|e| die(&e.to_string()));
+            let lzl = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let lzr = fs::read(&args[3]).unwrap_or_else(|e| die(&e.to_string()));
+            let intact = lzr.len() >= 72 && &lzr[..7] == b"LZLR01\0" && &lzr[72..] == lzl.as_slice();
+            fs::write(out_dir.join("salvage_report.txt"), if intact { "complete\n" } else { "partial\n" }).ok();
+            if !intact {
+                eprintln!("salvage incomplete: damaged archive");
+                process::exit(1);
+            }
+            println!("salvage complete");
+        }
+        other => die(&format!("unknown command: {other}")),
+    }
+}
+"##;
+
+    /// Returns a compiled native mock `lzlab` 0.5.0 binary path (compiled once per test process).
+    #[must_use]
+    pub fn build_mock_lzlab_binary() -> PathBuf {
+        MOCK_BIN
+            .get_or_init(|| {
+                let tmp = std::env::temp_dir();
+                let pid = std::process::id();
+                let src_path = tmp.join(format!("db2worm_mock_lzlab_{pid}.rs"));
+                let bin_path = tmp.join(format!(
+                    "db2worm_mock_lzlab_{pid}{}",
+                    std::env::consts::EXE_SUFFIX
+                ));
+                std::fs::write(&src_path, MOCK_SRC).expect("write mock lzlab source");
+                let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+                let status = Command::new(rustc)
+                    .arg(&src_path)
+                    .arg("-o")
+                    .arg(&bin_path)
+                    .status()
+                    .expect("invoke rustc for mock lzlab");
+                let _ = std::fs::remove_file(&src_path);
+                assert!(
+                    status.success(),
+                    "rustc failed to compile mock lzlab binary"
+                );
+                bin_path
+            })
+            .clone()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn lzlab_capabilities_selftest_protect_corrupt_and_repair_file() {
+        let bin = mock_lzlab::build_mock_lzlab_binary();
+        let (bin_sha, _) = sha256_file(&bin).unwrap();
+
+        // Wrong binary pin must fail fast
+        let bad_pin =
+            LzLabArchiver::new(LzLabConfig::new(bin.clone()).with_expected_sha256("0".repeat(64)))
+                .unwrap();
+        assert!(matches!(
+            bad_pin.probe_capabilities().await,
+            Err(LzLabError::BinaryHashMismatch { .. })
+        ));
+
+        // Invalid config guards
+        assert!(matches!(
+            LzLabConfig::new(PathBuf::from("nonexistent_lzlab_binary_xyz")).validate(),
+            Err(LzLabError::BinaryNotFound(_))
+        ));
+        let mut bad_hex = LzLabConfig::new(bin.clone());
+        bad_hex.expected_sha256 = Some("not-hex".to_string());
+        assert!(matches!(
+            bad_hex.validate(),
+            Err(LzLabError::InvalidConfig(_))
+        ));
+        let mut bad_thr = LzLabConfig::new(bin.clone());
+        bad_thr.max_threads = Some(32);
+        assert!(matches!(
+            bad_thr.validate(),
+            Err(LzLabError::InvalidConfig(_))
+        ));
+
+        // Valid pinned archiver
+        let archiver = LzLabArchiver::new(
+            LzLabConfig::new(bin)
+                .with_expected_sha256(bin_sha.clone())
+                .with_max_threads(2),
+        )
+        .unwrap();
+        let report = archiver.run_self_test().await.unwrap();
+        assert_eq!(report.binary_sha256, bin_sha);
+        assert_eq!(report.capabilities.version, LZLAB_EXPECTED_VERSION);
+        assert_eq!(
+            report.capabilities.simd_summary(),
+            "classifier=avx2, parity=avx2"
+        );
+
+        // Path 1: Protect an external archive (.7z payload) with .lzf, corrupt it, and repair byte-exactly!
+        let dir = tempdir().unwrap();
+        let archive_path = dir.path().join("db_full.7z");
+        let original_bytes = vec![0xA5u8; 64 * 1024];
+        std::fs::write(&archive_path, &original_bytes).unwrap();
+        let (archive_sha, _) = sha256_file(&archive_path).unwrap();
+        let lzf_path = dir.path().join("db_full.7z.lzf");
+
+        let hooks = ArchiveProgressHooks::default();
+        let sidecar = archiver
+            .protect_file(&archive_path, &lzf_path, 32, &archive_sha, &hooks)
+            .await
+            .unwrap();
+        assert_eq!(sidecar.parity_k, 32);
+        assert_eq!(sidecar.tool_version, "0.5.0");
+        assert!(sidecar.sidecar_size_bytes > 0);
+        archiver
+            .audit_file(&archive_path, &lzf_path, &archive_sha, &hooks)
+            .await
+            .unwrap();
+
+        // Bit-flip corruption on the archive -> audit_file fails, repair_file restores byte-exact copy!
+        let damaged_path = dir.path().join("db_full_damaged.7z");
+        let mut corrupted = original_bytes.clone();
+        corrupted[1024] ^= 0xFF;
+        corrupted[4096] ^= 0x55;
+        std::fs::write(&damaged_path, &corrupted).unwrap();
+        assert!(
+            archiver
+                .audit_file(&damaged_path, &lzf_path, &archive_sha, &hooks)
+                .await
+                .is_err()
+        );
+
+        let repaired_path = dir.path().join("db_full_repaired.7z");
+        let repaired = archiver
+            .repair_file(
+                &damaged_path,
+                &lzf_path,
+                &repaired_path,
+                &archive_sha,
+                &hooks,
+            )
+            .await
+            .unwrap();
+        assert_eq!(repaired.repaired_sha256, archive_sha);
+        assert_eq!(std::fs::read(&repaired_path).unwrap(), original_bytes);
+    }
+
+    #[tokio::test]
+    async fn lzlab_pack_audit_corrupt_repair_unpack_and_salvage_e2e() {
+        let bin = mock_lzlab::build_mock_lzlab_binary();
+        let archiver = LzLabArchiver::new(LzLabConfig::new(bin)).unwrap();
+        let dir = tempdir().unwrap();
+
+        let src_path = dir.path().join("orders.bak");
+        let src_bytes: Vec<u8> = (0..128 * 1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_path, &src_bytes).unwrap();
+        let lzl_path = dir.path().join("orders.lzl");
+        let lzr_path = dir.path().join("orders.lzr");
+
+        let hooks = ArchiveProgressHooks::default();
+        let packed = archiver
+            .pack_verified(
+                &src_path,
+                &lzl_path,
+                &lzr_path,
+                LzLabProfile::Compact,
+                2,
+                32,
+                &hooks,
+            )
+            .await
+            .unwrap();
+        assert_eq!(packed.original_size_bytes, src_bytes.len() as u64);
+        assert_eq!(packed.profile, LzLabProfile::Compact);
+        assert_eq!(packed.zstd_level, 2);
+        assert_eq!(packed.parity_k, 32);
+
+        // Explicit audit succeeds
+        archiver
+            .audit_archive(&lzl_path, &lzr_path, &packed.original_sha256, &hooks)
+            .await
+            .unwrap();
+
+        // Corrupt the .lzl archive -> audit fails, repair restores exact .lzl (using ARCHIVE_SHA256!), unpack succeeds
+        let damaged_lzl = dir.path().join("orders_damaged.lzl");
+        let mut broken = std::fs::read(&lzl_path).unwrap();
+        broken[90] ^= 0xFF;
+        std::fs::write(&damaged_lzl, &broken).unwrap();
+        assert!(
+            archiver
+                .audit_archive(&damaged_lzl, &lzr_path, &packed.original_sha256, &hooks)
+                .await
+                .is_err()
+        );
+
+        let fixed_lzl = dir.path().join("orders_fixed.lzl");
+        let rep = archiver
+            .repair_archive(
+                &damaged_lzl,
+                &lzr_path,
+                &fixed_lzl,
+                &packed.archive_sha256,
+                &hooks,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.repaired_sha256, packed.archive_sha256);
+
+        let unpacked_path = dir.path().join("restored").join("orders.bak");
+        let unpacked = archiver
+            .unpack_verified(
+                &fixed_lzl,
+                &unpacked_path,
+                packed.original_size_bytes,
+                &packed.original_sha256,
+                &hooks,
+            )
+            .await
+            .unwrap();
+        assert_eq!(unpacked.output_sha256, packed.original_sha256);
+        assert_eq!(std::fs::read(&unpacked_path).unwrap(), src_bytes);
+
+        // Forensic salvage reports complete=false on damaged and complete=true on intact
+        let salvage_partial_dir = dir.path().join("salvage_partial");
+        let partial = archiver
+            .salvage_archive(&damaged_lzl, &lzr_path, &salvage_partial_dir, &hooks)
+            .await
+            .unwrap();
+        assert!(!partial.complete);
+        assert!(matches!(
+            archiver
+                .salvage_archive(&damaged_lzl, &lzr_path, &salvage_partial_dir, &hooks)
+                .await,
+            Err(LzLabError::OutputAlreadyExists(_))
+        ));
+        let salvage_ok_dir = dir.path().join("salvage_ok");
+        let ok = archiver
+            .salvage_archive(&fixed_lzl, &lzr_path, &salvage_ok_dir, &hooks)
+            .await
+            .unwrap();
+        assert!(ok.complete);
+
+        // Cancellation guard & invalid input guards
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancel_hooks = ArchiveProgressHooks {
+            cancel_flag: Some(cancel_flag),
+            ..Default::default()
+        };
+        assert!(matches!(
+            archiver
+                .pack_verified(
+                    &src_path,
+                    &lzl_path,
+                    &lzr_path,
+                    LzLabProfile::Lean,
+                    2,
+                    32,
+                    &cancel_hooks,
+                )
+                .await,
+            Err(LzLabError::Cancelled)
+        ));
+        assert!(matches!(
+            archiver
+                .pack_verified(
+                    &src_path,
+                    &lzl_path,
+                    &lzr_path,
+                    LzLabProfile::Ratio,
+                    0,
+                    32,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            archiver
+                .pack_verified(
+                    &src_path,
+                    &lzl_path,
+                    &lzr_path,
+                    LzLabProfile::Ratio,
+                    2,
+                    12,
+                    &hooks,
+                )
+                .await,
+            Err(LzLabError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn capabilities_contract_validation_rejects_mismatches() {
+        let valid = LzLabCapabilities {
+            cli: 1,
+            version: "0.5.0".to_string(),
+            archive: "LZLAB01".to_string(),
+            recovery: "LZLR01".to_string(),
+            pack_protected: true,
+            pack_verified: true,
+            unpack_verified: true,
+            file_recovery: "LZRF01".to_string(),
+            encryption: false,
+            authentication: false,
+            block_bytes: LZLAB_BLOCK_BYTES,
+            extra_parity_threads: 1,
+            zstd: "1.5.7".to_string(),
+            classifier: String::new(),
+            parity: String::new(),
+        };
+        assert!(valid.validate_contract().is_ok());
+        assert_eq!(valid.simd_summary(), "portable");
+
+        let mut c = valid.clone();
+        c.cli = 2;
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.version = "0.6.0".to_string();
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.archive = "LZLAB02".to_string();
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.recovery = "LZLR02".to_string();
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.file_recovery = "LZRF02".to_string();
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.pack_verified = false;
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.unpack_verified = false;
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.encryption = true;
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.authentication = true;
+        assert!(c.validate_contract().is_err());
+
+        let mut c = valid.clone();
+        c.block_bytes = 1024;
+        assert!(c.validate_contract().is_err());
+    }
+}

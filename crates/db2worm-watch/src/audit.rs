@@ -130,8 +130,11 @@ pub struct WatchAuditReport {
     pub worm_readonly_archives: usize,
     /// Archives confirmed immutable via Linux inode flags (`FS_IMMUTABLE_FL`, #51).
     pub worm_immutable_archives: usize,
-    /// `.7z` archives without a matching `.manifest.json` past the grace window (#71).
+    /// Archives (`.7z`, `.zip`, `.lzl`, `.lzf`, `.lzr`, raw) without a matching `.manifest.json` past the grace window (#71).
     pub orphaned_archives: usize,
+    /// Manifests whose optional LZLab parity sidecar (`.lzf`/`.lzr`) is missing or corrupt while the archive itself may remain intact.
+    #[serde(default)]
+    pub degraded_sidecars: usize,
     pub total_used_bytes: u64,
     pub active_checks: Vec<String>,
     pub problems: Vec<String>,
@@ -297,7 +300,7 @@ fn is_backup_archive_filename(name: &str) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "7z" | "zip" | "bak" | "trn" | "dump"
+                "7z" | "zip" | "bak" | "trn" | "dump" | "lzl" | "lzf" | "lzr"
             )
         })
 }
@@ -366,6 +369,7 @@ pub fn run_nas_audit_planned_with_cancel(
     let mut worm_readonly_archives = 0usize;
     let mut worm_immutable_archives = 0usize;
     let mut orphaned_archives = 0usize;
+    let mut degraded_sidecars = 0usize;
     let mut total_used_bytes = 0u64;
     let mut seen_manifest_keys = HashSet::new();
     let mut manifest_referenced_archives: HashSet<PathBuf> = HashSet::new();
@@ -614,6 +618,104 @@ pub fn run_nas_audit_planned_with_cancel(
                 "SHA-256 checksum MISMATCH on NAS for '{}'",
                 manifest.archive_file_name
             ));
+        }
+
+        // Verify optional V2 LZLab parity sidecar (`.lzf` / `.lzr`) without masking intact archive availability.
+        if let Some(sc) = manifest.recovery_sidecar.as_ref() {
+            let sidecar_path = path
+                .parent()
+                .unwrap_or(&cfg.backup_root)
+                .join(&sc.file_name);
+            manifest_referenced_archives.insert(sidecar_path.clone());
+            let sidecar_cache_key = format!("{rel_key}::sidecar");
+            seen_manifest_keys.insert(sidecar_cache_key.clone());
+
+            match std::fs::metadata(&sidecar_path) {
+                Ok(sc_meta) if sc_meta.is_file() => {
+                    if sc_meta.len() != sc.size_bytes {
+                        degraded_sidecars += 1;
+                        problems.push(format!(
+                            "Degraded parity protection for '{}': recovery sidecar '{}' size mismatch (expected {} B, got {} B)",
+                            manifest.archive_file_name,
+                            sc.file_name,
+                            sc.size_bytes,
+                            sc_meta.len()
+                        ));
+                    } else {
+                        let sc_mtime_ns = sc_meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or(0, |d| d.as_nanos());
+                        let sc_ctime_ns = metadata_ctime_ns(&sc_meta);
+                        let sc_cached = cache.entries.get(&sidecar_cache_key).filter(|entry| {
+                            entry.archive_file_name == sc.file_name
+                                && entry.size_bytes == sc_meta.len()
+                                && entry.mtime_ns == sc_mtime_ns
+                                && entry.ctime_ns == sc_ctime_ns
+                                && scrub_ttl_secs > 0
+                                && now_epoch >= entry.verified_at_epoch
+                                && (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs
+                        });
+                        let sc_sha_opt = if let Some(entry) = sc_cached {
+                            Some(entry.computed_sha256.clone())
+                        } else {
+                            match sha256_file_with_cancel(&sidecar_path, cancel) {
+                                Ok(Some((sha, _))) => {
+                                    cache.entries.insert(
+                                        sidecar_cache_key,
+                                        CachedArchiveDigest {
+                                            archive_file_name: sc.file_name.clone(),
+                                            size_bytes: sc_meta.len(),
+                                            mtime_ns: sc_mtime_ns,
+                                            ctime_ns: sc_ctime_ns,
+                                            computed_sha256: sha.clone(),
+                                            verified_at_epoch: now_epoch,
+                                            is_immutable: false,
+                                            immutable_checked: false,
+                                        },
+                                    );
+                                    cache_dirty = true;
+                                    Some(sha)
+                                }
+                                Ok(None) => {
+                                    if cache_dirty && let Ok(json) = serde_json::to_string(&cache) {
+                                        let _ = write_file_atomic(&cache_path, &json);
+                                    }
+                                    return Err(WatchError::Cancelled);
+                                }
+                                Err(err) => {
+                                    degraded_sidecars += 1;
+                                    problems.push(format!(
+                                        "Degraded parity protection for '{}': failed to read recovery sidecar '{}': {err}",
+                                        manifest.archive_file_name, sc.file_name
+                                    ));
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(actual_sc_sha) = sc_sha_opt
+                            && !actual_sc_sha.eq_ignore_ascii_case(&sc.sha256)
+                        {
+                            degraded_sidecars += 1;
+                            problems.push(format!(
+                                "Degraded parity protection for '{}': recovery sidecar '{}' SHA-256 mismatch",
+                                manifest.archive_file_name, sc.file_name
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    degraded_sidecars += 1;
+                    problems.push(format!(
+                        "Degraded parity protection for '{}': recovery sidecar '{}' is missing on NAS",
+                        manifest.archive_file_name, sc.file_name
+                    ));
+                    if cache.entries.remove(&sidecar_cache_key).is_some() {
+                        cache_dirty = true;
+                    }
+                }
+            }
         }
 
         let server_key = manifest_server_key(&manifest);
@@ -901,6 +1003,7 @@ pub fn run_nas_audit_planned_with_cancel(
             worm_readonly_archives,
             worm_immutable_archives,
             orphaned_archives,
+            degraded_sidecars,
             total_used_bytes,
             active_checks,
             problems,

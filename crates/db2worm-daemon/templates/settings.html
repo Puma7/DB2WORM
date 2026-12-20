@@ -900,6 +900,72 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
 
+    <div class="sub-panel" id="section-lzlab-beta">
+      <div class="sub-panel-title">
+        <span>
+          {% if is_de %}LZLab 0.5.0 Integration (Optionaler externer CLI-Adapter){% else %}LZLab 0.5.0 Integration (Optional External CLI Adapter){% endif %}
+          <span class="badge badge-warn" style="margin-left:6px;">BETA</span>
+        </span>
+        <span id="badge-lzlab-selftest" class="badge {% if lzlab_selftest_ok %}badge-ok{% else if cfg_lzlab_enabled_beta %}badge-warn{% else %}badge-info{% endif %}">
+          {% if lzlab_selftest_ok %}
+            ✓ {% if is_de %}Self-Test verifiziert{% else %}Self-Test Verified{% endif %}
+          {% else if cfg_lzlab_enabled_beta %}
+            {% if is_de %}Beta aktiv — Self-Test ausführen{% else %}Beta Enabled — Run Self-Test{% endif %}
+          {% else %}
+            {% if is_de %}Deaktiviert (Standard){% else %}Disabled (Default){% endif %}
+          {% endif %}
+        </span>
+      </div>
+      <div class="small muted" id="lzlab-beta-desc" style="margin-bottom:10px;">
+        {% if is_de %}
+          <strong>Zwei optionale Beta-Pfade mit externer <code>lzlab</code>-0.5.0-Binary (nicht in DB2WORM enthalten):</strong>
+          <strong>Pfad 1 (Empfohlen · <code>.lzf</code> Parität):</strong> Schützt bestehende AES-256-verschlüsselte <code>.7z</code>/<code>.zip</code>-Archive mit zusätzlicher Reparatur-Parität, ohne das Archiv zu verändern oder das Passwort an LZLab zu übergeben — intakte <code>.7z</code>-Dateien bleiben 100 % unabhängig mit 7-Zip wiederherstellbar.
+          <strong>Pfad 2 (Test/Benchmark · <code>.lzl + .lzr</code>):</strong> Schneller Zstandard-Container + Parität (<em>LZLab 0.5.0 enthält noch keine Verschlüsselung — nur bei explizit deaktivierter Job-Verschlüsselung wählbar</em>).
+        {% else %}
+          <strong>Two optional Beta paths powered by your own external <code>lzlab</code> 0.5.0 CLI (not bundled with DB2WORM):</strong>
+          <strong>Path 1 (Recommended · <code>.lzf</code> parity):</strong> Protects existing AES-256-encrypted <code>.7z</code>/<code>.zip</code> archives with detached repair parity without modifying the archive or passing any password to LZLab — intact <code>.7z</code> files remain 100% restorable with 7-Zip alone.
+          <strong>Path 2 (Benchmark/Eval · <code>.lzl + .lzr</code>):</strong> Fast Zstandard container + paired parity (<em>LZLab 0.5.0 has no encryption yet — strictly blocked unless job encryption is explicitly turned off</em>).
+        {% endif %}
+      </div>
+
+      <input type="hidden" name="lzlab_enabled_beta_present" value="1" />
+      <label class="check-row">
+        <input id="lzlab_enabled_beta" type="checkbox" name="lzlab_enabled_beta" value="true"{% if cfg_lzlab_enabled_beta %} checked{% endif %} aria-describedby="lzlab-beta-desc" onchange="toggleLzLabSettings()" />
+        <span><strong>{% if is_de %}LZLab 0.5.0 Beta-Integration aktivieren (Opt-In für Paritätsschutz &amp; Benchmarks){% else %}Enable LZLab 0.5.0 Beta integration (opt-in for parity protection &amp; benchmarks){% endif %}</strong></span>
+      </label>
+
+      <div id="lzlab-controls-wrap" class="vault-inline-box{% if !cfg_lzlab_enabled_beta %} optional-dim{% endif %}">
+        <div class="field-grid-2">
+          <div class="field">
+            <label class="field-label" for="lzlab_binary_path">
+              {% if is_de %}Pfad zur externen <code>lzlab</code>-Binary (0.5.0){% else %}External <code>lzlab</code> 0.5.0 Binary Path{% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Vollständiger Pfad zur selbst bereitgestellten lzlab-0.5.0-Datei (z. B. C:\Tools\lzlab\lzlab.exe oder /usr/local/bin/lzlab). Leer = automatische Suche im PATH.{% else %}Absolute path to your user-supplied lzlab 0.5.0 executable (e.g. C:\Tools\lzlab\lzlab.exe or /usr/local/bin/lzlab). Leave blank to search PATH.{% endif %}">?</span>
+            </label>
+            <input id="lzlab_binary_path" type="text" name="lzlab_binary_path" value="{{ cfg_lzlab_binary_path }}" placeholder="C:\Tools\lzlab\lzlab.exe / /usr/local/bin/lzlab" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="lzlab_expected_sha256">
+              {% if is_de %}Gepinnter Binary SHA-256 (empfohlen){% else %}Pinned Binary SHA-256 (recommended){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}64-stelliger Hex-SHA-256 der externen lzlab-Binary. Wenn gesetzt, prüft DB2WORM den Hash vor jeder Ausführung und lehnt manipulierte oder abweichende Dateien ab.{% else %}64-character hex SHA-256 digest of the external lzlab binary. When set, DB2WORM verifies the digest before every invocation and refuses mismatched binaries.{% endif %}">?</span>
+            </label>
+            <input id="lzlab_expected_sha256" type="text" name="lzlab_expected_sha256" value="{{ cfg_lzlab_expected_sha256 }}" maxlength="64" placeholder="{% if is_de %}Optional, 64 Hex-Zeichen (per Self-Test ermittelbar){% else %}Optional, 64 hex chars (discoverable via Self-Test){% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:10px;">
+          <button type="button" class="btn-secondary btn-sm" id="btn-test-lzlab" onclick="testLzLabBinary()">
+            {% if is_de %}LZLab prüfen &amp; Self-Test starten{% else %}Verify &amp; Run LZLab Self-Test{% endif %}
+          </button>
+          <button type="button" class="btn-secondary btn-sm hidden" id="btn-pin-lzlab-sha" onclick="applyDetectedLzLabPin()">
+            {% if is_de %}Ermittelten SHA-256 übernehmen{% else %}Pin Detected SHA-256{% endif %}
+          </button>
+        </div>
+        {% if !lzlab_selftest_summary.is_empty() %}
+        <div class="small muted" style="margin-top:6px;">{{ lzlab_selftest_summary }}</div>
+        {% endif %}
+        <div id="lzlab-test-result" class="inline-result" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+
     <div class="btn-row">
       <button type="submit">{{ btn_save }}</button>
     </div>
@@ -2616,6 +2682,81 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       }
     } catch (e) {
       showInlineResult(resultId, false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  let lastDetectedLzLabSha = null;
+
+  function toggleLzLabSettings() {
+    const enabled = !!document.getElementById('lzlab_enabled_beta')?.checked;
+    document.getElementById('lzlab-controls-wrap')?.classList.toggle('optional-dim', !enabled);
+  }
+
+  function applyDetectedLzLabPin() {
+    if (!lastDetectedLzLabSha) return;
+    const pinEl = document.getElementById('lzlab_expected_sha256');
+    if (pinEl) {
+      pinEl.value = lastDetectedLzLabSha;
+      pinEl.focus();
+    }
+    showInlineResult(
+      'lzlab-test-result',
+      true,
+      IS_DE
+        ? 'SHA-256-Pin in das Formularfeld übernommen — unten auf "Einstellungen speichern" klicken.'
+        : 'Copied detected SHA-256 pin into the field — click "Save Settings" below to persist.',
+      ['SHA-256: ' + lastDetectedLzLabSha]
+    );
+  }
+
+  async function testLzLabBinary() {
+    const btn = document.getElementById('btn-test-lzlab');
+    const pinBtn = document.getElementById('btn-pin-lzlab-sha');
+    const badge = document.getElementById('badge-lzlab-selftest');
+    if (!btn) return;
+    btn.disabled = true;
+    lastDetectedLzLabSha = null;
+    if (pinBtn) pinBtn.classList.add('hidden');
+    showInlineResult(
+      'lzlab-test-result',
+      null,
+      IS_DE ? 'Prüfe lzlab --capabilities & führe self-test aus…' : 'Checking lzlab --capabilities & running self-test…',
+      []
+    );
+    try {
+      const resp = await fetch('/api/lzlab/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          binary_path: (document.getElementById('lzlab_binary_path')?.value || '').trim(),
+          expected_sha256: (document.getElementById('lzlab_expected_sha256')?.value || '').trim()
+        })
+      });
+      const data = await parseJsonResponse(resp);
+      if (!data.ok) {
+        showInlineResult('lzlab-test-result', false, data.error || 'LZLab self-test failed', ['op=' + (data.operation_id || '')]);
+        if (badge) {
+          badge.className = 'badge badge-err';
+          badge.textContent = IS_DE ? 'Self-Test fehlgeschlagen' : 'Self-Test Failed';
+        }
+        return;
+      }
+      lastDetectedLzLabSha = data.binary_sha256 || null;
+      if (pinBtn && lastDetectedLzLabSha) pinBtn.classList.remove('hidden');
+      if (badge) {
+        badge.className = 'badge badge-ok';
+        badge.textContent = IS_DE ? '✓ Self-Test verifiziert' : '✓ Self-Test Verified';
+      }
+      showInlineResult('lzlab-test-result', true, data.summary || 'LZLab OK', [
+        'Version: ' + (data.version || '?') + ' · SIMD: ' + (data.simd_path || 'portable'),
+        'SHA-256: ' + (data.binary_sha256 || '—'),
+        'op=' + (data.operation_id || '')
+      ]);
+    } catch (e) {
+      showInlineResult('lzlab-test-result', false, String(e), []);
     } finally {
       btn.disabled = false;
     }

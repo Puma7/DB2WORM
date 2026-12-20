@@ -18,8 +18,10 @@ use db2worm_catalog::{
     compute_storage_forecast_from_samples, parse_audit_outcome_filter,
 };
 use db2worm_core::{
-    ActionableError, AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile,
-    OperationId, PgGlobalsStatus, SecretString, WormProtectionLevel, sanitize_identifier,
+    ActionableError, AuditEvent, BackupKind, DatabaseEngine, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
+    LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, Locale, LzLabProfile, NetworkProfile, OperationId,
+    PgGlobalsStatus, SecretString, WormProtectionLevel, is_valid_lzlab_parity_k,
+    is_valid_sha256_hex, sanitize_identifier,
 };
 use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
 use db2worm_db_postgres::{
@@ -40,14 +42,15 @@ use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_p
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{
-    BenchmarkSampleSource, CompressionBenchmarkRecord, CompressionBenchmarkRequest,
-    CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB, MAX_WEB_BENCHMARK_THREADS,
-    MAX_WEB_SAMPLE_MIB, default_benchmark_profiles, run_compression_benchmark,
-    validate_benchmark_request,
+    BenchmarkProfileSpec, BenchmarkSampleSource, CompressionBenchmarkRecord,
+    CompressionBenchmarkRequest, CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB,
+    MAX_WEB_BENCHMARK_THREADS, MAX_WEB_SAMPLE_MIB, default_benchmark_profiles, format_spec_label,
+    run_compression_benchmark, validate_benchmark_request,
 };
 use crate::config::{
-    DaemonConfig, DatabaseTargetConfig, OperatingMode, RemoteVerifyMode, SmbTransportEncryption,
-    Theme, UpdateChannel, extract_tailscale_ip_from_storage, is_loopback_bind,
+    DaemonConfig, DatabaseTargetConfig, LZLAB_SELFTEST_CACHE_FILE, OperatingMode, RemoteVerifyMode,
+    SmbTransportEncryption, Theme, UpdateChannel, extract_tailscale_ip_from_storage,
+    is_loopback_bind, resolve_lzlab_archiver,
 };
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
 use crate::doctor::{
@@ -1271,6 +1274,10 @@ pub struct SettingsForm {
     pub encrypt_archives: Option<String>,
     pub recovery_key_confirmed_present: Option<String>,
     pub recovery_key_confirmed: Option<String>,
+    pub lzlab_enabled_beta_present: Option<String>,
+    pub lzlab_enabled_beta: Option<String>,
+    pub lzlab_binary_path: Option<String>,
+    pub lzlab_expected_sha256: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
     pub vendor_profile: Option<String>,
@@ -1560,6 +1567,9 @@ struct JobEditorView {
     dead_man_switch_url: String,
     archive_format: String,
     compression_level: u8,
+    lzlab_profile: String,
+    lzlab_zstd_level: u8,
+    recovery_parity_k: String,
     compression_threads: String,
     compression_priority: String,
     filename_template: String,
@@ -1741,6 +1751,10 @@ struct DashboardTemplate {
 struct BenchmarkResultRowView {
     format_value: String,
     level: u8,
+    lzlab_profile: String,
+    parity_k: String,
+    sidecar_mib: String,
+    is_beta: bool,
     label: String,
     ratio_pct: String,
     savings_pct: String,
@@ -1758,6 +1772,9 @@ struct BenchmarkRecordView {
     server_name: String,
     seven_zip_version: String,
     seven_zip_sha256_prefix: String,
+    lzlab_version: String,
+    lzlab_sha256_prefix: String,
+    lzlab_simd_path: String,
     sample_label: String,
     sample_mib: String,
     projected_db_gb: u64,
@@ -1795,6 +1812,7 @@ struct BackupJobsTemplate {
     show_editor: bool,
     smtp_configured: bool,
     archive_pw_set: bool,
+    lzlab_enabled_beta: bool,
     benchmark_history: Vec<BenchmarkRecordView>,
     default_projected_db_gb: u64,
     auto_threads: u8,
@@ -2035,6 +2053,11 @@ struct SettingsTemplate {
     cfg_restore_test_hour_utc: u32,
     cfg_restore_test_minute_utc: u32,
     cfg_recovery_key_confirmed: bool,
+    cfg_lzlab_enabled_beta: bool,
+    cfg_lzlab_binary_path: String,
+    cfg_lzlab_expected_sha256: String,
+    lzlab_selftest_ok: bool,
+    lzlab_selftest_summary: String,
     cfg_network_profile: String,
     cfg_tailscale_target_ip: String,
     cfg_vendor_profile: String,
@@ -2133,6 +2156,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/secrets/delete", post(delete_secret_handler))
         .route("/api/updates/check", post(check_updates_handler))
         .route("/api/updates/apply", post(apply_update_handler))
+        .route("/api/lzlab/test", post(test_lzlab_handler))
         .route("/api/storage/test", post(test_storage_connection_handler))
         .route("/api/smtp/test", post(test_smtp_handler))
         .route("/api/telegram/test", post(test_telegram_handler))
@@ -2433,6 +2457,8 @@ struct WormEstimateRequest {
     days_of_month: Option<Vec<u32>>,
     archive_format: Option<String>,
     compression_level: Option<u8>,
+    lzlab_zstd_level: Option<u8>,
+    recovery_parity_k: Option<u8>,
     schedule_preset: Option<String>,
     mode: Option<String>,
     subdir: Option<String>,
@@ -2702,11 +2728,18 @@ async fn worm_estimate_api_handler(
                 job.compression.format = match fmt {
                     "zip" => ArchiveFormat::Zip,
                     "none" => ArchiveFormat::None,
+                    "lz_lab" | "lzlab" => ArchiveFormat::LzLab,
                     _ => ArchiveFormat::SevenZip,
                 };
             }
             if let Some(lvl) = req.compression_level {
                 job.compression.level = lvl;
+            }
+            if let Some(zlvl) = req.lzlab_zstd_level {
+                job.compression.lzlab_zstd_level = zlvl;
+            }
+            if let Some(k) = req.recovery_parity_k {
+                job.compression.recovery_parity_k = if k == 0 { None } else { Some(k) };
             }
             candidate.jobs.push(job);
         }
@@ -4111,6 +4144,19 @@ async fn save_settings_handler(
 
     let clean_opt =
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if form.lzlab_enabled_beta_present.as_deref() == Some("1") {
+        candidate.lzlab.enabled_beta = form
+            .lzlab_enabled_beta
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    }
+    if form.lzlab_binary_path.is_some() {
+        candidate.lzlab.binary_path = clean_opt(form.lzlab_binary_path).map(PathBuf::from);
+    }
+    if form.lzlab_expected_sha256.is_some() {
+        candidate.lzlab.expected_sha256 =
+            clean_opt(form.lzlab_expected_sha256).map(|s| s.to_ascii_lowercase());
+    }
     if let Some(net) = form.network_profile.as_deref() {
         candidate.network_profile = if net.eq_ignore_ascii_case("offline_lan") {
             NetworkProfile::OfflineLan
@@ -8326,6 +8372,41 @@ fn render_settings_page(
     let worm_lock_warn_prod = worm_proj_prod.estimate.exceeds_warn_threshold;
     let worm_lock_over_quota_prod = worm_proj_prod.estimate.exceeds_free_quota;
 
+    let (lzlab_selftest_ok, lzlab_selftest_summary) = {
+        let cache_path = cfg.data_dir.join(LZLAB_SELFTEST_CACHE_FILE);
+        let pin = cfg
+            .lzlab
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if cache_path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&cache_path)
+            && let Ok(rep) = serde_json::from_str::<db2worm_archiver::LzLabSelfTestReport>(&raw)
+            && rep.capabilities.validate_contract().is_ok()
+            && pin.is_none_or(|p| rep.binary_sha256.eq_ignore_ascii_case(p))
+        {
+            let short_sha: String = rep.binary_sha256.chars().take(12).collect();
+            let simd = rep.simd_path.as_deref().unwrap_or("portable");
+            (
+                true,
+                if locale == Locale::De {
+                    format!(
+                        "LZLab v{} verifiziert (SHA-256 {}…, SIMD: {}, self-test {} ms)",
+                        rep.capabilities.version, short_sha, simd, rep.duration_ms
+                    )
+                } else {
+                    format!(
+                        "LZLab v{} verified (SHA-256 {}…, SIMD: {}, self-test {} ms)",
+                        rep.capabilities.version, short_sha, simd, rep.duration_ms
+                    )
+                },
+            )
+        } else {
+            (false, String::new())
+        }
+    };
+
     render_template(SettingsTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -8430,6 +8511,16 @@ fn render_settings_page(
         cfg_restore_test_hour_utc: cfg.schedule.restore_test_hour_utc,
         cfg_restore_test_minute_utc: cfg.schedule.restore_test_minute_utc,
         cfg_recovery_key_confirmed: cfg.recovery_key_confirmed,
+        cfg_lzlab_enabled_beta: cfg.lzlab.enabled_beta,
+        cfg_lzlab_binary_path: cfg
+            .lzlab
+            .binary_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        cfg_lzlab_expected_sha256: cfg.lzlab.expected_sha256.clone().unwrap_or_default(),
+        lzlab_selftest_ok,
+        lzlab_selftest_summary,
         cfg_network_profile: match cfg.network_profile {
             NetworkProfile::TailscaleStrict => "tailscale_strict",
             NetworkProfile::OfflineLan => "offline_lan",
@@ -8919,13 +9010,32 @@ fn build_job_summary_views(cfg: &DaemonConfig, locale: Locale) -> Vec<BackupJobS
                 ArchiveFormat::SevenZip => format!("7-Zip L{} ({thread_tag})", j.compression.level),
                 ArchiveFormat::Zip => format!("ZIP L{} ({thread_tag})", j.compression.level),
                 ArchiveFormat::None => "None".to_string(),
+                ArchiveFormat::LzLab => {
+                    let k = j
+                        .compression
+                        .recovery_parity_k
+                        .unwrap_or(db2worm_core::LZLAB_DEFAULT_PARITY_K);
+                    format!(
+                        "LZLab {} L{} + .lzr K{k} ({thread_tag}) [Beta · Unencrypted]",
+                        j.compression.lzlab_profile.as_str(),
+                        j.compression.lzlab_zstd_level
+                    )
+                }
             };
-            let compression_label =
-                if j.compression.encrypt && j.compression.format != ArchiveFormat::None {
-                    format!("{fmt_str} + AES-256")
-                } else {
-                    fmt_str
-                };
+            let mut compression_label = if j.compression.encrypt
+                && !matches!(
+                    j.compression.format,
+                    ArchiveFormat::None | ArchiveFormat::LzLab
+                ) {
+                format!("{fmt_str} + AES-256")
+            } else {
+                fmt_str
+            };
+            if j.compression.format != ArchiveFormat::LzLab
+                && let Some(k) = j.compression.recovery_parity_k
+            {
+                compression_label.push_str(&format!(" + .lzf K{k} [Beta]"));
+            }
             let mut flags = Vec::new();
             if j.options.one_db_at_a_time {
                 flags.push("1-by-1");
@@ -9033,9 +9143,17 @@ fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
             ArchiveFormat::SevenZip => "seven_zip",
             ArchiveFormat::Zip => "zip",
             ArchiveFormat::None => "none",
+            ArchiveFormat::LzLab => "lz_lab",
         }
         .to_string(),
         compression_level: job.compression.level,
+        lzlab_profile: job.compression.lzlab_profile.as_str().to_string(),
+        lzlab_zstd_level: job.compression.lzlab_zstd_level,
+        recovery_parity_k: job
+            .compression
+            .recovery_parity_k
+            .map(|k| k.to_string())
+            .unwrap_or_default(),
         compression_threads: job
             .compression
             .threads
@@ -9229,6 +9347,7 @@ fn archive_format_slug(fmt: ArchiveFormat) -> &'static str {
         ArchiveFormat::SevenZip => "seven_zip",
         ArchiveFormat::Zip => "zip",
         ArchiveFormat::None => "none",
+        ArchiveFormat::LzLab => "lz_lab",
     }
 }
 
@@ -9254,7 +9373,12 @@ fn build_benchmark_record_views(
                 .chosen
                 .as_ref()
                 .map(|c| {
-                    let lbl = crate::benchmark::format_profile_label(c.format, c.level);
+                    let lbl = format_spec_label(BenchmarkProfileSpec {
+                        format: c.format,
+                        level: c.level,
+                        lzlab_profile: c.lzlab_profile,
+                        parity_k: c.parity_k,
+                    });
                     match c.job_name.as_deref() {
                         Some(jn) if !jn.is_empty() => format!("{lbl} ({jn})"),
                         _ => lbl,
@@ -9265,20 +9389,34 @@ fn build_benchmark_record_views(
                 .results
                 .iter()
                 .map(|r| {
-                    let is_chosen = rec
-                        .chosen
-                        .as_ref()
-                        .is_some_and(|c| c.format == r.format && c.level == r.level);
+                    let is_chosen = rec.chosen.as_ref().is_some_and(|c| {
+                        c.format == r.format
+                            && c.level == r.level
+                            && c.lzlab_profile == r.lzlab_profile
+                            && c.parity_k == r.parity_k
+                    });
                     BenchmarkResultRowView {
                         format_value: archive_format_slug(r.format).to_string(),
                         level: r.level,
+                        lzlab_profile: r
+                            .lzlab_profile
+                            .map(|p| p.as_str().to_string())
+                            .unwrap_or_default(),
+                        parity_k: r.parity_k.map(|k| k.to_string()).unwrap_or_default(),
+                        sidecar_mib: if r.sidecar_size_bytes > 0 {
+                            format!("{:.2} MiB", r.sidecar_size_bytes as f64 / (1024.0 * 1024.0))
+                        } else {
+                            String::new()
+                        },
+                        is_beta: r.is_beta,
                         label: r.label.clone(),
                         ratio_pct: format!("{:.1}%", r.compression_ratio_percent),
                         savings_pct: format!("{:.1}%", r.space_savings_percent),
                         throughput: format!("{:.1} MiB/s", r.throughput_mib_per_sec),
                         projected_archive_gb: format!("{:.1} GiB", r.projected_archive_gb),
                         projected_minutes: format!("{:.1} min", r.projected_duration_minutes),
-                        is_recommended: r.format == rec.recommendation.format
+                        is_recommended: !r.is_beta
+                            && r.format == rec.recommendation.format
                             && r.level == rec.recommendation.level,
                         exceeds_timeout: r.exceeds_timeout_budget,
                         is_chosen,
@@ -9291,6 +9429,9 @@ fn build_benchmark_record_views(
                 server_name: rec.server_name.clone(),
                 seven_zip_version: rec.seven_zip_version.clone(),
                 seven_zip_sha256_prefix: rec.seven_zip_sha256_prefix.clone(),
+                lzlab_version: rec.lzlab_version.clone().unwrap_or_default(),
+                lzlab_sha256_prefix: rec.lzlab_sha256_prefix.clone().unwrap_or_default(),
+                lzlab_simd_path: rec.lzlab_simd_path.clone().unwrap_or_default(),
                 sample_label,
                 sample_mib: format!("{:.1}", rec.sample_size_bytes as f64 / (1024.0 * 1024.0)),
                 projected_db_gb: rec.projected_db_gb,
@@ -9461,6 +9602,7 @@ fn render_backup_jobs_page_with_draft_and_db_gb(
         show_editor,
         smtp_configured: cfg.notify.smtp.is_some(),
         archive_pw_set,
+        lzlab_enabled_beta: cfg.lzlab.enabled_beta,
         benchmark_history: build_benchmark_record_views(&bench_records, locale),
         default_projected_db_gb,
         auto_threads: db2worm_archiver::recommended_auto_threads(),
@@ -9713,9 +9855,41 @@ async fn save_backup_job_handler(
             format: match get_s("archive_format").as_deref() {
                 Some("zip") => ArchiveFormat::Zip,
                 Some("none") => ArchiveFormat::None,
+                Some("lz_lab") | Some("lzlab") => ArchiveFormat::LzLab,
                 _ => ArchiveFormat::SevenZip,
             },
             level: parse_u32_field("compression_level", 1, &mut numeric_err).min(255) as u8,
+            lzlab_profile: match get_s("lzlab_profile").as_deref() {
+                Some("lean") => LzLabProfile::Lean,
+                Some("ratio") => LzLabProfile::Ratio,
+                _ => LzLabProfile::Compact,
+            },
+            lzlab_zstd_level: parse_u32_field(
+                "lzlab_zstd_level",
+                u32::from(LZLAB_DEFAULT_ZSTD_LEVEL),
+                &mut numeric_err,
+            )
+            .min(255) as u8,
+            recovery_parity_k: match get_s("recovery_parity_k") {
+                None => None,
+                Some(raw)
+                    if raw.eq_ignore_ascii_case("off")
+                        || raw.eq_ignore_ascii_case("none")
+                        || raw == "0" =>
+                {
+                    None
+                }
+                Some(raw) => match raw.parse::<u8>() {
+                    Ok(k) => Some(k),
+                    Err(_) => {
+                        if numeric_err.is_none() {
+                            numeric_err =
+                                Some(format!("invalid integer for 'recovery_parity_k': '{raw}'"));
+                        }
+                        None
+                    }
+                },
+            },
             threads: match get_s("compression_threads") {
                 None => None,
                 Some(raw) if raw.eq_ignore_ascii_case("auto") => None,
@@ -14019,6 +14193,185 @@ async fn wizard_disaster_execute_handler(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TestLzLabRequest {
+    csrf_token: Option<String>,
+    binary_path: Option<String>,
+    expected_sha256: Option<String>,
+}
+
+/// Live external LZLab 0.5.0 Beta verification endpoint (`--capabilities` + `self-test` + SHA-256 pin check).
+async fn test_lzlab_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TestLzLabRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let raw_draft_path = req.binary_path.as_deref().map(str::trim);
+    let candidate_path = match raw_draft_path {
+        Some(p) if !p.is_empty() => {
+            if p.chars().any(|c| c.is_control()) {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "operation_id": op_id.to_string(),
+                    "error": "LZLab binary path must not contain control characters."
+                }))
+                .into_response();
+            }
+            PathBuf::from(p)
+        }
+        _ => match cfg
+            .lzlab
+            .binary_path
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(db2worm_archiver::find_lzlab_binary)
+        {
+            Some(p) => p,
+            None => {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "operation_id": op_id.to_string(),
+                    "error": "No external lzlab 0.5.0 binary configured or found in PATH. Enter the path to your external lzlab binary."
+                }))
+                .into_response();
+            }
+        },
+    };
+
+    // Defense-in-depth: refuse to execute unrelated binaries from an unsaved HTTP draft field.
+    let stem_ok = candidate_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("lzlab"));
+    if !stem_ok {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": "Rejected binary path: executable filename must contain 'lzlab' (e.g. lzlab or lzlab.exe)."
+        }))
+        .into_response();
+    }
+
+    let expected_sha = match req.expected_sha256.as_deref().map(str::trim) {
+        Some("") => None,
+        Some(pin) => Some(pin.to_ascii_lowercase()),
+        None => cfg
+            .lzlab
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase),
+    };
+    if let Some(ref pin) = expected_sha
+        && !is_valid_sha256_hex(pin)
+    {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": "expected_sha256 must be a 64-character hexadecimal SHA-256 digest."
+        }))
+        .into_response();
+    }
+
+    let mut lcfg = db2worm_archiver::LzLabConfig::new(candidate_path);
+    lcfg.command_timeout = Duration::from_secs(30);
+    if let Some(pin) = expected_sha {
+        lcfg = lcfg.with_expected_sha256(pin);
+    }
+    let archiver = match db2worm_archiver::LzLabArchiver::new(lcfg) {
+        Ok(a) => a,
+        Err(err) => {
+            return Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": err.to_string()
+            }))
+            .into_response();
+        }
+    };
+
+    match archiver.run_self_test().await {
+        Ok(report) => {
+            let data_dir = cfg.data_dir.clone();
+            let rep_for_cache = report.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::create_dir_all(&data_dir);
+                if let Ok(json) = serde_json::to_string_pretty(&rep_for_cache) {
+                    let cache_path = data_dir.join(LZLAB_SELFTEST_CACHE_FILE);
+                    let tmp = data_dir.join(format!(
+                        ".{LZLAB_SELFTEST_CACHE_FILE}.{}.tmp",
+                        OperationId::new()
+                    ));
+                    if std::fs::write(&tmp, json).is_ok() {
+                        let _ = db2worm_core::atomic_replace_file(&tmp, &cache_path);
+                    }
+                }
+            })
+            .await;
+            let simd = report
+                .simd_path
+                .clone()
+                .unwrap_or_else(|| "portable".to_string());
+            let short_sha: String = report.binary_sha256.chars().take(12).collect();
+            let summary = format!(
+                "LZLab v{} OK (formats: {}/{}/{}, SIMD: {}, self-test {} ms, SHA-256 {}…)",
+                report.capabilities.version,
+                report.capabilities.archive,
+                report.capabilities.recovery,
+                report.capabilities.file_recovery,
+                simd,
+                report.duration_ms,
+                short_sha
+            );
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "lzlab.self_test",
+                    &summary,
+                ));
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "operation_id": op_id.to_string(),
+                "version": report.capabilities.version,
+                "binary_sha256": report.binary_sha256,
+                "simd_path": simd,
+                "duration_ms": report.duration_ms,
+                "archive_format": report.capabilities.archive,
+                "recovery_format": report.capabilities.recovery,
+                "file_recovery_format": report.capabilities.file_recovery,
+                "encryption": report.capabilities.encryption,
+                "summary": summary
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "lzlab.self_test",
+                    "E_LZLAB_SELFTEST",
+                    &err_msg,
+                ));
+            }
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": err_msg
+            }))
+            .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BenchmarkRunRequest {
     csrf_token: Option<String>,
     sample_mib: Option<u64>,
@@ -14026,6 +14379,7 @@ struct BenchmarkRunRequest {
     threads: Option<u8>,
     priority: Option<String>,
     encrypted: Option<bool>,
+    include_lzlab_beta: Option<bool>,
     job_id: Option<String>,
 }
 
@@ -14036,6 +14390,8 @@ struct BenchmarkChooseRequest {
     benchmark_id: String,
     format: String,
     level: u8,
+    lzlab_profile: Option<String>,
+    parity_k: Option<u8>,
     job_id: Option<String>,
 }
 
@@ -14099,6 +14455,31 @@ async fn benchmark_run_handler(
         .as_deref()
         .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)))
         .map(|j| j.name.clone());
+    let want_lzlab = req.include_lzlab_beta.unwrap_or(false);
+    let lzlab_archiver = if want_lzlab {
+        match resolve_lzlab_archiver(
+            &cfg,
+            Some(threads),
+            matches!(
+                priority,
+                CompressionPriority::Low | CompressionPriority::BelowNormal
+            ),
+        ) {
+            Ok(Some(lz)) => Some(lz),
+            Ok(None) => {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "error": "LZLab Beta is disabled. Enable LZLab 0.5.0 (Beta) under Settings first."
+                }))
+                .into_response();
+            }
+            Err(err) => {
+                return Json(serde_json::json!({ "ok": false, "error": err })).into_response();
+            }
+        }
+    } else {
+        None
+    };
     let bench_req = CompressionBenchmarkRequest {
         sample_mib,
         projected_db_gb,
@@ -14110,6 +14491,8 @@ async fn benchmark_run_handler(
         server_name: cfg.server.server_name.clone(),
         sample_file: None,
         profiles: default_benchmark_profiles(),
+        lzlab: lzlab_archiver,
+        include_lzlab_beta: want_lzlab,
     };
     if let Err(err) = validate_benchmark_request(&bench_req, MAX_WEB_SAMPLE_MIB) {
         return Json(serde_json::json!({ "ok": false, "error": err })).into_response();
@@ -14195,6 +14578,7 @@ async fn benchmark_choose_handler(
         "seven_zip" | "7z" => ArchiveFormat::SevenZip,
         "zip" => ArchiveFormat::Zip,
         "none" => ArchiveFormat::None,
+        "lz_lab" | "lzlab" => ArchiveFormat::LzLab,
         other => {
             return Json(serde_json::json!({
                 "ok": false,
@@ -14203,13 +14587,45 @@ async fn benchmark_choose_handler(
             .into_response();
         }
     };
-    if req.level > 9 {
+    if format == ArchiveFormat::LzLab {
+        if !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&req.level) {
+            return Json(serde_json::json!({
+                "ok": false,
+                "error": format!("LZLab Zstandard level {} out of range ({LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL})", req.level)
+            }))
+            .into_response();
+        }
+    } else if req.level > 9 {
         return Json(serde_json::json!({
             "ok": false,
             "error": format!("Compression level {} out of range (0..=9)", req.level)
         }))
         .into_response();
     }
+    let lzlab_profile = match req.lzlab_profile.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match LzLabProfile::parse(raw) {
+            Some(p) => Some(p),
+            None => {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Unsupported LZLab profile '{raw}' (expected compact, lean, or ratio)")
+                }))
+                .into_response();
+            }
+        },
+    };
+    let parity_k = match req.parity_k {
+        None | Some(0) => None,
+        Some(k) if is_valid_lzlab_parity_k(k) => Some(k),
+        Some(k) => {
+            return Json(serde_json::json!({
+                "ok": false,
+                "error": format!("LZLab parity K must be 8, 16, 32, or 64 (got {k})")
+            }))
+            .into_response();
+        }
+    };
     let cfg = state.config_snapshot();
     let job_id = clean_opt(req.job_id);
     let job_name = job_id
@@ -14220,8 +14636,15 @@ async fn benchmark_choose_handler(
     let lvl = req.level;
     let bench_id_audit = bench_id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        CompressionBenchmarkStore::mark_chosen_by_id(
-            &data_dir, &bench_id, format, lvl, job_id, job_name,
+        CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+            &data_dir,
+            &bench_id,
+            format,
+            lvl,
+            lzlab_profile,
+            parity_k,
+            job_id,
+            job_name,
         )
     })
     .await;
@@ -15119,6 +15542,285 @@ mod tests {
             SmbTransportEncryption::Required
         );
         assert!(wiz_cfg.validate().is_ok());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn lzlab_beta_web_api_settings_jobs_and_estimate_roundtrip() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worm_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir);
+        cfg.storage.smb_unc = None;
+        cfg.storage.smb_username = None;
+        cfg.storage.quota_gb = 4096;
+        cfg.storage.worm_lock_days = 7;
+        cfg.storage.retention_days = 14;
+        cfg.connections.push(DbmsConnectionConfig {
+            id: "local-sql".to_string(),
+            name: "Local SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new(cfg, catalog, cfg_path));
+        let csrf = state.csrf_token.clone();
+        let router = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let encode_form = |pairs: &[(&str, &str)]| -> String {
+            pairs
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        percent_encode_query_value(k),
+                        percent_encode_query_value(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+
+        // 1. `/api/lzlab/test` blocks unrelated binaries before spawning
+        let bad_bin: serde_json::Value = client
+            .post(format!("{base}/api/lzlab/test"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "binary_path": "/bin/sh"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_bin["ok"], false);
+        assert!(bad_bin["error"].as_str().unwrap().contains("lzlab"));
+
+        // 2. `/api/lzlab/test` succeeds with mock LZLab 0.5.0 binary and writes selftest cache
+        let mock_bin = db2worm_archiver::mock_lzlab::build_mock_lzlab_binary();
+        let mock_bin_str = mock_bin.display().to_string();
+        let ok_test: serde_json::Value = client
+            .post(format!("{base}/api/lzlab/test"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "binary_path": mock_bin_str,
+                "expected_sha256": ""
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_test["ok"], true, "unexpected error: {ok_test}");
+        assert_eq!(ok_test["version"], "0.5.0");
+        assert_eq!(ok_test["encryption"], false);
+        let pin = ok_test["binary_sha256"].as_str().unwrap().to_string();
+        assert_eq!(pin.len(), 64);
+
+        // 3. `/settings/save` persists LZLab Beta opt-in, path, and SHA-256 pin
+        let save_settings = client
+            .post(format!("{base}/settings/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(encode_form(&[
+                ("csrf_token", csrf.as_str()),
+                ("locale", "en"),
+                ("theme", "light"),
+                ("mode", "test"),
+                ("quota_gb", "4096"),
+                ("retention_days", "14"),
+                ("worm_lock_days", "7"),
+                ("full_hour_utc", "1"),
+                ("full_minute_utc", "5"),
+                ("log_interval_minutes", "10"),
+                ("lzlab_enabled_beta_present", "1"),
+                ("lzlab_enabled_beta", "true"),
+                ("lzlab_binary_path", mock_bin_str.as_str()),
+                ("lzlab_expected_sha256", pin.as_str()),
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_settings.status(), StatusCode::OK);
+        let snap = state.config_snapshot();
+        assert!(snap.lzlab.enabled_beta);
+        assert_eq!(snap.lzlab.expected_sha256.as_deref(), Some(pin.as_str()));
+
+        // 4. `/backup-jobs/save` accepts Path 1 (encrypted 7-Zip + .lzf K32), rejects encrypted `.lzl`,
+        //    and accepts Path 2 (unencrypted `.lzl` lean L2 + `.lzr` K32)
+        let path1_resp = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(encode_form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "Encrypted 7z Plus Parity"),
+                ("enabled", "true"),
+                ("connection_id", "local-sql"),
+                ("selection_mode", "selected"),
+                ("selected_databases_csv", "OrdersDB"),
+                ("archive_format", "seven_zip"),
+                ("compression_level", "1"),
+                ("recovery_parity_k", "32"),
+                ("encrypt", "true"),
+                ("password_env", "DB2WORM_7Z_PASSWORD"),
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(path1_resp.status(), StatusCode::OK);
+        let jobs = state.config_snapshot().jobs;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].compression.format, ArchiveFormat::SevenZip);
+        assert_eq!(jobs[0].compression.recovery_parity_k, Some(32));
+        assert!(jobs[0].compression.encrypt);
+
+        let blocked_lzl = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(encode_form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "Blocked Encrypted Lzl"),
+                ("enabled", "true"),
+                ("connection_id", "local-sql"),
+                ("selection_mode", "selected"),
+                ("selected_databases_csv", "OrdersDB"),
+                ("archive_format", "lz_lab"),
+                ("lzlab_profile", "lean"),
+                ("lzlab_zstd_level", "2"),
+                ("recovery_parity_k", "32"),
+                ("encrypt", "true"),
+            ]))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            blocked_lzl.contains("encryption") || blocked_lzl.contains("LZLab"),
+            "encrypted .lzl job must be rejected with clear error"
+        );
+        assert_eq!(state.config_snapshot().jobs.len(), 1);
+
+        let path2_resp = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header(header::ORIGIN, &base)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(encode_form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "Beta Zstd Job"),
+                ("enabled", "true"),
+                ("connection_id", "local-sql"),
+                ("selection_mode", "selected"),
+                ("selected_databases_csv", "OrdersDB"),
+                ("archive_format", "lz_lab"),
+                ("lzlab_profile", "lean"),
+                ("lzlab_zstd_level", "2"),
+                ("recovery_parity_k", "32"),
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(path2_resp.status(), StatusCode::OK);
+        let jobs2 = state.config_snapshot().jobs;
+        assert_eq!(jobs2.len(), 2);
+        let lzl_job = jobs2
+            .iter()
+            .find(|j| j.compression.format == ArchiveFormat::LzLab)
+            .expect("LZLab job saved");
+        assert_eq!(lzl_job.compression.lzlab_profile, LzLabProfile::Lean);
+        assert_eq!(lzl_job.compression.lzlab_zstd_level, 2);
+        assert_eq!(lzl_job.compression.recovery_parity_k, Some(32));
+        assert!(!lzl_job.compression.encrypt);
+
+        // 5. `/api/worm/estimate` reflects parity overhead when `recovery_parity_k` is set
+        let est_plain: serde_json::Value = client
+            .post(format!("{base}/api/worm/estimate"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "source": "job",
+                "enabled": true,
+                "connection_id": "local-sql",
+                "selection_mode": "selected",
+                "selected_databases": ["OrdersDB"],
+                "estimated_db_size_gb": 1000,
+                "archive_format": "seven_zip",
+                "compression_level": 1,
+                "recovery_parity_k": 0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let est_parity: serde_json::Value = client
+            .post(format!("{base}/api/worm/estimate"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "source": "job",
+                "enabled": true,
+                "connection_id": "local-sql",
+                "selection_mode": "selected",
+                "selected_databases": ["OrdersDB"],
+                "estimated_db_size_gb": 1000,
+                "archive_format": "seven_zip",
+                "compression_level": 1,
+                "recovery_parity_k": 8
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            est_parity["estimated_locked_gb"].as_u64().unwrap()
+                > est_plain["estimated_locked_gb"].as_u64().unwrap(),
+            "K=8 parity must increase WORM locked-space projection: plain={est_plain}, parity={est_parity}"
+        );
 
         handle.abort();
     }

@@ -7,7 +7,11 @@ use db2worm_catalog::{
     count_diff_runs_per_day, count_log_runs_per_day, estimate_worm_locked_space,
     fallback_diff_archive_bytes, fallback_log_archive_bytes,
 };
-use db2worm_core::{BackupKind, DatabaseEngine, GIB, Locale, db_name_key, sanitize_identifier};
+use db2worm_core::{
+    ArchiveCodec, BackupKind, DatabaseEngine, GIB, LZLAB_DEFAULT_PARITY_K,
+    LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabProfile, db_name_key, lzlab_parity_overhead_bps,
+    sanitize_identifier, validate_lzlab_job_settings,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::CompressionBenchmarkRecord;
@@ -173,6 +177,8 @@ pub enum ArchiveFormat {
     Zip,
     /// Store native database backup uncompressed without wrapping in an archive.
     None,
+    /// External LZLab 0.5.0 Zstandard container + paired parity (`.lzl` + `.lzr`, Beta — unencrypted).
+    LzLab,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +222,10 @@ fn default_password_env() -> String {
     "DB2WORM_7Z_PASSWORD".to_string()
 }
 
+const fn default_lzlab_zstd_level() -> u8 {
+    LZLAB_DEFAULT_ZSTD_LEVEL
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompressionOptions {
@@ -234,6 +244,16 @@ pub struct CompressionOptions {
     pub custom_7z_switches: Vec<String>,
     pub encrypt: bool,
     pub password_env: String,
+    /// LZLab 0.5.0 compression profile (`compact`, `lean`, `ratio`) when `format = lz_lab` (Beta).
+    #[serde(default)]
+    pub lzlab_profile: LzLabProfile,
+    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `format = lz_lab` (Beta).
+    #[serde(default = "default_lzlab_zstd_level")]
+    pub lzlab_zstd_level: u8,
+    /// Optional LZLab parity group size `K` (`8`, `16`, `32`, `64`) for detached `.lzf` protection
+    /// on 7-Zip/ZIP/None archives or paired `.lzr` protection on `.lzl` archives (Beta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_parity_k: Option<u8>,
 }
 
 impl Default for CompressionOptions {
@@ -248,6 +268,9 @@ impl Default for CompressionOptions {
             custom_7z_switches: Vec::new(),
             encrypt: true,
             password_env: default_password_env(),
+            lzlab_profile: LzLabProfile::Compact,
+            lzlab_zstd_level: default_lzlab_zstd_level(),
+            recovery_parity_k: None,
         }
     }
 }
@@ -989,6 +1012,25 @@ pub fn validate_multi_server_config_with_legacy(
     jobs: &[BackupJobConfig],
     restore_tasks: &[RestoreMirrorTaskConfig],
 ) -> Result<(), String> {
+    validate_multi_server_config_with_lzlab(
+        server,
+        legacy_databases,
+        connections,
+        jobs,
+        restore_tasks,
+        false,
+    )
+}
+
+/// Full multi-server validator including Single Source of Truth LZLab Beta policy checks.
+pub fn validate_multi_server_config_with_lzlab(
+    server: &ServerIdentityConfig,
+    legacy_databases: &[DatabaseTargetConfig],
+    connections: &[DbmsConnectionConfig],
+    jobs: &[BackupJobConfig],
+    restore_tasks: &[RestoreMirrorTaskConfig],
+    lzlab_beta_enabled: bool,
+) -> Result<(), String> {
     if server.server_name.trim().is_empty() {
         return Err("server.server_name must not be empty".to_string());
     }
@@ -1080,6 +1122,14 @@ pub fn validate_multi_server_config_with_legacy(
                 job.name
             ));
         }
+        validate_lzlab_job_settings(
+            job.compression.format == ArchiveFormat::LzLab,
+            job.compression.encrypt,
+            job.compression.lzlab_zstd_level,
+            job.compression.recovery_parity_k,
+            lzlab_beta_enabled,
+        )
+        .map_err(|err| format!("Backup job '{}': {err}", job.name))?;
         if job.compression.encrypt {
             if job.compression.password_env.trim().is_empty() {
                 if job.enabled {
@@ -1314,6 +1364,7 @@ pub const fn default_compression_ratio_pct(format: ArchiveFormat, level: u8) -> 
                 60
             }
         }
+        ArchiveFormat::LzLab => 38,
     }
 }
 
@@ -1377,7 +1428,14 @@ fn manifest_matches_compression_profile(
     match format {
         ArchiveFormat::SevenZip => lower.ends_with(".7z") && m.compression_level == level,
         ArchiveFormat::Zip => lower.ends_with(".zip") && m.compression_level == level,
-        ArchiveFormat::None => !lower.ends_with(".7z") && !lower.ends_with(".zip"),
+        ArchiveFormat::LzLab => {
+            m.effective_codec() == ArchiveCodec::LzLabV1 && m.compression_level == level
+        }
+        ArchiveFormat::None => {
+            !lower.ends_with(".7z")
+                && !lower.ends_with(".zip")
+                && m.effective_codec() != ArchiveCodec::LzLabV1
+        }
     }
 }
 
@@ -1856,10 +1914,15 @@ fn estimate_job_worm_locked_space_with_rows(
         0
     };
 
+    let effective_level = if job.compression.format == ArchiveFormat::LzLab {
+        job.compression.lzlab_zstd_level
+    } else {
+        job.compression.level
+    };
     let ratio_pct =
-        benchmark_compression_ratio_pct(job.compression.format, job.compression.level, benchmarks)
+        benchmark_compression_ratio_pct(job.compression.format, effective_level, benchmarks)
             .unwrap_or_else(|| {
-                default_compression_ratio_pct(job.compression.format, job.compression.level)
+                default_compression_ratio_pct(job.compression.format, effective_level)
             });
 
     let allowed_keys: Option<HashSet<String>> = if job.selection_mode
@@ -1990,6 +2053,22 @@ fn estimate_job_worm_locked_space_with_rows(
     } else {
         base_log_bytes
     };
+    let effective_parity_k = job.compression.recovery_parity_k.or_else(|| {
+        (job.compression.format == ArchiveFormat::LzLab).then_some(LZLAB_DEFAULT_PARITY_K)
+    });
+    let add_parity_overhead = |bytes: u64| -> u64 {
+        if let Some(k) = effective_parity_k
+            && bytes > 0
+        {
+            let bps = lzlab_parity_overhead_bps(k);
+            bytes.saturating_add(bytes.saturating_mul(bps) / 10_000)
+        } else {
+            bytes
+        }
+    };
+    let full_archive_bytes = add_parity_overhead(full_archive_bytes);
+    let diff_archive_bytes = add_parity_overhead(diff_archive_bytes);
+    let log_archive_bytes = add_parity_overhead(log_archive_bytes);
     let effective_diff_bytes = if diff_archive_bytes > 0 {
         diff_archive_bytes
     } else {
@@ -3559,6 +3638,9 @@ mod tests {
                 tool_version: "1.0.0-rc.14".to_string(),
                 source_id: Some("mssql:127.0.0.1:1433:-:ERP".to_string()),
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             cat.record_backup(&cfg.storage.target_id, "DB2WORM/ERP/test.7z", &m)
                 .unwrap();
@@ -3653,6 +3735,9 @@ mod tests {
             tool_version: "1.0.0-rc.14".to_string(),
             source_id: Some("mssql:10.9.9.9:1433:-:OldDB".to_string()),
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         cat.record_backup("legacy-other-nas", "DB2WORM/OldDB/old.7z", &old_m)
             .unwrap();
@@ -3729,6 +3814,9 @@ mod tests {
             tool_version: "1.0.0-rc.14".to_string(),
             source_id: Some("postgres:127.0.0.1:5432:-:PgBig".to_string()),
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         let ms_small_id = db2worm_core::BackupId::new();
         let ms_small_base = db2worm_core::BackupManifest::build_base_name(
@@ -3760,6 +3848,9 @@ mod tests {
             tool_version: "1.0.0-rc.14".to_string(),
             source_id: Some("mssql:127.0.0.1:1433:-:SmallSql".to_string()),
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         let mixed_cat_dir = tempfile::tempdir().unwrap();
         let mixed_cat = CatalogStore::open(&mixed_cat_dir.path().join("m.db")).unwrap();
@@ -3913,6 +4004,11 @@ mod tests {
                 projected_archive_gb: 32.0,
                 projected_duration_minutes: 40.0,
                 exceeds_timeout_budget: false,
+                is_beta: false,
+                lzlab_profile: None,
+                parity_k: None,
+                sidecar_size_bytes: 0,
+                audit_ms: 0,
             }],
             recommendation: crate::benchmark::BenchmarkRecommendation {
                 format: ArchiveFormat::SevenZip,
@@ -3921,6 +4017,9 @@ mod tests {
                 reason_de: "Beste Balance".to_string(),
             },
             chosen: None,
+            lzlab_version: None,
+            lzlab_sha256_prefix: None,
+            lzlab_simd_path: None,
         };
         let proj_legacy_bench = estimate_daemon_worm_locked_space(
             &legacy_cfg,
@@ -3974,6 +4073,9 @@ mod tests {
                 tool_version: "1.0.0-rc.14".to_string(),
                 source_id: Some(format!("mssql:127.0.0.1:1433:-:{db}")),
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             }
         };
         partial_cat

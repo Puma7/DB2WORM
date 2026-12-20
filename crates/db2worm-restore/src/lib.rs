@@ -3,9 +3,10 @@ pub mod engine;
 pub use engine::{
     ManifestDiagnostic, MsSqlRecoveryClause, MsSqlRestoreScriptOptions, ReconstructedDbTimeline,
     ReconstructionReport, RestoreError, RestorePhaseCallback, RestorePidCallback,
-    RestoreStageHooks, build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
-    estimate_required_extract_bytes, generate_mssql_restore_script,
-    generate_mssql_restore_script_with_options, generate_postgres_restore_powershell_script,
+    RestoreStageHooks, RestoreWarningCallback, build_mssql_best_reachable_from_manifests,
+    build_mssql_plan_from_manifests, estimate_required_extract_bytes,
+    generate_mssql_restore_script, generate_mssql_restore_script_with_options,
+    generate_postgres_restore_powershell_script,
     generate_postgres_restore_powershell_script_with_options, generate_postgres_restore_script,
     generate_postgres_restore_script_with_options, is_raw_unarchived_manifest,
     manifests_to_mssql_headers, reconstruct_all_timelines,

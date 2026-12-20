@@ -514,6 +514,9 @@ impl SupportRedactor {
         if let Some(ref local) = cfg.storage.local_path {
             let _ = self.alias_dir(&local.display().to_string());
         }
+        if let Some(ref lz_bin) = cfg.lzlab.binary_path {
+            let _ = self.alias_dir(&lz_bin.display().to_string());
+        }
         let _ = self.alias_dir(&cfg.data_dir.display().to_string());
         if !cfg.storage.subdir.trim().is_empty()
             && !cfg.storage.subdir.trim().eq_ignore_ascii_case("DB2WORM")
@@ -1395,6 +1398,9 @@ pub struct RedactedJobSummary {
     pub compression_priority: String,
     pub custom_7z_switches: Vec<String>,
     pub encrypt: bool,
+    pub lzlab_profile: String,
+    pub lzlab_zstd_level: u8,
+    pub recovery_parity_k: Option<u8>,
     pub sql_compression: String,
     pub verify_after_backup: bool,
     pub checksum: bool,
@@ -1443,6 +1449,15 @@ pub struct RedactedNotifySummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RedactedLzLabSummary {
+    pub enabled_beta: bool,
+    pub binary_configured: bool,
+    pub sha256_pinned: bool,
+    pub cached_selftest_version: Option<String>,
+    pub cached_selftest_simd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RedactedConfigSummary {
     pub bind_addr_redacted: String,
     pub encrypt_archives: bool,
@@ -1457,6 +1472,7 @@ pub struct RedactedConfigSummary {
     pub jobs: Vec<RedactedJobSummary>,
     pub restore_tasks: Vec<RedactedRestoreTaskSummary>,
     pub notify: RedactedNotifySummary,
+    pub lzlab: RedactedLzLabSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1871,6 +1887,9 @@ fn build_redacted_config(
             compression_priority: format!("{:?}", j.compression.priority),
             custom_7z_switches: j.compression.custom_7z_switches.clone(),
             encrypt: j.compression.encrypt,
+            lzlab_profile: j.compression.lzlab_profile.as_str().to_string(),
+            lzlab_zstd_level: j.compression.lzlab_zstd_level,
+            recovery_parity_k: j.compression.recovery_parity_k,
             sql_compression: format!("{:?}", j.options.sql_compression),
             verify_after_backup: j.options.verify_after_backup,
             checksum: j.options.checksum,
@@ -1932,6 +1951,30 @@ fn build_redacted_config(
         allow_insecure_local_urls: cfg.notify.allow_insecure_local_urls,
     };
 
+    let cached_lz_st =
+        std::fs::read_to_string(cfg.data_dir.join(crate::config::LZLAB_SELFTEST_CACHE_FILE))
+            .ok()
+            .and_then(|raw| {
+                serde_json::from_str::<db2worm_archiver::LzLabSelfTestReport>(&raw).ok()
+            });
+    let lzlab = RedactedLzLabSummary {
+        enabled_beta: cfg.lzlab.enabled_beta,
+        binary_configured: cfg
+            .lzlab
+            .binary_path
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty()),
+        sha256_pinned: cfg
+            .lzlab
+            .expected_sha256
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        cached_selftest_version: cached_lz_st
+            .as_ref()
+            .map(|r| r.capabilities.version.clone()),
+        cached_selftest_simd: cached_lz_st.map(|r| r.capabilities.simd_summary()),
+    };
+
     RedactedConfigSummary {
         bind_addr_redacted: redactor.redact_bind_addr(&cfg.bind_addr),
         encrypt_archives: cfg.encrypt_archives,
@@ -1949,6 +1992,7 @@ fn build_redacted_config(
         jobs,
         restore_tasks,
         notify,
+        lzlab,
     }
 }
 
@@ -2752,6 +2796,9 @@ mod tests {
                 pg_globals_status: None,
                 tool_version: "1.0.0-rc.17".to_string(),
                 source_id: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             }
         };
         let recent_m = make_manifest(
@@ -2983,6 +3030,9 @@ mod tests {
                 pg_globals_status: None,
                 tool_version: "1.0.0-rc.17".to_string(),
                 source_id: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             });
         }
         let batch_items: Vec<(&str, &str, &BackupManifest)> = many_manifests
@@ -3032,10 +3082,15 @@ mod tests {
             chosen: Some(crate::benchmark::ChosenBenchmarkSetting {
                 format: crate::jobs::ArchiveFormat::SevenZip,
                 level: 1,
+                lzlab_profile: None,
+                parity_k: None,
                 job_id: Some("job-1".to_string()),
                 job_name: Some("Nightly".to_string()),
                 chosen_at_utc: Utc::now(),
             }),
+            lzlab_version: None,
+            lzlab_sha256_prefix: None,
+            lzlab_simd_path: None,
         };
         CompressionBenchmarkStore::save(&data_dir, &[bench]).unwrap();
 

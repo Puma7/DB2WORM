@@ -529,6 +529,9 @@ mod tests {
             tool_version: "1.0.0-rc.7".to_string(),
             source_id: Some("mssql:sql01:1433:-:erp_prod".to_string()),
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         store
             .record_backup("nas", "DB2WORM/erp_prod/FULL/erp.7z", &manifest)

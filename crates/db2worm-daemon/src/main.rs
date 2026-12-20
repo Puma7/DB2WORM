@@ -683,6 +683,11 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let job_meta = job
                 .as_deref()
                 .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)));
+            let lzlab_opt =
+                db2worm_daemon::config::resolve_lzlab_archiver(&cfg, Some(threads), true)
+                    .ok()
+                    .flatten();
+            let include_lzlab_beta = lzlab_opt.is_some();
             let req = CompressionBenchmarkRequest {
                 sample_mib,
                 projected_db_gb,
@@ -694,6 +699,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 server_name: cfg.server.server_name.clone(),
                 sample_file,
                 profiles: default_benchmark_profiles(),
+                lzlab: lzlab_opt,
+                include_lzlab_beta,
             };
             let record = run_compression_benchmark(&cfg.data_dir, &req).await?;
             if json {
@@ -1593,6 +1600,9 @@ mod tests {
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
             pg_globals_status: Some(db2worm_core::PgGlobalsStatus::Included),
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         store
             .record_backup(
@@ -1624,6 +1634,9 @@ mod tests {
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
             pg_globals_status: Some(db2worm_core::PgGlobalsStatus::Included),
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         store
             .record_backup(
@@ -4746,6 +4759,9 @@ mod tests {
             pg_globals_status: None,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             full_dir.join("SalesDb_FULL_01.bak.manifest.json"),
@@ -4797,6 +4813,9 @@ mod tests {
             pg_globals_status: None,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             log_dir.join("SalesDb_LOG_01.trn.manifest.json"),
@@ -4830,6 +4849,9 @@ mod tests {
             pg_globals_status: Some(db2worm_core::PgGlobalsStatus::Included),
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             pg_dir.join("ShopPg_FULL_01.dump.manifest.json"),
@@ -5017,6 +5039,9 @@ mod tests {
             pg_globals_status: Some(db2worm_core::PgGlobalsStatus::Included),
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             source_id: Some("pg:srv2:5432::ShopPg".to_string()),
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             pg_dir.join("ShopPg_SRV2_FULL.dump.manifest.json"),
@@ -5110,6 +5135,9 @@ mod tests {
             pg_globals_status: None,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             alt_pg_dir.join("ShopPg_ALT_FULL.dump.manifest.json"),

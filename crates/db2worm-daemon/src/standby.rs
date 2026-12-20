@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Timelike, Utc};
-use db2worm_archiver::SevenZipArchiver;
+use db2worm_archiver::{LzLabArchiver, SevenZipArchiver};
 use db2worm_catalog::{CatalogStore, RestoreTestRecord};
 use db2worm_core::{
     AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, GIB, MsSqlLogicalFile,
@@ -21,10 +21,10 @@ use db2worm_db_mssql::{
 use db2worm_db_postgres::PgTargetDbOwnership;
 use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError, RestorePhaseCallback,
-    RestorePidCallback, RestoreStageHooks, build_mssql_best_reachable_from_manifests,
-    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
-    generate_postgres_restore_script_with_options, reconstruct_all_timelines,
-    select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
+    RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
+    build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
+    generate_mssql_restore_script_with_options, generate_postgres_restore_script_with_options,
+    reconstruct_all_timelines, select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
     stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{StorageBackend, normalize_rel_path};
@@ -1929,6 +1929,40 @@ pub async fn execute_standby_task_with_executor_and_progress(
     op_id: OperationId,
     progress: Option<&crate::JobProgressHandle>,
 ) -> StandbyTaskRunSummary {
+    Box::pin(execute_standby_task_with_executor_and_lzlab(
+        task,
+        target_conn,
+        backend,
+        archiver,
+        None,
+        catalog,
+        data_dir,
+        archive_password,
+        executor,
+        force_verify,
+        op_id,
+        progress,
+    ))
+    .await
+}
+
+/// Same as [`execute_standby_task_with_executor_and_progress`], also accepting an optional
+/// external LZLab 0.5.0 CLI adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_standby_task_with_executor_and_lzlab(
+    task: &RestoreMirrorTaskConfig,
+    target_conn: &DbmsConnectionConfig,
+    backend: &dyn StorageBackend,
+    archiver: Option<&SevenZipArchiver>,
+    lzlab: Option<&LzLabArchiver>,
+    catalog: &Mutex<CatalogStore>,
+    data_dir: &Path,
+    archive_password: Option<&SecretString>,
+    executor: &dyn StandbyTargetExecutor,
+    force_verify: bool,
+    op_id: OperationId,
+    progress: Option<&crate::JobProgressHandle>,
+) -> StandbyTaskRunSummary {
     let _progress_guard = StandbyProgressScopeGuard(progress);
     let mut summary = StandbyTaskRunSummary {
         operation_id: op_id,
@@ -2167,6 +2201,7 @@ pub async fn execute_standby_task_with_executor_and_progress(
                     &work_dir,
                     backend,
                     archiver,
+                    lzlab,
                     catalog,
                     archive_password,
                     executor,
@@ -2191,6 +2226,7 @@ pub async fn execute_standby_task_with_executor_and_progress(
                     &work_dir,
                     backend,
                     archiver,
+                    lzlab,
                     catalog,
                     archive_password,
                     executor,
@@ -2269,6 +2305,7 @@ async fn execute_single_mssql_standby_db(
         work_dir,
         backend,
         archiver,
+        None,
         catalog,
         archive_password,
         executor,
@@ -2294,6 +2331,7 @@ async fn execute_single_mssql_standby_db_with_progress(
     work_dir: &Path,
     backend: &dyn StorageBackend,
     archiver: Option<&SevenZipArchiver>,
+    lzlab: Option<&LzLabArchiver>,
     catalog: &Mutex<CatalogStore>,
     archive_password: Option<&SecretString>,
     executor: &dyn StandbyTargetExecutor,
@@ -2326,11 +2364,23 @@ async fn execute_single_mssql_standby_db_with_progress(
             p.set_phase(phase, detail);
         }
     };
+    let on_warn_cb = |msg: &str| {
+        warn!(operation_id = %op_id, db = source_db, "{msg}");
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "standby.lzlab_repaired",
+                msg.to_string(),
+            ));
+        }
+    };
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
         on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
         on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
+        lzlab,
+        on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
     };
     let mut cur_state = prev_state.clone().unwrap_or_else(|| {
         StandbyDbState::empty(
@@ -3230,6 +3280,7 @@ async fn execute_single_postgres_standby_db(
         work_dir,
         backend,
         archiver,
+        None,
         catalog,
         archive_password,
         executor,
@@ -3255,6 +3306,7 @@ async fn execute_single_postgres_standby_db_with_progress(
     work_dir: &Path,
     backend: &dyn StorageBackend,
     archiver: Option<&SevenZipArchiver>,
+    lzlab: Option<&LzLabArchiver>,
     catalog: &Mutex<CatalogStore>,
     archive_password: Option<&SecretString>,
     executor: &dyn StandbyTargetExecutor,
@@ -3287,11 +3339,23 @@ async fn execute_single_postgres_standby_db_with_progress(
             p.set_phase(phase, detail);
         }
     };
+    let on_warn_cb = |msg: &str| {
+        warn!(operation_id = %op_id, db = source_db, "{msg}");
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "standby.lzlab_repaired",
+                msg.to_string(),
+            ));
+        }
+    };
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
         on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
         on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
+        lzlab,
+        on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
     };
     let mut cur_state = prev_state.clone().unwrap_or_else(|| {
         StandbyDbState::empty(
@@ -3951,6 +4015,38 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_progress(
     op_id: OperationId,
     progress: Option<&crate::JobProgressHandle>,
 ) -> DisasterRestoreOutcome {
+    Box::pin(execute_one_time_disaster_restore_with_executor_and_lzlab(
+        req,
+        target_conn,
+        backend,
+        archiver,
+        None,
+        catalog,
+        data_dir,
+        archive_password,
+        executor,
+        op_id,
+        progress,
+    ))
+    .await
+}
+
+/// Same as [`execute_one_time_disaster_restore_with_executor_and_progress`], also accepting an
+/// optional external LZLab 0.5.0 CLI adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
+    req: &DisasterRestoreRequest,
+    target_conn: &DbmsConnectionConfig,
+    backend: &dyn StorageBackend,
+    archiver: Option<&SevenZipArchiver>,
+    lzlab: Option<&LzLabArchiver>,
+    catalog: &Mutex<CatalogStore>,
+    data_dir: &Path,
+    archive_password: Option<&SecretString>,
+    executor: &dyn StandbyTargetExecutor,
+    op_id: OperationId,
+    progress: Option<&crate::JobProgressHandle>,
+) -> DisasterRestoreOutcome {
     let _progress_guard = StandbyProgressScopeGuard(progress);
     let started = Instant::now();
     let make_cancelled = || {
@@ -4006,11 +4102,23 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_progress(
             p.set_phase(phase, detail);
         }
     };
+    let on_warn_cb = |msg: &str| {
+        warn!(operation_id = %op_id, db = %req.source_database, "{msg}");
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "disaster_restore.lzlab_repaired",
+                msg.to_string(),
+            ));
+        }
+    };
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
         on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
         on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
+        lzlab,
+        on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
     };
 
     let source_db = req.source_database.trim();
@@ -4654,6 +4762,9 @@ mod tests {
             tool_version: "1.0.0-rc.4".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         }
     }
 
@@ -5199,6 +5310,9 @@ mod tests {
             tool_version: "1.0.0-rc.4".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         db2worm_storage::upload_backup_atomic(backend, subdir, &archive_path, &manifest)
             .await
@@ -6359,6 +6473,9 @@ mod tests {
                 tool_version: "1.0.0-rc.4".to_string(),
                 source_id: None,
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &raw_file, &m)
                 .await
@@ -7098,6 +7215,9 @@ mod tests {
                 tool_version: "1.0.0-test".to_string(),
                 source_id: None,
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             std::fs::write(
                 folder.join(format!("{fname}.manifest.json")),
@@ -7562,6 +7682,9 @@ mod tests {
             tool_version: "1.0.0-test".to_string(),
             source_id: Some("pg:srv2:5432::shopdb".to_string()),
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         std::fs::write(
             pg_folder.join("shopdb_srv2_full.dump.manifest.json"),
@@ -7794,6 +7917,9 @@ mod tests {
                 tool_version: "1.0.0".to_string(),
                 source_id: None,
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             (m, tmp_f)
         };
@@ -8168,6 +8294,9 @@ mod tests {
                 tool_version: "1.0.0".to_string(),
                 source_id: None,
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             (m, tmp_f)
         };
@@ -8457,6 +8586,9 @@ mod tests {
                 tool_version: "1.0.0".to_string(),
                 source_id: None,
                 pg_globals_status: None,
+                archive_codec: None,
+                original_sha256: None,
+                recovery_sidecar: None,
             };
             (m, tmp_f)
         };
@@ -8687,6 +8819,9 @@ mod tests {
             tool_version: "1.0.0".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         let mut pg_rb_prev = StandbyDbState::empty(
             "t-pgrec",
@@ -9017,6 +9152,9 @@ mod tests {
             tool_version: "1.0.0".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         backend
             .write_bytes(
@@ -9342,6 +9480,9 @@ mod tests {
             tool_version: "1.0.0".to_string(),
             source_id: None,
             pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
         };
         backend
             .write_bytes(

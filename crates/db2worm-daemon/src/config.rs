@@ -287,6 +287,115 @@ pub struct DaemonConfig {
     pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
     #[serde(default)]
     pub updates: UpdateConfig,
+    /// Optional external LZLab 0.5.0 CLI integration (Beta — `.lzf` repair parity & `.lzl` Zstd container).
+    #[serde(default)]
+    pub lzlab: LzLabDaemonConfig,
+}
+
+/// Configuration for the optional, user-supplied external `lzlab` 0.5.0 CLI binary (Beta).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LzLabDaemonConfig {
+    /// Explicit opt-in enabling LZLab 0.5.0 Beta features in jobs and benchmarks.
+    pub enabled_beta: bool,
+    /// Path to the user-supplied external `lzlab` 0.5.0 binary (never bundled in public DB2WORM).
+    pub binary_path: Option<PathBuf>,
+    /// Optional 64-char hex SHA-256 digest pinning the exact external `lzlab` binary.
+    pub expected_sha256: Option<String>,
+}
+
+/// Filename of the cached per-binary-SHA-256 `lzlab self-test` verification receipt inside `<data_dir>/`.
+pub const LZLAB_SELFTEST_CACHE_FILE: &str = "lzlab_selftest.json";
+
+/// Resolves the configured external LZLab 0.5.0 archiver for new backups / benchmarks (requires `enabled_beta = true`).
+pub fn resolve_lzlab_archiver(
+    cfg: &DaemonConfig,
+    threads_override: Option<u8>,
+    low_priority: bool,
+) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
+    if !cfg.lzlab.enabled_beta {
+        return Ok(None);
+    }
+    build_lzlab_from_config(&cfg.lzlab, threads_override, low_priority).map(Some)
+}
+
+/// Resolves the external LZLab 0.5.0 archiver for restore / hotspare / doctor even if `enabled_beta`
+/// was later disabled for new backups, so existing `.lzl`/`.lzf` archives remain restorable.
+pub fn resolve_lzlab_archiver_for_restore(
+    cfg: &DaemonConfig,
+) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
+    let has_path = cfg
+        .lzlab
+        .binary_path
+        .as_ref()
+        .is_some_and(|p| !p.as_os_str().is_empty());
+    if !cfg.lzlab.enabled_beta && !has_path {
+        return Ok(None);
+    }
+    build_lzlab_from_config(&cfg.lzlab, None, true).map(Some)
+}
+
+fn build_lzlab_from_config(
+    lz: &LzLabDaemonConfig,
+    threads_override: Option<u8>,
+    low_priority: bool,
+) -> Result<db2worm_archiver::LzLabArchiver, String> {
+    let path = lz
+        .binary_path
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(db2worm_archiver::find_lzlab_binary)
+        .ok_or_else(|| {
+            "LZLab Beta is enabled, but no external `lzlab` 0.5.0 binary was found (set [lzlab].binary_path in Settings)".to_string()
+        })?;
+    let mut lcfg = db2worm_archiver::LzLabConfig::new(path);
+    lcfg.low_priority = low_priority;
+    if let Some(t) = threads_override {
+        lcfg.max_threads = Some(t);
+    }
+    if let Some(pin) = lz
+        .expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lcfg = lcfg.with_expected_sha256(pin.to_string());
+    }
+    db2worm_archiver::LzLabArchiver::new(lcfg).map_err(|e| e.to_string())
+}
+
+/// Runs `lzlab --capabilities` + `lzlab self-test` at least once per binary SHA-256 and caches the
+/// verified receipt in `<data_dir>/lzlab_selftest.json` (automatically invalidated on binary change).
+pub async fn ensure_lzlab_self_tested(
+    data_dir: &Path,
+    lzlab: &db2worm_archiver::LzLabArchiver,
+) -> Result<db2worm_archiver::LzLabSelfTestReport, String> {
+    let verifier = lzlab.clone();
+    let actual_sha = tokio::task::spawn_blocking(move || verifier.verify_binary())
+        .await
+        .map_err(|e| format!("LZLab binary hash task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    let cache_path = data_dir.join(LZLAB_SELFTEST_CACHE_FILE);
+    if cache_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&cache_path)
+        && let Ok(cached) = serde_json::from_str::<db2worm_archiver::LzLabSelfTestReport>(&raw)
+        && cached.binary_sha256.eq_ignore_ascii_case(&actual_sha)
+        && cached.capabilities.validate_contract().is_ok()
+    {
+        return Ok(cached);
+    }
+    let report = lzlab.run_self_test().await.map_err(|e| e.to_string())?;
+    let _ = std::fs::create_dir_all(data_dir);
+    if let Ok(json) = serde_json::to_string_pretty(&report) {
+        let tmp = data_dir.join(format!(
+            ".{LZLAB_SELFTEST_CACHE_FILE}.{}.tmp",
+            db2worm_core::OperationId::new()
+        ));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = db2worm_core::atomic_replace_file(&tmp, &cache_path);
+        }
+    }
+    Ok(report)
 }
 
 impl Default for DaemonConfig {
@@ -313,6 +422,7 @@ impl Default for DaemonConfig {
             jobs: Vec::new(),
             restore_tasks: Vec::new(),
             updates: UpdateConfig::default(),
+            lzlab: LzLabDaemonConfig::default(),
         }
     }
 }
@@ -585,12 +695,26 @@ impl DaemonConfig {
                 .map_err(ConfigError::Validation)?;
             validate_env_var_name("notify.telegram.bot_token_env", &tg.bot_token_env)?;
         }
-        crate::jobs::validate_multi_server_config_with_legacy(
+        if let Some(pin) = self
+            .lzlab
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !db2worm_core::is_valid_sha256_hex(pin)
+        {
+            return Err(ConfigError::Validation(
+                "lzlab.expected_sha256 must be a 64-character hexadecimal SHA-256 digest"
+                    .to_string(),
+            ));
+        }
+        crate::jobs::validate_multi_server_config_with_lzlab(
             &self.server,
             &self.databases,
             &self.connections,
             &self.jobs,
             &self.restore_tasks,
+            self.lzlab.enabled_beta,
         )
         .map_err(ConfigError::Validation)?;
         Ok(())
@@ -1187,5 +1311,83 @@ trust_server_certificate = true\n"
             ..Default::default()
         };
         assert!(s3_ok.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn lzlab_config_validation_resolution_and_selftest_cache_invalidation() {
+        use db2worm_archiver::lzlab::mock_lzlab;
+        use db2worm_core::sha256_file;
+
+        // Invalid expected_sha256 rejected by DaemonConfig::validate
+        let bad_sha = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: true,
+                binary_path: None,
+                expected_sha256: Some("not-a-sha256".to_string()),
+            },
+            ..Default::default()
+        };
+        assert!(bad_sha.validate().is_err());
+
+        // Disabled beta returns None for backup resolution and restore resolution when no path set
+        let disabled = DaemonConfig::default();
+        assert!(
+            resolve_lzlab_archiver(&disabled, None, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_lzlab_archiver_for_restore(&disabled)
+                .unwrap()
+                .is_none()
+        );
+
+        // Restore resolution still works when enabled_beta=false if binary_path is configured
+        let bin = mock_lzlab::build_mock_lzlab_binary();
+        let (bin_sha, _) = sha256_file(&bin).unwrap();
+        let restore_only = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(bin.clone()),
+                expected_sha256: Some(bin_sha.clone()),
+            },
+            ..Default::default()
+        };
+        assert!(restore_only.validate().is_ok());
+        assert!(
+            resolve_lzlab_archiver(&restore_only, None, true)
+                .unwrap()
+                .is_none()
+        );
+        let resolved_restore = resolve_lzlab_archiver_for_restore(&restore_only)
+            .unwrap()
+            .expect("restore archiver must resolve when binary_path is set");
+
+        // Enabled beta resolves with explicit threads & runs + caches self-test
+        let enabled = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: true,
+                binary_path: Some(bin),
+                expected_sha256: Some(bin_sha.clone()),
+            },
+            ..Default::default()
+        };
+        let arch = resolve_lzlab_archiver(&enabled, Some(3), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(arch.config().max_threads, Some(3));
+        assert!(!arch.config().low_priority);
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = ensure_lzlab_self_tested(dir.path(), &resolved_restore)
+            .await
+            .unwrap();
+        assert_eq!(first.binary_sha256, bin_sha);
+        assert!(dir.path().join(LZLAB_SELFTEST_CACHE_FILE).is_file());
+        // Cached hit returns identical report
+        let second = ensure_lzlab_self_tested(dir.path(), &resolved_restore)
+            .await
+            .unwrap();
+        assert_eq!(second.binary_sha256, bin_sha);
     }
 }
