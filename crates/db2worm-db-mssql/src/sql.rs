@@ -160,6 +160,21 @@ pub struct MsSqlVolumeInfo {
     pub is_linux_path_fallback: bool,
 }
 
+/// Existing allocated physical file of a target SQL Server database from `sys.master_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsSqlDbFileAllocation {
+    pub physical_name: String,
+    pub size_bytes: u64,
+}
+
+/// Parameterized read-only query returning existing physical file paths and allocated byte sizes
+/// (`size * 8192`) for a database in any state (`ONLINE`, `RESTORING`, `STANDBY`, etc.).
+pub const DB_FILE_ALLOCATIONS_QUERY: &str = "SELECT \
+    CAST(physical_name AS nvarchar(4000)) AS physical_name, \
+    CAST(size AS bigint) * 8192 AS size_bytes \
+    FROM sys.master_files \
+    WHERE database_id = DB_ID(@P1);";
+
 /// Derives a parent directory path from a Linux SQL Server `sys.master_files.physical_name`
 /// (e.g. `"/var/opt/mssql/data/master.mdf"` -> `"/var/opt/mssql/data"`) when
 /// `sys.dm_os_volume_stats.volume_mount_point` is `NULL`.

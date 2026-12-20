@@ -7,9 +7,10 @@ use db2worm_core::{
     SecretString, check_available_space, required_staging_bytes, sanitize_identifier,
 };
 use db2worm_db_mssql::{
-    CheckDbReport, MsSqlBackupOptions, MsSqlClient, MsSqlConfig, MsSqlStepRecovery,
-    MsSqlVolumeInfo, SqlCompressionArg, TargetDbState, build_mssql_restore_step_sql_with_checksum,
-    evaluate_database_readiness, format_mssql_actionable_error,
+    CheckDbReport, MsSqlBackupOptions, MsSqlClient, MsSqlConfig, MsSqlDbFileAllocation,
+    MsSqlStepRecovery, MsSqlVolumeInfo, SqlCompressionArg, TargetDbState,
+    build_mssql_restore_step_sql_with_checksum, evaluate_database_readiness,
+    format_mssql_actionable_error,
 };
 use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, PgTargetDbOwnership, dump_database_and_verify,
@@ -959,6 +960,31 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
                 let mut fresh = self.connect_mssql().await?;
                 let res = fresh
                     .query_volume_free_space()
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn query_mssql_db_file_allocations(
+        &self,
+        db_name: &str,
+    ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.query_database_file_allocations(db_name).await {
+            Ok(files) => {
+                self.return_mssql(client).await;
+                Ok(files)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .query_database_file_allocations(db_name)
                     .await
                     .map_err(|e| e.to_string());
                 if res.is_ok() {

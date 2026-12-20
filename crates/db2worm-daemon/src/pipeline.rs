@@ -5452,6 +5452,7 @@ mod tests {
         struct FailOnceUploadBackend {
             inner: LocalStorageBackend,
             fail_next_write: AtomicBool,
+            simulate_locked_parts: AtomicBool,
         }
         #[async_trait]
         impl StorageBackend for FailOnceUploadBackend {
@@ -5463,6 +5464,23 @@ mod tests {
                 rel_dir: &str,
             ) -> Result<Vec<db2worm_storage::RemoteEntry>, StorageError> {
                 self.inner.list_dir(rel_dir).await
+            }
+            async fn list_part_files(
+                &self,
+                rel_dir: &str,
+            ) -> Result<Vec<db2worm_storage::RemoteEntry>, StorageError> {
+                if self.simulate_locked_parts.load(Ordering::SeqCst) {
+                    let old_ts = Some(Utc::now() - chrono::Duration::hours(2));
+                    return Ok((1..=3)
+                        .map(|idx| db2worm_storage::RemoteEntry {
+                            name: format!("stuck_{idx}.part"),
+                            is_dir: false,
+                            size_bytes: 512 * 1024 * 1024,
+                            modified_at_utc: old_ts,
+                        })
+                        .collect());
+                }
+                self.inner.list_part_files(rel_dir).await
             }
             async fn write_file_from_local(
                 &self,
@@ -5500,6 +5518,15 @@ mod tests {
                 self.inner.overwrite_existing(rel_path, data).await
             }
             async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                if self.simulate_locked_parts.load(Ordering::SeqCst)
+                    && rel_path.contains("stuck_")
+                    && rel_path.ends_with(".part")
+                {
+                    return Err(StorageError::AccessDenied {
+                        path: rel_path.to_string(),
+                        detail: "simulated WORM-locked .part file".to_string(),
+                    });
+                }
                 self.inner.delete_file(rel_path).await
             }
         }
@@ -5573,6 +5600,7 @@ mod tests {
         let backend = FailOnceUploadBackend {
             inner: LocalStorageBackend::new(&nas_dir).unwrap(),
             fail_next_write: AtomicBool::new(true),
+            simulate_locked_parts: AtomicBool::new(false),
         };
         let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
         let producer = MockProducer {
@@ -5688,12 +5716,7 @@ mod tests {
             list_pending_uploads(&cfg.data_dir, Some("db_full_breaker")).len(),
             1
         );
-        let full_tier_dir = db2worm_storage::join_rel(cfg.storage.subdir.as_str(), "FULL");
-        backend.ensure_dir(&full_tier_dir).await.unwrap();
-        for idx in 1..=3 {
-            let stuck_rel = db2worm_storage::join_rel(&full_tier_dir, &format!("stuck_{idx}.part"));
-            backend.write_bytes(&stuck_rel, b"locked").await.unwrap();
-        }
+        backend.simulate_locked_parts.store(true, Ordering::SeqCst);
         let breaker_err = replay_pending_uploads(
             &cfg,
             None,
@@ -5724,6 +5747,7 @@ mod tests {
         )
         .await
         .unwrap();
+        backend.simulate_locked_parts.store(false, Ordering::SeqCst);
         assert_eq!(full_replayed, 1);
         assert!(list_pending_uploads(&cfg.data_dir, Some("db_full_breaker")).is_empty());
 

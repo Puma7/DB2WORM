@@ -14,9 +14,9 @@ use db2worm_core::{
     OperationId, PgGlobalsStatus, SecretString, available_space_bytes, sanitize_identifier,
 };
 use db2worm_db_mssql::{
-    BackupHeaderInfo, CheckDbReport, MsSqlStepRecovery, MsSqlVolumeInfo, RestorePlan,
-    TargetDbState, build_mssql_restore_step_sql_with_checksum, build_relocate_dest_path,
-    quote_ident, quote_literal,
+    BackupHeaderInfo, CheckDbReport, MsSqlDbFileAllocation, MsSqlStepRecovery, MsSqlVolumeInfo,
+    RestorePlan, TargetDbState, build_mssql_restore_step_sql_with_checksum,
+    build_relocate_dest_path, quote_ident, quote_literal,
 };
 use db2worm_db_postgres::PgTargetDbOwnership;
 use db2worm_restore::{
@@ -1480,6 +1480,26 @@ fn match_mssql_volume<'a>(
         .map(|(_, vol)| vol)
 }
 
+fn normalize_physical_file_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if is_windows_path(trimmed) {
+        let mut s = trimmed.replace('/', "\\").to_ascii_lowercase();
+        while s.ends_with('\\') && s.len() > 3 {
+            s.pop();
+        }
+        s
+    } else {
+        let mut s = trimmed.replace('\\', "/");
+        while s.contains("//") {
+            s = s.replace("//", "/");
+        }
+        if s.len() > 1 {
+            s = s.trim_end_matches('/').to_string();
+        }
+        s
+    }
+}
+
 /// Validates that the SQL Server target data and log volumes returned by `sys.dm_os_volume_stats`
 /// have enough free space for every file's allocated `Size` from `RESTORE FILELISTONLY` plus
 /// `reserve_bytes`. Combines data + log sizes whenever both resolve to the same volume mount.
@@ -1490,11 +1510,45 @@ pub fn validate_mssql_restore_volume_space(
     volumes: &[MsSqlVolumeInfo],
     reserve_bytes: u64,
 ) -> Result<(), String> {
+    validate_mssql_restore_volume_space_with_existing(
+        files,
+        &[],
+        data_dir,
+        log_dir,
+        volumes,
+        reserve_bytes,
+        &[],
+    )
+}
+
+/// Same as [`validate_mssql_restore_volume_space`], additionally crediting existing allocated
+/// physical files of the target database (`existing_target_files`) whose exact normalized paths
+/// match the relocated destination paths (`relocated_dests`) during `WITH REPLACE` overwrites.
+/// New or relocated destination paths that do not match an existing target file retain the full
+/// allocation requirement.
+pub fn validate_mssql_restore_volume_space_with_existing(
+    files: &[MsSqlLogicalFile],
+    relocated_dests: &[String],
+    data_dir: &str,
+    log_dir: &str,
+    volumes: &[MsSqlVolumeInfo],
+    reserve_bytes: u64,
+    existing_target_files: &[MsSqlDbFileAllocation],
+) -> Result<(), String> {
     if files.is_empty() {
         return Ok(());
     }
+    let mut existing_by_path: HashMap<String, u64> = HashMap::new();
+    for alloc in existing_target_files {
+        let norm = normalize_physical_file_path(&alloc.physical_name);
+        if !norm.is_empty() {
+            let entry = existing_by_path.entry(norm).or_insert(0);
+            *entry = entry.saturating_add(alloc.size_bytes);
+        }
+    }
+
     let mut required_by_volume: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
-    for file in files {
+    for (idx, file) in files.iter().enumerate() {
         let target_dir = if file.file_type.eq_ignore_ascii_case("L") {
             log_dir
         } else {
@@ -1517,10 +1571,15 @@ pub fn validate_mssql_restore_volume_space(
                 is_windows_path(&vol.volume_mount_point),
             )
         };
+        let reusable = relocated_dests
+            .get(idx)
+            .and_then(|dest| existing_by_path.remove(&normalize_physical_file_path(dest)))
+            .unwrap_or(0);
+        let additional_bytes = file.size_bytes.unwrap_or(0).saturating_sub(reusable);
         let entry = required_by_volume
             .entry(agg_key)
             .or_insert_with(|| (vol.volume_mount_point.clone(), 0, vol.available_bytes));
-        entry.1 = entry.1.saturating_add(file.size_bytes.unwrap_or(0));
+        entry.1 = entry.1.saturating_add(additional_bytes);
         entry.2 = entry.2.min(vol.available_bytes);
     }
     for (_key, (mount, required_bytes, available_bytes)) in required_by_volume {
@@ -1540,21 +1599,41 @@ pub fn validate_mssql_restore_volume_space(
 
 /// Queries target SQL Server volume free space and validates it against relocated restore file
 /// allocations plus the configured reserve BEFORE crossing the Point of No Return.
+/// When `overwrite_target_db` is `Some`, queries existing target allocations in `sys.master_files`
+/// so in-place `WITH REPLACE` re-seeds only require net growth plus reserve.
 /// If volume statistics cannot be queried (e.g. missing `VIEW SERVER STATE` during emergency DR),
 /// logs a warning and allows recovery to proceed rather than blocking DR.
 async fn check_mssql_target_volume_space(
     executor: &dyn StandbyTargetExecutor,
     logical_files: &[MsSqlLogicalFile],
+    relocated_dests: &[String],
     data_dir: &str,
     log_dir: &str,
+    overwrite_target_db: Option<&str>,
 ) -> Result<(), String> {
+    let existing_files = match overwrite_target_db {
+        Some(db_name) => match executor.query_mssql_db_file_allocations(db_name).await {
+            Ok(files) => files,
+            Err(err) => {
+                warn!(
+                    db = %db_name,
+                    error = %err,
+                    "Could not query existing SQL Server file allocations for overwrite space credit; checking full size"
+                );
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     match executor.query_mssql_volume_stats().await {
-        Ok(vols) => validate_mssql_restore_volume_space(
+        Ok(vols) => validate_mssql_restore_volume_space_with_existing(
             logical_files,
+            relocated_dests,
             data_dir,
             log_dir,
             &vols,
             executor.volume_reserve_bytes(),
+            &existing_files,
         ),
         Err(err) => {
             warn!(
@@ -1589,6 +1668,12 @@ pub trait StandbyTargetExecutor: Send + Sync {
     ) -> Result<Vec<MsSqlLogicalFile>, String>;
     async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
         Err("SQL Server volume free-space check unavailable on this executor".to_string())
+    }
+    async fn query_mssql_db_file_allocations(
+        &self,
+        _db_name: &str,
+    ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
+        Ok(Vec::new())
     }
     /// Minimum free-space reserve (in bytes) preserved on SQL Server target volumes before restore.
     fn volume_reserve_bytes(&self) -> u64 {
@@ -2872,7 +2957,16 @@ async fn execute_single_mssql_standby_db_with_progress(
                                         Err(e) => Err(PreCommitError::Failed(e)),
                                         Ok((all_lf, dests, per_step)) => {
                                             if let Err(e) = check_mssql_target_volume_space(
-                                                executor, &all_lf, &data_d, &log_d,
+                                                executor,
+                                                &all_lf,
+                                                &dests,
+                                                &data_d,
+                                                &log_d,
+                                                if db_state != TargetDbState::NotFound {
+                                                    Some(target_db)
+                                                } else {
+                                                    None
+                                                },
                                             )
                                             .await
                                             {
@@ -3136,9 +3230,16 @@ async fn execute_single_mssql_standby_db_with_progress(
             .map_err(PreCommitError::Failed)?;
             validate_mssql_relocated_moves(&check_db, &check_all_lf, &data_d, &log_d)
                 .map_err(PreCommitError::Failed)?;
-            check_mssql_target_volume_space(executor, &check_all_lf, &data_d, &log_d)
-                .await
-                .map_err(PreCommitError::Failed)?;
+            check_mssql_target_volume_space(
+                executor,
+                &check_all_lf,
+                &check_dests,
+                &data_d,
+                &log_d,
+                Some(&check_db),
+            )
+            .await
+            .map_err(PreCommitError::Failed)?;
 
             // POINT OF NO RETURN for Spur 2 CHECKDB restore/drop!
             if !enter_restore_point_of_no_return(progress, "checkdb", Some(check_db.clone())) {
@@ -4440,12 +4541,6 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 let _ = std::fs::remove_dir_all(&work_dir);
                 return fail(err);
             }
-            if let Err(err) =
-                check_mssql_target_volume_space(executor, &all_logical_files, &data_d, &log_d).await
-            {
-                let _ = std::fs::remove_dir_all(&work_dir);
-                return fail(err);
-            }
             let mut saw_primary_data = false;
             let relocated_dests: Vec<String> = all_logical_files
                 .iter()
@@ -4461,6 +4556,23 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                     )
                 })
                 .collect();
+            if let Err(err) = check_mssql_target_volume_space(
+                executor,
+                &all_logical_files,
+                &relocated_dests,
+                &data_d,
+                &log_d,
+                if req.allow_overwrite {
+                    Some(target_db)
+                } else {
+                    None
+                },
+            )
+            .await
+            {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return fail(err);
+            }
             let full_file_count = all_logical_files
                 .len()
                 .saturating_sub(per_step_new_indices.iter().map(Vec::len).sum::<usize>());
@@ -5200,6 +5312,7 @@ mod tests {
         fail_query_state: Mutex<bool>,
         keep_restoring_on_stopat_files: Mutex<Vec<String>>,
         volume_stats_override: Mutex<Option<Result<Vec<MsSqlVolumeInfo>, String>>>,
+        db_file_allocations: Mutex<BTreeMap<String, Vec<MsSqlDbFileAllocation>>>,
     }
 
     impl MockStandbyExecutor {
@@ -5217,6 +5330,7 @@ mod tests {
                 fail_query_state: Mutex::new(false),
                 keep_restoring_on_stopat_files: Mutex::new(Vec::new()),
                 volume_stats_override: Mutex::new(None),
+                db_file_allocations: Mutex::new(BTreeMap::new()),
             }
         }
     }
@@ -5294,6 +5408,19 @@ mod tests {
                     is_linux_path_fallback: true,
                 },
             ])
+        }
+
+        async fn query_mssql_db_file_allocations(
+            &self,
+            db_name: &str,
+        ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
+            Ok(self
+                .db_file_allocations
+                .lock()
+                .unwrap()
+                .get(&db_name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default())
         }
 
         async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
@@ -9216,6 +9343,76 @@ mod tests {
             .is_err()
         );
 
+        // Overwrite (`WITH REPLACE`) re-seed credits reusable target files at matching destination
+        // paths so a 1 TiB standby on a volume with 500 GiB free succeeds, while growth past
+        // available space or a brand-new destination path still fails closed!
+        let large_files = vec![MsSqlLogicalFile {
+            logical_name: "HugeData".to_string(),
+            physical_name: r"C:\Old\Huge.mdf".to_string(),
+            file_type: "D".to_string(),
+            size_bytes: Some(1024 * GIB),
+        }];
+        let huge_vol = vec![MsSqlVolumeInfo {
+            volume_mount_point: r"D:\".to_string(),
+            available_bytes: 500 * GIB,
+            total_bytes: 2048 * GIB,
+            is_linux_path_fallback: false,
+        }];
+        let same_dests = vec![r"D:\SQL\Data\Huge.mdf".to_string()];
+        let existing_same = vec![MsSqlDbFileAllocation {
+            physical_name: r"d:/sql/data/huge.mdf".to_string(),
+            size_bytes: 1024 * GIB,
+        }];
+        validate_mssql_restore_volume_space_with_existing(
+            &large_files,
+            &same_dests,
+            r"D:\SQL\Data",
+            r"D:\SQL\Log",
+            &huge_vol,
+            10 * GIB,
+            &existing_same,
+        )
+        .expect(
+            "unchanged 1 TiB overwrite onto same destination path must succeed with 500 GiB free",
+        );
+
+        // Growth exceeding remaining free space + reserve must still fail closed.
+        let grown_files = vec![MsSqlLogicalFile {
+            logical_name: "HugeData".to_string(),
+            physical_name: r"C:\Old\Huge.mdf".to_string(),
+            file_type: "D".to_string(),
+            size_bytes: Some(1520 * GIB),
+        }];
+        assert!(
+            validate_mssql_restore_volume_space_with_existing(
+                &grown_files,
+                &same_dests,
+                r"D:\SQL\Data",
+                r"D:\SQL\Log",
+                &huge_vol,
+                10 * GIB,
+                &existing_same,
+            )
+            .is_err(),
+            "496 GiB net growth + 10 GiB reserve exceeds 500 GiB free"
+        );
+
+        // Relocating to a DIFFERENT physical path retains the full-size requirement.
+        let new_dests = vec![r"D:\SQL\Data\Huge_New.mdf".to_string()];
+        assert!(
+            validate_mssql_restore_volume_space_with_existing(
+                &large_files,
+                &new_dests,
+                r"D:\SQL\Data",
+                r"D:\SQL\Log",
+                &huge_vol,
+                10 * GIB,
+                &existing_same,
+            )
+            .is_err(),
+            "new destination path cannot reuse existing allocation"
+        );
+
         // 2) Ownership registry round-trip + corrupt fail-closed
         let dir = tempfile::tempdir().unwrap();
         let mut store = RestoreTestOwnershipStore::load_checked(dir.path()).unwrap();
@@ -9466,6 +9663,12 @@ mod tests {
         }
         async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
             self.inner.query_mssql_volume_stats().await
+        }
+        async fn query_mssql_db_file_allocations(
+            &self,
+            db_name: &str,
+        ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
+            self.inner.query_mssql_db_file_allocations(db_name).await
         }
         fn volume_reserve_bytes(&self) -> u64 {
             self.inner.volume_reserve_bytes()
@@ -10426,6 +10629,41 @@ mod tests {
         assert!(
             low_space_exec.executed_sql.lock().unwrap().is_empty(),
             "no RESTORE SQL must execute when pre-restore volume check fails"
+        );
+
+        // 1b) With `allow_overwrite = true` and matching existing target file allocations on D:\,
+        //     re-seeding the same destination file succeeds despite only 512 MiB free on D:\!
+        low_space_exec.db_file_allocations.lock().unwrap().insert(
+            "pitrerp_lowspace".to_string(),
+            vec![MsSqlDbFileAllocation {
+                physical_name: r"D:\SQLDefault\Data\PitrErp_LowSpace.mdf".to_string(),
+                size_bytes: 2 * GIB,
+            }],
+        );
+        let overwrite_out = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "PitrErp".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "PitrErp_LowSpace".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: true,
+                run_checkdb: false,
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &low_space_exec,
+            OperationId::new(),
+        )
+        .await;
+        assert!(
+            overwrite_out.passed,
+            "overwrite re-seed with reusable existing destination file should pass: {}",
+            overwrite_out.summary
         );
 
         // 2) PITR STOPAT leaving target DB in Restoring must fail explicitly citing Msg 4338 & WITH RECOVERY
