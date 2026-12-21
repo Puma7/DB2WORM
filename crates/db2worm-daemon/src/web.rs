@@ -3758,7 +3758,14 @@ fn render_restore_page(
                             });
                             let test_db = format!("{}_RestoreTest", manifest.database_name);
                             let safe_db = sanitize_identifier(&manifest.database_name);
-                            let globals = format!("{safe_db}_globals.sql");
+                            let dump_rel = format!(
+                                "./restore-kit/pg_{}/{}",
+                                manifest.backup_id, manifest.original_file_name
+                            );
+                            let globals = format!(
+                                "./restore-kit/pg_{}/{safe_db}_globals.sql",
+                                manifest.backup_id
+                            );
                             let has_globals = matches!(
                                 manifest.pg_globals_status,
                                 Some(
@@ -3784,7 +3791,7 @@ fn render_restore_page(
                             let rendered = generate_postgres_restore_script(
                                 &test_db,
                                 false,
-                                &manifest.original_file_name,
+                                &dump_rel,
                                 has_globals.then_some(globals.as_str()),
                             )
                             .unwrap_or_else(|e| format!("# error: {e}"));
