@@ -930,6 +930,7 @@ pub struct SettingsForm {
     pub lzlab_expected_sha256: Option<String>,
     pub lzlab_max_memory_mib: Option<String>,
     pub lzlab_audit_threads: Option<String>,
+    pub lzlab_decode_threads: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
     pub vendor_profile: Option<String>,
@@ -1777,6 +1778,7 @@ struct SettingsTemplate {
     cfg_lzlab_expected_sha256: String,
     cfg_lzlab_max_memory_mib: String,
     cfg_lzlab_audit_threads: String,
+    cfg_lzlab_decode_threads: String,
     lzlab_selftest_ok: bool,
     lzlab_selftest_summary: String,
     cfg_network_profile: String,
@@ -1903,6 +1905,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/updates/check", post(check_updates_handler))
         .route("/api/updates/apply", post(apply_update_handler))
         .route("/api/lzlab/test", post(test_lzlab_handler))
+        .route("/api/lzlab/recommend", post(recommend_lzlab_handler))
         .route("/api/storage/test", post(test_storage_connection_handler))
         .route(
             "/api/storage/benchmark-upload",

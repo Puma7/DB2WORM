@@ -327,20 +327,22 @@ pub struct DaemonConfig {
     pub watcher_status_path: Option<PathBuf>,
 }
 
-/// Configuration for the optional, user-supplied external `lzlab` 0.7.2 (CLI 3) binary (Beta).
+/// Configuration for the optional, user-supplied external `lzlab` 0.7.2–0.7.5 (CLI 3) binary (Beta).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LzLabDaemonConfig {
-    /// Explicit opt-in enabling LZLab 0.7.2 Beta features in jobs and benchmarks.
+    /// Explicit opt-in enabling LZLab 0.7.2–0.7.5 Beta features in jobs and benchmarks.
     pub enabled_beta: bool,
-    /// Path to the user-supplied external `lzlab` 0.7.2 binary (never bundled in public DB2WORM).
+    /// Path to the user-supplied external `lzlab` 0.7.2–0.7.5 binary (never bundled in public DB2WORM).
     pub binary_path: Option<PathBuf>,
     /// Optional 64-char hex SHA-256 digest pinning the exact external `lzlab` binary.
     pub expected_sha256: Option<String>,
     /// Optional `--max-memory <MiB>` preflight RAM ceiling passed to `lzlab` (protects RAM-tight DB hosts).
     pub max_memory_mib: Option<u64>,
-    /// Optional `--audit-threads <1|2>` concurrency cap for LZLab verification passes.
+    /// Optional `--audit-threads <1..=6>` concurrency cap for LZLab verification passes (`1..=2` on `0.7.2`–`0.7.3`, `1..=6` on `0.7.4`–`0.7.5`).
     pub audit_threads: Option<u8>,
+    /// Optional `--decode-threads <1..=8>` parallel decode worker cap for `unpack-verified` (`0.7.5+`).
+    pub decode_threads: Option<u8>,
 }
 
 /// Filename of the cached per-binary-SHA-256 `lzlab self-test` verification receipt inside `<data_dir>/`.
@@ -426,7 +428,7 @@ fn resolve_lzlab_archiver_for_restore_with_discovery(
         found
     } else if cfg.lzlab.enabled_beta {
         return Err(
-            "LZLab Beta is enabled, but no external `lzlab` 0.7.2–0.7.4 binary was found (set [lzlab].binary_path in Settings)".to_string(),
+            "LZLab Beta is enabled, but no external `lzlab` 0.7.2–0.7.5 binary was found (set [lzlab].binary_path in Settings)".to_string(),
         );
     } else {
         return Ok(None);
@@ -447,7 +449,7 @@ fn build_lzlab_from_config(
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(db2worm_archiver::find_lzlab_binary)
         .ok_or_else(|| {
-            "LZLab Beta is enabled, but no external `lzlab` 0.7.2–0.7.4 binary was found (set [lzlab].binary_path in Settings)".to_string()
+            "LZLab Beta is enabled, but no external `lzlab` 0.7.2–0.7.5 binary was found (set [lzlab].binary_path in Settings)".to_string()
         })?;
     let mut lcfg = db2worm_archiver::LzLabConfig::new(path);
     lcfg.low_priority = low_priority;
@@ -467,6 +469,9 @@ fn build_lzlab_from_config(
     }
     if let Some(audit) = lz.audit_threads {
         lcfg = lcfg.with_audit_threads(audit);
+    }
+    if let Some(decode) = lz.decode_threads {
+        lcfg = lcfg.with_decode_threads(decode);
     }
     db2worm_archiver::LzLabArchiver::new(lcfg).map_err(|e| e.to_string())
 }
@@ -850,11 +855,22 @@ impl DaemonConfig {
         if self
             .lzlab
             .audit_threads
-            .is_some_and(|t| !matches!(t, 1 | 2))
+            .is_some_and(|t| !(1..=db2worm_core::LZLAB_MAX_AUDIT_THREADS).contains(&t))
         {
-            return Err(ConfigError::Validation(
-                "lzlab.audit_threads must be 1 or 2 for LZLab 0.7.2–0.7.4".to_string(),
-            ));
+            return Err(ConfigError::Validation(format!(
+                "lzlab.audit_threads must be within 1..={} for LZLab 0.7.2–0.7.5",
+                db2worm_core::LZLAB_MAX_AUDIT_THREADS
+            )));
+        }
+        if self
+            .lzlab
+            .decode_threads
+            .is_some_and(|t| !(1..=db2worm_core::LZLAB_MAX_DECODE_THREADS).contains(&t))
+        {
+            return Err(ConfigError::Validation(format!(
+                "lzlab.decode_threads must be within 1..={} for LZLab 0.7.5+",
+                db2worm_core::LZLAB_MAX_DECODE_THREADS
+            )));
         }
         crate::jobs::validate_multi_server_config_with_lzlab(
             &self.server,
@@ -1530,12 +1546,54 @@ trust_server_certificate = true\n"
         assert!(bad_mem.validate().is_err());
         let bad_audit = DaemonConfig {
             lzlab: LzLabDaemonConfig {
-                audit_threads: Some(3),
+                audit_threads: Some(7),
                 ..Default::default()
             },
             ..Default::default()
         };
         assert!(bad_audit.validate().is_err());
+        let bad_audit_zero = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                audit_threads: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_audit_zero.validate().is_err());
+        let bad_decode = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                decode_threads: Some(9),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_decode.validate().is_err());
+        let bad_decode_zero = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                decode_threads: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_decode_zero.validate().is_err());
+        let ok_075_threads = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                audit_threads: Some(6),
+                decode_threads: Some(8),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(ok_075_threads.validate().is_ok());
+        let ok_min_threads = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                audit_threads: Some(1),
+                decode_threads: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(ok_min_threads.validate().is_ok());
 
         // Disabled beta returns None for backup resolution and restore resolution when not installed
         let disabled = DaemonConfig::default();
@@ -1608,7 +1666,7 @@ trust_server_certificate = true\n"
             .unwrap()
             .expect("restore archiver must resolve when binary_path is set");
 
-        // Enabled beta resolves with explicit threads, memory cap, audit_threads & runs + caches self-test
+        // Enabled beta resolves with explicit threads, memory cap, audit_threads, decode_threads & runs + caches self-test
         let enabled = DaemonConfig {
             lzlab: LzLabDaemonConfig {
                 enabled_beta: true,
@@ -1616,6 +1674,7 @@ trust_server_certificate = true\n"
                 expected_sha256: Some(bin_sha.clone()),
                 max_memory_mib: Some(512),
                 audit_threads: Some(2),
+                decode_threads: Some(4),
             },
             ..Default::default()
         };
@@ -1625,6 +1684,7 @@ trust_server_certificate = true\n"
         assert_eq!(arch.config().max_threads, Some(3));
         assert_eq!(arch.config().max_memory_mib, Some(512));
         assert_eq!(arch.config().audit_threads, Some(2));
+        assert_eq!(arch.config().decode_threads, Some(4));
         assert!(!arch.config().low_priority);
 
         let dir = tempfile::tempdir().unwrap();

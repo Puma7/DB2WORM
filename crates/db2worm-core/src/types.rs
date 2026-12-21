@@ -156,7 +156,7 @@ pub enum ArchiveCodec {
     SevenZip,
     Zip,
     None,
-    /// LZLab 0.7.2 Zstandard/LZ4 container (`LZLAB01`, `.lzl`, Beta — unencrypted).
+    /// LZLab 0.7.2–0.7.5 Zstandard/LZ4 container (`LZLAB01`, `.lzl`, Beta — unencrypted).
     LzLabV1,
 }
 
@@ -182,7 +182,7 @@ impl ArchiveCodec {
     }
 }
 
-/// LZLab 0.7.2 compression profile (`compact` recommended for regular operation).
+/// LZLab 0.7.2–0.7.5 compression profile (`compact` recommended for regular operation).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LzLabProfile {
@@ -190,6 +190,10 @@ pub enum LzLabProfile {
     Compact,
     Lean,
     Ratio,
+    /// Zstandard level 2 with extra `HashLog(17)` matching for structured SQL cores (`0.7.3+`).
+    Adaptive,
+    /// Per-block adaptive Zstandard level 2 + LZ4 hybrid mode (`0.7.5+`; emits optional LZ4 blocks).
+    Hybrid,
 }
 
 impl LzLabProfile {
@@ -199,6 +203,8 @@ impl LzLabProfile {
             "compact" => Some(Self::Compact),
             "lean" => Some(Self::Lean),
             "ratio" => Some(Self::Ratio),
+            "adaptive" => Some(Self::Adaptive),
+            "hybrid" => Some(Self::Hybrid),
             _ => None,
         }
     }
@@ -214,6 +220,8 @@ impl LzLabProfile {
             Self::Compact => "compact",
             Self::Lean => "lean",
             Self::Ratio => "ratio",
+            Self::Adaptive => "adaptive",
+            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -277,6 +285,15 @@ impl LzLabCodec {
 pub struct LzLabArchiveVariant {
     pub profile: LzLabProfile,
     pub codec: LzLabCodec,
+}
+
+impl LzLabArchiveVariant {
+    /// Returns `true` iff decoding this `.lzl` variant requires LZ4 block methods (`[0, 6, 7, 8]`) —
+    /// both explicit `Lz4` archives and `0.7.5+` `Hybrid` archives can emit LZ4-compressed blocks.
+    #[must_use]
+    pub const fn requires_lz4_methods(self) -> bool {
+        self.codec.requires_lz4_methods() || matches!(self.profile, LzLabProfile::Hybrid)
+    }
 }
 
 /// Wire format of a detached LZLab 0.7.2 (CLI 3) parity recovery sidecar.

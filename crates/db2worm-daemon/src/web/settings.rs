@@ -137,11 +137,25 @@ pub(super) async fn save_settings_handler(
             candidate.lzlab.audit_threads = if trimmed.is_empty() {
                 None
             } else {
-                Some(
-                    trimmed
-                        .parse::<u8>()
-                        .map_err(|_| "lzlab_audit_threads must be 1 or 2".to_string())?,
-                )
+                Some(trimmed.parse::<u8>().map_err(|_| {
+                    format!(
+                        "lzlab_audit_threads must be within 1..={}",
+                        db2worm_core::LZLAB_MAX_AUDIT_THREADS
+                    )
+                })?)
+            };
+        }
+        if let Some(raw_dt) = form.lzlab_decode_threads.as_deref() {
+            let trimmed = raw_dt.trim();
+            candidate.lzlab.decode_threads = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.parse::<u8>().map_err(|_| {
+                    format!(
+                        "lzlab_decode_threads must be within 1..={}",
+                        db2worm_core::LZLAB_MAX_DECODE_THREADS
+                    )
+                })?)
             };
         }
         Ok(())
@@ -4820,17 +4834,18 @@ pub(super) fn render_settings_page(
         {
             let short_sha: String = rep.binary_sha256.chars().take(12).collect();
             let simd = rep.capabilities.simd_summary();
+            let features = rep.capabilities.features_summary();
             (
                 true,
                 if locale == Locale::De {
                     format!(
-                        "LZLab v{} verifiziert (SHA-256 {}…, SIMD: {}, self-test {} ms)",
-                        rep.capabilities.version, short_sha, simd, rep.duration_ms
+                        "LZLab v{} verifiziert (SHA-256 {}…, Features: {}, SIMD: {}, self-test {} ms)",
+                        rep.capabilities.version, short_sha, features, simd, rep.duration_ms
                     )
                 } else {
                     format!(
-                        "LZLab v{} verified (SHA-256 {}…, SIMD: {}, self-test {} ms)",
-                        rep.capabilities.version, short_sha, simd, rep.duration_ms
+                        "LZLab v{} verified (SHA-256 {}…, features: {}, SIMD: {}, self-test {} ms)",
+                        rep.capabilities.version, short_sha, features, simd, rep.duration_ms
                     )
                 },
             )
@@ -4959,6 +4974,11 @@ pub(super) fn render_settings_page(
         cfg_lzlab_audit_threads: cfg
             .lzlab
             .audit_threads
+            .map(|t| t.to_string())
+            .unwrap_or_default(),
+        cfg_lzlab_decode_threads: cfg
+            .lzlab
+            .decode_threads
             .map(|t| t.to_string())
             .unwrap_or_default(),
         lzlab_selftest_ok,
@@ -5493,7 +5513,7 @@ pub(super) async fn test_lzlab_handler(
                 return Json(serde_json::json!({
                     "ok": false,
                     "operation_id": op_id.to_string(),
-                    "error": "No external lzlab 0.7.2 binary configured or found in PATH. Enter the path to your external lzlab binary."
+                    "error": "No external lzlab 0.7.2–0.7.5 binary configured or found in PATH. Enter the path to your external lzlab binary."
                 }))
                 .into_response();
             }
@@ -5573,9 +5593,10 @@ pub(super) async fn test_lzlab_handler(
             .await;
             let simd = report.capabilities.simd_summary();
             let codecs_str = report.capabilities.codecs_summary();
+            let features_str = report.capabilities.features_summary();
             let short_sha: String = report.binary_sha256.chars().take(12).collect();
             let summary = format!(
-                "LZLab v{} (CLI {}) OK (codecs: {codecs_str}, formats: {}/{}/{}, SIMD: {}, self-test {} ms, SHA-256 {}…)",
+                "LZLab v{} (CLI {}) OK (codecs: {codecs_str}, features: {features_str}, formats: {}/{}/{}, SIMD: {}, self-test {} ms, SHA-256 {}…)",
                 report.capabilities.version,
                 report.capabilities.cli,
                 report.capabilities.archive,
@@ -5597,9 +5618,19 @@ pub(super) async fn test_lzlab_handler(
                 "operation_id": op_id.to_string(),
                 "version": report.capabilities.version,
                 "cli": report.capabilities.cli,
+                "exit_codes": report.capabilities.exit_codes,
                 "codecs": report.capabilities.codecs,
                 "supports_lz4": report.capabilities.supports_lz4(),
                 "supports_fast1": report.capabilities.supports_fast1(),
+                "supports_adaptive": report.capabilities.supports_adaptive(),
+                "supports_hybrid": report.capabilities.supports_hybrid(),
+                "supports_pack_stream": report.capabilities.supports_pack_stream(),
+                "supports_recommend": report.capabilities.supports_recommend(),
+                "supports_tune_resources": report.capabilities.supports_tune_resources(),
+                "max_audit_threads": report.capabilities.effective_max_audit_threads(),
+                "max_decode_threads": report.capabilities.effective_max_decode_threads(),
+                "features_summary": features_str,
+                "fallback": report.capabilities.fallback,
                 "binary_sha256": report.binary_sha256,
                 "simd_path": simd,
                 "duration_ms": report.duration_ms,
@@ -5618,6 +5649,262 @@ pub(super) async fn test_lzlab_handler(
                     op_id,
                     "lzlab.self_test",
                     "E_LZLAB_SELFTEST",
+                    &err_msg,
+                ));
+            }
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": err_msg
+            }))
+            .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RecommendLzLabRequest {
+    pub(super) csrf_token: Option<String>,
+    pub(super) sample_mib: Option<u64>,
+    pub(super) threads: Option<u8>,
+    pub(super) parity_k: Option<u8>,
+    pub(super) upload_mbps: Option<u64>,
+    pub(super) sample_blocks: Option<u8>,
+    pub(super) include_lz4: Option<bool>,
+    pub(super) tune_resources: Option<bool>,
+}
+
+/// Runs opt-in `lzlab recommend` (`0.7.3+`, `--tune-resources` on `0.7.5+`) against a bounded
+/// synthetic DB sample (never accepting arbitrary host file paths over HTTP).
+pub(super) async fn recommend_lzlab_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RecommendLzLabRequest>,
+) -> Response {
+    let op_id = OperationId::new();
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let sample_mib = req.sample_mib.unwrap_or(16);
+    if !(8..=64).contains(&sample_mib) {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": format!("sample_mib ({sample_mib}) must be within 8..=64 MiB for Web UI calibration")
+        }))
+        .into_response();
+    }
+    let threads = req.threads.unwrap_or(2);
+    if !(1..=MAX_WEB_BENCHMARK_THREADS).contains(&threads) {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": format!("threads ({threads}) must be within 1..={MAX_WEB_BENCHMARK_THREADS}")
+        }))
+        .into_response();
+    }
+    let parity_k = req.parity_k.unwrap_or(db2worm_core::LZLAB_DEFAULT_PARITY_K);
+    if !is_valid_lzlab_parity_k(parity_k) {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": format!("parity_k ({parity_k}) must be 8, 16, 32, or 64")
+        }))
+        .into_response();
+    }
+    let sample_blocks = req.sample_blocks.unwrap_or(8);
+    if !(db2worm_core::LZLAB_MIN_RECOMMEND_BLOCKS..=32).contains(&sample_blocks) {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": format!("sample_blocks ({sample_blocks}) must be within 2..=32")
+        }))
+        .into_response();
+    }
+    let upload_mbps = req.upload_mbps.unwrap_or(0);
+
+    // Serialize LZLab calibration against active backups, restores, compression benchmarks,
+    // software updates, and concurrent browser tabs using the shared coordinator execution lock.
+    if state.coordinator.is_shutting_down() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": "Daemon is shutting down; cannot start LZLab calibration."
+            })),
+        )
+            .into_response();
+    }
+    let exec_lock = state.coordinator.execution_lock();
+    let Ok(_exec_guard) = exec_lock.try_lock_owned() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": format!(
+                    "Cannot run LZLab calibration while {} backup, restore, or benchmark job(s) are running — retry once idle.",
+                    state.coordinator.running_jobs_count().max(1)
+                )
+            })),
+        )
+            .into_response();
+    };
+    let running = state.coordinator.running_jobs_count();
+    if running > 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": format!(
+                    "Cannot run LZLab calibration while {running} backup, restore, or benchmark job(s) are running — retry once idle."
+                )
+            })),
+        )
+            .into_response();
+    }
+
+    let cfg = state.config_snapshot();
+    let lzlab = match resolve_lzlab_archiver(&cfg, Some(threads), true) {
+        Ok(Some(lz)) => lz,
+        Ok(None) => {
+            return Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": "LZLab Beta is disabled. Enable LZLab 0.7.3–0.7.5 (Beta) and save Settings first."
+            }))
+            .into_response();
+        }
+        Err(err) => {
+            return Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": err
+            }))
+            .into_response();
+        }
+    };
+    let st = match crate::config::ensure_lzlab_self_tested(&cfg.data_dir, &lzlab).await {
+        Ok(rep) => rep,
+        Err(err) => {
+            return Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": err
+            }))
+            .into_response();
+        }
+    };
+    if !st.capabilities.supports_recommend() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": format!(
+                "LZLab v{} does not support `recommend` calibration (upgrade to LZLab 0.7.3–0.7.5).",
+                st.capabilities.version
+            )
+        }))
+        .into_response();
+    }
+    let tune_resources = req
+        .tune_resources
+        .unwrap_or_else(|| st.capabilities.supports_tune_resources());
+    let include_lz4 = req
+        .include_lz4
+        .unwrap_or_else(|| st.capabilities.supports_lz4());
+
+    let scratch_root = cfg.data_dir.join("lzlab_recommend_tmp");
+    if let Err(err) = std::fs::create_dir_all(&scratch_root) {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": format!("create calibration scratch dir: {err}")
+        }))
+        .into_response();
+    }
+    struct TempSampleCleanupGuard(PathBuf);
+    impl Drop for TempSampleCleanupGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let sample_path = scratch_root.join(format!("web_sample_{op_id}.bak"));
+    let _sample_cleanup = TempSampleCleanupGuard(sample_path.clone());
+    let sample_clone = sample_path.clone();
+    let sample_bytes = sample_mib.saturating_mul(1024 * 1024);
+    let gen_res = tokio::task::spawn_blocking(move || {
+        crate::benchmark::generate_realistic_db_sample(&sample_clone, sample_bytes)
+    })
+    .await;
+    if let Err(err) = gen_res.map_err(|e| e.to_string()).and_then(|r| r) {
+        return Json(serde_json::json!({
+            "ok": false,
+            "operation_id": op_id.to_string(),
+            "error": format!("generate synthetic calibration sample: {err}")
+        }))
+        .into_response();
+    }
+
+    let opts = db2worm_archiver::LzLabRecommendOptions {
+        threads: Some(threads),
+        parity_k,
+        upload_mbps,
+        sample_blocks,
+        include_lz4,
+        tune_resources,
+    };
+    let floor_bytes = cfg
+        .server
+        .min_free_disk_gb
+        .saturating_mul(db2worm_core::GIB);
+    let hooks = db2worm_archiver::ArchiveProgressHooks {
+        disk_floor: (floor_bytes > 0).then_some((scratch_root.as_path(), floor_bytes)),
+        ..Default::default()
+    };
+    let rec_res = lzlab
+        .recommend(&sample_path, &scratch_root, &opts, &hooks)
+        .await;
+    drop(_sample_cleanup);
+
+    match rec_res {
+        Ok(report) => {
+            let rec = &report.recommendation;
+            let summary = format!(
+                "LZLab v{} recommend (schema {}): mode={}, codec={}, est. {} MiB RAM, {:.2}s total ({} candidates)",
+                st.capabilities.version,
+                report.schema,
+                rec.mode,
+                rec.codec,
+                rec.estimated_mib,
+                rec.estimated_total_seconds,
+                report.candidates.len()
+            );
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "lzlab.recommend",
+                    &summary,
+                ));
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "operation_id": op_id.to_string(),
+                "version": st.capabilities.version,
+                "summary": summary,
+                "report": report
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "lzlab.recommend",
+                    "E_LZLAB_RECOMMEND",
                     &err_msg,
                 ));
             }

@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Full LZLab `0.7.5` (CLI 3, Exit Schema 2) Integration & Typed Rust Adapter (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, `db2worm-restore`):**
+  - Expanded the reviewed `(version, cli, exit_codes)` contract allowlist (`LZLAB_SUPPORTED_CONTRACTS`) to `0.7.2/3/1`, `0.7.3/3/2`, `0.7.4/3/2`, and `0.7.5/3/2` while keeping full backward compatibility with `0.7.2`–`0.7.4` and enforcing `#![forbid(unsafe_code)]`, SHA-256 binary pinning, and LZLab's CLI 3 verified publication contract (separate from the in-memory SDK/FFI ABI).
+  - Added `LzLabProfile::Adaptive` (`0.7.3+`, Zstd 2 `HashLog(17)`) and `LzLabProfile::Hybrid` (`0.7.5+`, per-block Zstd 2 + LZ4 adaptive mode; strictly validated to Zstd level `2` across config, manifests, benchmarks, and Web UI, with `LzLabArchiveVariant::requires_lz4_methods()` enforcing LZ4 decode methods `[0, 6, 7, 8]` on both pack and restore).
+  - Expanded `--audit-threads` support to `1..=6` (`0.7.4+`, fail-closed against `0.7.2`–`0.7.3` binaries with `max_audit_threads = 2`), added `--decode-threads` (`1..=8` on `0.7.5+`, `lzlab.decode_threads` in `db2worm.toml` & Settings, `--lzlab-decode-threads` on `db2worm-restore prepare` and Offline DR Sheets, omitted cleanly for `decode_threads = 1` on `0.7.2`–`0.7.4`), and parsed full `0.7.5` `--capabilities` metadata (`adaptive`, `hybrid`, `pack_stream`, `checked_stdio`, `pack_stdout`, `verify_stdin`, `tune_resources`, `max_decode_threads`, `recommend`, `scan_source_bytes`, `restore_group_read`, plus SIMD/GFNI fallback telemetry).
+  - Added `LzLabArchiver::pack_stream_verified` (`0.7.5+` known-length streaming stdin -> verified `.lzl` [+ optional `.lzr`] using `db2worm_core::Sha256StreamHasher` with independent Rust SHA-256 & byte-length verification, deadlock-free concurrent pipe I/O, cancellation, and disk-floor enforcement) while keeping single-file SQL backups on `pack-verified`.
+  - Added opt-in `LzLabArchiver::recommend` (`0.7.3+` schema 1 & `0.7.5+` `--tune-resources` schema 2 with private `0o700` RAII scratch directory), exposed via `db2wormd recommend-lzlab`, `POST /api/lzlab/recommend` (CSRF-protected, synthetic DB sample only), and a calibration button in Settings -> LZLab Beta, plus capability-aware `lzlab_beta_profiles_for_caps` automatically adding `adaptive` and `hybrid` rows to Compression Benchmarks on `0.7.5` hosts.
+
 ## [1.0.0-rc.24] - 2026-12-21
 
 ### Added

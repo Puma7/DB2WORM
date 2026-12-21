@@ -217,7 +217,7 @@ pub(super) async fn benchmark_run_handler(
             Ok(None) => {
                 return Json(serde_json::json!({
                     "ok": false,
-                    "error": "LZLab Beta is disabled. Enable LZLab 0.7.2 (Beta) under Settings first."
+                    "error": "LZLab Beta is disabled. Enable LZLab 0.7.2–0.7.5 (Beta) under Settings first."
                 }))
                 .into_response();
             }
@@ -373,7 +373,7 @@ pub(super) async fn benchmark_choose_handler(
             None => {
                 return Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("Unsupported LZLab profile '{raw}' (expected compact, lean, or ratio)")
+                    "error": format!("Unsupported LZLab profile '{raw}' (expected compact, lean, ratio, adaptive, or hybrid)")
                 }))
                 .into_response();
             }
@@ -385,7 +385,21 @@ pub(super) async fn benchmark_choose_handler(
     {
         return Json(serde_json::json!({
             "ok": false,
-            "error": "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+            "error": "LZLab 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+        }))
+        .into_response();
+    }
+    if format == ArchiveFormat::LzLab
+        && lzlab_profile == Some(LzLabProfile::Hybrid)
+        && (eff_lzlab_codec != LzLabCodec::Zstd
+            || req.level != db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL)
+    {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": format!(
+                "LZLab 0.7.5 'hybrid' profile requires Zstandard level {} (default)",
+                db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL
+            )
         }))
         .into_response();
     }

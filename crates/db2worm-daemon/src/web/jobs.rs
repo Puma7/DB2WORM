@@ -1101,11 +1101,10 @@ pub(super) async fn save_backup_job_handler(
                 _ => ArchiveFormat::SevenZip,
             },
             level: parse_u32_field("compression_level", 1, &mut numeric_err).min(255) as u8,
-            lzlab_profile: match get_s("lzlab_profile").as_deref() {
-                Some("lean") => LzLabProfile::Lean,
-                Some("ratio") => LzLabProfile::Ratio,
-                _ => LzLabProfile::Compact,
-            },
+            lzlab_profile: get_s("lzlab_profile")
+                .as_deref()
+                .and_then(LzLabProfile::parse)
+                .unwrap_or(LzLabProfile::Compact),
             lzlab_codec: get_s("lzlab_codec")
                 .as_deref()
                 .and_then(LzLabCodec::parse)

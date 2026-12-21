@@ -130,6 +130,37 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Runs opt-in LZLab 0.7.3–0.7.5 `recommend` calibration (optional `--tune-resources` on 0.7.5+) without modifying defaults.
+    RecommendLzlab {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Optional existing local backup file to sample read-only (generates realistic synthetic DB pages when omitted).
+        #[arg(long)]
+        sample_file: Option<PathBuf>,
+        /// Synthetic sample size in MiB (8..=128) when `--sample-file` is omitted.
+        #[arg(long, default_value_t = 32)]
+        sample_mib: u64,
+        /// Maximum compression worker threads (`1..=16`).
+        #[arg(long, default_value_t = 2)]
+        threads: u8,
+        /// LZLab parity group size `K` (`8`, `16`, `32`, or `64`).
+        #[arg(long, default_value_t = db2worm_core::LZLAB_DEFAULT_PARITY_K)]
+        parity_k: u8,
+        /// Effective upload speed in Mbit/s (`0` optimizes local pack+verify time only).
+        #[arg(long, default_value_t = 0)]
+        upload_mbps: u64,
+        /// Number of 4 MiB sample blocks to calibrate (`2..=64`).
+        #[arg(long, default_value_t = 16)]
+        sample_blocks: u8,
+        /// Exclude LZ4 and `hybrid` candidates from calibration.
+        #[arg(long, default_value_t = false)]
+        no_lz4: bool,
+        /// Disable `--tune-resources` (JSON schema 2 resource tuning requires LZLab 0.7.5+).
+        #[arg(long, default_value_t = false)]
+        no_tune_resources: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Runs a live A/B storage upload benchmark (64 KiB × 1 vs Adaptive Large-MTU × N streams) with immediate `.part` cleanup and saves history.
     BenchmarkUpload {
         #[arg(long, default_value = "db2worm.toml")]
@@ -1052,6 +1083,107 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             } else {
                 let locale = Locale::parse_or_default(&lang);
                 print!("{}", render_benchmark_text(&record, locale));
+            }
+            Ok(())
+        }
+        Commands::RecommendLzlab {
+            config: cfg_path,
+            sample_file,
+            sample_mib,
+            threads,
+            parity_k,
+            upload_mbps,
+            sample_blocks,
+            no_lz4,
+            no_tune_resources,
+            json,
+        } => {
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
+            let lzlab = db2worm_daemon::config::resolve_lzlab_archiver(&cfg, Some(threads), true)
+                .map_err(|e| format!("LZLab Beta configuration error: {e}"))?
+                .ok_or(
+                    "LZLab Beta is disabled; enable [lzlab].enabled_beta and configure your external lzlab 0.7.3–0.7.5 CLI first",
+                )?;
+            let st = db2worm_daemon::config::ensure_lzlab_self_tested(&cfg.data_dir, &lzlab)
+                .await
+                .map_err(|e| format!("LZLab self-test failed: {e}"))?;
+            let tune_resources = !no_tune_resources && st.capabilities.supports_tune_resources();
+            let include_lz4 = !no_lz4 && st.capabilities.supports_lz4();
+
+            let scratch_root = cfg.data_dir.join("lzlab_recommend_tmp");
+            std::fs::create_dir_all(&scratch_root)?;
+            let mut temp_sample_to_remove: Option<PathBuf> = None;
+            let input_path = if let Some(existing) = sample_file {
+                existing
+            } else {
+                if !(8..=128).contains(&sample_mib) {
+                    return Err(
+                        "sample_mib must be within 8..=128 when --sample-file is omitted".into(),
+                    );
+                }
+                let synthetic = scratch_root.join(format!("sample_{op_id}.bak"));
+                let synthetic_clone = synthetic.clone();
+                let size_bytes = sample_mib.saturating_mul(1024 * 1024);
+                tokio::task::spawn_blocking(move || {
+                    db2worm_daemon::generate_realistic_db_sample(&synthetic_clone, size_bytes)
+                })
+                .await
+                .map_err(|e| format!("synthetic sample task failed: {e}"))?
+                .map_err(|e| format!("generate synthetic sample: {e}"))?;
+                temp_sample_to_remove = Some(synthetic.clone());
+                synthetic
+            };
+
+            let opts = db2worm_archiver::LzLabRecommendOptions {
+                threads: Some(threads),
+                parity_k,
+                upload_mbps,
+                sample_blocks,
+                include_lz4,
+                tune_resources,
+            };
+            let report_res = lzlab
+                .recommend(
+                    &input_path,
+                    &scratch_root,
+                    &opts,
+                    &db2worm_archiver::ArchiveProgressHooks::default(),
+                )
+                .await;
+            if let Some(ref p) = temp_sample_to_remove {
+                let _ = std::fs::remove_file(p);
+            }
+            let report = report_res?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let rec = &report.recommendation;
+                let tune_tag = match (rec.workers, rec.audit_threads) {
+                    (Some(w), Some(a)) => format!(" (workers={w}, audit_threads={a})"),
+                    _ => String::new(),
+                };
+                println!(
+                    "LZLab v{} recommend (schema {}, K={}, upload={} Mbit/s, {} candidates):",
+                    st.capabilities.version,
+                    report.schema,
+                    report.k,
+                    report.upload_mbps,
+                    report.candidates.len()
+                );
+                println!(
+                    "  Recommended: mode={} codec={}{tune_tag} · est. RAM {} MiB · est. total {:.2}s (local {:.2}s + transfer {:.2}s)",
+                    rec.mode,
+                    rec.codec,
+                    rec.estimated_mib,
+                    rec.estimated_total_seconds,
+                    rec.estimated_local_seconds,
+                    rec.estimated_transfer_seconds
+                );
+                println!(
+                    "  Winning rounds: {}/3 · confirm_full_run={}",
+                    report.winning_rounds, report.confirm_full_run
+                );
             }
             Ok(())
         }

@@ -108,12 +108,15 @@ enum Commands {
         /// File containing the 7-Zip passphrase (or set env `DB2WORM_7Z_PASSWORD`; plaintext CLI flag removed, #48).
         #[arg(long)]
         archive_password_file: Option<PathBuf>,
-        /// Optional path to external `lzlab` 0.7.2–0.7.4 (CLI 3) binary for auto-repairing `.lzf`/`.lzr` and unpacking `.lzl` (Beta).
+        /// Optional path to external `lzlab` 0.7.2–0.7.5 (CLI 3) binary for auto-repairing `.lzf`/`.lzr` and unpacking `.lzl` (Beta).
         #[arg(long)]
         lzlab_bin: Option<PathBuf>,
         /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
         #[arg(long)]
         lzlab_sha256: Option<String>,
+        /// Optional parallel decode worker count (`1..=8`) passed as `--decode-threads` on LZLab 0.7.5+.
+        #[arg(long)]
+        lzlab_decode_threads: Option<u8>,
     },
     /// Offline standalone parity repair of a damaged `.7z`/`.zip`/`.lzl` copy using its `.lzf`/`.lzr` sidecar (Beta).
     Repair {
@@ -135,7 +138,7 @@ enum Commands {
         /// Sidecar format override (`lzf` for external archives, `lzl` for `.lzl` + `.lzr`; auto-detected from extension if omitted).
         #[arg(long)]
         format: Option<String>,
-        /// Optional path to external `lzlab` 0.7.2–0.7.4 (CLI 3) binary (auto-discovered next to executable or on PATH if omitted).
+        /// Optional path to external `lzlab` 0.7.2–0.7.5 (CLI 3) binary (auto-discovered next to executable or on PATH if omitted).
         #[arg(long)]
         lzlab_bin: Option<PathBuf>,
         /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
@@ -159,7 +162,7 @@ enum Commands {
         /// Sidecar format override (`lzf` for external archives, `lzl` for `.lzl` + `.lzr`; auto-detected from extension if omitted).
         #[arg(long)]
         format: Option<String>,
-        /// Optional path to external `lzlab` 0.7.2–0.7.4 (CLI 3) binary (auto-discovered next to executable or on PATH if omitted).
+        /// Optional path to external `lzlab` 0.7.2–0.7.5 (CLI 3) binary (auto-discovered next to executable or on PATH if omitted).
         #[arg(long)]
         lzlab_bin: Option<PathBuf>,
         /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
@@ -375,6 +378,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             archive_password_file,
             lzlab_bin,
             lzlab_sha256,
+            lzlab_decode_threads,
         } => {
             let engine_filter = match engine.as_deref() {
                 Some(raw) => Some(parse_engine_filter(raw)?),
@@ -456,7 +460,8 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             let renamed_safe_target =
                 !dest_db.eq_ignore_ascii_case(&tl.database_name) && !is_system_dest;
 
-            let lzlab_archiver = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256)?;
+            let lzlab_archiver =
+                build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256, lzlab_decode_threads)?;
             let on_warn = |msg: &str| {
                 warn!(operation_id = %op_id, "{msg}");
                 eprintln!("WARNING: {msg}");
@@ -753,6 +758,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
 fn build_optional_lzlab_archiver(
     lzlab_bin: Option<PathBuf>,
     lzlab_sha256: Option<String>,
+    lzlab_decode_threads: Option<u8>,
 ) -> Result<Option<LzLabArchiver>, Box<dyn std::error::Error>> {
     let resolved = match lzlab_bin {
         Some(p) => Some(p),
@@ -764,11 +770,20 @@ fn build_optional_lzlab_archiver(
                 "--lzlab-sha256 was set, but no lzlab binary was found (pass --lzlab-bin)".into(),
             );
         }
+        if lzlab_decode_threads.is_some() {
+            return Err(
+                "--lzlab-decode-threads was set, but no lzlab binary was found (pass --lzlab-bin)"
+                    .into(),
+            );
+        }
         return Ok(None);
     };
     let mut cfg = LzLabConfig::new(bin);
     if let Some(sha) = lzlab_sha256 {
         cfg = cfg.with_expected_sha256(sha);
+    }
+    if let Some(dt) = lzlab_decode_threads {
+        cfg = cfg.with_decode_threads(dt);
     }
     Ok(Some(LzLabArchiver::new(cfg)?))
 }
@@ -892,8 +907,8 @@ async fn run_offline_repair(
     }
     let (resolved_sidecar, resolved_sha) =
         resolve_offline_lzlab_inputs(&archive, sidecar, expected_sha256, manifest)?;
-    let lzlab = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256)?
-        .ok_or("External lzlab 0.7.2–0.7.4 (CLI 3) binary not found; pass --lzlab-bin <PATH>")?;
+    let lzlab = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256, None)?
+        .ok_or("External lzlab 0.7.2–0.7.5 (CLI 3) binary not found; pass --lzlab-bin <PATH>")?;
     let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref f) if f == "lzf" || f == "lzrf01" => false,
         Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,
@@ -946,8 +961,8 @@ async fn run_offline_assess(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (resolved_sidecar, resolved_sha) =
         resolve_offline_lzlab_inputs(&archive, sidecar, expected_sha256, manifest)?;
-    let lzlab = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256)?
-        .ok_or("External lzlab 0.7.2–0.7.4 (CLI 3) binary not found; pass --lzlab-bin <PATH>")?;
+    let lzlab = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256, None)?
+        .ok_or("External lzlab 0.7.2–0.7.5 (CLI 3) binary not found; pass --lzlab-bin <PATH>")?;
     let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref f) if f == "lzf" || f == "lzrf01" => false,
         Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,

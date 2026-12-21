@@ -477,6 +477,22 @@ pub async fn run_doctor_with_options(
                                 j.name
                             ));
                         }
+                        if j.compression.lzlab_profile == db2worm_core::LzLabProfile::Adaptive
+                            && !report.capabilities.supports_adaptive()
+                        {
+                            fatal_errors.push(format!(
+                                "job '{}' requests 'adaptive' profile, which requires LZLab 0.7.3+ (found v{})",
+                                j.name, report.capabilities.version
+                            ));
+                        }
+                        if j.compression.lzlab_profile == db2worm_core::LzLabProfile::Hybrid
+                            && !report.capabilities.supports_hybrid()
+                        {
+                            fatal_errors.push(format!(
+                                "job '{}' requests 'hybrid' profile, which requires LZLab 0.7.5+ with LZ4 methods (found v{})",
+                                j.name, report.capabilities.version
+                            ));
+                        }
                     }
                     if let Some(req_audit) = cfg.lzlab.audit_threads
                         && req_audit > report.capabilities.effective_max_audit_threads()
@@ -486,13 +502,27 @@ pub async fn run_doctor_with_options(
                             report.capabilities.effective_max_audit_threads()
                         ));
                     }
+                    if let Some(req_decode) = cfg.lzlab.decode_threads
+                        && req_decode > report.capabilities.effective_max_decode_threads()
+                    {
+                        fatal_errors.push(format!(
+                            "lzlab.decode_threads={req_decode} exceeds binary max_decode_threads={} (requires LZLab 0.7.5+)",
+                            report.capabilities.effective_max_decode_threads()
+                        ));
+                    }
                     let mut notes = Vec::new();
                     if !has_pin {
                         notes.push("expected_sha256 not pinned yet".to_string());
                     }
+                    if report.capabilities.fallback {
+                        notes.push(
+                            "LZLAB_SIMD/LZLAB_PARITY override fell back to auto-detected CPU kernel"
+                                .to_string(),
+                        );
+                    }
                     if has_unencrypted_lzl_job {
                         notes.push(
-                            "unencrypted .lzl Beta job active (LZLab 0.7.2–0.7.4 has no built-in encryption)"
+                            "unencrypted .lzl Beta job active (LZLab 0.7.2–0.7.5 has no built-in encryption)"
                                 .to_string(),
                         );
                     }
@@ -514,11 +544,12 @@ pub async fn run_doctor_with_options(
                         name: "lzlab_beta".to_string(),
                         status,
                         detail: format!(
-                            "LZLab v{} (CLI {}) [Beta] verified via self-test ({} ms, codecs: {}, SIMD: {}, sha256={}…){suffix}",
+                            "LZLab v{} (CLI {}) [Beta] verified via self-test ({} ms, codecs: {}, features: {}, SIMD: {}, sha256={}…){suffix}",
                             report.capabilities.version,
                             report.capabilities.cli,
                             report.duration_ms,
                             report.capabilities.codecs_summary(),
+                            report.capabilities.features_summary(),
                             report.capabilities.simd_summary(),
                             report.binary_sha256.chars().take(16).collect::<String>(),
                         ),
@@ -527,7 +558,7 @@ pub async fn run_doctor_with_options(
                 Err(err) => checks.push(DoctorCheck {
                     name: "lzlab_beta".to_string(),
                     status: CheckStatus::Fail,
-                    detail: format!("LZLab 0.7.2–0.7.4 self-test / contract check failed: {err}"),
+                    detail: format!("LZLab 0.7.2–0.7.5 self-test / contract check failed: {err}"),
                 }),
             },
             Ok(None) => checks.push(DoctorCheck {
