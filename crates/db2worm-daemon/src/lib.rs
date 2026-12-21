@@ -778,6 +778,21 @@ impl JobProgressHandle {
             entry.updated_at_utc = Some(Utc::now());
         }
     }
+
+    /// Backdates the active transfer's `last_progress_utc` by `age_secs` and immediately refreshes
+    /// stall detection (used by `db2worm-lab` and unit tests to exercise stalled-transfer UI states).
+    pub fn set_transfer_last_progress_age(&self, age_secs: u64) {
+        let now = Utc::now();
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            let active = entry.is_active();
+            if let Some(ref mut tr) = entry.transfer {
+                tr.last_progress_utc = now - chrono::Duration::seconds(age_secs.min(86_400) as i64);
+                tr.refresh_stall(now, active);
+                entry.updated_at_utc = Some(now);
+            }
+        }
+    }
 }
 
 /// Outcome returned by [`JobCoordinator::cancel_job`].
@@ -2024,6 +2039,72 @@ impl JobCoordinator {
                 progress.set_phase("benchmark", None);
             }
             let summary = task_fn(Arc::clone(&state), op_id).await;
+            state.coordinator.finish_job_entry(op_id, summary);
+            run_guard.mark_completed();
+        });
+        op_id
+    }
+
+    /// Spawns a custom daemon-owned operation with full [`JobProgressHandle`] telemetry and optional
+    /// cooperative cancellation (used by `db2worm-lab` live-transfer simulators and tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_progress_task<F, Fut>(
+        &self,
+        state: Arc<AppState>,
+        action: ScheduledAction,
+        dedup_key: String,
+        job_name: String,
+        cancellable: bool,
+        task_fn: F,
+    ) -> OperationId
+    where
+        F: FnOnce(Arc<AppState>, OperationId, JobProgressHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = ActionRunSummary> + Send + 'static,
+    {
+        let op_id = match self.reserve_job_slot(&dedup_key, None) {
+            Ok(id) => id,
+            Err(existing) => return existing,
+        };
+        let cancel_handle = JobCancelHandle::new();
+        self.record_job_entry(
+            op_id,
+            BackgroundJobStatus::new_queued(op_id, action, None, Some(job_name), cancellable),
+        );
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard =
+            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
+        let exec_lock = Arc::clone(&self.execution_lock);
+        let shutdown_flag = Arc::clone(&self.shutting_down);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
+        tokio::spawn(async move {
+            let _guard = tokio::select! {
+                biased;
+                () = wait_for_shutdown_flag(&shutdown_flag, &shutdown_notify) => {
+                    state.coordinator.mark_aborted_on_shutdown(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
+                () = cancel_handle.wait_cancelled(), if cancellable => {
+                    state.coordinator.mark_cancelled_before_start(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
+                g = exec_lock.lock() => g,
+            };
+            if cancellable && cancel_handle.is_cancelled() {
+                state.coordinator.mark_cancelled_before_start(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
+            if state.coordinator.is_shutting_down() {
+                state.coordinator.mark_aborted_on_shutdown(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
+            state
+                .coordinator
+                .mark_running(op_id, &dedup_key, &state.catalog);
+            let summary = task_fn(Arc::clone(&state), op_id, progress).await;
             state.coordinator.finish_job_entry(op_id, summary);
             run_guard.mark_completed();
         });

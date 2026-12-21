@@ -33,18 +33,19 @@ SERVICE_USER="db2worm"
 SERVICE_GROUP="db2worm"
 
 # Respect existing bind_addr & data_dir from /etc/db2worm/db2worm.toml on upgrades (#100)
+# Supports both double-quoted ("...") and single-quoted ('...') TOML strings.
 if [[ -f "${CONFIG_PATH}" ]]; then
-  CFG_DATA_DIR="$(sed -nE 's/^[[:space:]]*data_dir[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${CONFIG_PATH}" | head -n 1 || true)"
+  CFG_DATA_DIR="$(sed -nE "s/^[[:space:]]*data_dir[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "${CONFIG_PATH}" | head -n 1 || true)"
   if [[ -n "${CFG_DATA_DIR}" && "${CFG_DATA_DIR}" == /* ]]; then
     DATA_DIR="${CFG_DATA_DIR}"
   fi
-  CFG_BIND_ADDR="$(sed -nE 's/^[[:space:]]*bind_addr[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${CONFIG_PATH}" | head -n 1 || true)"
+  CFG_BIND_ADDR="$(sed -nE "s/^[[:space:]]*bind_addr[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "${CONFIG_PATH}" | head -n 1 || true)"
   if [[ -n "${CFG_BIND_ADDR}" ]]; then
     BIND_ADDR="${CFG_BIND_ADDR}"
   fi
 fi
 HEALTH_ADDR="${BIND_ADDR/#0.0.0.0:/127.0.0.1:}"
-HEALTH_ADDR="${HEALTH_ADDR/#\[::\]:/127.0.0.1:}"
+HEALTH_ADDR="${HEALTH_ADDR/#\[::\]:/[::1]:}"
 HEALTH_URL="http://${HEALTH_ADDR}/health"
 
 # 0. Verify required health-check prerequisite before making any system changes (#43)
@@ -76,7 +77,7 @@ if systemctl is-active --quiet db2worm.service 2>/dev/null; then
   if command -v curl >/dev/null 2>&1; then
     WAITED=0
     while true; do
-      HEALTH_JSON="$(curl -fsS --max-time 3 "${HEALTH_URL}" 2>/dev/null || true)"
+      HEALTH_JSON="$(curl -g -fsS --max-time 3 "${HEALTH_URL}" 2>/dev/null || true)"
       if [[ -n "${HEALTH_JSON}" ]] && [[ "${HEALTH_JSON}" == *'"running_jobs":0'* ]]; then
         break
       fi
@@ -111,9 +112,14 @@ fi
 for bin in db2wormd db2worm-restore db2worm-watch 7zz; do
   rm -f "${BIN_DIR}/${bin}.prev"
 done
+UPGRADE_IN_PROGRESS=0
 rm -f "${UNIT_PATH}.prev"
 
+UPGRADE_IN_PROGRESS=0
+UNIT_TMP=""
+
 rollback_upgrade() {
+  UPGRADE_IN_PROGRESS=0
   for bin in "${BINS[@]}"; do
     if [[ -f "${BIN_DIR}/${bin}.prev" ]]; then
       echo "Rolling back binary ${BIN_DIR}/${bin} from .prev..." >&2
@@ -136,11 +142,25 @@ rollback_upgrade() {
   fi
 }
 
+cleanup_and_rollback_on_error() {
+  local rc=$?
+  rm -f "${UNIT_TMP:-}"
+  if [[ "${rc}" -ne 0 && "${UPGRADE_IN_PROGRESS}" -eq 1 ]]; then
+    echo "ERROR: install.sh aborted mid-upgrade (exit ${rc}); invoking automatic rollback." >&2
+    rollback_upgrade
+  fi
+}
+trap cleanup_and_rollback_on_error EXIT
+
 for bin in "${BINS[@]}"; do
   if [[ -f "${BIN_DIR}/${bin}" ]]; then
     cp -pf "${BIN_DIR}/${bin}" "${BIN_DIR}/${bin}.prev"
   fi
 done
+if [[ -f "${UNIT_PATH}" ]]; then
+  cp -pf "${UNIT_PATH}" "${UNIT_PATH}.prev"
+fi
+UPGRADE_IN_PROGRESS=1
 
 install -m 0755 "${SCRIPT_DIR}/db2wormd" "${BIN_DIR}/db2wormd"
 install -m 0755 "${SCRIPT_DIR}/db2worm-restore" "${BIN_DIR}/db2worm-restore"
@@ -162,15 +182,19 @@ fi
 if [[ ! -d "${DATA_DIR}/staging" ]]; then
   install -d -m 2750 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${DATA_DIR}/staging"
 fi
-if id -u mssql >/dev/null 2>&1 && command -v setfacl >/dev/null 2>&1; then
-  # Traverse-only (--x) on ${DATA_DIR} (no read/list!), full rwx + default inheritance for BOTH
-  # `${SERVICE_USER}` and `mssql` on staging ONLY (plus setgid) so `db2worm` can read/clean `.bak`/`.trn`
-  # files written by `mssql:mssql` without EACCES.
-  chmod g+s "${DATA_DIR}/staging" || true
-  setfacl -m u:mssql:--x "${DATA_DIR}" || true
-  setfacl -m "u:${SERVICE_USER}:rwx,u:mssql:rwx,m::rwx" \
-    -d -m "u:${SERVICE_USER}:rwx,u:mssql:rwx,m::rwx" \
-    "${DATA_DIR}/staging" || true
+if id -u mssql >/dev/null 2>&1; then
+  if command -v setfacl >/dev/null 2>&1; then
+    # Traverse-only (--x) on ${DATA_DIR} (no read/list!), full rwx + default inheritance for BOTH
+    # `${SERVICE_USER}` and `mssql` on staging ONLY (plus setgid) so `db2worm` can read/clean `.bak`/`.trn`
+    # files written by `mssql:mssql` without EACCES.
+    chmod g+s "${DATA_DIR}/staging" || true
+    setfacl -m u:mssql:--x "${DATA_DIR}" || true
+    setfacl -m "u:${SERVICE_USER}:rwx,u:mssql:rwx,m::rwx" \
+      -d -m "u:${SERVICE_USER}:rwx,u:mssql:rwx,m::rwx" \
+      "${DATA_DIR}/staging" || true
+  else
+    echo "WARNING: local 'mssql' user detected, but 'setfacl' is not installed. Install ACL tools (e.g., 'apt install acl' or 'dnf install acl') and re-run install.sh so SQL Server can write staging files to ${DATA_DIR}/staging." >&2
+  fi
 fi
 install -d -m 0755 "${DROPIN_DIR}"
 
@@ -197,11 +221,7 @@ if [[ ! -f "${ETC_DIR}/db2worm.toml" ]]; then
 fi
 
 # 5. Install base systemd unit atomically (put local administrator edits in /etc/systemd/system/db2worm.service.d/override.conf)
-if [[ -f "${UNIT_PATH}" ]]; then
-  cp -f "${UNIT_PATH}" "${UNIT_PATH}.prev"
-fi
 UNIT_TMP="$(mktemp "${UNIT_PATH}.XXXXXX")"
-trap 'rm -f "${UNIT_TMP:-}"' EXIT
 if ! "${BIN_DIR}/db2wormd" print-systemd \
   --binary "${BIN_DIR}/db2wormd" \
   --config "${ETC_DIR}/db2worm.toml" \
@@ -240,7 +260,7 @@ INSTALLED_VER="$("${BIN_DIR}/db2wormd" --version | awk '{print $2}')"
 if command -v curl >/dev/null 2>&1; then
   LIVE_HEALTH=""
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    LIVE_HEALTH="$(curl -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null || true)"
+    LIVE_HEALTH="$(curl -g -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null || true)"
     if [[ -n "${LIVE_HEALTH}" ]]; then
       break
     fi
@@ -263,6 +283,7 @@ elif [[ "${FORCE_RESTART}" -ne 1 ]]; then
   exit 1
 fi
 
+UPGRADE_IN_PROGRESS=0
 rm -f "${UNIT_PATH}.prev"
 for bin in db2wormd db2worm-restore db2worm-watch 7zz; do
   rm -f "${BIN_DIR}/${bin}.prev"

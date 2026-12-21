@@ -113,6 +113,7 @@ impl LabController {
     /// Waits for background jobs across the active and any retired sandboxes to finish before drop.
     pub async fn drain_all_sandboxes(&self, max_wait: std::time::Duration) {
         let active = self.active_sandbox();
+        active.app_state.coordinator.mark_shutting_down();
         active.app_state.coordinator.drain(max_wait).await;
         let retired: Vec<Arc<LabSandbox>> = {
             let mut guard = self
@@ -122,6 +123,7 @@ impl LabController {
             std::mem::take(&mut *guard)
         };
         for sb in retired {
+            sb.app_state.coordinator.mark_shutting_down();
             sb.app_state.coordinator.drain(max_wait).await;
         }
     }
@@ -267,6 +269,7 @@ pub fn build_lab_control_router(controller: Arc<LabController>) -> Router {
             post(inject_restore_test_handler),
         )
         .route("/api/lab/inject/standby", post(inject_standby_handler))
+        .route("/api/lab/inject/transfer", post(inject_transfer_handler))
         .route("/api/lab/inject/alert", post(inject_alert_handler))
         .route("/api/lab/sink/clear", post(clear_sink_handler))
         .route("/sink/webhook", post(sink_webhook_handler))
@@ -537,6 +540,37 @@ async fn inject_standby_handler(
 }
 
 #[derive(Debug, Deserialize)]
+struct InjectTransferPayload {
+    database: String,
+    mode: String,
+    duration_secs: Option<u64>,
+}
+
+async fn inject_transfer_handler(
+    State(controller): State<Arc<LabController>>,
+    headers: HeaderMap,
+    Json(payload): Json<InjectTransferPayload>,
+) -> Response {
+    if let Err(err) = check_same_origin(&headers) {
+        return err.into_response();
+    }
+    let dur = payload.duration_secs.unwrap_or(15);
+    let res = {
+        let sb = controller.sandbox.read().unwrap_or_else(|p| p.into_inner());
+        sb.inject_active_transfer(&payload.database, &payload.mode, dur)
+    };
+    match res {
+        Ok(op_id) => Json(serde_json::json!({
+            "ok": true,
+            "operation_id": op_id.to_string(),
+            "mode": payload.mode,
+        }))
+        .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct InjectAlertPayload {
     severity: Option<String>,
     title: Option<String>,
@@ -686,13 +720,29 @@ fn render_lab_panel_html(
 ) -> String {
     let is_de = locale == Locale::De;
     let is_dark = theme == Theme::Dark;
-    let (bg, card, text, muted, border, accent, btn_bg) = if is_dark {
+    let (bg, card, text, muted, border, accent, btn_bg, ok_fg, ok_bg) = if is_dark {
         (
-            "#0f172a", "#1e293b", "#f1f5f9", "#94a3b8", "#334155", "#38bdf8", "#1d4ed8",
+            "#0f172a",
+            "#1e293b",
+            "#f1f5f9",
+            "#94a3b8",
+            "#334155",
+            "#38bdf8",
+            "#1d4ed8",
+            "#34d399",
+            "rgba(52,211,153,0.16)",
         )
     } else {
         (
-            "#f8fafc", "#ffffff", "#0f172a", "#475569", "#e2e8f0", "#0284c7", "#0369a1",
+            "#f8fafc",
+            "#ffffff",
+            "#0f172a",
+            "#475569",
+            "#e2e8f0",
+            "#0284c7",
+            "#0369a1",
+            "#047857",
+            "rgba(4,120,87,0.12)",
         )
     };
     let ui_base = html_escape(&snap.ui_base_url);
@@ -787,7 +837,7 @@ fn render_lab_panel_html(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DB2WORM Lab — Interactive Dev &amp; QA Harness</title>
 <style>
-:root{{--bg:{bg};--card:{card};--text:{text};--muted:{muted};--border:{border};--accent:{accent};--btn-bg:{btn_bg};}}
+:root{{--bg:{bg};--card:{card};--text:{text};--muted:{muted};--border:{border};--accent:{accent};--btn-bg:{btn_bg};--ok-fg:{ok_fg};--ok-bg:{ok_bg};}}
 *{{box-sizing:border-box;}}
 body{{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45;}}
 header{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:16px 24px;border-bottom:1px solid var(--border);background:var(--card);}}
@@ -804,7 +854,7 @@ main{{max-width:1280px;margin:0 auto;padding:20px 24px 48px;display:grid;gap:20p
 .btn.warn{{background:#b45309;}}
 .btn.danger{{background:#dc2626;}}
 .pill{{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent);}}
-.pill.ok{{background:#05966922;color:#059669;}}
+.pill.ok{{background:var(--ok-bg);color:var(--ok-fg);}}
 .muted{{color:var(--muted);font-size:13px;margin:0;}}
 .link{{color:var(--accent);font-size:13px;font-weight:600;text-decoration:none;}}
 .banner{{padding:10px 14px;border-radius:8px;border:1px solid #f59e0b;background:#f59e0b18;font-size:13px;}}
@@ -867,6 +917,9 @@ input,select{{padding:6px 10px;border-radius:6px;border:1px solid var(--border);
         <button class="btn danger" onclick="postLab('/api/lab/inject/restore-test',{{database:dbVal(),passed:false}})">CHECKDB FAIL</button>
         <button class="btn sec" onclick="postLab('/api/lab/inject/standby',{{database:dbVal(),healthy:true}})">Standby OK</button>
         <button class="btn danger" onclick="postLab('/api/lab/inject/standby',{{database:dbVal(),healthy:false}})">Standby Corrupt</button>
+        <button class="btn" onclick="postLab('/api/lab/inject/transfer',{{database:dbVal(),mode:'direct',duration_secs:20}})">{btn_tr_direct}</button>
+        <button class="btn warn" onclick="postLab('/api/lab/inject/transfer',{{database:dbVal(),mode:'derp',duration_secs:20}})">{btn_tr_derp}</button>
+        <button class="btn danger" onclick="postLab('/api/lab/inject/transfer',{{database:dbVal(),mode:'stalled',duration_secs:25}})">{btn_tr_stall}</button>
         <button class="btn" onclick="postLab('/api/lab/inject/alert',{{severity:'WARNING',ping_dms:true}})">{btn_alert}</button>
       </div>
     </div>
@@ -948,6 +1001,21 @@ function injectBackup(){{postLab('/api/lab/inject/backup',{{database:dbVal(),kin
             "Gesperrte .part-Datei"
         } else {
             "Inject WORM .part"
+        },
+        btn_tr_direct = if is_de {
+            "Live-Upload (Direct)"
+        } else {
+            "Live Upload (Direct)"
+        },
+        btn_tr_derp = if is_de {
+            "Live-Upload (DERP)"
+        } else {
+            "Live Upload (DERP)"
+        },
+        btn_tr_stall = if is_de {
+            "Live-Upload (Stockt)"
+        } else {
+            "Live Upload (Stalled)"
         },
         btn_alert = if is_de {
             "Live-Alarm an Sink senden"

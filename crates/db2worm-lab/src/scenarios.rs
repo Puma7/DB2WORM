@@ -12,16 +12,17 @@ use db2worm_core::{
     sanitize_identifier, sha256_file,
 };
 use db2worm_daemon::{
-    AppState, ArchiveFormat, BackupJobConfig, BenchmarkSampleSource, BrokenChainBehavior,
-    ChosenBenchmarkSetting, CompressionBenchmarkRecord, CompressionBenchmarkStore,
-    CompressionOptions, CompressionPriority, DaemonConfig, DatabaseSelectionMode,
-    DatabaseTargetConfig, DbmsConnectionConfig, DetectedEngineKind, JobOptionsConfig,
-    JobScheduleConfig, OperatingMode, PendingUploadRecord, RestoreMirrorMode,
-    RestoreMirrorTaskConfig, ServerRole, StandbyDbState, StandbyStateStore, Theme, build_router,
-    compute_profile_metrics, make_detected, save_admin_token_in_vault, save_observed_worm_level,
-    save_secret, select_recommendation,
+    ActionRunSummary, AppState, ArchiveFormat, BackupJobConfig, BenchmarkSampleSource,
+    BrokenChainBehavior, ChosenBenchmarkSetting, CompressionBenchmarkRecord,
+    CompressionBenchmarkStore, CompressionOptions, CompressionPriority, DaemonConfig,
+    DatabaseSelectionMode, DatabaseTargetConfig, DbmsConnectionConfig, DetectedEngineKind,
+    JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord, RestoreMirrorMode,
+    RestoreMirrorTaskConfig, ScheduledAction, ServerRole, StandbyDbState, StandbyStateStore, Theme,
+    UploadAbBenchmarkReport, UploadBenchmarkRunResult, UploadBenchmarkStore, build_router,
+    compute_profile_metrics, diagnose_upload_bottleneck, make_detected, save_admin_token_in_vault,
+    save_observed_worm_level, save_secret, select_recommendation,
 };
-use db2worm_storage::NasVendorProfile;
+use db2worm_storage::{NasVendorProfile, Smb3NegotiatedInfo, TransferDirection};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -304,6 +305,7 @@ impl LabSandbox {
                 )?;
                 seed_restore_test(&catalog, "eazybusiness", now - Duration::hours(2), true, 14)?;
                 seed_restore_test(&catalog, "shop_pg", now - Duration::hours(5), true, 9)?;
+                seed_sample_upload_benchmark(&data_dir, now - Duration::hours(1))?;
                 let _ = catalog.record_audit_event(&AuditEvent::success(
                     OperationId::new(),
                     "backup.pipeline",
@@ -909,6 +911,7 @@ impl LabSandbox {
                 };
                 CompressionBenchmarkStore::save(&data_dir, &[new_rec, old_rec])
                     .map_err(|e| format!("seed lab compression benchmarks: {e}"))?;
+                seed_sample_upload_benchmark(&data_dir, now - Duration::hours(4))?;
             }
         }
 
@@ -1465,11 +1468,208 @@ impl LabSandbox {
         Ok(())
     }
 
+    /// Spawns a cancellable simulated live transfer (`direct`, `derp`, `stalled`, or `download`)
+    /// inside the real `JobCoordinator` so Dashboard live banners, `/backup-jobs#live-activity`,
+    /// transport telemetry badges, stall alerts, and operator cancellation can be tested end-to-end.
+    pub fn inject_active_transfer(
+        &self,
+        raw_db: &str,
+        mode: &str,
+        duration_secs: u64,
+    ) -> Result<OperationId, String> {
+        let db_name = validate_lab_db_name(raw_db)?;
+        let norm_mode = mode.trim().to_ascii_lowercase();
+        let (phase, direction, net_path, net_relayed, transport_detail, stalled_mode, mb_per_sec) =
+            match norm_mode.as_str() {
+                "direct" => (
+                    "uploading",
+                    TransferDirection::Upload,
+                    "Direct (192.168.10.25:41641)",
+                    false,
+                    "SMB3 3.1.1 · 1024 KiB × 4 stream(s) · AES-256-GCM",
+                    false,
+                    92.0_f64,
+                ),
+                "derp" => (
+                    "uploading",
+                    TransferDirection::Upload,
+                    "DERP Relay (fra)",
+                    true,
+                    "SMB3 3.1.1 · 256 KiB × 2 stream(s) · AES-256-GCM",
+                    false,
+                    14.5_f64,
+                ),
+                "stalled" => (
+                    "uploading",
+                    TransferDirection::Upload,
+                    "DERP Relay (fra)",
+                    true,
+                    "SMB3 3.1.1 · 64 KiB × 1 stream(s) · 1 resume(s)",
+                    true,
+                    0.0_f64,
+                ),
+                "download" => (
+                    "downloading",
+                    TransferDirection::Download,
+                    "Direct (192.168.10.25:41641)",
+                    false,
+                    "SMB3 3.1.1 · 1024 KiB × 2 stream(s) · WireGuard-only",
+                    false,
+                    78.0_f64,
+                ),
+                other => {
+                    return Err(format!(
+                        "Unsupported transfer simulation mode '{other}' (expected direct, derp, stalled, or download)"
+                    ));
+                }
+            };
+        let dur = duration_secs.clamp(1, 120);
+        let total_bytes: u64 = 512 * 1024 * 1024;
+        let dedup_key = format!("lab-transfer:{norm_mode}:{}", OperationId::new());
+        let job_name = format!("Lab Simulated Transfer ({norm_mode} · {db_name})");
+        let db_for_task = db_name.clone();
+        let op_id = self.app_state.coordinator.spawn_progress_task(
+            Arc::clone(&self.app_state),
+            ScheduledAction::FullCopyOnly,
+            dedup_key,
+            job_name,
+            true,
+            move |state, op_id, progress| async move {
+                progress.set_current_db(Some(db_for_task.clone()), 0, 1);
+                progress.set_phase(
+                    phase,
+                    Some(format!("{db_for_task}_{norm_mode}.7z ({net_path})")),
+                );
+                progress.set_network_path(Some(net_path.to_string()), net_relayed);
+                progress.set_transport_detail(Some(transport_detail.to_string()));
+                let mut done: u64 = if stalled_mode {
+                    total_bytes / 3
+                } else {
+                    16 * 1024 * 1024
+                };
+                progress.update_transfer_progress(direction, done, total_bytes);
+                if stalled_mode {
+                    progress.set_transfer_last_progress_age(45);
+                }
+                let ticks = dur.saturating_mul(4);
+                let bytes_per_tick = ((mb_per_sec * 1_000_000.0) / 4.0) as u64;
+                let mut cancelled = false;
+                for _ in 0..ticks {
+                    tokio::select! {
+                        biased;
+                        () = progress.wait_cancelled() => {
+                            cancelled = true;
+                            break;
+                        }
+                        () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    }
+                    if state.coordinator.is_shutting_down() || progress.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    if !stalled_mode {
+                        done = done.saturating_add(bytes_per_tick).min(total_bytes);
+                        progress.update_transfer_progress(direction, done, total_bytes);
+                        if done >= total_bytes {
+                            break;
+                        }
+                    } else {
+                        progress.set_transfer_last_progress_age(45);
+                    }
+                }
+                ActionRunSummary {
+                    operation_id: op_id,
+                    action: ScheduledAction::FullCopyOnly,
+                    succeeded_dbs: if cancelled {
+                        Vec::new()
+                    } else {
+                        vec![db_for_task]
+                    },
+                    failed_dbs: Vec::new(),
+                    preflight_warnings: Vec::new(),
+                    alert_decision: if cancelled {
+                        "cancelled".to_string()
+                    } else {
+                        "lab_transfer_complete".to_string()
+                    },
+                    dead_man_pinged: false,
+                }
+            },
+        );
+        Ok(op_id)
+    }
+
     /// Counts `(total_files, part_files)` currently stored inside the simulated WORM share.
     #[must_use]
     pub fn count_worm_files(&self) -> (usize, usize) {
         count_files_recursive(&self.worm_dir)
     }
+}
+
+fn seed_sample_upload_benchmark(data_dir: &Path, created_at: DateTime<Utc>) -> Result<(), String> {
+    let payload_mib: u32 = 32;
+    let payload_bytes = u64::from(payload_mib) * 1024 * 1024;
+    let profile_a = UploadBenchmarkRunResult {
+        label: "Baseline (64 KiB × 1 stream)".to_string(),
+        adaptive_large_mtu: false,
+        requested_streams: 1,
+        effective_chunk_bytes: 65_536,
+        active_streams: 1,
+        resumes_used: 0,
+        bytes_uploaded: payload_bytes,
+        elapsed_ms: 1_540,
+        mb_per_sec: 21.8,
+        mbit_per_sec: 174.4,
+        cleanup_ok: true,
+        cleanup_warning: None,
+    };
+    let profile_b = UploadBenchmarkRunResult {
+        label: "Optimized (Adaptive Large-MTU × 4 streams)".to_string(),
+        adaptive_large_mtu: true,
+        requested_streams: 4,
+        effective_chunk_bytes: 1_048_576,
+        active_streams: 4,
+        resumes_used: 0,
+        bytes_uploaded: payload_bytes,
+        elapsed_ms: 390,
+        mb_per_sec: 86.0,
+        mbit_per_sec: 688.0,
+        cleanup_ok: true,
+        cleanup_warning: None,
+    };
+    let speedup_factor = ((profile_b.mb_per_sec / profile_a.mb_per_sec) * 100.0).round() / 100.0;
+    let link_mode = Some("Direct (192.168.10.25:41641)".to_string());
+    let diagnosis = Some(diagnose_upload_bottleneck(
+        "smb3",
+        link_mode.as_deref(),
+        Some(true),
+        &profile_a,
+        &profile_b,
+        speedup_factor,
+    ));
+    let report = UploadAbBenchmarkReport {
+        operation_id: OperationId::new(),
+        created_at_utc: created_at,
+        backend_kind: "smb3".to_string(),
+        payload_mib,
+        payload_bytes,
+        negotiated: Some(Smb3NegotiatedInfo {
+            dialect: "SMB 3.1.1".to_string(),
+            encryption_cipher: Some("AES-256-GCM".to_string()),
+            large_mtu: true,
+            max_write_size: 1_048_576,
+        }),
+        tailscale_link_mode: link_mode,
+        smb_encryption_enforced: Some(true),
+        profile_a,
+        profile_b,
+        speedup_factor,
+        preflight_warnings: Vec::new(),
+        diagnosis,
+    };
+    UploadBenchmarkStore::append(data_dir, &report)
+        .map(|_| ())
+        .map_err(|e| format!("seed lab upload benchmark: {e}"))
 }
 
 fn validate_lab_db_name(raw: &str) -> Result<String, String> {

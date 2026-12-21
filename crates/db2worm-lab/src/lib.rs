@@ -498,6 +498,92 @@ mod tests {
             .unwrap();
         assert_eq!(inj_sb_bad.status(), reqwest::StatusCode::OK);
 
+        // 5b) Verify seeded upload benchmark history + live active-transfer/DERP/stalled injector + cancellation.
+        let bench_hist: serde_json::Value = client
+            .get(format!("{ui}/api/storage/benchmark-upload/history"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bench_hist["ok"], true);
+        assert!(
+            bench_hist["history"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "healthy-backup scenario must seed upload benchmark history: {bench_hist}"
+        );
+
+        let bad_tr = client
+            .post(format!("{ctl}/api/lab/inject/transfer"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "mode": "bogus" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_tr.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let stall_tr: serde_json::Value = client
+            .post(format!("{ctl}/api/lab/inject/transfer"))
+            .json(&serde_json::json!({ "database": "eazybusiness", "mode": "stalled", "duration_secs": 20 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stall_tr["ok"], true);
+        let stall_op_id = stall_tr["operation_id"].as_str().unwrap().to_string();
+        // Wait briefly for the spawned task to enter running state and emit telemetry.
+        let mut saw_stalled = false;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let jobs_resp: serde_json::Value = client
+                .get(format!("{ui}/api/jobs"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(job) = jobs_resp["jobs"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|j| j["operation_id"] == stall_op_id))
+                && job["state"] == "running"
+                && job["transfer"]["stalled"] == true
+            {
+                assert_eq!(job["network_relayed"], true);
+                assert!(
+                    job["transport_detail"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("SMB3"))
+                );
+                saw_stalled = true;
+                break;
+            }
+        }
+        assert!(
+            saw_stalled,
+            "simulated stalled transfer must expose stalled=true and transport_detail on /api/jobs"
+        );
+
+        // Cancel the simulated transfer cleanly through the real daemon cancel endpoint.
+        let sb_csrf = lab.controller.active_sandbox().app_state.csrf_token.clone();
+        let cancel_resp: serde_json::Value = client
+            .post(format!("{ui}/api/jobs/{stall_op_id}/cancel"))
+            .header("x-db2worm-csrf", &sb_csrf)
+            .json(&serde_json::json!({ "csrf_token": sb_csrf }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            cancel_resp["ok"], true,
+            "cancel simulated transfer: {cancel_resp}"
+        );
+
         // 6) Real db2worm-notify alert + DMS + Telegram mock sink capture!
         let alert_res: serde_json::Value = client
             .post(format!("{ctl}/api/lab/inject/alert"))
