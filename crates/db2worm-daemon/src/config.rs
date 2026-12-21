@@ -354,13 +354,21 @@ pub fn resolve_lzlab_archiver_for_restore(
 pub async fn resolve_verified_lzlab_for_restore(
     cfg: &DaemonConfig,
 ) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
+    resolve_verified_lzlab_for_restore_with_discovery(cfg, db2worm_archiver::find_lzlab_binary)
+        .await
+}
+
+async fn resolve_verified_lzlab_for_restore_with_discovery(
+    cfg: &DaemonConfig,
+    discover: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
     let explicitly_configured = cfg.lzlab.enabled_beta
         || cfg
             .lzlab
             .binary_path
             .as_ref()
             .is_some_and(|p| !p.as_os_str().is_empty());
-    let lz_opt = match resolve_lzlab_archiver_for_restore(cfg) {
+    let lz_opt = match resolve_lzlab_archiver_for_restore_with_discovery(cfg, discover) {
         Ok(opt) => opt,
         Err(err) if explicitly_configured => return Err(err),
         Err(err) => {
@@ -1622,5 +1630,128 @@ trust_server_certificate = true\n"
         bad_job.compression.encrypt = true;
         bad_lzl_enc.jobs = vec![bad_job];
         assert!(bad_lzl_enc.validate().is_err());
+
+        // `resolve_verified_lzlab_for_restore` enforces fail-closed on explicit config and
+        // fail-open only on opportunistic PATH discovery:
+        let verify_dir = tempfile::tempdir().unwrap();
+        let valid_explicit = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(enabled.lzlab.binary_path.clone().unwrap()),
+                expected_sha256: Some(bin_sha.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore(&valid_explicit)
+                .await
+                .unwrap()
+                .is_some(),
+            "explicit binary_path with valid self-test must return Some(archiver)"
+        );
+
+        // 1) Explicit via enabled_beta=true only + missing binary -> Err
+        let beta_only_missing = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: true,
+                binary_path: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore_with_discovery(&beta_only_missing, || None)
+                .await
+                .is_err()
+        );
+
+        // 2) Explicit via binary_path only + missing binary -> Err
+        let path_only_missing = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(PathBuf::from("/nonexistent/path/to/lzlab_missing_bin")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore(&path_only_missing)
+                .await
+                .is_err()
+        );
+
+        // 3) Unconfigured with empty binary_path ("") + broken PATH binary -> Ok(None)
+        let unconfigured_empty_path = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(PathBuf::new()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore_with_discovery(&unconfigured_empty_path, || {
+                Some(PathBuf::from("/nonexistent/path/to/broken_path_lzlab"))
+            })
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // 4) Unconfigured + nothing discovered -> Ok(None)
+        let unconfigured_none = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig::default(),
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore_with_discovery(&unconfigured_none, || None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 5) Self-test / pin failure on explicit binary_path -> Err
+        let valid_bin_path = enabled.lzlab.binary_path.clone().unwrap();
+        let explicit_bad_pin = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(valid_bin_path.clone()),
+                expected_sha256: Some("0".repeat(64)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore(&explicit_bad_pin)
+                .await
+                .is_err()
+        );
+
+        // 6) Self-test / pin failure on opportunistic PATH-discovered binary -> Ok(None)
+        let opportunistic_bad_pin = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: None,
+                expected_sha256: Some("0".repeat(64)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore_with_discovery(&opportunistic_bad_pin, || {
+                Some(valid_bin_path)
+            })
+            .await
+            .unwrap()
+            .is_none()
+        );
     }
 }

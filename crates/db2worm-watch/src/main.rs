@@ -376,6 +376,7 @@ async fn main() -> ExitCode {
         quota_bytes: cli.quota_gb.saturating_mul(db2worm_core::GIB),
         max_usage_percent: cli.max_usage_percent,
         min_server_free_bytes: cli.min_server_free_gb.saturating_mul(db2worm_core::GIB),
+        max_stuck_part_age_hours: WatchConfig::default().max_stuck_part_age_hours,
         orphan_archive_grace_minutes: cli.orphan_grace_minutes,
         require_worm_locked: cli.require_worm_locked,
         worm_lock_grace_minutes: cli.worm_lock_grace_minutes.max(0),
