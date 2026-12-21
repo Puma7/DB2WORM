@@ -12,7 +12,7 @@ External contributions are accepted **exclusively as GitHub Issues** (bug report
 
 ## License
 
-DB2WORM is **source-available** software under the **PolyForm Noncommercial License 1.0.0** (see [LICENSE](LICENSE)): free for personal/private use and noncommercial testing. Commercial / business use requires a paid commercial license (**€5/month per company**, see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
+DB2WORM is **source-available** software under the **PolyForm Noncommercial License 1.0.0** (see [LICENSE](LICENSE)): free for personal/private use and noncommercial testing. Commercial / business use requires a paid commercial license (**€9/month per company**, see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
 
 ## Quality Bar (Internal Team & Agents)
 
@@ -45,4 +45,4 @@ Do **not** create releases manually via GitHub's *Draft a new release* UI (that 
 
 ### Kurzfassung (Deutsch / Fallback)
 
-Externe Beiträge zu **DB2WORM** werden ausschließlich als **GitHub Issues** angenommen. Pull Requests werden nur vom internen Team und dessen Agenten erstellt und mit dem jeweiligen Issue verknüpft. Das Projekt ist **Source-Available** unter der **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE) — kostenlos privat & zum Testen; gewerbliche Nutzung 5 €/Monat pro Firma gemäß [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)); alle verbindlichen Entwicklungs- und Teststandards stehen in [AGENTS.md](AGENTS.md).
+Externe Beiträge zu **DB2WORM** werden ausschließlich als **GitHub Issues** angenommen. Pull Requests werden nur vom internen Team und dessen Agenten erstellt und mit dem jeweiligen Issue verknüpft. Das Projekt ist **Source-Available** unter der **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE) — kostenlos privat & zum Testen; gewerbliche Nutzung 9 €/Monat pro Firma gemäß [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)); alle verbindlichen Entwicklungs- und Teststandards stehen in [AGENTS.md](AGENTS.md).

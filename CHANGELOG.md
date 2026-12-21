@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- **Commercial License Fee:** Updated the commercial license fee across `COMMERCIAL-LICENSE.md`, `LICENSE`, `installer/wix/LICENSE.rtf`, `README.md`, `README.de.md`, `CONTRIBUTING.md`, `AGENTS.md`, and `docs/MASTERPLAN.md` from **€5/month per company** to **€9/month per company** (private use, noncommercial testing, education, research, and qualifying non-profits remain free of charge under PolyForm Noncommercial 1.0.0).
+
 ## [1.0.0-rc.22] - 2026-12-21
 
 ### Added
