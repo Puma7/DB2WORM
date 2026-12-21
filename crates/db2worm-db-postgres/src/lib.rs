@@ -17,7 +17,7 @@ pub use client::{
     DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_LIVE_COMMENT_PREFIX,
     PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER, PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo,
     PgDumpDatabaseDefinition, PgHotsparePreSwapPlan, PgHotspareSlotState, PgHotspareStatus,
-    PgOwnership, PgTargetDbOwnership, PgWalCommitScan, build_pg_basebackup_args,
+    PgOwnership, PgTargetDbOwnership, PgWalCommitScan, PgWriteMark, build_pg_basebackup_args,
     build_pg_dump_args, build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
     build_pg_restore_live_args, build_pg_restore_verify_args, build_pg_verifybackup_args,
     build_psql_cluster_size_args, build_psql_discover_args, check_pg_tool_version,
@@ -1191,9 +1191,20 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
 
     #[test]
     fn hotspare_write_mark_is_parsed_strictly() {
-        let mark = format!("{PG_HOTSPARE_LIVE_COMMENT_PREFIX}42\n");
-        assert_eq!(parse_pg_hotspare_write_mark(&mark), Some(42));
-        for other in ["", "FOREIGN", "DB2WORM_MANAGED_HOTSPARE_OLD", "42"] {
+        let mark = PgWriteMark {
+            writes: 42,
+            stats_epoch: "1797800000.5/-".to_string(),
+        };
+        let comment = format!("{PG_HOTSPARE_LIVE_COMMENT_PREFIX}{mark}\n");
+        assert_eq!(parse_pg_hotspare_write_mark(&comment), Some(mark));
+        for other in [
+            "",
+            "FOREIGN",
+            "DB2WORM_MANAGED_HOTSPARE_OLD",
+            "writes=42 stats=1/2",
+            "DB2WORM_MANAGED_HOTSPARE writes=42",
+            "DB2WORM_MANAGED_HOTSPARE writes=x stats=1/2",
+        ] {
             assert_eq!(parse_pg_hotspare_write_mark(other), None);
         }
     }

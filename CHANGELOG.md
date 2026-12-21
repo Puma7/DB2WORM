@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Retired Databases in the Watcher (`db2worm-watch`, #140):** `--retired-dbs` / `DB2WORM_RETIRED_DBS` names decommissioned databases whose locked backups remain on the target. Their archives and restore chains are still verified, but missing new backups no longer raise an alert.
 
 ### Fixed
-- **PostgreSQL Hotspares Are Never Overwritten After a Failover (`db2worm-daemon`, `db2worm-db-postgres`, #140):** Emergency Failover now works for PostgreSQL and stops further syncs. Even without it, a sync refuses to replace a mirror whose rows changed since the last sync, or a database that DB2WORM did not create.
+- **PostgreSQL Hotspares Are Never Overwritten After a Failover (`db2worm-daemon`, `db2worm-db-postgres`, #140):** Emergency Failover now works for PostgreSQL and stops further syncs. Even without it, a sync refuses to replace a mirror whose rows changed since the last sync (or whose server crashed since, which hides such changes), or a database that DB2WORM did not create.
 - **MS SQL Hotspares in Unexpected States Are Left Alone (`db2worm-daemon`, #140):** RECOVERING, SUSPECT or OFFLINE databases may be promoted ones after a reboot, so they are no longer re-seeded automatically.
 - **A New FULL No Longer Rebuilds the MS SQL Hotspare (`db2worm-daemon`, #140):** The mirror keeps following the LOG chain, so a failover target exists at all times. It is rebuilt only when the chain has a gap or no LOG follows the new FULL for 24 hours.
 - **Failover Does Not Wait for Backups (`db2worm-daemon`, #140):** Emergency Failover starts at once while other jobs run. Only a running hotspare sync delays it.

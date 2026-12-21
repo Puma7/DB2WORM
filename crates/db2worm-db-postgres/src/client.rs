@@ -1338,33 +1338,60 @@ pub async fn query_postgres_db_ownership(
     Ok(parse_pg_target_db_ownership(&stdout))
 }
 
-/// Prefix of the comment on a hotspare that DB2WORM keeps in sync. The number behind it is the
-/// row-change counter right after the last sync.
-pub const PG_HOTSPARE_LIVE_COMMENT_PREFIX: &str = "DB2WORM_MANAGED_HOTSPARE writes=";
+/// Prefix of the comment on a hotspare that DB2WORM keeps in sync. A [`PgWriteMark`] taken right
+/// after the last sync follows it.
+pub const PG_HOTSPARE_LIVE_COMMENT_PREFIX: &str = "DB2WORM_MANAGED_HOTSPARE ";
 
 /// State of a hotspare target database before the next sync replaces it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PgHotspareStatus {
     NotFound,
-    /// Created by DB2WORM. `written` means rows changed since the last sync.
+    /// Created by DB2WORM. `written` means rows changed since the last sync, or that it cannot be
+    /// ruled out because the server lost its statistics.
     Managed {
         written: bool,
     },
     Foreign,
 }
 
-/// Returns the row-change counter from the comment of a DB2WORM hotspare.
+/// Row-change counter of a database and the statistics epoch it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgWriteMark {
+    pub writes: u64,
+    /// Reset times of the statistics. PostgreSQL also resets them after a crash.
+    pub stats_epoch: String,
+}
+
+impl PgWriteMark {
+    /// Reads `writes=<count> stats=<epoch>`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (writes, stats_epoch) = text.trim().strip_prefix("writes=")?.split_once(" stats=")?;
+        Some(Self {
+            writes: writes.parse().ok()?,
+            stats_epoch: stats_epoch.to_string(),
+        })
+    }
+}
+
+impl std::fmt::Display for PgWriteMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "writes={} stats={}", self.writes, self.stats_epoch)
+    }
+}
+
+/// Returns the write mark from the comment of a DB2WORM hotspare.
 #[must_use]
-pub fn parse_pg_hotspare_write_mark(comment: &str) -> Option<u64> {
-    comment
-        .trim()
-        .strip_prefix(PG_HOTSPARE_LIVE_COMMENT_PREFIX)?
-        .parse()
-        .ok()
+pub fn parse_pg_hotspare_write_mark(comment: &str) -> Option<PgWriteMark> {
+    PgWriteMark::parse(
+        comment
+            .trim()
+            .strip_prefix(PG_HOTSPARE_LIVE_COMMENT_PREFIX)?,
+    )
 }
 
 /// Counts row changes in the user tables of `target_db`. Vacuum and analyze do not change it.
-async fn query_pg_user_writes(cfg: &PgConfig, target_db: &str) -> Result<u64, PgError> {
+async fn query_pg_write_mark(cfg: &PgConfig, target_db: &str) -> Result<PgWriteMark, PgError> {
     cfg.validate()?;
     validate_pg_database_name(target_db)?;
     let args = vec![
@@ -1382,11 +1409,16 @@ async fn query_pg_user_writes(cfg: &PgConfig, target_db: &str) -> Result<u64, Pg
         "-t".to_string(),
         "-A".to_string(),
         "-c".to_string(),
-        "SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint FROM pg_stat_user_tables;"
+        // A crash resets the server-wide times, `pg_stat_reset()` the time of the database.
+        "SELECT 'writes=' || (SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint \
+         FROM pg_stat_user_tables) || ' stats=' \
+         || COALESCE((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '-') || '/' \
+         || COALESCE((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_database \
+         WHERE datname = current_database()), '-');"
             .to_string(),
     ];
     let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
-    stdout.trim().parse().map_err(|_| {
+    PgWriteMark::parse(&stdout).ok_or_else(|| {
         PgError::InvalidConfig(format!(
             "Unexpected write counter '{}' for database '{target_db}'",
             stdout.trim()
@@ -1401,8 +1433,8 @@ pub async fn query_postgres_hotspare(
 ) -> Result<PgHotspareStatus, PgError> {
     let comment = query_postgres_db_comment_raw(cfg, target_db).await?;
     if let Some(synced) = parse_pg_hotspare_write_mark(&comment) {
-        // A crash of the target server resets the counter, so only a higher value proves writes.
-        let written = query_pg_user_writes(cfg, target_db).await? > synced;
+        // Another epoch lost earlier writes, so only an equal mark proves an untouched mirror.
+        let written = query_pg_write_mark(cfg, target_db).await? != synced;
         return Ok(PgHotspareStatus::Managed { written });
     }
     Ok(match parse_pg_hotspare_slot_state(&comment) {
@@ -1417,19 +1449,19 @@ pub async fn query_postgres_hotspare(
 /// Marks a freshly synced hotspare together with its current row-change counter.
 pub async fn mark_postgres_hotspare(cfg: &PgConfig, target_db: &str) -> Result<(), PgError> {
     // The sessions of pg_restore report their statistics with a short delay.
-    let mut writes = query_pg_user_writes(cfg, target_db).await?;
+    let mut mark = query_pg_write_mark(cfg, target_db).await?;
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let now = query_pg_user_writes(cfg, target_db).await?;
-        if now == writes {
+        let now = query_pg_write_mark(cfg, target_db).await?;
+        if now == mark {
             break;
         }
-        writes = now;
+        mark = now;
     }
     set_pg_database_comment(
         cfg,
         target_db,
-        Some(&format!("{PG_HOTSPARE_LIVE_COMMENT_PREFIX}{writes}")),
+        Some(&format!("{PG_HOTSPARE_LIVE_COMMENT_PREFIX}{mark}")),
     )
     .await
 }

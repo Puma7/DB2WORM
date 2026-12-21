@@ -334,8 +334,17 @@ pub(super) fn follow_seeded_chain(
         .collect();
     let followed = build_mssql_plan_from_manifests(&old_chain, None).ok()?;
     let last = followed.steps.last()?;
+    // The wait starts at the first FULL past the old chain. Later FULLs must not restart it.
+    let waiting_since = manifests_to_mssql_headers(manifests)
+        .ok()?
+        .iter()
+        .filter(|h| h.backup_kind == BackupKind::Full && !h.is_damaged)
+        .filter(|h| h.last_lsn > last.last_lsn)
+        .map(|h| h.backup_finish_utc)
+        .min()
+        .unwrap_or(new_full.backup_finish_utc);
     let waiting_for_log = last.backup_kind == BackupKind::Log
-        && now_utc - new_full.backup_finish_utc < chrono::Duration::hours(LOG_BRIDGE_WAIT_HOURS);
+        && now_utc - waiting_since < chrono::Duration::hours(LOG_BRIDGE_WAIT_HOURS);
     (last.last_lsn >= new_full.last_lsn || waiting_for_log).then_some(followed)
 }
 
@@ -483,7 +492,11 @@ fn checkdb_slot_start(hour: u32, now_utc: DateTime<Utc>) -> Option<DateTime<Utc>
 
 /// Whether a CHECKDB attempt at `attempted` already covers the nightly slot.
 fn covers_checkdb_slot(attempted: DateTime<Utc>, slot: DateTime<Utc>) -> bool {
-    attempted >= slot || attempted.date_naive() == slot.date_naive()
+    // An attempt shortly after midnight may be the catch-up of the previous night.
+    let previous_night_ends =
+        slot - chrono::Duration::days(1) + chrono::Duration::hours(CHECKDB_CATCH_UP_HOURS);
+    attempted >= slot
+        || (attempted.date_naive() == slot.date_naive() && attempted >= previous_night_ends)
 }
 
 /// Decides whether isolated `DBCC CHECKDB` / PostgreSQL verification should run for this database now.

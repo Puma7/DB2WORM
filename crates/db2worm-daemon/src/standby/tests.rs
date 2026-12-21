@@ -1033,6 +1033,20 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         false,
         after_midnight
     ));
+    // That catch-up does not count for the slot of the next night, a daytime check does.
+    let mut caught_up = st.clone();
+    let next_night = Utc.with_ymd_and_hms(2026, 12, 19, 23, 5, 0).unwrap();
+    for (attempted, due) in [
+        (after_midnight, true),
+        (after_midnight + chrono::Duration::minutes(149), true),
+        (after_midnight + chrono::Duration::minutes(150), false),
+        (next_night - chrono::Duration::minutes(5), false),
+    ] {
+        caught_up.last_attempted_checkdb_utc = Some(attempted);
+        let run =
+            |full: &str| should_run_checkdb(&late_task, Some(&caught_up), full, false, next_night);
+        assert_eq!(run("guid-full-1"), due, "{attempted}");
+    }
     let wrong_hour = Utc.with_ymd_and_hms(2026, 12, 18, 7, 0, 0).unwrap();
     assert!(!should_run_checkdb(
         &task,
@@ -7500,7 +7514,7 @@ fn hotspare_conn(id: &str, engine: DatabaseEngine) -> DbmsConnectionConfig {
         id: id.to_string(),
         name: format!("Hotspare {id}"),
         engine,
-        host: "10.0.0.50".to_string(),
+        host: "192.0.2.50".to_string(),
         port: None,
         instance_name: None,
         windows_auth: false,
@@ -7710,6 +7724,16 @@ async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
     assert_eq!(cursor.applied_full_guid.as_deref(), Some("guid-0"));
     assert_eq!(cursor.applied_last_lsn.as_deref(), Some("400"));
 
+    // A daily FULL does not restart the wait for the next LOG.
+    let mut second_full = manifests[2].clone();
+    second_full.created_at_utc += chrono::Duration::hours(20);
+    let lsn = second_full.mssql_lsn.as_mut().unwrap();
+    lsn.first_lsn = "360".to_string();
+    lsn.checkpoint_lsn = "360".to_string();
+    lsn.last_lsn = "370".to_string();
+    lsn.backup_set_guid = "guid-second".to_string();
+    let daily = [&manifests[..3], &[second_full]].concat();
+
     // Without LOGs the mirror is rebuilt after a day, without the old FULL or in another fork at once.
     let newest = |ms: &[BackupManifest]| build_mssql_plan_from_manifests(ms, None).unwrap();
     let follow = |ms: &[BackupManifest], prev: &StandbyDbState, hours: i64| {
@@ -7718,6 +7742,8 @@ async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
     };
     assert!(follow(&manifests[..3], &cursor, 23).is_some());
     assert!(follow(&manifests[..3], &cursor, 24).is_none());
+    assert!(follow(&daily, &cursor, 23).is_some());
+    assert!(follow(&daily, &cursor, 24).is_none());
     assert!(follow(&manifests, &cursor, 100).is_some());
     assert!(follow(&manifests[1..], &cursor, 1).is_none());
     assert!(follow(&manifests[..2], &cursor, 1).is_none());

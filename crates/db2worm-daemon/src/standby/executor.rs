@@ -2093,7 +2093,7 @@ async fn execute_single_postgres_standby_db_with_progress(
             Ok(PgHotspareStatus::Managed { written: true }) => Some((
                 "refused_promoted",
                 format!(
-                    "Hotspare database '{target_db}' was changed since the last sync, so an application may be using it; refusing to overwrite it. Next step: after a failover, press Promote for this task. If the changes are not needed, drop the database and the next sync rebuilds it."
+                    "Hotspare database '{target_db}' was changed since the last sync, or its server lost its statistics (for example in a crash) and changes cannot be ruled out; refusing to overwrite it. Next step: after a failover, press Promote for this task. If the changes are not needed, drop the database and the next sync rebuilds it."
                 ),
             )),
             Err(err) => Some((
