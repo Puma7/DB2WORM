@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -17,8 +18,10 @@ use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::warn;
+#[cfg(test)]
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::backend::{
@@ -27,13 +30,15 @@ use crate::backend::{
 };
 use crate::error::StorageError;
 use crate::progress::ProgressThrottle;
+use crate::retry::{DEFAULT_OUTAGE_TOLERANCE_SECS, OutageBudget, OutageRetryPolicy};
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Connect timeout for establishing an S3 TLS/TCP session.
 const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 30;
-/// Idle read timeout per HTTP chunk/response (allows slow multi-GB links without a fixed 60s total cap, #27).
-const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 300;
+/// Idle read timeout per HTTP chunk/response (bounded to 90 s so silent blackholes fail over and
+/// retry cleanly instead of hanging for 5 minutes while still tolerating slow WAN parts).
+const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 90;
 /// Default S3 multipart part size (8 MiB: above AWS's 5 MiB minimum and bounded RAM, #27).
 pub const DEFAULT_S3_MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
 /// Adaptive S3 multipart part size (`16 MiB`) automatically selected for archives `>= 10 GiB`
@@ -43,12 +48,8 @@ const S3_LARGE_ARCHIVE_PART_BYTES: usize = 16 * 1024 * 1024;
 const S3_LARGE_ARCHIVE_ADAPTIVE_THRESHOLD_BYTES: u64 = 10 * db2worm_core::GIB;
 /// Number of concurrent S3 Multipart `UploadPart` requests (`6 × 8 MiB = 48 MiB` or `6 × 16 MiB = 96 MiB` ceiling).
 const S3_MULTIPART_CONCURRENCY: usize = 6;
-/// Maximum per-part retry attempts on transient transport / HTTP 408/429/5xx errors without aborting the multipart upload.
-const S3_PART_UPLOAD_MAX_RETRIES: usize = 3;
-#[cfg(not(test))]
-const S3_PART_RETRY_BACKOFF_MS: [u64; S3_PART_UPLOAD_MAX_RETRIES] = [1_000, 2_000, 4_000];
-#[cfg(test)]
-const S3_PART_RETRY_BACKOFF_MS: [u64; S3_PART_UPLOAD_MAX_RETRIES] = [5, 10, 20];
+/// Bounded prefetch channel depth for the blocking S3 part reader + SHA-256 producer (`<= 32 MiB`).
+const S3_PART_PREFETCH_CHANNEL_CAPACITY: usize = 2;
 /// Upper clamp for configured multipart part size so a misconfigured value cannot buffer hundreds of MiB.
 const MAX_CONFIGURED_S3_PART_BYTES: usize = 64 * 1024 * 1024;
 const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
@@ -56,11 +57,16 @@ const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
 static SHARED_S3_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn s3_http_client_builder() -> reqwest::ClientBuilder {
-    // Disable redirects (prevents credential/SSRF leakage, #43) and cap idle sockets for low RAM.
+    // Disable redirects (prevents credential/SSRF leakage, #43), enable TCP keepalive + TCP_NODELAY
+    // for rapid blackhole detection and high WAN throughput, and cap idle sockets for low RAM.
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS))
         .read_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(15))
+        .tcp_keepalive_interval(Duration::from_secs(5))
+        .tcp_keepalive_retries(3)
         .pool_max_idle_per_host(12)
         .pool_idle_timeout(Duration::from_secs(90))
 }
@@ -161,6 +167,10 @@ pub struct S3Config {
     /// Optional custom PEM CA certificate bundle for corporate PKI / self-hosted HTTPS S3 targets
     /// (added on top of bundled WebPKI trust roots without weakening `allow_insecure_http = false`).
     pub ca_cert_path: Option<PathBuf>,
+    /// Wall-clock outage tolerance (seconds, default `600` = 10 minutes, `0` = fail-fast) for
+    /// riding out transient Internet/Tailscale disconnects during multipart uploads, downloads,
+    /// and metadata requests without aborting or restarting from byte 0.
+    pub outage_tolerance_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +370,74 @@ impl S3ObjectLockBackend {
         extra
     }
 
+    fn outage_policy(&self) -> OutageRetryPolicy {
+        OutageRetryPolicy::from_tolerance_secs(self.config.outage_tolerance_secs)
+    }
+
+    fn outage_budget(&self) -> OutageBudget {
+        OutageBudget::new(self.outage_policy())
+    }
+
+    /// Executes a signed S3 HTTP request with full wall-clock outage retries on transport errors
+    /// and transient HTTP `408/429/5xx` statuses, re-signing SigV4 timestamps on every retry so
+    /// multi-minute outages never expire request signatures.
+    async fn send_s3_with_outage_retry<F>(
+        &self,
+        op_name: &str,
+        rel_path: &str,
+        mut build_req: F,
+    ) -> Result<reqwest::Response, StorageError>
+    where
+        F: FnMut() -> Result<reqwest::RequestBuilder, StorageError>,
+    {
+        let mut budget = self.outage_budget();
+        loop {
+            let req = build_req()?;
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if is_retryable_s3_part_status(status)
+                        && let Some(backoff) = budget.next_delay()
+                    {
+                        warn!(
+                            op = op_name,
+                            path = %rel_path,
+                            status = %status,
+                            attempt = budget.consecutive_attempts(),
+                            backoff_ms = backoff.as_millis() as u64,
+                            elapsed_outage_secs = budget.elapsed_in_stall(Instant::now()).as_secs(),
+                            max_outage_secs = budget.max_outage().as_secs(),
+                            "Transient S3 HTTP status; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    if let Some(backoff) = budget.next_delay() {
+                        warn!(
+                            op = op_name,
+                            path = %rel_path,
+                            error = %err,
+                            attempt = budget.consecutive_attempts(),
+                            backoff_ms = backoff.as_millis() as u64,
+                            elapsed_outage_secs = budget.elapsed_in_stall(Instant::now()).as_secs(),
+                            max_outage_secs = budget.max_outage().as_secs(),
+                            "Transient S3 transport error; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(StorageError::S3(format!(
+                        "{op_name} failed after {} attempts: {err}",
+                        budget.consecutive_attempts() + 1
+                    )));
+                }
+            }
+        }
+    }
+
     /// Queries per-object lock headers via `HEAD` to cryptographically confirm WORM protection.
     /// Only `COMPLIANCE` mode with future retention qualifies for `WormProtectionLevel::Verified` (#28/#43).
     pub async fn verify_object_lock(
@@ -370,26 +448,23 @@ impl S3ObjectLockBackend {
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
         let empty_hash = sha256_hex(b"");
-        let headers = build_sigv4_headers(
-            "HEAD",
-            &uri,
-            "",
-            &self.endpoint.host_header,
-            &self.config.region,
-            &self.config.access_key_id,
-            self.config.secret_access_key.expose(),
-            &empty_hash,
-            &[],
-            Utc::now(),
-        )?;
-
         let resp = self
-            .http
-            .head(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 HEAD failed: {e}")))?;
+            .send_s3_with_outage_retry("S3 HEAD", rel_path, || {
+                let headers = build_sigv4_headers(
+                    "HEAD",
+                    &uri,
+                    "",
+                    &self.endpoint.host_header,
+                    &self.config.region,
+                    &self.config.access_key_id,
+                    self.config.secret_access_key.expose(),
+                    &empty_hash,
+                    &[],
+                    Utc::now(),
+                )?;
+                Ok(self.http.head(&url).headers(headers))
+            })
+            .await?;
 
         check_s3_head_status(rel_path, resp.status())?;
 
@@ -427,25 +502,24 @@ impl S3ObjectLockBackend {
     async fn head_version_id(&self, key: &str) -> Result<Option<String>, StorageError> {
         let uri = self.canonical_object_uri(key);
         let url = self.full_url(&uri, "");
-        let headers = build_sigv4_headers(
-            "HEAD",
-            &uri,
-            "",
-            &self.endpoint.host_header,
-            &self.config.region,
-            &self.config.access_key_id,
-            self.config.secret_access_key.expose(),
-            &sha256_hex(b""),
-            &[],
-            Utc::now(),
-        )?;
+        let empty_hash = sha256_hex(b"");
         let resp = self
-            .http
-            .head(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 HEAD failed: {e}")))?;
+            .send_s3_with_outage_retry("S3 HEAD", key, || {
+                let headers = build_sigv4_headers(
+                    "HEAD",
+                    &uri,
+                    "",
+                    &self.endpoint.host_header,
+                    &self.config.region,
+                    &self.config.access_key_id,
+                    self.config.secret_access_key.expose(),
+                    &empty_hash,
+                    &[],
+                    Utc::now(),
+                )?;
+                Ok(self.http.head(&url).headers(headers))
+            })
+            .await?;
         check_s3_head_status(key, resp.status())?;
         Ok(resp
             .headers()
@@ -463,6 +537,7 @@ impl S3ObjectLockBackend {
     ) -> Result<Vec<ObjectVersionEntry>, StorageError> {
         let key = self.object_key(rel_path)?;
         let uri = self.canonical_bucket_uri();
+        let empty_hash = sha256_hex(b"");
         let mut all_versions = Vec::new();
         let mut key_marker: Option<String> = None;
         let mut version_id_marker: Option<String> = None;
@@ -493,25 +568,23 @@ impl S3ObjectLockBackend {
                 .join("&");
 
             let url = self.full_url(&uri, &canonical_query);
-            let headers = build_sigv4_headers(
-                "GET",
-                &uri,
-                &canonical_query,
-                &self.endpoint.host_header,
-                &self.config.region,
-                &self.config.access_key_id,
-                self.config.secret_access_key.expose(),
-                &sha256_hex(b""),
-                &[],
-                Utc::now(),
-            )?;
             let resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .send()
-                .await
-                .map_err(|e| StorageError::S3(format!("S3 ListObjectVersions failed: {e}")))?;
+                .send_s3_with_outage_retry("S3 ListObjectVersions", rel_path, || {
+                    let headers = build_sigv4_headers(
+                        "GET",
+                        &uri,
+                        &canonical_query,
+                        &self.endpoint.host_header,
+                        &self.config.region,
+                        &self.config.access_key_id,
+                        self.config.secret_access_key.expose(),
+                        &empty_hash,
+                        &[],
+                        Utc::now(),
+                    )?;
+                    Ok(self.http.get(&url).headers(headers))
+                })
+                .await?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(Vec::new());
             }
@@ -550,25 +623,24 @@ impl S3ObjectLockBackend {
             None => String::new(),
         };
         let url = self.full_url(&uri, &canonical_query);
-        let headers = build_sigv4_headers(
-            "DELETE",
-            &uri,
-            &canonical_query,
-            &self.endpoint.host_header,
-            &self.config.region,
-            &self.config.access_key_id,
-            self.config.secret_access_key.expose(),
-            &sha256_hex(b""),
-            &[],
-            Utc::now(),
-        )?;
+        let empty_hash = sha256_hex(b"");
         let resp = self
-            .http
-            .delete(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 DELETE failed: {e}")))?;
+            .send_s3_with_outage_retry("S3 DELETE", rel_path, || {
+                let headers = build_sigv4_headers(
+                    "DELETE",
+                    &uri,
+                    &canonical_query,
+                    &self.endpoint.host_header,
+                    &self.config.region,
+                    &self.config.access_key_id,
+                    self.config.secret_access_key.expose(),
+                    &empty_hash,
+                    &[],
+                    Utc::now(),
+                )?;
+                Ok(self.http.delete(&url).headers(headers))
+            })
+            .await?;
         map_s3_status_response("S3 DELETE", rel_path, resp, false).await?;
         Ok(())
     }
@@ -597,7 +669,7 @@ impl S3ObjectLockBackend {
         let base_req = self.http.put(&url).body(data);
         let mut use_if_none_match = no_replace;
         let mut fallback_used = false;
-        let mut attempt: usize = 0;
+        let mut budget = self.outage_budget();
 
         loop {
             let now = Utc::now();
@@ -638,17 +710,18 @@ impl S3ObjectLockBackend {
                 Ok(resp) => {
                     let status = resp.status();
                     if is_retryable_s3_part_status(status)
-                        && let Some(backoff_ms) = S3_PART_RETRY_BACKOFF_MS.get(attempt).copied()
+                        && let Some(backoff) = budget.next_delay()
                     {
                         warn!(
                             path = %rel_dest,
                             status = %status,
-                            attempt = attempt + 1,
-                            backoff_ms,
+                            attempt = budget.consecutive_attempts(),
+                            backoff_ms = backoff.as_millis() as u64,
+                            elapsed_outage_secs = budget.elapsed_in_stall(Instant::now()).as_secs(),
+                            max_outage_secs = budget.max_outage().as_secs(),
                             "Transient S3 PUT status; retrying"
                         );
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        attempt += 1;
+                        tokio::time::sleep(backoff).await;
                         continue;
                     }
                     if use_if_none_match
@@ -690,21 +763,22 @@ impl S3ObjectLockBackend {
                         .map(|_| ());
                 }
                 Err(err) => {
-                    if let Some(backoff_ms) = S3_PART_RETRY_BACKOFF_MS.get(attempt).copied() {
+                    if let Some(backoff) = budget.next_delay() {
                         warn!(
                             path = %rel_dest,
                             error = %err,
-                            attempt = attempt + 1,
-                            backoff_ms,
+                            attempt = budget.consecutive_attempts(),
+                            backoff_ms = backoff.as_millis() as u64,
+                            elapsed_outage_secs = budget.elapsed_in_stall(Instant::now()).as_secs(),
+                            max_outage_secs = budget.max_outage().as_secs(),
                             "Transient S3 PUT transport error; retrying"
                         );
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        attempt += 1;
+                        tokio::time::sleep(backoff).await;
                         continue;
                     }
                     return Err(StorageError::S3(format!(
                         "S3 PUT failed after {} attempts: {err}",
-                        attempt + 1
+                        budget.consecutive_attempts() + 1
                     )));
                 }
             }
@@ -723,13 +797,14 @@ impl S3ObjectLockBackend {
             choose_adaptive_s3_part_size(file_len, self.part_size, self.using_default_part_size)?;
         let key = self.non_empty_object_key(rel_dest)?;
         let uri = self.canonical_object_uri(&key);
+        let outage_policy = self.outage_policy();
 
-        // Step 1: InitiateMultipartUpload (`POST ?uploads=`) with transient 408/429/5xx retry.
+        // Step 1: InitiateMultipartUpload (`POST ?uploads=`) with full wall-clock outage retry.
         let init_query = "uploads=";
         let init_url = self.full_url(&uri, init_query);
-        let init_xml = {
-            let mut attempt: usize = 0;
-            loop {
+        let init_empty_hash = sha256_hex(b"");
+        let init_resp = self
+            .send_s3_with_outage_retry("S3 InitiateMultipartUpload", rel_dest, || {
                 let now = Utc::now();
                 let mut init_extra =
                     vec![("x-amz-checksum-algorithm".to_string(), "SHA256".to_string())];
@@ -742,240 +817,198 @@ impl S3ObjectLockBackend {
                     &self.config.region,
                     &self.config.access_key_id,
                     self.config.secret_access_key.expose(),
-                    &sha256_hex(b""),
+                    &init_empty_hash,
                     &init_extra,
                     now,
                 )?;
-                match self.http.post(&init_url).headers(init_headers).send().await {
-                    Ok(init_resp) => {
-                        let status = init_resp.status();
-                        if is_retryable_s3_part_status(status)
-                            && let Some(backoff_ms) = S3_PART_RETRY_BACKOFF_MS.get(attempt).copied()
-                        {
-                            warn!(
-                                path = %rel_dest,
-                                status = %status,
-                                attempt = attempt + 1,
-                                backoff_ms,
-                                "Transient S3 InitiateMultipartUpload status; retrying"
-                            );
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                            attempt += 1;
-                            continue;
-                        }
-                        check_s3_status("S3 InitiateMultipartUpload", rel_dest, status)?;
-                        break init_resp.text().await.map_err(|e| {
-                            StorageError::S3(format!(
-                                "S3 InitiateMultipartUpload body read failed: {e}"
-                            ))
-                        })?;
-                    }
-                    Err(err) => {
-                        if let Some(backoff_ms) = S3_PART_RETRY_BACKOFF_MS.get(attempt).copied() {
-                            warn!(
-                                path = %rel_dest,
-                                error = %err,
-                                attempt = attempt + 1,
-                                backoff_ms,
-                                "Transient S3 InitiateMultipartUpload transport error; retrying"
-                            );
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                            attempt += 1;
-                            continue;
-                        }
-                        return Err(StorageError::S3(format!(
-                            "S3 InitiateMultipartUpload failed after {} attempts: {err}",
-                            attempt + 1
-                        )));
-                    }
-                }
-            }
-        };
+                Ok(self.http.post(&init_url).headers(init_headers))
+            })
+            .await?;
+        check_s3_status("S3 InitiateMultipartUpload", rel_dest, init_resp.status())?;
+        let init_xml = init_resp.text().await.map_err(|e| {
+            StorageError::S3(format!("S3 InitiateMultipartUpload body read failed: {e}"))
+        })?;
         check_s3_xml_error("S3 InitiateMultipartUpload", rel_dest, &init_xml)?;
         let upload_id = parse_single_xml_text(&init_xml, "UploadId")?.ok_or_else(|| {
             StorageError::S3("S3 InitiateMultipartUpload response missing <UploadId>".to_string())
         })?;
 
-        // Step 2: Stream file in bounded `effective_part_size` chunks, computing full SHA-256 and
-        // aborting multipart upload on any error or checksum mismatch (#27, #120).
+        // Step 2: Offload disk reads + per-part SHA-256 + full-stream SHA-256 onto a dedicated
+        // blocking producer thread feeding a bounded channel so Tokio's async workers spend 0 ms
+        // hashing multi-MiB buffers and keep all 6 HTTPS streams saturated continuously.
         let mut throttle = ProgressThrottle::new(on_progress, TransferDirection::Upload, file_len);
         let mut settled_bytes: u64 = 0;
         let upload_res: Result<u64, StorageError> = async {
-            let mut reader = tokio::fs::File::open(local_path).await?;
-            let mut part_number: usize = 0;
+            let mut part_rx = spawn_blocking_s3_part_producer(
+                local_path.to_path_buf(),
+                effective_part_size,
+                rel_dest.to_string(),
+            );
             let mut total_bytes: u64 = 0;
-            let mut full_hasher = Sha256::new();
+            let mut actual_full_sha: Option<String> = None;
             let mut completed_parts: Vec<(usize, String, String)> = Vec::new();
-
-            // Step 2: Upload parts concurrently (bounded to `S3_MULTIPART_CONCURRENCY`) while hashing
-            // the full stream in exact sequential read order before finalizing. On any failure,
-            // preserve the first error and settle all in-flight UploadPart requests before returning
-            // so `AbortMultipartUpload` never races with an in-progress S3 part.
             let mut in_flight = FuturesUnordered::new();
             let mut first_err: Option<StorageError> = None;
-            loop {
-                // Allocate one buffer per part and move it directly into the HTTP body without an extra memcpy (#105).
-                let mut part_bytes = vec![0u8; effective_part_size];
-                let mut filled = 0usize;
-                while filled < part_bytes.len() {
-                    let n = match reader.read(&mut part_bytes[filled..]).await {
-                        Ok(n) => n,
-                        Err(err) => {
-                            first_err = Some(StorageError::Io(err));
-                            break;
-                        }
-                    };
-                    if n == 0 {
+
+            while let Some(msg) = part_rx.recv().await {
+                match msg {
+                    Err(err) => {
+                        first_err = Some(err);
                         break;
                     }
-                    filled += n;
-                }
-                if first_err.is_some() || filled == 0 {
-                    break;
-                }
-                part_bytes.truncate(filled);
-                part_number += 1;
-                if (part_number as u64) > MAX_S3_MULTIPART_PARTS {
-                    first_err = Some(StorageError::S3(format!(
-                        "S3 multipart upload exceeded {MAX_S3_MULTIPART_PARTS} parts for '{rel_dest}'"
-                    )));
-                    break;
-                }
-                total_bytes = total_bytes.saturating_add(filled as u64);
-                full_hasher.update(&part_bytes);
-
-                let (part_hex, part_b64) = sha256_hex_and_base64(&part_bytes);
-                let part_query = format!(
-                    "partNumber={part_number}&uploadId={}",
-                    rfc3986_percent_encode(&upload_id)
-                );
-                let part_url = self.full_url(&uri, &part_query);
-                let part_extra = vec![
-                    (
-                        "x-amz-sdk-checksum-algorithm".to_string(),
-                        "SHA256".to_string(),
-                    ),
-                    ("x-amz-checksum-sha256".to_string(), part_b64.clone()),
-                ];
-                let http = self.http.clone();
-                let uri_ref = uri.clone();
-                let host_header = self.endpoint.host_header.clone();
-                let region = self.config.region.clone();
-                let access_key_id = self.config.access_key_id.clone();
-                let secret_key = self.config.secret_access_key.clone();
-                let this_part_num = part_number;
-                let part_len = filled as u64;
-                // Convert `Vec<u8>` into a reusable `Bytes`-backed RequestBuilder once so retries
-                // clone in O(1) without copying multi-MiB part buffers while re-signing SigV4 headers.
-                let base_req = http.put(&part_url).body(part_bytes);
-                in_flight.push(async move {
-                    for attempt in 0..=S3_PART_UPLOAD_MAX_RETRIES {
-                        let part_headers = build_sigv4_headers(
-                            "PUT",
-                            &uri_ref,
-                            &part_query,
-                            &host_header,
-                            &region,
-                            &access_key_id,
-                            secret_key.expose(),
-                            &part_hex,
-                            &part_extra,
-                            Utc::now(),
-                        )?;
-                        let attempt_req = base_req
-                            .try_clone()
-                            .ok_or_else(|| {
-                                StorageError::S3(format!(
-                                    "S3 UploadPart {this_part_num} request clone failed"
-                                ))
-                            })?
-                            .headers(part_headers);
-                        match attempt_req.send().await {
-                            Ok(part_resp) => {
-                                let status = part_resp.status();
-                                if is_retryable_s3_part_status(status)
-                                    && let Some(backoff_ms) =
-                                        S3_PART_RETRY_BACKOFF_MS.get(attempt).copied()
-                                {
-                                    warn!(
-                                        path = %rel_dest,
-                                        part = this_part_num,
-                                        status = %status,
-                                        attempt = attempt + 1,
-                                        backoff_ms,
-                                        "Transient S3 UploadPart status; retrying part"
-                                    );
-                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                                    continue;
-                                }
-                                let part_resp = map_s3_status_response(
-                                    "S3 UploadPart",
-                                    rel_dest,
-                                    part_resp,
-                                    true,
-                                )
-                                .await?;
-                                let etag = part_resp
-                                    .headers()
-                                    .get("etag")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
+                    Ok(PreparedS3PartMsg::Done {
+                        total_bytes: produced_total,
+                        full_sha256,
+                    }) => {
+                        total_bytes = produced_total;
+                        actual_full_sha = Some(full_sha256);
+                        break;
+                    }
+                    Ok(PreparedS3PartMsg::Part {
+                        part_number,
+                        bytes,
+                        part_hex,
+                        part_b64,
+                    }) => {
+                        let part_len = bytes.len() as u64;
+                        let part_query = format!(
+                            "partNumber={part_number}&uploadId={}",
+                            rfc3986_percent_encode(&upload_id)
+                        );
+                        let part_url = self.full_url(&uri, &part_query);
+                        let part_extra = vec![
+                            (
+                                "x-amz-sdk-checksum-algorithm".to_string(),
+                                "SHA256".to_string(),
+                            ),
+                            ("x-amz-checksum-sha256".to_string(), part_b64.clone()),
+                        ];
+                        let http = self.http.clone();
+                        let uri_ref = uri.clone();
+                        let host_header = self.endpoint.host_header.clone();
+                        let region = self.config.region.clone();
+                        let access_key_id = self.config.access_key_id.clone();
+                        let secret_key = self.config.secret_access_key.clone();
+                        let this_part_num = part_number;
+                        // Convert `Vec<u8>` into a reusable `Bytes`-backed RequestBuilder once so
+                        // outage retries clone in O(1) while re-signing fresh SigV4 timestamps.
+                        let base_req = http.put(&part_url).body(bytes);
+                        in_flight.push(async move {
+                            let mut part_budget = OutageBudget::new(outage_policy);
+                            loop {
+                                let part_headers = build_sigv4_headers(
+                                    "PUT",
+                                    &uri_ref,
+                                    &part_query,
+                                    &host_header,
+                                    &region,
+                                    &access_key_id,
+                                    secret_key.expose(),
+                                    &part_hex,
+                                    &part_extra,
+                                    Utc::now(),
+                                )?;
+                                let attempt_req = base_req
+                                    .try_clone()
                                     .ok_or_else(|| {
                                         StorageError::S3(format!(
-                                            "S3 UploadPart {this_part_num} returned missing or empty ETag for '{rel_dest}'"
+                                            "S3 UploadPart {this_part_num} request clone failed"
                                         ))
                                     })?
-                                    .to_string();
-                                return Ok::<(usize, String, String, u64), StorageError>((
-                                    this_part_num,
-                                    etag,
-                                    part_b64,
-                                    part_len,
-                                ));
-                            }
-                            Err(err) => {
-                                if let Some(backoff_ms) =
-                                    S3_PART_RETRY_BACKOFF_MS.get(attempt).copied()
-                                {
-                                    warn!(
-                                        path = %rel_dest,
-                                        part = this_part_num,
-                                        error = %err,
-                                        attempt = attempt + 1,
-                                        backoff_ms,
-                                        "Transient S3 UploadPart transport error; retrying part"
-                                    );
-                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                                    continue;
+                                    .headers(part_headers);
+                                match attempt_req.send().await {
+                                    Ok(part_resp) => {
+                                        let status = part_resp.status();
+                                        if is_retryable_s3_part_status(status)
+                                            && let Some(backoff) = part_budget.next_delay()
+                                        {
+                                            warn!(
+                                                path = %rel_dest,
+                                                part = this_part_num,
+                                                status = %status,
+                                                attempt = part_budget.consecutive_attempts(),
+                                                backoff_ms = backoff.as_millis() as u64,
+                                                elapsed_outage_secs = part_budget
+                                                    .elapsed_in_stall(Instant::now())
+                                                    .as_secs(),
+                                                max_outage_secs =
+                                                    part_budget.max_outage().as_secs(),
+                                                "Transient S3 UploadPart status; retrying part"
+                                            );
+                                            tokio::time::sleep(backoff).await;
+                                            continue;
+                                        }
+                                        let part_resp = map_s3_status_response(
+                                            "S3 UploadPart",
+                                            rel_dest,
+                                            part_resp,
+                                            true,
+                                        )
+                                        .await?;
+                                        let etag = part_resp
+                                            .headers()
+                                            .get("etag")
+                                            .and_then(|v| v.to_str().ok())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .ok_or_else(|| {
+                                                StorageError::S3(format!(
+                                                    "S3 UploadPart {this_part_num} returned missing or empty ETag for '{rel_dest}'"
+                                                ))
+                                            })?
+                                            .to_string();
+                                        return Ok::<(usize, String, String, u64), StorageError>((
+                                            this_part_num,
+                                            etag,
+                                            part_b64,
+                                            part_len,
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        if let Some(backoff) = part_budget.next_delay() {
+                                            warn!(
+                                                path = %rel_dest,
+                                                part = this_part_num,
+                                                error = %err,
+                                                attempt = part_budget.consecutive_attempts(),
+                                                backoff_ms = backoff.as_millis() as u64,
+                                                elapsed_outage_secs = part_budget
+                                                    .elapsed_in_stall(Instant::now())
+                                                    .as_secs(),
+                                                max_outage_secs =
+                                                    part_budget.max_outage().as_secs(),
+                                                "Transient S3 UploadPart transport error; retrying part"
+                                            );
+                                            tokio::time::sleep(backoff).await;
+                                            continue;
+                                        }
+                                        return Err(StorageError::S3(format!(
+                                            "S3 UploadPart {this_part_num} failed after {} attempts: {err}",
+                                            part_budget.consecutive_attempts() + 1
+                                        )));
+                                    }
                                 }
-                                return Err(StorageError::S3(format!(
-                                    "S3 UploadPart {this_part_num} failed after {} attempts: {err}",
-                                    attempt + 1
-                                )));
                             }
-                        }
-                    }
-                    Err(StorageError::S3(format!(
-                        "S3 UploadPart {this_part_num} exhausted retries for '{rel_dest}'"
-                    )))
-                });
-                if in_flight.len() >= S3_MULTIPART_CONCURRENCY
-                    && let Some(done) = in_flight.next().await
-                {
-                    match done {
-                        Ok((num, etag, b64, len)) => {
-                            completed_parts.push((num, etag, b64));
-                            settled_bytes = settled_bytes.saturating_add(len);
-                            throttle.on_bytes(settled_bytes);
-                        }
-                        Err(err) => {
-                            first_err = Some(err);
-                            break;
+                        });
+                        if in_flight.len() >= S3_MULTIPART_CONCURRENCY
+                            && let Some(done) = in_flight.next().await
+                        {
+                            match done {
+                                Ok((num, etag, b64, len)) => {
+                                    completed_parts.push((num, etag, b64));
+                                    settled_bytes = settled_bytes.saturating_add(len);
+                                    throttle.on_bytes(settled_bytes);
+                                }
+                                Err(err) => {
+                                    first_err = Some(err);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
+            drop(part_rx);
 
             let mut drain_timed_out = false;
             if first_err.is_some() {
@@ -1019,18 +1052,19 @@ impl S3ObjectLockBackend {
             completed_parts.sort_by_key(|(num, _, _)| *num);
 
             if let Some(exp) = expected_sha256 {
-                let actual_full_sha = hex::encode(full_hasher.finalize());
-                if !actual_full_sha.eq_ignore_ascii_case(exp) {
+                let full_sha = actual_full_sha.unwrap_or_default();
+                if !full_sha.eq_ignore_ascii_case(exp) {
                     return Err(StorageError::RemoteChecksumMismatch {
                         path: rel_dest.to_string(),
                         expected: exp.to_string(),
-                        actual: actual_full_sha,
+                        actual: full_sha,
                     });
                 }
             }
 
-            // Step 3: CompleteMultipartUpload (`POST ?uploadId=...`) with transient retries and
-            // legacy `If-None-Match: *` fallback (#31, #105, #120).
+            // Step 3: CompleteMultipartUpload (`POST ?uploadId=...`) with full wall-clock outage
+            // retries, legacy `If-None-Match: *` fallback (#31, #105, #120), AND post-drop `HEAD`
+            // idempotency verification so an already-committed COMPLIANCE object is never aborted!
             let mut body_xml = String::from("<CompleteMultipartUpload>");
             for (num, etag, checksum) in &completed_parts {
                 let clean_etag = xml_escape_text(etag);
@@ -1047,7 +1081,8 @@ impl S3ObjectLockBackend {
             let complete_base = self.http.post(&complete_url).body(body_bytes);
             let mut use_if_none_match = true;
             let mut fallback_used = false;
-            let mut complete_attempt: usize = 0;
+            let mut complete_budget = OutageBudget::new(outage_policy);
+            let mut sent_complete_once = false;
 
             loop {
                 let complete_extra: Vec<(String, String)> = if use_if_none_match {
@@ -1075,37 +1110,41 @@ impl S3ObjectLockBackend {
                         ))
                     })?
                     .headers(complete_headers);
+                let prev_sent = sent_complete_once;
+                sent_complete_once = true;
                 match req.send().await {
                     Ok(complete_resp) => {
                         let status = complete_resp.status();
                         if is_retryable_s3_part_status(status)
-                            && let Some(backoff_ms) =
-                                S3_PART_RETRY_BACKOFF_MS.get(complete_attempt).copied()
+                            && let Some(backoff) = complete_budget.next_delay()
                         {
                             warn!(
                                 path = %rel_dest,
                                 status = %status,
-                                attempt = complete_attempt + 1,
-                                backoff_ms,
+                                attempt = complete_budget.consecutive_attempts(),
+                                backoff_ms = backoff.as_millis() as u64,
+                                elapsed_outage_secs =
+                                    complete_budget.elapsed_in_stall(Instant::now()).as_secs(),
+                                max_outage_secs = complete_budget.max_outage().as_secs(),
                                 "Transient S3 CompleteMultipartUpload status; retrying"
                             );
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                            complete_attempt += 1;
+                            tokio::time::sleep(backoff).await;
                             continue;
                         }
                         // If a prior completion actually succeeded on S3 before a dropped response,
                         // retry returns 404 NoSuchUpload; verify final published object size before failing.
-                        if complete_attempt > 0
+                        if prev_sent
                             && status == reqwest::StatusCode::NOT_FOUND
                             && self.file_size(rel_dest).await? == Some(total_bytes)
                         {
+                            info!(
+                                path = %rel_dest,
+                                total_bytes,
+                                "Confirmed S3 CompleteMultipartUpload already committed object before previous response drop"
+                            );
                             throttle.finish(total_bytes);
                             return Ok(total_bytes);
                         }
-                        // Older S3-compatible servers (older MinIO/Ceph/B2) may reject `If-None-Match: *` on
-                        // CompleteMultipartUpload with 501 or 400 InvalidArgument/NotImplemented/InvalidRequest.
-                        // Parse the XML error body first so real errors (InvalidPart, EntityTooSmall, BadDigest,
-                        // AccessDenied, PreconditionFailed) are NEVER masked by a fallback retry (#31, #105).
                         if use_if_none_match
                             && !fallback_used
                             && matches!(
@@ -1161,17 +1200,15 @@ impl S3ObjectLockBackend {
                         if matches!(
                             extract_s3_xml_error_code(&complete_xml).as_deref(),
                             Some("InternalError" | "SlowDown" | "ServiceUnavailable")
-                        ) && let Some(backoff_ms) =
-                            S3_PART_RETRY_BACKOFF_MS.get(complete_attempt).copied()
+                        ) && let Some(backoff) = complete_budget.next_delay()
                         {
                             warn!(
                                 path = %rel_dest,
-                                attempt = complete_attempt + 1,
-                                backoff_ms,
+                                attempt = complete_budget.consecutive_attempts(),
+                                backoff_ms = backoff.as_millis() as u64,
                                 "Transient S3 HTTP 200 XML error on CompleteMultipartUpload; retrying"
                             );
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                            complete_attempt += 1;
+                            tokio::time::sleep(backoff).await;
                             continue;
                         }
                         verify_s3_success_result(
@@ -1184,23 +1221,34 @@ impl S3ObjectLockBackend {
                         return Ok(total_bytes);
                     }
                     Err(err) => {
-                        if let Some(backoff_ms) =
-                            S3_PART_RETRY_BACKOFF_MS.get(complete_attempt).copied()
-                        {
+                        if let Some(backoff) = complete_budget.next_delay() {
                             warn!(
                                 path = %rel_dest,
                                 error = %err,
-                                attempt = complete_attempt + 1,
-                                backoff_ms,
+                                attempt = complete_budget.consecutive_attempts(),
+                                backoff_ms = backoff.as_millis() as u64,
+                                elapsed_outage_secs =
+                                    complete_budget.elapsed_in_stall(Instant::now()).as_secs(),
+                                max_outage_secs = complete_budget.max_outage().as_secs(),
                                 "Transient S3 CompleteMultipartUpload transport error; retrying"
                             );
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                            complete_attempt += 1;
+                            tokio::time::sleep(backoff).await;
                             continue;
+                        }
+                        // Before returning failure or aborting, check whether an earlier Complete
+                        // attempt already committed the full object on S3!
+                        if self.file_size(rel_dest).await.ok().flatten() == Some(total_bytes) {
+                            info!(
+                                path = %rel_dest,
+                                total_bytes,
+                                "Confirmed S3 object already committed after CompleteMultipartUpload transport error"
+                            );
+                            throttle.finish(total_bytes);
+                            return Ok(total_bytes);
                         }
                         return Err(StorageError::S3(format!(
                             "S3 CompleteMultipartUpload failed after {} attempts: {err}",
-                            complete_attempt + 1
+                            complete_budget.consecutive_attempts() + 1
                         )));
                     }
                 }
@@ -1236,6 +1284,86 @@ impl S3ObjectLockBackend {
 
         upload_res
     }
+}
+
+enum PreparedS3PartMsg {
+    Part {
+        part_number: usize,
+        bytes: Vec<u8>,
+        part_hex: String,
+        part_b64: String,
+    },
+    Done {
+        total_bytes: u64,
+        full_sha256: String,
+    },
+}
+
+/// Dedicated blocking producer reading the archive sequentially in `effective_part_size` blocks,
+/// computing both per-part SHA-256 and full-stream SHA-256 off Tokio's async worker pool.
+fn spawn_blocking_s3_part_producer(
+    local_path: PathBuf,
+    effective_part_size: usize,
+    rel_dest: String,
+) -> tokio::sync::mpsc::Receiver<Result<PreparedS3PartMsg, StorageError>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(S3_PART_PREFETCH_CHANNEL_CAPACITY);
+    tokio::task::spawn_blocking(move || {
+        let mut file = match std::fs::File::open(&local_path) {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = tx.blocking_send(Err(StorageError::Io(err)));
+                return;
+            }
+        };
+        let mut full_hasher = Sha256::new();
+        let mut part_number: usize = 0;
+        let mut total_bytes: u64 = 0;
+        loop {
+            let mut part_bytes = vec![0u8; effective_part_size];
+            let mut filled = 0usize;
+            while filled < part_bytes.len() {
+                match file.read(&mut part_bytes[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let _ = tx.blocking_send(Err(StorageError::Io(err)));
+                        return;
+                    }
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            part_bytes.truncate(filled);
+            part_number += 1;
+            if (part_number as u64) > MAX_S3_MULTIPART_PARTS {
+                let _ = tx.blocking_send(Err(StorageError::S3(format!(
+                    "S3 multipart upload exceeded {MAX_S3_MULTIPART_PARTS} parts for '{rel_dest}'"
+                ))));
+                return;
+            }
+            total_bytes = total_bytes.saturating_add(filled as u64);
+            full_hasher.update(&part_bytes);
+            let (part_hex, part_b64) = sha256_hex_and_base64(&part_bytes);
+            if tx
+                .blocking_send(Ok(PreparedS3PartMsg::Part {
+                    part_number,
+                    bytes: part_bytes,
+                    part_hex,
+                    part_b64,
+                }))
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = tx.blocking_send(Ok(PreparedS3PartMsg::Done {
+            total_bytes,
+            full_sha256: hex::encode(full_hasher.finalize()),
+        }));
+    });
+    rx
 }
 
 fn check_s3_head_status(path: &str, status: reqwest::StatusCode) -> Result<(), StorageError> {
@@ -1412,27 +1540,24 @@ impl StorageBackend for S3ObjectLockBackend {
                 .collect::<Vec<_>>()
                 .join("&");
 
-            let headers = build_sigv4_headers(
-                "GET",
-                &uri,
-                &canonical_query,
-                &self.endpoint.host_header,
-                &self.config.region,
-                &self.config.access_key_id,
-                self.config.secret_access_key.expose(),
-                &empty_hash,
-                &[],
-                Utc::now(),
-            )?;
-
             let url = self.full_url(&uri, &canonical_query);
             let resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .send()
-                .await
-                .map_err(|e| StorageError::S3(format!("S3 ListObjectsV2 failed: {e}")))?;
+                .send_s3_with_outage_retry("S3 ListObjectsV2", rel_dir, || {
+                    let headers = build_sigv4_headers(
+                        "GET",
+                        &uri,
+                        &canonical_query,
+                        &self.endpoint.host_header,
+                        &self.config.region,
+                        &self.config.access_key_id,
+                        self.config.secret_access_key.expose(),
+                        &empty_hash,
+                        &[],
+                        Utc::now(),
+                    )?;
+                    Ok(self.http.get(&url).headers(headers))
+                })
+                .await?;
 
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Err(StorageError::NotFound(format!(
@@ -1520,30 +1645,44 @@ impl StorageBackend for S3ObjectLockBackend {
         let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
-        let headers = build_sigv4_headers(
-            "GET",
-            &uri,
-            "",
-            &self.endpoint.host_header,
-            &self.config.region,
-            &self.config.access_key_id,
-            self.config.secret_access_key.expose(),
-            &sha256_hex(b""),
-            &[],
-            Utc::now(),
-        )?;
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 GET failed: {e}")))?;
-        check_s3_status("S3 GET", rel_path, resp.status())?;
-        resp.bytes()
-            .await
-            .map(Vec::from)
-            .map_err(|e| StorageError::S3(format!("S3 body read failed: {e}")))
+        let empty_hash = sha256_hex(b"");
+        let mut budget = self.outage_budget();
+        loop {
+            let resp = self
+                .send_s3_with_outage_retry("S3 GET", rel_path, || {
+                    let headers = build_sigv4_headers(
+                        "GET",
+                        &uri,
+                        "",
+                        &self.endpoint.host_header,
+                        &self.config.region,
+                        &self.config.access_key_id,
+                        self.config.secret_access_key.expose(),
+                        &empty_hash,
+                        &[],
+                        Utc::now(),
+                    )?;
+                    Ok(self.http.get(&url).headers(headers))
+                })
+                .await?;
+            check_s3_status("S3 GET", rel_path, resp.status())?;
+            match resp.bytes().await {
+                Ok(b) => return Ok(Vec::from(b)),
+                Err(err) => {
+                    if let Some(backoff) = budget.next_delay() {
+                        warn!(
+                            path = %rel_path,
+                            error = %err,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "Transient S3 GET body read error; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(StorageError::S3(format!("S3 body read failed: {err}")));
+                }
+            }
+        }
     }
 
     async fn read_bytes_capped(
@@ -1554,55 +1693,80 @@ impl StorageBackend for S3ObjectLockBackend {
         let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
-        let headers = build_sigv4_headers(
-            "GET",
-            &uri,
-            "",
-            &self.endpoint.host_header,
-            &self.config.region,
-            &self.config.access_key_id,
-            self.config.secret_access_key.expose(),
-            &sha256_hex(b""),
-            &[],
-            Utc::now(),
-        )?;
-        let mut resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 GET failed: {e}")))?;
-        check_s3_status("S3 GET", rel_path, resp.status())?;
-        if let Some(cl) = resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            && cl > max_bytes as u64
-        {
-            return Err(StorageError::RemoteManifestInvalid {
-                path: rel_path.to_string(),
-                detail: format!(
-                    "remote object size ({cl} B) exceeds {max_bytes} byte safety limit"
-                ),
-            });
-        }
-        let mut out = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 stream read failed: {e}")))?
-        {
-            if out.len().saturating_add(chunk.len()) > max_bytes {
+        let empty_hash = sha256_hex(b"");
+        let mut budget = self.outage_budget();
+        loop {
+            let mut resp = self
+                .send_s3_with_outage_retry("S3 GET", rel_path, || {
+                    let headers = build_sigv4_headers(
+                        "GET",
+                        &uri,
+                        "",
+                        &self.endpoint.host_header,
+                        &self.config.region,
+                        &self.config.access_key_id,
+                        self.config.secret_access_key.expose(),
+                        &empty_hash,
+                        &[],
+                        Utc::now(),
+                    )?;
+                    Ok(self.http.get(&url).headers(headers))
+                })
+                .await?;
+            check_s3_status("S3 GET", rel_path, resp.status())?;
+            if let Some(cl) = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                && cl > max_bytes as u64
+            {
                 return Err(StorageError::RemoteManifestInvalid {
                     path: rel_path.to_string(),
-                    detail: format!("remote object exceeded {max_bytes} byte safety limit"),
+                    detail: format!(
+                        "remote object size ({cl} B) exceeds {max_bytes} byte safety limit"
+                    ),
                 });
             }
-            out.extend_from_slice(&chunk);
+            let mut out = Vec::new();
+            let mut stream_err: Option<reqwest::Error> = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if out.len().saturating_add(chunk.len()) > max_bytes {
+                            return Err(StorageError::RemoteManifestInvalid {
+                                path: rel_path.to_string(),
+                                detail: format!(
+                                    "remote object exceeded {max_bytes} byte safety limit"
+                                ),
+                            });
+                        }
+                        out.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        stream_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            match stream_err {
+                None => return Ok(out),
+                Some(err) => {
+                    if let Some(backoff) = budget.next_delay() {
+                        warn!(
+                            path = %rel_path,
+                            error = %err,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "Transient S3 capped GET stream error; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(StorageError::S3(format!("S3 stream read failed: {err}")));
+                }
+            }
         }
-        Ok(out)
     }
 
     async fn read_file_to_local(
@@ -1623,38 +1787,11 @@ impl StorageBackend for S3ObjectLockBackend {
         let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
-        let headers = build_sigv4_headers(
-            "GET",
-            &uri,
-            "",
-            &self.endpoint.host_header,
-            &self.config.region,
-            &self.config.access_key_id,
-            self.config.secret_access_key.expose(),
-            &sha256_hex(b""),
-            &[],
-            Utc::now(),
-        )?;
-        let mut resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 GET failed: {e}")))?;
-        check_s3_status("S3 GET", rel_path, resp.status())?;
-        let total_expected = resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        let empty_hash = sha256_hex(b"");
         if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
         let tmp_dest = temp_download_path(local_dest);
-        let mut throttle =
-            ProgressThrottle::new(on_progress, TransferDirection::Download, total_expected);
         let dl_res: Result<u64, StorageError> = async {
             let raw_writer = tokio::fs::OpenOptions::new()
                 .write(true)
@@ -1663,21 +1800,130 @@ impl StorageBackend for S3ObjectLockBackend {
                 .await?;
             let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, raw_writer);
             let mut total: u64 = 0;
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| StorageError::S3(format!("S3 stream read failed: {e}")))?
-            {
-                writer.write_all(&chunk).await?;
-                total = total.saturating_add(chunk.len() as u64);
-                throttle.on_bytes(total);
+            let mut expected_total: Option<u64> = None;
+            let mut throttle: Option<ProgressThrottle> = None;
+            let mut on_progress_slot = on_progress;
+            let mut budget = self.outage_budget();
+
+            loop {
+                let resume_offset = total;
+                let extra: Vec<(String, String)> = if resume_offset > 0 {
+                    vec![("range".to_string(), format!("bytes={resume_offset}-"))]
+                } else {
+                    Vec::new()
+                };
+                let mut resp = self
+                    .send_s3_with_outage_retry("S3 GET", rel_path, || {
+                        let headers = build_sigv4_headers(
+                            "GET",
+                            &uri,
+                            "",
+                            &self.endpoint.host_header,
+                            &self.config.region,
+                            &self.config.access_key_id,
+                            self.config.secret_access_key.expose(),
+                            &empty_hash,
+                            &extra,
+                            Utc::now(),
+                        )?;
+                        Ok(self.http.get(&url).headers(headers))
+                    })
+                    .await?;
+                let status = resp.status();
+                if resume_offset > 0
+                    && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                    && expected_total.is_some_and(|exp| resume_offset >= exp)
+                {
+                    break;
+                }
+                check_s3_status("S3 GET", rel_path, status)?;
+                if expected_total.is_none() {
+                    let cl = resp
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
+                    expected_total = cl.map(|n| n.saturating_add(resume_offset));
+                }
+                if throttle.is_none() {
+                    throttle = Some(ProgressThrottle::new(
+                        on_progress_slot.take(),
+                        TransferDirection::Download,
+                        expected_total.unwrap_or(0),
+                    ));
+                }
+                // If a legacy server ignored `Range` and returned `200 OK`, skip already-written bytes.
+                let mut skip_bytes = if resume_offset > 0 && status == reqwest::StatusCode::OK {
+                    resume_offset
+                } else {
+                    0
+                };
+                let before_attempt = total;
+                let mut stream_err: Option<String> = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let slice = if skip_bytes > 0 {
+                                let drop_n = usize::try_from(skip_bytes.min(chunk.len() as u64))
+                                    .unwrap_or(chunk.len());
+                                skip_bytes -= drop_n as u64;
+                                &chunk[drop_n..]
+                            } else {
+                                &chunk[..]
+                            };
+                            if !slice.is_empty() {
+                                writer.write_all(slice).await?;
+                                total = total.saturating_add(slice.len() as u64);
+                                if let Some(ref mut t) = throttle {
+                                    t.on_bytes(total);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(exp) = expected_total
+                                && total < exp
+                            {
+                                stream_err = Some(format!(
+                                    "premature S3 download EOF at {total}/{exp} bytes"
+                                ));
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            stream_err = Some(format!("S3 stream read failed: {err}"));
+                            break;
+                        }
+                    }
+                }
+                if total > before_attempt {
+                    budget.record_progress();
+                }
+                match stream_err {
+                    None => break,
+                    Some(msg) => {
+                        if let Some(backoff) = budget.next_delay() {
+                            warn!(
+                                path = %rel_path,
+                                resume_offset = total,
+                                backoff_ms = backoff.as_millis() as u64,
+                                error = %msg,
+                                "Transient S3 download interruption; resuming via HTTP Range"
+                            );
+                            tokio::time::sleep(backoff).await;
+                            continue;
+                        }
+                        return Err(StorageError::S3(msg));
+                    }
+                }
             }
             writer.flush().await?;
             let raw_writer = writer.into_inner();
             raw_writer.sync_all().await?;
             drop(raw_writer);
             tokio::fs::rename(&tmp_dest, local_dest).await?;
-            throttle.finish(total);
+            if let Some(ref mut t) = throttle {
+                t.finish(total);
+            }
             Ok(total)
         }
         .await;
@@ -1700,46 +1946,126 @@ impl StorageBackend for S3ObjectLockBackend {
         let key = self.non_empty_object_key(rel_path)?;
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
-        let headers = build_sigv4_headers(
-            "GET",
-            &uri,
-            "",
-            &self.endpoint.host_header,
-            &self.config.region,
-            &self.config.access_key_id,
-            self.config.secret_access_key.expose(),
-            &sha256_hex(b""),
-            &[],
-            Utc::now(),
-        )?;
-        let mut resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 GET failed: {e}")))?;
-        check_s3_status("S3 GET", rel_path, resp.status())?;
-        let total_expected = resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let mut throttle =
-            ProgressThrottle::new(on_progress, TransferDirection::VerifyRead, total_expected);
+        let empty_hash = sha256_hex(b"");
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 stream read failed: {e}")))?
-        {
-            hasher.update(&chunk);
-            total = total.saturating_add(chunk.len() as u64);
-            throttle.on_bytes(total);
+        let mut expected_total: Option<u64> = None;
+        let mut throttle: Option<ProgressThrottle> = None;
+        let mut on_progress_slot = on_progress;
+        let mut budget = self.outage_budget();
+
+        loop {
+            let resume_offset = total;
+            let extra: Vec<(String, String)> = if resume_offset > 0 {
+                vec![("range".to_string(), format!("bytes={resume_offset}-"))]
+            } else {
+                Vec::new()
+            };
+            let mut resp = self
+                .send_s3_with_outage_retry("S3 GET", rel_path, || {
+                    let headers = build_sigv4_headers(
+                        "GET",
+                        &uri,
+                        "",
+                        &self.endpoint.host_header,
+                        &self.config.region,
+                        &self.config.access_key_id,
+                        self.config.secret_access_key.expose(),
+                        &empty_hash,
+                        &extra,
+                        Utc::now(),
+                    )?;
+                    Ok(self.http.get(&url).headers(headers))
+                })
+                .await?;
+            let status = resp.status();
+            if resume_offset > 0
+                && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                && expected_total.is_some_and(|exp| resume_offset >= exp)
+            {
+                break;
+            }
+            check_s3_status("S3 GET", rel_path, status)?;
+            if expected_total.is_none() {
+                let cl = resp
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                expected_total = cl.map(|n| n.saturating_add(resume_offset));
+            }
+            if throttle.is_none() {
+                throttle = Some(ProgressThrottle::new(
+                    on_progress_slot.take(),
+                    TransferDirection::VerifyRead,
+                    expected_total.unwrap_or(0),
+                ));
+            }
+            let mut skip_bytes = if resume_offset > 0 && status == reqwest::StatusCode::OK {
+                resume_offset
+            } else {
+                0
+            };
+            let before_attempt = total;
+            let mut stream_err: Option<String> = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let slice = if skip_bytes > 0 {
+                            let drop_n = usize::try_from(skip_bytes.min(chunk.len() as u64))
+                                .unwrap_or(chunk.len());
+                            skip_bytes -= drop_n as u64;
+                            &chunk[drop_n..]
+                        } else {
+                            &chunk[..]
+                        };
+                        if !slice.is_empty() {
+                            hasher.update(slice);
+                            total = total.saturating_add(slice.len() as u64);
+                            if let Some(ref mut t) = throttle {
+                                t.on_bytes(total);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(exp) = expected_total
+                            && total < exp
+                        {
+                            stream_err =
+                                Some(format!("premature S3 verify EOF at {total}/{exp} bytes"));
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        stream_err = Some(format!("S3 stream read failed: {err}"));
+                        break;
+                    }
+                }
+            }
+            if total > before_attempt {
+                budget.record_progress();
+            }
+            match stream_err {
+                None => break,
+                Some(msg) => {
+                    if let Some(backoff) = budget.next_delay() {
+                        warn!(
+                            path = %rel_path,
+                            resume_offset = total,
+                            backoff_ms = backoff.as_millis() as u64,
+                            error = %msg,
+                            "Transient S3 verify-read interruption; resuming via HTTP Range"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(StorageError::S3(msg));
+                }
+            }
         }
-        throttle.finish(total);
+        if let Some(ref mut t) = throttle {
+            t.finish(total);
+        }
         Ok((hex::encode(hasher.finalize()), total))
     }
 
@@ -1752,25 +2078,24 @@ impl StorageBackend for S3ObjectLockBackend {
         let key = join_rel(&norm_prefix, &norm_rel);
         let uri = self.canonical_object_uri(&key);
         let url = self.full_url(&uri, "");
-        let headers = build_sigv4_headers(
-            "HEAD",
-            &uri,
-            "",
-            &self.endpoint.host_header,
-            &self.config.region,
-            &self.config.access_key_id,
-            self.config.secret_access_key.expose(),
-            &sha256_hex(b""),
-            &[],
-            Utc::now(),
-        )?;
+        let empty_hash = sha256_hex(b"");
         let resp = self
-            .http
-            .head(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("S3 HEAD failed: {e}")))?;
+            .send_s3_with_outage_retry("S3 HEAD", rel_path, || {
+                let headers = build_sigv4_headers(
+                    "HEAD",
+                    &uri,
+                    "",
+                    &self.endpoint.host_header,
+                    &self.config.region,
+                    &self.config.access_key_id,
+                    self.config.secret_access_key.expose(),
+                    &empty_hash,
+                    &[],
+                    Utc::now(),
+                )?;
+                Ok(self.http.head(&url).headers(headers))
+            })
+            .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -2607,6 +2932,7 @@ mod tests {
             multipart_part_size_bytes: 0,
             allow_insecure_http: false,
             ca_cert_path: None,
+            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
         };
         let backend = S3ObjectLockBackend::new(cfg).expect("s3 config");
         assert!(matches!(backend.file_size("").await, Ok(None)));
@@ -2643,6 +2969,7 @@ mod tests {
             multipart_part_size_bytes: 0,
             allow_insecure_http: false,
             ca_cert_path: None,
+            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
         };
         let prefixed = S3ObjectLockBackend::new(prefixed_cfg).expect("prefixed s3 config");
         assert!(matches!(prefixed.file_size("").await, Ok(None)));
@@ -2838,6 +3165,7 @@ mod tests {
             allow_insecure_http: true,
             multipart_part_size_bytes: 1000,
             ca_cert_path: None,
+            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
         })
         .expect("backend");
 
@@ -2853,6 +3181,233 @@ mod tests {
         assert_eq!(uploaded, payload.len() as u64);
         assert_eq!(part2_attempts.load(Ordering::SeqCst), 3);
         assert_eq!(abort_hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_rides_out_multi_drop_outage_on_upload_complete_head_and_range_resume() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock s3");
+        let addr = listener.local_addr().expect("addr");
+        let part2_attempts = Arc::new(AtomicUsize::new(0));
+        let complete_attempts = Arc::new(AtomicUsize::new(0));
+        let head_attempts = Arc::new(AtomicUsize::new(0));
+        let get_attempts = Arc::new(AtomicUsize::new(0));
+        let abort_hits = Arc::new(AtomicUsize::new(0));
+
+        let payload: Vec<u8> = (0..3200u32).map(|i| ((i * 17 + 11) % 251) as u8).collect();
+        let srv_payload = Arc::new(payload.clone());
+
+        let p2_srv = Arc::clone(&part2_attempts);
+        let comp_srv = Arc::clone(&complete_attempts);
+        let head_srv = Arc::clone(&head_attempts);
+        let get_srv = Arc::clone(&get_attempts);
+        let abort_srv = Arc::clone(&abort_hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p2 = Arc::clone(&p2_srv);
+                let comp = Arc::clone(&comp_srv);
+                let head = Arc::clone(&head_srv);
+                let get = Arc::clone(&get_srv);
+                let aborts = Arc::clone(&abort_srv);
+                let body_ref = Arc::clone(&srv_payload);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let first_line = head_str.lines().next().unwrap_or_default().to_string();
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let range_start: Option<usize> = head_str.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if !k.eq_ignore_ascii_case("range") {
+                            return None;
+                        }
+                        let rest = v.trim().strip_prefix("bytes=")?;
+                        rest.split('-').next()?.parse::<usize>().ok()
+                    });
+                    while raw.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                    }
+
+                    if first_line.starts_with("POST ") && first_line.contains("uploads=") {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-outage-6</UploadId></InitiateMultipartUploadResult>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("PUT ") && first_line.contains("partNumber=2")
+                    {
+                        // Simulate 6 consecutive outage failures (4 abrupt TCP drops + 2x 503)
+                        // — far exceeding the old 3-attempt / 7 s ceiling — before recovering on #7!
+                        let n = p2.fetch_add(1, Ordering::SeqCst);
+                        if n < 4 {
+                            // Abrupt TCP drop without any HTTP response
+                            return;
+                        } else if n < 6 {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nETag: \"etag-p2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    } else if first_line.starts_with("PUT ") && first_line.contains("partNumber=") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nETag: \"etag-ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("POST ")
+                        && first_line.contains("uploadId=up-outage-6")
+                    {
+                        // Attempt 0 drops socket after server committed; Attempt 1 returns 404 NoSuchUpload.
+                        let n = comp.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            return;
+                        }
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("HEAD ") {
+                        // First HEAD drops with 503; retry succeeds with full object length.
+                        let n = head.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body_ref.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    } else if first_line.starts_with("GET ") {
+                        let n = get.fetch_add(1, Ordering::SeqCst);
+                        if let Some(start) = range_start {
+                            let tail = &body_ref[start.min(body_ref.len())..];
+                            let mut out = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                tail.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(tail);
+                            let _ = sock.write_all(&out).await;
+                        } else if n % 2 == 0 {
+                            // Truncate mid-stream after 1200 bytes to force Range resume!
+                            let mut out = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body_ref.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(&body_ref[..1200]);
+                            let _ = sock.write_all(&out).await;
+                        } else {
+                            let mut out = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body_ref.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(&body_ref);
+                            let _ = sock.write_all(&out).await;
+                        }
+                    } else if first_line.starts_with("DELETE ") {
+                        aborts.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("outage_test.7z");
+        let expected_sha = sha256_hex(&payload);
+        std::fs::write(&file_path, &payload).expect("write");
+
+        let backend = S3ObjectLockBackend::new(S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "eu-central-1".to_string(),
+            bucket: "worm".to_string(),
+            prefix: "db2worm".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: None,
+            retention_days: 0,
+            allow_insecure_http: true,
+            multipart_part_size_bytes: 1000,
+            ca_cert_path: None,
+            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
+        })
+        .expect("backend");
+
+        let uploaded = backend
+            .write_file_from_local_with_progress(
+                &file_path,
+                "db/outage.7z",
+                Some(&expected_sha),
+                None,
+            )
+            .await
+            .expect("multipart upload must ride out 6 consecutive drops + Complete drop");
+        assert_eq!(uploaded, payload.len() as u64);
+        assert_eq!(part2_attempts.load(Ordering::SeqCst), 7);
+        assert_eq!(complete_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(head_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(abort_hits.load(Ordering::SeqCst), 0);
+
+        // Mid-stream truncated GET must resume via HTTP Range (206) for BOTH download and SHA-256!
+        let dl_path = dir.path().join("resumed_dl.7z");
+        let dl_len = backend
+            .read_file_to_local("db/outage.7z", &dl_path)
+            .await
+            .expect("resumed download");
+        assert_eq!(dl_len, payload.len() as u64);
+        assert_eq!(std::fs::read(&dl_path).expect("read dl"), payload);
+
+        let (sha, sha_len) = backend
+            .compute_remote_sha256("db/outage.7z")
+            .await
+            .expect("resumed sha256");
+        assert_eq!(sha_len, payload.len() as u64);
+        assert_eq!(sha, expected_sha);
 
         server.abort();
     }
@@ -3012,6 +3567,7 @@ mod tests {
             allow_insecure_http: true,
             multipart_part_size_bytes: 1000,
             ca_cert_path: None,
+            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
         })
         .expect("backend");
 
@@ -3147,6 +3703,7 @@ M2TZpbrIIBaQrhurZGM=
             allow_insecure_http: false,
             multipart_part_size_bytes: 0,
             ca_cert_path: Some(valid),
+            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
         });
         assert!(backend.is_ok(), "valid PEM CA bundle should build client");
     }
@@ -3174,6 +3731,7 @@ M2TZpbrIIBaQrhurZGM=
             allow_insecure_http: false,
             multipart_part_size_bytes: 0,
             ca_cert_path: None,
+            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
         })
         .expect("backend");
         assert!(

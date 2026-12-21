@@ -305,6 +305,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             allow_insecure_http: false,
             multipart_part_size_bytes: DEFAULT_S3_MULTIPART_PART_BYTES,
             ca_cert_path: cli.s3_ca_cert,
+            outage_tolerance_secs: db2worm_storage::DEFAULT_OUTAGE_TOLERANCE_SECS,
         })?)
     } else if let Some(unc) = cli.smb_unc {
         let user = cli
