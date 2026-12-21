@@ -1658,6 +1658,7 @@ fn seed_sample_upload_benchmark(data_dir: &Path, created_at: DateTime<Utc>) -> R
             encryption_cipher: Some("AES-256-GCM".to_string()),
             large_mtu: true,
             max_write_size: 1_048_576,
+            max_read_size: 1_048_576,
         }),
         tailscale_link_mode: link_mode,
         smb_encryption_enforced: Some(true),
