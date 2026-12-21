@@ -680,10 +680,12 @@ fn resolve_data_dir_for_config_cmd(
         anchor_relative_data_dir(&mut cfg, cfg_path);
         return cfg.data_dir;
     }
-    cfg_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("data"), |p| p.join("data"))
+    // Reuse starter-config defaults (Single Source of Truth: `./db2worm-data` for bare
+    // `db2worm.toml`, `<parent>/data` for pathed configs) so emergency rescue works even
+    // when a default `db2wormd init-config` file was hand-broken.
+    let mut fallback = DaemonConfig::for_config_path(cfg_path, None);
+    anchor_relative_data_dir(&mut fallback, cfg_path);
+    fallback.data_dir
 }
 
 fn run_config_cmd(action: ConfigCommands) -> Result<(), Box<dyn std::error::Error>> {
@@ -7319,5 +7321,12 @@ mod tests {
 
         let recovered = DaemonConfig::load(&cfg_path).unwrap();
         assert_eq!(recovered.server.server_name, "rescue-original");
+
+        // Bare default `db2worm.toml` fallback must match `DaemonConfig::for_config_path` (`./db2worm-data`).
+        let bare = std::path::Path::new("nonexistent-default-db2worm.toml");
+        assert_eq!(
+            resolve_data_dir_for_config_cmd(bare, None),
+            DaemonConfig::for_config_path(bare, None).data_dir
+        );
     }
 }
