@@ -265,16 +265,8 @@ where
     let vault = SecretVault::load(&cfg.data_dir).unwrap_or_default();
 
     let resolve_entry = |key_name: &str, purpose: &str| -> KeyCheckEntry {
-        // Preserve original secret bytes (including leading/trailing spaces) to match
-        // `secrets.rs::lookup_env_case_fallback` used during backup/restore execution.
-        let env_val = env_lookup(key_name).filter(|v| !v.trim().is_empty());
-        let (source, secret) = if let Some(v) = env_val {
-            (SecretSource::Env, Some(SecretString::new(v)))
-        } else if let Some(v) = vault.get(key_name) {
-            (SecretSource::Vault, Some(v))
-        } else {
-            (SecretSource::Missing, None)
-        };
+        // Reuse exact runtime env-case-fallback + vault resolution semantics (Single Source of Truth).
+        let (source, secret) = vault.resolve_with_source(key_name, &env_lookup);
         KeyCheckEntry {
             key_name: key_name.to_string(),
             purpose: purpose.to_string(),
@@ -349,7 +341,7 @@ where
     }
     for job in &cfg.jobs {
         let env_name = job.compression.password_env.trim();
-        if !env_name.is_empty() && seen_keys.insert(env_name.to_string()) {
+        if !env_name.is_empty() && seen_keys.insert(env_name.to_ascii_uppercase()) {
             key_checks.push(resolve_entry(
                 env_name,
                 if is_de {
@@ -385,10 +377,10 @@ where
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("DB2WORM_S3_SECRET_KEY");
-        if seen_keys.insert(ak_env.to_string()) {
+        if seen_keys.insert(ak_env.to_ascii_uppercase()) {
             key_checks.push(resolve_entry(ak_env, "S3 Access Key ID"));
         }
-        if seen_keys.insert(sk_env.to_string()) {
+        if seen_keys.insert(sk_env.to_ascii_uppercase()) {
             key_checks.push(resolve_entry(sk_env, "S3 Secret Access Key"));
         }
     }
@@ -451,7 +443,7 @@ where
                 &cfg.storage.subdir,
                 &s.database_name,
                 s.engine == DatabaseEngine::PostgreSql,
-                source_id.as_deref(),
+                Some(source_id.as_deref().unwrap_or("")),
                 &target_db,
                 false,
                 None,
@@ -1420,6 +1412,15 @@ mod tests {
         store
             .record_backup("nas", "DB2WORM/erp/FULL/erp.7z", &manifest)
             .unwrap();
+        // Also store a legacy (source_id = None) manifest for the exact same DB so the recovery
+        // sheet must explicitly emit `--source-id ''` to disambiguate the legacy timeline.
+        let mut legacy_manifest = manifest.clone();
+        legacy_manifest.backup_id = BackupId::new();
+        legacy_manifest.source_id = None;
+        legacy_manifest.archive_file_name = "erp_legacy.7z".to_string();
+        store
+            .record_backup("nas", "DB2WORM/erp/FULL/erp_legacy.7z", &legacy_manifest)
+            .unwrap();
 
         let mut cfg = DaemonConfig::default();
         cfg.data_dir = data_dir;
@@ -1437,7 +1438,7 @@ mod tests {
             host: "mail.example.com".to_string(),
             port: 587,
             username: "alerts@example.com".to_string(),
-            password: Some("SmtpSecretShouldNeverLeak".to_string()),
+            password: Some(SecretString::new("SmtpSecretShouldNeverLeak".to_string())),
             from: "alerts@example.com".to_string(),
             to: vec!["dba@example.com".to_string()],
             tls_mode: SmtpTlsMode::StartTls,
@@ -1489,28 +1490,62 @@ mod tests {
         job.connection_id = "pg1".to_string();
         job.selection_mode = DatabaseSelectionMode::Selected;
         job.selected_databases = vec!["analytics".to_string()];
-        job.compression.password_env = "DB2WORM_JOB_KEY".to_string();
+        job.compression.password_env = "db2worm_job_key".to_string();
         cfg.jobs.push(job);
+        let mut missing_job = BackupJobConfig::default();
+        missing_job.id = "j2".to_string();
+        missing_job.connection_id = "pg1".to_string();
+        missing_job.compression.password_env = "DB2WORM_MISSING_KEY".to_string();
+        cfg.jobs.push(missing_job);
 
-        // Preserve leading/trailing whitespace in env secret bytes (exact parity with backup runtime).
+        // Preserve leading/trailing whitespace in env secret bytes (exact parity with backup runtime)
+        // AND verify lowercase configured secret name matches uppercase env var fallback.
         let env_secret = "  Env7zMasterSecret#2026!  ";
+        let job_env_secret = "MixedCaseJobSecret!2026";
         let expected_fp = compute_key_check_fingerprint(&SecretString::new(env_secret.to_string()));
+        let expected_job_fp =
+            compute_key_check_fingerprint(&SecretString::new(job_env_secret.to_string()));
         let doc = generate_recovery_sheet_with_env(
             &cfg,
             Path::new("/etc/db2worm/db2worm.toml"),
             Some(&store),
             now,
             Locale::De,
-            |k| (k == "DB2WORM_7Z_PASSWORD").then(|| env_secret.to_string()),
+            |k| match k {
+                "DB2WORM_7Z_PASSWORD" => Some(env_secret.to_string()),
+                "DB2WORM_JOB_KEY" => Some(job_env_secret.to_string()),
+                _ => None,
+            },
         );
         assert_eq!(doc.storage_backend_kind, "SMB");
-        assert_eq!(doc.databases.len(), 4);
+        assert_eq!(doc.databases.len(), 5);
+        let legacy_entry = doc
+            .databases
+            .iter()
+            .find(|d| d.database_name.starts_with("erp_") && d.source_id.is_none())
+            .expect("legacy erp timeline present");
+        assert!(legacy_entry.prepare_command.contains("--source-id ''"));
+        let tagged_entry = doc
+            .databases
+            .iter()
+            .find(|d| d.source_id.as_deref() == Some("mssql:sql01:1433:-:erp"))
+            .expect("source-tagged erp timeline present");
+        assert!(
+            tagged_entry
+                .prepare_command
+                .contains("--source-id 'mssql:sql01:1433:-:erp'")
+        );
         assert!(doc.databases.iter().any(|d| d.database_name == "Sales"));
         assert!(doc.databases.iter().any(|d| d.database_name == "sales"));
         assert!(doc.key_checks.iter().any(|k| {
             k.key_name == "DB2WORM_7Z_PASSWORD"
                 && k.source == SecretSource::Env
                 && k.verification_fingerprint.as_deref() == Some(expected_fp.as_str())
+        }));
+        assert!(doc.key_checks.iter().any(|k| {
+            k.key_name == "db2worm_job_key"
+                && k.source == SecretSource::Env
+                && k.verification_fingerprint.as_deref() == Some(expected_job_fp.as_str())
         }));
         assert!(doc.key_checks.iter().any(|k| {
             k.key_name == "DB2WORM_SMB_PASSWORD"
@@ -1520,7 +1555,7 @@ mod tests {
         assert!(
             doc.key_checks
                 .iter()
-                .any(|k| k.key_name == "DB2WORM_JOB_KEY" && k.source == SecretSource::Missing)
+                .any(|k| k.key_name == "DB2WORM_MISSING_KEY" && k.source == SecretSource::Missing)
         );
 
         let md_de = render_recovery_sheet_markdown(&doc, Locale::De);
@@ -1530,11 +1565,13 @@ mod tests {
 
         for rendered in [&md_de, &md_en, &html_de, &html_en] {
             assert!(!rendered.contains("Env7zMasterSecret"));
+            assert!(!rendered.contains("MixedCaseJobSecret"));
             assert!(!rendered.contains("SmbVaultSecret999!"));
             assert!(!rendered.contains("SmtpSecretShouldNeverLeak"));
             assert!(!rendered.contains("secret-token-xyz"));
             assert!(!rendered.contains("secret-uuid-123"));
             assert!(rendered.contains(&expected_fp));
+            assert!(rendered.contains(&expected_job_fp));
             assert!(rendered.contains("--lzlab-bin"));
             assert!(rendered.contains("--lzlab-sha256"));
             assert!(rendered.contains("db2worm-restore"));

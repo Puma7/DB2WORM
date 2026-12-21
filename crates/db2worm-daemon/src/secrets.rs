@@ -266,18 +266,35 @@ impl SecretVault {
         self.source_for_with(key, |k| std::env::var(k).ok())
     }
 
-    fn resolve_with<F>(&self, key: &str, env_lookup: F) -> Option<SecretString>
+    /// Resolves a secret alongside its origin (`Env`, `Vault`, or `Missing`) using the exact
+    /// runtime case-fallback lookup semantics shared across backup/restore and recovery checks.
+    #[must_use]
+    pub(crate) fn resolve_with_source<F>(
+        &self,
+        key: &str,
+        env_lookup: F,
+    ) -> (SecretSource, Option<SecretString>)
     where
         F: Fn(&str) -> Option<String>,
     {
         let trimmed = key.trim();
         if trimmed.is_empty() || is_admin_token_key(trimmed) {
-            return None;
+            return (SecretSource::Missing, None);
         }
         if let Some(raw) = lookup_env_case_fallback(trimmed, &env_lookup) {
-            return Some(SecretString::new(raw));
+            return (SecretSource::Env, Some(SecretString::new(raw)));
         }
-        self.get(trimmed)
+        if let Some(secret) = self.get(trimmed) {
+            return (SecretSource::Vault, Some(secret));
+        }
+        (SecretSource::Missing, None)
+    }
+
+    fn resolve_with<F>(&self, key: &str, env_lookup: F) -> Option<SecretString>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        self.resolve_with_source(key, env_lookup).1
     }
 
     fn source_for_with<F>(&self, key: &str, env_lookup: F) -> SecretSource

@@ -90,8 +90,9 @@ pub struct ChainGenerationSummary {
 fn worm_level_rank(level: WormProtectionLevel) -> u8 {
     match level {
         WormProtectionLevel::Standard => 0,
-        WormProtectionLevel::Configured => 1,
-        WormProtectionLevel::Verified => 2,
+        WormProtectionLevel::SnapshotProtected => 1,
+        WormProtectionLevel::Configured => 2,
+        WormProtectionLevel::Verified => 3,
     }
 }
 
@@ -209,9 +210,14 @@ pub fn build_database_chain_overview(
         let worm_lock_expires_utc =
             latest_member_utc + chrono::Duration::days(i64::from(worm_lock_days));
         let remaining_secs = (worm_lock_expires_utc - now_utc).num_seconds();
-        // Only treat the generation as WORM-locked when catalog rows actually carry Configured or
-        // Verified WORM protection (never claim mutable `Standard` local/generic SMB files are locked).
-        let is_worm_locked = remaining_secs > 0 && weakest_worm != WormProtectionLevel::Standard;
+        // Only treat the generation as file-level WORM-locked when catalog rows actually carry
+        // Configured or Verified WORM protection (never claim mutable `Standard` or snapshot-only
+        // `SnapshotProtected` backups hold a per-file WORM lock).
+        let is_worm_locked = remaining_secs > 0
+            && matches!(
+                weakest_worm,
+                WormProtectionLevel::Configured | WormProtectionLevel::Verified
+            );
         let worm_locked_remaining_days = if is_worm_locked {
             (remaining_secs + 86_399) / 86_400
         } else {
@@ -1542,7 +1548,7 @@ mod tests {
         assert_eq!(chains[1].storage_share_pct, 10);
         assert_eq!(chains[1].codec_summary, "LZLab (.lzl)");
 
-        // Unencrypted 7z/ZIP & zero-byte edge case + Standard (mutable) storage must NOT report locked!
+        // Unencrypted 7z/ZIP & zero-byte edge case + Standard & SnapshotProtected must NOT report file-level WORM lock!
         let mut std_row = mk_row(BackupKind::Full, now, 0, false, None, None, false);
         std_row.verified_worm_level = WormProtectionLevel::Standard;
         let zero_chains = build_database_chain_overview(&[std_row], 30, now);
@@ -1551,6 +1557,16 @@ mod tests {
         assert!(!zero_chains[0].is_worm_locked);
         assert_eq!(zero_chains[0].worm_locked_remaining_days, 0);
         assert_eq!(zero_chains[0].worm_level, WormProtectionLevel::Standard);
+
+        let mut snap_row = mk_row(BackupKind::Full, now, 256, false, None, None, true);
+        snap_row.verified_worm_level = WormProtectionLevel::SnapshotProtected;
+        let snap_chains = build_database_chain_overview(&[snap_row], 30, now);
+        assert!(!snap_chains[0].is_worm_locked);
+        assert_eq!(snap_chains[0].worm_locked_remaining_days, 0);
+        assert_eq!(
+            snap_chains[0].worm_level,
+            WormProtectionLevel::SnapshotProtected
+        );
 
         // Healthy LOG-ending chain where native `backup_start_utc < created_at_utc` MUST NOT flag LSN gap!
         let hf_ts = now - chrono::Duration::hours(3);

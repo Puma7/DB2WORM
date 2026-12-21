@@ -204,29 +204,44 @@ pub(super) fn render_restore_page(
                 .into_iter()
                 .take(24)
                 .map(|g| {
-                    let (worm_lock_badge_class, worm_lock_label) =
-                        if g.worm_level == WormProtectionLevel::Standard {
-                            let lbl = if locale == Locale::De {
+                    let (worm_lock_badge_class, worm_lock_label) = match g.worm_level {
+                        WormProtectionLevel::Standard => (
+                            "badge-info",
+                            if locale == Locale::De {
                                 "Änderbar (Standard)".to_string()
                             } else {
                                 "Mutable (Standard)".to_string()
-                            };
-                            ("badge-info", lbl)
-                        } else if g.is_worm_locked {
-                            let lbl = if locale == Locale::De {
-                                format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
+                            },
+                        ),
+                        WormProtectionLevel::SnapshotProtected => (
+                            "badge-info",
+                            if locale == Locale::De {
+                                "Snapshot-Schutz (kein WORM-Lock)".to_string()
                             } else {
-                                format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
-                            };
-                            ("badge-ok", lbl)
-                        } else {
-                            let lbl = if locale == Locale::De {
+                                "Snapshot-protected (no file WORM)".to_string()
+                            },
+                        ),
+                        WormProtectionLevel::Configured | WormProtectionLevel::Verified
+                            if g.is_worm_locked =>
+                        {
+                            (
+                                "badge-ok",
+                                if locale == Locale::De {
+                                    format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
+                                } else {
+                                    format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
+                                },
+                            )
+                        }
+                        WormProtectionLevel::Configured | WormProtectionLevel::Verified => (
+                            "badge-info",
+                            if locale == Locale::De {
                                 "Entsperrt (abgelaufen)".to_string()
                             } else {
                                 "Unlocked (expired)".to_string()
-                            };
-                            ("badge-info", lbl)
-                        };
+                            },
+                        ),
+                    };
                     let (status_badge_class, status_label) = if g.has_lsn_gap {
                         let lbl = if locale == Locale::De {
                             "⚠ LSN-Lücke".to_string()
@@ -257,10 +272,13 @@ pub(super) fn render_restore_page(
                             .to_string(),
                         size_label: format_bytes_human(g.total_archive_bytes),
                         storage_share_pct: g.storage_share_pct,
-                        worm_lock_expires_utc: if g.worm_level == WormProtectionLevel::Standard {
-                            "—".to_string()
-                        } else {
+                        worm_lock_expires_utc: if matches!(
+                            g.worm_level,
+                            WormProtectionLevel::Configured | WormProtectionLevel::Verified
+                        ) {
                             g.worm_lock_expires_utc.format("%Y-%m-%d").to_string()
+                        } else {
+                            "—".to_string()
                         },
                         worm_lock_badge_class,
                         worm_lock_label,
