@@ -1035,6 +1035,15 @@ pub(super) async fn config_rollback_handler(
     match res {
         Ok(Ok(outcome)) => {
             let meta = outcome.snapshot;
+            let mode_note = match (outcome.mode_preserved, ui_locale) {
+                (None, _) => "",
+                (Some(_), Locale::De) => {
+                    " Der Snapshot hatte einen anderen Betriebsmodus; der aktuelle Modus wurde beibehalten."
+                }
+                (Some(_), Locale::En) => {
+                    " The snapshot used a different operating mode; the current mode was kept."
+                }
+            };
             state.replace_config(outcome.restored_config);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -1050,7 +1059,7 @@ pub(super) async fn config_rollback_handler(
                     ),
                 ));
             }
-            let summary = match (ui_locale, outcome.pre_rollback_snapshot_saved) {
+            let mut summary = match (ui_locale, outcome.pre_rollback_snapshot_saved) {
                 (Locale::De, true) => format!(
                     "Konfiguration auf Snapshot '{}' ({}) zurückgesetzt. Der vorherige Stand wurde als 'pre-rollback'-Snapshot gesichert (op={op_id}).",
                     meta.id,
@@ -1072,6 +1081,7 @@ pub(super) async fn config_rollback_handler(
                     meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
                 ),
             };
+            summary.push_str(mode_note);
             Json(ConfigRollbackResponse {
                 ok: true,
                 rolled_back_to_id: Some(meta.id),
@@ -4079,9 +4089,11 @@ pub(super) async fn remove_database_handler(
     let mut candidate = current.clone();
     let name = form.name.trim().to_string();
     let before = candidate.databases.len();
-    candidate
-        .databases
-        .retain(|d| !d.name.eq_ignore_ascii_case(&name));
+    candidate.databases.retain(|d| match d.engine {
+        DatabaseEngine::MsSql => !d.name.eq_ignore_ascii_case(&name),
+        // PostgreSQL names are case-sensitive: `App` and `app` are different databases.
+        DatabaseEngine::PostgreSql => d.name != name,
+    });
     let removed = before.saturating_sub(candidate.databases.len());
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
@@ -5606,6 +5618,22 @@ pub(super) async fn save_server_and_smtp_handler(
     }
 }
 
+/// Resolves an optional path form field: a missing field keeps the saved value (older forms do not
+/// send it), while a submitted empty field clears it.
+fn submitted_path_or_previous(
+    body: &str,
+    field: &str,
+    previous: Option<&PathBuf>,
+) -> Option<PathBuf> {
+    match extract_urlencoded_field(body, field) {
+        None => previous.cloned(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        }
+    }
+}
+
 pub(super) async fn save_connection_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -5704,12 +5732,16 @@ pub(super) async fn save_connection_handler(
         encrypt_connection: get_b("encrypt_connection"),
         trust_server_certificate: engine == DatabaseEngine::MsSql
             && get_b("trust_server_certificate"),
-        ca_cert_path: get_s("ca_cert_path")
-            .map(PathBuf::from)
-            .or_else(|| prev.and_then(|p| p.ca_cert_path.clone())),
-        sql_server_staging_dir: get_s("sql_server_staging_dir")
-            .map(PathBuf::from)
-            .or_else(|| prev.and_then(|p| p.sql_server_staging_dir.clone())),
+        ca_cert_path: submitted_path_or_previous(
+            &body,
+            "ca_cert_path",
+            prev.and_then(|p| p.ca_cert_path.as_ref()),
+        ),
+        sql_server_staging_dir: submitted_path_or_previous(
+            &body,
+            "sql_server_staging_dir",
+            prev.and_then(|p| p.sql_server_staging_dir.as_ref()),
+        ),
         enabled: prev.is_none_or(|p| p.enabled),
     };
     let mut candidate = current.clone();

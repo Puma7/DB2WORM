@@ -76,6 +76,8 @@ pub(super) struct SetupTemplate {
     pub(super) seven_zip_secret_ready: bool,
     pub(super) telegram_secret_ready: bool,
     pub(super) db_secret_ready: bool,
+    pub(super) next_db_pw_key: String,
+    pub(super) next_hotspare_pw_key: String,
     pub(super) connections: Vec<DbmsConnectionView>,
     pub(super) catalog_dbs_json: String,
     pub(super) pg_archive_config_path: String,
@@ -302,6 +304,9 @@ pub(super) async fn setup_wizards_handler(
         .unwrap_or_default();
 
     let catalog_dbs_json = serde_json::to_string(&catalog_dbs).unwrap_or_else(|_| "[]".to_string());
+    let next_db_pw_key = next_free_db_password_key(&cfg_for_bg, DEFAULT_DB_PASSWORD_KEY);
+    let next_hotspare_pw_key =
+        next_free_db_password_key(&cfg_for_bg, DEFAULT_HOTSPARE_PASSWORD_KEY);
     let tmpl = SetupTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -399,7 +404,9 @@ pub(super) async fn setup_wizards_handler(
             .is_configured(),
         seven_zip_secret_ready: seven_zip_src.is_configured(),
         telegram_secret_ready: vault_snap.source_for(&tg_env).is_configured(),
-        db_secret_ready: vault_snap.source_for("DB2WORM_DB_PASSWORD").is_configured(),
+        db_secret_ready: vault_snap.source_for(&next_db_pw_key).is_configured(),
+        next_db_pw_key,
+        next_hotspare_pw_key,
         connections: build_connection_views_with_vault(&cfg_for_bg, &vault_snap),
         catalog_dbs_json,
         pg_archive_config_path: resolve_absolute_config_path_display(&state.config_path),
@@ -691,9 +698,9 @@ pub(super) async fn wizard_doctor_handler(
         .then(|| clean_opt(req.instance_name))
         .flatten();
     let default_pw_key = if wiz_mode == "hotspare" {
-        "DB2WORM_HOTSPARE_DB_PASSWORD"
+        DEFAULT_HOTSPARE_PASSWORD_KEY
     } else {
-        "DB2WORM_DB_PASSWORD"
+        DEFAULT_DB_PASSWORD_KEY
     };
     let pw_env = clean_opt(req.password_env).or_else(|| Some(default_pw_key.to_string()));
     if let Some(ref env_name) = pw_env
@@ -1559,6 +1566,87 @@ pub(super) fn unique_wizard_connection_id(
     base_slug.to_string()
 }
 
+const WIZARD_BACKUP_JOB_ID: &str = "wizard-backup-job";
+const WIZARD_HOTSPARE_TASK_ID: &str = "wizard-hotspare-task";
+
+/// Picks the config id a wizard writes for `conn_id`, given existing `(id, connection_id)` pairs.
+///
+/// Re-running a wizard for the same connection updates its own entry; running it for another server
+/// gets a new id, so the first server's job or task is never silently replaced (#140).
+fn wizard_entry_id(base: &str, conn_id: &str, existing: &[(&str, &str)]) -> String {
+    let is_wizard_id = |id: &str| {
+        id.get(..base.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(base))
+            && matches!(id.as_bytes().get(base.len()), None | Some(b'-'))
+    };
+    if let Some((id, _)) = existing
+        .iter()
+        .find(|(id, conn)| is_wizard_id(id) && conn.eq_ignore_ascii_case(conn_id))
+    {
+        return (*id).to_string();
+    }
+    let taken = |cand: &str| existing.iter().any(|(id, _)| id.eq_ignore_ascii_case(cand));
+    if !taken(base) {
+        return base.to_string();
+    }
+    let stem = format!("{base}-{}", slugify_id(conn_id));
+    let mut candidate = stem.clone();
+    let mut n = 2u32;
+    while taken(&candidate) {
+        candidate = format!("{stem}-{n}");
+        n += 1;
+    }
+    candidate
+}
+
+pub(super) fn wizard_backup_job_id(cfg: &DaemonConfig, conn_id: &str) -> String {
+    let existing: Vec<(&str, &str)> = cfg
+        .jobs
+        .iter()
+        .map(|j| (j.id.as_str(), j.connection_id.as_str()))
+        .collect();
+    wizard_entry_id(WIZARD_BACKUP_JOB_ID, conn_id, &existing)
+}
+
+fn wizard_hotspare_task_id(cfg: &DaemonConfig, conn_id: &str) -> String {
+    let existing: Vec<(&str, &str)> = cfg
+        .restore_tasks
+        .iter()
+        .map(|t| (t.id.as_str(), t.target_connection_id.as_str()))
+        .collect();
+    wizard_entry_id(WIZARD_HOTSPARE_TASK_ID, conn_id, &existing)
+}
+
+pub(super) const DEFAULT_DB_PASSWORD_KEY: &str = "DB2WORM_DB_PASSWORD";
+pub(super) const DEFAULT_HOTSPARE_PASSWORD_KEY: &str = "DB2WORM_HOTSPARE_DB_PASSWORD";
+
+/// Returns `base_key`, or the next free `<base_key>_<n>` when saved connections already use it, so
+/// onboarding a second server never overwrites the first server's password.
+pub(super) fn next_free_db_password_key(cfg: &DaemonConfig, base_key: &str) -> String {
+    let in_use = |key: &str| {
+        let matches = |env: Option<&str>| {
+            env.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_DB_PASSWORD_KEY)
+                .eq_ignore_ascii_case(key)
+        };
+        cfg.connections
+            .iter()
+            .any(|c| !c.windows_auth && matches(c.password_env.as_deref()))
+            || cfg
+                .databases
+                .iter()
+                .any(|d| !d.windows_auth && matches(d.password_env.as_deref()))
+    };
+    let mut key = base_key.to_string();
+    let mut n = 2u32;
+    while in_use(&key) {
+        key = format!("{base_key}_{n}");
+        n += 1;
+    }
+    key
+}
+
 pub(super) async fn wizard_apply_backup_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1804,28 +1892,44 @@ pub(super) async fn wizard_apply_backup_handler(
     } else {
         crate::config::PostgreSqlBackupMode::LogicalDump
     };
-    let job_id = "wizard-backup-job".to_string();
+    let job_id = wizard_backup_job_id(&candidate, &conn_id);
+    // Re-running the wizard only updates what it asks for and keeps later customizations
+    // (notifications, scripts, compression level, advanced options).
+    let prev_job = candidate
+        .jobs
+        .iter()
+        .find(|j| j.id.eq_ignore_ascii_case(&job_id))
+        .cloned();
+    let default_job_name = if job_id == WIZARD_BACKUP_JOB_ID {
+        format!("{} Backup", candidate.server.server_name)
+    } else {
+        format!("{conn_name} Backup")
+    };
+    let prev = prev_job.unwrap_or_else(|| BackupJobConfig {
+        name: default_job_name,
+        ..BackupJobConfig::default()
+    });
     let new_job = BackupJobConfig {
         id: job_id.clone(),
-        name: format!("{} Backup", candidate.server.server_name),
+        name: prev.name,
         enabled: true,
         connection_id: conn_id,
         selection_mode,
         selected_databases: selected_dbs,
         destination_label: candidate.storage.target_id.clone(),
         estimated_db_size_gb: req.estimated_db_size_gb.filter(|&v| v > 0),
-        show_system_databases: false,
+        show_system_databases: prev.show_system_databases,
         schedule: job_sched,
-        notifications: JobNotificationConfig::default(),
+        notifications: prev.notifications,
         compression: CompressionOptions {
             encrypt: candidate.encrypt_archives,
-            ..CompressionOptions::default()
+            ..prev.compression
         },
-        scripts: CustomScriptsConfig::default(),
+        scripts: prev.scripts,
         options: JobOptionsConfig {
             verify_after_backup: req.verify_after_backup.unwrap_or(false),
             pg_backup_mode,
-            ..JobOptionsConfig::default()
+            ..prev.options
         },
     };
     if let Some(slot) = candidate
@@ -2185,7 +2289,7 @@ pub(super) async fn wizard_apply_hotspare_handler(
     }
     let poll_interval_minutes = req.poll_interval_minutes.unwrap_or(10).clamp(1, 1440);
     let checkdb_hour_utc = req.checkdb_hour_utc.map(|h| h.min(23));
-    let task_id = "wizard-hotspare-task".to_string();
+    let task_id = wizard_hotspare_task_id(&candidate, &conn_id);
     let new_task = RestoreMirrorTaskConfig {
         id: task_id.clone(),
         name: format!("Hotspare Mirror ({})", candidate.server.server_name),

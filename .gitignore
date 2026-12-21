@@ -28,3 +28,6 @@ __pycache__/
 .env.*
 secrets/
 staging/
+
+# Default data directory created by a bare `db2wormd` or test run
+db2worm-data/

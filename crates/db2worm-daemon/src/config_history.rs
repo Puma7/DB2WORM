@@ -62,6 +62,8 @@ pub struct ConfigRollbackOutcome {
     pub snapshot: ConfigSnapshotMeta,
     pub restored_config: DaemonConfig,
     pub pre_rollback_snapshot_saved: bool,
+    /// Set when the snapshot carried a different operating mode and the live mode was kept.
+    pub mode_preserved: Option<crate::OperatingMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -574,7 +576,17 @@ pub fn rollback_config_to_snapshot(
     };
 
     // Load & semantically validate the target snapshot BEFORE touching the live `db2worm.toml`.
-    let (meta, _raw, restored_cfg) = load_config_snapshot_unlocked(data_dir, &target_id)?;
+    let (meta, _raw, mut restored_cfg) = load_config_snapshot_unlocked(data_dir, &target_id)?;
+    // A rollback never switches the operating mode: TEST -> PRODUCTION must pass the guided cutover,
+    // and PRODUCTION -> TEST would silently stop DIFF/LOG backups. An unreadable live config
+    // (emergency rescue) keeps the snapshot's mode.
+    let mode_preserved = match DaemonConfig::load_unvalidated(config_path) {
+        Ok(live) if live.mode != restored_cfg.mode => {
+            restored_cfg.mode = live.mode;
+            Some(live.mode)
+        }
+        _ => None,
+    };
     restored_cfg.validate()?;
 
     // Snapshot the current config as `pre-rollback` so the rollback itself can be undone.
@@ -598,6 +610,7 @@ pub fn rollback_config_to_snapshot(
         snapshot: meta,
         restored_config: restored_cfg,
         pre_rollback_snapshot_saved,
+        mode_preserved,
     })
 }
 
@@ -705,6 +718,52 @@ mod tests {
         let undone = rollback_config_to_snapshot(&data_dir, &cfg_path, None).unwrap();
         assert!(undone.pre_rollback_snapshot_saved);
         assert_eq!(undone.restored_config.server.server_name, "sql-prod-13");
+    }
+
+    #[test]
+    fn rollback_never_switches_operating_mode_but_rescue_of_broken_config_does() {
+        use crate::OperatingMode;
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("db2worm.toml");
+        let mut old = sample_cfg(&data_dir, "old-server", 30);
+        old.mode = OperatingMode::Test;
+        old.save(&cfg_path).unwrap();
+        let snap = capture_config_snapshot(&data_dir, &cfg_path, "settings save")
+            .unwrap()
+            .unwrap();
+        let mut live = sample_cfg(&data_dir, "live-server", 30);
+        live.mode = OperatingMode::Production;
+        live.encrypt_archives = false;
+        live.save(&cfg_path).unwrap();
+        // The restored config must be valid in the preserved Production mode.
+        let err = rollback_config_to_snapshot(&data_dir, &cfg_path, Some(&snap.id));
+        assert!(
+            matches!(err, Err(ConfigHistoryError::Config(_))),
+            "encrypted Production without a confirmed recovery key must stay rejected"
+        );
+        assert_eq!(DaemonConfig::load(&cfg_path).unwrap().mode, live.mode);
+
+        old.encrypt_archives = false;
+        old.save(&cfg_path).unwrap();
+        let plain = capture_config_snapshot(&data_dir, &cfg_path, "settings save")
+            .unwrap()
+            .unwrap();
+        live.save(&cfg_path).unwrap();
+        let kept = rollback_config_to_snapshot(&data_dir, &cfg_path, Some(&plain.id)).unwrap();
+        assert_eq!(kept.mode_preserved, Some(OperatingMode::Production));
+        assert_eq!(kept.restored_config.server.server_name, "old-server");
+        assert_eq!(
+            DaemonConfig::load(&cfg_path).unwrap().mode,
+            OperatingMode::Production
+        );
+
+        std::fs::write(&cfg_path, "not [ toml").unwrap();
+        let rescued = rollback_config_to_snapshot(&data_dir, &cfg_path, Some(&plain.id)).unwrap();
+        assert_eq!(rescued.mode_preserved, None);
+        assert_eq!(rescued.restored_config.mode, OperatingMode::Test);
+        let unchanged = rollback_config_to_snapshot(&data_dir, &cfg_path, Some(&plain.id)).unwrap();
+        assert_eq!(unchanged.mode_preserved, None);
     }
 
     #[test]
