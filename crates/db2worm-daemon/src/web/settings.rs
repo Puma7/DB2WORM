@@ -250,6 +250,9 @@ pub(super) async fn save_settings_handler(
             _ => None,
         };
     }
+    if form.s3_ca_cert_path.is_some() {
+        candidate.storage.s3_ca_cert_path = clean_opt(form.s3_ca_cert_path).map(PathBuf::from);
+    }
     if let Some(st) = form.storage_type.as_deref().map(str::trim) {
         match st.to_ascii_lowercase().as_str() {
             "smb" => {
@@ -628,6 +631,446 @@ pub(super) async fn delete_secret_handler(
             operation_id: op_id.to_string(),
         })
         .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SecretVerifyFingerprintRequest {
+    pub(super) csrf_token: Option<String>,
+    pub(super) key_name: Option<String>,
+    pub(super) candidate_secret: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct SecretVerifyFingerprintResponse {
+    pub(super) ok: bool,
+    pub(super) configured: bool,
+    pub(super) matched: bool,
+    pub(super) key_name: String,
+    pub(super) source: String,
+    pub(super) expected_fingerprint: Option<String>,
+    pub(super) candidate_fingerprint: Option<String>,
+    pub(super) summary: String,
+    pub(super) operation_id: String,
+}
+
+pub(super) async fn verify_secret_fingerprint_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SecretVerifyFingerprintRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+
+    if state.is_key_verify_rate_limited() {
+        let summary = match ui_locale {
+            Locale::De => {
+                "Zu viele Fehlversuche bei der Schlüsselprüfung — bitte in wenigen Minuten erneut versuchen."
+                    .to_string()
+            }
+            Locale::En => {
+                "Too many failed key verification attempts — please wait a few minutes before retrying."
+                    .to_string()
+            }
+        };
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(SecretVerifyFingerprintResponse {
+                ok: false,
+                configured: true,
+                matched: false,
+                key_name: "DB2WORM_7Z_PASSWORD".to_string(),
+                source: "rate_limited".to_string(),
+                expected_fingerprint: None,
+                candidate_fingerprint: None,
+                summary,
+                operation_id: op_id.to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let raw_key = req
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("DB2WORM_7Z_PASSWORD")
+        .to_string();
+    let clean_key = match validate_secret_key(&raw_key) {
+        Ok(k) => k,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(SecretVerifyFingerprintResponse {
+                    ok: false,
+                    configured: false,
+                    matched: false,
+                    key_name: raw_key,
+                    source: "invalid".to_string(),
+                    expected_fingerprint: None,
+                    candidate_fingerprint: None,
+                    summary: err.to_string(),
+                    operation_id: op_id.to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    // Wrap immediately in `SecretString` (zeroized on drop); never logged or persisted.
+    let candidate = SecretString::new(req.candidate_secret);
+    if candidate.expose().is_empty() {
+        let summary = match ui_locale {
+            Locale::De => {
+                "Bitte gib dein extern gespeichertes Passwort zur Prüfung ein.".to_string()
+            }
+            Locale::En => "Please enter your off-server backup password to verify.".to_string(),
+        };
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SecretVerifyFingerprintResponse {
+                ok: false,
+                configured: false,
+                matched: false,
+                key_name: clean_key,
+                source: "missing".to_string(),
+                expected_fingerprint: None,
+                candidate_fingerprint: None,
+                summary,
+                operation_id: op_id.to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let data_dir = cfg.data_dir.clone();
+    let key_for_bg = clean_key.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        let vault = SecretVault::load(&data_dir).unwrap_or_default();
+        let (src, stored_opt) = vault.resolve_with_source(&key_for_bg, |k| std::env::var(k).ok());
+        let cand_fp = compute_key_check_fingerprint(&candidate);
+        match stored_opt {
+            Some(stored) => {
+                let exp_fp = compute_key_check_fingerprint(&stored);
+                let matched =
+                    constant_time_eq(stored.expose().as_bytes(), candidate.expose().as_bytes());
+                (src, true, matched, Some(exp_fp), Some(cand_fp))
+            }
+            None => (src, false, false, None, Some(cand_fp)),
+        }
+    })
+    .await;
+
+    let Ok((src, configured, matched, expected_fp, candidate_fp)) = verify_res else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SecretVerifyFingerprintResponse {
+                ok: false,
+                configured: false,
+                matched: false,
+                key_name: clean_key,
+                source: "error".to_string(),
+                expected_fingerprint: None,
+                candidate_fingerprint: None,
+                summary: "Key verification task failed.".to_string(),
+                operation_id: op_id.to_string(),
+            }),
+        )
+            .into_response();
+    };
+
+    if configured && !matched {
+        state.record_key_verify_failure();
+    } else if matched {
+        state.clear_key_verify_failures();
+    }
+
+    {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let evt = if matched {
+            AuditEvent::success(
+                op_id,
+                "secrets.verify_fingerprint",
+                format!(
+                    "Verified off-server copy of '{clean_key}' against active {} secret (fingerprint={})",
+                    src.as_str(),
+                    expected_fp.as_deref().unwrap_or("-")
+                ),
+            )
+        } else {
+            AuditEvent::failure(
+                op_id,
+                "secrets.verify_fingerprint",
+                if configured {
+                    "E_KEY_MISMATCH"
+                } else {
+                    "E_KEY_NOT_CONFIGURED"
+                },
+                format!(
+                    "Off-server key verification for '{clean_key}' did not match (configured={configured})"
+                ),
+            )
+        };
+        let _ = cat.record_audit_event(&evt);
+    }
+
+    let summary = match (ui_locale, configured, matched) {
+        (Locale::De, true, true) => format!(
+            "Übereinstimmung bestätigt! Dein eingegebenes Passwort stimmt exakt mit dem aktiven Schlüssel '{}' überein (Prüfsumme {}).",
+            clean_key,
+            expected_fp.as_deref().unwrap_or("-")
+        ),
+        (Locale::En, true, true) => format!(
+            "Exact match verified! Your entered passphrase matches active secret '{}' (fingerprint {}).",
+            clean_key,
+            expected_fp.as_deref().unwrap_or("-")
+        ),
+        (Locale::De, true, false) => format!(
+            "Keine Übereinstimmung! Eingegebene Prüfsumme {} ≠ aktive Prüfsumme {}. Bitte Passwortmanager-Eintrag prüfen, bevor du in Produktion gehst!",
+            candidate_fp.as_deref().unwrap_or("-"),
+            expected_fp.as_deref().unwrap_or("-")
+        ),
+        (Locale::En, true, false) => format!(
+            "Mismatch! Entered fingerprint {} ≠ active fingerprint {}. Check your password manager entry before enabling Production!",
+            candidate_fp.as_deref().unwrap_or("-"),
+            expected_fp.as_deref().unwrap_or("-")
+        ),
+        (Locale::De, false, _) => format!(
+            "Schlüssel '{clean_key}' ist derzeit weder im Tresor noch als Umgebungsvariable hinterlegt."
+        ),
+        (Locale::En, false, _) => {
+            format!("Secret '{clean_key}' is not configured in Vault or environment yet.")
+        }
+    };
+
+    Json(SecretVerifyFingerprintResponse {
+        ok: true,
+        configured,
+        matched,
+        key_name: clean_key,
+        source: src.as_str().to_string(),
+        expected_fingerprint: expected_fp,
+        candidate_fingerprint: candidate_fp,
+        summary,
+        operation_id: op_id.to_string(),
+    })
+    .into_response()
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ConfigHistoryDiffResponse {
+    pub(super) ok: bool,
+    pub(super) id: String,
+    pub(super) created_at_utc: String,
+    pub(super) reason: String,
+    pub(super) sha256_prefix: String,
+    pub(super) has_changes: bool,
+    pub(super) lines: Vec<ConfigDiffLine>,
+    pub(super) error: Option<String>,
+    pub(super) operation_id: String,
+}
+
+pub(super) async fn config_history_diff_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(snapshot_id): AxumPath<String>,
+) -> Response {
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let data_dir = cfg.data_dir.clone();
+    let id_for_bg = snapshot_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        build_redacted_rollback_diff(&data_dir, &cfg, &id_for_bg)
+    })
+    .await;
+
+    match res {
+        Ok(Ok((meta, lines, has_changes))) => Json(ConfigHistoryDiffResponse {
+            ok: true,
+            id: meta.id,
+            created_at_utc: meta
+                .created_at_utc
+                .format("%Y-%m-%d %H:%M:%S UTC")
+                .to_string(),
+            reason: meta.reason,
+            sha256_prefix: meta.sha256_prefix,
+            has_changes,
+            lines,
+            error: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response(),
+        Ok(Err(err)) => {
+            let status = match err {
+                crate::config_history::ConfigHistoryError::InvalidId(_) => StatusCode::BAD_REQUEST,
+                crate::config_history::ConfigHistoryError::NotFound(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (
+                status,
+                Json(ConfigHistoryDiffResponse {
+                    ok: false,
+                    id: snapshot_id,
+                    created_at_utc: String::new(),
+                    reason: String::new(),
+                    sha256_prefix: String::new(),
+                    has_changes: false,
+                    lines: Vec::new(),
+                    error: Some(err.to_string()),
+                    operation_id: op_id.to_string(),
+                }),
+            )
+                .into_response()
+        }
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ConfigHistoryDiffResponse {
+                ok: false,
+                id: snapshot_id,
+                created_at_utc: String::new(),
+                reason: String::new(),
+                sha256_prefix: String::new(),
+                has_changes: false,
+                lines: Vec::new(),
+                error: Some(format!("Diff task failed: {join_err}")),
+                operation_id: op_id.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ConfigRollbackRequest {
+    pub(super) csrf_token: Option<String>,
+    pub(super) id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ConfigRollbackResponse {
+    pub(super) ok: bool,
+    pub(super) rolled_back_to_id: Option<String>,
+    pub(super) summary: String,
+    pub(super) operation_id: String,
+}
+
+pub(super) async fn config_rollback_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ConfigRollbackRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&current, &headers, None);
+    let data_dir = current.data_dir.clone();
+    let cfg_path = state.config_path.clone();
+    let requested_id = req.id.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let mut outcome =
+            rollback_config_to_snapshot(&data_dir, &cfg_path, requested_id.as_deref())?;
+        crate::anchor_relative_data_dir(&mut outcome.restored_config, &cfg_path);
+        Ok::<_, crate::config_history::ConfigHistoryError>(outcome)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(outcome)) => {
+            let meta = outcome.snapshot;
+            state.replace_config(outcome.restored_config);
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "config.rollback",
+                    format!(
+                        "Rolled back db2worm.toml to snapshot '{}' (created={}, reason={}, pre_rollback_saved={})",
+                        meta.id,
+                        meta.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC"),
+                        meta.reason,
+                        outcome.pre_rollback_snapshot_saved
+                    ),
+                ));
+            }
+            let summary = match (ui_locale, outcome.pre_rollback_snapshot_saved) {
+                (Locale::De, true) => format!(
+                    "Konfiguration auf Snapshot '{}' ({}) zurückgesetzt. Der vorherige Stand wurde als 'pre-rollback'-Snapshot gesichert (op={op_id}).",
+                    meta.id,
+                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                ),
+                (Locale::De, false) => format!(
+                    "Konfiguration auf Snapshot '{}' ({}) zurückgesetzt (op={op_id}).",
+                    meta.id,
+                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                ),
+                (Locale::En, true) => format!(
+                    "Configuration rolled back to snapshot '{}' ({}). Your previous config was saved as a 'pre-rollback' snapshot (op={op_id}).",
+                    meta.id,
+                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                ),
+                (Locale::En, false) => format!(
+                    "Configuration rolled back to snapshot '{}' ({}) (op={op_id}).",
+                    meta.id,
+                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                ),
+            };
+            Json(ConfigRollbackResponse {
+                ok: true,
+                rolled_back_to_id: Some(meta.id),
+                summary,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Ok(Err(err)) => {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "config.rollback",
+                    "E_CONFIG_ROLLBACK",
+                    err.to_string(),
+                ));
+            }
+            let status = match err {
+                crate::config_history::ConfigHistoryError::InvalidId(_)
+                | crate::config_history::ConfigHistoryError::EmptyHistory
+                | crate::config_history::ConfigHistoryError::Config(_)
+                | crate::config_history::ConfigHistoryError::TomlParse(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                crate::config_history::ConfigHistoryError::NotFound(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (
+                status,
+                Json(ConfigRollbackResponse {
+                    ok: false,
+                    rolled_back_to_id: None,
+                    summary: format!("Rollback rejected: {err} (op={op_id})"),
+                    operation_id: op_id.to_string(),
+                }),
+            )
+                .into_response()
+        }
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ConfigRollbackResponse {
+                ok: false,
+                rolled_back_to_id: None,
+                summary: format!("Rollback task failed: {join_err} (op={op_id})"),
+                operation_id: op_id.to_string(),
+            }),
+        )
+            .into_response(),
     }
 }
 
@@ -1241,6 +1684,9 @@ pub(super) async fn test_storage_connection_handler(
     if req.s3_bucket.is_some() {
         test_cfg.storage.s3_bucket = clean_opt(req.s3_bucket);
     }
+    if req.s3_ca_cert_path.is_some() {
+        test_cfg.storage.s3_ca_cert_path = clean_opt(req.s3_ca_cert_path).map(PathBuf::from);
+    }
     if let Some(raw_sub) = req.subdir {
         test_cfg.storage.subdir = raw_sub.trim().to_string();
     }
@@ -1249,6 +1695,7 @@ pub(super) async fn test_storage_connection_handler(
             "smb" => {
                 test_cfg.storage.local_path = None;
                 test_cfg.storage.s3_endpoint = None;
+                test_cfg.storage.s3_ca_cert_path = None;
             }
             "s3" => {
                 test_cfg.storage.local_path = None;
@@ -1257,6 +1704,7 @@ pub(super) async fn test_storage_connection_handler(
             "local" => {
                 test_cfg.storage.smb_unc = None;
                 test_cfg.storage.s3_endpoint = None;
+                test_cfg.storage.s3_ca_cert_path = None;
             }
             _ => {}
         }
@@ -1287,7 +1735,8 @@ pub(super) async fn test_storage_connection_handler(
             .as_deref()
             .map(str::trim)
             .zip(saved_cfg.storage.s3_bucket.as_deref().map(str::trim))
-            .is_some_and(|(a, b)| a == b);
+            .is_some_and(|(a, b)| a == b)
+        && test_cfg.storage.s3_ca_cert_path == saved_cfg.storage.s3_ca_cert_path;
 
     let smb_pw_once = req
         .smb_password_once
@@ -4080,40 +4529,7 @@ pub(super) async fn test_upload_action_handler(
 }
 
 pub(super) fn redact_config_for_preview(cfg: &DaemonConfig) -> String {
-    let mut redacted = cfg.clone();
-    redacted.storage.s3_endpoint = redacted
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .map(redact_url_for_log);
-    redacted.notify.webhook_urls = redacted
-        .notify
-        .webhook_urls
-        .iter()
-        .map(|u| redact_url_for_log(u))
-        .collect();
-    redacted.notify.dead_man_switch_url = redacted
-        .notify
-        .dead_man_switch_url
-        .as_deref()
-        .map(redact_url_for_log);
-    if let Some(ref mut smtp) = redacted.notify.smtp {
-        smtp.password = None;
-    }
-    if let Some(ref mut tg) = redacted.notify.telegram {
-        tg.bot_token = None;
-        tg.api_base_url = tg.api_base_url.as_deref().map(redact_url_for_log);
-    }
-    for job in &mut redacted.jobs {
-        job.notifications.dead_man_switch_url = job
-            .notifications
-            .dead_man_switch_url
-            .as_deref()
-            .map(redact_url_for_log);
-    }
-    redacted
-        .to_pretty_toml()
-        .unwrap_or_else(|e| format!("# error rendering config: {e}"))
+    redact_config_for_display(cfg)
 }
 
 pub(super) fn render_settings_page(
@@ -4260,8 +4676,24 @@ pub(super) fn render_settings_page(
     let s3_ak_src = vault_snap.source_for(s3_ak_env);
     let s3_sk_src = vault_snap.source_for(s3_sk_env);
     let s3_keys_env_set = s3_ak_src.is_configured() && s3_sk_src.is_configured();
-    let seven_zip_src = vault_snap.source_for("DB2WORM_7Z_PASSWORD");
+    let (seven_zip_src, seven_zip_secret) =
+        vault_snap.resolve_with_source("DB2WORM_7Z_PASSWORD", |k| std::env::var(k).ok());
     let seven_zip_password_env_set = seven_zip_src.is_configured();
+    let archive_key_fingerprint = seven_zip_secret
+        .as_ref()
+        .map(compute_key_check_fingerprint)
+        .unwrap_or_default();
+    let config_snapshots: Vec<ConfigSnapshotView> = list_config_snapshots(&cfg.data_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| ConfigSnapshotView {
+            id: s.id,
+            created_utc: s.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            reason: s.reason,
+            size_bytes: s.size_bytes,
+            sha256_prefix: s.sha256_prefix,
+        })
+        .collect();
     let vault_keys = vault_snap.keys();
     let vault_file_display = vault_file_path(&cfg.data_dir).display().to_string();
     let has_enabled_targets =
@@ -4529,6 +4961,14 @@ pub(super) fn render_settings_page(
             None => "",
         }
         .to_string(),
+        cfg_s3_ca_cert_path: cfg
+            .storage
+            .s3_ca_cert_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        archive_key_fingerprint,
+        config_snapshots,
         cfg_subdir: cfg.storage.subdir.clone(),
         cfg_webhook_urls: cfg.notify.webhook_urls.join("\n"),
         cfg_telegram_chat_id,

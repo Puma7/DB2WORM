@@ -29,7 +29,7 @@ use db2worm_db_postgres::{
 };
 use db2worm_notify::{
     DEFAULT_TELEGRAM_BOT_TOKEN_ENV, NotificationMessage, Notifier, NotifyConfig, SmtpConfig,
-    SmtpTlsMode, TelegramConfig, redact_url_for_log, validate_telegram_chat_id,
+    SmtpTlsMode, TelegramConfig, validate_telegram_chat_id,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_best_reachable_from_manifests,
@@ -51,6 +51,10 @@ use crate::config::{
     DaemonConfig, DatabaseTargetConfig, LZLAB_SELFTEST_CACHE_FILE, OperatingMode, RemoteVerifyMode,
     SmbTransportEncryption, Theme, UpdateChannel, extract_tailscale_ip_from_storage,
     is_loopback_bind, resolve_lzlab_archiver,
+};
+use crate::config_history::{
+    ConfigDiffLine, build_redacted_rollback_diff, capture_config_snapshot_if_changed,
+    list_config_snapshots, redact_config_for_display, rollback_config_to_snapshot,
 };
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
 use crate::doctor::{
@@ -77,8 +81,9 @@ use crate::pipeline::{
     upload_worm_test_file,
 };
 use crate::recovery_sheet::{
-    RecoverySheetFormat, build_restore_prepare_cli_command, default_recovery_sheet_filename,
-    generate_recovery_sheet, render_recovery_sheet_html, render_recovery_sheet_markdown,
+    RecoverySheetFormat, build_restore_prepare_cli_command, compute_key_check_fingerprint,
+    default_recovery_sheet_filename, generate_recovery_sheet, render_recovery_sheet_html,
+    render_recovery_sheet_markdown,
 };
 use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
@@ -119,6 +124,7 @@ const MAX_ACTIVE_SESSIONS: usize = 64;
 const SESSION_TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
 const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
 const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
+const KEY_VERIFY_RATE_LIMIT_MAX_FAILURES: usize = 20;
 const LOGIN_RATE_LIMIT_MAX_BUCKETS: usize = 1024;
 const LOGIN_RATE_LIMIT_OVERFLOW_KEY: &str = "__overflow__";
 const RATE_LIMIT_AUDIT_COOLDOWN: Duration = Duration::from_secs(60);
@@ -220,14 +226,29 @@ async fn app_js_handler(headers: HeaderMap, Query(query): Query<AssetQuery>) -> 
     )
 }
 
-/// Offloads blocking `DaemonConfig::save` (`sync_all()`) off Tokio async worker threads (#104).
+/// Offloads blocking `DaemonConfig::save` (`sync_all()`) off Tokio async worker threads (#104),
+/// automatically capturing a rotated snapshot of the prior on-disk `db2worm.toml` whenever valid
+/// changes are about to be persisted.
 async fn save_config_async(
     cfg: DaemonConfig,
     path: PathBuf,
 ) -> Result<(), crate::config::ConfigError> {
-    tokio::task::spawn_blocking(move || cfg.save(&path))
-        .await
-        .map_err(|e| crate::config::ConfigError::Io(std::io::Error::other(e.to_string())))?
+    tokio::task::spawn_blocking(move || {
+        cfg.validate()?;
+        if let Ok(next_toml) = cfg.to_pretty_toml()
+            && let Err(err) =
+                capture_config_snapshot_if_changed(&cfg.data_dir, &path, &next_toml, "web-save")
+        {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed capturing automatic db2worm.toml snapshot before save"
+            );
+        }
+        cfg.save(&path)
+    })
+    .await
+    .map_err(|e| crate::config::ConfigError::Io(std::io::Error::other(e.to_string())))?
 }
 
 fn host_health_cache_key(cfg: &DaemonConfig) -> String {
@@ -276,6 +297,8 @@ pub struct AppState {
     pub session_tokens: Mutex<VecDeque<(String, Instant)>>,
     /// Bounded per-client-IP sliding-window timestamps of failed `/login` or API token attempts (#57, #119).
     login_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Sliding-window timestamps of failed Recovery-Key-Check verification attempts (anti-brute-force).
+    key_verify_failures: Mutex<VecDeque<Instant>>,
     /// Per-client-IP cooldown timestamps throttling `auth.rate_limited` audit inserts (#57).
     rate_limit_audit_last: Mutex<HashMap<String, Instant>>,
     /// Cooldown timestamp so repeated brute-force login failures emit at most one external alert per window.
@@ -323,6 +346,7 @@ impl AppState {
             admin_token,
             session_tokens: Mutex::new(VecDeque::new()),
             login_failures: Mutex::new(HashMap::new()),
+            key_verify_failures: Mutex::new(VecDeque::new()),
             rate_limit_audit_last: Mutex::new(HashMap::new()),
             last_auth_alert_at: Mutex::new(None),
             active_worm_probes: Arc::new(Mutex::new(HashSet::new())),
@@ -550,6 +574,33 @@ impl AppState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(client_key);
+    }
+
+    fn is_key_verify_rate_limited(&self) -> bool {
+        let now = Instant::now();
+        let mut q = self
+            .key_verify_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        q.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+        q.len() >= KEY_VERIFY_RATE_LIMIT_MAX_FAILURES
+    }
+
+    fn record_key_verify_failure(&self) {
+        let now = Instant::now();
+        let mut q = self
+            .key_verify_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        q.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+        q.push_back(now);
+    }
+
+    fn clear_key_verify_failures(&self) {
+        self.key_verify_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     /// Returns a zero-copy shared reference (`Arc<DaemonConfig>`) to the active configuration,
@@ -894,6 +945,7 @@ pub struct SettingsForm {
     pub s3_region: Option<String>,
     pub s3_bucket: Option<String>,
     pub s3_object_lock_mode: Option<String>,
+    pub s3_ca_cert_path: Option<String>,
     pub subdir: Option<String>,
     pub webhook_url: Option<String>,
     pub webhook_urls: Option<String>,
@@ -939,6 +991,7 @@ pub struct StorageTestRequest {
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
     pub s3_bucket: Option<String>,
+    pub s3_ca_cert_path: Option<String>,
     pub s3_access_key_once: Option<String>,
     pub s3_secret_key_once: Option<String>,
     pub subdir: Option<String>,
@@ -1733,6 +1786,9 @@ struct SettingsTemplate {
     cfg_s3_region: String,
     cfg_s3_bucket: String,
     cfg_s3_object_lock_mode: String,
+    cfg_s3_ca_cert_path: String,
+    archive_key_fingerprint: String,
+    config_snapshots: Vec<ConfigSnapshotView>,
     cfg_subdir: String,
     cfg_webhook_urls: String,
     cfg_telegram_chat_id: String,
@@ -1742,6 +1798,14 @@ struct SettingsTemplate {
     config_toml: String,
     systemd_unit: String,
     windows_cmds: String,
+}
+
+struct ConfigSnapshotView {
+    id: String,
+    created_utc: String,
+    reason: String,
+    size_bytes: u64,
+    sha256_prefix: String,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -1819,6 +1883,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/settings/databases/remove", post(remove_database_handler))
         .route("/api/secrets/save", post(save_secret_handler))
         .route("/api/secrets/delete", post(delete_secret_handler))
+        .route(
+            "/api/secrets/verify-fingerprint",
+            post(verify_secret_fingerprint_handler),
+        )
+        .route(
+            "/api/config/history/{id}/diff",
+            get(config_history_diff_handler),
+        )
+        .route("/api/config/rollback", post(config_rollback_handler))
         .route("/api/updates/check", post(check_updates_handler))
         .route("/api/updates/apply", post(apply_update_handler))
         .route("/api/lzlab/test", post(test_lzlab_handler))

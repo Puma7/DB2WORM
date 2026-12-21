@@ -1331,6 +1331,37 @@ dialog.confirm-dialog .dialog-actions {
   flex-wrap: wrap;
   margin-top: 16px;
 }
+dialog.confirm-dialog-wide {
+  max-width: 720px;
+}
+.config-diff-box {
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  padding: 10px 12px;
+  margin-top: 10px;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  white-space: pre;
+}
+.config-diff-line {
+  display: block;
+  padding: 0 4px;
+}
+.config-diff-line.is-added {
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--ok);
+}
+.config-diff-line.is-removed {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--err);
+}
+.config-diff-line.is-context {
+  color: var(--muted);
+}
 
 /* Native <progress> live transfer telemetry (Modern Web Guidance) */
 .transfer-box {

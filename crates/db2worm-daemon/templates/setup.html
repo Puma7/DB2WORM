@@ -508,6 +508,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <input id="w1_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" placeholder="db2worm-immutable" />
         </div>
         <div class="field" style="grid-column:1 / -1;">
+          <label class="field-label" for="w1_s3_ca_cert_path">
+            {% if is_de %}S3 CA-Zertifikat PEM (Optional · Self-Hosted PKI){% else %}S3 Custom CA Certificate PEM (Optional · Self-Hosted PKI){% endif %}
+          </label>
+          <input id="w1_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="/etc/db2worm/certs/s3-ca.crt" autocorrect="off" autocapitalize="none" spellcheck="false" />
+        </div>
+        <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
             <div class="field">
               <label class="field-label" for="w1_s3_ak">S3 Access Key (<code>{{ s3_access_key_env }}</code>)</label>
@@ -596,6 +602,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_7Z_PASSWORD', 'w1_enc_pw', 'w1-enc-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
           </div>
           <div id="w1-enc-res" class="inline-result" role="status" aria-live="polite"></div>
+          <div class="btn-row" style="margin-top:8px; align-items:center;">
+            <button type="button" class="btn-secondary btn-sm" id="w1-btn-verify-key">
+              🔑 {% if is_de %}Wiederherstellungsschlüssel gegenprüfen{% else %}Verify Off-Server Recovery Key{% endif %}
+            </button>
+            {% if !archive_key_fingerprint.is_empty() %}
+            <span class="small muted">{% if is_de %}Prüfsumme:{% else %}Fingerprint:{% endif %} <code id="w1-active-key-fp">{{ archive_key_fingerprint }}</code></span>
+            {% endif %}
+          </div>
           <label class="check-row" style="margin-top:8px;">
             <input id="w1_key_confirmed" type="checkbox"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
             <span>{% if is_de %}Bestätigt: Ich habe mein Archiv-Passwort (DB2WORM_7Z_PASSWORD) sicher außerhalb dieses Servers notiert (Pflicht für verschlüsselten Produktivbetrieb){% else %}Confirmed: I saved my archive password (DB2WORM_7Z_PASSWORD) safely off-server (required for encrypted Production mode){% endif %}</span>
@@ -825,6 +839,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field"><label class="field-label" for="w2_s3_endpoint">S3 Endpoint</label><input id="w2_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" oninput="syncWizTsIp('w2', true)" /></div>
         <div class="field"><label class="field-label" for="w2_s3_region">S3 Region</label><input id="w2_s3_region" type="text" value="{{ cfg_s3_region }}" /></div>
         <div class="field"><label class="field-label" for="w2_s3_bucket">S3 Bucket</label><input id="w2_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" /></div>
+        <div class="field" style="grid-column:1 / -1;">
+          <label class="field-label" for="w2_s3_ca_cert_path">{% if is_de %}S3 CA-Zertifikat PEM (Optional){% else %}S3 Custom CA Cert PEM (Optional){% endif %}</label>
+          <input id="w2_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="/etc/db2worm/certs/s3-ca.crt" autocorrect="off" autocapitalize="none" spellcheck="false" />
+        </div>
         <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
             <div class="field">
@@ -1189,6 +1207,10 @@ ELSE
         <div class="field"><label class="field-label" for="w3_s3_region">S3 Region</label><input id="w3_s3_region" type="text" value="{{ cfg_s3_region }}" oninput="invalidateW3Plan()" /></div>
         <div class="field"><label class="field-label" for="w3_s3_bucket">S3 Bucket</label><input id="w3_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" oninput="invalidateW3Plan()" /></div>
         <div class="field" style="grid-column:1 / -1;">
+          <label class="field-label" for="w3_s3_ca_cert_path">{% if is_de %}S3 CA-Zertifikat PEM (Optional){% else %}S3 Custom CA Cert PEM (Optional){% endif %}</label>
+          <input id="w3_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="/etc/db2worm/certs/s3-ca.crt" autocorrect="off" autocapitalize="none" spellcheck="false" oninput="invalidateW3Plan()" />
+        </div>
+        <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
             <div class="field">
               <label class="field-label" for="w3_s3_ak">S3 Access Key (<code>{{ s3_access_key_env }}</code>)</label>
@@ -1514,6 +1536,25 @@ ELSE
   <form method="dialog" class="dialog-actions">
     <button type="submit" value="keep" class="btn btn-secondary btn-sm" autofocus>{% if is_de %}Weiterlaufen lassen{% else %}Keep Running{% endif %}</button>
     <button type="submit" value="confirm" class="btn btn-danger btn-sm">{% if is_de %}Abbrechen{% else %}Cancel Job{% endif %}</button>
+  </form>
+</dialog>
+
+<dialog id="wiz-verify-key-dialog" class="confirm-dialog" aria-labelledby="wiz-verify-key-title" closedby="any">
+  <h1 id="wiz-verify-key-title">🔑 {% if is_de %}Wiederherstellungsschlüssel prüfen{% else %}Verify Off-Server Recovery Key{% endif %}</h1>
+  <p class="small muted">
+    {% if is_de %}Füge dein im Passwortmanager gespeichertes Archiv-Passwort (<code>DB2WORM_7Z_PASSWORD</code>) ein. Der Vergleich erfolgt rein im Arbeitsspeicher — niemals geloggt oder gespeichert.{% else %}Paste your archive password (<code>DB2WORM_7Z_PASSWORD</code>) from your password manager. Verified in memory in constant time — never logged or persisted.{% endif %}
+  </p>
+  <form id="wiz-verify-key-form" style="margin-top:12px;">
+    <label class="field-label" for="wiz_verify_key_input">{% if is_de %}Archiv-Passwort{% else %}Archive Password{% endif %}</label>
+    <div class="pw-input-row">
+      <input id="wiz_verify_key_input" type="password" autocomplete="off" autofocus required placeholder="{% if is_de %}Passwort aus Passwortmanager einfügen…{% else %}Paste passphrase from password manager…{% endif %}" />
+      <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="wiz_verify_key_input" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+    </div>
+    <div id="wiz-verify-key-res" class="inline-result" role="status" aria-live="polite" style="margin-top:10px;"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn-secondary btn-sm" id="wiz-btn-close-verify-key">{% if is_de %}Schließen{% else %}Close{% endif %}</button>
+      <button type="submit" class="btn-success btn-sm" id="wiz-btn-submit-verify-key">{% if is_de %}Jetzt prüfen{% else %}Verify Now{% endif %}</button>
+    </div>
   </form>
 </dialog>
 
@@ -2036,6 +2077,7 @@ ELSE
         s3_endpoint: document.getElementById(prefix + '_s3_endpoint').value,
         s3_region: document.getElementById(prefix + '_s3_region').value,
         s3_bucket: document.getElementById(prefix + '_s3_bucket').value,
+        s3_ca_cert_path: document.getElementById(prefix + '_s3_ca_cert_path')?.value || '',
         s3_access_key_once: getWizardPasswordValue(prefix + '_s3_ak'),
         s3_secret_key_once: getWizardPasswordValue(prefix + '_s3_sk'),
         subdir: document.getElementById(prefix + '_subdir').value.trim()
@@ -2094,9 +2136,10 @@ ELSE
           smb_unc: document.getElementById('w1_smb_unc')?.value || null,
           smb_username: document.getElementById('w1_smb_user')?.value || null,
           smb_password_once: getWizardPasswordValue('w1_smb_pw'),
-          s3_endpoint: document.getElementById('w1_s3_endpoint')?.value || null,
-          s3_region: document.getElementById('w1_s3_region')?.value || null,
-          s3_bucket: document.getElementById('w1_s3_bucket')?.value || null,
+          s3_endpoint: document.getElementById('w1_s3_endpoint')?.value ?? null,
+          s3_region: document.getElementById('w1_s3_region')?.value ?? null,
+          s3_bucket: document.getElementById('w1_s3_bucket')?.value ?? null,
+          s3_ca_cert_path: document.getElementById('w1_s3_ca_cert_path')?.value ?? null,
           local_path: document.getElementById('w1_local_path')?.value || null,
           subdir: document.getElementById('w1_subdir')?.value.trim(),
           quota_gb: Number(document.getElementById('w1_quota_gb')?.value || 0) || null,
@@ -2141,6 +2184,7 @@ ELSE
         s3_endpoint: document.getElementById(prefix + '_s3_endpoint').value,
         s3_region: document.getElementById(prefix + '_s3_region').value,
         s3_bucket: document.getElementById(prefix + '_s3_bucket').value,
+        s3_ca_cert_path: document.getElementById(prefix + '_s3_ca_cert_path')?.value || '',
         s3_access_key_once: getWizardPasswordValue(prefix + '_s3_ak'),
         s3_secret_key_once: getWizardPasswordValue(prefix + '_s3_sk'),
         subdir: document.getElementById(prefix + '_subdir').value.trim()
@@ -2273,7 +2317,8 @@ ELSE
       local_path: document.getElementById('w3_local_path')?.value ?? null,
       s3_endpoint: document.getElementById('w3_s3_endpoint')?.value ?? null,
       s3_region: document.getElementById('w3_s3_region')?.value ?? null,
-      s3_bucket: document.getElementById('w3_s3_bucket')?.value ?? null
+      s3_bucket: document.getElementById('w3_s3_bucket')?.value ?? null,
+      s3_ca_cert_path: document.getElementById('w3_s3_ca_cert_path')?.value ?? null
     };
   }
 
@@ -2527,6 +2572,7 @@ ELSE
         s3_endpoint: document.getElementById('w1_s3_endpoint').value,
         s3_region: document.getElementById('w1_s3_region').value,
         s3_bucket: document.getElementById('w1_s3_bucket').value,
+        s3_ca_cert_path: document.getElementById('w1_s3_ca_cert_path')?.value || '',
         local_path: document.getElementById('w1_local_path').value,
         subdir: document.getElementById('w1_subdir').value.trim(),
         encrypt_archives: !!document.getElementById('w1_encrypt')?.checked,
@@ -2568,6 +2614,7 @@ ELSE
         s3_endpoint: document.getElementById('w2_s3_endpoint').value,
         s3_region: document.getElementById('w2_s3_region').value,
         s3_bucket: document.getElementById('w2_s3_bucket').value,
+        s3_ca_cert_path: document.getElementById('w2_s3_ca_cert_path')?.value || '',
         local_path: document.getElementById('w2_local_path').value,
         subdir: document.getElementById('w2_subdir').value.trim(),
         engine: document.getElementById('w2_engine').value,
@@ -2886,6 +2933,52 @@ ELSE
     if (targetWiz === 'backup' || targetWiz === 'hotspare' || targetWiz === 'disaster') {
       openWizard(targetWiz);
     }
+
+    const vDlg = document.getElementById('wiz-verify-key-dialog');
+    const vForm = document.getElementById('wiz-verify-key-form');
+    const vInput = document.getElementById('wiz_verify_key_input');
+    const vSubmit = document.getElementById('wiz-btn-submit-verify-key');
+    document.getElementById('w1-btn-verify-key')?.addEventListener('click', function () {
+      if (!vDlg || !vInput) return;
+      vInput.value = '';
+      const r = document.getElementById('wiz-verify-key-res');
+      if (r) { r.textContent = ''; r.className = 'inline-result'; }
+      vDlg.returnValue = '';
+      vDlg.showModal();
+    });
+    document.getElementById('wiz-btn-close-verify-key')?.addEventListener('click', function () {
+      vDlg?.close('cancel');
+    });
+    vDlg?.addEventListener('close', function () {
+      if (vInput) vInput.value = '';
+      vDlg.returnValue = '';
+    });
+    vForm?.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      if (!vInput || !vInput.value || !vSubmit) return;
+      vSubmit.disabled = true;
+      showBox('wiz-verify-key-res', null, IS_DE ? 'Prüfe Schlüssel im Arbeitsspeicher…' : 'Verifying passphrase in memory…', []);
+      try {
+        const d = await apiPost('/api/secrets/verify-fingerprint', {
+          key_name: 'DB2WORM_7Z_PASSWORD',
+          candidate_secret: vInput.value
+        });
+        const extra = [];
+        if (d.expected_fingerprint) extra.push((IS_DE ? 'Aktive Prüfsumme: ' : 'Active fingerprint: ') + d.expected_fingerprint);
+        if (d.candidate_fingerprint && !d.matched) extra.push((IS_DE ? 'Eingegebene Prüfsumme: ' : 'Entered fingerprint: ') + d.candidate_fingerprint);
+        extra.push('op=' + (d.operation_id || ''));
+        showBox('wiz-verify-key-res', !!(d.ok && d.matched), d.summary || 'Done', extra);
+        if (d.ok && d.matched) {
+          const chk = document.getElementById('w1_key_confirmed');
+          if (chk) chk.checked = true;
+        }
+      } catch (err) {
+        showBox('wiz-verify-key-res', false, String(err), []);
+      } finally {
+        vInput.value = '';
+        vSubmit.disabled = false;
+      }
+    });
   });
 </script>
 {% endblock %}
