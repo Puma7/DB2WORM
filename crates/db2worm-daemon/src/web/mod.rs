@@ -1135,6 +1135,8 @@ struct SecretActionResponse {
     vault_keys: Vec<String>,
     summary: String,
     operation_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1792,6 +1794,7 @@ struct SettingsTemplate {
     cfg_s3_bucket: String,
     cfg_s3_object_lock_mode: String,
     cfg_s3_ca_cert_path: String,
+    is_windows: bool,
     archive_key_fingerprint: String,
     config_snapshots: Vec<ConfigSnapshotView>,
     cfg_subdir: String,

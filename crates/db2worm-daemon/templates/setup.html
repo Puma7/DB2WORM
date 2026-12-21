@@ -536,8 +536,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field" style="grid-column:1 / -1;">
           <label class="field-label" for="w1_s3_ca_cert_path">
             {% if is_de %}S3 CA-Zertifikat PEM (Optional · Self-Hosted PKI){% else %}S3 Custom CA Certificate PEM (Optional · Self-Hosted PKI){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler Pfad zu einem PEM-Root-CA-Zertifikat für eigene HTTPS-S3-Gateways (z. B. MinIO, VersityGW, Ceph RGW). Erhält strikte HTTPS-Zertifikatsprüfung ohne Klartext-HTTP.{% else %}Optional path to a PEM root CA bundle for self-hosted HTTPS S3 gateways (e.g. MinIO, VersityGW, Ceph RGW). Preserves strict TLS verification without weakening HTTPS-only transport.{% endif %}">?</span>
           </label>
-          <input id="w1_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="/etc/db2worm/certs/s3-ca.crt" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="w1_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="{% if detected_os.starts_with("Windows") %}C:\ProgramData\DB2WORM\certs\s3-ca.crt{% else %}/etc/db2worm/certs/s3-ca.crt{% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
@@ -632,9 +633,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <button type="button" class="btn-secondary btn-sm" id="w1-btn-verify-key">
               🔑 {% if is_de %}Wiederherstellungsschlüssel gegenprüfen{% else %}Verify Off-Server Recovery Key{% endif %}
             </button>
-            {% if !archive_key_fingerprint.is_empty() %}
-            <span class="small muted">{% if is_de %}Prüfsumme:{% else %}Fingerprint:{% endif %} <code id="w1-active-key-fp">{{ archive_key_fingerprint }}</code></span>
-            {% endif %}
+            <span class="small muted" id="w1-active-key-fp-wrap">
+              {% if !archive_key_fingerprint.is_empty() %}
+                {% if is_de %}Prüfsumme:{% else %}Fingerprint:{% endif %} <code id="w1-active-key-fp">{{ archive_key_fingerprint }}</code>
+              {% else %}
+                {% if is_de %}Noch kein Archiv-Passwort hinterlegt{% else %}No archive password configured yet{% endif %}
+              {% endif %}
+            </span>
           </div>
           <label class="check-row" style="margin-top:8px;">
             <input id="w1_key_confirmed" type="checkbox"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
@@ -866,8 +871,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field"><label class="field-label" for="w2_s3_region">S3 Region</label><input id="w2_s3_region" type="text" value="{{ cfg_s3_region }}" /></div>
         <div class="field"><label class="field-label" for="w2_s3_bucket">S3 Bucket</label><input id="w2_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" /></div>
         <div class="field" style="grid-column:1 / -1;">
-          <label class="field-label" for="w2_s3_ca_cert_path">{% if is_de %}S3 CA-Zertifikat PEM (Optional){% else %}S3 Custom CA Cert PEM (Optional){% endif %}</label>
-          <input id="w2_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="/etc/db2worm/certs/s3-ca.crt" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <label class="field-label" for="w2_s3_ca_cert_path">
+            {% if is_de %}S3 CA-Zertifikat PEM (Optional · Self-Hosted PKI){% else %}S3 Custom CA Cert PEM (Optional · Self-Hosted PKI){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler Pfad zu einem PEM-Root-CA-Zertifikat für eigene HTTPS-S3-Gateways (z. B. MinIO, VersityGW, Ceph RGW). Erhält strikte HTTPS-Zertifikatsprüfung ohne Klartext-HTTP.{% else %}Optional path to a PEM root CA bundle for self-hosted HTTPS S3 gateways (e.g. MinIO, VersityGW, Ceph RGW). Preserves strict TLS verification without weakening HTTPS-only transport.{% endif %}">?</span>
+          </label>
+          <input id="w2_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="{% if detected_os.starts_with("Windows") %}C:\ProgramData\DB2WORM\certs\s3-ca.crt{% else %}/etc/db2worm/certs/s3-ca.crt{% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
@@ -1233,8 +1241,11 @@ ELSE
         <div class="field"><label class="field-label" for="w3_s3_region">S3 Region</label><input id="w3_s3_region" type="text" value="{{ cfg_s3_region }}" oninput="invalidateW3Plan()" /></div>
         <div class="field"><label class="field-label" for="w3_s3_bucket">S3 Bucket</label><input id="w3_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" oninput="invalidateW3Plan()" /></div>
         <div class="field" style="grid-column:1 / -1;">
-          <label class="field-label" for="w3_s3_ca_cert_path">{% if is_de %}S3 CA-Zertifikat PEM (Optional){% else %}S3 Custom CA Cert PEM (Optional){% endif %}</label>
-          <input id="w3_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="/etc/db2worm/certs/s3-ca.crt" autocorrect="off" autocapitalize="none" spellcheck="false" oninput="invalidateW3Plan()" />
+          <label class="field-label" for="w3_s3_ca_cert_path">
+            {% if is_de %}S3 CA-Zertifikat PEM (Optional · Self-Hosted PKI){% else %}S3 Custom CA Cert PEM (Optional · Self-Hosted PKI){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler Pfad zu einem PEM-Root-CA-Zertifikat für eigene HTTPS-S3-Gateways (z. B. MinIO, VersityGW, Ceph RGW). Erhält strikte HTTPS-Zertifikatsprüfung ohne Klartext-HTTP.{% else %}Optional path to a PEM root CA bundle for self-hosted HTTPS S3 gateways (e.g. MinIO, VersityGW, Ceph RGW). Preserves strict TLS verification without weakening HTTPS-only transport.{% endif %}">?</span>
+          </label>
+          <input id="w3_s3_ca_cert_path" type="text" value="{{ cfg_s3_ca_cert_path }}" placeholder="{% if detected_os.starts_with("Windows") %}C:\ProgramData\DB2WORM\certs\s3-ca.crt{% else %}/etc/db2worm/certs/s3-ca.crt{% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" oninput="invalidateW3Plan()" />
         </div>
         <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
@@ -2016,6 +2027,21 @@ ELSE
     }
   });
 
+  function updateW1ArchiveKeyFp(fp) {
+    const wrap = document.getElementById('w1-active-key-fp-wrap');
+    if (!wrap) return;
+    wrap.textContent = '';
+    if (fp && String(fp).trim()) {
+      wrap.appendChild(document.createTextNode(IS_DE ? 'Prüfsumme: ' : 'Fingerprint: '));
+      const code = document.createElement('code');
+      code.id = 'w1-active-key-fp';
+      code.textContent = String(fp).trim();
+      wrap.appendChild(code);
+    } else {
+      wrap.textContent = IS_DE ? 'Noch kein Archiv-Passwort hinterlegt' : 'No archive password configured yet';
+    }
+  }
+
   async function saveWizardSecretKey(key, inputId, resId) {
     const val = document.getElementById(inputId)?.value || '';
     if (!val.trim()) {
@@ -2029,6 +2055,9 @@ ELSE
       if (d.ok && document.getElementById(inputId)) {
         wizardVaultedPasswords.set(inputId, { val: val, fp: wizardEndpointFingerprint(inputId) });
         document.getElementById(inputId).value = '';
+      }
+      if (d.ok && String(d.key || key).toUpperCase() === 'DB2WORM_7Z_PASSWORD') {
+        updateW1ArchiveKeyFp(d.fingerprint || '');
       }
     } catch (e) { showBox(resId, false, String(e), []); }
   }
@@ -3077,6 +3106,9 @@ ELSE
         if (d.ok && d.matched) {
           const chk = document.getElementById('w1_key_confirmed');
           if (chk) chk.checked = true;
+        }
+        if (d.ok && d.expected_fingerprint) {
+          updateW1ArchiveKeyFp(d.expected_fingerprint);
         }
       } catch (err) {
         showBox('wiz-verify-key-res', false, String(err), []);

@@ -487,8 +487,14 @@ pub(super) async fn save_secret_handler(
         let keys = vault.keys();
         match save_res {
             Ok(clean_key) => {
-                let src = vault.source_for(&clean_key);
-                Ok((clean_key, src, keys))
+                let (src, resolved_opt) =
+                    vault.resolve_with_source(&clean_key, |k| std::env::var(k).ok());
+                let fingerprint = if clean_key == "DB2WORM_7Z_PASSWORD" {
+                    resolved_opt.as_ref().map(compute_key_check_fingerprint)
+                } else {
+                    None
+                };
+                Ok((clean_key, src, keys, fingerprint))
             }
             Err(err) => Err((err.to_string(), keys)),
         }
@@ -496,7 +502,7 @@ pub(super) async fn save_secret_handler(
     .await;
 
     match res {
-        Ok(Ok((clean_key, src, keys))) => {
+        Ok(Ok((clean_key, src, keys, fingerprint))) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -520,6 +526,7 @@ pub(super) async fn save_secret_handler(
                 vault_keys: keys,
                 summary,
                 operation_id: op_id.to_string(),
+                fingerprint,
             })
             .into_response()
         }
@@ -540,6 +547,7 @@ pub(super) async fn save_secret_handler(
                 vault_keys: keys,
                 summary: err_msg,
                 operation_id: op_id.to_string(),
+                fingerprint: None,
             })
             .into_response()
         }
@@ -550,6 +558,7 @@ pub(super) async fn save_secret_handler(
             vault_keys: Vec::new(),
             summary: format!("Vault task failed: {join_err}"),
             operation_id: op_id.to_string(),
+            fingerprint: None,
         })
         .into_response(),
     }
@@ -575,8 +584,14 @@ pub(super) async fn delete_secret_handler(
         let keys = vault.keys();
         match (canonical, del_res) {
             (Ok(clean_key), Ok(removed)) => {
-                let src = vault.source_for(&clean_key);
-                Ok((clean_key, removed, src, keys))
+                let (src, resolved_opt) =
+                    vault.resolve_with_source(&clean_key, |k| std::env::var(k).ok());
+                let fingerprint = if clean_key == "DB2WORM_7Z_PASSWORD" {
+                    resolved_opt.as_ref().map(compute_key_check_fingerprint)
+                } else {
+                    None
+                };
+                Ok((clean_key, removed, src, keys, fingerprint))
             }
             (_, Err(err)) | (Err(err), _) => Err((err.to_string(), keys)),
         }
@@ -584,7 +599,7 @@ pub(super) async fn delete_secret_handler(
     .await;
 
     match res {
-        Ok(Ok((clean_key, removed, src, keys))) => {
+        Ok(Ok((clean_key, removed, src, keys, fingerprint))) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -610,6 +625,7 @@ pub(super) async fn delete_secret_handler(
                 vault_keys: keys,
                 summary,
                 operation_id: op_id.to_string(),
+                fingerprint,
             })
             .into_response()
         }
@@ -620,6 +636,7 @@ pub(super) async fn delete_secret_handler(
             vault_keys: keys,
             summary: err_msg,
             operation_id: op_id.to_string(),
+            fingerprint: None,
         })
         .into_response(),
         Err(join_err) => Json(SecretActionResponse {
@@ -629,6 +646,7 @@ pub(super) async fn delete_secret_handler(
             vault_keys: Vec::new(),
             summary: format!("Vault task failed: {join_err}"),
             operation_id: op_id.to_string(),
+            fingerprint: None,
         })
         .into_response(),
     }
@@ -1050,27 +1068,37 @@ pub(super) async fn config_rollback_handler(
                 crate::config_history::ConfigHistoryError::NotFound(_) => StatusCode::NOT_FOUND,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
+            let summary = match ui_locale {
+                Locale::De => format!("Rollback abgelehnt: {err} (op={op_id})"),
+                Locale::En => format!("Rollback rejected: {err} (op={op_id})"),
+            };
             (
                 status,
                 Json(ConfigRollbackResponse {
                     ok: false,
                     rolled_back_to_id: None,
-                    summary: format!("Rollback rejected: {err} (op={op_id})"),
+                    summary,
                     operation_id: op_id.to_string(),
                 }),
             )
                 .into_response()
         }
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ConfigRollbackResponse {
-                ok: false,
-                rolled_back_to_id: None,
-                summary: format!("Rollback task failed: {join_err} (op={op_id})"),
-                operation_id: op_id.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(join_err) => {
+            let summary = match ui_locale {
+                Locale::De => format!("Rollback-Aufgabe fehlgeschlagen: {join_err} (op={op_id})"),
+                Locale::En => format!("Rollback task failed: {join_err} (op={op_id})"),
+            };
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ConfigRollbackResponse {
+                    ok: false,
+                    rolled_back_to_id: None,
+                    summary,
+                    operation_id: op_id.to_string(),
+                }),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -4969,6 +4997,7 @@ pub(super) fn render_settings_page(
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
+        is_windows: cfg!(windows),
         archive_key_fingerprint,
         config_snapshots,
         cfg_subdir: cfg.storage.subdir.clone(),

@@ -8,7 +8,7 @@
       <h2 style="margin:0;">{% if is_de %}Willkommen bei DB2WORM — wähle deinen geführten Assistenten{% else %}Welcome to DB2WORM — launch a Guided Setup Wizard{% endif %}</h2>
     </div>
     <div class="small muted" style="margin-top:5px;">
-      {% if is_de %}Richte in wenigen Minuten einen Backup-Server (Server A), einen permanenten Hotspare-Server (Server B + nächtliches DBCC CHECKDB) oder eine einmalige Disaster-Recovery-Wiederherstellung ein — mit Live-Test an jedem Schritt.{% else %}Configure a Backup Server (Server A), a permanent Hotspare / Warm-Standby Server (Server B + nightly DBCC CHECKDB), or a one-time Disaster Recovery restore in minutes — with live tests at every step.{% endif %}
+      {% if is_de %}Richte in wenigen Minuten einen Backup-Server (Server A), einen permanenten Hotspare-Server (Server B + nächtliches DBCC CHECKDB / PostgreSQL amcheck) oder eine einmalige Disaster-Recovery-Wiederherstellung ein — mit Live-Test an jedem Schritt.{% else %}Configure a Backup Server (Server A), a permanent Hotspare / Warm-Standby Server (Server B + nightly DBCC CHECKDB / PostgreSQL amcheck), or a one-time Disaster Recovery restore in minutes — with live tests at every step.{% endif %}
     </div>
   </div>
   <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -131,8 +131,8 @@
   </div>
   <div class="kpi-card">
     <div class="kpi-label">
-      {% if is_de %}Letztes DBCC CHECKDB{% else %}Latest DBCC CHECKDB{% endif %}
-      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis der nächtlichen physischen &amp; logischen Integritätsprüfung (DATA_PURITY) in isolierter *_DB2WORM_Check-Datenbank.{% else %}Outcome of the isolated nightly physical &amp; logical integrity verification (DATA_PURITY) via *_DB2WORM_Check.{% endif %}">?</span>
+      {% if is_de %}Letzte Integritätsprüfung (CHECKDB / amcheck){% else %}Latest Integrity Check (CHECKDB / amcheck){% endif %}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis der nächtlichen physischen &amp; logischen Integritätsprüfung: MS SQL DBCC CHECKDB (DATA_PURITY) in isolierter *_DB2WORM_Check-DB bzw. PostgreSQL pg_restore + optionales amcheck.{% else %}Outcome of the isolated nightly physical &amp; logical integrity verification: MS SQL DBCC CHECKDB (DATA_PURITY) via *_DB2WORM_Check or PostgreSQL pg_restore + optional amcheck.{% endif %}">?</span>
     </div>
     <div class="kpi-value">{{ hotspare_last_checkdb }}</div>
     <div class="kpi-sub">
@@ -212,7 +212,7 @@
 <div class="alert {% if watcher_healthy %}alert-ok{% else %}alert-err{% endif %}" style="margin-bottom:16px;">
   <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
     <div>
-      <strong>{% if is_de %}Optionaler NAS-Wächter (<code>db2worm-watch</code>):{% else %}Optional NAS Watcher (<code>db2worm-watch</code>):{% endif %}</strong>
+      <strong>{% if is_de %}Optionaler NAS-/S3-Wächter (<code>db2worm-watch</code>):{% else %}Optional NAS / S3 Watcher (<code>db2worm-watch</code>):{% endif %}</strong>
       <span class="badge {% if watcher_healthy %}badge-ok{% else %}badge-err{% endif %}" style="margin-left:6px;">
         {% if watcher_healthy %}OK{% else %}{% if is_de %}ALARM ({{ watcher_problems_count }}){% else %}ALERT ({{ watcher_problems_count }}){% endif %}{% endif %}
       </span>

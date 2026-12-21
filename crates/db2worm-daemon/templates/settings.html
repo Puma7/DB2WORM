@@ -34,7 +34,8 @@
   <a href="#section-vault">7. {% if is_de %}Passwort-Tresor{% else %}Secret Vault{% endif %}</a>
   <a href="#section-updates">8. {% if is_de %}Software-Updates{% else %}Software Updates{% endif %}</a>
   <a href="#section-support">9. {% if is_de %}Support-Paket{% else %}Support Bundle{% endif %}</a>
-  <a href="#section-service">10. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
+  <a href="#section-config-history">10. {% if is_de %}Konfigurationsverlauf{% else %}Config History{% endif %}</a>
+  <a href="#section-service">11. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
 </nav>
 
 <!-- SERVER IDENTITY, HEALTH CHECKS & SMTP EMAIL -->
@@ -648,7 +649,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             {% if is_de %}S3 CA-Zertifikat PEM (Optional · Self-Hosted PKI){% else %}S3 Custom CA Certificate PEM (Optional · Self-Hosted PKI){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler Pfad zu einem PEM-Root-CA-Zertifikat für eigene HTTPS-S3-Gateways (z. B. MinIO, VersityGW, Ceph RGW). Erhält strikte HTTPS-Zertifikatsprüfung ohne Klartext-HTTP.{% else %}Optional path to a PEM root CA bundle for self-hosted HTTPS S3 gateways (e.g. MinIO, VersityGW, Ceph RGW). Preserves strict TLS verification without weakening HTTPS-only transport.{% endif %}">?</span>
           </label>
-          <input id="s3_ca_cert_path" type="text" name="s3_ca_cert_path" value="{{ cfg_s3_ca_cert_path }}" placeholder="/etc/db2worm/certs/s3-ca.crt" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="s3_ca_cert_path" type="text" name="s3_ca_cert_path" value="{{ cfg_s3_ca_cert_path }}" placeholder="{% if is_windows %}C:\ProgramData\DB2WORM\certs\s3-ca.crt{% else %}/etc/db2worm/certs/s3-ca.crt{% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
       </div>
       <div class="vault-inline-box">
@@ -976,16 +977,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <button type="button" class="btn-secondary btn-sm" id="btn-open-verify-key-dialog">
             🔑 {% if is_de %}Wiederherstellungsschlüssel gegenprüfen{% else %}Verify Off-Server Recovery Key{% endif %}
           </button>
-          {% if !archive_key_fingerprint.is_empty() %}
-          <span class="small muted">
-            {% if is_de %}Aktive Key-Check-Prüfsumme:{% else %}Active Key-Check Fingerprint:{% endif %}
-            <code id="active-archive-key-fp">{{ archive_key_fingerprint }}</code>
-          </span>
-          {% else %}
           <span class="small muted" id="active-archive-key-fp-wrap">
-            {% if is_de %}Noch kein Archiv-Passwort hinterlegt{% else %}No archive password configured yet{% endif %}
+            {% if !archive_key_fingerprint.is_empty() %}
+              {% if is_de %}Aktive Key-Check-Prüfsumme:{% else %}Active Key-Check Fingerprint:{% endif %}
+              <code id="active-archive-key-fp">{{ archive_key_fingerprint }}</code>
+            {% else %}
+              {% if is_de %}Noch kein Archiv-Passwort hinterlegt{% else %}No archive password configured yet{% endif %}
+            {% endif %}
           </span>
-          {% endif %}
         </div>
 
         <label class="check-row" style="margin-top:10px;">
@@ -3050,6 +3049,21 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
+  function updateActiveArchiveKeyFp(fp) {
+    const wrap = document.getElementById('active-archive-key-fp-wrap');
+    if (!wrap) return;
+    wrap.textContent = '';
+    if (fp && String(fp).trim()) {
+      wrap.appendChild(document.createTextNode((IS_DE ? 'Aktive Key-Check-Prüfsumme: ' : 'Active Key-Check Fingerprint: ')));
+      const code = document.createElement('code');
+      code.id = 'active-archive-key-fp';
+      code.textContent = String(fp).trim();
+      wrap.appendChild(code);
+    } else {
+      wrap.textContent = IS_DE ? 'Noch kein Archiv-Passwort hinterlegt' : 'No archive password configured yet';
+    }
+  }
+
   async function saveVaultSecret(btn, key, inputId, resultId, badgeId) {
     const input = document.getElementById(inputId);
     const val = input ? input.value : '';
@@ -3081,6 +3095,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           updateSecretBadge(badgeId, data.source);
         }
         syncSecretBadgesForKey(canonical, data.source);
+        if (canonical.toUpperCase() === 'DB2WORM_7Z_PASSWORD') {
+          updateActiveArchiveKeyFp(data.fingerprint || '');
+        }
         if (Array.isArray(data.vault_keys)) refreshVaultKeysTable(data.vault_keys);
       }
     } catch (e) {
@@ -3125,6 +3142,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           updateSecretBadge(badgeId, data.source);
         }
         syncSecretBadgesForKey(canonical, data.source);
+        if (canonical.toUpperCase() === 'DB2WORM_7Z_PASSWORD') {
+          updateActiveArchiveKeyFp(data.fingerprint || '');
+        }
         if (Array.isArray(data.vault_keys)) refreshVaultKeysTable(data.vault_keys);
       }
     } catch (e) {
@@ -3363,8 +3383,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         if (data.ok && data.matched) {
           const chk = document.getElementById('recovery_key_confirmed');
           if (chk) chk.checked = true;
-          const fpEl = document.getElementById('active-archive-key-fp');
-          if (fpEl && data.expected_fingerprint) fpEl.textContent = data.expected_fingerprint;
+        }
+        if (data.ok && data.expected_fingerprint) {
+          updateActiveArchiveKeyFp(data.expected_fingerprint);
         }
       } catch (err) {
         showInlineResult('verify-key-result', false, String(err), []);

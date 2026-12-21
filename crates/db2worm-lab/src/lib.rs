@@ -11,7 +11,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::info;
 
-pub use scenarios::{LAB_DEMO_ADMIN_TOKEN, LabSandbox, ScenarioId, ScenarioMeta};
+pub use scenarios::{
+    LAB_DEMO_ADMIN_TOKEN, LAB_DEMO_ARCHIVE_PASSWORD, LabSandbox, ScenarioId, ScenarioMeta,
+};
 pub use server::{
     CapturedSinkEvent, LabController, LabStateSnapshot, build_lab_control_router,
     build_ui_proxy_router,
@@ -199,6 +201,14 @@ mod tests {
             ScenarioId::parse("windows-prod").unwrap(),
             ScenarioId::WindowsProdSafeOnboarding
         );
+        assert_eq!(
+            ScenarioId::parse("pg-pitr").unwrap(),
+            ScenarioId::PgPhysicalPitr
+        );
+        assert_eq!(
+            ScenarioId::parse("pitr").unwrap(),
+            ScenarioId::PgPhysicalPitr
+        );
         assert!(ScenarioId::parse("does-not-exist").is_err());
 
         let defaults = LabOptions::default();
@@ -225,13 +235,15 @@ mod tests {
             .build()
             .unwrap();
 
-        // 1) Control Panel renders in EN/Light & DE/Dark with security headers.
+        // 1) Control Panel renders in EN/Light & DE/Dark with security headers & demo archive key hint.
         let panel_en = client.get(format!("{ctl}/")).send().await.unwrap();
         assert_eq!(panel_en.status(), reqwest::StatusCode::OK);
         assert_eq!(panel_en.headers().get("x-frame-options").unwrap(), "DENY");
         let panel_en_html = panel_en.text().await.unwrap();
         assert!(panel_en_html.contains("DB2WORM Lab"));
         assert!(panel_en_html.contains("healthy-backup"));
+        assert!(panel_en_html.contains("pg-physical-pitr"));
+        assert!(panel_en_html.contains(LAB_DEMO_ARCHIVE_PASSWORD));
 
         let panel_de_dark = client
             .get(format!("{ctl}/?lang=de&theme=dark"))
@@ -266,7 +278,7 @@ mod tests {
             .unwrap();
         assert!(cli_de.contains("Konfiguration:"));
 
-        // 3) Real DB2WORM Web UI pages render cleanly in healthy-backup!
+        // 3) Real DB2WORM Web UI pages render cleanly in healthy-backup (incl. Config History, Watcher & WORM Chains)!
         for path in [
             "/",
             "/setup",
@@ -278,6 +290,36 @@ mod tests {
             let r = client.get(format!("{ui}{path}")).send().await.unwrap();
             assert_eq!(r.status(), reqwest::StatusCode::OK, "UI path {path} failed");
         }
+        let healthy_settings = client
+            .get(format!("{ui}/settings?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(healthy_settings.contains("lab-initial-baseline"));
+        let healthy_dash = client
+            .get(format!("{ui}/?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(healthy_dash.contains("Optional NAS / S3 Watcher"));
+        let healthy_restore = client
+            .get(format!("{ui}/restore?db=eazybusiness&lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            healthy_restore.contains("~"),
+            "legacy eazybusiness FULL without worm_lock_until_utc must render ~ estimate alongside exact lock"
+        );
 
         // 4) Cross-origin mutation guard blocks foreign Origin & Sec-Fetch-Site.
         let cross_site = client
@@ -662,6 +704,7 @@ mod tests {
             "disaster-recovery",
             "remote-auth-login",
             "multi-server-enterprise",
+            "pg-physical-pitr",
         ] {
             let sw = client
                 .post(format!("{ctl}/api/lab/scenario"))
@@ -719,6 +762,61 @@ mod tests {
                 );
                 drop(lease);
                 lab.controller.prune_idle_retired_sandboxes();
+            }
+            if sc == "pg-physical-pitr" {
+                let pitr_restore = client
+                    .get(format!(
+                        "{ui}/restore?db=pg_cluster&engine=postgresql&lang=en"
+                    ))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                let expected_script = if cfg!(windows) {
+                    "restore-pitr.ps1"
+                } else {
+                    "restore-pitr.sh"
+                };
+                assert!(pitr_restore.contains(expected_script));
+                assert!(pitr_restore.contains("db2worm-restore"));
+                assert!(pitr_restore.contains("stop_at_custom"));
+                assert!(!pitr_restore.contains("000000010000000000000002.00000028.backup"));
+
+                let pitr_jobs = client
+                    .get(format!("{ui}/backup-jobs?edit=pg-cluster-pitr&lang=en"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert!(pitr_jobs.contains("archive-wal"));
+
+                let pitr_sheet = client
+                    .get(format!("{ui}/export/recovery-sheet.md?lang=en"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert!(pitr_sheet.contains("Physical PITR"));
+                assert!(pitr_sheet.contains("restore-pitr"));
+
+                let pitr_metrics = client
+                    .get(format!("{ui}/metrics"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert!(
+                    pitr_metrics.contains("db2worm_database_worm_lock_until_timestamp_seconds")
+                );
+                assert!(pitr_metrics.contains("db2worm_watcher_worm_immutable_archives 5"));
             }
             if sc == "remote-auth-login" {
                 // Auth scenario protects /export/config.toml with 401 and renders demo token banner in panel!

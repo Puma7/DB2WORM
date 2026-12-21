@@ -8,17 +8,18 @@ use db2worm_catalog::{CatalogStore, RestoreTestRecord};
 use db2worm_core::{
     AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, GIB, Locale,
     MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION, MsSqlLogicalFile, MsSqlLsnMetadata,
-    NetworkProfile, OperationId, PART_FILE_SUFFIX, PgGlobalsStatus, WormProtectionLevel,
-    sanitize_identifier, sha256_file,
+    NetworkProfile, OperationId, PART_FILE_SUFFIX, PgGlobalsStatus, PgPitrMetadata,
+    WormProtectionLevel, sanitize_identifier, sha256_file,
 };
 use db2worm_daemon::{
     ActionRunSummary, AppState, ArchiveFormat, BackupJobConfig, BenchmarkSampleSource,
     BrokenChainBehavior, ChosenBenchmarkSetting, CompressionBenchmarkRecord,
     CompressionBenchmarkStore, CompressionOptions, CompressionPriority, DaemonConfig,
     DatabaseSelectionMode, DatabaseTargetConfig, DbmsConnectionConfig, DetectedEngineKind,
-    JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord, RestoreMirrorMode,
-    RestoreMirrorTaskConfig, ScheduledAction, ServerRole, StandbyDbState, StandbyStateStore, Theme,
-    UploadAbBenchmarkReport, UploadBenchmarkRunResult, UploadBenchmarkStore, build_router,
+    JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord, PostgreSqlBackupMode,
+    RestoreMirrorMode, RestoreMirrorTaskConfig, ScheduledAction, ServerRole, StandbyDbState,
+    StandbyStateStore, Theme, UploadAbBenchmarkReport, UploadBenchmarkRunResult,
+    UploadBenchmarkStore, WatcherStatusSnapshot, build_router, capture_config_snapshot,
     compute_profile_metrics, diagnose_upload_bottleneck, make_detected, save_admin_token_in_vault,
     save_observed_worm_level, save_secret, select_recommendation,
 };
@@ -28,6 +29,9 @@ use tempfile::TempDir;
 
 /// Demo-only admin token used exclusively in the ephemeral local `remote-auth-login` lab scenario.
 pub const LAB_DEMO_ADMIN_TOKEN: &str = "db2worm-lab-demo-token-2026";
+/// Demo-only archive encryption password (`DB2WORM_7Z_PASSWORD`) seeded in non-empty lab presets
+/// so operators can live-test the in-memory Recovery-Key Verifier in Settings and Setup Wizard 1.
+pub const LAB_DEMO_ARCHIVE_PASSWORD: &str = "LabDemo7zKey!2026-NotProd";
 
 /// Prebuilt interactive test scenarios for exercising every DB2WORM UI state and edge case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +45,7 @@ pub enum ScenarioId {
     RemoteAuthLogin,
     MultiServerEnterprise,
     WindowsProdSafeOnboarding,
+    PgPhysicalPitr,
 }
 
 impl ScenarioId {
@@ -53,6 +58,7 @@ impl ScenarioId {
         Self::RemoteAuthLogin,
         Self::MultiServerEnterprise,
         Self::WindowsProdSafeOnboarding,
+        Self::PgPhysicalPitr,
     ];
 
     #[must_use]
@@ -66,6 +72,7 @@ impl ScenarioId {
             Self::RemoteAuthLogin => "remote-auth-login",
             Self::MultiServerEnterprise => "multi-server-enterprise",
             Self::WindowsProdSafeOnboarding => "windows-prod-safe-onboarding",
+            Self::PgPhysicalPitr => "pg-physical-pitr",
         }
     }
 
@@ -81,8 +88,9 @@ impl ScenarioId {
             "windows-prod-safe-onboarding" | "windows-prod" | "win-prod" => {
                 Ok(Self::WindowsProdSafeOnboarding)
             }
+            "pg-physical-pitr" | "pg-pitr" | "pitr" => Ok(Self::PgPhysicalPitr),
             other => Err(format!(
-                "Unknown scenario '{other}'. Valid values: fresh-install, healthy-backup, broken-chain-alert, hotspare-standby, disaster-recovery, remote-auth-login, multi-server-enterprise, windows-prod-safe-onboarding"
+                "Unknown scenario '{other}'. Valid values: fresh-install, healthy-backup, broken-chain-alert, hotspare-standby, disaster-recovery, remote-auth-login, multi-server-enterprise, windows-prod-safe-onboarding, pg-physical-pitr"
             )),
         }
     }
@@ -154,6 +162,14 @@ impl ScenarioId {
                 summary_de: "Produktiver Windows SQL Server 2022 im TEST-Modus (nur COPY_ONLY FULL -> schreibgeschützter WORM, null Auswirkung auf Log-Ketten).",
                 recommended_path: "/setup?wizard=backup",
             },
+            Self::PgPhysicalPitr => ScenarioMeta {
+                id: self,
+                title_en: "PostgreSQL Physical PITR (pg_basebackup + WAL)",
+                title_de: "PostgreSQL Physisches PITR (pg_basebackup + WAL)",
+                summary_en: "Cluster-wide PostgreSQL 17 physical basebackup + contiguous WAL segments for exact-second STOPAT, /backup-jobs archive_command & DR Sheet.",
+                summary_de: "Clusterweites PostgreSQL-17-Basebackup + lückenlose WAL-Segmente für sekundengenaues STOPAT, /backup-jobs archive_command & Notfallblatt.",
+                recommended_path: "/restore?db=pg_cluster&engine=postgresql",
+            },
         }
     }
 }
@@ -176,6 +192,7 @@ pub struct LabSandbox {
     pub data_dir: PathBuf,
     pub worm_dir: PathBuf,
     pub admin_token: Option<String>,
+    pub archive_password_hint: Option<String>,
     pub app_state: Arc<AppState>,
     pub ui_router: Router,
 }
@@ -252,6 +269,7 @@ impl LabSandbox {
             .map_err(|e| format!("open lab catalog sqlite: {e}"))?;
         let now = Utc::now();
         let mut admin_token: Option<String> = None;
+        let mut archive_password_hint: Option<String> = None;
 
         match scenario {
             ScenarioId::FreshInstall => {
@@ -270,12 +288,23 @@ impl LabSandbox {
                 cfg.mode = OperatingMode::Production;
                 cfg.recovery_key_confirmed = true;
                 seed_demo_vault(&data_dir)?;
+                archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
                 seed_standard_connections_and_jobs(&mut cfg);
                 save_observed_worm_level(
                     &data_dir,
                     &cfg.storage.target_id,
                     WormProtectionLevel::Verified,
                 );
+                // Seed one older legacy FULL without `worm_lock_until_utc` so `/restore#section-chains`
+                // demonstrates BOTH exact per-object lock dates and `~` policy estimates side by side.
+                seed_mssql_legacy_full_without_lock(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "eazybusiness",
+                    "mssql:127.0.0.1:1433:WAWI:eazybusiness",
+                    now - Duration::days(2),
+                )?;
                 seed_mssql_chain(
                     &worm_dir,
                     &cfg.storage.subdir,
@@ -306,6 +335,17 @@ impl LabSandbox {
                 seed_restore_test(&catalog, "eazybusiness", now - Duration::hours(2), true, 14)?;
                 seed_restore_test(&catalog, "shop_pg", now - Duration::hours(5), true, 9)?;
                 seed_sample_upload_benchmark(&data_dir, now - Duration::hours(1))?;
+                seed_lab_config_history(&data_dir, &cfg_path, &cfg)?;
+                seed_lab_watcher_status(
+                    &data_dir,
+                    now - Duration::minutes(4),
+                    true,
+                    10,
+                    9,
+                    0,
+                    Vec::new(),
+                    "none",
+                )?;
                 let _ = catalog.record_audit_event(&AuditEvent::success(
                     OperationId::new(),
                     "backup.pipeline",
@@ -318,6 +358,7 @@ impl LabSandbox {
                 cfg.mode = OperatingMode::Production;
                 cfg.recovery_key_confirmed = true;
                 seed_demo_vault(&data_dir)?;
+                archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
                 seed_standard_connections_and_jobs(&mut cfg);
                 save_observed_worm_level(
                     &data_dir,
@@ -352,6 +393,19 @@ impl LabSandbox {
                     false,
                     22,
                 )?;
+                seed_lab_watcher_status(
+                    &data_dir,
+                    now - Duration::minutes(3),
+                    false,
+                    8,
+                    6,
+                    1,
+                    vec![
+                        "S3 Object Lock COMPLIANCE check failed on ERP_Finance/LOG (object unlocked)".to_string(),
+                        "Degraded .lzf recovery sidecar detected for ERP_Finance".to_string(),
+                    ],
+                    "send_new_alert",
+                )?;
                 let _ = catalog.record_audit_event(&AuditEvent::failure(
                     OperationId::new(),
                     "chain.lsn_gap",
@@ -365,6 +419,7 @@ impl LabSandbox {
                 cfg.mode = OperatingMode::Production;
                 cfg.recovery_key_confirmed = true;
                 seed_demo_vault(&data_dir)?;
+                archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
                 cfg.connections.push(make_mssql_conn(
                     "hotspare-sql",
                     "Local Hotspare SQL 2022",
@@ -508,6 +563,7 @@ impl LabSandbox {
                 cfg.server.role = ServerRole::Hotspare;
                 cfg.mode = OperatingMode::Test;
                 seed_demo_vault(&data_dir)?;
+                archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
                 cfg.connections.push(make_mssql_conn(
                     "recovery-sql",
                     "Replacement SQL Server 2025",
@@ -551,6 +607,7 @@ impl LabSandbox {
                 cfg.mode = OperatingMode::Production;
                 cfg.recovery_key_confirmed = true;
                 seed_demo_vault(&data_dir)?;
+                archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
                 save_admin_token_in_vault(&data_dir, LAB_DEMO_ADMIN_TOKEN)
                     .map_err(|e| format!("save lab admin token: {e}"))?;
                 admin_token = Some(LAB_DEMO_ADMIN_TOKEN.to_string());
@@ -581,6 +638,7 @@ impl LabSandbox {
                 cfg.mode = OperatingMode::Production;
                 cfg.recovery_key_confirmed = true;
                 seed_demo_vault(&data_dir)?;
+                archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
                 cfg.connections.push(make_mssql_conn(
                     "mssql-erp",
                     "SQL Server 2022 — ERP",
@@ -698,6 +756,7 @@ impl LabSandbox {
                 )?;
                 seed_restore_test(&catalog, "eazybusiness", now - Duration::hours(1), true, 12)?;
                 seed_restore_test(&catalog, "CentauroCRM", now - Duration::hours(3), true, 8)?;
+                seed_lab_config_history(&data_dir, &cfg_path, &cfg)?;
             }
             ScenarioId::WindowsProdSafeOnboarding => {
                 cfg.server.server_name = "WIN-SQL-PROD01".to_string();
@@ -707,6 +766,7 @@ impl LabSandbox {
                 cfg.recovery_key_confirmed = true;
                 cfg.storage.vendor_profile = NasVendorProfile::SynologyWriteOnce;
                 seed_demo_vault(&data_dir)?;
+                archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
                 save_secret(
                     &data_dir,
                     "DB2WORM_SMB_PASSWORD",
@@ -921,6 +981,69 @@ impl LabSandbox {
                     .map_err(|e| format!("seed lab compression benchmarks: {e}"))?;
                 seed_sample_upload_benchmark(&data_dir, now - Duration::hours(4))?;
             }
+            ScenarioId::PgPhysicalPitr => {
+                cfg.server.server_name = "PG-PITR-01".to_string();
+                cfg.server.role = ServerRole::Backup;
+                cfg.mode = OperatingMode::Production;
+                cfg.recovery_key_confirmed = true;
+                seed_demo_vault(&data_dir)?;
+                archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
+                cfg.connections.push(make_pg_conn(
+                    "primary-pg-pitr",
+                    "PostgreSQL 17 — Cluster PITR",
+                    "127.0.0.1",
+                    Some(5432),
+                ));
+                cfg.jobs.push(BackupJobConfig {
+                    id: "pg-cluster-pitr".to_string(),
+                    name: "PostgreSQL 17 Cluster Physical PITR (pg_basebackup + WAL)".to_string(),
+                    enabled: true,
+                    connection_id: "primary-pg-pitr".to_string(),
+                    selection_mode: DatabaseSelectionMode::Selected,
+                    selected_databases: vec!["pg_cluster".to_string()],
+                    destination_label: "Synology WriteOnce (Lab)".to_string(),
+                    compression: CompressionOptions {
+                        format: ArchiveFormat::SevenZip,
+                        level: 3,
+                        encrypt: true,
+                        ..Default::default()
+                    },
+                    options: JobOptionsConfig {
+                        pg_backup_mode: PostgreSqlBackupMode::PhysicalBaseAndWal,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                save_observed_worm_level(
+                    &data_dir,
+                    &cfg.storage.target_id,
+                    WormProtectionLevel::Verified,
+                );
+                seed_postgres_physical_pitr_chain(
+                    &worm_dir,
+                    &cfg.storage.subdir,
+                    Some(&catalog),
+                    "pg_cluster",
+                    "postgresql:127.0.0.1:5432:-:pg_cluster",
+                    now,
+                )?;
+                seed_lab_config_history(&data_dir, &cfg_path, &cfg)?;
+                seed_lab_watcher_status(
+                    &data_dir,
+                    now - Duration::minutes(2),
+                    true,
+                    5,
+                    5,
+                    0,
+                    Vec::new(),
+                    "none",
+                )?;
+                let _ = catalog.record_audit_event(&AuditEvent::success(
+                    OperationId::new(),
+                    "backup.pg_pitr",
+                    "Completed PostgreSQL physical basebackup + 3 contiguous WAL segments for pg_cluster",
+                ));
+            }
         }
 
         cfg.save(&cfg_path)
@@ -1029,6 +1152,7 @@ impl LabSandbox {
             data_dir,
             worm_dir,
             admin_token,
+            archive_password_hint,
             app_state,
             ui_router,
         })
@@ -1730,7 +1854,7 @@ fn count_files_recursive(dir: &Path) -> (usize, usize) {
 }
 
 fn seed_demo_vault(data_dir: &Path) -> Result<(), String> {
-    save_secret(data_dir, "DB2WORM_7Z_PASSWORD", "LabDemo7zKey!2026-NotProd")
+    save_secret(data_dir, "DB2WORM_7Z_PASSWORD", LAB_DEMO_ARCHIVE_PASSWORD)
         .map_err(|e| format!("seed vault 7z: {e}"))?;
     save_secret(
         data_dir,
@@ -1740,6 +1864,65 @@ fn seed_demo_vault(data_dir: &Path) -> Result<(), String> {
     .map_err(|e| format!("seed vault db: {e}"))?;
     save_secret(data_dir, "DB2WORM_TELEGRAM_BOT_TOKEN", "lab-demo-token")
         .map_err(|e| format!("seed vault telegram: {e}"))?;
+    Ok(())
+}
+
+fn seed_lab_config_history(
+    data_dir: &Path,
+    cfg_path: &Path,
+    active_cfg: &DaemonConfig,
+) -> Result<(), String> {
+    let mut baseline = active_cfg.clone();
+    baseline.storage.quota_gb = active_cfg.storage.quota_gb.saturating_sub(50).max(50);
+    baseline.storage.worm_lock_days = 14;
+    baseline.storage.retention_days = 21;
+    baseline
+        .save(cfg_path)
+        .map_err(|e| format!("save lab baseline config: {e}"))?;
+    capture_config_snapshot(data_dir, cfg_path, "lab-initial-baseline")
+        .map_err(|e| format!("capture lab baseline snapshot: {e}"))?;
+
+    let mut previous = active_cfg.clone();
+    previous.storage.quota_gb = active_cfg.storage.quota_gb.saturating_sub(20).max(60);
+    previous
+        .save(cfg_path)
+        .map_err(|e| format!("save lab previous config: {e}"))?;
+    capture_config_snapshot(data_dir, cfg_path, "settings-save")
+        .map_err(|e| format!("capture lab previous snapshot: {e}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_lab_watcher_status(
+    data_dir: &Path,
+    checked_at_utc: DateTime<Utc>,
+    healthy: bool,
+    manifests_total: usize,
+    worm_immutable_archives: usize,
+    degraded_sidecars: usize,
+    problems: Vec<String>,
+    alert_decision: &str,
+) -> Result<(), String> {
+    let snap = WatcherStatusSnapshot {
+        checked_at_utc,
+        manifests_total,
+        manifests_verified_now: manifests_total,
+        worm_readonly_archives: manifests_total,
+        worm_immutable_archives,
+        orphaned_archives: 0,
+        degraded_sidecars,
+        total_used_bytes: (manifests_total as u64).saturating_mul(256 * 1024 * 1024),
+        problems,
+        healthy,
+        alert_decision: alert_decision.to_string(),
+    };
+    let json = serde_json::to_string_pretty(&snap)
+        .map_err(|e| format!("serialize lab watcher_status.json: {e}"))?;
+    fs::write(
+        data_dir.join(db2worm_daemon::status::WATCHER_STATUS_FILENAME),
+        json,
+    )
+    .map_err(|e| format!("write lab watcher_status.json: {e}"))?;
     Ok(())
 }
 
@@ -1949,6 +2132,58 @@ fn seed_mssql_chain(
     Ok(())
 }
 
+fn seed_mssql_legacy_full_without_lock(
+    worm_dir: &Path,
+    subdir: &str,
+    catalog: Option<&CatalogStore>,
+    db_name: &str,
+    source_id: &str,
+    ts: DateTime<Utc>,
+) -> Result<(), String> {
+    let full_guid = format!("77777777-7777-7777-7777-{:012}", db_guid_suffix(db_name, 9));
+    let fork_id = format!(
+        "CCCCCCCC-CCCC-CCCC-CCCC-{:012}",
+        db_guid_suffix(db_name, 10)
+    );
+    let manifest = write_mssql_artifact_opts(
+        worm_dir,
+        subdir,
+        db_name,
+        source_id,
+        BackupKind::Full,
+        ts,
+        MsSqlLsnMetadata {
+            first_lsn: "10000000001000001".to_string(),
+            last_lsn: "10000000001500001".to_string(),
+            checkpoint_lsn: "10000000001000001".to_string(),
+            database_backup_lsn: "10000000001000001".to_string(),
+            backup_set_guid: full_guid,
+            differential_base_guid: None,
+            recovery_fork_id: fork_id,
+            is_damaged: false,
+            backup_start_utc: Some(ts - Duration::seconds(20)),
+            backup_finish_utc: Some(ts),
+            server_utc_offset_minutes: Some(60),
+            logical_files: default_mssql_logical_files(db_name),
+            has_backup_checksums: Some(true),
+        },
+        false,
+        WormProtectionLevel::Verified,
+        false,
+        None,
+    )?;
+    if let Some(cat) = catalog {
+        let rel = format!(
+            "{subdir}/{}/FULL/{}",
+            sanitize_identifier(db_name),
+            manifest.archive_file_name
+        );
+        cat.record_backup("lab-worm-nas", &rel, &manifest)
+            .map_err(|e| format!("record legacy full backup: {e}"))?;
+    }
+    Ok(())
+}
+
 fn seed_mssql_copy_only_full(
     worm_dir: &Path,
     subdir: &str,
@@ -1984,6 +2219,7 @@ fn seed_mssql_copy_only_full(
         true,
         WormProtectionLevel::Configured,
         true,
+        Some(ts + Duration::days(30)),
     )?;
     if let Some(cat) = catalog {
         let rel = format!(
@@ -2017,6 +2253,7 @@ fn write_mssql_artifact(
         false,
         WormProtectionLevel::Verified,
         false,
+        Some(ts + Duration::days(30)),
     )
 }
 
@@ -2032,6 +2269,7 @@ fn write_mssql_artifact_opts(
     is_copy_only: bool,
     worm_level: WormProtectionLevel,
     make_readonly: bool,
+    worm_lock_until_utc: Option<DateTime<Utc>>,
 ) -> Result<BackupManifest, String> {
     let backup_id = BackupId::new();
     let base = BackupManifest::build_base_name(db_name, kind, ts, backup_id);
@@ -2091,7 +2329,7 @@ fn write_mssql_artifact_opts(
         original_sha256: None,
         recovery_sidecar: None,
         lzlab_variant: None,
-        worm_lock_until_utc: None,
+        worm_lock_until_utc,
         pg_pitr: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
@@ -2184,7 +2422,7 @@ fn write_postgres_artifact(
         original_sha256: None,
         recovery_sidecar: None,
         lzlab_variant: None,
-        worm_lock_until_utc: None,
+        worm_lock_until_utc: Some(ts + Duration::days(30)),
         pg_pitr: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
@@ -2192,6 +2430,238 @@ fn write_postgres_artifact(
         serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
     fs::write(&manifest_path, json).map_err(|e| format!("write manifest: {e}"))?;
     Ok(manifest)
+}
+
+fn seed_postgres_physical_pitr_chain(
+    worm_dir: &Path,
+    subdir: &str,
+    catalog: Option<&CatalogStore>,
+    cluster_name: &str,
+    source_id: &str,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let base_ts = now - Duration::hours(2);
+    let base_id = BackupId::new();
+    let base_name =
+        BackupManifest::build_base_name(cluster_name, BackupKind::Full, base_ts, base_id);
+    let base_archive = format!("{base_name}.7z");
+    let full_dir = worm_dir
+        .join(subdir)
+        .join(sanitize_identifier(cluster_name))
+        .join("FULL");
+    fs::create_dir_all(&full_dir).map_err(|e| format!("create pg pitr full dir: {e}"))?;
+    let base_path = full_dir.join(&base_archive);
+    fs::write(
+        &base_path,
+        format!(
+            "DB2WORM-LAB-PG-BASEBACKUP|cluster={cluster_name}|ts={}\n",
+            base_ts.to_rfc3339()
+        ),
+    )
+    .map_err(|e| format!("write pg basebackup: {e}"))?;
+    let (base_sha, base_size) = sha256_file(&base_path).map_err(|e| format!("hash base: {e}"))?;
+    let base_manifest = BackupManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        backup_id: base_id,
+        engine: DatabaseEngine::PostgreSql,
+        database_name: cluster_name.to_string(),
+        backup_kind: BackupKind::Full,
+        is_copy_only: false,
+        created_at_utc: base_ts,
+        created_at_epoch: base_ts.timestamp(),
+        archive_file_name: base_archive.clone(),
+        archive_size_bytes: base_size,
+        archive_sha256: base_sha,
+        original_file_name: "base.tar".to_string(),
+        original_size_bytes: 6 * GIB,
+        encrypted: true,
+        header_encrypted: true,
+        compression_level: 3,
+        server_free_bytes: 280 * GIB,
+        worm_level_at_upload: WormProtectionLevel::Verified,
+        mssql_lsn: None,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: Some(source_id.to_string()),
+        pg_globals_status: Some(PgGlobalsStatus::Included),
+        archive_codec: None,
+        original_sha256: None,
+        recovery_sidecar: None,
+        lzlab_variant: None,
+        worm_lock_until_utc: Some(base_ts + Duration::days(30)),
+        pg_pitr: Some(PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: Some("000000010000000000000002".to_string()),
+            stop_wal: Some("000000010000000000000002".to_string()),
+            wal_segment_name: None,
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: Some(6 * GIB),
+        }),
+    };
+    let base_manifest_path = full_dir.join(format!("{base_archive}{MANIFEST_FILE_SUFFIX}"));
+    fs::write(
+        &base_manifest_path,
+        serde_json::to_string_pretty(&base_manifest)
+            .map_err(|e| format!("serialize pg base manifest: {e}"))?,
+    )
+    .map_err(|e| format!("write pg base manifest: {e}"))?;
+    if let Some(cat) = catalog {
+        let rel = format!(
+            "{subdir}/{}/FULL/{base_archive}",
+            sanitize_identifier(cluster_name)
+        );
+        cat.record_backup("lab-worm-nas", &rel, &base_manifest)
+            .map_err(|e| format!("record pg base backup: {e}"))?;
+    }
+
+    let log_dir = worm_dir
+        .join(subdir)
+        .join(sanitize_identifier(cluster_name))
+        .join("LOG");
+    fs::create_dir_all(&log_dir).map_err(|e| format!("create pg pitr log dir: {e}"))?;
+
+    let wal_steps = [
+        ("000000010000000000000002", now - Duration::minutes(45)),
+        ("000000010000000000000003", now - Duration::minutes(25)),
+        ("000000010000000000000004", now - Duration::minutes(8)),
+    ];
+    for (wal_seg, commit_ts) in wal_steps {
+        let wal_id = BackupId::new();
+        let wal_base =
+            BackupManifest::build_base_name(cluster_name, BackupKind::Log, commit_ts, wal_id);
+        let wal_archive = format!("{wal_base}.7z");
+        let wal_path = log_dir.join(&wal_archive);
+        fs::write(
+            &wal_path,
+            format!(
+                "DB2WORM-LAB-PG-WAL|seg={wal_seg}|ts={}\n",
+                commit_ts.to_rfc3339()
+            ),
+        )
+        .map_err(|e| format!("write pg wal: {e}"))?;
+        let (wal_sha, wal_size) = sha256_file(&wal_path).map_err(|e| format!("hash wal: {e}"))?;
+        let wal_manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: wal_id,
+            engine: DatabaseEngine::PostgreSql,
+            database_name: cluster_name.to_string(),
+            backup_kind: BackupKind::Log,
+            is_copy_only: false,
+            created_at_utc: commit_ts,
+            created_at_epoch: commit_ts.timestamp(),
+            archive_file_name: wal_archive.clone(),
+            archive_size_bytes: wal_size,
+            archive_sha256: wal_sha,
+            original_file_name: wal_seg.to_string(),
+            original_size_bytes: 16 * 1024 * 1024,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 280 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            source_id: Some(source_id.to_string()),
+            pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+            worm_lock_until_utc: Some(commit_ts + Duration::days(30)),
+            pg_pitr: Some(PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some(wal_seg.to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: Some(commit_ts),
+                total_uncompressed_bytes: None,
+            }),
+        };
+        let wal_manifest_path = log_dir.join(format!("{wal_archive}{MANIFEST_FILE_SUFFIX}"));
+        fs::write(
+            &wal_manifest_path,
+            serde_json::to_string_pretty(&wal_manifest)
+                .map_err(|e| format!("serialize pg wal manifest: {e}"))?,
+        )
+        .map_err(|e| format!("write pg wal manifest: {e}"))?;
+        if let Some(cat) = catalog {
+            let rel = format!(
+                "{subdir}/{}/LOG/{wal_archive}",
+                sanitize_identifier(cluster_name)
+            );
+            cat.record_backup("lab-worm-nas", &rel, &wal_manifest)
+                .map_err(|e| format!("record pg wal backup: {e}"))?;
+        }
+    }
+
+    // Also seed a `.backup` history auxiliary file so `/restore` UI filtering is exercised live.
+    let aux_ts = base_ts + Duration::seconds(5);
+    let aux_id = BackupId::new();
+    let aux_file = "000000010000000000000002.00000028.backup";
+    let aux_base = BackupManifest::build_base_name(cluster_name, BackupKind::Log, aux_ts, aux_id);
+    let aux_archive = format!("{aux_base}.7z");
+    let aux_path = log_dir.join(&aux_archive);
+    fs::write(&aux_path, "START WAL LOCATION: 0/2000028\n")
+        .map_err(|e| format!("write pg backup history: {e}"))?;
+    let (aux_sha, aux_size) = sha256_file(&aux_path).map_err(|e| format!("hash aux: {e}"))?;
+    let aux_manifest = BackupManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        backup_id: aux_id,
+        engine: DatabaseEngine::PostgreSql,
+        database_name: cluster_name.to_string(),
+        backup_kind: BackupKind::Log,
+        is_copy_only: false,
+        created_at_utc: aux_ts,
+        created_at_epoch: aux_ts.timestamp(),
+        archive_file_name: aux_archive.clone(),
+        archive_size_bytes: aux_size,
+        archive_sha256: aux_sha,
+        original_file_name: aux_file.to_string(),
+        original_size_bytes: 32,
+        encrypted: true,
+        header_encrypted: true,
+        compression_level: 3,
+        server_free_bytes: 280 * GIB,
+        worm_level_at_upload: WormProtectionLevel::Verified,
+        mssql_lsn: None,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: Some(source_id.to_string()),
+        pg_globals_status: None,
+        archive_codec: None,
+        original_sha256: None,
+        recovery_sidecar: None,
+        lzlab_variant: None,
+        worm_lock_until_utc: Some(aux_ts + Duration::days(30)),
+        pg_pitr: Some(PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: None,
+            auxiliary_file_name: Some(aux_file.to_string()),
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: None,
+        }),
+    };
+    let aux_manifest_path = log_dir.join(format!("{aux_archive}{MANIFEST_FILE_SUFFIX}"));
+    fs::write(
+        &aux_manifest_path,
+        serde_json::to_string_pretty(&aux_manifest)
+            .map_err(|e| format!("serialize pg aux manifest: {e}"))?,
+    )
+    .map_err(|e| format!("write pg aux manifest: {e}"))?;
+    if let Some(cat) = catalog {
+        let rel = format!(
+            "{subdir}/{}/LOG/{aux_archive}",
+            sanitize_identifier(cluster_name)
+        );
+        cat.record_backup("lab-worm-nas", &rel, &aux_manifest)
+            .map_err(|e| format!("record pg aux backup: {e}"))?;
+    }
+    Ok(())
 }
 
 fn write_worm_part_file(
