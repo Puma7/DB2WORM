@@ -1410,7 +1410,8 @@ fn live_hotspare_comment(mark: &PgWriteMark) -> String {
 ///   catalogs that temporary tables or analyze also write to.
 /// - `stats`: a crash resets the server-wide time, `pg_stat_reset()` the time of the database.
 /// - `schema`: row versions of permanent objects in the catalogs that `writes` leaves out, and the
-///   settings, owner and GRANTs of the database. A TRUNCATE writes a new `pg_class` row version.
+///   settings, owner and GRANTs of the database. A TRUNCATE writes a new `pg_class` row version. Also
+///   the current value of each sequence, because `nextval()` changes neither catalog nor row counters.
 const PG_WRITE_MARK_SQL: &str = "\
 WITH kept AS (SELECT oid, xmin FROM pg_class WHERE oid >= 16384 AND relpersistence <> 't'),
 versions AS (
@@ -1420,7 +1421,9 @@ versions AS (
   UNION ALL SELECT concat('d', d.oid, ':', d.xmin) FROM pg_attrdef d JOIN kept ON kept.oid = adrelid
   UNION ALL SELECT concat('i', indexrelid, ':', i.xmin)
     FROM pg_index i JOIN kept ON kept.oid = indexrelid
-  UNION ALL SELECT concat('s', seqrelid, ':', s.xmin)
+  UNION ALL SELECT concat('s', seqrelid, ':', s.xmin, ':',
+    CASE WHEN has_sequence_privilege(seqrelid, 'SELECT') THEN query_to_xml(
+      format('SELECT last_value, is_called FROM %s', seqrelid::regclass), true, true, '')::text END)
     FROM pg_sequence s JOIN kept ON kept.oid = seqrelid
   UNION ALL SELECT concat('k', oid, ':', xmin) FROM pg_constraint WHERE oid >= 16384
     AND (conrelid = 0 OR conrelid IN (SELECT oid FROM kept))
