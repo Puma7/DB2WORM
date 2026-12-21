@@ -410,7 +410,11 @@ pub async fn execute_backup_pipeline_with_options(
 
     let now = Utc::now();
     update_staging_marker_engine(&staging_dir, produced.engine);
-    let is_irreplaceable_log = produced.backup_kind == BackupKind::Log && !produced.is_copy_only;
+    // Only SQL Server regular LOG backups truncate the transaction log upon commit; PostgreSQL
+    // `archive_command` keeps WAL files in `pg_wal/` until `archive-wal` returns exit 0.
+    let is_irreplaceable_log = produced.engine == DatabaseEngine::MsSql
+        && produced.backup_kind == BackupKind::Log
+        && !produced.is_copy_only;
     // Regular (non-copy-only) MS SQL FULL backups advance SQL Server's differential base upon commit;
     // protect them from mid-compression/verification cancellation until published so subsequent DIFFs stay valid.
     let is_committed_regular_mssql_full = produced.engine == DatabaseEngine::MsSql
@@ -450,6 +454,7 @@ pub async fn execute_backup_pipeline_with_options(
             mssql_lsn: produced.mssql_lsn.clone(),
             source_id: produced.source_id.clone(),
             pg_globals_status: produced.pg_globals_status.clone(),
+            pg_pitr: produced.pg_pitr.clone(),
             archive_format: opts.archive_format,
             subfolder_per_database: opts.subfolder_per_database,
             local_archive_path: None,
@@ -494,6 +499,19 @@ pub async fn execute_backup_pipeline_with_options(
     let mut v2_recovery_sidecar: Option<RecoverySidecarMetadata> = None;
     let mut local_sidecar_path: Option<PathBuf> = None;
 
+    if produced.pg_pitr.is_some()
+        && !produced.sidecar_files.is_empty()
+        && matches!(
+            opts.archive_format,
+            ArchiveFormat::None | ArchiveFormat::LzLab
+        )
+    {
+        return Err(PipelineError::Producer(
+            "PostgreSQL physical basebackup (pg_basebackup) requires 7-Zip or ZIP archive format to bundle base.tar, backup_manifest, and pg_wal.tar together"
+                .to_string(),
+        ));
+    }
+
     let (
         archive_file_name,
         local_archive_path,
@@ -507,10 +525,19 @@ pub async fn execute_backup_pipeline_with_options(
             if cfg.encrypt_archives {
                 return Err(PipelineError::UnencryptedArchiveRejected);
             }
+            let default_ext = if produced
+                .pg_pitr
+                .as_ref()
+                .is_some_and(|p| p.wal_segment_name.is_some())
+            {
+                "wal"
+            } else {
+                "bak"
+            };
             let native_ext = Path::new(&produced.original_file_name)
                 .extension()
                 .and_then(|e| e.to_str())
-                .unwrap_or("bak");
+                .unwrap_or(default_ext);
             let fname = format!("{base_stem}.{native_ext}");
             let native_path = produced.local_file_path.clone();
             if let Some(ref p) = opts.progress {
@@ -988,6 +1015,7 @@ pub async fn execute_backup_pipeline_with_options(
             cfg.storage.worm_lock_days,
             Utc::now(),
         ),
+        pg_pitr: produced.pg_pitr,
     };
 
     // Persist the verified archive (+ optional parity sidecar) BEFORE updating `pending_uploads` or
@@ -1494,4 +1522,260 @@ pub async fn execute_backup_pipeline_with_options(
         retention_deleted,
         retention_aborted_no_fresh_full,
     })
+}
+
+/// Result returned by `db2wormd archive-wal` after verifying a single PostgreSQL WAL segment on WORM.
+#[derive(Debug, Clone, Serialize)]
+pub struct PgWalArchiveOutcome {
+    pub operation_id: OperationId,
+    pub database_name: String,
+    pub wal_file: String,
+    pub timeline_id: u32,
+    pub backup_id: Option<BackupId>,
+    pub archive_file_name: Option<String>,
+    pub last_commit_utc: Option<DateTime<Utc>>,
+    pub already_archived: bool,
+}
+
+struct StaticPgWalProducer {
+    wal_path: PathBuf,
+    wal_file: String,
+    source_id: Option<String>,
+    pitr: PgPitrMetadata,
+}
+
+#[async_trait]
+impl BackupProducer for StaticPgWalProducer {
+    async fn produce_backup(
+        &self,
+        database_name: &str,
+        _backup_kind: BackupKind,
+        _copy_only: bool,
+        staging_dir: &Path,
+    ) -> Result<ProducedBackup, PipelineError> {
+        let dest = staging_dir.join(&self.wal_file);
+        std::fs::copy(&self.wal_path, &dest)?;
+        let size = std::fs::metadata(&dest)?.len();
+        Ok(ProducedBackup {
+            engine: DatabaseEngine::PostgreSql,
+            database_name: database_name.to_string(),
+            backup_kind: BackupKind::Log,
+            is_copy_only: false,
+            local_file_path: dest,
+            sidecar_files: Vec::new(),
+            original_file_name: self.wal_file.clone(),
+            original_size_bytes: size,
+            mssql_lsn: None,
+            source_id: self.source_id.clone(),
+            pg_globals_status: None,
+            pg_pitr: Some(self.pitr.clone()),
+        })
+    }
+}
+
+/// Archives a single completed PostgreSQL WAL segment to WORM storage through the full DB2WORM
+/// security pipeline (Network Gate -> AES-256 7-Zip -> Atomic WORM Upload -> Remote SHA-256 Verify).
+/// Designed for PostgreSQL `archive_command`: returns `Ok` ONLY after remote verification succeeds
+/// (or idempotently if this exact WAL segment is already recorded active in the local catalog).
+#[allow(clippy::too_many_arguments)]
+pub async fn archive_postgres_wal_segment_with_backend(
+    cfg: &DaemonConfig,
+    backend: &dyn StorageBackend,
+    archiver: Option<&SevenZipArchiver>,
+    catalog: &Mutex<CatalogStore>,
+    wal_path: &Path,
+    wal_file: &str,
+    database_name: &str,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    op_id: OperationId,
+) -> Result<PgWalArchiveOutcome, PipelineError> {
+    const MAX_PG_WAL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+    const MIN_PG_WAL_SEGSIZE_BYTES: u64 = 1024 * 1024;
+
+    let db_name = database_name.trim();
+    if db_name.is_empty() {
+        return Err(PipelineError::Producer(
+            "database_name must not be empty for archive-wal".to_string(),
+        ));
+    }
+    let clean_wal = wal_file.trim();
+    let (timeline_id, _, _) = db2worm_db_postgres::parse_wal_filename(clean_wal).map_err(|e| {
+        PipelineError::Producer(format!("Invalid PostgreSQL WAL segment filename: {e}"))
+    })?;
+    if timeline_id == 0 {
+        return Err(PipelineError::Producer(
+            "PostgreSQL WAL timeline_id must be >= 1".to_string(),
+        ));
+    }
+
+    let meta = std::fs::symlink_metadata(wal_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(PipelineError::Producer(format!(
+            "WAL source '{}' must be a regular non-symlink file",
+            wal_path.display()
+        )));
+    }
+    let file_size = meta.len();
+    if file_size == 0 || file_size > MAX_PG_WAL_FILE_BYTES {
+        return Err(PipelineError::Producer(format!(
+            "WAL source '{}' size ({file_size} B) is outside valid range 1..={MAX_PG_WAL_FILE_BYTES}",
+            wal_path.display()
+        )));
+    }
+
+    // Idempotency check: if PostgreSQL retries `archive_command` after a crash post-WORM-commit,
+    // recognize the already-active WAL record on this storage target and return success cleanly.
+    if let Ok(cat) = catalog.lock()
+        && let Ok(existing_rows) = cat.list_all_active_for_database(db_name)
+        && let Some(existing) = existing_rows.into_iter().find(|row| {
+            row.target_id == cfg.storage.target_id
+                && row.manifest.engine == DatabaseEngine::PostgreSql
+                && row.manifest.backup_kind == BackupKind::Log
+                && row
+                    .manifest
+                    .pg_pitr
+                    .as_ref()
+                    .and_then(|p| p.wal_segment_name.as_deref())
+                    .is_some_and(|w| w.eq_ignore_ascii_case(clean_wal))
+        })
+    {
+        return Ok(PgWalArchiveOutcome {
+            operation_id: op_id,
+            database_name: db_name.to_string(),
+            wal_file: clean_wal.to_ascii_uppercase(),
+            timeline_id,
+            backup_id: Some(existing.manifest.backup_id),
+            archive_file_name: Some(existing.manifest.archive_file_name),
+            last_commit_utc: existing.manifest.pg_pitr.and_then(|p| p.last_commit_utc),
+            already_archived: true,
+        });
+    }
+
+    let wal_segsize = if file_size.is_power_of_two()
+        && (MIN_PG_WAL_SEGSIZE_BYTES..=MAX_PG_WAL_FILE_BYTES).contains(&file_size)
+    {
+        file_size
+    } else {
+        db2worm_db_postgres::DEFAULT_PG_WAL_SEGSIZE_BYTES
+    };
+    let last_commit_utc = db2worm_db_postgres::extract_pg_wal_last_commit_utc(
+        &db2worm_db_postgres::PgConfig::new("127.0.0.1", 5432, "postgres", None),
+        wal_path,
+    )
+    .await;
+
+    let canonical_wal = clean_wal.to_ascii_uppercase();
+    // Derive the exact same `source_id` as `PostgresBackupProducer` so `pg_basebackup` FULLs and
+    // archived WAL `LOG` segments reconstruct into a single unified timeline in `db2worm-restore`.
+    let matched_source_id = cfg
+        .databases
+        .iter()
+        .find(|d| d.engine == DatabaseEngine::PostgreSql && d.name == db_name)
+        .map(|d| crate::producers::build_source_id(d, db_name))
+        .or_else(|| {
+            cfg.jobs.iter().find_map(|job| {
+                let conn = cfg.connections.iter().find(|c| {
+                    c.id == job.connection_id && c.engine == DatabaseEngine::PostgreSql
+                })?;
+                if job.options.pg_backup_mode
+                    == crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal
+                    || job.selected_databases.iter().any(|s| s == db_name)
+                {
+                    let target = conn.to_database_target(db_name, &job.options);
+                    Some(crate::producers::build_source_id(&target, db_name))
+                } else {
+                    None
+                }
+            })
+        });
+    let producer = StaticPgWalProducer {
+        wal_path: wal_path.to_path_buf(),
+        wal_file: canonical_wal.clone(),
+        source_id: matched_source_id,
+        pitr: PgPitrMetadata {
+            timeline_id,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some(canonical_wal.clone()),
+            wal_segsize_bytes: Some(wal_segsize),
+            last_commit_utc,
+        },
+    };
+    let archive_format = if cfg.encrypt_archives || archiver.is_some() {
+        ArchiveFormat::SevenZip
+    } else {
+        ArchiveFormat::None
+    };
+    let disk_guard = DiskGuardConfig::with_min_free_gb(cfg.server.min_free_disk_gb, 2.0);
+    let pipe_opts = PipelineExecutionOptions {
+        operation_id: Some(op_id),
+        archive_format,
+        subfolder_per_database: true,
+        ..Default::default()
+    };
+
+    let outcome = execute_backup_pipeline_with_options(
+        cfg,
+        &producer,
+        archiver,
+        backend,
+        catalog,
+        db_name,
+        BackupKind::Log,
+        false,
+        file_size,
+        archive_password,
+        observed_worm_level,
+        &disk_guard,
+        &pipe_opts,
+    )
+    .await?;
+
+    Ok(PgWalArchiveOutcome {
+        operation_id: op_id,
+        database_name: db_name.to_string(),
+        wal_file: canonical_wal,
+        timeline_id,
+        backup_id: Some(outcome.manifest.backup_id),
+        archive_file_name: Some(outcome.manifest.archive_file_name),
+        last_commit_utc,
+        already_archived: false,
+    })
+}
+
+/// High-level CLI entrypoint for `db2wormd archive-wal`: opens configured storage, resolves Vault/env
+/// archive password and 7-Zip binary, and archives the WAL segment atomically onto WORM storage.
+pub async fn archive_postgres_wal_segment(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    wal_path: &Path,
+    wal_file: &str,
+    database_name: &str,
+    op_id: OperationId,
+) -> Result<PgWalArchiveOutcome, PipelineError> {
+    let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+    let backend = open_configured_storage(cfg, smb_pw.as_ref()).await?;
+    let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD");
+    let archiver = if cfg.encrypt_archives {
+        Some(SevenZipArchiver::new(SevenZipConfig::discover()?)?)
+    } else {
+        SevenZipConfig::discover()
+            .ok()
+            .and_then(|c| SevenZipArchiver::new(c).ok())
+    };
+    let observed_worm = crate::executor::load_observed_worm_level(&cfg.data_dir, &cfg.storage);
+    archive_postgres_wal_segment_with_backend(
+        cfg,
+        backend.as_ref(),
+        archiver.as_ref(),
+        catalog,
+        wal_path,
+        wal_file,
+        database_name,
+        archive_pw.as_ref(),
+        observed_worm,
+        op_id,
+    )
+    .await
 }

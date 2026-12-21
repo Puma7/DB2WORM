@@ -32,6 +32,8 @@ pub struct PendingUploadRecord {
     pub source_id: Option<String>,
     #[serde(default)]
     pub pg_globals_status: Option<PgGlobalsStatus>,
+    #[serde(default)]
+    pub pg_pitr: Option<PgPitrMetadata>,
     #[serde(default = "default_pending_archive_format")]
     pub archive_format: ArchiveFormat,
     #[serde(default = "default_pending_subfolder_per_db")]
@@ -1195,6 +1197,7 @@ pub async fn replay_pending_uploads_with_options(
                     // Frozen right when the remote object is actually uploaded (below), not from
                     // the potentially days-old `rec.created_at_utc`.
                     worm_lock_until_utc: None,
+                    pg_pitr: rec.pg_pitr.clone(),
                 };
                 let archive_durable = sync_verified_archive_durable(
                     rec.archive_format,

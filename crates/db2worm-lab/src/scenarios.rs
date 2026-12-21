@@ -1815,6 +1815,7 @@ fn seed_standard_connections_and_jobs(cfg: &mut DaemonConfig) {
         sql_server_staging_dir: None,
         msdb_cleanup_retention_days: Some(30),
         require_pg_globals: false,
+        pg_backup_mode: Default::default(),
         sql_compress: true,
         enabled: true,
     });
@@ -2091,6 +2092,7 @@ fn write_mssql_artifact_opts(
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
     let json =
@@ -2183,6 +2185,7 @@ fn write_postgres_artifact(
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
     let json =
@@ -2244,6 +2247,7 @@ fn write_pending_upload_stub(data_dir: &Path, db_name: &str) -> Result<(), Strin
         mssql_lsn: None,
         source_id: Some(format!("mssql:127.0.0.1:1433:WAWI:{db_name}")),
         pg_globals_status: None,
+        pg_pitr: None,
         archive_format: ArchiveFormat::SevenZip,
         subfolder_per_database: true,
         local_archive_path: None,

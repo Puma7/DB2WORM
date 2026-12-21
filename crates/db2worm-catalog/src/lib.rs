@@ -71,6 +71,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         }
     }
 
@@ -2447,6 +2448,7 @@ mod tests {
                 recovery_sidecar: None,
                 lzlab_variant: None,
                 worm_lock_until_utc: None,
+                pg_pitr: None,
             };
 
         let ms_upper = mk("Sales", DatabaseEngine::MsSql, BackupKind::Full, 60);

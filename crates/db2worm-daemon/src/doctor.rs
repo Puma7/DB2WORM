@@ -2167,6 +2167,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         });
@@ -2747,6 +2748,7 @@ mod tests {
             mssql_lsn: None,
             source_id: None,
             pg_globals_status: None,
+            pg_pitr: None,
             archive_format: crate::jobs::ArchiveFormat::SevenZip,
             subfolder_per_database: true,
             local_archive_path: None,

@@ -18,12 +18,12 @@ use db2worm_core::{
     ArchiveCodec, AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine,
     DiskGuardConfig, LZLAB_DEFAULT_PARITY_K, LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabArchiveVariant,
     LzLabCodec, LzLabProfile, MANIFEST_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION_V2,
-    MsSqlLsnMetadata, NetworkProfile, OperationId, PgGlobalsStatus, RecoveryProtectionStatus,
-    RecoverySidecarFormat, RecoverySidecarMetadata, SecretString, SmbTransportEncryption,
-    WormProtectionLevel, atomic_replace_file, check_available_space, estimate_lzlab_lzf_bytes,
-    estimate_lzlab_lzl_and_lzr_upper_bounds, required_compression_staging_bytes,
-    required_staging_bytes, sanitize_identifier, sha256_file, sha256_file_with_cancel,
-    validate_lzlab_job_settings_with_codec,
+    MsSqlLsnMetadata, NetworkProfile, OperationId, PgGlobalsStatus, PgPitrMetadata,
+    RecoveryProtectionStatus, RecoverySidecarFormat, RecoverySidecarMetadata, SecretString,
+    SmbTransportEncryption, WormProtectionLevel, atomic_replace_file, check_available_space,
+    estimate_lzlab_lzf_bytes, estimate_lzlab_lzl_and_lzr_upper_bounds,
+    required_compression_staging_bytes, required_staging_bytes, sanitize_identifier, sha256_file,
+    sha256_file_with_cancel, validate_lzlab_job_settings_with_codec,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, ReconstructedDbTimeline, RestoreError, RestorePhaseCallback,
@@ -352,6 +352,7 @@ pub struct ProducedBackup {
     pub mssql_lsn: Option<MsSqlLsnMetadata>,
     pub source_id: Option<String>,
     pub pg_globals_status: Option<PgGlobalsStatus>,
+    pub pg_pitr: Option<PgPitrMetadata>,
 }
 
 /// Optional live database verifier for automated restore tests (#4).
@@ -650,7 +651,9 @@ mod storage;
 mod tests;
 
 pub use self::backup::{
-    PipelineExecutionOptions, execute_backup_pipeline, execute_backup_pipeline_with_options,
+    PgWalArchiveOutcome, PipelineExecutionOptions, archive_postgres_wal_segment,
+    archive_postgres_wal_segment_with_backend, execute_backup_pipeline,
+    execute_backup_pipeline_with_options,
 };
 pub use self::benchmark::{
     MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY, StorageTestUploadReport,

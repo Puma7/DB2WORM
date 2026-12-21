@@ -227,6 +227,7 @@ async fn full_backup_pipeline_and_automated_restore_test_succeed_offline() {
                 mssql_lsn: None,
                 source_id: None,
                 pg_globals_status: Some(PgGlobalsStatus::Included),
+                pg_pitr: None,
             })
         }
     }
@@ -468,6 +469,7 @@ async fn pipeline_blocks_on_insufficient_disk_and_invalid_storage_config() {
         sql_server_staging_dir: None,
         msdb_cleanup_retention_days: None,
         require_pg_globals: false,
+        pg_backup_mode: Default::default(),
         sql_compress: false,
         enabled: true,
     }];
@@ -1254,6 +1256,7 @@ async fn pending_log_finalizes_cleanly_when_local_files_removed_after_remote_pub
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     let upload_opts = UploadOptions {
         subfolder_per_database: true,
@@ -1286,6 +1289,7 @@ async fn pending_log_finalizes_cleanly_when_local_files_removed_after_remote_pub
         mssql_lsn: None,
         source_id: Some("mssql:srv:1433:-:erp_crash".to_string()),
         pg_globals_status: None,
+        pg_pitr: None,
         archive_format: ArchiveFormat::None,
         subfolder_per_database: true,
         local_archive_path: None,
@@ -1519,6 +1523,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             mssql_lsn: None,
             source_id: None,
             pg_globals_status: None,
+            pg_pitr: None,
             archive_format: ArchiveFormat::None,
             subfolder_per_database: true,
             local_archive_path: None,
@@ -1648,6 +1653,7 @@ async fn pipeline_pre_compression_disk_guard_aborts_and_cleans_full_staging() {
                 mssql_lsn: None,
                 source_id: None,
                 pg_globals_status: None,
+                pg_pitr: None,
             })
         }
     }
@@ -2277,6 +2283,7 @@ async fn smb_encryption_guard_throughput_telemetry_and_fast_verify_pipeline() {
                 original_size_bytes: payload.len() as u64,
                 mssql_lsn: None,
                 pg_globals_status: None,
+                pg_pitr: None,
                 source_id: None,
             })
         }
@@ -2859,6 +2866,7 @@ async fn pending_upload_replay_freezes_worm_lock_at_actual_upload_time() {
         mssql_lsn: None,
         source_id: None,
         pg_globals_status: None,
+        pg_pitr: None,
         archive_format: ArchiveFormat::None,
         subfolder_per_database: true,
         local_archive_path: None,
@@ -2907,4 +2915,271 @@ async fn pending_upload_replay_freezes_worm_lock_at_actual_upload_time() {
                 <= after_upload + chrono::Duration::days(7) + chrono::Duration::seconds(2),
         "expected lock_until near now+7d, got {lock_until}"
     );
+}
+
+#[tokio::test]
+async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matches_source_id() {
+    let dir = tempdir().unwrap();
+    let nas_dir = dir.path().join("nas");
+    let wal_dir = dir.path().join("pg_wal");
+    std::fs::create_dir_all(&nas_dir).unwrap();
+    std::fs::create_dir_all(&wal_dir).unwrap();
+
+    let mut cfg = DaemonConfig {
+        data_dir: dir.path().join("data"),
+        network_profile: NetworkProfile::OfflineLan,
+        tailscale_target_ip: None,
+        encrypt_archives: false,
+        ..Default::default()
+    };
+    cfg.server.min_free_disk_gb = 0;
+    cfg.storage.local_path = Some(nas_dir.clone());
+    cfg.storage.smb_unc = None;
+    cfg.storage.vendor_profile = db2worm_storage::NasVendorProfile::LocalUsbOffline;
+    cfg.storage.worm_lock_days = 0;
+    cfg.databases.push(crate::config::DatabaseTargetConfig {
+        name: "pg_cluster".to_string(),
+        engine: DatabaseEngine::PostgreSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(5432),
+        instance_name: None,
+        username: Some("postgres".to_string()),
+        password_env: None,
+        windows_auth: false,
+        trust_server_certificate: false,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        msdb_cleanup_retention_days: None,
+        require_pg_globals: false,
+        pg_backup_mode: crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal,
+        sql_compress: false,
+        enabled: true,
+    });
+
+    let backend = LocalStorageBackend::new(&nas_dir).unwrap();
+    let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+
+    let wal_name = "000000010000000000000004";
+    let wal_path = wal_dir.join(wal_name);
+    std::fs::write(&wal_path, b"pg-wal-segment-binary-payload-v1").unwrap();
+
+    // 1. Fail-closed guards: empty DB name, invalid WAL name, zero timeline, empty file, symlink.
+    assert!(
+        archive_postgres_wal_segment_with_backend(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            &wal_path,
+            wal_name,
+            "   ",
+            None,
+            WormProtectionLevel::Configured,
+            OperationId::new(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        archive_postgres_wal_segment_with_backend(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            &wal_path,
+            "../000000010000000000000004",
+            "pg_cluster",
+            None,
+            WormProtectionLevel::Configured,
+            OperationId::new(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        archive_postgres_wal_segment_with_backend(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            &wal_path,
+            "000000000000000000000004",
+            "pg_cluster",
+            None,
+            WormProtectionLevel::Configured,
+            OperationId::new(),
+        )
+        .await
+        .is_err()
+    );
+    let empty_wal = wal_dir.join("empty.wal");
+    std::fs::write(&empty_wal, b"").unwrap();
+    assert!(
+        archive_postgres_wal_segment_with_backend(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            &empty_wal,
+            wal_name,
+            "pg_cluster",
+            None,
+            WormProtectionLevel::Configured,
+            OperationId::new(),
+        )
+        .await
+        .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let link = wal_dir.join("link.wal");
+        std::os::unix::fs::symlink(&wal_path, &link).unwrap();
+        assert!(
+            archive_postgres_wal_segment_with_backend(
+                &cfg,
+                &backend,
+                None,
+                &catalog,
+                &link,
+                wal_name,
+                "pg_cluster",
+                None,
+                WormProtectionLevel::Configured,
+                OperationId::new(),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // 2. First call archives raw `.wal` + manifest carrying `pg_pitr` and matching `source_id`.
+    let first = archive_postgres_wal_segment_with_backend(
+        &cfg,
+        &backend,
+        None,
+        &catalog,
+        &wal_path,
+        wal_name,
+        "pg_cluster",
+        None,
+        WormProtectionLevel::Configured,
+        OperationId::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!first.already_archived);
+    assert_eq!(first.timeline_id, 1);
+    assert_eq!(first.wal_file, wal_name);
+    assert!(
+        first
+            .archive_file_name
+            .as_deref()
+            .unwrap()
+            .ends_with(".wal")
+    );
+
+    let rows = catalog
+        .lock()
+        .unwrap()
+        .list_all_active_for_database("pg_cluster")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].manifest.source_id.as_deref(),
+        Some("postgres:127.0.0.1:5432:-:pg_cluster")
+    );
+    assert_eq!(
+        rows[0]
+            .manifest
+            .pg_pitr
+            .as_ref()
+            .and_then(|p| p.wal_segment_name.as_deref()),
+        Some(wal_name)
+    );
+
+    // 3. Re-running the same WAL segment returns idempotent `already_archived = true` without duplicates.
+    let second = archive_postgres_wal_segment_with_backend(
+        &cfg,
+        &backend,
+        None,
+        &catalog,
+        &wal_path,
+        wal_name,
+        "pg_cluster",
+        None,
+        WormProtectionLevel::Configured,
+        OperationId::new(),
+    )
+    .await
+    .unwrap();
+    assert!(second.already_archived);
+    assert_eq!(second.backup_id, first.backup_id);
+    assert_eq!(
+        catalog
+            .lock()
+            .unwrap()
+            .list_all_active_for_database("pg_cluster")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Multi-file physical pg_basebackup rejects ArchiveFormat::None cleanly.
+    struct FakePhysicalBaseProducer;
+    #[async_trait]
+    impl BackupProducer for FakePhysicalBaseProducer {
+        async fn produce_backup(
+            &self,
+            database_name: &str,
+            _backup_kind: BackupKind,
+            _copy_only: bool,
+            staging_dir: &Path,
+        ) -> Result<ProducedBackup, PipelineError> {
+            let base = staging_dir.join("base.tar");
+            let man = staging_dir.join("backup_manifest");
+            std::fs::write(&base, b"tar-bytes").unwrap();
+            std::fs::write(&man, b"{}").unwrap();
+            Ok(ProducedBackup {
+                engine: DatabaseEngine::PostgreSql,
+                database_name: database_name.to_string(),
+                backup_kind: BackupKind::Full,
+                is_copy_only: false,
+                local_file_path: base,
+                sidecar_files: vec![man],
+                original_file_name: "base.tar".to_string(),
+                original_size_bytes: 9,
+                mssql_lsn: None,
+                source_id: None,
+                pg_globals_status: None,
+                pg_pitr: Some(db2worm_core::PgPitrMetadata {
+                    timeline_id: 1,
+                    start_wal: Some("000000010000000000000004".to_string()),
+                    stop_wal: Some("000000010000000000000004".to_string()),
+                    wal_segment_name: None,
+                    wal_segsize_bytes: Some(16 * 1024 * 1024),
+                    last_commit_utc: None,
+                }),
+            })
+        }
+    }
+    let reject_raw = execute_backup_pipeline_with_options(
+        &cfg,
+        &FakePhysicalBaseProducer,
+        None,
+        &backend,
+        &catalog,
+        "pg_cluster",
+        BackupKind::Full,
+        false,
+        64,
+        None,
+        WormProtectionLevel::Configured,
+        &DiskGuardConfig::with_min_free_gb(0, 1.0),
+        &PipelineExecutionOptions {
+            archive_format: ArchiveFormat::None,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(reject_raw.is_err());
 }

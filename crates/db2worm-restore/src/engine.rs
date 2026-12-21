@@ -17,6 +17,10 @@ use db2worm_db_mssql::{
     BackupHeaderInfo, BestReachablePlan, RestorePlan, build_relocate_dest_path, quote_ident,
     quote_literal, resolve_best_reachable_chain, resolve_restore_chain,
 };
+use db2worm_db_postgres::{
+    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgRestorePlan, PgWalSegmentInfo,
+    render_pg_pitr_auto_conf, resolve_pg_pitr_chain_with_segsize,
+};
 use db2worm_storage::{StorageBackend, TransferProgressCallback, join_rel, normalize_rel_path};
 use futures_util::stream::{self, StreamExt};
 use thiserror::Error;
@@ -69,6 +73,9 @@ pub enum RestoreError {
 
     #[error("MS SQL chain error: {0}")]
     MsSql(#[from] db2worm_db_mssql::MsSqlError),
+
+    #[error("PostgreSQL PITR chain error: {0}")]
+    Postgres(#[from] db2worm_db_postgres::PgError),
 
     #[error("Storage error: {0}")]
     Storage(#[from] db2worm_storage::StorageError),
@@ -207,7 +214,7 @@ pub fn is_raw_unarchived_manifest(manifest: &BackupManifest) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    matches!(ext.as_deref(), Some("bak" | "trn" | "dump"))
+    matches!(ext.as_deref(), Some("bak" | "trn" | "dump" | "wal"))
 }
 
 #[derive(Debug, Clone)]
@@ -481,14 +488,23 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                     ),
                 }
             }
-            DatabaseEngine::PostgreSql => match select_latest_postgres_manifest(&manifests, None) {
-                Ok(m) => (Some(m.created_at_utc), None, m.pg_globals_status.clone()),
-                Err(_) => (
-                    None,
-                    Some("No PostgreSQL FULL dump found".to_string()),
-                    None,
-                ),
-            },
+            DatabaseEngine::PostgreSql => {
+                if has_postgres_pitr_manifests(&manifests) {
+                    match build_postgres_pitr_plan_from_manifests(&manifests, None) {
+                        Ok(plan) => (Some(plan.covered_until_utc), None, None),
+                        Err(err) => (None, Some(err.to_string()), None),
+                    }
+                } else {
+                    match select_latest_postgres_manifest(&manifests, None) {
+                        Ok(m) => (Some(m.created_at_utc), None, m.pg_globals_status.clone()),
+                        Err(_) => (
+                            None,
+                            Some("No PostgreSQL FULL dump found".to_string()),
+                            None,
+                        ),
+                    }
+                }
+            }
         };
 
         timelines.push(ReconstructedDbTimeline {
@@ -1320,7 +1336,8 @@ pub fn generate_mssql_restore_script_with_options(
     Ok(sql)
 }
 
-/// Selects the latest PostgreSQL FULL backup snapshot manifest on or before `target_utc` (if specified).
+/// Selects the latest logical PostgreSQL FULL `pg_dump` snapshot manifest on or before
+/// `target_utc` (if specified), ignoring physical `pg_basebackup` / WAL PITR manifests.
 pub fn select_latest_postgres_manifest(
     manifests: &[BackupManifest],
     target_utc: Option<DateTime<Utc>>,
@@ -1330,10 +1347,347 @@ pub fn select_latest_postgres_manifest(
         .filter(|m| {
             m.engine == DatabaseEngine::PostgreSql
                 && m.backup_kind == BackupKind::Full
+                && m.pg_pitr.is_none()
                 && target_utc.is_none_or(|t| m.created_at_utc <= t)
         })
         .max_by_key(|m| m.created_at_utc)
         .ok_or_else(|| RestoreError::NoManifestsFound("postgresql".to_string()))
+}
+
+/// Returns `true` when `manifests` contains physical PostgreSQL `pg_basebackup` / WAL PITR entries.
+#[must_use]
+pub fn has_postgres_pitr_manifests(manifests: &[BackupManifest]) -> bool {
+    manifests
+        .iter()
+        .any(|m| m.engine == DatabaseEngine::PostgreSql && m.pg_pitr.is_some())
+}
+
+/// Resolves a verified, gap-free PostgreSQL physical PITR chain (`pg_basebackup` + contiguous WAL
+/// segments) directly from WORM manifests without any SQLite catalog.
+pub fn build_postgres_pitr_plan_from_manifests(
+    manifests: &[BackupManifest],
+    target_utc: Option<DateTime<Utc>>,
+) -> Result<PgRestorePlan, RestoreError> {
+    let mut bases = Vec::new();
+    let mut wals = Vec::new();
+    let mut segsize = DEFAULT_PG_WAL_SEGSIZE_BYTES;
+    for m in manifests {
+        if m.engine != DatabaseEngine::PostgreSql {
+            continue;
+        }
+        let Some(pitr) = &m.pg_pitr else {
+            continue;
+        };
+        if let Some(sz) = pitr.wal_segsize_bytes {
+            segsize = sz;
+        }
+        match m.backup_kind {
+            BackupKind::Full => {
+                if let (Some(start_wal), Some(stop_wal)) =
+                    (pitr.start_wal.as_ref(), pitr.stop_wal.as_ref())
+                {
+                    bases.push(PgBaseBackupInfo {
+                        backup_id: m.backup_id.to_string(),
+                        path: m.archive_file_name.clone(),
+                        timeline_id: pitr.timeline_id,
+                        start_wal: start_wal.clone(),
+                        stop_wal: stop_wal.clone(),
+                        finished_at_utc: m.created_at_utc,
+                        verified: true,
+                    });
+                }
+            }
+            BackupKind::Log => {
+                if let Some(wal_name) = pitr.wal_segment_name.as_ref() {
+                    wals.push(PgWalSegmentInfo {
+                        file_name: wal_name.clone(),
+                        path: m.archive_file_name.clone(),
+                        archived_at_utc: m.created_at_utc,
+                        last_commit_utc: pitr.last_commit_utc,
+                    });
+                }
+            }
+            BackupKind::Diff => {}
+        }
+    }
+    Ok(resolve_pg_pitr_chain_with_segsize(
+        &bases, &wals, target_utc, segsize,
+    )?)
+}
+
+/// Paths produced when staging a PostgreSQL physical PITR recovery kit (`basebackup` + `wal_archive`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedPgPitrKit {
+    pub basebackup_dir: String,
+    pub base_tar_path: String,
+    pub wal_archive_dir: String,
+    pub recovery_signal_path: String,
+    pub auto_conf_path: String,
+    pub wal_files_staged: usize,
+}
+
+/// Minimum extra extraction budget for PostgreSQL `pg_basebackup` archives containing
+/// `backup_manifest`, `pg_wal.tar`, and optional tablespace tarballs alongside `base.tar`.
+const MIN_PG_BASEBACKUP_EXTRACT_SLACK_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Downloads, verifies SHA-256 (with optional LZLab parity repair), and decrypts/extracts a
+/// PostgreSQL physical PITR chain (`pg_basebackup` + every required WAL segment) into
+/// `extract_dir/basebackup/` and `extract_dir/wal_archive/`, writing `recovery.signal` and
+/// `postgresql.auto.conf.pitr`.
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
+    backend: &dyn StorageBackend,
+    base_subdir: &str,
+    manifests: &[BackupManifest],
+    manifest_dirs: Option<&HashMap<BackupId, String>>,
+    plan: &PgRestorePlan,
+    archiver: Option<&SevenZipArchiver>,
+    password: Option<&SecretString>,
+    extract_dir: &Path,
+    hooks: &RestoreStageHooks<'_>,
+) -> Result<StagedPgPitrKit, RestoreError> {
+    if hooks.is_cancelled() {
+        return Err(RestoreError::Cancelled);
+    }
+    let by_archive: HashMap<&str, &BackupManifest> = manifests
+        .iter()
+        .map(|m| (m.archive_file_name.as_str(), m))
+        .collect();
+    let base_manifest = by_archive
+        .get(plan.base_backup.path.as_str())
+        .copied()
+        .ok_or_else(|| RestoreError::NoManifestsFound(plan.base_backup.path.clone()))?;
+    let mut wal_pairs: Vec<(&PgWalSegmentInfo, &BackupManifest)> =
+        Vec::with_capacity(plan.wal_segments.len());
+    for seg in &plan.wal_segments {
+        let wm = by_archive
+            .get(seg.path.as_str())
+            .copied()
+            .ok_or_else(|| RestoreError::NoManifestsFound(seg.path.clone()))?;
+        wal_pairs.push((seg, wm));
+    }
+
+    let mut all_selected: Vec<&BackupManifest> = Vec::with_capacity(1 + wal_pairs.len());
+    all_selected.push(base_manifest);
+    for (_, wm) in &wal_pairs {
+        all_selected.push(*wm);
+    }
+
+    std::fs::create_dir_all(extract_dir)?;
+    restrict_dir_permissions(extract_dir);
+    let required_bytes =
+        estimate_required_extract_bytes(&all_selected).saturating_add(hooks.disk_floor_bytes);
+    check_available_space(extract_dir, required_bytes)?;
+
+    let mut cleanup_guard = RestoreCleanupGuard::default();
+    let archive_tmp = extract_dir.join("_archives");
+    let base_dir = extract_dir.join("basebackup");
+    let wal_dir = extract_dir.join("wal_archive");
+    create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
+    create_dir_tracked(&base_dir, &mut cleanup_guard)?;
+    create_dir_tracked(&wal_dir, &mut cleanup_guard)?;
+    restrict_dir_permissions(&archive_tmp);
+    restrict_dir_permissions(&base_dir);
+    restrict_dir_permissions(&wal_dir);
+
+    let root = normalize_rel_path(base_subdir)?;
+    let safe_db = sanitize_identifier(&base_manifest.database_name);
+    let db_dir = join_rel(&root, &safe_db);
+    let total_steps = 1 + wal_pairs.len();
+
+    // 1. Download, verify, and extract physical `pg_basebackup` archive into `basebackup/`.
+    let base_tier = manifest_dirs
+        .and_then(|map| map.get(&base_manifest.backup_id))
+        .cloned()
+        .unwrap_or_else(|| join_rel(&db_dir, base_manifest.backup_kind.as_str()));
+    let base_rel = join_rel(&base_tier, &base_manifest.archive_file_name);
+    let local_base_archive = archive_tmp.join(&base_manifest.archive_file_name);
+    let base_label = format!("{} (1/{total_steps})", base_manifest.archive_file_name);
+    hooks.report_phase("downloading", Some(base_label.clone()));
+    let dl_base = tokio::select! {
+        biased;
+        () = hooks.wait_cancelled() => {
+            let _ = std::fs::remove_file(&local_base_archive);
+            return Err(RestoreError::Cancelled);
+        }
+        res = backend.read_file_to_local_with_progress(
+            &base_rel,
+            &local_base_archive,
+            hooks.transfer_progress.clone(),
+        ) => res,
+    };
+    dl_base?;
+    verify_or_repair_downloaded_archive(
+        backend,
+        &base_tier,
+        &archive_tmp,
+        &local_base_archive,
+        base_manifest,
+        &base_label,
+        hooks,
+    )
+    .await?;
+
+    let base_tar_file = base_dir.join(&base_manifest.original_file_name);
+    let base_slack = MIN_PG_BASEBACKUP_EXTRACT_SLACK_BYTES.max(base_manifest.archive_size_bytes);
+    extract_verified_archive_step(
+        &local_base_archive,
+        &base_dir,
+        &base_tar_file,
+        base_manifest,
+        archiver,
+        password,
+        base_slack,
+        &base_manifest.original_file_name,
+        hooks,
+    )
+    .await?;
+    let actual_base_size = std::fs::metadata(&base_tar_file)?.len();
+    if actual_base_size != base_manifest.original_size_bytes {
+        return Err(RestoreError::ExtractedSizeMismatch {
+            file: base_tar_file.display().to_string(),
+            expected: base_manifest.original_size_bytes,
+            actual: actual_base_size,
+        });
+    }
+
+    // 2. Download, verify, and stage every required WAL segment into `wal_archive/<24-hex-name>`.
+    for (idx, (seg, wm)) in wal_pairs.iter().enumerate() {
+        if hooks.is_cancelled() {
+            return Err(RestoreError::Cancelled);
+        }
+        let step_num = idx + 2;
+        let wal_tier = manifest_dirs
+            .and_then(|map| map.get(&wm.backup_id))
+            .cloned()
+            .unwrap_or_else(|| join_rel(&db_dir, wm.backup_kind.as_str()));
+        let wal_rel = join_rel(&wal_tier, &wm.archive_file_name);
+        let local_wal_archive = archive_tmp.join(&wm.archive_file_name);
+        let wal_label = format!("{} ({step_num}/{total_steps})", wm.archive_file_name);
+        hooks.report_phase("downloading", Some(wal_label.clone()));
+        let dl_wal = tokio::select! {
+            biased;
+            () = hooks.wait_cancelled() => {
+                let _ = std::fs::remove_file(&local_wal_archive);
+                return Err(RestoreError::Cancelled);
+            }
+            res = backend.read_file_to_local_with_progress(
+                &wal_rel,
+                &local_wal_archive,
+                hooks.transfer_progress.clone(),
+            ) => res,
+        };
+        dl_wal?;
+        verify_or_repair_downloaded_archive(
+            backend,
+            &wal_tier,
+            &archive_tmp,
+            &local_wal_archive,
+            wm,
+            &wal_label,
+            hooks,
+        )
+        .await?;
+
+        let wal_step_dir = archive_tmp.join(format!("wal_{idx:04}_{}", wm.backup_id));
+        create_dir_tracked(&wal_step_dir, &mut cleanup_guard)?;
+        let extracted_wal = wal_step_dir.join(&wm.original_file_name);
+        extract_verified_archive_step(
+            &local_wal_archive,
+            &wal_step_dir,
+            &extracted_wal,
+            wm,
+            archiver,
+            password,
+            0,
+            &seg.file_name,
+            hooks,
+        )
+        .await?;
+        let actual_wal_size = std::fs::metadata(&extracted_wal)?.len();
+        if actual_wal_size != wm.original_size_bytes {
+            return Err(RestoreError::ExtractedSizeMismatch {
+                file: extracted_wal.display().to_string(),
+                expected: wm.original_size_bytes,
+                actual: actual_wal_size,
+            });
+        }
+        let final_wal_path = wal_dir.join(&seg.file_name);
+        atomic_replace_file(&extracted_wal, &final_wal_path)?;
+        let _ = std::fs::remove_dir_all(&wal_step_dir);
+    }
+
+    let wal_dir_str = wal_dir.to_string_lossy().into_owned();
+    let recovery_signal = extract_dir.join("recovery.signal");
+    std::fs::write(&recovery_signal, b"")?;
+    let auto_conf_content = render_pg_pitr_auto_conf(
+        &wal_dir_str,
+        plan.base_backup.timeline_id,
+        plan.target_utc,
+        cfg!(windows),
+    )?;
+    let auto_conf_path = extract_dir.join("postgresql.auto.conf.pitr");
+    std::fs::write(&auto_conf_path, auto_conf_content)?;
+
+    cleanup_guard.disarm();
+    let _ = std::fs::remove_dir_all(&archive_tmp);
+    Ok(StagedPgPitrKit {
+        basebackup_dir: base_dir.to_string_lossy().into_owned(),
+        base_tar_path: base_tar_file.to_string_lossy().into_owned(),
+        wal_archive_dir: wal_dir_str,
+        recovery_signal_path: recovery_signal.to_string_lossy().into_owned(),
+        auto_conf_path: auto_conf_path.to_string_lossy().into_owned(),
+        wal_files_staged: wal_pairs.len(),
+    })
+}
+
+/// Generates a POSIX (`windows = false`) or PowerShell (`windows = true`) operator script to
+/// extract a staged PostgreSQL physical `pg_basebackup` + WAL archive into a fresh `PGDATA`
+/// directory and configure `recovery.signal` + `postgresql.auto.conf` for PITR promotion.
+pub fn generate_postgres_pitr_restore_script(
+    base_tar_path: &str,
+    wal_archive_dir: &str,
+    timeline_id: u32,
+    stop_at_utc: Option<DateTime<Utc>>,
+    windows: bool,
+) -> Result<String, RestoreError> {
+    let auto_conf = render_pg_pitr_auto_conf(wal_archive_dir, timeline_id, stop_at_utc, windows)?;
+    if windows {
+        let q_tar = ps_quote_safe(base_tar_path)?;
+        let mut script = String::new();
+        script.push_str("# Generated by DB2WORM portable PostgreSQL physical PITR restore kit\n");
+        script.push_str("$ErrorActionPreference = 'Stop'\n");
+        script.push_str(
+            "$PGDATA = if ($env:PGDATA) { $env:PGDATA } else { 'C:\\PGDATA_RestoreTest' }\n",
+        );
+        script.push_str("if (Test-Path $PGDATA) { throw \"Target PGDATA '$PGDATA' already exists; remove or pick a fresh directory first.\" }\n");
+        script.push_str("New-Item -ItemType Directory -Path $PGDATA | Out-Null\n");
+        script.push_str(&format!(
+            "tar.exe -xf {q_tar} -C $PGDATA; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        ));
+        script.push_str("New-Item -ItemType File -Path (Join-Path $PGDATA 'recovery.signal') -Force | Out-Null\n");
+        script.push_str("$pitrConf = @'\n");
+        script.push_str(&auto_conf);
+        script.push_str("'@\n");
+        script.push_str("Add-Content -Path (Join-Path $PGDATA 'postgresql.auto.conf') -Value $pitrConf -Encoding UTF8\n");
+        script.push_str("Write-Host \"PITR PGDATA prepared at $PGDATA. Start PostgreSQL with pg_ctl.exe -D $PGDATA start.\"\n");
+        Ok(script)
+    } else {
+        let q_tar = shell_quote_safe(base_tar_path)?;
+        let mut script = String::new();
+        script.push_str("#!/usr/bin/env sh\nset -eu\n");
+        script.push_str("# Generated by DB2WORM portable PostgreSQL physical PITR restore kit\n");
+        script.push_str("PGDATA=\"${PGDATA:-/var/tmp/pgdata_restore_test}\"\n");
+        script.push_str("if [ -e \"$PGDATA\" ]; then echo \"Target PGDATA '$PGDATA' already exists\" >&2; exit 1; fi\n");
+        script.push_str("mkdir -p \"$PGDATA\"\nchmod 700 \"$PGDATA\"\n");
+        script.push_str(&format!("tar -xf {q_tar} -C \"$PGDATA\"\n"));
+        script.push_str(": > \"$PGDATA/recovery.signal\"\n");
+        script.push_str("cat >> \"$PGDATA/postgresql.auto.conf\" <<'DB2WORM_PITR_EOF'\n");
+        script.push_str(&auto_conf);
+        script.push_str("DB2WORM_PITR_EOF\n");
+        script.push_str("echo \"PITR PGDATA prepared at $PGDATA. Start PostgreSQL with: pg_ctl -D \\\"$PGDATA\\\" start\"\n");
+        Ok(script)
+    }
 }
 
 /// Downloads a PostgreSQL `.7z`/`.zip`/raw dump via streaming, checks disk space up front (#65), verifies SHA-256,
@@ -1744,6 +2098,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         assert!(scoped_archiver_for_manifest(&arch, &m, 1024).is_err());
     }
@@ -1784,6 +2139,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
 
         // 1. Database literally named `FULL` under `<root>/FULL/FULL/`.
@@ -1953,6 +2309,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         let m_log = BackupManifest {
             schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
@@ -1992,6 +2349,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         let manifests = vec![m_full.clone(), m_log.clone()];
         let plan = build_mssql_plan_from_manifests(&manifests, None).unwrap();
@@ -2143,6 +2501,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
 
         // 3a) Cancel during PG downloading
@@ -2301,6 +2660,7 @@ mod tests {
                 recovery_sidecar: None,
                 lzlab_variant: None,
                 worm_lock_until_utc: None,
+                pg_pitr: None,
             };
 
             let pids: Arc<Mutex<Vec<Option<u32>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2441,6 +2801,7 @@ mod tests {
                 recovery_sidecar: None,
                 lzlab_variant: None,
                 worm_lock_until_utc: None,
+                pg_pitr: None,
             };
             let ms_manifests = vec![ms_manifest];
             let ms_plan = build_mssql_plan_from_manifests(&ms_manifests, None).unwrap();
@@ -2593,6 +2954,7 @@ mod tests {
             }),
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         let up = upload_backup_atomic_with_options(
             &backend,
@@ -2722,6 +3084,7 @@ mod tests {
                 codec: db2worm_core::LzLabCodec::Lz4,
             }),
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         let pg_up = upload_backup_atomic_with_options(
             &backend,
@@ -3063,6 +3426,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         assert!(is_raw_unarchived_manifest(&raw_m));
         let mut only_enc = raw_m.clone();
@@ -3134,5 +3498,341 @@ mod tests {
             validate_pg_target_db("my$app_RestoreTest", false, false),
             Err(RestoreError::InvalidTargetName(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn postgres_physical_pitr_plan_reconstruction_staging_and_scripts_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let nas = dir.path().join("nas");
+        let out = dir.path().join("restore_out");
+        let full_dir = nas.join("DB2WORM").join("pgcluster").join("FULL");
+        let log_dir = nas.join("DB2WORM").join("pgcluster").join("LOG");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let t0 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 10, 0, 0).unwrap();
+        let t1 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 10, 5, 0).unwrap();
+        let t2 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 10, 10, 0).unwrap();
+
+        let base_bytes = b"simulated-pg-base-tar-payload";
+        let wal1_bytes = b"wal-segment-000000010000000000000002";
+        let wal2_bytes = b"wal-segment-000000010000000000000003";
+        std::fs::write(full_dir.join("base.tar"), base_bytes).unwrap();
+        std::fs::write(log_dir.join("w1.wal"), wal1_bytes).unwrap();
+        std::fs::write(log_dir.join("w2.wal"), wal2_bytes).unwrap();
+
+        let mk_pg_m =
+            |kind: BackupKind,
+             created: DateTime<Utc>,
+             arch_name: &str,
+             orig_name: &str,
+             bytes: &[u8],
+             pitr: Option<db2worm_core::PgPitrMetadata>| BackupManifest {
+                schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+                backup_id: BackupId::new(),
+                engine: DatabaseEngine::PostgreSql,
+                database_name: "pgcluster".to_string(),
+                backup_kind: kind,
+                is_copy_only: false,
+                created_at_utc: created,
+                created_at_epoch: created.timestamp(),
+                archive_file_name: arch_name.to_string(),
+                archive_size_bytes: bytes.len() as u64,
+                archive_sha256: db2worm_storage::sha256_hex(bytes),
+                original_file_name: orig_name.to_string(),
+                original_size_bytes: bytes.len() as u64,
+                encrypted: false,
+                header_encrypted: false,
+                compression_level: 0,
+                server_free_bytes: 1024 * 1024,
+                worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+                mssql_lsn: None,
+                tool_version: "1.0.0-rc.22".to_string(),
+                source_id: None,
+                pg_globals_status: None,
+                archive_codec: Some(ArchiveCodec::None),
+                original_sha256: None,
+                recovery_sidecar: None,
+                lzlab_variant: None,
+                worm_lock_until_utc: None,
+                pg_pitr: pitr,
+            };
+
+        let m_base = mk_pg_m(
+            BackupKind::Full,
+            t0,
+            "base.tar",
+            "base.tar",
+            base_bytes,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000002".to_string()),
+                stop_wal: Some("000000010000000000000002".to_string()),
+                wal_segment_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+            }),
+        );
+        let m_wal1 = mk_pg_m(
+            BackupKind::Log,
+            t1,
+            "w1.wal",
+            "000000010000000000000002",
+            wal1_bytes,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000002".to_string()),
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: Some(t1),
+            }),
+        );
+        let m_wal2 = mk_pg_m(
+            BackupKind::Log,
+            t2,
+            "w2.wal",
+            "000000010000000000000003",
+            wal2_bytes,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000003".to_string()),
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: Some(t2),
+            }),
+        );
+
+        // Verify `.wal` raw detection + separation from logical `select_latest_postgres_manifest`
+        let mut raw_wal_v1 = m_wal1.clone();
+        raw_wal_v1.schema_version = db2worm_core::MANIFEST_SCHEMA_VERSION;
+        raw_wal_v1.archive_codec = None;
+        assert!(is_raw_unarchived_manifest(&raw_wal_v1));
+        let mut logical_pg = m_base.clone();
+        logical_pg.backup_id = BackupId::new();
+        logical_pg.pg_pitr = None;
+        logical_pg.archive_file_name = "logical.dump".to_string();
+        logical_pg.original_file_name = "logical.dump".to_string();
+        assert_eq!(
+            select_latest_postgres_manifest(&[m_base.clone(), logical_pg.clone()], None)
+                .unwrap()
+                .archive_file_name,
+            "logical.dump"
+        );
+        assert!(select_latest_postgres_manifest(std::slice::from_ref(&m_base), None).is_err());
+        assert!(has_postgres_pitr_manifests(std::slice::from_ref(&m_base)));
+        assert!(!has_postgres_pitr_manifests(std::slice::from_ref(
+            &logical_pg
+        )));
+        let mut fake_mssql = logical_pg.clone();
+        fake_mssql.engine = DatabaseEngine::MsSql;
+        assert!(!has_postgres_pitr_manifests(std::slice::from_ref(
+            &fake_mssql
+        )));
+
+        // Custom 64 MiB segsize wraparound (`0x3F -> 0x00`) in `build_postgres_pitr_plan_from_manifests`
+        let mut base_64m = m_base.clone();
+        base_64m.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: Some("00000001000000010000003F".to_string()),
+            stop_wal: Some("000000010000000200000000".to_string()),
+            wal_segment_name: None,
+            wal_segsize_bytes: Some(64 * 1024 * 1024),
+            last_commit_utc: None,
+        });
+        let mut wal_3f = m_wal1.clone();
+        wal_3f.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("00000001000000010000003F".to_string()),
+            wal_segsize_bytes: Some(64 * 1024 * 1024),
+            last_commit_utc: Some(t1),
+        });
+        let mut wal_00 = m_wal2.clone();
+        wal_00.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000200000000".to_string()),
+            wal_segsize_bytes: Some(64 * 1024 * 1024),
+            last_commit_utc: Some(t2),
+        });
+        let plan_64m = build_postgres_pitr_plan_from_manifests(
+            &[fake_mssql, logical_pg, base_64m, wal_3f, wal_00],
+            Some(t2),
+        )
+        .unwrap();
+        assert_eq!(plan_64m.wal_segments.len(), 2);
+
+        // Write manifests to simulated WORM backend & test BOTH broken (gap) and intact reconstruction
+        std::fs::write(
+            full_dir.join(m_base.manifest_file_name()),
+            m_base.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            log_dir.join(m_wal2.manifest_file_name()),
+            m_wal2.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&nas).unwrap();
+        let gap_report = reconstruct_all_timelines_with_diagnostics(&backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(gap_report.timelines.len(), 1);
+        assert!(gap_report.timelines[0].recoverable_until_utc.is_none());
+        assert!(gap_report.timelines[0].chain_limitation.is_some());
+
+        std::fs::write(
+            log_dir.join(m_wal1.manifest_file_name()),
+            m_wal1.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        let report = reconstruct_all_timelines_with_diagnostics(&backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(report.timelines.len(), 1);
+        let tl = &report.timelines[0];
+        assert_eq!(tl.recoverable_until_utc, Some(t2));
+        assert!(tl.chain_limitation.is_none());
+
+        // Plan & stage full PITR kit (including WAL gap error check when WAL1 missing)
+        let broken_plan =
+            build_postgres_pitr_plan_from_manifests(&[m_base.clone(), m_wal2.clone()], None);
+        assert!(broken_plan.is_err());
+
+        let plan = build_postgres_pitr_plan_from_manifests(&tl.manifests, Some(t2)).unwrap();
+        assert_eq!(plan.wal_segments.len(), 2);
+        assert_eq!(plan.covered_until_utc, t2);
+
+        // Missing base/WAL manifest guards
+        assert!(matches!(
+            stage_and_decrypt_postgres_pitr_chain_with_hooks(
+                &backend,
+                "DB2WORM",
+                &[],
+                None,
+                &plan,
+                None,
+                None,
+                &out,
+                &RestoreStageHooks::default(),
+            )
+            .await,
+            Err(RestoreError::NoManifestsFound(_))
+        ));
+        assert!(matches!(
+            stage_and_decrypt_postgres_pitr_chain_with_hooks(
+                &backend,
+                "DB2WORM",
+                std::slice::from_ref(&m_base),
+                None,
+                &plan,
+                None,
+                None,
+                &out,
+                &RestoreStageHooks::default(),
+            )
+            .await,
+            Err(RestoreError::NoManifestsFound(_))
+        ));
+
+        // Cancellation guard before staging
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let cancel_hooks = RestoreStageHooks {
+            cancel_flag: Some(cancelled),
+            ..Default::default()
+        };
+        assert!(matches!(
+            stage_and_decrypt_postgres_pitr_chain_with_hooks(
+                &backend,
+                "DB2WORM",
+                &tl.manifests,
+                Some(&tl.manifest_dirs),
+                &plan,
+                None,
+                None,
+                &out,
+                &cancel_hooks,
+            )
+            .await,
+            Err(RestoreError::Cancelled)
+        ));
+
+        let phases: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let on_phase = |phase: &str, detail: Option<String>| {
+            phases
+                .lock()
+                .unwrap()
+                .push(format!("{phase}:{}", detail.unwrap_or_default()));
+        };
+        let stage_hooks = RestoreStageHooks {
+            on_phase: Some(&on_phase),
+            ..Default::default()
+        };
+        let kit = stage_and_decrypt_postgres_pitr_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            &tl.manifests,
+            Some(&tl.manifest_dirs),
+            &plan,
+            None,
+            None,
+            &out,
+            &stage_hooks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kit.wal_files_staged, 2);
+        assert!(!out.join("_archives").exists());
+        let recorded = phases.lock().unwrap();
+        assert!(recorded.iter().any(|p| p.contains("(1/3)")));
+        assert!(recorded.iter().any(|p| p.contains("(2/3)")));
+        assert!(recorded.iter().any(|p| p.contains("(3/3)")));
+        drop(recorded);
+        assert_eq!(std::fs::read(&kit.base_tar_path).unwrap(), base_bytes);
+        assert_eq!(
+            std::fs::read(Path::new(&kit.wal_archive_dir).join("000000010000000000000002"))
+                .unwrap(),
+            wal1_bytes
+        );
+        assert_eq!(
+            std::fs::read(Path::new(&kit.wal_archive_dir).join("000000010000000000000003"))
+                .unwrap(),
+            wal2_bytes
+        );
+        assert!(Path::new(&kit.recovery_signal_path).is_file());
+        let auto_conf = std::fs::read_to_string(&kit.auto_conf_path).unwrap();
+        assert!(auto_conf.contains("restore_command ="));
+        assert!(auto_conf.contains("recovery_target_time = '2026-12-21 10:10:00+00'"));
+        assert!(auto_conf.contains("recovery_target_action = 'promote'"));
+
+        // POSIX and PowerShell PITR scripts
+        let sh = generate_postgres_pitr_restore_script(
+            &kit.base_tar_path,
+            "/var/tmp/wal_archive",
+            1,
+            Some(t2),
+            false,
+        )
+        .unwrap();
+        assert!(sh.contains("tar -xf"));
+        assert!(sh.contains("recovery.signal"));
+        assert!(sh.contains("postgresql.auto.conf"));
+
+        let ps = generate_postgres_pitr_restore_script(
+            r"C:\Restore\base.tar",
+            r"C:\Restore\wal_archive",
+            1,
+            Some(t2),
+            true,
+        )
+        .unwrap();
+        assert!(ps.contains("tar.exe -xf"));
+        assert!(ps.contains("recovery.signal"));
+        assert!(ps.contains("postgresql.auto.conf"));
     }
 }

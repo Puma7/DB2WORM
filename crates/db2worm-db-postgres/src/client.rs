@@ -2,11 +2,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use db2worm_core::{PgGlobalsStatus, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{info, warn};
 
+use crate::chain::{
+    build_pg_staging_db_name, parse_pg_backup_manifest_wal_range, parse_pg_waldump_last_commit_utc,
+};
 use crate::error::PgError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -865,8 +869,146 @@ pub async fn query_postgres_db_ownership(
     Ok(parse_pg_target_db_ownership(&stdout))
 }
 
-/// Restores a PostgreSQL Custom-format dump live into `target_db`, runs a catalog integrity sanity
-/// query (`SELECT count(*) FROM pg_class`), and cleanly drops `target_db` when `drop_after = true`.
+async fn run_psql_admin_sql(cfg: &PgConfig, sql: &str) -> Result<(), PgError> {
+    let args = vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        "postgres".to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "-v".to_string(),
+        "VERBOSITY=verbose".to_string(),
+        "-c".to_string(),
+        sql.to_string(),
+    ];
+    run_pg_command(cfg, "psql", &args, true).await
+}
+
+async fn terminate_pg_database_sessions(cfg: &PgConfig, db_name: &str) {
+    let escaped_lit = db_name.replace('\'', "''");
+    let _ = run_psql_admin_sql(
+        cfg,
+        &format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = '{escaped_lit}' AND pid <> pg_backend_pid();"
+        ),
+    )
+    .await;
+}
+
+/// Verifies a restored PostgreSQL database via `SELECT count(*) FROM pg_class` and, when the
+/// optional `amcheck` extension is installed and executable by the connected role, runs
+/// `bt_index_check` on every valid user B-tree index.
+async fn verify_restored_postgres_database(
+    cfg: &PgConfig,
+    db_name: &str,
+) -> Result<&'static str, PgError> {
+    let check_args = vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        db_name.to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "-t".to_string(),
+        "-A".to_string(),
+        "-c".to_string(),
+        "SELECT count(*) FROM pg_class;".to_string(),
+    ];
+    run_pg_command(cfg, "psql", &check_args, true).await?;
+
+    // Optional best-effort `amcheck` B-tree verification when the extension is present in the restored DB.
+    let ext_args = vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        db_name.to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "-t".to_string(),
+        "-A".to_string(),
+        "-c".to_string(),
+        "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'amcheck' LIMIT 1;".to_string(),
+    ];
+    let amcheck_schema = run_pg_command_capture(cfg, "psql", &ext_args)
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(schema) = amcheck_schema {
+        let q_schema = format!("\"{}\"", schema.replace('"', "\"\""));
+        let amcheck_sql = format!(
+            "SELECT count(*) FROM (\
+             SELECT {q_schema}.bt_index_check(c.oid) \
+             FROM pg_class c \
+             JOIN pg_index i ON i.indexrelid = c.oid \
+             JOIN pg_am a ON a.oid = c.relam \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE a.amname = 'btree' AND i.indisvalid AND i.indisready \
+             AND n.nspname NOT IN ('pg_catalog','information_schema')\
+             ) t;"
+        );
+        let amcheck_args = vec![
+            "--host".to_string(),
+            cfg.host.clone(),
+            "--port".to_string(),
+            cfg.port.to_string(),
+            "--username".to_string(),
+            cfg.username.clone(),
+            "--no-password".to_string(),
+            "--dbname".to_string(),
+            db_name.to_string(),
+            "-v".to_string(),
+            "ON_ERROR_STOP=1".to_string(),
+            "-v".to_string(),
+            "VERBOSITY=verbose".to_string(),
+            "-t".to_string(),
+            "-A".to_string(),
+            "-c".to_string(),
+            amcheck_sql,
+        ];
+        match run_pg_command(cfg, "psql", &amcheck_args, true).await {
+            Ok(()) => return Ok("pg_class + amcheck bt_index_check verified"),
+            Err(PgError::CommandFailed { ref stderr, .. })
+                if stderr.contains("42501")
+                    || stderr.to_ascii_lowercase().contains("permission denied")
+                    || stderr.to_ascii_lowercase().contains("must be superuser") =>
+            {
+                warn!(
+                    db = db_name,
+                    "PostgreSQL amcheck extension is installed but role lacks bt_index_check execute privilege; continuing with pg_class verification"
+                );
+                return Ok("pg_class verified (amcheck skipped: insufficient privilege)");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok("pg_class integrity check passed")
+}
+
+/// Restores a PostgreSQL Custom-format dump live into `target_db`, runs catalog (`pg_class`) +
+/// optional `amcheck` verification, and either:
+/// - when `drop_after = true`: restores into `target_db`, stamps `DB2WORM_MANAGED_RESTORE_TEST`,
+///   verifies, and drops `target_db`;
+/// - when `drop_after = false` (Hotspare Mirror / Disaster Restore): restores and verifies into an
+///   isolated `<target>_db2worm_stage` database first, then performs an atomic `ALTER DATABASE RENAME`
+///   swap so an existing live Hotspare stays 100% online if `pg_restore` or verification fails!
 /// NEVER drops a pre-existing database when `overwrite_existing = false` (#114).
 pub async fn restore_database_and_verify(
     cfg: &PgConfig,
@@ -877,79 +1019,236 @@ pub async fn restore_database_and_verify(
 ) -> Result<String, PgError> {
     cfg.validate()?;
     validate_pg_database_name(target_db)?;
-    let quoted_ident = format!("\"{}\"", target_db.replace('"', "\"\""));
+    let quoted_target = format!("\"{}\"", target_db.replace('"', "\"\""));
 
-    let run_psql_admin = |sql: String| async move {
-        let args = vec![
-            "--host".to_string(),
-            cfg.host.clone(),
-            "--port".to_string(),
-            cfg.port.to_string(),
-            "--username".to_string(),
-            cfg.username.clone(),
-            "--no-password".to_string(),
-            "--dbname".to_string(),
-            "postgres".to_string(),
-            "-v".to_string(),
-            "ON_ERROR_STOP=1".to_string(),
-            "-v".to_string(),
-            "VERBOSITY=verbose".to_string(),
-            "-c".to_string(),
-            sql,
-        ];
-        run_pg_command(cfg, "psql", &args, true).await
+    if drop_after {
+        if overwrite_existing {
+            drop_database_force(cfg, target_db, &quoted_target).await?;
+        }
+        run_psql_admin_sql(cfg, &format!("CREATE DATABASE {quoted_target};")).await?;
+        // Stamp ownership comment best-effort right after creation so crash recovery knows DB2WORM owns it.
+        let _ = run_psql_admin_sql(
+            cfg,
+            &format!("COMMENT ON DATABASE {quoted_target} IS '{PG_RESTORE_TEST_COMMENT_MARKER}';"),
+        )
+        .await;
+
+        let restore_args = build_pg_restore_live_args(cfg, target_db, dump_file);
+        let restore_res = run_pg_command(cfg, "pg_restore", &restore_args, true).await;
+        let verify_res = if restore_res.is_ok() {
+            verify_restored_postgres_database(cfg, target_db).await
+        } else {
+            Ok("")
+        };
+        let drop_res = drop_database_force(cfg, target_db, &quoted_target).await;
+
+        restore_res?;
+        let verify_note = verify_res?;
+        drop_res?;
+        return Ok(format!(
+            "pg_restore --exit-on-error + {verify_note} on '{target_db}'"
+        ));
+    }
+
+    // Atomic Staging-DB Swap path (`drop_after = false`): live `target_db` is never dropped
+    // until the replacement dump has been 100% restored and verified inside `stage_db`!
+    let initial_target_own = query_postgres_db_ownership(cfg, target_db).await?;
+    if !overwrite_existing && initial_target_own != PgTargetDbOwnership::NotFound {
+        return Err(PgError::InvalidConfig(format!(
+            "Target PostgreSQL database '{target_db}' already exists and overwrite_existing = false"
+        )));
+    }
+
+    let stage_db = build_pg_staging_db_name(target_db, "_db2worm_stage");
+    let old_db = build_pg_staging_db_name(target_db, "_db2worm_old");
+    let quoted_stage = format!("\"{}\"", stage_db.replace('"', "\"\""));
+    let quoted_old = format!("\"{}\"", old_db.replace('"', "\"\""));
+
+    for (cand_name, cand_quoted) in [(&stage_db, &quoted_stage), (&old_db, &quoted_old)] {
+        match query_postgres_db_ownership(cfg, cand_name).await? {
+            PgTargetDbOwnership::NotFound => {}
+            PgTargetDbOwnership::ManagedRestoreTest => {
+                drop_database_force(cfg, cand_name, cand_quoted).await?;
+            }
+            PgTargetDbOwnership::Foreign => {
+                return Err(PgError::InvalidConfig(format!(
+                    "Refusing PostgreSQL atomic staging swap: database '{cand_name}' already exists without DB2WORM ownership marker"
+                )));
+            }
+        }
+    }
+
+    run_psql_admin_sql(cfg, &format!("CREATE DATABASE {quoted_stage};")).await?;
+    if let Err(err) = run_psql_admin_sql(
+        cfg,
+        &format!("COMMENT ON DATABASE {quoted_stage} IS '{PG_RESTORE_TEST_COMMENT_MARKER}';"),
+    )
+    .await
+    {
+        let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+        return Err(err);
+    }
+
+    let restore_args = build_pg_restore_live_args(cfg, &stage_db, dump_file);
+    if let Err(err) = run_pg_command(cfg, "pg_restore", &restore_args, true).await {
+        let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+        return Err(err);
+    }
+
+    let verify_note = match verify_restored_postgres_database(cfg, &stage_db).await {
+        Ok(note) => note,
+        Err(err) => {
+            let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+            return Err(err);
+        }
     };
 
-    if overwrite_existing {
-        drop_database_force(cfg, target_db, &quoted_ident).await?;
-    }
-    run_psql_admin(format!("CREATE DATABASE {quoted_ident};")).await?;
-    if drop_after {
-        // Stamp ownership comment best-effort right after creation so crash recovery knows DB2WORM owns it.
-        let _ = run_psql_admin(format!(
-            "COMMENT ON DATABASE {quoted_ident} IS '{PG_RESTORE_TEST_COMMENT_MARKER}';"
-        ))
+    // Atomic cutover: terminate stray staging sessions, then swap `stage_db` -> `target_db`.
+    terminate_pg_database_sessions(cfg, &stage_db).await;
+    let current_target_own = query_postgres_db_ownership(cfg, target_db).await?;
+    if current_target_own != PgTargetDbOwnership::NotFound {
+        if !overwrite_existing {
+            let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+            return Err(PgError::InvalidConfig(format!(
+                "Target PostgreSQL database '{target_db}' appeared before swap while overwrite_existing = false"
+            )));
+        }
+        terminate_pg_database_sessions(cfg, target_db).await;
+        if let Err(err) = run_psql_admin_sql(
+            cfg,
+            &format!("ALTER DATABASE {quoted_target} RENAME TO {quoted_old};"),
+        )
+        .await
+        {
+            let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+            return Err(err);
+        }
+        if let Err(err) = run_psql_admin_sql(
+            cfg,
+            &format!("ALTER DATABASE {quoted_stage} RENAME TO {quoted_target};"),
+        )
+        .await
+        {
+            // Roll back previous live database immediately so Hotspare remains online!
+            let _ = run_psql_admin_sql(
+                cfg,
+                &format!("ALTER DATABASE {quoted_old} RENAME TO {quoted_target};"),
+            )
+            .await;
+            let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+            return Err(err);
+        }
+        // Clear DB2WORM staging marker from the newly live Hotspare DB and mark old snapshot for drop.
+        let _ = run_psql_admin_sql(
+            cfg,
+            &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
+        )
+        .await;
+        let _ = run_psql_admin_sql(
+            cfg,
+            &format!("COMMENT ON DATABASE {quoted_old} IS '{PG_RESTORE_TEST_COMMENT_MARKER}';"),
+        )
+        .await;
+        if let Err(err) = drop_database_force(cfg, &old_db, &quoted_old).await {
+            warn!(
+                old_db = %old_db,
+                error = %err,
+                "Live PostgreSQL atomic swap succeeded, but dropping previous snapshot failed (will be cleaned up on next sync)"
+            );
+        }
+    } else {
+        if let Err(err) = run_psql_admin_sql(
+            cfg,
+            &format!("ALTER DATABASE {quoted_stage} RENAME TO {quoted_target};"),
+        )
+        .await
+        {
+            let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+            return Err(err);
+        }
+        let _ = run_psql_admin_sql(
+            cfg,
+            &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
+        )
         .await;
     }
 
-    let restore_args = build_pg_restore_live_args(cfg, target_db, dump_file);
-    let restore_res = run_pg_command(cfg, "pg_restore", &restore_args, true).await;
-
-    let verify_res = if restore_res.is_ok() {
-        let check_args = vec![
-            "--host".to_string(),
-            cfg.host.clone(),
-            "--port".to_string(),
-            cfg.port.to_string(),
-            "--username".to_string(),
-            cfg.username.clone(),
-            "--no-password".to_string(),
-            "--dbname".to_string(),
-            target_db.to_string(),
-            "-v".to_string(),
-            "ON_ERROR_STOP=1".to_string(),
-            "-t".to_string(),
-            "-A".to_string(),
-            "-c".to_string(),
-            "SELECT count(*) FROM pg_class;".to_string(),
-        ];
-        run_pg_command(cfg, "psql", &check_args, true).await
-    } else {
-        Ok(())
-    };
-
-    let drop_res = if drop_after {
-        drop_database_force(cfg, target_db, &quoted_ident).await
-    } else {
-        Ok(())
-    };
-
-    restore_res?;
-    verify_res?;
-    drop_res?;
     Ok(format!(
-        "pg_restore --exit-on-error + pg_class integrity check passed on '{target_db}'"
+        "pg_restore --exit-on-error + atomic staging swap + {verify_note} on '{target_db}'"
     ))
+}
+
+/// Reads the trailing 64 KiB window of a PostgreSQL 13+ `backup_manifest` file in O(1) RAM and
+/// extracts `(timeline_id, start_wal, stop_wal)` from its `"WAL-Ranges"` section.
+pub async fn extract_pg_backup_manifest_wal_range_from_file(
+    manifest_path: &Path,
+    wal_segsize_bytes: u64,
+) -> Result<(u32, String, String), PgError> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    const TAIL_WINDOW_BYTES: usize = 64 * 1024;
+
+    let mut file = tokio::fs::File::open(manifest_path).await?;
+    let file_len = file.metadata().await?.len();
+    let read_len = (file_len as usize).min(TAIL_WINDOW_BYTES);
+    let seek_pos = file_len.saturating_sub(read_len as u64);
+    file.seek(std::io::SeekFrom::Start(seek_pos)).await?;
+    let mut tail_buf = vec![0u8; read_len];
+    file.read_exact(&mut tail_buf).await?;
+    let tail_str = String::from_utf8_lossy(&tail_buf);
+    parse_pg_backup_manifest_wal_range(&tail_str, wal_segsize_bytes)
+}
+
+/// Best-effort extracts the latest verified transaction `COMMIT` UTC timestamp from a PostgreSQL
+/// WAL segment using `pg_waldump -r Transaction` streamed line-by-line in O(1) RAM.
+/// Returns `None` cleanly if `pg_waldump` is unavailable or the segment contains no commit record.
+pub async fn extract_pg_wal_last_commit_utc(
+    cfg: &PgConfig,
+    wal_path: &Path,
+) -> Option<DateTime<Utc>> {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let bin = cfg.resolve_tool("pg_waldump");
+    let mut cmd = Command::new(&bin);
+    cmd.args([
+        "-r".to_string(),
+        "Transaction".to_string(),
+        wal_path.to_string_lossy().into_owned(),
+    ])
+    .env("LC_ALL", "C")
+    .env("LC_MESSAGES", "C")
+    .env("LANGUAGE", "C")
+    .env("TZ", "UTC")
+    .env_remove("PGPASSWORD")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let scan_fut = async move {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut latest: Option<DateTime<Utc>> = None;
+        while let Ok(n) = reader.read_line(&mut line).await {
+            if n == 0 {
+                break;
+            }
+            if let Some(ts) = parse_pg_waldump_last_commit_utc(&line) {
+                latest = Some(match latest {
+                    Some(prev) => prev.max(ts),
+                    None => ts,
+                });
+            }
+            line.clear();
+        }
+        let _ = child.wait().await;
+        latest
+    };
+    tokio::time::timeout(Duration::from_secs(15), scan_fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Validates PostgreSQL `backup_manifest` header & trailing checksum by reading only the first

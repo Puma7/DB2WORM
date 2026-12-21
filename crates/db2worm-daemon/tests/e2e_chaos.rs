@@ -120,6 +120,7 @@ fn build_mssql_manifest(
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     }
 }
 
@@ -1003,6 +1004,7 @@ async fn chaos_interrupted_log_upload_persists_and_replays_without_lsn_gap() {
                 }),
                 source_id: None,
                 pg_globals_status: None,
+                pg_pitr: None,
             })
         }
     }

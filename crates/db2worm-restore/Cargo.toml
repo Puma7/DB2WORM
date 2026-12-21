@@ -19,6 +19,7 @@ clap.workspace = true
 db2worm-archiver.workspace = true
 db2worm-core.workspace = true
 db2worm-db-mssql.workspace = true
+db2worm-db-postgres.workspace = true
 db2worm-storage.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true

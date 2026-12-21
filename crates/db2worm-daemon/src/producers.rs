@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use db2worm_core::{
     BackupKind, DatabaseEngine, DiskGuardConfig, GIB, MsSqlLogicalFile, PgGlobalsStatus,
-    SecretString, check_available_space, required_staging_bytes, sanitize_identifier,
+    PgPitrMetadata, SecretString, check_available_space, required_staging_bytes,
+    sanitize_identifier,
 };
 use db2worm_db_mssql::{
     CheckDbReport, MsSqlBackupOptions, MsSqlClient, MsSqlConfig, MsSqlDbFileAllocation,
@@ -13,12 +14,14 @@ use db2worm_db_mssql::{
     format_mssql_actionable_error,
 };
 use db2worm_db_postgres::{
-    DEFAULT_POSTGRES_PORT, PgConfig, PgTargetDbOwnership, dump_database_and_verify,
-    dump_globals_with_fallback, query_postgres_db_ownership, restore_database_and_verify,
+    DEFAULT_PG_WAL_SEGSIZE_BYTES, DEFAULT_POSTGRES_PORT, PgConfig, PgTargetDbOwnership,
+    dump_database_and_verify, dump_globals_with_fallback,
+    extract_pg_backup_manifest_wal_range_from_file, query_postgres_db_ownership,
+    restore_database_and_verify, run_basebackup_and_verify,
 };
 use tracing::{info, warn};
 
-use crate::config::DatabaseTargetConfig;
+use crate::config::{DatabaseTargetConfig, PostgreSqlBackupMode};
 use crate::jobs::{
     BrokenChainBehavior, DbmsConnectionConfig, JobOptionsConfig, SqlServerCompressionMode,
 };
@@ -549,6 +552,7 @@ impl BackupProducer for MsSqlBackupProducer {
             mssql_lsn: Some(header.to_manifest_lsn()),
             source_id: Some(build_source_id(&self.target, database_name)),
             pg_globals_status: None,
+            pg_pitr: None,
         })
     }
 
@@ -678,6 +682,77 @@ impl BackupProducer for PostgresBackupProducer {
             }
         }
 
+        if self.target.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal {
+            let base_dir = staging_dir.join("basebackup");
+            std::fs::create_dir_all(&base_dir)?;
+            run_basebackup_and_verify(&pg_cfg, &base_dir)
+                .await
+                .map_err(|e| {
+                    PipelineError::Producer(format!(
+                        "PostgreSQL physical pg_basebackup/verify failed: {e}"
+                    ))
+                })?;
+
+            let manifest_path = base_dir.join("backup_manifest");
+            let (timeline_id, start_wal, stop_wal) =
+                extract_pg_backup_manifest_wal_range_from_file(
+                    &manifest_path,
+                    DEFAULT_PG_WAL_SEGSIZE_BYTES,
+                )
+                .await
+                .map_err(|e| {
+                    PipelineError::Producer(format!(
+                        "Failed extracting WAL-Ranges from PostgreSQL backup_manifest: {e}"
+                    ))
+                })?;
+
+            let base_tar_path = base_dir.join("base.tar");
+            if !base_tar_path.is_file() {
+                return Err(PipelineError::Producer(format!(
+                    "pg_basebackup did not produce expected '{}'",
+                    base_tar_path.display()
+                )));
+            }
+            let original_size_bytes = std::fs::metadata(&base_tar_path)?.len();
+            let mut sidecar_files: Vec<PathBuf> = Vec::new();
+            for entry in std::fs::read_dir(&base_dir)? {
+                let path = entry?.path();
+                if path.is_file() && path != base_tar_path {
+                    sidecar_files.push(path);
+                }
+            }
+            sidecar_files.sort();
+            info!(
+                database = database_name,
+                timeline_id,
+                start_wal = %start_wal,
+                stop_wal = %stop_wal,
+                sidecars = sidecar_files.len(),
+                "PostgreSQL physical pg_basebackup created and verified for WAL-PITR"
+            );
+            return Ok(ProducedBackup {
+                engine: DatabaseEngine::PostgreSql,
+                database_name: database_name.to_string(),
+                backup_kind: BackupKind::Full,
+                is_copy_only: copy_only,
+                local_file_path: base_tar_path,
+                sidecar_files,
+                original_file_name: "base.tar".to_string(),
+                original_size_bytes,
+                mssql_lsn: None,
+                source_id: Some(build_source_id(&self.target, database_name)),
+                pg_globals_status: None,
+                pg_pitr: Some(PgPitrMetadata {
+                    timeline_id,
+                    start_wal: Some(start_wal),
+                    stop_wal: Some(stop_wal),
+                    wal_segment_name: None,
+                    wal_segsize_bytes: Some(DEFAULT_PG_WAL_SEGSIZE_BYTES),
+                    last_commit_utc: None,
+                }),
+            });
+        }
+
         let file_name = format!(
             "{}_{}.dump",
             sanitize_identifier(database_name),
@@ -741,6 +816,7 @@ impl BackupProducer for PostgresBackupProducer {
             mssql_lsn: None,
             source_id: Some(build_source_id(&self.target, database_name)),
             pg_globals_status: Some(globals_status),
+            pg_pitr: None,
         })
     }
 }
@@ -1603,6 +1679,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         };

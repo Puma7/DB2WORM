@@ -976,6 +976,7 @@ mod protocol_tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         assert!(
             upload_backup_atomic(&local, "DB2WORM", &fake_src, &m)
@@ -1240,6 +1241,7 @@ mod protocol_tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
 
         for (i, mode) in [
@@ -1580,6 +1582,7 @@ mod protocol_tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
@@ -1636,6 +1639,7 @@ mod protocol_tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         let archive_rel = "DB2WORM/erp/FULL/check.7z";
         let manifest_rel = "DB2WORM/erp/FULL/check.7z.manifest.json";
@@ -1782,6 +1786,7 @@ mod protocol_tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
 
         let fast_opts = UploadOptions {
@@ -2030,6 +2035,7 @@ mod protocol_tests {
             }),
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
 
         // 1. Missing local_recovery_sidecar_path fails fast BEFORE uploading archive.

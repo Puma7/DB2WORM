@@ -8,18 +8,18 @@ use db2worm_daemon::{
     DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, JobExecutionOptions,
     MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat, ScheduledAction,
     SecretSource, ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
-    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, anchor_relative_data_dir, build_daemon_runtime,
-    clear_admin_token_in_vault, collect_daemon_status, default_benchmark_profiles,
-    execute_named_backup_job_with_override, execute_scheduled_action_with_job_options,
-    execute_standby_mirror_task, generate_recovery_sheet, generate_secure_admin_token,
-    generate_support_bundle, list_config_snapshots, parse_smb_transport_encryption_strict,
-    render_benchmark_text, render_recovery_sheet_html, render_recovery_sheet_markdown,
-    render_status_text, render_systemd_unit, render_upload_benchmark_text,
-    render_windows_service_commands, resolve_admin_token, resolve_secret,
-    rollback_config_to_snapshot, run_compression_benchmark, run_daemon_server, run_doctor,
-    run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
-    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
-    write_support_bundle_file,
+    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, anchor_relative_data_dir, archive_postgres_wal_segment,
+    build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
+    default_benchmark_profiles, execute_named_backup_job_with_override,
+    execute_scheduled_action_with_job_options, execute_standby_mirror_task,
+    generate_recovery_sheet, generate_secure_admin_token, generate_support_bundle,
+    list_config_snapshots, parse_smb_transport_encryption_strict, render_benchmark_text,
+    render_recovery_sheet_html, render_recovery_sheet_markdown, render_status_text,
+    render_systemd_unit, render_upload_benchmark_text, render_windows_service_commands,
+    resolve_admin_token, resolve_secret, rollback_config_to_snapshot, run_compression_benchmark,
+    run_daemon_server, run_doctor, run_storage_ab_upload_benchmark_with_options,
+    save_admin_token_in_vault, service::start_windows_service, upload_worm_test_file,
+    validate_action_for_mode, write_support_bundle_file,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -212,6 +212,22 @@ enum Commands {
         /// Optional file path to write the sheet (prints to stdout if omitted).
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Archives one completed PostgreSQL WAL segment atomically to WORM (for PostgreSQL `archive_command`).
+    ArchiveWal {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Source WAL file path passed by PostgreSQL (`%p`).
+        #[arg(long)]
+        wal_path: PathBuf,
+        /// 24-hex WAL segment filename passed by PostgreSQL (`%f`).
+        #[arg(long)]
+        wal_file: String,
+        /// Logical PostgreSQL cluster/timeline name under `<subdir>/<database>/LOG/` (defaults to first physical PG target or `pg_cluster`).
+        #[arg(long)]
+        database: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -955,6 +971,59 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        Commands::ArchiveWal {
+            config: cfg_path,
+            wal_path,
+            wal_file,
+            database,
+            json,
+        } => {
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
+            let db_name = database
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    cfg.databases
+                        .iter()
+                        .find(|d| {
+                            d.engine == db2worm_core::DatabaseEngine::PostgreSql
+                                && d.pg_backup_mode
+                                    == db2worm_daemon::PostgreSqlBackupMode::PhysicalBaseAndWal
+                        })
+                        .map(|d| d.name.clone())
+                })
+                .unwrap_or_else(|| "pg_cluster".to_string());
+            let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
+                &cfg.data_dir.join("catalog.db"),
+            )?);
+            let outcome = Box::pin(archive_postgres_wal_segment(
+                &cfg, &cat, &wal_path, &wal_file, &db_name, op_id,
+            ))
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else if outcome.already_archived {
+                println!(
+                    "WAL '{}' for '{}' already archived on WORM (backup_id={}).",
+                    outcome.wal_file,
+                    outcome.database_name,
+                    outcome
+                        .backup_id
+                        .map_or_else(|| "-".to_string(), |id| id.to_string())
+                );
+            } else {
+                println!(
+                    "Archived WAL '{}' for '{}' to WORM (archive={}).",
+                    outcome.wal_file,
+                    outcome.database_name,
+                    outcome.archive_file_name.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
         Commands::BenchmarkCompression {
             config: cfg_path,
             sample_mib,
@@ -1194,6 +1263,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         };
@@ -1211,6 +1281,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         };
@@ -1424,6 +1495,7 @@ mod tests {
                 sql_server_staging_dir: None,
                 msdb_cleanup_retention_days: None,
                 require_pg_globals: false,
+                pg_backup_mode: Default::default(),
                 sql_compress: false,
                 enabled: true,
             },
@@ -1441,6 +1513,7 @@ mod tests {
                 sql_server_staging_dir: None,
                 msdb_cleanup_retention_days: None,
                 require_pg_globals: false,
+                pg_backup_mode: Default::default(),
                 sql_compress: false,
                 enabled: true,
             },
@@ -1471,6 +1544,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         });
@@ -1924,6 +1998,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         store
             .record_backup(
@@ -1960,6 +2035,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         store
             .record_backup(
@@ -3388,6 +3464,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         });
@@ -5109,6 +5186,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         std::fs::write(
             full_dir.join("SalesDb_FULL_01.bak.manifest.json"),
@@ -5165,6 +5243,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         std::fs::write(
             log_dir.join("SalesDb_LOG_01.trn.manifest.json"),
@@ -5203,6 +5282,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         std::fs::write(
             pg_dir.join("ShopPg_FULL_01.dump.manifest.json"),
@@ -5395,6 +5475,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         std::fs::write(
             pg_dir.join("ShopPg_SRV2_FULL.dump.manifest.json"),
@@ -5493,6 +5574,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         std::fs::write(
             alt_pg_dir.join("ShopPg_ALT_FULL.dump.manifest.json"),

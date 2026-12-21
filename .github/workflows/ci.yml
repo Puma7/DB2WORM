@@ -443,6 +443,7 @@ jobs:
           ./target/debug/db2wormd print-windows-service
           ./target/debug/db2wormd test-storage --help
           ./target/debug/db2wormd run-standby --help
+          ./target/debug/db2wormd archive-wal --help
           ./target/debug/db2worm-watch --help
           ./target/debug/db2worm-restore --help
 

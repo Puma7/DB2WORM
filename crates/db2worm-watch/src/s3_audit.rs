@@ -1075,6 +1075,7 @@ mod tests {
             recovery_sidecar: sidecar,
             lzlab_variant: None,
             worm_lock_until_utc: lock_until,
+            pg_pitr: None,
         }
     }
 
