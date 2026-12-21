@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.24] - 2026-12-21
+
 ### Added
 - **Interactive Dev & QA Lab Expansion (`db2worm-lab`):**
   - Added a 9th live scenario preset `pg-physical-pitr` (`--scenario pg-physical-pitr` / `pg-pitr` / `pitr`) seeding a PostgreSQL 17 cluster physical `pg_basebackup`, 3 contiguous archived WAL segments, and a `.backup` history auxiliary file for live testing of `/backup-jobs` `archive_command` generation, `/restore` exact-second `STOPAT`, Offline DR Sheets, and Prometheus `/metrics`.
