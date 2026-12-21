@@ -247,8 +247,8 @@ jobs:
           shared-key: workspace-debug
           save-if: false
 
-      - name: Build daemon & restore binaries
-        run: cargo build --locked -p db2worm-daemon -p db2worm-restore
+      - name: Build daemon, restore & watch binaries
+        run: cargo build --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
 
       - name: Run Native HTTPS S3 Object Lock (COMPLIANCE) backup, 403 delete refusal, restore, recovery-sheet & /metrics gate
         run: |
@@ -496,6 +496,46 @@ jobs:
           assert del_status == 403, f"Expected HTTP 403 AccessDenied on COMPLIANCE-locked version delete, got {del_status}: {del_body}"
           assert "AccessDenied" in del_body, f"Expected AccessDenied XML error code, got: {del_body}"
           print("Live S3 Object Lock COMPLIANCE delete refusal PROVEN: HTTP 403 AccessDenied")
+          PY
+
+          # 6b) Independent S3 Object Lock COMPLIANCE audit via `db2worm-watch` (cold SHA-256 scrub + warm cached scrub)
+          WATCH_OUT_1="$(./target/debug/db2worm-watch \
+            --s3-endpoint https://127.0.0.1:9000 \
+            --s3-region us-east-1 \
+            --s3-bucket db2worm-worm \
+            --s3-subdir DB2WORM \
+            --s3-ca-cert "${WORKDIR}/certs/ca.crt" \
+            --state-dir "${WORKDIR}/watch-state" \
+            --required-dbs "db2worm_test:postgresql:full" \
+            --require-worm-locked \
+            --worm-lock-grace-minutes 0 \
+            --min-server-free-gb 1 \
+            --interval-secs 0)"
+          WATCH_OUT_2="$(./target/debug/db2worm-watch \
+            --s3-endpoint https://127.0.0.1:9000 \
+            --s3-region us-east-1 \
+            --s3-bucket db2worm-worm \
+            --s3-subdir DB2WORM \
+            --s3-ca-cert "${WORKDIR}/certs/ca.crt" \
+            --state-dir "${WORKDIR}/watch-state" \
+            --required-dbs "db2worm_test:postgresql:full" \
+            --require-worm-locked \
+            --worm-lock-grace-minutes 0 \
+            --min-server-free-gb 1 \
+            --interval-secs 0)"
+          python3 - "${WORKDIR}/watch-state/watcher_status.json" "${WATCH_OUT_1}" "${WATCH_OUT_2}" <<'PY'
+          import json, os, sys
+          status_path, raw1, raw2 = sys.argv[1], sys.argv[2], sys.argv[3]
+          assert os.path.isfile(status_path), f"Missing {status_path}"
+          r1, r2 = json.loads(raw1), json.loads(raw2)
+          assert r1["healthy"] is True, f"Cold S3 watch audit failed: {r1}"
+          assert r1["manifests_total"] >= 1, f"Expected manifests_total >= 1: {r1}"
+          assert r1["manifests_verified_now"] >= 1, f"Expected cold scrub verification >= 1: {r1}"
+          assert r1["worm_immutable_archives"] >= 1, f"Expected live S3 Compliance lock count >= 1: {r1}"
+          assert r2["healthy"] is True, f"Warm S3 watch audit failed: {r2}"
+          assert r2["manifests_verified_now"] == 0, f"Expected warm cache hit on second run: {r2}"
+          assert r2["worm_immutable_archives"] >= 1, f"Expected live S3 Compliance lock check on warm run: {r2}"
+          print("Live db2worm-watch HTTPS S3 Object Lock audit VERIFIED (cold scrub + warm cache + live HEAD Compliance)")
           PY
 
           # 7) Zero-SQLite portable db2worm-restore scan + prepare directly from HTTPS S3 -> pg_restore -> verify row!

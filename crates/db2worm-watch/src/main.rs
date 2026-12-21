@@ -12,7 +12,8 @@ use db2worm_notify::{
     SmtpTlsMode, plan_alert_transition,
 };
 use db2worm_watch::{
-    WatchAuditReport, WatchConfig, WatchError, run_nas_audit_planned_with_cancel, write_file_atomic,
+    WatchAuditReport, WatchConfig, WatchError, WatchS3Config, run_nas_audit_planned_with_cancel,
+    run_s3_audit_planned_with_cancel, write_file_atomic,
 };
 use tracing::{error, info, warn};
 
@@ -20,11 +21,44 @@ use tracing::{error, info, warn};
 #[command(
     name = "db2worm-watch",
     version,
-    about = "DB2WORM independent NAS watcher: verifies SHA-256, LSN chains, WORM status, and alerts independently"
+    about = "DB2WORM independent NAS & S3 Object Lock watcher: verifies SHA-256, LSN chains, WORM immutability, and alerts independently"
 )]
 struct Cli {
     #[arg(long, env = "DB2WORM_BACKUP_ROOT", default_value = "/backups/DB2WORM")]
     backup_root: PathBuf,
+    /// Optional HTTPS S3 Object Lock endpoint (switches watcher from local NAS directory to read-only S3 auditing).
+    #[arg(long, env = "DB2WORM_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+    #[arg(long, env = "DB2WORM_S3_REGION", default_value = "us-east-1")]
+    s3_region: String,
+    #[arg(long, env = "DB2WORM_S3_BUCKET")]
+    s3_bucket: Option<String>,
+    /// Prefix/subdirectory inside the S3 bucket (matches `storage.subdir`, default `DB2WORM`).
+    #[arg(long, env = "DB2WORM_S3_SUBDIR", default_value = "DB2WORM")]
+    s3_subdir: String,
+    /// Optional custom PEM CA certificate bundle for corporate/private-CA HTTPS S3 endpoints.
+    #[arg(long, env = "DB2WORM_S3_CA_CERT")]
+    s3_ca_cert: Option<PathBuf>,
+    /// Environment variable holding the S3 Access Key ID (default `DB2WORM_S3_ACCESS_KEY`).
+    #[arg(
+        long,
+        env = "DB2WORM_S3_ACCESS_KEY_ENV",
+        default_value = "DB2WORM_S3_ACCESS_KEY"
+    )]
+    s3_access_key_env: String,
+    /// Environment variable holding the S3 Secret Access Key (default `DB2WORM_S3_SECRET_KEY`).
+    #[arg(
+        long,
+        env = "DB2WORM_S3_SECRET_KEY_ENV",
+        default_value = "DB2WORM_S3_SECRET_KEY"
+    )]
+    s3_secret_key_env: String,
+    /// Optional file containing the S3 Secret Access Key (overrides `--s3-secret-key-env`, suitable for Docker/K8s secrets).
+    #[arg(long, env = "DB2WORM_S3_SECRET_KEY_FILE")]
+    s3_secret_key_file: Option<PathBuf>,
+    /// Skip streaming remote `GET` SHA-256 archive scrubbing on S3 to avoid cloud egress fees (keeps manifest, size, LSN, sidecar & live `HEAD` Object Lock checks).
+    #[arg(long, env = "DB2WORM_S3_SKIP_SCRUB", default_value_t = false)]
+    s3_skip_scrub: bool,
     #[arg(long, env = "DB2WORM_STATE_DIR", default_value = "/state")]
     state_dir: PathBuf,
     /// Required databases: `"db"` or `"db:mssql:full+diff+log"` / `"db:postgres:full"`.
@@ -142,6 +176,86 @@ fn build_smtp_config(cli: &Cli) -> Option<SmtpConfig> {
     })
 }
 
+fn read_trimmed_secret_file(path: &std::path::Path) -> Result<SecretString, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "Failed to read S3 secret key file '{}': {e}",
+            path.display()
+        )
+    })?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(format!("S3 secret key file '{}' is empty", path.display()));
+    }
+    Ok(SecretString::new(trimmed.to_string()))
+}
+
+fn build_s3_config(cli: &Cli) -> Result<Option<WatchS3Config>, String> {
+    let endpoint = cli
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let bucket = cli
+        .s3_bucket
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_other_s3_flags =
+        cli.s3_ca_cert.is_some() || cli.s3_secret_key_file.is_some() || cli.s3_skip_scrub;
+
+    let Some(endpoint) = endpoint else {
+        if bucket.is_some() || has_other_s3_flags {
+            return Err(
+                "S3 options (--s3-bucket / --s3-ca-cert / --s3-secret-key-file / --s3-skip-scrub) require --s3-endpoint"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+    let Some(bucket) = bucket else {
+        return Err(
+            "--s3-bucket (or DB2WORM_S3_BUCKET) is required with --s3-endpoint".to_string(),
+        );
+    };
+    let access_key_id = std::env::var(&cli.s3_access_key_env)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "S3 access key env var '{}' is not set or empty",
+                cli.s3_access_key_env
+            )
+        })?;
+    let secret_access_key = if let Some(ref file) = cli.s3_secret_key_file {
+        read_trimmed_secret_file(file)?
+    } else {
+        let raw = std::env::var(&cli.s3_secret_key_env)
+            .ok()
+            .map(|v| v.trim_end_matches(['\r', '\n']).to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "S3 secret key env var '{}' is not set or empty (or pass --s3-secret-key-file)",
+                    cli.s3_secret_key_env
+                )
+            })?;
+        SecretString::new(raw)
+    };
+    Ok(Some(WatchS3Config {
+        endpoint: endpoint.to_string(),
+        region: cli.s3_region.trim().to_string(),
+        bucket: bucket.to_string(),
+        subdir: cli.s3_subdir.trim().to_string(),
+        access_key_id,
+        secret_access_key,
+        ca_cert_path: cli.s3_ca_cert.clone(),
+        allow_insecure_http: false,
+        skip_sha256_scrub: cli.s3_skip_scrub,
+    }))
+}
+
 fn write_status_snapshot(state_dir: &std::path::Path, report: &WatchAuditReport) {
     let Ok(json) = serde_json::to_string_pretty(report) else {
         return;
@@ -157,22 +271,28 @@ async fn execute_audit_cycle(
     notify_cfg: &NotifyConfig,
     locale: Locale,
 ) -> ExitCode {
-    execute_audit_cycle_with_cancel(cfg, notify_cfg, locale, None).await
+    execute_audit_cycle_with_cancel(cfg, None, notify_cfg, locale, None).await
 }
 
 async fn execute_audit_cycle_with_cancel(
     cfg: &WatchConfig,
+    s3_cfg: Option<&WatchS3Config>,
     notify_cfg: &NotifyConfig,
     locale: Locale,
     cancel: Option<Arc<AtomicBool>>,
 ) -> ExitCode {
-    let cfg_owned = cfg.clone();
-    // Run blocking multi-GB SHA-256 verification on Tokio's blocking pool with cooperative
-    // cancellation so SIGTERM/SIGINT exits promptly even during multi-TB scrubs (#51, #123).
-    let audit_res = tokio::task::spawn_blocking(move || {
-        run_nas_audit_planned_with_cancel(&cfg_owned, Utc::now(), cancel.as_deref())
-    })
-    .await;
+    let target_label = if s3_cfg.is_some() { "S3" } else { "NAS" };
+    let audit_res = if let Some(s3) = s3_cfg {
+        Ok(run_s3_audit_planned_with_cancel(cfg, s3, Utc::now(), cancel.as_deref()).await)
+    } else {
+        let cfg_owned = cfg.clone();
+        // Run blocking multi-GB SHA-256 verification on Tokio's blocking pool with cooperative
+        // cancellation so SIGTERM/SIGINT exits promptly even during multi-TB scrubs (#51, #123).
+        tokio::task::spawn_blocking(move || {
+            run_nas_audit_planned_with_cancel(&cfg_owned, Utc::now(), cancel.as_deref())
+        })
+        .await
+    };
 
     match audit_res {
         Ok(Err(WatchError::Cancelled)) => {
@@ -199,7 +319,7 @@ async fn execute_audit_cycle_with_cancel(
                                 severity: "RECOVERY".to_string(),
                                 title: "ALL CLEAR: DB2WORM backups healthy".to_string(),
                                 body: format!(
-                                    "All {} manifests verified cleanly on NAS.",
+                                    "All {} manifests verified cleanly on {target_label}.",
                                     report.manifests_total
                                 ),
                             })
@@ -217,7 +337,7 @@ async fn execute_audit_cycle_with_cancel(
                         .dispatch_report(&NotificationMessage {
                             operation_id: report.operation_id,
                             severity: "CRITICAL".to_string(),
-                            title: "DB2WORM NAS audit detected backup problems".to_string(),
+                            title: format!("DB2WORM {target_label} audit detected backup problems"),
                             body: report.problems.join("\n"),
                         })
                         .await;
@@ -242,12 +362,13 @@ async fn execute_audit_cycle_with_cancel(
             }
         }
         Ok(Err(err)) => {
-            handle_fatal_audit_error(cfg, notify_cfg, locale, err.to_string()).await;
+            handle_fatal_audit_error(cfg, target_label, notify_cfg, locale, err.to_string()).await;
             ExitCode::FAILURE
         }
         Err(join_err) => {
             handle_fatal_audit_error(
                 cfg,
+                target_label,
                 notify_cfg,
                 locale,
                 format!("Watcher audit worker panicked/cancelled: {join_err}"),
@@ -259,9 +380,10 @@ async fn execute_audit_cycle_with_cancel(
 }
 
 /// Persists an unhealthy status snapshot and dispatches a deduplicated alert on fatal audit errors
-/// such as an unmounted NAS share (`RootNotFound`, #34, #51).
+/// such as an unmounted NAS share (`RootNotFound`, #34, #51) or unreachable S3 endpoint.
 async fn handle_fatal_audit_error(
     cfg: &WatchConfig,
+    target_label: &str,
     notify_cfg: &NotifyConfig,
     locale: Locale,
     detail: String,
@@ -317,7 +439,7 @@ async fn handle_fatal_audit_error(
             .dispatch_report(&NotificationMessage {
                 operation_id: op_id,
                 severity: "CRITICAL".to_string(),
-                title: "DB2WORM NAS watcher failed to run audit".to_string(),
+                title: format!("DB2WORM {target_label} watcher failed to run audit"),
                 body: problems.join("\n"),
             })
             .await;
@@ -352,6 +474,7 @@ async fn wait_for_shutdown_signal() {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -362,6 +485,21 @@ async fn main() -> ExitCode {
     let locale = Locale::parse_or_default(&cli.lang);
     let interval_secs = cli.interval_secs;
     let smtp = build_smtp_config(&cli);
+    let s3_cfg = match build_s3_config(&cli) {
+        Ok(cfg) => cfg,
+        Err(detail) => {
+            let op_id = OperationId::new();
+            let actionable = ActionableError::new(
+                op_id,
+                "E_WATCH_CONFIG",
+                detail,
+                translate(locale, MessageKey::NextStepCheckWormConfig),
+            );
+            error!("{actionable}");
+            eprintln!("{actionable}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let cfg = WatchConfig {
         backup_root: cli.backup_root,
@@ -403,10 +541,21 @@ async fn main() -> ExitCode {
             wait_for_shutdown_signal().await;
             sig_flag.store(true, Ordering::SeqCst);
         });
-        return execute_audit_cycle_with_cancel(&cfg, &notify_cfg, locale, Some(cancel_flag)).await;
+        return execute_audit_cycle_with_cancel(
+            &cfg,
+            s3_cfg.as_ref(),
+            &notify_cfg,
+            locale,
+            Some(cancel_flag),
+        )
+        .await;
     }
 
-    info!(interval_secs, "Starting DB2WORM independent watcher loop");
+    info!(
+        interval_secs,
+        mode = if s3_cfg.is_some() { "s3" } else { "nas" },
+        "Starting DB2WORM independent watcher loop"
+    );
     let sig_flag = Arc::clone(&cancel_flag);
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -421,6 +570,7 @@ async fn main() -> ExitCode {
         }
         let _ = execute_audit_cycle_with_cancel(
             &cfg,
+            s3_cfg.as_ref(),
             &notify_cfg,
             locale,
             Some(Arc::clone(&cancel_flag)),
@@ -1718,5 +1868,53 @@ mod tests {
             "paired .lzf sidecar of a missing archive must not trigger false-positive orphan alert: {:?}",
             missing_arch_rep.problems
         );
+    }
+
+    #[test]
+    fn cli_s3_config_validates_partial_flags_and_reads_secret_file() {
+        let tmp = tempdir().unwrap();
+        let key_file = tmp.path().join("s3_secret.txt");
+        std::fs::write(&key_file, "super-secret-key\r\n").unwrap();
+
+        // No S3 flags -> NAS mode (`Ok(None)`).
+        let cli_nas = Cli::try_parse_from(["db2worm-watch"]).unwrap();
+        assert!(build_s3_config(&cli_nas).unwrap().is_none());
+
+        // Partial S3 flags fail closed.
+        let cli_no_endpoint =
+            Cli::try_parse_from(["db2worm-watch", "--s3-bucket", "worm-b"]).unwrap();
+        assert!(build_s3_config(&cli_no_endpoint).is_err());
+
+        let cli_no_bucket =
+            Cli::try_parse_from(["db2worm-watch", "--s3-endpoint", "https://s3.example.com"])
+                .unwrap();
+        assert!(build_s3_config(&cli_no_bucket).is_err());
+
+        // Secret file reader trims CRLF and rejects empty/missing files.
+        assert_eq!(
+            read_trimmed_secret_file(&key_file).unwrap().expose(),
+            "super-secret-key"
+        );
+        let empty_file = tmp.path().join("empty.txt");
+        std::fs::write(&empty_file, "\r\n").unwrap();
+        assert!(read_trimmed_secret_file(&empty_file).is_err());
+        assert!(read_trimmed_secret_file(&tmp.path().join("missing.txt")).is_err());
+
+        // Endpoint + bucket + custom access-key env (missing) fails closed with env var name.
+        let cli_missing_ak = Cli::try_parse_from([
+            "db2worm-watch",
+            "--s3-endpoint",
+            "https://s3.example.com",
+            "--s3-bucket",
+            "worm-b",
+            "--s3-access-key-env",
+            "DB2WORM_TEST_NONEXISTENT_AK_98765",
+            "--s3-secret-key-file",
+            key_file.to_str().unwrap(),
+            "--s3-skip-scrub",
+        ])
+        .unwrap();
+        let err = build_s3_config(&cli_missing_ak).unwrap_err();
+        assert!(err.contains("DB2WORM_TEST_NONEXISTENT_AK_98765"));
     }
 }
