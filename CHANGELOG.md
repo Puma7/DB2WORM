@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.22] - 2026-12-21
+
 ### Added
 - **Custom S3 PEM CA Certificate Bundle (`storage.s3_ca_cert_path`, `db2worm-restore --s3-ca-cert` / `DB2WORM_S3_CA_CERT`) & Native S3 Object Lock Compliance CI Gate:** Enables corporate PKI / self-hosted HTTPS S3 targets (e.g. VersityGW, MinIO, Ceph, TrueNAS) via custom PEM root bundles without ever weakening `allow_insecure_http = false`, propagates `--s3-ca-cert` into generated recovery commands, and adds a 5th live CI integration gate (`s3-object-lock-native-roundtrip`) testing real TLS-verified S3 Object Lock `COMPLIANCE` backups, `HeadObject` `verified` detection, live `HTTP 403 AccessDenied` delete refusal, `db2worm-restore` + `pg_restore` roundtrip, and `recovery-sheet` / `/metrics` smoke checks.
 - **Offline Disaster Recovery Sheet (`db2wormd recovery-sheet`, `/export/recovery-sheet.{md,html}`):** Generates a standalone printable HTML5 or Markdown bare-metal recovery sheet containing storage/network coordinates, 12-hex domain-separated SHA-256 key-check fingerprints (zero plaintext passwords/tokens), copy-ready `db2worm-restore prepare` commands (including LZLab pin flags when configured), redacted alert summaries, and an EN/DE bare-metal DR checklist, accessible via CLI and Web UI (`/restore` & `/history`).
