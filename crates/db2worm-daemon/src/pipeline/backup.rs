@@ -426,7 +426,7 @@ pub async fn execute_backup_pipeline_with_options(
                         "backup.log_preserved_after_post_backup_failure",
                         "LOG_PRESERVED",
                         format!(
-                            "DB2WORM preserved this staging directory because BACKUP LOG completed (or timed out after dispatch) before a later step failed.\n\
+                            "DB2WORM preserved this staging directory because BACKUP LOG completed (or its result is unknown after a timeout or a lost connection) before a later step failed.\n\
                              Database: {database_name}\n\
                              Native file: {note_path}\n\
                              Operation ID: {op_id}\n\
@@ -1342,13 +1342,15 @@ pub async fn execute_backup_pipeline_with_options(
     if let Some(ref p) = opts.progress {
         p.set_phase("cleanup", Some(manifest.database_name.clone()));
     }
-    let remote_archive_size = backend.file_size(&uploaded.archive_rel_path).await?;
-    let remote_manifest_size = backend.file_size(&uploaded.manifest_rel_path).await?;
+    let remote_archive_size = file_size_with_retry(backend, &uploaded.archive_rel_path).await?;
+    let remote_manifest_size = file_size_with_retry(backend, &uploaded.manifest_rel_path).await?;
     let remote_sidecar_ok = match (
         uploaded.recovery_sidecar_rel_path.as_deref(),
         manifest.recovery_sidecar.as_ref(),
     ) {
-        (Some(sc_rel), Some(sc)) => backend.file_size(sc_rel).await? == Some(sc.size_bytes),
+        (Some(sc_rel), Some(sc)) => {
+            file_size_with_retry(backend, sc_rel).await? == Some(sc.size_bytes)
+        }
         (None, None) => true,
         _ => false,
     };
@@ -1458,9 +1460,22 @@ pub async fn execute_backup_pipeline_with_options(
 
     // 7b. Run optional post-backup SQL hook ONLY after WORM upload, cleanup, and cataloging succeeded
     // so a hook error can NEVER delete an already-truncated regular `.trn` (#114)!
-    producer
+    let after_backup_sql_error = producer
         .run_after_backup_hook(&manifest.database_name)
-        .await?;
+        .await
+        .err()
+        .map(|err| err.to_string());
+    if let Some(ref detail) = after_backup_sql_error {
+        warn!(operation_id = %op_id, db = %manifest.database_name, error = %detail, "After-backup SQL failed; the backup itself is stored");
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "backup.after_sql_failed",
+                "E_AFTER_BACKUP_SQL",
+                format!("{}: {detail}", manifest.database_name),
+            ));
+        }
+    }
 
     // 8. Dependency- & WORM-aware retention sweep with lifecycle reconciliation (#8, #30, #67).
     // Skip full catalog retention + remote `_worm_probes` listing on frequent `Log` backups unless
@@ -1643,10 +1658,29 @@ pub async fn execute_backup_pipeline_with_options(
         staging_cleaned,
         retention_deleted,
         retention_aborted_no_fresh_full,
+        after_backup_sql_error,
     })
 }
 
 /// Result returned by `db2wormd archive-wal` after verifying a single PostgreSQL WAL segment on WORM.
+/// The upload is complete and verified when its size is checked once more, so a short network
+/// hiccup in that check must not fail the whole backup.
+async fn file_size_with_retry(
+    backend: &dyn StorageBackend,
+    rel_path: &str,
+) -> Result<Option<u64>, StorageError> {
+    for delay_secs in [1, 5, 15] {
+        match backend.file_size(rel_path).await {
+            Ok(size) => return Ok(size),
+            Err(err) => {
+                warn!(path = rel_path, error = %err, delay_secs, "Remote size check failed; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            }
+        }
+    }
+    backend.file_size(rel_path).await
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PgWalArchiveOutcome {
     pub operation_id: OperationId,

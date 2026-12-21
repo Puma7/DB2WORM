@@ -381,9 +381,9 @@ impl S3ObjectLockBackend {
     }
 
     /// Cryptographically confirms whether `rel_dest` already holds the exact `expected_bytes` and
-    /// full SHA-256 digest of this multipart upload (never trusting size alone, so a pre-existing
-    /// foreign object of identical length can never be misattributed to a dropped completion).
-    async fn verify_ambiguous_complete_committed(
+    /// full SHA-256 digest of this upload (never trusting size alone, so a pre-existing foreign
+    /// object of identical length can never be misattributed to a lost response).
+    async fn is_upload_already_committed(
         &self,
         rel_dest: &str,
         expected_bytes: u64,
@@ -691,10 +691,12 @@ impl S3ObjectLockBackend {
             });
         }
         // Convert Vec<u8> into a Bytes-backed RequestBuilder once so retries clone in O(1).
+        let expected_bytes = data.len() as u64;
         let base_req = self.http.put(&url).body(data);
         let mut use_if_none_match = no_replace;
         let mut fallback_used = false;
         let mut budget = self.outage_budget();
+        let mut sent_once = false;
 
         loop {
             let now = Utc::now();
@@ -731,9 +733,21 @@ impl S3ObjectLockBackend {
                 })?
                 .headers(headers);
 
+            let is_retry = sent_once;
+            sent_once = true;
             match attempt_req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
+                    // The response to an earlier attempt was lost although S3 stored the object.
+                    if is_retry
+                        && status == reqwest::StatusCode::PRECONDITION_FAILED
+                        && self
+                            .is_upload_already_committed(rel_dest, expected_bytes, &payload_hash)
+                            .await?
+                    {
+                        info!(path = %rel_dest, "Confirmed that an earlier S3 PUT attempt already stored this object");
+                        return Ok(());
+                    }
                     if is_retryable_s3_part_status(status)
                         && let Some(backoff) = budget.next_delay()
                     {
@@ -810,6 +824,52 @@ impl S3ObjectLockBackend {
                 }
             }
         }
+    }
+
+    /// Aborts an incomplete multipart upload so that its parts do not keep costing storage (#27/#28).
+    async fn abort_multipart_upload(&self, rel_dest: &str, uri: &str, upload_id: &str) {
+        let query = format!("uploadId={}", rfc3986_percent_encode(upload_id));
+        let url = self.full_url(uri, &query);
+        let empty_hash = sha256_hex(b"");
+        let mut last_error = String::new();
+        for delay_secs in [0, 1, 5] {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            let headers = match build_sigv4_headers(
+                "DELETE",
+                uri,
+                &query,
+                &self.endpoint.host_header,
+                &self.config.region,
+                &self.config.access_key_id,
+                self.config.secret_access_key.expose(),
+                &empty_hash,
+                &[],
+                Utc::now(),
+            ) {
+                Ok(headers) => headers,
+                Err(err) => {
+                    last_error = err.to_string();
+                    break;
+                }
+            };
+            match self.http.delete(&url).headers(headers).send().await {
+                // 404: the upload is already gone.
+                Ok(resp)
+                    if resp.status().is_success()
+                        || resp.status() == reqwest::StatusCode::NOT_FOUND =>
+                {
+                    return;
+                }
+                Ok(resp) => last_error = format!("HTTP {}", resp.status()),
+                Err(err) => last_error = err.to_string(),
+            }
+        }
+        warn!(
+            path = %rel_dest,
+            upload_id = %upload_id,
+            error = %last_error,
+            "Could not abort the incomplete S3 multipart upload; its parts keep using storage. Next step: abort it in the S3 console or add a lifecycle rule for incomplete multipart uploads"
+        );
     }
 
     async fn upload_file_multipart(
@@ -1161,12 +1221,16 @@ impl S3ObjectLockBackend {
                             continue;
                         }
                         // If a prior completion actually succeeded on S3 before a dropped response,
-                        // retry returns 404 NoSuchUpload; cryptographically verify size + SHA-256
+                        // retry returns 404 NoSuchUpload or 412 (`If-None-Match`); cryptographically verify size + SHA-256
                         // against this upload's bytes before accepting (never trusting size alone).
                         if prev_sent
-                            && status == reqwest::StatusCode::NOT_FOUND
+                            && matches!(
+                                status,
+                                reqwest::StatusCode::NOT_FOUND
+                                    | reqwest::StatusCode::PRECONDITION_FAILED
+                            )
                             && self
-                                .verify_ambiguous_complete_committed(
+                                .is_upload_already_committed(
                                     rel_dest,
                                     total_bytes,
                                     &uploaded_full_sha,
@@ -1279,7 +1343,7 @@ impl S3ObjectLockBackend {
                         // committed this exact upload's bytes (matching size + full SHA-256).
                         if retryable
                             && self
-                                .verify_ambiguous_complete_committed(
+                                .is_upload_already_committed(
                                     rel_dest,
                                     total_bytes,
                                     &uploaded_full_sha,
@@ -1306,28 +1370,8 @@ impl S3ObjectLockBackend {
         .await;
 
         if let Err(err) = upload_res {
-            // Abort incomplete multipart upload so orphaned parts never leak S3 storage (#27/#28).
-            let abort_query = format!("uploadId={}", rfc3986_percent_encode(&upload_id));
-            let abort_url = self.full_url(&uri, &abort_query);
-            if let Ok(abort_headers) = build_sigv4_headers(
-                "DELETE",
-                &uri,
-                &abort_query,
-                &self.endpoint.host_header,
-                &self.config.region,
-                &self.config.access_key_id,
-                self.config.secret_access_key.expose(),
-                &sha256_hex(b""),
-                &[],
-                Utc::now(),
-            ) {
-                let _ = self
-                    .http
-                    .delete(&abort_url)
-                    .headers(abort_headers)
-                    .send()
-                    .await;
-            }
+            self.abort_multipart_upload(rel_dest, &uri, &upload_id)
+                .await;
             return Err(err);
         }
 
@@ -3993,5 +4037,134 @@ M2TZpbrIIBaQrhurZGM=
             "uncommitted multipart upload must be aborted"
         );
         server.abort();
+    }
+
+    /// Mock S3 that stores the object on the first conditional write but answers 503, so that the
+    /// retry gets `412`. The first abort fails as well.
+    async fn lost_response_backend(
+        stored: Vec<u8>,
+    ) -> (
+        S3ObjectLockBackend,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let aborts = Arc::new(AtomicUsize::new(0));
+        let abort_hits = Arc::clone(&aborts);
+        let server = tokio::spawn(async move {
+            let mut writes = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+                let body_len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < header_end + body_len {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let request = head.lines().next().unwrap_or_default();
+                let ok = "200 OK";
+                let (status, body) = if request.starts_with("get ") || request.starts_with("head ")
+                {
+                    (ok, stored.clone())
+                } else if request.starts_with("delete ") {
+                    match abort_hits.fetch_add(1, Ordering::SeqCst) {
+                        0 => ("503 Service Unavailable", Vec::new()),
+                        _ => ("204 No Content", Vec::new()),
+                    }
+                } else if request.contains("uploads=") {
+                    let xml = "<InitiateMultipartUploadResult><UploadId>up</UploadId></InitiateMultipartUploadResult>";
+                    (ok, xml.as_bytes().to_vec())
+                } else if request.contains("partnumber=") {
+                    (ok, Vec::new())
+                } else {
+                    writes += 1;
+                    match writes {
+                        1 => ("503 Service Unavailable", Vec::new()),
+                        _ => ("412 Precondition Failed", Vec::new()),
+                    }
+                };
+                let mut resp = format!(
+                    "HTTP/1.1 {status}\r\nETag: \"e\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                if !request.starts_with("head ") {
+                    resp.extend_from_slice(&body);
+                }
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let backend = S3ObjectLockBackend::new(S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "eu-central-1".to_string(),
+            bucket: "worm".to_string(),
+            prefix: "db2worm".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: None,
+            retention_days: 0,
+            allow_insecure_http: true,
+            multipart_part_size_bytes: 1000,
+            ca_cert_path: None,
+            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
+        })
+        .expect("backend");
+        (backend, aborts, server)
+    }
+
+    #[tokio::test]
+    async fn s3_accepts_412_on_retry_only_for_the_own_object() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.7z");
+        let ours = vec![0x33u8; 2400];
+        std::fs::write(&file, &ours).expect("write");
+
+        for (stored, is_ours) in [(ours.clone(), true), (vec![0x99u8; 2400], false)] {
+            let (backend, _, server) = lost_response_backend(stored.clone()).await;
+            let put = backend.write_bytes("db/a.manifest.json", &ours).await;
+            server.abort();
+            let (backend, aborts, server) = lost_response_backend(stored).await;
+            let multipart = backend.write_file_from_local(&file, "db/a.7z").await;
+            server.abort();
+            if is_ours {
+                put.expect("lost PUT response");
+                assert_eq!(multipart.expect("lost Complete response"), 2400);
+                assert_eq!(aborts.load(Ordering::SeqCst), 0);
+            } else {
+                assert!(matches!(put, Err(StorageError::AlreadyExists(_))));
+                assert!(matches!(multipart, Err(StorageError::AlreadyExists(_))));
+                assert_eq!(
+                    aborts.load(Ordering::SeqCst),
+                    2,
+                    "a failed abort is retried"
+                );
+            }
+        }
     }
 }

@@ -428,7 +428,9 @@ impl StorageBackend for LocalStorageBackend {
         // Atomic no-replace publication using `hard_link` + `remove_file` (#50), with fallback
         // only when the filesystem reports hard-links are unsupported (e.g. Windows
         // ERROR_INVALID_FUNCTION). Linux `PermissionDenied`/`EPERM` intentionally does NOT fall
-        // back to replacing `rename` so WORM locks and access denials fail closed (#32, #76).
+        // back to replacing `rename` so WORM locks and access denials fail closed (#32, #76). The
+        // one exception is a FAT/exFAT volume: it reports `EPERM` for every hard link and cannot
+        // hold WORM locks.
         match tokio::fs::hard_link(&from_full, &to_full).await {
             Ok(()) => {
                 if let Err(err) = tokio::fs::remove_file(&from_full).await {
@@ -439,7 +441,11 @@ impl StorageBackend for LocalStorageBackend {
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 return Err(StorageError::AlreadyExists(to_norm));
             }
-            Err(err) if is_hardlink_unsupported(&err) => {
+            Err(err)
+                if is_hardlink_unsupported(&err)
+                    || (err.kind() == ErrorKind::PermissionDenied
+                        && is_on_fat_volume(&to_full)) =>
+            {
                 if tokio::fs::try_exists(&to_full)
                     .await
                     .map_err(|e| map_local_io(&to_norm, e))?
@@ -511,12 +517,67 @@ fn is_hardlink_unsupported(err: &std::io::Error) -> bool {
     false
 }
 
+/// `true` when `path` lies on a FAT or exFAT volume (typical USB disk). Only Linux reports `EPERM`
+/// for hard links there, so other platforms always answer `false`.
+fn is_on_fat_volume(path: &Path) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let Some(parent) = path.parent().and_then(|p| std::fs::canonicalize(p).ok()) else {
+        return false;
+    };
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .and_then(|table| filesystem_type_of(&table, &parent))
+        .is_some_and(|fs| matches!(fs.as_str(), "exfat" | "vfat" | "msdos"))
+}
+
+/// Finds the filesystem type of the innermost mount that contains `path` in a Linux `mountinfo`
+/// table (`id parent dev root mount-point options [tags] - fstype source options`).
+fn filesystem_type_of(mountinfo: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(mount_point), Some(fs_type)) = (left.split(' ').nth(4), right.split(' ').next())
+        else {
+            continue;
+        };
+        // The kernel escapes blanks in mount points as octal.
+        let mount_point = mount_point.replace("\\040", " ").replace("\\011", "\t");
+        let depth = Path::new(&mount_point).components().count();
+        // A later line with the same mount point hides the earlier one.
+        if path.starts_with(&mount_point) && best.is_none_or(|(d, _)| depth >= d) {
+            best = Some((depth, fs_type));
+        }
+    }
+    best.map(|(_, fs)| fs.to_string())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod local_tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn filesystem_type_comes_from_the_innermost_mount() {
+        let table = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                     40 22 8:17 / /mnt/usb\\040disk rw shared:2 - exfat /dev/sdb1 rw\n\
+                     41 22 8:18 / /mnt/nas rw - vfat /dev/sdc1 rw\n\
+                     42 22 8:19 / /mnt/nas rw - xfs /dev/sdd1 rw\n\
+                     broken line\n";
+        let fs = |p: &str| filesystem_type_of(table, Path::new(p));
+        assert_eq!(fs("/mnt/usb disk/backups").as_deref(), Some("exfat"));
+        assert_eq!(fs("/mnt/usb").as_deref(), Some("ext4"));
+        assert_eq!(fs("/mnt/nas/db").as_deref(), Some("xfs"));
+        assert_eq!(filesystem_type_of("", Path::new("/mnt")), None);
+
+        let dir = tempdir().unwrap();
+        assert!(!is_on_fat_volume(&dir.path().join("a.part")));
+    }
 
     #[tokio::test]
     async fn local_backend_error_mapping_no_replace_and_symlinks() {

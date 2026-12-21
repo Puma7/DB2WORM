@@ -462,8 +462,15 @@ fn quote_systemd_fs_path(path: &Path) -> String {
 /// Places both `data_dir` and the configuration directory inside `ReadWritePaths`, runs as the
 /// dedicated non-root `db2worm` account, sets `WorkingDirectory`, loads optional secrets via
 /// `EnvironmentFile=-<config_dir>/db2worm.env`, and allows graceful drain (`TimeoutStopSec=120`).
+/// `extra_write_paths` are further directories the configuration writes to (see
+/// `DaemonConfig::external_write_paths`); `ProtectSystem=strict` would block them otherwise.
 #[must_use]
-pub fn render_systemd_unit(binary_path: &Path, config_path: &Path, data_dir: &Path) -> String {
+pub fn render_systemd_unit(
+    binary_path: &Path,
+    config_path: &Path,
+    data_dir: &Path,
+    extra_write_paths: &[PathBuf],
+) -> String {
     let cfg_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -474,6 +481,15 @@ pub fn render_systemd_unit(binary_path: &Path, config_path: &Path, data_dir: &Pa
     } else {
         format!("{cfg_dir_raw}/db2worm.env")
     };
+    let mut extra = String::new();
+    for path in extra_write_paths {
+        let raw = path.to_string_lossy();
+        if raw.starts_with('/') && !path.starts_with(data_dir) && !path.starts_with(cfg_dir) {
+            // `-` keeps the service startable while the directory (e.g. a USB disk) is missing.
+            extra.push(' ');
+            extra.push_str(&quote_systemd_fs_path(Path::new(&format!("-{raw}"))));
+        }
+    }
     format!(
         r#"[Unit]
 Description=DB2WORM Immutable Database Backup Daemon
@@ -493,7 +509,7 @@ TimeoutStopSec=120
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths={data} {cfg_dir}
+ReadWritePaths={data} {cfg_dir}{extra}
 LimitNOFILE=65536
 
 [Install]
@@ -841,6 +857,7 @@ mod tests {
             Path::new("/opt/my tools/db2wormd"),
             Path::new("/etc/my db2worm/db2worm.toml"),
             Path::new("/var/lib/my backups"),
+            &[],
         );
         assert!(spaced_unit.contains("WorkingDirectory=/var/lib/my backups\n"));
         assert!(spaced_unit.contains(
@@ -912,6 +929,7 @@ mod tests {
             Path::new("/opt/db2worm 100%/$bin/db2wormd"),
             Path::new("/etc/db2worm %cfg/$prod/db2worm.toml"),
             Path::new("/var/lib/db2worm data/%state/$home"),
+            &[],
         );
         assert!(
             unit.contains("WorkingDirectory=/var/lib/db2worm data/%%state/$home\n"),
@@ -928,6 +946,27 @@ mod tests {
         assert!(
             unit.contains("ReadWritePaths=\"/var/lib/db2worm data/%%state/$home\" \"/etc/db2worm %%cfg/$prod\"\n"),
             "ReadWritePaths must escape % -> %% while keeping literal $ intact:\n{unit}"
+        );
+    }
+
+    #[test]
+    fn systemd_unit_allows_writing_to_configured_external_directories() {
+        let unit = render_systemd_unit(
+            Path::new("/usr/local/bin/db2wormd"),
+            Path::new("/etc/db2worm/db2worm.toml"),
+            Path::new("/var/lib/db2worm"),
+            &[
+                PathBuf::from("/mnt/usb disk"),
+                PathBuf::from("/var/lib/db2worm/staging"),
+                PathBuf::from("relative/dir"),
+                PathBuf::from("/srv/copies"),
+            ],
+        );
+        assert!(
+            unit.contains(
+                "ReadWritePaths=/var/lib/db2worm /etc/db2worm \"-/mnt/usb disk\" -/srv/copies\n"
+            ),
+            "{unit}"
         );
     }
 

@@ -475,7 +475,9 @@ impl CatalogStore {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'active')
              ON CONFLICT(backup_id, target_id) DO UPDATE SET
                  rel_path = excluded.rel_path,
+                 archive_size_bytes = excluded.archive_size_bytes,
                  sidecar_size_bytes = excluded.sidecar_size_bytes,
+                 archive_sha256 = excluded.archive_sha256,
                  manifest_json = excluded.manifest_json,
                  lifecycle_state = 'active'",
             params![
@@ -516,7 +518,9 @@ impl CatalogStore {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'active')
                  ON CONFLICT(backup_id, target_id) DO UPDATE SET
                      rel_path = excluded.rel_path,
+                     archive_size_bytes = excluded.archive_size_bytes,
                      sidecar_size_bytes = excluded.sidecar_size_bytes,
+                     archive_sha256 = excluded.archive_sha256,
                      manifest_json = excluded.manifest_json,
                      lifecycle_state = 'active'",
             )?;
@@ -711,11 +715,21 @@ impl CatalogStore {
             params![restore_tests_cutoff],
         )?;
         if audit_pruned > 0 || deleted_pruned > 0 || restore_pruned > 0 {
-            let _ = self
-                .conn
-                .execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = self.reclaim_free_pages();
         }
         Ok((audit_pruned, deleted_pruned))
+    }
+
+    /// Returns up to 2,000 free pages to the filesystem and truncates the `-wal` file.
+    /// `incremental_vacuum` frees one page per step, so the statement must be stepped to its end;
+    /// `execute_batch` would stop after the first page.
+    fn reclaim_free_pages(&self) -> Result<(), CatalogError> {
+        let mut stmt = self.conn.prepare("PRAGMA incremental_vacuum(2000)")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 
     /// Updates a catalog row's lifecycle (`active` -> `pending_delete` -> `deleted`) so pruned
@@ -1149,6 +1163,36 @@ impl CatalogStore {
                 .filter(|g| !g.is_empty())
             {
                 return Ok(Some(guid.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Archive path of the newest active non-copy-only `FULL` of a database on `target_id`, i.e. the
+    /// backup that new `DIFF` and `LOG` backups build on.
+    pub fn latest_full_rel_path(
+        &self,
+        database_name: &str,
+        source_id: &str,
+        target_id: &str,
+    ) -> Result<Option<String>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rel_path, manifest_json FROM backups
+             WHERE LOWER(database_name) = LOWER(?1)
+               AND LOWER(target_id) = LOWER(?2)
+               AND lifecycle_state = 'active'
+               AND backup_kind = 'FULL'
+               AND is_copy_only = 0
+             ORDER BY created_at_epoch DESC",
+        )?;
+        let mut rows = stmt.query(params![database_name, target_id])?;
+        while let Some(row) = rows.next()? {
+            let manifest: BackupManifest = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            if manifest
+                .source_id
+                .is_some_and(|src| src.trim().eq_ignore_ascii_case(source_id.trim()))
+            {
+                return Ok(Some(row.get(0)?));
             }
         }
         Ok(None)

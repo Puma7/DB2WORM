@@ -631,6 +631,47 @@ pub fn ensure_mssql_staging_acl(
     ensure_mssql_staging_acl_for_operation(staging_root, None, data_dir, instance_name)
 }
 
+/// Gives a SQL Server on this host access to a work directory such as `<data_dir>/standby_work`
+/// before restore files are written there. Remote servers and servers with their own staging share
+/// need no grant. A failure is only logged, because the restore itself reports what it cannot read.
+pub(crate) async fn provision_mssql_work_root(
+    work_root: &Path,
+    data_dir: &Path,
+    conn: &crate::jobs::DbmsConnectionConfig,
+) {
+    if conn.engine != db2worm_core::DatabaseEngine::MsSql
+        || conn.sql_server_staging_dir.is_some()
+        || !is_local_host(&conn.host)
+    {
+        return;
+    }
+    let root = work_root.to_path_buf();
+    let dir = data_dir.to_path_buf();
+    let instance = conn.instance_name.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        ensure_mssql_staging_acl(&root, &dir, instance.as_deref())
+    })
+    .await;
+    match status {
+        Ok(StagingAclStatus::NeedsManualFix {
+            fix_command,
+            reason,
+            ..
+        }) => tracing::warn!(
+            work_root = %work_root.display(),
+            reason = %reason,
+            fix_command = %fix_command,
+            "SQL Server may not be able to read the restore work directory"
+        ),
+        Ok(StagingAclStatus::UnsafeTarget { reason }) => tracing::warn!(
+            work_root = %work_root.display(),
+            reason = %reason,
+            "Skipped the automatic grant for the restore work directory"
+        ),
+        _ => {}
+    }
+}
+
 /// Provisions `staging_root` AND, when an already-created per-operation directory (`operation_dir`)
 /// exists prior to provisioning default ACLs (e.g. Linux first run on a fresh staging root),
 /// grants the required ACL on `operation_dir` as well.

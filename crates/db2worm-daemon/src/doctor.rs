@@ -790,11 +790,16 @@ pub async fn run_doctor_with_options(
                 )
             });
             if let Some(err) = write_err {
+                let hint = if err.kind() == std::io::ErrorKind::ReadOnlyFilesystem {
+                    ". If db2wormd runs as a systemd service, run install.sh again or add the directory to ReadWritePaths, then restart the service"
+                } else {
+                    ""
+                };
                 checks.push(DoctorCheck {
                     name: format!("job_staging:{}", job.id),
                     status: CheckStatus::Fail,
                     detail: format!(
-                        "Custom temp_staging_dir '{}' is not writable: {err}",
+                        "Custom temp_staging_dir '{}' is not writable: {err}{hint}",
                         custom_dir.display()
                     ),
                 });

@@ -1234,6 +1234,52 @@ mod tests {
         assert!(!partial_res.delete_blocked);
         assert_eq!(partial_res.detected_level, WormProtectionLevel::Standard);
 
+        // An account that may create but not rename or delete files is not WORM protection.
+        struct CreateOnly(LocalStorageBackend);
+        #[async_trait::async_trait]
+        impl StorageBackend for CreateOnly {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.0.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.0.list_dir(d).await
+            }
+            async fn write_file_from_local(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+            ) -> Result<u64, StorageError> {
+                self.0.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.0.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.read_bytes(r).await
+            }
+            async fn file_size(&self, r: &str) -> Result<Option<u64>, StorageError> {
+                self.0.file_size(r).await
+            }
+            async fn rename_no_replace(&self, f: &str, _t: &str) -> Result<(), StorageError> {
+                self.delete_file(f).await
+            }
+            async fn overwrite_existing(&self, r: &str, _d: &[u8]) -> Result<(), StorageError> {
+                self.delete_file(r).await
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "no delete permission".to_string(),
+                })
+            }
+        }
+        let create_only_dir = tempdir().unwrap();
+        let create_only = CreateOnly(LocalStorageBackend::new(create_only_dir.path()).unwrap());
+        let err = run_worm_probe(&create_only, "DB2Worm", Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Next step"), "{err}");
+
         // Transport errors must propagate instead of silently claiming `Standard` (#50)!
         let net_err_dir = tempdir().unwrap();
         let net_err1 = ProbeMock {

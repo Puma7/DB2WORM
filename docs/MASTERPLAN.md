@@ -86,7 +86,7 @@ flowchart TB
    * **`Configured`**: Active WORM probe passed (write -> auto-lock wait -> overwrite & delete rejected with `AccessDenied`).
    * **`SnapshotProtected`**: NAS snapshots without file-level WORM (e.g., non-ENAS UniFi UNAS, TrueNAS).
    * **`Standard`**: Mutable storage with visible risk banner.
-   * **Atomic Protocol:** Unique `ULID` filenames, pack only after `VERIFY`, upload `.7z.part`, verify remote size, atomic rename to `.7z`, write `.manifest.json` last. **Circuit breaker** halts uploads when `>= 3` WORM-locked `.part` files accumulate.
+   * **Atomic Protocol:** Unique `ULID` filenames, pack only after `VERIFY`, upload `.7z.part`, verify remote size, atomic rename to `.7z`, write `.manifest.json` last. **Circuit breaker** halts `FULL`/`DIFF` uploads when `>= 3` WORM-locked `.part` files with `>= 10 GiB` accumulate.
 4. **7-Zip AES-256 (`-mhe=on`) & Credential Hardening:**
    * Official `7zz`/`7z.exe` (build-time SHA-256 verified in release bundles; optional runtime pin), `-mmt` thread cap, low process priority, mandatory Recovery Key confirmation before activating jobs, encrypted local Secret Vault (`zeroize`).
 5. **Database, Disk & Retention Guards:**

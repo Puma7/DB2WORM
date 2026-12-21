@@ -223,6 +223,13 @@ impl SecretVault {
             .map(SecretString::new)
     }
 
+    /// Sets a value under its canonical key and wipes the replaced one from memory.
+    fn insert(&mut self, clean_key: String, value: &str) {
+        if let Some(mut old) = self.entries.insert(clean_key, value.to_string()) {
+            old.zeroize();
+        }
+    }
+
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
         if is_admin_token_key(key) {
@@ -371,8 +378,22 @@ pub fn validate_secret_key(raw: &str) -> Result<String, VaultError> {
     Ok(trimmed.to_ascii_uppercase())
 }
 
-/// Encrypts and persists a single secret inside `<data_dir>/secrets.enc.json`.
-pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, VaultError> {
+/// Changes the vault in one step: no other request or process can read or write it in between.
+fn update_vault<T>(
+    data_dir: &Path,
+    change: impl FnOnce(&mut SecretVault) -> Result<T, VaultError>,
+) -> Result<T, VaultError> {
+    let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    ensure_private_dir(data_dir)?;
+    let _file_lock = acquire_vault_file_lock(data_dir)?;
+    let mut vault = SecretVault::load_unlocked(data_dir)?;
+    let result = change(&mut vault)?;
+    vault.save_unlocked(data_dir)?;
+    Ok(result)
+}
+
+/// Returns the canonical key when `key` and `value` can be stored.
+fn validate_secret(key: &str, value: &str) -> Result<String, VaultError> {
     let clean_key = validate_secret_key(key)?;
     if value.trim().is_empty() {
         return Err(VaultError::EmptyValue);
@@ -383,15 +404,91 @@ pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, Va
             "Secret value for '{clean_key}' exceeds {MAX_SECRET_VALUE_BYTES}-byte safety limit"
         )));
     }
-    let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    ensure_private_dir(data_dir)?;
-    let _file_lock = acquire_vault_file_lock(data_dir)?;
-    let mut vault = SecretVault::load_unlocked(data_dir)?;
-    if let Some(mut old) = vault.entries.insert(clean_key.clone(), value.to_string()) {
-        old.zeroize();
-    }
-    vault.save_unlocked(data_dir)?;
     Ok(clean_key)
+}
+
+/// Encrypts and persists a single secret inside `<data_dir>/secrets.enc.json`.
+pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, VaultError> {
+    let clean_key = validate_secret(key, value)?;
+    update_vault(data_dir, |vault| {
+        vault.insert(clean_key.clone(), value);
+        Ok(clean_key)
+    })
+}
+
+/// Separates an archive password key from the running number of a value that was replaced.
+const PREVIOUS_VALUE_INFIX: &str = "_PREVIOUS_";
+
+/// Stores a new archive password and keeps the replaced one under `<KEY>_PREVIOUS_<n>`: locked
+/// backups stay encrypted with the password they were written with. Returns the stored key and the
+/// key of the replaced value, if there was a different one.
+pub fn replace_archive_password(
+    data_dir: &Path,
+    key: &str,
+    value: &str,
+) -> Result<(String, Option<String>), VaultError> {
+    let clean_key = validate_secret(key, value)?;
+    update_vault(data_dir, |vault| {
+        let kept_as = match vault.get(&clean_key) {
+            Some(old) if old.expose() != value => Some(keep_replaced(vault, &clean_key, &old)?),
+            _ => None,
+        };
+        vault.insert(clean_key.clone(), value);
+        Ok((clean_key, kept_as))
+    })
+}
+
+/// Stores `old` under the next free `<KEY>_PREVIOUS_<n>`, unless the history already has it.
+fn keep_replaced(
+    vault: &mut SecretVault,
+    key: &str,
+    old: &SecretString,
+) -> Result<String, VaultError> {
+    let prefix = format!("{key}{PREVIOUS_VALUE_INFIX}");
+    let history: Vec<String> = vault
+        .keys()
+        .into_iter()
+        .filter(|k| k.starts_with(&prefix))
+        .collect();
+    if let Some(known) = history
+        .iter()
+        .find(|k| vault.get(k).is_some_and(|v| v.expose() == old.expose()))
+    {
+        return Ok(known.clone());
+    }
+    let next = history
+        .iter()
+        .filter_map(|k| k[prefix.len()..].parse::<u32>().ok())
+        .max()
+        .map_or(1, |n| n.saturating_add(1));
+    let history_key = validate_secret_key(&format!("{prefix}{next}"))?;
+    vault.insert(history_key.clone(), old.expose());
+    Ok(history_key)
+}
+
+/// All replaced archive passwords in the vault, the most recent ones first.
+#[must_use]
+pub fn previous_archive_passwords(data_dir: &Path) -> Vec<SecretString> {
+    let vault = match SecretVault::load(data_dir) {
+        Ok(vault) => vault,
+        Err(err) => {
+            tracing::warn!(error = %err, "Previous archive passwords could not be read from the vault");
+            return Vec::new();
+        }
+    };
+    let mut numbered: Vec<(u32, String)> = vault
+        .keys()
+        .into_iter()
+        .filter_map(|key| {
+            let (_, number) = key.rsplit_once(PREVIOUS_VALUE_INFIX)?;
+            Some((number.parse().ok()?, key))
+        })
+        .collect();
+    numbered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    numbered
+        .into_iter()
+        .filter_map(|(_, key)| vault.get(&key))
+        .collect()
 }
 
 /// Removes a stored secret from `<data_dir>/secrets.enc.json`. Returns `true` if a value existed.
@@ -677,7 +774,13 @@ fn ensure_private_dir(dir: &Path) -> Result<(), VaultError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        // 0710 is what `setfacl -m u:mssql:--x` leaves on a private directory: the group bits hold
+        // the ACL mask. Resetting them would lock a local SQL Server out of its staging directory.
+        let has_traverse_acl =
+            std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o077 == 0o010);
+        if !has_traverse_acl {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(())
 }
@@ -912,6 +1015,81 @@ fn write_private_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaced_archive_passwords_stay_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let replace = |value: &str| {
+            replace_archive_password(dir.path(), "db2worm_7z_password", value)
+                .unwrap()
+                .1
+        };
+        assert_eq!(replace("first-password"), None);
+        assert_eq!(replace("first-password"), None);
+        assert!(previous_archive_passwords(dir.path()).is_empty());
+        assert_eq!(
+            replace("second-password").as_deref(),
+            Some("DB2WORM_7Z_PASSWORD_PREVIOUS_1")
+        );
+        assert_eq!(
+            replace("third-password").as_deref(),
+            Some("DB2WORM_7Z_PASSWORD_PREVIOUS_2")
+        );
+        // Switching back and forth does not store the same password twice.
+        replace("second-password");
+        assert_eq!(
+            replace("third-password").as_deref(),
+            Some("DB2WORM_7Z_PASSWORD_PREVIOUS_2")
+        );
+        let previous: Vec<String> = previous_archive_passwords(dir.path())
+            .iter()
+            .map(|p| p.expose().to_string())
+            .collect();
+        assert_eq!(
+            previous,
+            ["third-password", "second-password", "first-password"]
+        );
+        assert_eq!(
+            SecretVault::load(dir.path())
+                .unwrap()
+                .get("DB2WORM_7Z_PASSWORD")
+                .unwrap()
+                .expose(),
+            "third-password"
+        );
+    }
+
+    #[test]
+    fn overlapping_password_changes_lose_no_password() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let path = dir.path();
+                scope.spawn(move || {
+                    replace_archive_password(path, "DB2WORM_7Z_PASSWORD", &format!("password-{n}"))
+                        .unwrap();
+                });
+            }
+        });
+        // Seven of the eight values were replaced, each by the next one.
+        assert_eq!(previous_archive_passwords(dir.path()).len(), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_secret_keeps_the_traverse_acl_of_the_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode_after_save = |before: u32| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(before)).unwrap();
+            save_secret(dir.path(), "DB2WORM_7Z_PASSWORD", "Archive-Key-42").unwrap();
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode_after_save(0o710), 0o710);
+        assert_eq!(mode_after_save(0o755), 0o700);
+        assert_eq!(mode_after_save(0o750), 0o700);
+        assert_eq!(mode_after_save(0o700), 0o700);
+    }
 
     #[test]
     fn key_validation_rejects_bad_and_reserved_names() {

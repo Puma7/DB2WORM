@@ -21,7 +21,6 @@ pub struct PgDatabaseInfo {
 }
 
 pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
-pub const DEFAULT_PG_COMMAND_TIMEOUT_SECS: u64 = 14_400;
 
 const ALLOWED_SSL_MODES: &[&str] = &[
     "disable",
@@ -63,7 +62,7 @@ impl PgConfig {
             ssl_mode: "require".to_string(),
             ca_cert_path: None,
             pg_bin_dir: None,
-            command_timeout_secs: DEFAULT_PG_COMMAND_TIMEOUT_SECS,
+            command_timeout_secs: db2worm_core::long_command_timeout_secs(),
         }
     }
 

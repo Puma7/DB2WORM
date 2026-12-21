@@ -3,15 +3,14 @@ pub mod lzlab;
 #[cfg(any(test, feature = "test-utils"))]
 pub use lzlab::mock_lzlab;
 pub use lzlab::{
-    DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS, DEFAULT_LZLAB_TIMEOUT_SECS,
-    LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_CLI, LZLAB_EXPECTED_EXIT_CODES,
-    LZLAB_EXPECTED_FILE_RECOVERY_FORMAT, LZLAB_EXPECTED_RECOVERY_FORMAT, LZLAB_EXPECTED_VERSION,
-    LZLAB_LATEST_REVIEWED_VERSION, LZLAB_LZ4_REQUIRED_METHODS, LZLAB_SUPPORTED_CONTRACTS,
-    LzLabArchiver, LzLabAssessReport, LzLabCapabilities, LzLabConfig, LzLabError, LzLabPackOutcome,
-    LzLabPlanReport, LzLabRecommendCandidate, LzLabRecommendOptions, LzLabRecommendReport,
-    LzLabRecommendRoundWinner, LzLabRepairOutcome, LzLabSalvageReport, LzLabSelfTestReport,
-    LzLabSidecarOutcome, LzLabStreamPackOutcome, LzLabUnpackOutcome, classify_lzlab_exit_code,
-    find_lzlab_binary,
+    DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS, LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_CLI,
+    LZLAB_EXPECTED_EXIT_CODES, LZLAB_EXPECTED_FILE_RECOVERY_FORMAT, LZLAB_EXPECTED_RECOVERY_FORMAT,
+    LZLAB_EXPECTED_VERSION, LZLAB_LATEST_REVIEWED_VERSION, LZLAB_LZ4_REQUIRED_METHODS,
+    LZLAB_SUPPORTED_CONTRACTS, LzLabArchiver, LzLabAssessReport, LzLabCapabilities, LzLabConfig,
+    LzLabError, LzLabPackOutcome, LzLabPlanReport, LzLabRecommendCandidate, LzLabRecommendOptions,
+    LzLabRecommendReport, LzLabRecommendRoundWinner, LzLabRepairOutcome, LzLabSalvageReport,
+    LzLabSelfTestReport, LzLabSidecarOutcome, LzLabStreamPackOutcome, LzLabUnpackOutcome,
+    classify_lzlab_exit_code, find_lzlab_binary,
 };
 
 use std::ffi::OsString;
@@ -46,8 +45,6 @@ pub const DEFAULT_MAX_THREADS: u8 = 2;
 pub const DEFAULT_AUTO_MAX_THREADS: u8 = 4;
 /// Maximum valid 7-Zip compression level.
 pub const MAX_COMPRESSION_LEVEL: u8 = 9;
-/// Default safety timeout for a single 7-Zip subprocess invocation (4 hours for very large FULLs).
-pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 4 * 3600;
 /// Poll interval for the live emergency disk-floor watchdog during `7z a` / `lzlab`.
 pub(crate) const DISK_FLOOR_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Minimum 7-Zip version free of CVE-2025-11001, CVE-2025-11002, and CVE-2025-55188.
@@ -100,7 +97,7 @@ pub enum ArchiverError {
     #[error("Archive uncompressed size ({actual_bytes} B) exceeds safety cap ({max_bytes} B)")]
     ArchiveTooLarge { actual_bytes: u64, max_bytes: u64 },
 
-    #[error("7-Zip timed out after {0}s")]
+    #[error("7-Zip timed out after {0}s{hint}", hint = db2worm_core::long_command_timeout_hint(*.0))]
     Timeout(u64),
 
     #[error("7-Zip operation cancelled by operator")]
@@ -170,7 +167,7 @@ impl SevenZipConfig {
             split_volume_mb: None,
             extra_switches: Vec::new(),
             max_extract_bytes: None,
-            command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
+            command_timeout: Duration::from_secs(db2worm_core::long_command_timeout_secs()),
         })
     }
 
@@ -1732,7 +1729,7 @@ Attributes = D
             split_volume_mb: None,
             extra_switches: Vec::new(),
             max_extract_bytes: None,
-            command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
+            command_timeout: Duration::from_secs(db2worm_core::long_command_timeout_secs()),
         };
         let no_dll_archiver = SevenZipArchiver::new(fake_cfg.clone()).unwrap();
         assert!(matches!(

@@ -34,6 +34,56 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn recording_a_backup_again_updates_size_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let store = CatalogStore::open(&db_path).unwrap();
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let now = Utc::now();
+        let mut m = mk_manifest_at("erp", BackupKind::Full, now, GIB, false);
+        store.record_backup("nas", "root/erp/a.7z", &m).unwrap();
+
+        m.archive_size_bytes = 3 * GIB;
+        m.archive_sha256 = "b".repeat(64);
+        store.record_backup("nas", "root/erp/a.7z", &m).unwrap();
+        let columns = || {
+            raw.query_row(
+                "SELECT archive_size_bytes, archive_sha256 FROM backups",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(columns(), ((3 * GIB).cast_signed(), "b".repeat(64)));
+
+        m.archive_size_bytes = 5 * GIB;
+        m.archive_sha256 = "c".repeat(64);
+        store
+            .record_backups_batch(&[("nas", "root/erp/a.7z", &m)])
+            .unwrap();
+        assert_eq!(columns(), ((5 * GIB).cast_signed(), "c".repeat(64)));
+    }
+
+    #[test]
+    fn pruning_returns_all_freed_pages_to_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let store = CatalogStore::open(&db_path).unwrap();
+        let now = Utc::now();
+        for _ in 0..200 {
+            let mut ev = AuditEvent::success(OperationId::new(), "bulk", "x".repeat(4000));
+            ev.timestamp_utc = now - Duration::days(120);
+            store.record_audit_event(&ev).unwrap();
+        }
+        assert_eq!(store.prune_old_records(90, 90, now).unwrap().0, 200);
+        let free: i64 = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(free, 0);
+    }
+
     fn mk_manifest_at(
         db: &str,
         kind: BackupKind,
@@ -2375,6 +2425,14 @@ mod tests {
         {
             store.record_backup("t", &format!("App/{i}.7z"), m).unwrap();
         }
+
+        let base = |db: &str, source: &str, target: &str| {
+            store.latest_full_rel_path(db, source, target).unwrap()
+        };
+        assert_eq!(base("app", "SRV1", "T").as_deref(), Some("App/0.7z"));
+        assert_eq!(base("App", "srv2", "t").as_deref(), Some("App/3.7z"));
+        assert_eq!(base("App", "srv3", "t"), None);
+        assert_eq!(base("App", "srv1", "other-target"), None);
 
         assert_eq!(
             store

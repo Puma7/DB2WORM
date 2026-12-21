@@ -122,6 +122,8 @@ pub struct RestoreStageHooks<'a> {
     pub transfer_progress: Option<TransferProgressCallback>,
     /// Minimum local free-space reserve (bytes) enforced before staging and during extraction/repair.
     pub disk_floor_bytes: u64,
+    /// Earlier archive passwords, tried in order when the current one does not open an archive.
+    pub previous_passwords: &'a [SecretString],
 }
 
 impl RestoreStageHooks<'_> {
@@ -1080,9 +1082,24 @@ async fn extract_verified_archive_step(
             on_phase: None,
             disk_floor: (hooks.disk_floor_bytes > 0).then_some((step_dir, hooks.disk_floor_bytes)),
         };
-        let extract_res = step_archiver
+        let mut extract_res = step_archiver
             .extract_archive_with_hooks(local_archive, step_dir, password, &arch_hooks)
             .await;
+        for previous in hooks.previous_passwords {
+            if !extract_res.as_ref().is_err_and(is_wrong_password) {
+                break;
+            }
+            let retry = step_archiver
+                .extract_archive_with_hooks(local_archive, step_dir, Some(previous), &arch_hooks)
+                .await;
+            if retry.is_ok() {
+                hooks.report_warning(&format!(
+                    "Archive '{}' was opened with a previous archive password. Keep that password until the archive expires.",
+                    manifest.archive_file_name
+                ));
+            }
+            extract_res = retry;
+        }
         // Always delete temporary downloaded archive immediately to bound disk usage (#54, #65).
         let _ = std::fs::remove_file(local_archive);
         match extract_res {
@@ -1091,6 +1108,11 @@ async fn extract_verified_archive_step(
             Err(err) => Err(RestoreError::Archiver(err)),
         }
     }
+}
+
+/// 7-Zip has no exit code of its own for a wrong password, but always names it in the message.
+fn is_wrong_password(err: &ArchiverError) -> bool {
+    matches!(err, ArchiverError::CommandFailed { stderr, .. } if stderr.contains("Wrong password"))
 }
 
 #[derive(Default)]
@@ -2934,6 +2956,36 @@ mod tests {
                 "7-Zip extraction should report child PID"
             );
             assert_eq!(pids.lock().unwrap().last().copied(), Some(None));
+
+            // The archive password was changed after this backup: previous ones are tried in order.
+            let new_pw = SecretString::new("New-Password-2027");
+            let previous = [SecretString::new("Never-Used-1"), pw.clone()];
+            let warnings = Mutex::new(Vec::new());
+            let on_warn = |msg: &str| warnings.lock().unwrap().push(msg.to_string());
+            for (usable, dir_name) in [
+                (&previous[..], "pg_prev_ok"),
+                (&previous[..1], "pg_prev_no"),
+            ] {
+                let res = stage_and_decrypt_postgres_dump_with_hooks(
+                    &backend,
+                    "DB2WORM",
+                    &pg_7z_manifest,
+                    None,
+                    Some(&archiver),
+                    Some(&new_pw),
+                    &dir.path().join(dir_name),
+                    &RestoreStageHooks {
+                        on_warning: Some(&on_warn),
+                        previous_passwords: usable,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                assert_eq!(res.is_ok(), usable.len() == 2, "{dir_name}: {res:?}");
+            }
+            let warnings = warnings.into_inner().unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("previous archive password"));
 
             // Cancel right as PG 7-Zip extraction begins -> ArchiverError::Cancelled -> RestoreError::Cancelled
             let ext_flag = Arc::new(AtomicBool::new(false));

@@ -369,6 +369,9 @@ pub trait LiveRestoreVerifier: Send + Sync {
         data_dir.join("restore_tests")
     }
 
+    /// Lets the database server read `work_parent` before the first file is extracted there.
+    async fn prepare_work_parent(&self, _work_parent: &Path, _data_dir: &Path) {}
+
     async fn verify_mssql_restore(
         &self,
         target_db: &str,
@@ -641,6 +644,8 @@ pub struct BackupJobOutcome {
     pub staging_cleaned: bool,
     pub retention_deleted: usize,
     pub retention_aborted_no_fresh_full: bool,
+    /// Error of the after-backup SQL. The backup itself is stored and cataloged at that point.
+    pub after_backup_sql_error: Option<String>,
 }
 
 mod backup;

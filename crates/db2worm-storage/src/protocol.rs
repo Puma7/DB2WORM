@@ -813,9 +813,27 @@ pub async fn run_worm_probe(
     let probe_name = format!("db2worm_probe_{}.txt", BackupId::new());
     let probe_rel = join_rel(&probe_dir, &probe_name);
 
-    backend
-        .write_bytes(&probe_rel, b"db2worm active WORM verification probe\n")
-        .await?;
+    let probe_data = b"db2worm active WORM verification probe\n";
+    if backend.supports_atomic_direct_put() {
+        backend.write_bytes(&probe_rel, probe_data).await?;
+    } else {
+        // Write and rename like a real upload. Renaming needs the same permission as deleting, so
+        // an account without it fails here and is not mistaken for WORM protection below.
+        let part_rel = format!("{probe_rel}{PART_FILE_SUFFIX}");
+        backend.write_bytes(&part_rel, probe_data).await?;
+        if let Err(err) = backend.rename_no_replace(&part_rel, &probe_rel).await {
+            let _ = backend.delete_file(&part_rel).await;
+            return Err(match err {
+                StorageError::AccessDenied { path, detail } => StorageError::AccessDenied {
+                    path,
+                    detail: format!(
+                        "{detail}. The storage account can create files but not rename them, so uploads would fail and WORM protection cannot be tested. Next step: grant the account modify and delete permission on the backup folder; WORM still protects locked files"
+                    ),
+                },
+                other => other,
+            });
+        }
+    }
 
     if !auto_lock_wait.is_zero() {
         info!(

@@ -242,6 +242,46 @@ pub fn resolve_script_invocation(script_path: &str) -> (String, Vec<String>) {
     (trimmed.to_string(), Vec::new())
 }
 
+/// How long the output of a finished script is still read when another process holds its pipes.
+const SCRIPT_OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// Reads up to `MAX_SCRIPT_OUTPUT_BYTES` into `buf` and discards the rest, so verbose scripts never
+/// die from SIGPIPE / BrokenPipe (#118).
+async fn capture_script_output<R: AsyncRead + Unpin>(pipe: Option<R>, buf: &mut Vec<u8>) {
+    if let Some(mut pipe) = pipe {
+        let _ = (&mut pipe)
+            .take(MAX_SCRIPT_OUTPUT_BYTES)
+            .read_to_end(buf)
+            .await;
+        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+    }
+}
+
+/// Stops a timed-out script including the processes it started.
+async fn kill_script_tree(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        let mut kill = {
+            let mut c = Command::new("kill");
+            c.args(["-KILL", "--", &format!("-{pid}")]);
+            c
+        };
+        #[cfg(not(unix))]
+        let mut kill = {
+            let mut c = Command::new("taskkill");
+            c.args(["/T", "/F", "/PID", &pid.to_string()]);
+            c
+        };
+        kill.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(10), kill.status()).await;
+    }
+    // Also covers hosts without the helper program; reaps the script itself.
+    let _ = child.kill().await;
+}
+
 /// Executes an operator-configured OS script strictly inside `allowed_root` with secret-scrubbed
 /// environment, bounded 64 KiB output capture, strict timeout, and `kill_on_drop` (#93).
 pub async fn run_custom_os_script_in_dir(
@@ -266,6 +306,9 @@ pub async fn run_custom_os_script_in_dir(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Own process group, so a timeout also reaches the processes that the script started.
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     for (k, _) in std::env::vars() {
         if is_sensitive_env_key(&k) {
@@ -281,38 +324,35 @@ pub async fn run_custom_os_script_in_dir(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let run_fut = async {
-        let read_out = async {
-            let mut buf = Vec::new();
-            if let Some(mut out) = stdout_pipe {
-                let _ = (&mut out)
-                    .take(MAX_SCRIPT_OUTPUT_BYTES)
-                    .read_to_end(&mut buf)
-                    .await;
-                // Drain remaining bytes into sink so verbose scripts never die from SIGPIPE / BrokenPipe (#118).
-                let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    let run_res = {
+        let run_fut = async {
+            let readers = async {
+                tokio::join!(
+                    capture_script_output(stdout_pipe, &mut out_bytes),
+                    capture_script_output(stderr_pipe, &mut err_bytes)
+                )
+            };
+            tokio::pin!(readers);
+            tokio::select! {
+                status = child.wait() => {
+                    // A background process started by the script can keep the pipes open for as
+                    // long as it lives, so the output only gets a short grace period.
+                    let _ = tokio::time::timeout(SCRIPT_OUTPUT_GRACE, &mut readers).await;
+                    status
+                }
+                _ = &mut readers => child.wait().await,
             }
-            buf
         };
-        let read_err = async {
-            let mut buf = Vec::new();
-            if let Some(mut err) = stderr_pipe {
-                let _ = (&mut err)
-                    .take(MAX_SCRIPT_OUTPUT_BYTES)
-                    .read_to_end(&mut buf)
-                    .await;
-                let _ = tokio::io::copy(&mut err, &mut tokio::io::sink()).await;
-            }
-            buf
-        };
-        let (out_bytes, err_bytes, status_res) = tokio::join!(read_out, read_err, child.wait());
-        (out_bytes, err_bytes, status_res)
+        tokio::time::timeout(Duration::from_secs(limit), run_fut).await
     };
-
-    let (out_bytes, err_bytes, status_res) =
-        tokio::time::timeout(Duration::from_secs(limit), run_fut)
-            .await
-            .map_err(|_| format!("Custom script '{canonical_str}' timed out after {limit}s"))?;
+    let Ok(status_res) = run_res else {
+        kill_script_tree(&mut child).await;
+        return Err(format!(
+            "Custom script '{canonical_str}' timed out after {limit}s and was stopped together with the processes it started"
+        ));
+    };
 
     let status =
         status_res.map_err(|e| format!("Failed awaiting custom script '{canonical_str}': {e}"))?;
