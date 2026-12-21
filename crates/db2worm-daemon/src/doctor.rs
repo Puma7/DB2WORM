@@ -28,7 +28,7 @@ use crate::jobs::{
     format_worm_locked_space_summary, next_job_action_after,
 };
 use crate::pipeline::{
-    check_network_gate, effective_smb_require_encryption, open_configured_storage,
+    check_network_gate, effective_smb_require_encryption, open_configured_storage_interactive,
 };
 use crate::scheduler::{ScheduledAction, next_due_action_after};
 use crate::secrets::{ADMIN_TOKEN_VAULT_KEY, SecretVault, vault_file_path};
@@ -821,7 +821,7 @@ pub async fn run_doctor_with_options(
             detail: "Skipped storage connection because network_gate failed (#70)".to_string(),
         });
     } else {
-        match open_configured_storage(cfg, smb_pw.as_ref()).await {
+        match open_configured_storage_interactive(cfg, smb_pw.as_ref(), None).await {
             Ok(backend) => {
                 if is_hotspare {
                     // Dedicated Hotspare Server B is encouraged to use Read-Only WORM credentials;

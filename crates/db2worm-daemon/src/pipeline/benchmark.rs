@@ -570,6 +570,7 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
         cfg_a.require_encryption = require_enc_a;
         cfg_a.adaptive_large_mtu = false;
         cfg_a.parallel_streams = 1;
+        cfg_a.outage_tolerance_secs = 0;
         let backend_a = Smb3StorageBackend::connect(&cfg_a).await?;
         let negotiated = backend_a.negotiated_info().await;
         if let Err(err) = backend_a.ensure_dir(&probe_dir).await {
@@ -617,6 +618,7 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
         cfg_b.require_encryption = require_enc_b;
         cfg_b.adaptive_large_mtu = cfg.storage.smb_adaptive_large_mtu;
         cfg_b.parallel_streams = target_streams;
+        cfg_b.outage_tolerance_secs = 0;
         let backend_b = Smb3StorageBackend::connect(&cfg_b).await?;
         let started_b = Instant::now();
         let bytes_b = match backend_b.write_file_from_local(&payload_path, &rel_b).await {
@@ -703,7 +705,7 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
     }
 
     // Local or S3 backend: execute two clean back-to-back `.part` passes with immediate cleanup.
-    let backend = open_configured_storage(cfg, smb_password).await?;
+    let backend = open_configured_storage_interactive(cfg, smb_password, None).await?;
     if let Err(err) = backend.ensure_dir(&probe_dir).await {
         let _ = backend.close().await;
         return Err(PipelineError::Storage(err));
@@ -804,7 +806,7 @@ pub async fn upload_worm_test_file(
     note: Option<&str>,
 ) -> Result<StorageTestUploadReport, PipelineError> {
     let preflight = check_network_gate(cfg).await?;
-    let backend = open_configured_storage(cfg, smb_password).await?;
+    let backend = open_configured_storage_interactive(cfg, smb_password, None).await?;
     let res = upload_worm_test_file_to_backend(
         cfg,
         backend.as_ref(),

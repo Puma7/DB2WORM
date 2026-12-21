@@ -477,6 +477,17 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
     .await
 }
 
+/// Filter selecting which pending upload kinds to replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingReplayKindFilter {
+    /// Replay every pending record (default for FULL/DIFF and explicit replay).
+    All,
+    /// Replay only committed `BackupKind::Log` records (strict LSN order).
+    LogOnly,
+    /// Replay only committed non-`Log` records (e.g., regular MS SQL `FULL` differential bases).
+    NonLogOnly,
+}
+
 /// Same as [`replay_pending_uploads_with_disk_guard_and_progress`], additionally propagating
 /// an explicit operator `override_stuck_part_breaker` flag to `UploadOptions` when recovering
 /// from WORM-locked `.part` leftovers.
@@ -494,7 +505,50 @@ pub async fn replay_pending_uploads_with_options(
     progress: Option<&crate::JobProgressHandle>,
     override_stuck_part_breaker: bool,
 ) -> Result<usize, PipelineError> {
-    let pending = list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?;
+    replay_pending_uploads_filtered(
+        cfg,
+        archiver,
+        backend,
+        catalog,
+        database_name,
+        source_id,
+        archive_password,
+        observed_worm_level,
+        disk_guard,
+        progress,
+        override_stuck_part_breaker,
+        PendingReplayKindFilter::All,
+    )
+    .await
+}
+
+/// Replays persisted pending uploads filtered by `kind_filter` so scheduled `LOG` runs can
+/// drain committed `LOG` segments fail-closed even when an unrelated pending `FULL` hits the
+/// stuck-`.part` circuit breaker (preventing SQL Server `.ldf` transaction-log starvation).
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_pending_uploads_filtered(
+    cfg: &DaemonConfig,
+    archiver: Option<&SevenZipArchiver>,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: Option<&str>,
+    source_id: Option<&str>,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: Option<&DiskGuardConfig>,
+    progress: Option<&crate::JobProgressHandle>,
+    override_stuck_part_breaker: bool,
+    kind_filter: PendingReplayKindFilter,
+) -> Result<usize, PipelineError> {
+    let pending: Vec<PendingUploadRecord> =
+        list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?
+            .into_iter()
+            .filter(|rec| match kind_filter {
+                PendingReplayKindFilter::All => true,
+                PendingReplayKindFilter::LogOnly => rec.backup_kind == BackupKind::Log,
+                PendingReplayKindFilter::NonLogOnly => rec.backup_kind != BackupKind::Log,
+            })
+            .collect();
     if pending.is_empty() {
         return Ok(0);
     }
@@ -1358,7 +1412,8 @@ pub async fn replay_pending_uploads_with_options(
                     == RemoteVerifyMode::FullSha256,
                 local_recovery_sidecar_path: local_sidecar_path.clone(),
                 allow_idempotent_retry: true,
-                override_stuck_part_breaker,
+                override_stuck_part_breaker: cfg.storage.override_stuck_part_breaker
+                    || override_stuck_part_breaker,
                 ..Default::default()
             };
             let replay_label = format!("Replay: {}", manifest.archive_file_name);

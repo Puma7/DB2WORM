@@ -77,7 +77,7 @@ use crate::jobs::{
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
-    check_network_gate, open_configured_storage, open_configured_storage_with_s3_override,
+    check_network_gate, open_configured_storage, open_configured_storage_interactive,
     parse_smb_transport_encryption_strict, run_storage_ab_upload_benchmark_with_options,
     upload_worm_test_file,
 };
@@ -942,6 +942,9 @@ pub struct SettingsForm {
     pub smb_adaptive_large_mtu: Option<String>,
     pub smb_parallel_streams: Option<String>,
     pub remote_verify_mode: Option<String>,
+    pub upload_outage_tolerance_secs: Option<String>,
+    pub override_stuck_part_breaker_present: Option<String>,
+    pub override_stuck_part_breaker: Option<String>,
     pub local_path: Option<String>,
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
@@ -1790,6 +1793,8 @@ struct SettingsTemplate {
     cfg_smb_adaptive_large_mtu: bool,
     cfg_smb_parallel_streams: u8,
     cfg_remote_verify_mode: String,
+    cfg_upload_outage_tolerance_secs: u64,
+    cfg_override_stuck_part_breaker: bool,
     cfg_local_path: String,
     cfg_s3_endpoint: String,
     cfg_s3_region: String,

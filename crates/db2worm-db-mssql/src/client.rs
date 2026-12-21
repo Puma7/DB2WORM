@@ -608,8 +608,10 @@ impl MsSqlClient {
             }
             Err(_) => {
                 self.cancel_timed_out_query().await;
-                if kind == BackupKind::Log && !opts.copy_only {
-                    // SQL Server may have completed/truncated the log right before client timeout (#13).
+                if should_disarm_staging_on_backup_timeout(kind, opts.copy_only) {
+                    // SQL Server may have completed/truncated the log or advanced the differential
+                    // base right before the client timeout fired (#13); disarm staging cleanup so
+                    // the `.trn`/`.bak` stays recoverable on disk.
                     on_backup_committed();
                 }
                 return Err(MsSqlError::Timeout {
@@ -1572,9 +1574,22 @@ fn extract_naive_datetime(
     )))
 }
 
+/// Returns `true` when a client-side `BACKUP` timeout must still disarm staging cleanup because
+/// SQL Server may have already committed a chain-advancing backup (regular `LOG` truncation or
+/// regular `FULL` differential base update).
+#[must_use]
+pub(crate) const fn should_disarm_staging_on_backup_timeout(
+    kind: BackupKind,
+    copy_only: bool,
+) -> bool {
+    matches!(kind, BackupKind::Log | BackupKind::Full) && !copy_only
+}
+
 #[cfg(test)]
 mod client_tests {
-    use super::unbracket_host;
+    use db2worm_core::BackupKind;
+
+    use super::{should_disarm_staging_on_backup_timeout, unbracket_host};
 
     #[test]
     fn unbracket_host_normalizes_ipv6_without_breaking_ipv4_or_hostnames() {
@@ -1583,5 +1598,33 @@ mod client_tests {
         assert_eq!(unbracket_host("::1"), "::1");
         assert_eq!(unbracket_host("127.0.0.1"), "127.0.0.1");
         assert_eq!(unbracket_host(" sql.internal.local "), "sql.internal.local");
+    }
+
+    #[test]
+    fn timeout_commit_hook_disarms_regular_log_and_full_only() {
+        assert!(should_disarm_staging_on_backup_timeout(
+            BackupKind::Log,
+            false
+        ));
+        assert!(should_disarm_staging_on_backup_timeout(
+            BackupKind::Full,
+            false
+        ));
+        assert!(!should_disarm_staging_on_backup_timeout(
+            BackupKind::Diff,
+            false
+        ));
+        assert!(!should_disarm_staging_on_backup_timeout(
+            BackupKind::Log,
+            true
+        ));
+        assert!(!should_disarm_staging_on_backup_timeout(
+            BackupKind::Full,
+            true
+        ));
+        assert!(!should_disarm_staging_on_backup_timeout(
+            BackupKind::Diff,
+            true
+        ));
     }
 }

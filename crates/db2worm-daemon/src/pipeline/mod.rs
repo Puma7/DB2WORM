@@ -668,8 +668,9 @@ pub use self::benchmark::{
     upload_worm_test_file_to_backend,
 };
 pub use self::replay::{
-    PendingUploadRecord, list_pending_uploads, list_pending_uploads_checked,
-    list_pending_uploads_for_source, replay_pending_uploads, replay_pending_uploads_for_source,
+    PendingReplayKindFilter, PendingUploadRecord, list_pending_uploads,
+    list_pending_uploads_checked, list_pending_uploads_for_source, replay_pending_uploads,
+    replay_pending_uploads_filtered, replay_pending_uploads_for_source,
     replay_pending_uploads_with_disk_guard, replay_pending_uploads_with_disk_guard_and_progress,
     replay_pending_uploads_with_options,
 };
@@ -682,7 +683,7 @@ pub use self::restore_test::{
 pub use self::storage::{
     check_network_gate, effective_smb_require_encryption, extract_remote_storage_host,
     format_transfer_throughput, format_transport_telemetry_badge, open_configured_storage,
-    open_configured_storage_with_s3_override,
+    open_configured_storage_interactive, open_configured_storage_with_s3_override,
 };
 
 #[cfg(test)]

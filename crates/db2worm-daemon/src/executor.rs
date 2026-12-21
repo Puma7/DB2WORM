@@ -6,12 +6,14 @@ use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, Seven
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
-    LzLabCodec, LzLabProfile, OperationId, WormProtectionLevel,
+    LzLabCodec, LzLabProfile, OperationId, SecretString, WormProtectionLevel,
 };
 use db2worm_notify::{
     AlertDecision, AlertState, NotificationMessage, Notifier, ProblemKey,
     plan_scoped_alert_transition,
 };
+use db2worm_storage::{OutageBudget, OutageRetryPolicy, StorageBackend, StorageError};
+use db2worm_tailscale::PreflightReport;
 use serde::Serialize;
 use tracing::{error, info, warn};
 
@@ -21,10 +23,10 @@ use crate::jobs::{
     SqlServerCompressionMode,
 };
 use crate::pipeline::{
-    LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
-    execute_automated_restore_test_with_timelines_and_progress,
-    execute_backup_pipeline_with_options, open_configured_storage,
-    open_configured_storage_with_s3_override, replay_pending_uploads_with_options,
+    LiveRestoreVerifier, PendingReplayKindFilter, PipelineError, PipelineExecutionOptions,
+    check_network_gate, execute_automated_restore_test_with_timelines_and_progress,
+    execute_backup_pipeline_with_options, open_configured_storage_with_s3_override,
+    replay_pending_uploads_filtered, replay_pending_uploads_with_options,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -480,8 +482,10 @@ pub async fn execute_scheduled_action_with_job_options(
         None
     };
 
-    // Network pre-flight gate MUST run BEFORE opening storage connections (#70)!
-    match check_network_gate(cfg).await {
+    // Network pre-flight gate MUST run BEFORE opening storage connections (#70).
+    // Ride out transient ISP/Tailscale outages within `storage.upload_outage_tolerance_secs`
+    // while failing fast on permanent misconfiguration, expired keys, or missing Tailscale.
+    match check_network_gate_with_outage_retry(cfg, job_opts.progress.as_ref(), op_id).await {
         Ok(report) => {
             if let (Some(p), Some(mode)) = (&job_opts.progress, &report.target_link_mode) {
                 p.set_network_path(Some(mode.summary_label()), mode.is_relayed());
@@ -508,6 +512,18 @@ pub async fn execute_scheduled_action_with_job_options(
             } else {
                 clear_preflight_warning_alert(cfg, op_id).await;
             }
+        }
+        Err(PipelineError::Cancelled) => {
+            preflight_warnings.push("Cancelled by operator".to_string());
+            return ActionRunSummary {
+                operation_id: op_id,
+                action,
+                succeeded_dbs,
+                failed_dbs,
+                preflight_warnings,
+                alert_decision: "cancelled".to_string(),
+                dead_man_pinged: false,
+            };
         }
         Err(err) => {
             let msg = format!("Network pre-flight gate blocked backup: {err}");
@@ -664,8 +680,28 @@ pub async fn execute_scheduled_action_with_job_options(
         None
     };
 
-    let backend = match open_configured_storage(cfg, smb_pw.as_ref()).await {
+    let backend = match open_configured_storage_with_outage_retry(
+        cfg,
+        smb_pw.as_ref(),
+        None,
+        job_opts.progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
         Ok(b) => b,
+        Err(PipelineError::Cancelled) => {
+            preflight_warnings.push("Cancelled by operator".to_string());
+            return ActionRunSummary {
+                operation_id: op_id,
+                action,
+                succeeded_dbs,
+                failed_dbs,
+                preflight_warnings,
+                alert_decision: "cancelled".to_string(),
+                dead_man_pinged: false,
+            };
+        }
         Err(err) => {
             let msg = format!("Storage connection failed: {err}");
             if let Ok(cat) = catalog.lock() {
@@ -916,7 +952,85 @@ pub async fn execute_scheduled_action_with_job_options(
                 };
                 // Replay any pending interrupted uploads for this DB/source (committed LOGs and
                 // regular MS SQL FULL differential bases) — including `ArchiveFormat::None` (#20, #103, #115).
-                if let Err(err) = replay_pending_uploads_with_options(
+                // For `BackupKind::Log`, drain pending LOG segments strictly fail-closed first; if a
+                // pending regular FULL hits `CircuitBreakerTripped`, record an alert/audit error for
+                // the pending FULL while STILL proceeding with the scheduled LOG backup so SQL Server's
+                // `.ldf` transaction log can truncate and never fills the production disk!
+                if kind == BackupKind::Log {
+                    if let Err(err) = replay_pending_uploads_filtered(
+                        cfg,
+                        archiver.as_ref(),
+                        backend.as_ref(),
+                        catalog,
+                        Some(&db.name),
+                        Some(source_id.as_str()),
+                        archive_pw.as_ref(),
+                        observed_worm,
+                        Some(&disk_guard),
+                        job_opts.progress.as_ref(),
+                        job_opts.override_stuck_part_breaker,
+                        PendingReplayKindFilter::LogOnly,
+                    )
+                    .await
+                    {
+                        let code = pipeline_error_code(&err);
+                        error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending LOG upload segment");
+                        failed_dbs.push((db.name.clone(), err.to_string()));
+                        problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
+                        continue;
+                    }
+                    if let Err(err) = replay_pending_uploads_filtered(
+                        cfg,
+                        archiver.as_ref(),
+                        backend.as_ref(),
+                        catalog,
+                        Some(&db.name),
+                        Some(source_id.as_str()),
+                        archive_pw.as_ref(),
+                        observed_worm,
+                        Some(&disk_guard),
+                        job_opts.progress.as_ref(),
+                        job_opts.override_stuck_part_breaker,
+                        PendingReplayKindFilter::NonLogOnly,
+                    )
+                    .await
+                    {
+                        let code = pipeline_error_code(&err);
+                        if matches!(
+                            err,
+                            PipelineError::Storage(StorageError::CircuitBreakerTripped { .. })
+                        ) {
+                            error!(
+                                operation_id = %op_id,
+                                db = %db.name,
+                                error = %err,
+                                "Pending FULL upload blocked by stuck-.part circuit breaker; proceeding with scheduled LOG backup to avoid transaction-log starvation"
+                            );
+                            if let Ok(cat) = catalog.lock() {
+                                let _ = cat.record_audit_event(&AuditEvent::failure(
+                                    op_id,
+                                    "executor.pending_full_circuit_breaker",
+                                    code,
+                                    format!("{}: {err}", db.name),
+                                ));
+                            }
+                            failed_dbs.push((
+                                format!("{}:pending_full", db.name),
+                                format!("Pending FULL replay blocked (LOG backup still proceeding): {err}"),
+                            ));
+                            problem_keys.push(ProblemKey::new(
+                                &db.name,
+                                "pending_full_replay",
+                                code,
+                            ));
+                        } else {
+                            error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending non-LOG upload segment");
+                            failed_dbs.push((db.name.clone(), err.to_string()));
+                            problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
+                            continue;
+                        }
+                    }
+                } else if let Err(err) = replay_pending_uploads_with_options(
                     cfg,
                     archiver.as_ref(),
                     backend.as_ref(),
@@ -2806,17 +2920,21 @@ pub async fn execute_standby_mirror_task_with_progress(
         .await;
     }
 
-    if let Err(err) = check_network_gate(cfg).await {
-        return finalize_standby_alerts(
-            cfg,
-            catalog,
-            make_err(
-                task.name.clone(),
-                "network_gate".to_string(),
-                format!("Network pre-flight gate blocked standby sync: {err}"),
-            ),
-        )
-        .await;
+    match check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id).await {
+        Ok(_) => {}
+        Err(PipelineError::Cancelled) => return make_cancelled(task.name),
+        Err(err) => {
+            return finalize_standby_alerts(
+                cfg,
+                catalog,
+                make_err(
+                    task.name.clone(),
+                    "network_gate".to_string(),
+                    format!("Network pre-flight gate blocked standby sync: {err}"),
+                ),
+            )
+            .await;
+        }
     }
     if progress
         .as_ref()
@@ -2845,17 +2963,17 @@ pub async fn execute_standby_mirror_task_with_progress(
     let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, pw_env_key)
         .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
 
-    let backend_res = if let Some(ref p) = progress {
-        tokio::select! {
-            biased;
-            () = p.wait_cancelled_while_unprotected() => return make_cancelled(task.name),
-            res = open_configured_storage(cfg, smb_pw.as_ref()) => res,
-        }
-    } else {
-        open_configured_storage(cfg, smb_pw.as_ref()).await
-    };
-    let backend = match backend_res {
+    let backend = match open_configured_storage_with_outage_retry(
+        cfg,
+        smb_pw.as_ref(),
+        None,
+        progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
         Ok(b) => b,
+        Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
             return finalize_standby_alerts(
                 cfg,
@@ -3143,10 +3261,14 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         ));
     };
 
-    if let Err(err) = check_network_gate(cfg).await {
-        return make_err(format!(
-            "Network pre-flight gate blocked disaster restore: {err}"
-        ));
+    match check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id).await {
+        Ok(_) => {}
+        Err(PipelineError::Cancelled) => return make_cancelled(),
+        Err(err) => {
+            return make_err(format!(
+                "Network pre-flight gate blocked disaster restore: {err}"
+            ));
+        }
     }
     if progress
         .as_ref()
@@ -3184,17 +3306,17 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         .cloned()
         .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
 
-    let backend_res = if let Some(ref p) = progress {
-        tokio::select! {
-            biased;
-            () = p.wait_cancelled_while_unprotected() => return make_cancelled(),
-            res = open_configured_storage_with_s3_override(cfg, smb_pw.as_ref(), s3_keys_override) => res,
-        }
-    } else {
-        open_configured_storage_with_s3_override(cfg, smb_pw.as_ref(), s3_keys_override).await
-    };
-    let backend = match backend_res {
+    let backend = match open_configured_storage_with_outage_retry(
+        cfg,
+        smb_pw.as_ref(),
+        s3_keys_override,
+        progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
         Ok(b) => b,
+        Err(PipelineError::Cancelled) => return make_cancelled(),
         Err(err) => {
             let mut safe = err.to_string();
             if let Some(pw) = smb_pw.as_ref()
@@ -3243,6 +3365,242 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
     .await;
     let _ = backend.close().await;
     outcome
+}
+
+fn executor_outage_policy(cfg: &DaemonConfig) -> OutageRetryPolicy {
+    if cfg.storage.upload_outage_tolerance_secs == 0 {
+        return OutageRetryPolicy::disabled();
+    }
+    #[cfg(not(test))]
+    {
+        OutageRetryPolicy::from_tolerance_secs(cfg.storage.upload_outage_tolerance_secs)
+    }
+    #[cfg(test)]
+    {
+        const TEST_STARTUP_SCHEDULE: &[std::time::Duration] = &[
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_millis(5),
+        ];
+        OutageRetryPolicy::with_schedule(
+            std::time::Duration::from_millis(25),
+            TEST_STARTUP_SCHEDULE,
+        )
+    }
+}
+
+/// Returns `true` ONLY for transient ISP/Tailscale outages where waiting and retrying within
+/// `storage.upload_outage_tolerance_secs` can recover; permanent security, key-expiry, binary,
+/// and IP-mismatch errors always fail fast.
+pub(crate) fn is_transient_network_gate_error(err: &PipelineError) -> bool {
+    match err {
+        PipelineError::Tailscale(db2worm_tailscale::TailscaleError::Timeout(_)) => true,
+        PipelineError::PreflightBlocked(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            // Fail fast on ANY permanent security/config/auth block even if combined with offline text.
+            if lower.contains("has expired")
+                || lower.contains("key expired")
+                || lower.contains("unparseable tailscale keyexpiry")
+                || lower.contains("outside the tailscale address range")
+                || lower.contains("invalid tailscale_target_ip")
+                || lower.contains("does not match configured remote storage host")
+                || lower.contains("tailscale_target_ip is required")
+                || lower.contains("binary not found")
+                || lower.contains("needslogin")
+                || lower.contains("needsmachineauth")
+                || lower.contains("current: stopped")
+                || lower.contains("no tailscale peer with target ip")
+            {
+                return false;
+            }
+            lower.contains("is offline.")
+                || lower.contains("is offline ")
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("current: starting")
+                || lower.contains("current: nostate")
+                || lower.contains("failed to connect to local tailscaled")
+                || lower.contains("connection refused")
+                || lower.contains("temporarily unavailable")
+                || lower.contains("network is unreachable")
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` ONLY for transient transport/connect outages when opening SMB3 or S3 storage;
+/// missing credentials, bad shares, invalid configs, TLS/cert errors, and access denials fail fast.
+pub(crate) fn is_transient_storage_connect_error(err: &PipelineError) -> bool {
+    let PipelineError::Storage(storage_err) = err else {
+        return false;
+    };
+    match storage_err {
+        StorageError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkDown
+                | std::io::ErrorKind::AddrNotAvailable
+        ),
+        StorageError::Smb(msg) | StorageError::S3(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("logon")
+                || lower.contains("access denied")
+                || lower.contains("access_denied")
+                || lower.contains("bad network name")
+                || lower.contains("invalid")
+                || lower.contains("unsupported")
+                || lower.contains("signaturedoesnotmatch")
+                || lower.contains("invalidaccesskeyid")
+                || lower.contains("nosuchbucket")
+                || lower.contains("certificate")
+            {
+                return false;
+            }
+            lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("connection reset")
+                || lower.contains("connection refused")
+                || lower.contains("connection aborted")
+                || lower.contains("broken pipe")
+                || lower.contains("unreachable")
+                || lower.contains("network down")
+                || lower.contains("dns")
+                || lower.contains("connect")
+                || lower.contains("eof")
+                || lower.contains("503")
+                || lower.contains("502")
+                || lower.contains("504")
+                || lower.contains("service unavailable")
+                || lower.contains("temporarily")
+        }
+        _ => false,
+    }
+}
+
+async fn retry_startup_with_outage_budget<T, F, Fut, P>(
+    policy: OutageRetryPolicy,
+    progress: Option<&crate::JobProgressHandle>,
+    stage_label: &str,
+    op_id: OperationId,
+    is_transient: P,
+    mut op: F,
+) -> Result<T, PipelineError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, PipelineError>>,
+    P: Fn(&PipelineError) -> bool,
+{
+    let mut budget = OutageBudget::new(policy);
+    loop {
+        if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+            return Err(PipelineError::Cancelled);
+        }
+        let res = if let Some(p) = progress {
+            tokio::select! {
+                biased;
+                () = p.wait_cancelled_while_unprotected() => return Err(PipelineError::Cancelled),
+                res = op() => res,
+            }
+        } else {
+            op().await
+        };
+        match res {
+            Ok(val) => {
+                if budget.consecutive_attempts() > 0 {
+                    info!(
+                        operation_id = %op_id,
+                        stage = stage_label,
+                        attempts = budget.consecutive_attempts() + 1,
+                        "Startup stage recovered after transient outage"
+                    );
+                }
+                return Ok(val);
+            }
+            Err(err) => {
+                if !is_transient(&err) {
+                    return Err(err);
+                }
+                let Some(delay) = budget.next_delay() else {
+                    warn!(
+                        operation_id = %op_id,
+                        stage = stage_label,
+                        attempts = budget.consecutive_attempts(),
+                        max_outage_secs = budget.max_outage().as_secs(),
+                        error = %err,
+                        "Startup outage tolerance exhausted"
+                    );
+                    return Err(err);
+                };
+                warn!(
+                    operation_id = %op_id,
+                    stage = stage_label,
+                    attempt = budget.consecutive_attempts(),
+                    retry_in_secs = delay.as_secs(),
+                    max_outage_secs = budget.max_outage().as_secs(),
+                    error = %err,
+                    "Transient startup outage detected; waiting before retry"
+                );
+                if let Some(p) = progress {
+                    p.set_phase(
+                        "waiting_network",
+                        Some(format!(
+                            "Retrying {stage_label} in {}s (attempt {})",
+                            delay.as_secs().max(1),
+                            budget.consecutive_attempts()
+                        )),
+                    );
+                    tokio::select! {
+                        biased;
+                        () = p.wait_cancelled_while_unprotected() => return Err(PipelineError::Cancelled),
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+}
+
+async fn check_network_gate_with_outage_retry(
+    cfg: &DaemonConfig,
+    progress: Option<&crate::JobProgressHandle>,
+    op_id: OperationId,
+) -> Result<PreflightReport, PipelineError> {
+    retry_startup_with_outage_budget(
+        executor_outage_policy(cfg),
+        progress,
+        "network_gate",
+        op_id,
+        is_transient_network_gate_error,
+        || check_network_gate(cfg),
+    )
+    .await
+}
+
+async fn open_configured_storage_with_outage_retry(
+    cfg: &DaemonConfig,
+    smb_pw: Option<&SecretString>,
+    s3_keys_override: Option<(&SecretString, &SecretString)>,
+    progress: Option<&crate::JobProgressHandle>,
+    op_id: OperationId,
+) -> Result<Box<dyn StorageBackend>, PipelineError> {
+    retry_startup_with_outage_budget(
+        executor_outage_policy(cfg),
+        progress,
+        "storage_connect",
+        op_id,
+        is_transient_storage_connect_error,
+        || open_configured_storage_with_s3_override(cfg, smb_pw, s3_keys_override),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3823,5 +4181,213 @@ mod tests {
             describe_restore_test_target(&cfg, Some(&job)),
             RestoreTestTargetKind::SourceServerExplicit("Prod SQL 2019 (127.0.0.1)".to_string())
         );
+    }
+
+    #[test]
+    fn startup_outage_classifiers_distinguish_transient_outages_from_permanent_blocks() {
+        use super::{
+            PipelineError, StorageError, is_transient_network_gate_error,
+            is_transient_storage_connect_error,
+        };
+        // Network gate: transient ISP/Tailscale outages retry; permanent config/security errors fail fast
+        assert!(is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked(
+                "Local Tailscale node ('Self') is offline.".to_string()
+            )
+        ));
+        assert!(is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked(
+                "Tailscale target peer 'nas-worm' (100.64.0.10) is offline.".to_string()
+            )
+        ));
+        assert!(is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked(
+                "Tailscale backend is not in 'Running' state (current: Starting).".to_string()
+            )
+        ));
+        assert!(is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked("Tailscale CLI timed out after 15s".to_string())
+        ));
+        assert!(is_transient_network_gate_error(&PipelineError::Tailscale(
+            db2worm_tailscale::TailscaleError::Timeout(15)
+        )));
+
+        // Permanent errors MUST NEVER retry (including combined multi-error strings!)
+        assert!(!is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked("Tailscale binary not found".to_string())
+        ));
+        assert!(!is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked(
+                "Target IP 192.168.1.10 is outside the Tailscale address range".to_string()
+            )
+        ));
+        assert!(!is_transient_network_gate_error(&PipelineError::PreflightBlocked(
+            "tailscale_target_ip (100.64.0.10) does not match configured remote storage host IP (100.64.0.11)".to_string()
+        )));
+        assert!(!is_transient_network_gate_error(&PipelineError::PreflightBlocked(
+            "Local Tailscale node ('Self') key has expired.; Tailscale target peer 'nas' (100.64.0.10) is offline.".to_string()
+        )));
+        assert!(!is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked(
+                "Tailscale backend is not in 'Running' state (current: NeedsLogin).".to_string()
+            )
+        ));
+        assert!(!is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked(
+                "No Tailscale peer with target IP 100.64.0.99 found in the active tailnet."
+                    .to_string()
+            )
+        ));
+        assert!(!is_transient_network_gate_error(&PipelineError::Tailscale(
+            db2worm_tailscale::TailscaleError::BinaryNotFound
+        )));
+        assert!(!is_transient_network_gate_error(&PipelineError::Cancelled));
+
+        // Storage connect: transient transport/socket errors retry; auth/config/bucket errors fail fast
+        assert!(is_transient_storage_connect_error(&PipelineError::Storage(
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out"
+            ))
+        )));
+        assert!(is_transient_storage_connect_error(&PipelineError::Storage(
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "peer reset"
+            ))
+        )));
+        assert!(!is_transient_storage_connect_error(
+            &PipelineError::Storage(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied"
+            )))
+        ));
+        assert!(is_transient_storage_connect_error(&PipelineError::Storage(
+            StorageError::Smb("SMB3 connect to 100.64.0.10 timed out".to_string())
+        )));
+        assert!(is_transient_storage_connect_error(&PipelineError::Storage(
+            StorageError::S3("HTTP 503 Service Unavailable".to_string())
+        )));
+        assert!(!is_transient_storage_connect_error(
+            &PipelineError::Storage(StorageError::Smb(
+                "SMB3 logon failure (STATUS_LOGON_FAILURE)".to_string()
+            ))
+        ));
+        assert!(!is_transient_storage_connect_error(
+            &PipelineError::Storage(StorageError::Smb("SMB3 bad network name".to_string()))
+        ));
+        assert!(!is_transient_storage_connect_error(
+            &PipelineError::Storage(StorageError::S3("NoSuchBucket: missing".to_string()))
+        ));
+        assert!(!is_transient_storage_connect_error(
+            &PipelineError::Storage(StorageError::AccessDenied {
+                path: "share".to_string(),
+                detail: "denied".to_string(),
+            })
+        ));
+        assert!(!is_transient_storage_connect_error(
+            &PipelineError::InvalidStorageConfig("missing password".to_string())
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_outage_retry_recovers_fails_fast_on_permanent_and_honors_cancel() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use super::{
+            DaemonConfig, OperationId, OutageRetryPolicy, PipelineError, StorageError,
+            executor_outage_policy, is_transient_network_gate_error,
+            is_transient_storage_connect_error, retry_startup_with_outage_budget,
+        };
+
+        const FAST_SCHED: &[Duration] = &[Duration::from_millis(1), Duration::from_millis(2)];
+        let policy = OutageRetryPolicy::with_schedule(Duration::from_millis(200), FAST_SCHED);
+        let op_id = OperationId::new();
+
+        // 1. Transient errors recover cleanly on attempt 3
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let ok = retry_startup_with_outage_budget(
+            policy,
+            None,
+            "network_gate",
+            op_id,
+            is_transient_network_gate_error,
+            move || {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err(PipelineError::PreflightBlocked(
+                            "Local Tailscale node ('Self') is offline.".to_string(),
+                        ))
+                    } else {
+                        Ok(42usize)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 2. Permanent error fails immediately without sleeping or retrying
+        let perm_calls = Arc::new(AtomicUsize::new(0));
+        let perm_ref = Arc::clone(&perm_calls);
+        let perm_err = retry_startup_with_outage_budget::<usize, _, _, _>(
+            policy,
+            None,
+            "network_gate",
+            op_id,
+            is_transient_network_gate_error,
+            move || {
+                perm_ref.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(PipelineError::PreflightBlocked(
+                        "Tailscale binary not found".to_string(),
+                    ))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(perm_err, PipelineError::PreflightBlocked(_)));
+        assert_eq!(perm_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Disabled policy (`upload_outage_tolerance_secs = 0`) never retries transient errors
+        let mut cfg = DaemonConfig::default();
+        cfg.storage.upload_outage_tolerance_secs = 0;
+        assert_eq!(executor_outage_policy(&cfg), OutageRetryPolicy::disabled());
+        cfg.storage.upload_outage_tolerance_secs = 600;
+        assert!(!executor_outage_policy(&cfg).max_outage.is_zero());
+
+        // 4. Operator cancellation aborts wait immediately
+        let coord = crate::JobCoordinator::new();
+        let cancel = crate::JobCancelHandle::new();
+        let handle = coord.make_progress_handle(op_id, cancel.clone());
+        let cancel_err = retry_startup_with_outage_budget::<usize, _, _, _>(
+            OutageRetryPolicy::with_schedule(Duration::from_secs(10), &[Duration::from_secs(5)]),
+            Some(&handle),
+            "storage_connect",
+            op_id,
+            is_transient_storage_connect_error,
+            move || {
+                let c = cancel.clone();
+                async move {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        c.request_cancel();
+                    });
+                    Err(PipelineError::Storage(StorageError::Smb(
+                        "SMB3 connect timed out".to_string(),
+                    )))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(cancel_err, PipelineError::Cancelled));
     }
 }

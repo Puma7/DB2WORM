@@ -1553,6 +1553,8 @@ pub struct RedactedStorageSummary {
     pub smb_adaptive_large_mtu: bool,
     pub smb_parallel_streams: u8,
     pub remote_verify_mode: String,
+    pub upload_outage_tolerance_secs: u64,
+    pub override_stuck_part_breaker: bool,
     pub s3_endpoint_redacted: Option<String>,
     pub s3_region: Option<String>,
     pub s3_bucket_alias: Option<String>,
@@ -2084,6 +2086,8 @@ fn build_redacted_config(
         smb_adaptive_large_mtu: cfg.storage.smb_adaptive_large_mtu,
         smb_parallel_streams: cfg.storage.smb_parallel_streams,
         remote_verify_mode: cfg.storage.remote_verify_mode.as_str().to_string(),
+        upload_outage_tolerance_secs: cfg.storage.upload_outage_tolerance_secs,
+        override_stuck_part_breaker: cfg.storage.override_stuck_part_breaker,
         s3_endpoint_redacted: cfg
             .storage
             .s3_endpoint
@@ -3734,6 +3738,11 @@ mod tests {
         assert!(bundle.config.storage.smb_adaptive_large_mtu);
         assert_eq!(bundle.config.storage.smb_parallel_streams, 2);
         assert_eq!(bundle.config.storage.remote_verify_mode, "full_sha256");
+        assert_eq!(
+            bundle.config.storage.upload_outage_tolerance_secs,
+            db2worm_storage::DEFAULT_OUTAGE_TOLERANCE_SECS
+        );
+        assert!(!bundle.config.storage.override_stuck_part_breaker);
         assert!(bundle.config.notify.telegram_configured);
         assert!(bundle.config.notify.smtp_configured);
         assert!(bundle.config.lzlab.enabled_beta);

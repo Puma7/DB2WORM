@@ -78,6 +78,12 @@ pub(super) async fn save_settings_handler(
         {
             candidate.storage.smb_parallel_streams = u8::try_from(v).unwrap_or(u8::MAX);
         }
+        if let Some(v) = parse_optional_u32(
+            form.upload_outage_tolerance_secs.as_deref(),
+            "upload_outage_tolerance_secs",
+        )? {
+            candidate.storage.upload_outage_tolerance_secs = u64::from(v);
+        }
         candidate.schedule.full_hour_utc =
             parse_required_u32(&form.full_hour_utc, "full_hour_utc")?;
         candidate.schedule.full_minute_utc =
@@ -243,6 +249,12 @@ pub(super) async fn save_settings_handler(
     }
     if let Some(verify) = form.remote_verify_mode.as_deref() {
         candidate.storage.remote_verify_mode = RemoteVerifyMode::parse_or_default(verify);
+    }
+    if form.override_stuck_part_breaker_present.as_deref() == Some("1") {
+        candidate.storage.override_stuck_part_breaker = form
+            .override_stuck_part_breaker
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1");
     }
     if form.local_path.is_some() {
         candidate.storage.local_path = clean_opt(form.local_path).map(PathBuf::from);
@@ -1889,7 +1901,7 @@ pub(super) async fn test_storage_connection_handler(
             count
         } else {
             let is_s3 = test_cfg.storage.s3_endpoint.is_some();
-            let backend = open_configured_storage_with_s3_override(
+            let backend = open_configured_storage_interactive(
                 &test_cfg,
                 smb_pw.as_ref(),
                 s3_keys_once,
@@ -4339,7 +4351,7 @@ pub(super) async fn worm_probe_action_handler(
 
     let result: Result<(WormProtectionLevel, Option<u64>, Vec<String>), String> = async {
         let preflight = check_network_gate(&cfg).await.map_err(|e| e.to_string())?;
-        let backend = open_configured_storage(&cfg, smb_pw.as_ref())
+        let backend = open_configured_storage_interactive(&cfg, smb_pw.as_ref(), None)
             .await
             .map_err(|e| e.to_string())?;
         let probe_res = run_worm_probe(
@@ -4996,6 +5008,8 @@ pub(super) fn render_settings_page(
         cfg_smb_adaptive_large_mtu: cfg.storage.smb_adaptive_large_mtu,
         cfg_smb_parallel_streams: cfg.storage.smb_parallel_streams,
         cfg_remote_verify_mode: cfg.storage.remote_verify_mode.as_str().to_string(),
+        cfg_upload_outage_tolerance_secs: cfg.storage.upload_outage_tolerance_secs,
+        cfg_override_stuck_part_breaker: cfg.storage.override_stuck_part_breaker,
         cfg_local_path: cfg
             .storage
             .local_path

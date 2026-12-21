@@ -1205,9 +1205,7 @@ pub(super) async fn wizard_reconstruct_handler(
     };
 
     let backend =
-        match open_configured_storage_with_s3_override(&scan_cfg, smb_pw.as_ref(), s3_keys_once)
-            .await
-        {
+        match open_configured_storage_interactive(&scan_cfg, smb_pw.as_ref(), s3_keys_once).await {
             Ok(b) => b,
             Err(err) => {
                 let safe1 = redact_secret(&err.to_string(), smb_pw.as_ref());
