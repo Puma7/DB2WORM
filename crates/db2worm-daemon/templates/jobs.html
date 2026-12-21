@@ -528,7 +528,7 @@
         <div class="field {% if editing.archive_format != "lz_lab" %}hidden{% endif %}" id="field-lzlab-codec">
           <label class="field-label" for="lzlab_codec">
             {% if is_de %}LZLab Codec{% else %}LZLab Codec{% endif %}
-            <span class="badge badge-warn" style="margin-left:4px;">0.7.2</span>
+            <span class="badge badge-warn" style="margin-left:4px;">0.7.2–0.7.5</span>
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zstd (Standard, Level 2): kleinste Archivgröße, optimal bei Upload &lt; 320 Mbit/s. Zstd Fast 1: schneller beim Packen + Prüfen bei ca. +7 % Archivgröße, ideal bei schnellen LAN/1-Gbit-Strecken. LZ4: schnellstes reines Packen, größere Dateien.{% else %}Zstd (default, level 2): smallest archives, best for WAN/Tailscale uploads &lt; 320 Mbit/s. Zstd Fast 1: faster end-to-end pack+verify with ~7% larger files, ideal for fast LAN/1-Gbit links. LZ4: fastest raw packing, larger files.{% endif %}">?</span>
           </label>
           <select id="lzlab_codec" name="lzlab_codec" onchange="syncCompressionFormatUi()">
@@ -541,30 +541,32 @@
           <label class="field-label" for="lzlab_profile">
             {% if is_de %}LZLab Profil{% else %}LZLab Profile{% endif %}
             <span class="badge badge-warn" style="margin-left:4px;">BETA</span>
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Compact = empfohlen für Regelbetrieb; Lean = ca. 14 % weniger Spitzen-RAM beim Packen; Ratio = prüft zwei Zstd-Stufen je Block für kleinste Größe (nur mit Zstd 1–19).{% else %}Compact = recommended balanced default; Lean = ~14% lower peak RAM while packing; Ratio = compares two Zstd levels per block for smallest archive size (Zstd 1–19 only).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Compact = empfohlener Standard; Lean = ca. 14 % weniger Spitzen-RAM beim Packen; Adaptive (0.7.3+) = Zstd 2 mit erweitertem HashLog für große SQL-Daten; Hybrid (0.7.5+) = wählt pro Block adaptiv Zstd 2 oder LZ4 (nur Zstd Level 2); Ratio = kleinste Größe (nur Zstd 1–19).{% else %}Compact = recommended balanced default; Lean = ~14% lower peak RAM while packing; Adaptive (0.7.3+) = Zstd 2 with extra HashLog(17) for structured SQL cores; Hybrid (0.7.5+) = per-block Zstd 2 + LZ4 adaptive mode (Zstd level 2 only); Ratio = smallest archive size (Zstd 1–19 only).{% endif %}">?</span>
           </label>
           <select id="lzlab_profile" name="lzlab_profile" onchange="syncCompressionFormatUi()">
             <option value="compact"{% if editing.lzlab_profile == "compact" %} selected{% endif %}>Compact ({% if is_de %}Empfohlen · Ausgewogen{% else %}Recommended · Balanced{% endif %})</option>
             <option value="lean"{% if editing.lzlab_profile == "lean" %} selected{% endif %}>Lean (~14% {% if is_de %}weniger RAM{% else %}less RAM{% endif %})</option>
+            <option value="adaptive"{% if editing.lzlab_profile == "adaptive" %} selected{% endif %}>Adaptive (SQL HashLog17 · 0.7.3+)</option>
+            <option value="hybrid"{% if editing.lzlab_profile == "hybrid" %} selected{% endif %}>Hybrid (Zstd 2 + LZ4 · 0.7.5+)</option>
             <option value="ratio"{% if editing.lzlab_profile == "ratio" %} selected{% endif %}>Ratio ({% if is_de %}Kleinste Archivgröße · nur Zstd{% else %}Smallest size · Zstd only{% endif %})</option>
           </select>
         </div>
         <div class="field {% if editing.archive_format != "lz_lab" || editing.lzlab_codec == "zstd_fast1" || editing.lzlab_codec == "lz4" %}hidden{% endif %}" id="field-lzlab-zstd-level">
           <label class="field-label" for="lzlab_zstd_level">
             {% if is_de %}LZLab Zstandard-Level (1–19){% else %}LZLab Zstandard Level (1–19){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zstandard-Kompressionsstufe für .lzl-Archive (Standard: 2 — sehr schnell bei hoher Datenkompression).{% else %}Zstandard compression level for .lzl archives (default: 2 — very fast with strong compression ratio).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zstandard-Kompressionsstufe für .lzl-Archive (Standard: 2 — sehr schnell bei hoher Datenkompression; beim Hybrid-Profil 0.7.5+ fest auf 2).{% else %}Zstandard compression level for .lzl archives (default: 2 — very fast with strong compression ratio; fixed to 2 when using the 0.7.5+ Hybrid profile).{% endif %}">?</span>
           </label>
           <input id="lzlab_zstd_level" type="number" name="lzlab_zstd_level" min="1" max="19" value="{{ editing.lzlab_zstd_level }}" />
         </div>
       </div>
 
       <div id="lzlab-unencrypted-warning" class="alert alert-warn {% if editing.archive_format != "lz_lab" %}hidden{% endif %}" style="margin-top:10px; display:block;" role="status">
-        <strong>{% if is_de %}BETA- &amp; Verschlüsselungshinweis (LZLab 0.7.2 .lzl):{% else %}BETA &amp; Encryption Notice (LZLab 0.7.2 .lzl):{% endif %}</strong>
+        <strong>{% if is_de %}BETA- &amp; Verschlüsselungshinweis (LZLab 0.7.2–0.7.5 .lzl):{% else %}BETA &amp; Encryption Notice (LZLab 0.7.2–0.7.5 .lzl):{% endif %}</strong>
         <span class="small">
           {% if is_de %}
-            LZLab 0.7.2–0.7.4 bietet aktuell <strong>keine Archiv-Verschlüsselung</strong>. Um <code>.lzl + .lzr</code> (Zstd / Fast 1 / LZ4) im Beta-Test zu nutzen, muss die AES-256-Checkbox unten für diesen Job <strong>explizit deaktiviert</strong> werden. Für produktive, verschlüsselte Backups mit Reparatur-Parität wähle stattdessen <strong>7-Zip (.7z · AES-256) + Parität K=32 (<code>.lzf</code>)</strong>!
+            LZLab 0.7.2–0.7.5 bietet aktuell <strong>keine Archiv-Verschlüsselung</strong>. Um <code>.lzl + .lzr</code> (Zstd / Adaptive / Hybrid / Fast 1 / LZ4) im Beta-Test zu nutzen, muss die AES-256-Checkbox unten für diesen Job <strong>explizit deaktiviert</strong> werden. Für produktive, verschlüsselte Backups mit Reparatur-Parität wähle stattdessen <strong>7-Zip (.7z · AES-256) + Parität K=32 (<code>.lzf</code>)</strong>!
           {% else %}
-            LZLab 0.7.2–0.7.4 does <strong>not</strong> include archive encryption yet. To evaluate <code>.lzl + .lzr</code> (Zstd / Fast 1 / LZ4) in Beta testing, you must <strong>explicitly uncheck AES-256 encryption</strong> below on this job. For encrypted production backups with repair parity, choose <strong>7-Zip (.7z · AES-256) + Parity K=32 (<code>.lzf</code>)</strong> instead!
+            LZLab 0.7.2–0.7.5 does <strong>not</strong> include archive encryption yet. To evaluate <code>.lzl + .lzr</code> (Zstd / Adaptive / Hybrid / Fast 1 / LZ4) in Beta testing, you must <strong>explicitly uncheck AES-256 encryption</strong> below on this job. For encrypted production backups with repair parity, choose <strong>7-Zip (.7z · AES-256) + Parity K=32 (<code>.lzf</code>)</strong> instead!
           {% endif %}
         </span>
       </div>
@@ -573,9 +575,9 @@
       <div id="lzlab-disabled-hint" class="alert alert-warn {% if editing.archive_format != "lz_lab" && editing.recovery_parity_k.is_empty() %}hidden{% endif %}" style="margin-top:10px; display:block;" role="status">
         <span class="small">
           {% if is_de %}
-            <strong>LZLab 0.7.2–0.7.4 Beta ist derzeit deaktiviert:</strong> Aktiviere die externe <code>lzlab</code>-Binary zuerst unter <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Einstellungen → LZLab Beta</a>, bevor du diesen Job mit <code>.lzf</code>-Parität oder <code>.lzl</code> speicherst.
+            <strong>LZLab 0.7.2–0.7.5 Beta ist derzeit deaktiviert:</strong> Aktiviere die externe <code>lzlab</code>-Binary zuerst unter <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Einstellungen → LZLab Beta</a>, bevor du diesen Job mit <code>.lzf</code>-Parität oder <code>.lzl</code> speicherst.
           {% else %}
-            <strong>LZLab 0.7.2–0.7.4 Beta is currently disabled:</strong> Enable your external <code>lzlab</code> binary under <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Settings → LZLab Beta</a> before saving a job with <code>.lzf</code> parity or <code>.lzl</code>.
+            <strong>LZLab 0.7.2–0.7.5 Beta is currently disabled:</strong> Enable your external <code>lzlab</code> binary under <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Settings → LZLab Beta</a> before saving a job with <code>.lzf</code> parity or <code>.lzl</code>.
           {% endif %}
         </span>
       </div>
@@ -603,7 +605,7 @@
       </div>
       <label class="check-row" style="margin-top:8px;">
         <input id="job_encrypt" type="checkbox" name="encrypt" value="true"{% if editing.encrypt %} checked{% endif %} onchange="syncCompressionFormatUi()" />
-        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen · für 7-Zip/ZIP; bei LZLab 0.7.2–0.7.4 .lzl nicht verfügbar){% else %}Encrypt compressed archive with AES-256 (recommended · for 7-Zip/ZIP; unavailable on LZLab 0.7.2–0.7.4 .lzl){% endif %}</span>
+        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen · für 7-Zip/ZIP; bei LZLab 0.7.2–0.7.5 .lzl nicht verfügbar){% else %}Encrypt compressed archive with AES-256 (recommended · for 7-Zip/ZIP; unavailable on LZLab 0.7.2–0.7.5 .lzl){% endif %}</span>
       </label>
     </div>
 
@@ -789,7 +791,7 @@
     <label class="check-row" style="margin:0;">
       <input type="checkbox" id="bench_include_lzlab_beta"{% if lzlab_enabled_beta %} checked{% else %} disabled{% endif %} />
       <span>
-        {% if is_de %}LZLab 0.7.2–0.7.4 Beta-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean){% else %}Include LZLab 0.7.2–0.7.4 Beta profiles (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean){% endif %}
+        {% if is_de %}LZLab 0.7.2–0.7.5 Beta-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean / Adaptive / Hybrid){% else %}Include LZLab 0.7.2–0.7.5 Beta profiles (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean / Adaptive / Hybrid){% endif %}
         <span class="badge badge-warn" style="margin-left:4px;">BETA</span>
         {% if !lzlab_enabled_beta %}
         <span class="small muted">(<a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">{% if is_de %}unter Einstellungen aktivierbar{% else %}enable under Settings{% endif %}</a>)</span>
@@ -1037,11 +1039,18 @@
     const codecSel = document.getElementById('lzlab_codec');
     const codecVal = codecSel?.value || 'zstd';
     const profSel = document.getElementById('lzlab_profile');
+    const zstdLvlEl = document.getElementById('lzlab_zstd_level');
     if (profSel) {
-      const ratioOpt = Array.from(profSel.options).find(function (o) { return o.value === 'ratio'; });
       const nonZstd = codecVal !== 'zstd';
-      if (ratioOpt) ratioOpt.disabled = nonZstd;
-      if (nonZstd && profSel.value === 'ratio') profSel.value = 'compact';
+      Array.from(profSel.options).forEach(function (o) {
+        if (o.value === 'ratio' || o.value === 'hybrid') o.disabled = nonZstd;
+      });
+      if (nonZstd && (profSel.value === 'ratio' || profSel.value === 'hybrid')) profSel.value = 'compact';
+    }
+    const isHybrid = isLzLab && profSel && profSel.value === 'hybrid';
+    if (zstdLvlEl) {
+      if (isHybrid) zstdLvlEl.value = '2';
+      zstdLvlEl.readOnly = Boolean(isHybrid);
     }
     document.getElementById('field-lzlab-codec')?.classList.toggle('hidden', !isLzLab);
     document.getElementById('field-lzlab-profile')?.classList.toggle('hidden', !isLzLab);
@@ -1362,7 +1371,7 @@
         return;
       }
       const encHint = (fmt === 'lz_lab' || fmt === 'lzlab') && document.getElementById('job_encrypt')?.checked
-        ? (JOB_IS_DE ? ' Hinweis: Für LZLab 0.7.2–0.7.4 .lzl muss AES-256 im Editor explizit abgewählt werden.' : ' Note: For LZLab 0.7.2–0.7.4 .lzl you must explicitly uncheck AES-256 in the editor.')
+        ? (JOB_IS_DE ? ' Hinweis: Für LZLab 0.7.2–0.7.5 .lzl muss AES-256 im Editor explizit abgewählt werden.' : ' Note: For LZLab 0.7.2–0.7.5 .lzl you must explicitly uncheck AES-256 in the editor.')
         : '';
       status.className = 'inline-result show ok';
       status.textContent = (JOB_IS_DE ? 'Auswahl gespeichert: ' : 'Saved selection: ')

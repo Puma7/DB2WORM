@@ -1212,6 +1212,191 @@ async fn lzlab_beta_web_api_settings_jobs_and_estimate_roundtrip() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("db2worm.toml");
+    let mut cfg = DaemonConfig::default();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.network_profile = NetworkProfile::OfflineLan;
+    cfg.storage.local_path = Some(dir.path().join("nas"));
+    cfg.storage.smb_unc = None;
+    cfg.connections.push(DbmsConnectionConfig {
+        id: "local-sql".to_string(),
+        name: "Local SQL".to_string(),
+        engine: DatabaseEngine::MsSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(1433),
+        instance_name: None,
+        username: Some("sa".to_string()),
+        password_env: Some("DB2WORM_MSSQL_PASSWORD".to_string()),
+        windows_auth: false,
+        trust_server_certificate: true,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        msdb_cleanup_retention_days: None,
+        require_pg_globals: false,
+        pg_backup_mode: Default::default(),
+        sql_compress: false,
+        is_standby_target: false,
+    });
+    cfg.save(&cfg_path).unwrap();
+
+    let (base, state, handle) = spawn_test_web(cfg, cfg_path).await;
+    let client = reqwest::Client::new();
+    let csrf = state.csrf_token.clone();
+    let mock_075 = db2worm_archiver::mock_lzlab::build_mock_lzlab_075_binary();
+    let mock_075_str = mock_075.display().to_string();
+
+    // 1. `/api/lzlab/test` surfaces full 0.7.5 capabilities
+    let test_resp: serde_json::Value = client
+        .post(format!("{base}/api/lzlab/test"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "binary_path": mock_075_str,
+            "expected_sha256": ""
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_resp["ok"], true, "unexpected error: {test_resp}");
+    assert_eq!(test_resp["version"], "0.7.5");
+    assert_eq!(test_resp["exit_codes"], 2);
+    assert_eq!(test_resp["supports_adaptive"], true);
+    assert_eq!(test_resp["supports_hybrid"], true);
+    assert_eq!(test_resp["supports_pack_stream"], true);
+    assert_eq!(test_resp["supports_recommend"], true);
+    assert_eq!(test_resp["supports_tune_resources"], true);
+    assert_eq!(test_resp["max_audit_threads"], 6);
+    assert_eq!(test_resp["max_decode_threads"], 8);
+    let pin = test_resp["binary_sha256"].as_str().unwrap().to_string();
+
+    // 2. `/settings/save` persists audit_threads=6 & decode_threads=4
+    let save_resp = client
+        .post(format!("{base}/settings/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("locale", "en"),
+            ("theme", "light"),
+            ("mode", "test"),
+            ("quota_gb", "4096"),
+            ("retention_days", "14"),
+            ("worm_lock_days", "7"),
+            ("full_hour_utc", "1"),
+            ("full_minute_utc", "5"),
+            ("log_interval_minutes", "10"),
+            ("lzlab_enabled_beta_present", "1"),
+            ("lzlab_enabled_beta", "true"),
+            ("lzlab_binary_path", mock_075_str.as_str()),
+            ("lzlab_expected_sha256", pin.as_str()),
+            ("lzlab_audit_threads", "6"),
+            ("lzlab_decode_threads", "4"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let saved_cfg = state.config_snapshot();
+    assert_eq!(saved_cfg.lzlab.audit_threads, Some(6));
+    assert_eq!(saved_cfg.lzlab.decode_threads, Some(4));
+
+    // 3. `/jobs/save` accepts Hybrid (Zstd 2) and rejects Hybrid (Zstd 3)
+    let bad_hyb = client
+        .post(format!("{base}/jobs/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("name", "Bad Hybrid Job"),
+            ("enabled", "true"),
+            ("connection_id", "local-sql"),
+            ("selection_mode", "selected"),
+            ("selected_databases_csv", "OrdersDB"),
+            ("archive_format", "lz_lab"),
+            ("lzlab_profile", "hybrid"),
+            ("lzlab_codec", "zstd"),
+            ("lzlab_zstd_level", "3"),
+            ("recovery_parity_k", "32"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hyb.status(), StatusCode::OK);
+    assert!(state.config_snapshot().jobs.is_empty());
+
+    let ok_hyb = client
+        .post(format!("{base}/jobs/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("name", "Hybrid 075 Job"),
+            ("enabled", "true"),
+            ("connection_id", "local-sql"),
+            ("selection_mode", "selected"),
+            ("selected_databases_csv", "OrdersDB"),
+            ("archive_format", "lz_lab"),
+            ("lzlab_profile", "hybrid"),
+            ("lzlab_codec", "zstd"),
+            ("lzlab_zstd_level", "2"),
+            ("recovery_parity_k", "32"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_hyb.status(), StatusCode::OK);
+    let jobs = state.config_snapshot().jobs;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].compression.lzlab_profile, LzLabProfile::Hybrid);
+    assert_eq!(jobs[0].compression.lzlab_codec, LzLabCodec::Zstd);
+    assert_eq!(jobs[0].compression.lzlab_zstd_level, 2);
+
+    // 4. `/api/lzlab/recommend` enforces CSRF and returns schema-2 recommendation for 0.7.5
+    let no_csrf = client
+        .post(format!("{base}/api/lzlab/recommend"))
+        .json(&serde_json::json!({ "sample_mib": 8 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let rec_resp: serde_json::Value = client
+        .post(format!("{base}/api/lzlab/recommend"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "sample_mib": 8,
+            "threads": 2,
+            "parity_k": 32,
+            "upload_mbps": 100,
+            "sample_blocks": 4
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        rec_resp["ok"], true,
+        "unexpected recommend error: {rec_resp}"
+    );
+    assert_eq!(rec_resp["version"], "0.7.5");
+    assert_eq!(rec_resp["report"]["schema"], 2);
+    assert_eq!(rec_resp["report"]["recommendation"]["mode"], "hybrid");
+    assert_eq!(rec_resp["report"]["recommendation"]["audit_threads"], 6);
+
+    handle.abort();
+}
+
 #[test]
 fn sanitize_login_next_path_blocks_open_redirects_and_preserves_ui_routes() {
     assert_eq!(sanitize_login_next_path(None), "/");

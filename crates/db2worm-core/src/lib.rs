@@ -17,7 +17,10 @@ pub use disk::{
     check_available_space, required_compression_staging_bytes, required_staging_bytes,
 };
 pub use error::CoreError;
-pub use hash::{HASH_BUFFER_SIZE_BYTES, sha256_file, sha256_file_with_cancel, verify_file_sha256};
+pub use hash::{
+    HASH_BUFFER_SIZE_BYTES, Sha256StreamHasher, sha256_file, sha256_file_with_cancel,
+    verify_file_sha256,
+};
 pub use i18n::{Locale, MessageKey, translate};
 pub use manifest::{
     BackupManifest, INTERNAL_STORAGE_DIRS, MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION,
@@ -32,7 +35,7 @@ pub use types::{
     RemoteVerifyMode, SecretString, SmbTransportEncryption, WormProtectionLevel,
 };
 
-/// Allowed LZLab 0.7.2 Reed-Solomon / GF(256) parity group sizes (`K`).
+/// Allowed LZLab 0.7.2–0.7.5 Reed-Solomon / GF(256) parity group sizes (`K`).
 pub const LZLAB_ALLOWED_PARITY_K: [u8; 4] = [8, 16, 32, 64];
 /// Recommended LZLab parity group size (`K = 32`, ~6.35% overhead before indices).
 pub const LZLAB_DEFAULT_PARITY_K: u8 = 32;
@@ -42,6 +45,14 @@ pub const LZLAB_MIN_ZSTD_LEVEL: u8 = 1;
 pub const LZLAB_MAX_ZSTD_LEVEL: u8 = 19;
 /// Recommended LZLab Zstandard compression level for database backups.
 pub const LZLAB_DEFAULT_ZSTD_LEVEL: u8 = 2;
+/// Maximum supported `--audit-threads` concurrency cap across LZLab 0.7.4–0.7.5 (`0.7.2`–`0.7.3` cap at `2`).
+pub const LZLAB_MAX_AUDIT_THREADS: u8 = 6;
+/// Maximum supported `--decode-threads` parallel unpack worker count in LZLab 0.7.5+.
+pub const LZLAB_MAX_DECODE_THREADS: u8 = 8;
+/// Minimum `SAMPLE_BLOCKS` accepted by `lzlab recommend` (`2..=64`).
+pub const LZLAB_MIN_RECOMMEND_BLOCKS: u8 = 2;
+/// Maximum `SAMPLE_BLOCKS` accepted by `lzlab recommend` (`2..=64`).
+pub const LZLAB_MAX_RECOMMEND_BLOCKS: u8 = 64;
 /// Independent LZLab data block size (4 MiB).
 pub const LZLAB_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 /// Parity row size in LZLab groups (512 KiB = 8 × 64 KiB sectors).
@@ -94,7 +105,7 @@ pub fn validate_lzlab_job_settings(
     )
 }
 
-/// Full Single Source of Truth validation for LZLab 0.7.2 Beta job settings including profile & codec.
+/// Full Single Source of Truth validation for LZLab 0.7.2–0.7.5 Beta job settings including profile & codec.
 pub fn validate_lzlab_job_settings_with_codec(
     is_lzlab_archive: bool,
     encrypt: bool,
@@ -106,14 +117,14 @@ pub fn validate_lzlab_job_settings_with_codec(
 ) -> Result<(), String> {
     if (is_lzlab_archive || parity_k.is_some()) && !lzlab_beta_enabled {
         return Err(
-            "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta and verify the lzlab 0.7.2 CLI first"
+            "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta and verify the lzlab 0.7.2–0.7.5 CLI first"
                 .to_string(),
         );
     }
     if is_lzlab_archive {
         if encrypt {
             return Err(
-                "LZLab (.lzl) 0.7.2 Beta does not support built-in archive encryption; disable archive encryption explicitly for this Beta job, or keep 7-Zip AES-256 with optional LZLab .lzf parity protection"
+                "LZLab (.lzl) 0.7.2–0.7.5 Beta does not support built-in archive encryption; disable archive encryption explicitly for this Beta job, or keep 7-Zip AES-256 with optional LZLab .lzf parity protection"
                     .to_string(),
             );
         }
@@ -126,9 +137,16 @@ pub fn validate_lzlab_job_settings_with_codec(
         }
         if profile == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
             return Err(
-                "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19); use 'compact' or 'lean' for Zstd Fast 1 and LZ4"
+                "LZLab 'ratio' profile accepts only numeric Zstandard levels (1..=19); use 'compact', 'lean', or 'adaptive' for Zstd Fast 1 and LZ4"
                     .to_string(),
             );
+        }
+        if profile == LzLabProfile::Hybrid
+            && (codec != LzLabCodec::Zstd || zstd_level != LZLAB_DEFAULT_ZSTD_LEVEL)
+        {
+            return Err(format!(
+                "LZLab 0.7.5 'hybrid' profile requires Zstandard level {LZLAB_DEFAULT_ZSTD_LEVEL} (default)"
+            ));
         }
     }
     if let Some(k) = parity_k
@@ -1862,12 +1880,97 @@ mod tests {
         });
         assert!(bad_ratio_lz4.validate().is_err());
 
-        let mut ok_ratio_zstd = v2_lzl;
+        let mut ok_ratio_zstd = v2_lzl.clone();
         ok_ratio_zstd.lzlab_variant = Some(LzLabArchiveVariant {
             profile: LzLabProfile::Ratio,
             codec: LzLabCodec::Zstd,
         });
         assert!(ok_ratio_zstd.validate().is_ok());
+
+        // LZLab 0.7.3–0.7.5 adaptive & hybrid profile validation and LZ4 method gating
+        assert_eq!(
+            LzLabProfile::parse("adaptive"),
+            Some(LzLabProfile::Adaptive)
+        );
+        assert_eq!(LzLabProfile::parse("hybrid"), Some(LzLabProfile::Hybrid));
+        assert_eq!(LzLabProfile::parse("unknown"), None);
+        assert_eq!(LzLabProfile::Adaptive.as_str(), "adaptive");
+        assert_eq!(LzLabProfile::Hybrid.as_str(), "hybrid");
+        assert!(
+            !LzLabArchiveVariant {
+                profile: LzLabProfile::Compact,
+                codec: LzLabCodec::Zstd,
+            }
+            .requires_lz4_methods()
+        );
+        assert!(
+            !LzLabArchiveVariant {
+                profile: LzLabProfile::Adaptive,
+                codec: LzLabCodec::ZstdFast1,
+            }
+            .requires_lz4_methods()
+        );
+        assert!(
+            LzLabArchiveVariant {
+                profile: LzLabProfile::Compact,
+                codec: LzLabCodec::Lz4,
+            }
+            .requires_lz4_methods()
+        );
+        assert!(
+            LzLabArchiveVariant {
+                profile: LzLabProfile::Hybrid,
+                codec: LzLabCodec::Zstd,
+            }
+            .requires_lz4_methods()
+        );
+        assert_eq!(v2_7z.effective_lzlab_variant(), None);
+        assert_eq!(
+            v2_lzl.effective_lzlab_variant(),
+            Some(LzLabArchiveVariant {
+                profile: LzLabProfile::Compact,
+                codec: LzLabCodec::Zstd,
+            })
+        );
+
+        let mut ok_hybrid = v2_lzl.clone();
+        ok_hybrid.compression_level = LZLAB_DEFAULT_ZSTD_LEVEL;
+        ok_hybrid.lzlab_variant = Some(LzLabArchiveVariant {
+            profile: LzLabProfile::Hybrid,
+            codec: LzLabCodec::Zstd,
+        });
+        assert!(ok_hybrid.validate().is_ok());
+        assert_eq!(ok_hybrid.effective_lzlab_variant(), ok_hybrid.lzlab_variant);
+
+        let mut bad_hybrid_level = ok_hybrid.clone();
+        bad_hybrid_level.compression_level = 3;
+        assert!(bad_hybrid_level.validate().is_err());
+
+        let mut bad_hybrid_codec = ok_hybrid.clone();
+        bad_hybrid_codec.lzlab_variant = Some(LzLabArchiveVariant {
+            profile: LzLabProfile::Hybrid,
+            codec: LzLabCodec::Lz4,
+        });
+        assert!(bad_hybrid_codec.validate().is_err());
+
+        let mut ok_adaptive = v2_lzl;
+        ok_adaptive.lzlab_variant = Some(LzLabArchiveVariant {
+            profile: LzLabProfile::Adaptive,
+            codec: LzLabCodec::ZstdFast1,
+        });
+        assert!(ok_adaptive.validate().is_ok());
+
+        let mut stream_hasher = Sha256StreamHasher::default();
+        assert_eq!(stream_hasher.bytes_hashed(), 0);
+        stream_hasher.update(b"a");
+        stream_hasher.update(b"bc");
+        assert_eq!(stream_hasher.bytes_hashed(), 3);
+        let (abc_hex, abc_len) = stream_hasher.finalize_hex();
+        assert_eq!(abc_len, 3);
+        assert_eq!(
+            abc_hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
 
         assert_eq!(LzLabCodec::parse("zstd"), Some(LzLabCodec::Zstd));
         assert_eq!(LzLabCodec::parse("default"), Some(LzLabCodec::Zstd));
@@ -1898,6 +2001,54 @@ mod tests {
                 true,
             )
             .is_err()
+        );
+        assert!(
+            validate_lzlab_job_settings_with_codec(
+                true,
+                false,
+                LzLabProfile::Hybrid,
+                LzLabCodec::Zstd,
+                2,
+                Some(32),
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_lzlab_job_settings_with_codec(
+                true,
+                false,
+                LzLabProfile::Hybrid,
+                LzLabCodec::Zstd,
+                3,
+                Some(32),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_lzlab_job_settings_with_codec(
+                true,
+                false,
+                LzLabProfile::Hybrid,
+                LzLabCodec::Lz4,
+                2,
+                Some(32),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_lzlab_job_settings_with_codec(
+                true,
+                false,
+                LzLabProfile::Adaptive,
+                LzLabCodec::ZstdFast1,
+                2,
+                Some(32),
+                true,
+            )
+            .is_ok()
         );
         assert!(
             validate_lzlab_job_settings_with_codec(

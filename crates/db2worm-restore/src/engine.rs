@@ -47,7 +47,7 @@ pub enum RestoreError {
     ChecksumMismatch(String),
 
     #[error(
-        "Archive SHA-256 verification failed for '{archive}', but intact LZLab parity sidecar '{sidecar}' (K={parity_k}) is recorded in the manifest — configure external `lzlab` 0.7.2–0.7.4 (--lzlab-bin or Settings -> LZLab Beta) to attempt automatic repair"
+        "Archive SHA-256 verification failed for '{archive}', but intact LZLab parity sidecar '{sidecar}' (K={parity_k}) is recorded in the manifest — configure external `lzlab` 0.7.2–0.7.5 (--lzlab-bin or Settings -> LZLab Beta) to attempt automatic repair"
     )]
     RepairableChecksumMismatch {
         archive: String,
@@ -1027,7 +1027,7 @@ async fn extract_verified_archive_step(
         let Some(lzlab) = hooks.lzlab else {
             let _ = std::fs::remove_file(local_archive);
             return Err(RestoreError::LzLab(LzLabError::InvalidConfig(
-                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.7.2–0.7.4 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
+                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.7.2–0.7.5 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
             )));
         };
         let Some(orig_sha) = manifest.original_sha256.as_deref() else {
@@ -1047,12 +1047,12 @@ async fn extract_verified_archive_step(
             disk_floor: (hooks.disk_floor_bytes > 0).then_some((step_dir, hooks.disk_floor_bytes)),
         };
         let unpack_res = lzlab
-            .unpack_verified_for_codec(
+            .unpack_verified_for_variant(
                 local_archive,
                 native_file,
                 manifest.original_size_bytes,
                 orig_sha,
-                manifest.effective_lzlab_codec(),
+                manifest.effective_lzlab_variant(),
                 &arch_hooks,
             )
             .await;
@@ -3321,6 +3321,77 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&restored_dump).unwrap(), pg_bytes);
         assert_eq!(warnings.lock().unwrap().len(), 2);
+
+        // 2b. LZLab 0.7.5 Hybrid `.lzl` backup unpacks with `--decode-threads 4` via `unpack_verified_for_variant`.
+        let bin_075 = mock_lzlab::build_mock_lzlab_075_binary();
+        let lzlab_075 = LzLabArchiver::new(
+            LzLabConfig::new(bin_075)
+                .with_audit_threads(4)
+                .with_decode_threads(4),
+        )
+        .unwrap();
+        let hyb_lzl = pg_src.join("shop_hybrid.lzl");
+        let hyb_lzr = pg_src.join("shop_hybrid.lzr");
+        let packed_hyb = lzlab_075
+            .pack_verified_with_codec(
+                &pg_dump,
+                &hyb_lzl,
+                &hyb_lzr,
+                LzLabProfile::Hybrid,
+                db2worm_core::LzLabCodec::Zstd,
+                2,
+                32,
+                &ArchiveProgressHooks::default(),
+            )
+            .await
+            .unwrap();
+        let mut m_hyb = m_pg.clone();
+        m_hyb.backup_id = BackupId::new();
+        m_hyb.archive_file_name = "shop_hybrid.lzl".to_string();
+        m_hyb.archive_size_bytes = packed_hyb.archive_size_bytes;
+        m_hyb.archive_sha256 = packed_hyb.archive_sha256.clone();
+        m_hyb.recovery_sidecar = Some(RecoverySidecarMetadata {
+            file_name: "shop_hybrid.lzr".to_string(),
+            size_bytes: packed_hyb.sidecar_size_bytes,
+            sha256: packed_hyb.sidecar_sha256.clone(),
+            format: RecoverySidecarFormat::Lzlr01,
+            parity_k: 32,
+            tool_version: "0.7.5".to_string(),
+            tool_sha256: None,
+            status: RecoveryProtectionStatus::Verified,
+        });
+        m_hyb.lzlab_variant = Some(db2worm_core::LzLabArchiveVariant {
+            profile: LzLabProfile::Hybrid,
+            codec: db2worm_core::LzLabCodec::Zstd,
+        });
+        upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &hyb_lzl,
+            &m_hyb,
+            &UploadOptions {
+                local_recovery_sidecar_path: Some(hyb_lzr),
+                ..UploadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (hyb_out, _) = stage_and_decrypt_postgres_dump_with_hooks(
+            &backend,
+            "DB2WORM",
+            &m_hyb,
+            None,
+            None,
+            None,
+            &dir.path().join("pg_hybrid_out"),
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab_075),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&hyb_out).unwrap(), pg_bytes);
 
         // 3. Failure & cancellation paths for LZLab repair and unpack
         // 3a. Damaged `.bak` without configured LZLab surfaces RepairableChecksumMismatch hint.

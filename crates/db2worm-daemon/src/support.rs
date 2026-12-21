@@ -1652,8 +1652,11 @@ pub struct RedactedLzLabSummary {
     pub enabled_beta: bool,
     pub binary_configured: bool,
     pub sha256_pinned: bool,
+    pub audit_threads: Option<u8>,
+    pub decode_threads: Option<u8>,
     pub cached_selftest_version: Option<String>,
     pub cached_selftest_simd: Option<String>,
+    pub cached_selftest_features: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2242,10 +2245,13 @@ fn build_redacted_config(
             .expected_sha256
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty()),
+        audit_threads: cfg.lzlab.audit_threads,
+        decode_threads: cfg.lzlab.decode_threads,
         cached_selftest_version: cached_lz_st
             .as_ref()
             .map(|r| r.capabilities.version.clone()),
-        cached_selftest_simd: cached_lz_st.map(|r| r.capabilities.simd_summary()),
+        cached_selftest_simd: cached_lz_st.as_ref().map(|r| r.capabilities.simd_summary()),
+        cached_selftest_features: cached_lz_st.map(|r| r.capabilities.features_summary()),
     };
 
     RedactedConfigSummary {
@@ -3345,8 +3351,11 @@ mod tests {
                 exit_codes: 1,
                 repair_requires_identity_or_opt_out: true,
                 best_effort_scan: true,
+                scan_source_bytes: false,
                 version: "0.7.2".to_string(),
                 archive: "LZLAB01".to_string(),
+                adaptive: false,
+                hybrid: false,
                 default_codec: "zstd".to_string(),
                 default_level: 2,
                 codecs: vec!["zstd".to_string(), "fast1".to_string(), "lz4".to_string()],
@@ -3354,6 +3363,11 @@ mod tests {
                 recovery: "LZLR01".to_string(),
                 pack_protected: true,
                 pack_checked: false,
+                pack_stream: false,
+                checked_stdio: false,
+                pack_stdout: false,
+                verify_stdin: false,
+                restore_group_read: false,
                 pack_verified: true,
                 unpack_verified: true,
                 file_recovery: "LZRF01".to_string(),
@@ -3367,7 +3381,10 @@ mod tests {
                 fallback: false,
                 audit_threads: 1,
                 max_audit_threads: None,
+                max_decode_threads: None,
                 plan: true,
+                recommend: 0,
+                tune_resources: false,
                 assess: true,
                 salvage_scan: true,
                 rebuild: true,

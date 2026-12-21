@@ -96,7 +96,7 @@ pub fn default_benchmark_profiles() -> Vec<BenchmarkProfileSpec> {
     ]
 }
 
-/// Additional LZLab 0.7.2 (CLI 3) Beta benchmark profiles appended when LZLab Beta is enabled and verified:
+/// Additional LZLab 0.7.2–0.7.5 (CLI 3) Beta benchmark profiles appended when LZLab Beta is enabled and verified:
 /// compares encrypted `7z L1 + .lzf K=32` against unencrypted LZLab (`compact` Zstd L2 / Zstd Fast 1 / LZ4
 /// and `lean` Zstd L2, each with paired `.lzr` K=32).
 #[must_use]
@@ -138,6 +138,75 @@ pub fn default_lzlab_beta_profiles() -> Vec<BenchmarkProfileSpec> {
             parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         },
     ]
+}
+
+/// Capability-aware LZLab Beta benchmark matrix: starts from `0.7.2`-compatible profiles (filtered to
+/// advertised `fast1`/`lz4` codecs) and automatically includes `adaptive` (`0.7.3+`) and `hybrid` (`0.7.5+`)
+/// Zstd L2 profiles when supported by the verified external `lzlab` binary.
+#[must_use]
+pub fn lzlab_beta_profiles_for_caps(
+    caps: &db2worm_archiver::LzLabCapabilities,
+) -> Vec<BenchmarkProfileSpec> {
+    let mut profiles = vec![
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::SevenZip,
+            level: 1,
+            lzlab_profile: None,
+            lzlab_codec: None,
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+        },
+        BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Compact),
+            lzlab_codec: Some(LzLabCodec::Zstd),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+        },
+    ];
+    if caps.supports_fast1() {
+        profiles.push(BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Compact),
+            lzlab_codec: Some(LzLabCodec::ZstdFast1),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+        });
+    }
+    if caps.supports_lz4() {
+        profiles.push(BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Compact),
+            lzlab_codec: Some(LzLabCodec::Lz4),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+        });
+    }
+    profiles.push(BenchmarkProfileSpec {
+        format: ArchiveFormat::LzLab,
+        level: 2,
+        lzlab_profile: Some(LzLabProfile::Lean),
+        lzlab_codec: Some(LzLabCodec::Zstd),
+        parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+    });
+    if caps.supports_adaptive() {
+        profiles.push(BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Adaptive),
+            lzlab_codec: Some(LzLabCodec::Zstd),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+        });
+    }
+    if caps.supports_hybrid() {
+        profiles.push(BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 2,
+            lzlab_profile: Some(LzLabProfile::Hybrid),
+            lzlab_codec: Some(LzLabCodec::Zstd),
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+        });
+    }
+    profiles
 }
 
 /// Measured output and full-DB projections for one format/level profile.
@@ -307,9 +376,18 @@ pub fn validate_benchmark_request(
                 let prof = p.lzlab_profile.unwrap_or_default();
                 if prof == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
                     return Err(
-                        "LZLab 0.7.2–0.7.4 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+                        "LZLab 0.7.2–0.7.5 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
                             .to_string(),
                     );
+                }
+                if prof == LzLabProfile::Hybrid
+                    && (codec != LzLabCodec::Zstd
+                        || p.level != db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL)
+                {
+                    return Err(format!(
+                        "LZLab 0.7.5 'hybrid' profile requires Zstandard level {} (default)",
+                        db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL
+                    ));
                 }
                 if codec == LzLabCodec::Zstd
                     && !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&p.level)
@@ -740,9 +818,18 @@ impl CompressionBenchmarkStore {
             && eff_codec != LzLabCodec::Zstd
         {
             return Err(
-                "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+                "LZLab 0.7.2–0.7.5 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
                     .to_string(),
             );
+        }
+        if format == ArchiveFormat::LzLab
+            && eff_profile == LzLabProfile::Hybrid
+            && (eff_codec != LzLabCodec::Zstd || level != db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL)
+        {
+            return Err(format!(
+                "LZLab 0.7.5 'hybrid' profile requires Zstandard level {} (default)",
+                db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL
+            ));
         }
         let max_level = if format == ArchiveFormat::LzLab {
             LZLAB_MAX_ZSTD_LEVEL
@@ -814,20 +901,47 @@ pub async fn run_compression_benchmark(
     let _cleanup = TempDirGuard(work_dir.clone());
 
     let mut effective_profiles = req.profiles.clone();
-    if req.include_lzlab_beta && req.lzlab.is_some() {
-        for beta_spec in default_lzlab_beta_profiles() {
-            if !effective_profiles.contains(&beta_spec) {
-                effective_profiles.push(beta_spec);
+    let wants_lzlab_profiles = (req.include_lzlab_beta && req.lzlab.is_some())
+        || effective_profiles
+            .iter()
+            .any(|p| p.format == ArchiveFormat::LzLab || p.parity_k.is_some());
+
+    let (lzlab_runner, lzlab_version, lzlab_sha256_prefix, lzlab_simd_path) =
+        if wants_lzlab_profiles {
+            let base_lz = req.lzlab.as_ref().ok_or_else(|| {
+            "LZLab benchmark profiles requested, but no external `lzlab` 0.7.2–0.7.5 CLI was configured"
+                .to_string()
+        })?;
+            let mut lcfg = base_lz.config().clone();
+            lcfg.max_threads = Some(req.threads);
+            lcfg.low_priority = matches!(
+                req.priority,
+                CompressionPriority::Low | CompressionPriority::BelowNormal
+            );
+            lcfg.command_timeout = Duration::from_secs(MAX_BENCHMARK_PROFILE_TIMEOUT_SECS);
+            let lz = LzLabArchiver::new(lcfg).map_err(|e| format!("init LZLab archiver: {e}"))?;
+            let st = ensure_lzlab_self_tested(data_dir, &lz).await?;
+            if req.include_lzlab_beta {
+                for beta_spec in lzlab_beta_profiles_for_caps(&st.capabilities) {
+                    if !effective_profiles.contains(&beta_spec) {
+                        effective_profiles.push(beta_spec);
+                    }
+                }
             }
-        }
-    }
+            let sha_pref: String = st.binary_sha256.chars().take(16).collect();
+            (
+                Some(lz),
+                Some(st.capabilities.version.clone()),
+                Some(sha_pref),
+                Some(st.capabilities.simd_summary()),
+            )
+        } else {
+            (None, None, None, None)
+        };
 
     let needs_7z = effective_profiles
         .iter()
         .any(|p| matches!(p.format, ArchiveFormat::SevenZip | ArchiveFormat::Zip));
-    let needs_lzlab = effective_profiles
-        .iter()
-        .any(|p| p.format == ArchiveFormat::LzLab || p.parity_k.is_some());
 
     let (base_cfg_opt, version_str, sha_prefix) = if needs_7z {
         let base_cfg =
@@ -847,31 +961,6 @@ pub async fn run_compression_benchmark(
         (Some(base_cfg), version_str, sha_prefix)
     } else {
         (None, "n/a".to_string(), String::new())
-    };
-
-    let (lzlab_runner, lzlab_version, lzlab_sha256_prefix, lzlab_simd_path) = if needs_lzlab {
-        let base_lz = req.lzlab.as_ref().ok_or_else(|| {
-            "LZLab benchmark profiles requested, but no external `lzlab` 0.7.2–0.7.4 CLI was configured"
-                .to_string()
-        })?;
-        let mut lcfg = base_lz.config().clone();
-        lcfg.max_threads = Some(req.threads);
-        lcfg.low_priority = matches!(
-            req.priority,
-            CompressionPriority::Low | CompressionPriority::BelowNormal
-        );
-        lcfg.command_timeout = Duration::from_secs(MAX_BENCHMARK_PROFILE_TIMEOUT_SECS);
-        let lz = LzLabArchiver::new(lcfg).map_err(|e| format!("init LZLab archiver: {e}"))?;
-        let st = ensure_lzlab_self_tested(data_dir, &lz).await?;
-        let sha_pref: String = st.binary_sha256.chars().take(16).collect();
-        (
-            Some(lz),
-            Some(st.capabilities.version.clone()),
-            Some(sha_pref),
-            Some(st.capabilities.simd_summary()),
-        )
-    } else {
-        (None, None, None, None)
     };
 
     let sample_path = work_dir.join("benchmark_sample.bak");
@@ -1816,5 +1905,87 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].seven_zip_version, "newer-entry");
         assert_eq!(loaded[1].seven_zip_version, "older-entry");
+    }
+
+    #[tokio::test]
+    async fn run_compression_benchmark_with_lzlab_075_includes_adaptive_and_hybrid() {
+        use db2worm_archiver::{LzLabArchiver, LzLabConfig, lzlab::mock_lzlab};
+
+        let bin_075 = mock_lzlab::build_mock_lzlab_075_binary();
+        let lzlab = LzLabArchiver::new(LzLabConfig::new(bin_075)).unwrap();
+        let st = lzlab.run_self_test().await.unwrap();
+        let caps_profiles = lzlab_beta_profiles_for_caps(&st.capabilities);
+        assert_eq!(caps_profiles.len(), 7);
+        assert!(
+            caps_profiles
+                .iter()
+                .any(|p| p.lzlab_profile == Some(LzLabProfile::Adaptive))
+        );
+        assert!(
+            caps_profiles
+                .iter()
+                .any(|p| p.lzlab_profile == Some(LzLabProfile::Hybrid))
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let req = CompressionBenchmarkRequest {
+            sample_mib: 1,
+            projected_db_gb: 60,
+            threads: 2,
+            priority: CompressionPriority::Low,
+            encrypted: false,
+            job_id: None,
+            job_name: None,
+            server_name: "CI-LZLAB-075".to_string(),
+            sample_file: None,
+            profiles: vec![
+                BenchmarkProfileSpec {
+                    format: ArchiveFormat::LzLab,
+                    level: 2,
+                    lzlab_profile: Some(LzLabProfile::Adaptive),
+                    lzlab_codec: Some(LzLabCodec::Zstd),
+                    parity_k: Some(32),
+                },
+                BenchmarkProfileSpec {
+                    format: ArchiveFormat::LzLab,
+                    level: 2,
+                    lzlab_profile: Some(LzLabProfile::Hybrid),
+                    lzlab_codec: Some(LzLabCodec::Zstd),
+                    parity_k: Some(32),
+                },
+            ],
+            lzlab: Some(lzlab),
+            include_lzlab_beta: false,
+        };
+        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        assert_eq!(rec.lzlab_version.as_deref(), Some("0.7.5"));
+        assert_eq!(rec.results.len(), 2);
+        assert!(rec.results[0].label.contains("adaptive"));
+        assert!(rec.results[1].label.contains("hybrid"));
+
+        // Hybrid rejects invalid level in validate_benchmark_request and mark_chosen
+        let mut bad_hybrid = req.clone();
+        bad_hybrid.profiles = vec![BenchmarkProfileSpec {
+            format: ArchiveFormat::LzLab,
+            level: 3,
+            lzlab_profile: Some(LzLabProfile::Hybrid),
+            lzlab_codec: Some(LzLabCodec::Zstd),
+            parity_k: Some(32),
+        }];
+        assert!(validate_benchmark_request(&bad_hybrid, MAX_SAMPLE_MIB).is_err());
+        assert!(
+            CompressionBenchmarkStore::mark_chosen_by_id_with_options(
+                tmp.path(),
+                &rec.id.to_string(),
+                ArchiveFormat::LzLab,
+                3,
+                Some(LzLabProfile::Hybrid),
+                Some(LzLabCodec::Zstd),
+                Some(32),
+                None,
+                None,
+            )
+            .is_err()
+        );
     }
 }

@@ -43,8 +43,8 @@ pub use benchmark::{
     MIN_PROJECTED_DB_GB, MIN_SAMPLE_MIB, RECOMMENDATION_MAX_MINUTES, TIMEOUT_WARNING_MINUTES,
     compute_profile_metrics, copy_sample_slice, default_benchmark_profiles,
     default_lzlab_beta_profiles, format_profile_label, format_spec_label,
-    generate_realistic_db_sample, render_benchmark_text, run_compression_benchmark,
-    select_recommendation, validate_benchmark_request,
+    generate_realistic_db_sample, lzlab_beta_profiles_for_caps, render_benchmark_text,
+    run_compression_benchmark, select_recommendation, validate_benchmark_request,
 };
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig,

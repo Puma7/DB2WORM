@@ -229,6 +229,19 @@ impl BackupManifest {
         Some(self.lzlab_variant.map_or(LzLabCodec::Zstd, |v| v.codec))
     }
 
+    /// Resolves the full LZLab `.lzl` profile + codec variant (legacy pre-0.7.1 `.lzl` manifests
+    /// without `lzlab_variant` cleanly default to `compact` + `zstd`).
+    #[must_use]
+    pub fn effective_lzlab_variant(&self) -> Option<LzLabArchiveVariant> {
+        if self.effective_codec() != ArchiveCodec::LzLabV1 {
+            return None;
+        }
+        Some(self.lzlab_variant.unwrap_or(LzLabArchiveVariant {
+            profile: LzLabProfile::Compact,
+            codec: LzLabCodec::Zstd,
+        }))
+    }
+
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.schema_version != MANIFEST_SCHEMA_VERSION
             && self.schema_version != MANIFEST_SCHEMA_VERSION_V2
@@ -339,6 +352,17 @@ impl BackupManifest {
                 return Err(CoreError::InvalidManifest(
                     "LZLab ratio profile only supports Zstandard codec".to_string(),
                 ));
+            }
+            if variant.profile == LzLabProfile::Hybrid
+                && (variant.codec != LzLabCodec::Zstd
+                    || self.compression_level != crate::LZLAB_DEFAULT_ZSTD_LEVEL)
+            {
+                return Err(CoreError::InvalidManifest(format!(
+                    "LZLab hybrid profile requires Zstandard level {} (got codec={}, compression_level={})",
+                    crate::LZLAB_DEFAULT_ZSTD_LEVEL,
+                    variant.codec.as_str(),
+                    self.compression_level
+                )));
             }
         }
         if let Some(sc) = &self.recovery_sidecar {

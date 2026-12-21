@@ -160,6 +160,9 @@ pub fn build_restore_prepare_cli_command(
         {
             lzlab_flags.push_str(&format!(" --lzlab-sha256 {}", cli_quote(sha)));
         }
+        if let Some(dt) = cfg.lzlab.decode_threads {
+            lzlab_flags.push_str(&format!(" --lzlab-decode-threads {dt}"));
+        }
     }
     format!(
         "db2worm-restore {storage_cli_flag} --subdir {} prepare --database {}{engine_cli_flag}{source_flag} --target-db {}{overwrite_flag}{stop_flag}{lzlab_flags} --output-dir {}",
