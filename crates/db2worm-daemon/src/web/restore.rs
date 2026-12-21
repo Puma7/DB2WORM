@@ -1644,7 +1644,7 @@ pub(super) async fn preview_restore_task_handler(
     let mut manifests: Vec<db2worm_core::BackupManifest> = Vec::new();
     let mut worm_err: Option<String> = None;
     match check_network_gate(&cfg).await {
-        Ok(_) => match open_configured_storage(&cfg, smb_pw.as_ref()).await {
+        Ok(_) => match open_configured_storage_interactive(&cfg, smb_pw.as_ref(), None).await {
             Ok(backend) => {
                 match reconstruct_all_timelines(backend.as_ref(), &subdir).await {
                     Ok(timelines) => {

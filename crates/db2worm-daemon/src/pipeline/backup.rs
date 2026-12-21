@@ -215,22 +215,72 @@ pub async fn execute_backup_pipeline_with_options(
 
     // 1c. Before taking a new non-copy-only backup (LOG, DIFF, or FULL), replay any previously
     // interrupted committed LOG or regular MS SQL FULL base for this DB so LSN and differential
-    // chains remain intact (#20, #115)!
+    // chains remain intact (#20, #115). For `BackupKind::Log`, drain pending LOG segments
+    // fail-closed first; if a pending FULL hits `CircuitBreakerTripped`, warn and STILL proceed
+    // with the LOG backup so SQL Server's `.ldf` transaction log is never starved!
     if !opts.preflight_already_verified && !copy_only {
-        replay_pending_uploads_with_options(
-            cfg,
-            archiver,
-            backend,
-            catalog,
-            Some(database_name),
-            None,
-            archive_password,
-            observed_worm_level,
-            Some(disk_guard),
-            opts.progress.as_ref(),
-            opts.override_stuck_part_breaker,
-        )
-        .await?;
+        if backup_kind == BackupKind::Log {
+            replay_pending_uploads_filtered(
+                cfg,
+                archiver,
+                backend,
+                catalog,
+                Some(database_name),
+                None,
+                archive_password,
+                observed_worm_level,
+                Some(disk_guard),
+                opts.progress.as_ref(),
+                opts.override_stuck_part_breaker,
+                PendingReplayKindFilter::LogOnly,
+            )
+            .await?;
+            if let Err(err) = replay_pending_uploads_filtered(
+                cfg,
+                archiver,
+                backend,
+                catalog,
+                Some(database_name),
+                None,
+                archive_password,
+                observed_worm_level,
+                Some(disk_guard),
+                opts.progress.as_ref(),
+                opts.override_stuck_part_breaker,
+                PendingReplayKindFilter::NonLogOnly,
+            )
+            .await
+            {
+                if matches!(
+                    err,
+                    PipelineError::Storage(StorageError::CircuitBreakerTripped { .. })
+                ) {
+                    warn!(
+                        operation_id = %op_id,
+                        db = database_name,
+                        error = %err,
+                        "Pending non-LOG upload hit stuck-.part circuit breaker; proceeding with LOG backup so transaction-log truncation is not starved"
+                    );
+                } else {
+                    return Err(err);
+                }
+            }
+        } else {
+            replay_pending_uploads_with_options(
+                cfg,
+                archiver,
+                backend,
+                catalog,
+                Some(database_name),
+                None,
+                archive_password,
+                observed_worm_level,
+                Some(disk_guard),
+                opts.progress.as_ref(),
+                opts.override_stuck_part_breaker,
+            )
+            .await?;
+        }
     }
 
     // 2. Dynamic DiskGuard check on an isolated per-DB staging directory (never shared across DBs in a batch, #89, #114)
@@ -1102,7 +1152,8 @@ pub async fn execute_backup_pipeline_with_options(
         verify_remote_archive_sha256: cfg.storage.remote_verify_mode
             == RemoteVerifyMode::FullSha256,
         local_recovery_sidecar_path: local_sidecar_path.clone(),
-        override_stuck_part_breaker: opts.override_stuck_part_breaker,
+        override_stuck_part_breaker: cfg.storage.override_stuck_part_breaker
+            || opts.override_stuck_part_breaker,
         ..Default::default()
     };
     let upload_started = Instant::now();

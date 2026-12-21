@@ -593,7 +593,10 @@ async fn upload_single_object_atomic(
                 });
             }
             Err(err) => {
-                let _ = backend.delete_file(remote_rel).await;
+                // Only confirmed checksum corruption should delete the renamed archive; on a
+                // transient network/readback error after rename succeeded, leave the intact
+                // archive in place so idempotent replay can re-verify and publish `.manifest.json`
+                // without re-uploading multi-GB data or creating a WORM-locked orphan.
                 return Err(err);
             }
         }

@@ -252,6 +252,7 @@ pub async fn run_s3_audit_planned_with_cancel(
         allow_insecure_http: s3.allow_insecure_http,
         multipart_part_size_bytes: DEFAULT_S3_MULTIPART_PART_BYTES,
         ca_cert_path: s3.ca_cert_path.clone(),
+        outage_tolerance_secs: 30,
     })?;
     let target_scope = s3_cache_target_scope(s3)?;
     run_remote_audit_planned_with_cancel(

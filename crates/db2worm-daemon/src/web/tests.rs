@@ -695,6 +695,9 @@ async fn settings_ui_saves_and_validates_smb_encryption_remote_verify_and_test_u
         ("smb_adaptive_large_mtu_present", "1"),
         ("smb_parallel_streams", "4"),
         ("remote_verify_mode", "size_and_manifest_only"),
+        ("upload_outage_tolerance_secs", "900"),
+        ("override_stuck_part_breaker_present", "1"),
+        ("override_stuck_part_breaker", "1"),
         ("subdir", "DB2WORM"),
     ]);
     let save_ok = client
@@ -717,6 +720,8 @@ async fn settings_ui_saves_and_validates_smb_encryption_remote_verify_and_test_u
         snap.storage.remote_verify_mode,
         RemoteVerifyMode::SizeAndManifestOnly
     );
+    assert_eq!(snap.storage.upload_outage_tolerance_secs, 900);
+    assert!(snap.storage.override_stuck_part_breaker);
 
     let html = client
         .get(format!("{base}/settings"))
@@ -729,6 +734,9 @@ async fn settings_ui_saves_and_validates_smb_encryption_remote_verify_and_test_u
     assert!(html.contains("value=\"auto_in_tailscale\" selected"));
     assert!(html.contains("value=\"size_and_manifest_only\" selected"));
     assert!(html.contains("value=\"4\" selected"));
+    assert!(html.contains("name=\"upload_outage_tolerance_secs\""));
+    assert!(html.contains("value=\"900\""));
+    assert!(html.contains("id=\"override_stuck_part_breaker\""));
     assert!(html.contains("btn-ab-benchmark"));
 
     // 2. Submitting `auto_in_tailscale` under `offline_lan` MUST be rejected in BOTH

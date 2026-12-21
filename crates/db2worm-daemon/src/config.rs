@@ -184,6 +184,15 @@ pub struct StorageTargetConfig {
     pub smb_parallel_streams: u8,
     #[serde(default)]
     pub remote_verify_mode: RemoteVerifyMode,
+    /// Maximum consecutive seconds a storage transfer or startup connection may ride out
+    /// transient internet, Tailscale, or NAS outages (`0..=3600`, default `600` = 10 minutes).
+    /// Resets whenever transfer bytes advance; `0` disables inline outage retries.
+    #[serde(default = "default_upload_outage_tolerance_secs")]
+    pub upload_outage_tolerance_secs: u64,
+    /// Temporarily bypass the stuck-`.part` circuit breaker for FULL/DIFF uploads after inspecting
+    /// WORM-locked `.part` leftovers (`false` default; LOG backups are always exempt).
+    #[serde(default)]
+    pub override_stuck_part_breaker: bool,
     pub local_path: Option<PathBuf>,
     #[serde(default)]
     pub s3_endpoint: Option<String>,
@@ -218,6 +227,8 @@ impl Default for StorageTargetConfig {
             smb_adaptive_large_mtu: true,
             smb_parallel_streams: db2worm_storage::SMB_DEFAULT_PARALLEL_STREAMS,
             remote_verify_mode: RemoteVerifyMode::FullSha256,
+            upload_outage_tolerance_secs: db2worm_storage::DEFAULT_OUTAGE_TOLERANCE_SECS,
+            override_stuck_part_breaker: false,
             local_path: None,
             s3_endpoint: None,
             s3_region: None,
@@ -289,6 +300,10 @@ const fn default_true() -> bool {
 
 const fn default_smb_parallel_streams() -> u8 {
     db2worm_storage::SMB_DEFAULT_PARALLEL_STREAMS
+}
+
+const fn default_upload_outage_tolerance_secs() -> u64 {
+    db2worm_storage::DEFAULT_OUTAGE_TOLERANCE_SECS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -704,6 +719,13 @@ impl DaemonConfig {
                 "storage.smb_parallel_streams must be 1..={} (got {})",
                 db2worm_storage::SMB_MAX_PARALLEL_STREAMS,
                 self.storage.smb_parallel_streams
+            )));
+        }
+        if self.storage.upload_outage_tolerance_secs > db2worm_storage::MAX_OUTAGE_TOLERANCE_SECS {
+            return Err(ConfigError::Validation(format!(
+                "storage.upload_outage_tolerance_secs must be <= {} (got {})",
+                db2worm_storage::MAX_OUTAGE_TOLERANCE_SECS,
+                self.storage.upload_outage_tolerance_secs
             )));
         }
         if let Some(local) = self.storage.local_path.as_ref()
@@ -1408,6 +1430,8 @@ trust_server_certificate = true\n"
                     && !l.starts_with("remote_verify_mode")
                     && !l.starts_with("smb_adaptive_large_mtu")
                     && !l.starts_with("smb_parallel_streams")
+                    && !l.starts_with("upload_outage_tolerance_secs")
+                    && !l.starts_with("override_stuck_part_breaker")
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -1416,6 +1440,11 @@ trust_server_certificate = true\n"
             parsed_legacy.storage.smb_transport_encryption,
             SmbTransportEncryption::Required
         );
+        assert_eq!(
+            parsed_legacy.storage.upload_outage_tolerance_secs,
+            db2worm_storage::DEFAULT_OUTAGE_TOLERANCE_SECS
+        );
+        assert!(!parsed_legacy.storage.override_stuck_part_breaker);
         assert_eq!(
             parsed_legacy.storage.remote_verify_mode,
             RemoteVerifyMode::FullSha256
@@ -1440,6 +1469,24 @@ trust_server_certificate = true\n"
         streams_over.storage.smb_parallel_streams = db2worm_storage::SMB_MAX_PARALLEL_STREAMS + 1;
         assert!(streams_over.validate().is_err());
 
+        // upload_outage_tolerance_secs boundary checks (0..=3600)
+        assert_eq!(
+            default_cfg.storage.upload_outage_tolerance_secs,
+            db2worm_storage::DEFAULT_OUTAGE_TOLERANCE_SECS
+        );
+        assert!(!default_cfg.storage.override_stuck_part_breaker);
+        let mut outage_zero = default_cfg.clone();
+        outage_zero.storage.upload_outage_tolerance_secs = 0;
+        assert!(outage_zero.validate().is_ok());
+        let mut outage_max = default_cfg.clone();
+        outage_max.storage.upload_outage_tolerance_secs =
+            db2worm_storage::MAX_OUTAGE_TOLERANCE_SECS;
+        assert!(outage_max.validate().is_ok());
+        let mut outage_over = default_cfg.clone();
+        outage_over.storage.upload_outage_tolerance_secs =
+            db2worm_storage::MAX_OUTAGE_TOLERANCE_SECS + 1;
+        assert!(outage_over.validate().is_err());
+
         // TailscaleStrict + AutoInTailscale + literal Tailscale IPv4 or IPv6 succeeds
         let ok_v4 = DaemonConfig {
             network_profile: NetworkProfile::TailscaleStrict,
@@ -1449,6 +1496,8 @@ trust_server_certificate = true\n"
                 smb_adaptive_large_mtu: false,
                 smb_parallel_streams: 4,
                 remote_verify_mode: RemoteVerifyMode::SizeAndManifestOnly,
+                upload_outage_tolerance_secs: 900,
+                override_stuck_part_breaker: true,
                 ..Default::default()
             },
             ..Default::default()
@@ -1465,6 +1514,8 @@ trust_server_certificate = true\n"
             roundtrip.storage.remote_verify_mode,
             RemoteVerifyMode::SizeAndManifestOnly
         );
+        assert_eq!(roundtrip.storage.upload_outage_tolerance_secs, 900);
+        assert!(roundtrip.storage.override_stuck_part_breaker);
 
         let mut ok_v6 = ok_v4.clone();
         ok_v6.storage.smb_unc = Some(r"\\[fd7a:115c:a1e0::1]\sqlbackup".to_string());

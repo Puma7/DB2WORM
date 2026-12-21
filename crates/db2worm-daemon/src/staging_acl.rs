@@ -72,22 +72,88 @@ pub fn validate_windows_account_name(account: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// Normalizes a Windows service account name returned by `sc.exe qc` into an `icacls`-compatible identity.
+const WELL_KNOWN_SYSTEM_ALIASES: &[&str] = &[
+    r"nt authority\system",
+    "localsystem",
+    r".\localsystem",
+    "nt-autorität\\system",
+    "nt-autorit\u{fffd}t\\system",
+    "nt-autoritaet\\system",
+    "*s-1-5-18",
+    "s-1-5-18",
+];
+const WELL_KNOWN_LOCAL_SERVICE_ALIASES: &[&str] = &[
+    r"nt authority\local service",
+    r"nt authority\localservice",
+    "localservice",
+    "nt-autorität\\lokaler dienst",
+    "nt-autorit\u{fffd}t\\lokaler dienst",
+    "nt-autoritaet\\lokaler dienst",
+    "*s-1-5-19",
+    "s-1-5-19",
+];
+const WELL_KNOWN_NETWORK_SERVICE_ALIASES: &[&str] = &[
+    r"nt authority\network service",
+    r"nt authority\networkservice",
+    "networkservice",
+    "nt-autorität\\netzwerkdienst",
+    "nt-autorit\u{fffd}t\\netzwerkdienst",
+    "nt-autoritaet\\netzwerkdienst",
+    "*s-1-5-20",
+    "s-1-5-20",
+];
+
+fn match_well_known_windows_account(
+    raw: &str,
+) -> Option<(&'static str, &'static str, &'static [&'static str])> {
+    let lower = raw.trim().to_lowercase();
+    if WELL_KNOWN_SYSTEM_ALIASES.contains(&lower.as_str()) {
+        return Some((
+            r"NT AUTHORITY\SYSTEM",
+            "*S-1-5-18",
+            WELL_KNOWN_SYSTEM_ALIASES,
+        ));
+    }
+    if WELL_KNOWN_LOCAL_SERVICE_ALIASES.contains(&lower.as_str()) {
+        return Some((
+            r"NT AUTHORITY\LOCAL SERVICE",
+            "*S-1-5-19",
+            WELL_KNOWN_LOCAL_SERVICE_ALIASES,
+        ));
+    }
+    if WELL_KNOWN_NETWORK_SERVICE_ALIASES.contains(&lower.as_str()) {
+        return Some((
+            r"NT AUTHORITY\NETWORK SERVICE",
+            "*S-1-5-20",
+            WELL_KNOWN_NETWORK_SERVICE_ALIASES,
+        ));
+    }
+    None
+}
+
+/// Maps well-known Windows built-in service accounts (`SYSTEM`, `LOCAL SERVICE`, `NETWORK SERVICE`,
+/// including German localized forms) to locale-independent `icacls.exe` Well-Known SIDs
+/// (`*S-1-5-18`, `*S-1-5-19`, `*S-1-5-20`) so grants succeed on non-English Windows Server editions.
+/// Virtual service accounts (`NT SERVICE\MSSQLSERVER`, `NT SERVICE\MSSQL$INSTANCE`) and custom
+/// domain accounts are returned unchanged.
+#[must_use]
+pub fn windows_icacls_grant_principal(account: &str) -> String {
+    if let Some((_, sid, _)) = match_well_known_windows_account(account) {
+        return sid.to_string();
+    }
+    account.trim().to_string()
+}
+
+/// Normalizes a Windows service account name returned by `sc.exe qc` into a canonical ASCII identity
+/// (mapping English, German localized, and SID forms of well-known service accounts).
 #[must_use]
 pub fn normalize_windows_service_account(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "localsystem" || lower == r".\localsystem" {
-        return Some(r"NT AUTHORITY\SYSTEM".to_string());
-    }
-    if lower == r"nt authority\networkservice" || lower == "networkservice" {
-        return Some(r"NT AUTHORITY\NETWORK SERVICE".to_string());
-    }
-    if lower == r"nt authority\localservice" || lower == "localservice" {
-        return Some(r"NT AUTHORITY\LOCAL SERVICE".to_string());
+    if let Some((canonical, _, _)) = match_well_known_windows_account(trimmed) {
+        return Some(canonical.to_string());
     }
     validate_windows_account_name(trimmed)
         .ok()
@@ -109,25 +175,36 @@ pub fn parse_sc_qc_service_start_name(stdout: &str) -> Option<String> {
 
 /// Parses Windows `icacls.exe <dir>` output and returns `true` only when `account` holds
 /// inherited (`(OI)` + `(CI)`) Modify/Full/Write access and NO explicit `DENY` ACE.
+/// Matches English, German (`NT-AUTORITÄT\...`, both UTF-8 and OEM CP850 lossy decoding), and
+/// Well-Known SID representations for built-in service accounts.
 #[must_use]
 pub fn parse_icacls_has_modify_for_account(icacls_stdout: &str, account: &str) -> bool {
     let Some(norm) = normalize_windows_service_account(account) else {
         return false;
     };
-    let needle = format!("{}:", norm.to_ascii_lowercase());
+    let needles: Vec<String> =
+        if let Some((_, _, aliases)) = match_well_known_windows_account(&norm) {
+            aliases.iter().map(|a| format!("{a}:")).collect()
+        } else {
+            vec![format!("{}:", norm.to_lowercase())]
+        };
     let mut saw_allow = false;
     let mut saw_deny = false;
 
     for line in icacls_stdout.lines() {
-        let lower = line.to_ascii_lowercase();
-        let Some(pos) = lower.find(&needle) else {
+        let lower = line.to_lowercase();
+        let matched = needles.iter().find_map(|needle| {
+            let pos = lower.find(needle.as_str())?;
+            // Ensure we didn't match a suffix of another account name (preceded by start-of-line or space).
+            if pos > 0 && !lower.as_bytes()[pos - 1].is_ascii_whitespace() {
+                return None;
+            }
+            Some(&lower[pos + needle.len()..])
+        });
+        let Some(rest) = matched else {
             continue;
         };
-        // Ensure we didn't match a suffix of another account name (preceded by start-of-line or space).
-        if pos > 0 && !lower.as_bytes()[pos - 1].is_ascii_whitespace() {
-            continue;
-        }
-        let perms = lower[pos + needle.len()..].trim();
+        let perms = rest.trim();
         if perms.contains("(deny)") || perms.contains("(n)") {
             saw_deny = true;
             continue;
@@ -401,7 +478,8 @@ pub fn format_staging_acl_fix_command(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(r"NT SERVICE\MSSQLSERVER");
-        format!("icacls '{staging_str}' /grant '{acct}:(OI)(CI)M'")
+        let principal = windows_icacls_grant_principal(acct);
+        format!("icacls \"{staging_str}\" /grant \"{principal}:(OI)(CI)M\"")
     } else {
         let acct = account
             .map(str::trim)
@@ -733,7 +811,8 @@ fn apply_mssql_staging_acl_windows(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
         .join("System32");
-    let grant_arg = format!("{valid_acct}:(OI)(CI)M");
+    let grant_principal = windows_icacls_grant_principal(valid_acct);
+    let grant_arg = format!("{grant_principal}:(OI)(CI)M");
     let out = match std::process::Command::new(sys32.join("icacls.exe"))
         .arg(staging_root)
         .arg("/grant")
@@ -1119,7 +1198,58 @@ other::---
             "nobody"
         ));
 
-        // Fix command formatting (Windows vs Linux nested vs Linux external)
+        // German Windows Server 2019 localized `icacls` output (both UTF-8 & OEM CP850 lossy U+FFFD)
+        let german_icacls = "\
+C:\\ProgramData\\DB2WORM\\data\\staging NT-AUTORITÄT\\NETZWERKDIENST:(OI)(CI)(M)
+                                    NT-AUTORIT\u{fffd}T\\SYSTEM:(I)(OI)(CI)(F)
+                                    *S-1-5-19:(OI)(CI)(M)
+";
+        assert!(parse_icacls_has_modify_for_account(
+            german_icacls,
+            r"NT AUTHORITY\NETWORK SERVICE"
+        ));
+        assert!(parse_icacls_has_modify_for_account(
+            german_icacls,
+            "NetworkService"
+        ));
+        assert!(parse_icacls_has_modify_for_account(
+            german_icacls,
+            "LocalSystem"
+        ));
+        assert!(parse_icacls_has_modify_for_account(
+            german_icacls,
+            r"NT AUTHORITY\LOCAL SERVICE"
+        ));
+        assert_eq!(
+            windows_icacls_grant_principal(r"NT AUTHORITY\SYSTEM"),
+            "*S-1-5-18"
+        );
+        assert_eq!(
+            windows_icacls_grant_principal(r"NT AUTHORITY\LOCAL SERVICE"),
+            "*S-1-5-19"
+        );
+        assert_eq!(
+            windows_icacls_grant_principal(r"NT AUTHORITY\NETWORK SERVICE"),
+            "*S-1-5-20"
+        );
+        assert_eq!(
+            windows_icacls_grant_principal("NT-AUTORITÄT\\NETZWERKDIENST"),
+            "*S-1-5-20"
+        );
+        assert_eq!(
+            windows_icacls_grant_principal(r"NT SERVICE\MSSQL$WAWISERVER"),
+            r"NT SERVICE\MSSQL$WAWISERVER"
+        );
+        let german_deny = "\
+C:\\staging NT-AUTORITÄT\\NETZWERKDIENST:(OI)(CI)(M)
+            NT-AUTORITÄT\\NETZWERKDIENST:(DENY)(W)
+";
+        assert!(!parse_icacls_has_modify_for_account(
+            german_deny,
+            r"NT AUTHORITY\NETWORK SERVICE"
+        ));
+
+        // Fix command formatting (Windows double-quoted cmd/SID vs Linux nested vs Linux external)
         assert_eq!(
             format_staging_acl_fix_command(
                 Path::new(r"C:\ProgramData\DB2WORM\data\staging"),
@@ -1127,7 +1257,16 @@ other::---
                 Some(r"NT SERVICE\MSSQL$WAWISERVER"),
                 true,
             ),
-            "icacls 'C:\\ProgramData\\DB2WORM\\data\\staging' /grant 'NT SERVICE\\MSSQL$WAWISERVER:(OI)(CI)M'"
+            "icacls \"C:\\ProgramData\\DB2WORM\\data\\staging\" /grant \"NT SERVICE\\MSSQL$WAWISERVER:(OI)(CI)M\""
+        );
+        assert_eq!(
+            format_staging_acl_fix_command(
+                Path::new(r"C:\ProgramData\DB2WORM\data\staging"),
+                Path::new(r"C:\ProgramData\DB2WORM\data"),
+                Some(r"NT AUTHORITY\NETWORK SERVICE"),
+                true,
+            ),
+            "icacls \"C:\\ProgramData\\DB2WORM\\data\\staging\" /grant \"*S-1-5-20:(OI)(CI)M\""
         );
         let linux_nested = format_staging_acl_fix_command(
             Path::new("/var/lib/db2worm/staging"),

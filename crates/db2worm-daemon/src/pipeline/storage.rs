@@ -6,17 +6,39 @@ pub async fn open_configured_storage(
     cfg: &DaemonConfig,
     smb_password: Option<&SecretString>,
 ) -> Result<Box<dyn StorageBackend>, PipelineError> {
-    open_configured_storage_with_s3_override(cfg, smb_password, None).await
+    open_configured_storage_inner(cfg, smb_password, None, None).await
 }
 
 /// Same as [`open_configured_storage`], with optional in-memory one-time S3 credentials
-/// `(access_key, secret_key)` so Web UI / Wizard connectivity tests can probe unsaved S3
-/// endpoints without exposing stored daemon Vault/env credentials (#92).
+/// `(access_key, secret_key)` so disaster-restore jobs can use unsaved S3 credentials (#92).
 pub async fn open_configured_storage_with_s3_override(
     cfg: &DaemonConfig,
     smb_password: Option<&SecretString>,
     s3_keys_override: Option<(&SecretString, &SecretString)>,
 ) -> Result<Box<dyn StorageBackend>, PipelineError> {
+    open_configured_storage_inner(cfg, smb_password, s3_keys_override, None).await
+}
+
+/// Fail-fast interactive storage factory (`outage_tolerance_secs = 0`) for UI connectivity tests,
+/// WORM probes, doctor checks, wizard scans, and upload benchmarks so mistyped IPs or unreachable
+/// hosts fail promptly instead of waiting out the background 10-minute outage budget.
+pub async fn open_configured_storage_interactive(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+    s3_keys_override: Option<(&SecretString, &SecretString)>,
+) -> Result<Box<dyn StorageBackend>, PipelineError> {
+    open_configured_storage_inner(cfg, smb_password, s3_keys_override, Some(0)).await
+}
+
+async fn open_configured_storage_inner(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+    s3_keys_override: Option<(&SecretString, &SecretString)>,
+    outage_tolerance_override: Option<u64>,
+) -> Result<Box<dyn StorageBackend>, PipelineError> {
+    let outage_tolerance_secs = outage_tolerance_override
+        .unwrap_or(cfg.storage.upload_outage_tolerance_secs)
+        .min(db2worm_storage::MAX_OUTAGE_TOLERANCE_SECS);
     if let Some(local) = &cfg.storage.local_path {
         return Ok(Box::new(LocalStorageBackend::new(local)?));
     }
@@ -98,6 +120,7 @@ pub async fn open_configured_storage_with_s3_override(
             // `0` activates adaptive S3 multipart sizing (8 MiB < 10 GiB, 16 MiB >= 10 GiB).
             multipart_part_size_bytes: 0,
             ca_cert_path: cfg.storage.s3_ca_cert_path.clone(),
+            outage_tolerance_secs,
         })?;
         return Ok(Box::new(s3));
     }
@@ -124,6 +147,7 @@ pub async fn open_configured_storage_with_s3_override(
         .storage
         .smb_parallel_streams
         .clamp(1, SMB_MAX_PARALLEL_STREAMS);
+    smb_cfg.outage_tolerance_secs = outage_tolerance_secs;
     Ok(Box::new(Smb3StorageBackend::connect(&smb_cfg).await?))
 }
 

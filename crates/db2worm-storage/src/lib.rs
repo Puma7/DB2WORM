@@ -4,6 +4,7 @@ pub mod local;
 pub mod profiles;
 mod progress;
 pub mod protocol;
+pub mod retry;
 pub mod s3;
 pub mod smb3;
 
@@ -18,6 +19,9 @@ pub use protocol::{
     DEFAULT_MAX_STUCK_PART_BYTES, DEFAULT_PART_STALE_AGE_SECS, UploadOptions, UploadOutcome,
     WormProbeResult, reconstruct_manifests_in_dir, run_worm_probe, upload_backup_atomic,
     upload_backup_atomic_with_options, upload_backup_atomic_with_progress,
+};
+pub use retry::{
+    DEFAULT_OUTAGE_TOLERANCE_SECS, MAX_OUTAGE_TOLERANCE_SECS, OutageBudget, OutageRetryPolicy,
 };
 pub use s3::{
     DEFAULT_S3_MULTIPART_PART_BYTES, ListObjectsPage, ObjectLockStatus, ObjectVersionEntry,
@@ -703,6 +707,7 @@ mod tests {
             inner: LocalStorageBackend,
             corrupt_archive_byte: bool,
             truncate_manifest: bool,
+            fail_readback_io: bool,
         }
 
         #[async_trait::async_trait]
@@ -748,6 +753,21 @@ mod tests {
             async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
                 self.inner.delete_file(r).await
             }
+            async fn compute_remote_sha256_with_progress(
+                &self,
+                r: &str,
+                on_progress: Option<TransferProgressCallback>,
+            ) -> Result<(String, u64), StorageError> {
+                if self.fail_readback_io {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "transient readback timeout",
+                    )));
+                }
+                self.inner
+                    .compute_remote_sha256_with_progress(r, on_progress)
+                    .await
+            }
         }
 
         let staging = tempdir().unwrap();
@@ -760,6 +780,7 @@ mod tests {
             inner: LocalStorageBackend::new(nas1.path()).unwrap(),
             corrupt_archive_byte: true,
             truncate_manifest: false,
+            fail_readback_io: false,
         };
         let flip_err = upload_backup_atomic(&flip_backend, "DB2WORM", &archive, &manifest)
             .await
@@ -802,11 +823,41 @@ mod tests {
             .is_ok()
         );
 
+        // Transient readback I/O error after rename MUST preserve the intact renamed archive
+        // (never delete it) while refusing to publish `.manifest.json` so idempotent replay can finish!
+        let nas_io = tempdir().unwrap();
+        let io_backend = CorruptingBackend {
+            inner: LocalStorageBackend::new(nas_io.path()).unwrap(),
+            corrupt_archive_byte: false,
+            truncate_manifest: false,
+            fail_readback_io: true,
+        };
+        let m_io = sample_manifest(&archive, "readback_io.7z");
+        let io_err = upload_backup_atomic(&io_backend, "DB2WORM", &archive, &m_io)
+            .await
+            .unwrap_err();
+        assert!(matches!(io_err, StorageError::Io(_)));
+        assert_eq!(
+            io_backend
+                .file_size("DB2WORM/eazybusiness/FULL/readback_io.7z")
+                .await
+                .unwrap(),
+            Some(m_io.archive_size_bytes)
+        );
+        assert_eq!(
+            io_backend
+                .file_size("DB2WORM/eazybusiness/FULL/readback_io.7z.manifest.json")
+                .await
+                .unwrap(),
+            None
+        );
+
         let nas2 = tempdir().unwrap();
         let trunc_backend = CorruptingBackend {
             inner: LocalStorageBackend::new(nas2.path()).unwrap(),
             corrupt_archive_byte: false,
             truncate_manifest: true,
+            fail_readback_io: false,
         };
         let trunc_err = upload_backup_atomic(&trunc_backend, "DB2WORM", &archive, &manifest)
             .await
@@ -1964,6 +2015,7 @@ mod tests {
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
             ca_cert_path: None,
+            outage_tolerance_secs: 1,
         })
         .unwrap();
         assert!(backend.supports_atomic_direct_put());
@@ -2074,6 +2126,7 @@ mod tests {
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
             ca_cert_path: None,
+            outage_tolerance_secs: 1,
         })
         .unwrap();
         gov_backend
@@ -2115,6 +2168,7 @@ mod tests {
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
             ca_cert_path: None,
+            outage_tolerance_secs: 1,
         })
         .unwrap();
         // Uploading to an unlocked (Standard) S3 bucket MUST clear any pre-filled `worm_lock_until_utc`!

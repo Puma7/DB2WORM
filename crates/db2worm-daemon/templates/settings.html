@@ -700,6 +700,26 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </select>
     </div>
 
+    <div class="field-grid-2" style="margin-top:12px;">
+      <div class="field">
+        <label class="field-label" for="upload_outage_tolerance_secs">
+          {% if is_de %}Ausfall-Toleranz bei Verbindungsabbrüchen (Sek.){% else %}Network Outage Tolerance (Seconds){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wie viele Sekunden am Stück ein laufender Upload, Download oder Verbindungsaufbau bei Internet-, Router- oder Tailscale-Abbrüchen automatisch wartet und exakt am letzten Offset fortsetzt (0–3600 s, Standard: 600 s = 10 Minuten). Nach jedem übertragenen Block startet das Zeitfenster neu. 0 = sofort abbrechen (Fail-Fast).{% else %}Maximum consecutive seconds an active upload, download, or startup connection will automatically ride out Internet, ISP router, or Tailscale outages and resume from the last acknowledged byte offset (0–3600 s, default: 600 s = 10 minutes). Resets whenever bytes advance; 0 = fail fast.{% endif %}">?</span>
+        </label>
+        <input id="upload_outage_tolerance_secs" type="number" name="upload_outage_tolerance_secs" min="0" max="3600" value="{{ cfg_upload_outage_tolerance_secs }}" />
+      </div>
+      <div class="field" style="display:flex; flex-direction:column; justify-content:center;">
+        <input type="hidden" name="override_stuck_part_breaker_present" value="1" />
+        <label class="check-row" for="override_stuck_part_breaker" style="margin-top:18px;">
+          <input id="override_stuck_part_breaker" type="checkbox" name="override_stuck_part_breaker" value="1"{% if cfg_override_stuck_part_breaker %} checked{% endif %} />
+          <span>
+            {% if is_de %}Stuck-<code>.part</code>-Schutzschalter übersteuern (nur temporär){% else %}Override Stuck-<code>.part</code> Circuit Breaker (temporary only){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Standard: Aus. Verhindert bei WORM-gesperrten .part-Restdateien, dass kaputte Uploads das NAS volllaufen lassen (LOG-Backups sind davon immer ausgenommen). Nur kurzzeitig aktivieren, wenn alte WORM-.part-Reste geprüft wurden und neue FULL/DIFF-Backups sofort weiterlaufen sollen.{% else %}Default: Off. Prevents repeated broken uploads from filling WORM storage with locked .part leftovers (LOG backups are always exempt). Enable only temporarily after inspecting locked .part leftovers so FULL/DIFF backups can proceed immediately.{% endif %}">?</span>
+          </span>
+        </label>
+      </div>
+    </div>
+
     <div class="btn-row">
       <button type="button" class="btn-secondary" id="btn-test-storage" onclick="testStorageConnection()" data-tip="{% if is_de %}Prüft Netzwerk-Gate, Anmeldung und Ordnerzugriff mit den aktuell eingetragenen Werten (ohne WORM-Dateien anzulegen){% else %}Tests network gate, credentials, and folder access using the current form values (without creating locked WORM files){% endif %}">
         {% if is_de %}Speicherverbindung testen{% else %}Test Storage Connection{% endif %}

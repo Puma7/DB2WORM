@@ -978,18 +978,46 @@ async fn multi_db_pending_log_isolation_raw_replay_flat_layout_and_after_hook_sa
         breaker_err,
         PipelineError::Storage(db2worm_storage::StorageError::CircuitBreakerTripped { .. })
     ));
-    let full_replayed = replay_pending_uploads_with_options(
+    // 3c) While the pending FULL is blocked by 3 stuck `.part` files, a scheduled LOG backup
+    //     for the SAME database MUST still succeed (never starving SQL Server `.ldf` truncation!),
+    //     and setting `cfg.storage.override_stuck_part_breaker = true` unblocks the pending FULL!
+    let log_not_starved_opts = PipelineExecutionOptions {
+        preflight_already_verified: false,
+        ..raw_flat_opts.clone()
+    };
+    let log_out = execute_backup_pipeline_with_options(
         &cfg,
+        &producer,
+        None,
+        &backend,
+        &catalog,
+        "db_full_breaker",
+        BackupKind::Log,
+        false,
+        1024,
+        None,
+        WormProtectionLevel::Configured,
+        &guard,
+        &log_not_starved_opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(log_out.manifest.backup_kind, BackupKind::Log);
+    // Pending FULL record is still preserved for recovery once override is toggled!
+    assert_eq!(
+        list_pending_uploads(&cfg.data_dir, Some("db_full_breaker")).len(),
+        1
+    );
+    let mut cfg_override = cfg.clone();
+    cfg_override.storage.override_stuck_part_breaker = true;
+    let full_replayed = replay_pending_uploads(
+        &cfg_override,
         None,
         &backend,
         &catalog,
         Some("db_full_breaker"),
         None,
-        None,
         WormProtectionLevel::Configured,
-        None,
-        None,
-        true,
     )
     .await
     .unwrap();
