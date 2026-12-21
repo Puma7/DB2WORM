@@ -1585,6 +1585,15 @@ trust_server_certificate = true\n"
             ..Default::default()
         };
         assert!(ok_075_threads.validate().is_ok());
+        let ok_min_threads = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                audit_threads: Some(1),
+                decode_threads: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(ok_min_threads.validate().is_ok());
 
         // Disabled beta returns None for backup resolution and restore resolution when not installed
         let disabled = DaemonConfig::default();

@@ -2515,13 +2515,15 @@ impl Drop for ScratchDirGuard {
 fn create_private_scratch_dir(parent: &Path) -> Result<ScratchDirGuard, LzLabError> {
     std::fs::create_dir_all(parent)?;
     let path = parent.join(format!(".db2worm_lzlab_rec_{}", OperationId::new()));
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
     }
-    builder.create(&path)?;
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(&path)?;
+    }
     Ok(ScratchDirGuard(path))
 }
 
