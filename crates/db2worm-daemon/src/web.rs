@@ -11840,6 +11840,8 @@ struct SetupTemplate {
     cfg_s3_endpoint: String,
     cfg_s3_region: String,
     cfg_s3_bucket: String,
+    s3_access_key_env: String,
+    s3_secret_key_env: String,
     cfg_local_path: String,
     cfg_subdir: String,
     cfg_quota_gb: u64,
@@ -12099,6 +12101,22 @@ async fn setup_wizards_handler(
             .clone()
             .unwrap_or_else(|| "us-east-1".to_string()),
         cfg_s3_bucket: cfg_for_bg.storage.s3_bucket.clone().unwrap_or_default(),
+        s3_access_key_env: cfg_for_bg
+            .storage
+            .s3_access_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DB2WORM_S3_ACCESS_KEY")
+            .to_string(),
+        s3_secret_key_env: cfg_for_bg
+            .storage
+            .s3_secret_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DB2WORM_S3_SECRET_KEY")
+            .to_string(),
         cfg_local_path: cfg_for_bg
             .storage
             .local_path

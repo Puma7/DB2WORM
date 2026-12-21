@@ -1803,7 +1803,7 @@ mod tests {
         }
 
         // Verify `load_newest_first` preserves newest-first ordering across appended records.
-        let order_tmp = tempdir().unwrap();
+        let order_tmp = tempfile::tempdir().unwrap();
         let mut older = rec.clone();
         older.id = OperationId::new();
         older.seven_zip_version = "older-entry".to_string();

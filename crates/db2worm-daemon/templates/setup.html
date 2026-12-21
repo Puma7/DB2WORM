@@ -7,6 +7,8 @@
      data-theme="{{ theme }}"
      data-detected-os="{{ detected_os }}"
      data-tg-env="{{ telegram_token_env }}"
+     data-s3-ak-env="{{ s3_access_key_env }}"
+     data-s3-sk-env="{{ s3_secret_key_env }}"
      data-catalog="{{ catalog_dbs_json }}"></div>
 
 <!-- ==================== VIEW 1: 3-WIZARD HUB ==================== -->
@@ -508,19 +510,19 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
             <div class="field">
-              <label class="field-label" for="w1_s3_ak">S3 Access Key (<code>DB2WORM_S3_ACCESS_KEY</code>)</label>
+              <label class="field-label" for="w1_s3_ak">S3 Access Key (<code>{{ s3_access_key_env }}</code>)</label>
               <div class="pw-input-row">
                 <input id="w1_s3_ak" type="password" autocomplete="new-password" placeholder="Access Key ID…" />
                 <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w1_s3_ak" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
-                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_S3_ACCESS_KEY', 'w1_s3_ak', 'w1-st-vault-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_AK_ENV, 'w1_s3_ak', 'w1-st-vault-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
               </div>
             </div>
             <div class="field">
-              <label class="field-label" for="w1_s3_sk">S3 Secret Key (<code>DB2WORM_S3_SECRET_KEY</code>)</label>
+              <label class="field-label" for="w1_s3_sk">S3 Secret Key (<code>{{ s3_secret_key_env }}</code>)</label>
               <div class="pw-input-row">
                 <input id="w1_s3_sk" type="password" autocomplete="new-password" placeholder="Secret Access Key…" />
                 <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w1_s3_sk" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
-                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_S3_SECRET_KEY', 'w1_s3_sk', 'w1-st-vault-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_SK_ENV, 'w1_s3_sk', 'w1-st-vault-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
               </div>
             </div>
           </div>
@@ -826,19 +828,19 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
             <div class="field">
-              <label class="field-label" for="w2_s3_ak">S3 Access Key (<code>DB2WORM_S3_ACCESS_KEY</code>)</label>
+              <label class="field-label" for="w2_s3_ak">S3 Access Key (<code>{{ s3_access_key_env }}</code>)</label>
               <div class="pw-input-row">
                 <input id="w2_s3_ak" type="password" autocomplete="new-password" placeholder="Read-Only Access Key ID…" />
                 <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w2_s3_ak" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
-                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_S3_ACCESS_KEY', 'w2_s3_ak', 'w2-st-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_AK_ENV, 'w2_s3_ak', 'w2-st-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
               </div>
             </div>
             <div class="field">
-              <label class="field-label" for="w2_s3_sk">S3 Secret Key (<code>DB2WORM_S3_SECRET_KEY</code>)</label>
+              <label class="field-label" for="w2_s3_sk">S3 Secret Key (<code>{{ s3_secret_key_env }}</code>)</label>
               <div class="pw-input-row">
                 <input id="w2_s3_sk" type="password" autocomplete="new-password" placeholder="Read-Only Secret Key…" />
                 <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w2_s3_sk" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
-                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_S3_SECRET_KEY', 'w2_s3_sk', 'w2-st-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_SK_ENV, 'w2_s3_sk', 'w2-st-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
               </div>
             </div>
           </div>
@@ -1189,19 +1191,19 @@ ELSE
         <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
             <div class="field">
-              <label class="field-label" for="w3_s3_ak">S3 Access Key (<code>DB2WORM_S3_ACCESS_KEY</code>)</label>
+              <label class="field-label" for="w3_s3_ak">S3 Access Key (<code>{{ s3_access_key_env }}</code>)</label>
               <div class="pw-input-row">
                 <input id="w3_s3_ak" type="password" autocomplete="new-password" placeholder="Access Key ID…" />
                 <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w3_s3_ak" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
-                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_S3_ACCESS_KEY', 'w3_s3_ak', 'w3-scan-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_AK_ENV, 'w3_s3_ak', 'w3-scan-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
               </div>
             </div>
             <div class="field">
-              <label class="field-label" for="w3_s3_sk">S3 Secret Key (<code>DB2WORM_S3_SECRET_KEY</code>)</label>
+              <label class="field-label" for="w3_s3_sk">S3 Secret Key (<code>{{ s3_secret_key_env }}</code>)</label>
               <div class="pw-input-row">
                 <input id="w3_s3_sk" type="password" autocomplete="new-password" placeholder="Secret Access Key…" />
                 <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w3_s3_sk" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
-                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_S3_SECRET_KEY', 'w3_s3_sk', 'w3-scan-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_SK_ENV, 'w3_s3_sk', 'w3-scan-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
               </div>
             </div>
           </div>
@@ -1522,6 +1524,8 @@ ELSE
   const LANG = BOOT.dataset.lang || 'en';
   const THEME = BOOT.dataset.theme || 'light';
   const TG_ENV = BOOT.dataset.tgEnv || 'DB2WORM_TELEGRAM_BOT_TOKEN';
+  const S3_AK_ENV = BOOT.dataset.s3AkEnv || 'DB2WORM_S3_ACCESS_KEY';
+  const S3_SK_ENV = BOOT.dataset.s3SkEnv || 'DB2WORM_S3_SECRET_KEY';
   let CATALOG_DBS = [];
   try { CATALOG_DBS = JSON.parse(BOOT.dataset.catalog || '[]'); } catch (_) { CATALOG_DBS = []; }
 
