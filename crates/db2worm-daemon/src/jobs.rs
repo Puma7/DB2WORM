@@ -152,6 +152,7 @@ impl DbmsConnectionConfig {
             sql_server_staging_dir: self.sql_server_staging_dir.clone(),
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: options.pg_backup_mode,
             sql_compress: options.sql_compression == SqlServerCompressionMode::Compress,
             enabled: self.enabled,
         }
@@ -392,6 +393,9 @@ pub struct JobOptionsConfig {
     pub broken_chain_behavior: BrokenChainBehavior,
     /// Optional secondary local backup folder destination alongside primary WORM storage.
     pub local_backup_copy_dir: Option<PathBuf>,
+    /// PostgreSQL backup engine mode (`logical_dump` default vs opt-in `physical_base_and_wal` for WAL-PITR).
+    #[serde(default)]
+    pub pg_backup_mode: crate::config::PostgreSqlBackupMode,
 }
 
 impl Default for JobOptionsConfig {
@@ -410,6 +414,7 @@ impl Default for JobOptionsConfig {
             sql_compression: SqlServerCompressionMode::DoNotCompress,
             broken_chain_behavior: BrokenChainBehavior::GenerateError,
             local_backup_copy_dir: None,
+            pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
         }
     }
 }
@@ -3120,6 +3125,7 @@ mod tests {
             sql_server_staging_dir: conn.sql_server_staging_dir.clone(),
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
             sql_compress: false,
             enabled: true,
         };
@@ -3813,6 +3819,7 @@ mod tests {
                 recovery_sidecar: None,
                 lzlab_variant: None,
                 worm_lock_until_utc: None,
+                pg_pitr: None,
             };
             cat.record_backup(&cfg.storage.target_id, "DB2WORM/ERP/test.7z", &m)
                 .unwrap();
@@ -3912,6 +3919,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         cat.record_backup("legacy-other-nas", "DB2WORM/OldDB/old.7z", &old_m)
             .unwrap();
@@ -3993,6 +4001,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         let ms_small_id = db2worm_core::BackupId::new();
         let ms_small_base = db2worm_core::BackupManifest::build_base_name(
@@ -4029,6 +4038,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         let mixed_cat_dir = tempfile::tempdir().unwrap();
         let mixed_cat = CatalogStore::open(&mixed_cat_dir.path().join("m.db")).unwrap();
@@ -4059,6 +4069,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
             sql_compress: false,
             enabled: true,
         });
@@ -4076,6 +4087,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
             sql_compress: false,
             enabled: true,
         });
@@ -4111,6 +4123,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
             sql_compress: false,
             enabled: true,
         });
@@ -4257,6 +4270,7 @@ mod tests {
                 recovery_sidecar: None,
                 lzlab_variant: None,
                 worm_lock_until_utc: None,
+                pg_pitr: None,
             }
         };
         partial_cat
@@ -4569,6 +4583,7 @@ mod tests {
                 recovery_sidecar: sc,
                 lzlab_variant: None,
                 worm_lock_until_utc: None,
+                pg_pitr: None,
             }
         };
 

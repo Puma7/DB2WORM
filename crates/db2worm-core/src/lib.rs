@@ -22,8 +22,8 @@ pub use i18n::{Locale, MessageKey, translate};
 pub use manifest::{
     BackupManifest, INTERNAL_STORAGE_DIRS, MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION,
     MANIFEST_SCHEMA_VERSION_V2, MsSqlLogicalFile, MsSqlLsnMetadata, PART_FILE_SUFFIX,
-    PgGlobalsStatus, RecoverySidecarMetadata, is_internal_storage_dir, sanitize_identifier,
-    validate_single_filename,
+    PgGlobalsStatus, PgPitrMetadata, RecoverySidecarMetadata, is_internal_storage_dir,
+    sanitize_identifier, validate_single_filename,
 };
 pub use observability::{ActionableError, AuditEvent, AuditOutcome, OperationId};
 pub use types::{
@@ -507,6 +507,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         }
     }
 
@@ -1098,6 +1099,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         assert!(base.validate().is_ok());
 
@@ -1117,7 +1119,7 @@ mod tests {
         bad_epoch.created_at_epoch += 1;
         assert!(bad_epoch.validate().is_err());
 
-        let mut bad_pg_lsn = base;
+        let mut bad_pg_lsn = base.clone();
         bad_pg_lsn.engine = DatabaseEngine::PostgreSql;
         bad_pg_lsn.mssql_lsn = Some(MsSqlLsnMetadata {
             backup_set_guid: "guid-1".to_string(),
@@ -1135,6 +1137,211 @@ mod tests {
             has_backup_checksums: Some(true),
         });
         assert!(bad_pg_lsn.validate().is_err());
+
+        // PgPitrMetadata validation: reject on MS SQL, Diff, timeline 0, bad segsize, mismatched kind/timeline/hex
+        let mut mssql_with_pitr = base.clone();
+        mssql_with_pitr.original_size_bytes = 4096;
+        mssql_with_pitr.archive_size_bytes = 2048;
+        mssql_with_pitr.pg_pitr = Some(PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: Some("000000010000000000000002".to_string()),
+            stop_wal: Some("000000010000000000000003".to_string()),
+            wal_segment_name: None,
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: Some(4096 + 4096),
+        });
+        assert!(mssql_with_pitr.validate().is_err());
+
+        let mut pg_full = mssql_with_pitr;
+        pg_full.engine = DatabaseEngine::PostgreSql;
+        assert!(pg_full.validate().is_ok());
+
+        for ok_total in [pg_full.original_size_bytes, i64::MAX as u64] {
+            let mut m = pg_full.clone();
+            m.pg_pitr.as_mut().unwrap().total_uncompressed_bytes = Some(ok_total);
+            assert!(
+                m.validate().is_ok(),
+                "expected total_uncompressed_bytes {ok_total} to pass"
+            );
+        }
+
+        for bad_total in [0u64, pg_full.original_size_bytes - 1, (i64::MAX as u64) + 1] {
+            let mut m = pg_full.clone();
+            m.pg_pitr.as_mut().unwrap().total_uncompressed_bytes = Some(bad_total);
+            assert!(
+                m.validate().is_err(),
+                "expected total_uncompressed_bytes {bad_total} to fail"
+            );
+        }
+
+        let mut pg_zero_tl = pg_full.clone();
+        pg_zero_tl.pg_pitr.as_mut().unwrap().timeline_id = 0;
+        assert!(pg_zero_tl.validate().is_err());
+
+        for bad_segsize in [0u64, 512 * 1024, 3 * 1024 * 1024, 2 * 1024 * 1024 * 1024] {
+            let mut m = pg_full.clone();
+            m.pg_pitr.as_mut().unwrap().wal_segsize_bytes = Some(bad_segsize);
+            assert!(
+                m.validate().is_err(),
+                "expected segsize {bad_segsize} to fail"
+            );
+        }
+        for ok_segsize in [1024 * 1024, 16 * 1024 * 1024, 1024 * 1024 * 1024] {
+            let mut m = pg_full.clone();
+            m.pg_pitr.as_mut().unwrap().wal_segsize_bytes = Some(ok_segsize);
+            assert!(
+                m.validate().is_ok(),
+                "expected segsize {ok_segsize} to pass"
+            );
+        }
+
+        let mut pg_full_missing_stop = pg_full.clone();
+        pg_full_missing_stop.pg_pitr.as_mut().unwrap().stop_wal = None;
+        assert!(pg_full_missing_stop.validate().is_err());
+
+        let mut pg_full_extra_wal = pg_full.clone();
+        pg_full_extra_wal.pg_pitr.as_mut().unwrap().wal_segment_name =
+            Some("000000010000000000000002".to_string());
+        assert!(pg_full_extra_wal.validate().is_err());
+
+        let mut pg_full_extra_aux = pg_full.clone();
+        pg_full_extra_aux
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .auxiliary_file_name = Some("00000001.history".to_string());
+        assert!(pg_full_extra_aux.validate().is_err());
+
+        // Test BOTH wrong length AND 24-char non-hex (kills `||` -> `&&` in `validate_pg_wal_hex`)!
+        let mut pg_full_bad_len = pg_full.clone();
+        pg_full_bad_len.pg_pitr.as_mut().unwrap().start_wal = Some("short".to_string());
+        assert!(pg_full_bad_len.validate().is_err());
+
+        let mut pg_full_non_hex = pg_full.clone();
+        pg_full_non_hex.pg_pitr.as_mut().unwrap().start_wal =
+            Some("0000000100000000000000ZZ".to_string());
+        assert!(pg_full_non_hex.validate().is_err());
+
+        let mut pg_full_wrong_tl = pg_full.clone();
+        pg_full_wrong_tl.pg_pitr.as_mut().unwrap().stop_wal =
+            Some("000000020000000000000003".to_string());
+        assert!(pg_full_wrong_tl.validate().is_err());
+
+        let mut pg_diff = pg_full.clone();
+        pg_diff.backup_kind = BackupKind::Diff;
+        assert!(pg_diff.validate().is_err());
+
+        let mut pg_log = pg_full.clone();
+        pg_log.backup_kind = BackupKind::Log;
+        pg_log.pg_pitr = Some(PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000000000004".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: None,
+            last_commit_utc: Some(now),
+            total_uncompressed_bytes: None,
+        });
+        assert!(pg_log.validate().is_ok());
+
+        let mut pg_log_with_total = pg_log.clone();
+        pg_log_with_total
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .total_uncompressed_bytes = Some(pg_log.original_size_bytes);
+        assert!(pg_log_with_total.validate().is_err());
+
+        // Valid auxiliary `.history` and `.backup` files + negative validation guards
+        let mut pg_hist = pg_log.clone();
+        pg_hist.pg_pitr = Some(PgPitrMetadata {
+            timeline_id: 2,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: None,
+            auxiliary_file_name: Some("00000002.history".to_string()),
+            wal_segsize_bytes: None,
+            last_commit_utc: None,
+            total_uncompressed_bytes: None,
+        });
+        assert!(pg_hist.validate().is_ok());
+
+        let mut pg_hist_wrong_tl = pg_hist.clone();
+        pg_hist_wrong_tl
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .auxiliary_file_name = Some("00000001.history".to_string());
+        assert!(pg_hist_wrong_tl.validate().is_err());
+
+        let mut pg_hist_bad_hex = pg_hist.clone();
+        pg_hist_bad_hex
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .auxiliary_file_name = Some("0000000Z.history".to_string());
+        assert!(pg_hist_bad_hex.validate().is_err());
+
+        let mut pg_hist_short = pg_hist.clone();
+        pg_hist_short.pg_pitr.as_mut().unwrap().auxiliary_file_name =
+            Some("0002.history".to_string());
+        assert!(pg_hist_short.validate().is_err());
+
+        let mut pg_bkp = pg_log.clone();
+        pg_bkp.pg_pitr = Some(PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: None,
+            auxiliary_file_name: Some("0000000100001234000055CD.007C9330.backup".to_string()),
+            wal_segsize_bytes: None,
+            last_commit_utc: None,
+            total_uncompressed_bytes: None,
+        });
+        assert!(pg_bkp.validate().is_ok());
+
+        for bad_aux in [
+            "0000000100001234000055CD.007C.backup",
+            "0000000100001234000055CD.007C933Z.backup",
+            "0000000200001234000055CD.007C9330.backup",
+            "0000000100001234000055CD.backup",
+            "random.txt",
+        ] {
+            let mut m = pg_bkp.clone();
+            m.pg_pitr.as_mut().unwrap().auxiliary_file_name = Some(bad_aux.to_string());
+            assert!(m.validate().is_err(), "expected aux {bad_aux:?} to fail");
+        }
+
+        let mut pg_log_missing_wal = pg_log.clone();
+        pg_log_missing_wal
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .wal_segment_name = None;
+        assert!(pg_log_missing_wal.validate().is_err());
+
+        let mut pg_log_both = pg_log.clone();
+        pg_log_both.pg_pitr.as_mut().unwrap().auxiliary_file_name =
+            Some("00000001.history".to_string());
+        assert!(pg_log_both.validate().is_err());
+
+        let mut pg_log_with_start = pg_log.clone();
+        pg_log_with_start.pg_pitr.as_mut().unwrap().start_wal =
+            Some("000000010000000000000002".to_string());
+        assert!(pg_log_with_start.validate().is_err());
+
+        let mut pg_log_with_stop = pg_log.clone();
+        pg_log_with_stop.pg_pitr.as_mut().unwrap().stop_wal =
+            Some("000000010000000000000003".to_string());
+        assert!(pg_log_with_stop.validate().is_err());
+
+        let mut pg_log_bad_tl = pg_log;
+        pg_log_bad_tl.pg_pitr.as_mut().unwrap().wal_segment_name =
+            Some("000000020000000000000004".to_string());
+        assert!(pg_log_bad_tl.validate().is_err());
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn sample_mssql_manifest() -> BackupManifest {
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     }
 }
 
@@ -642,6 +643,7 @@ async fn publish_test_archive(
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     db2worm_storage::upload_backup_atomic(backend, subdir, &archive_path, &manifest)
         .await
@@ -1807,6 +1809,7 @@ async fn standby_wildcard_records_distinct_restore_tests_persists_partial_lsn_an
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &raw_file, &m)
             .await
@@ -2557,6 +2560,7 @@ async fn one_time_disaster_restore_covers_mssql_pitr_overwrite_checkdb_and_postg
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         std::fs::write(
             folder.join(format!("{fname}.manifest.json")),
@@ -3034,6 +3038,7 @@ async fn one_time_disaster_restore_covers_mssql_pitr_overwrite_checkdb_and_postg
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     std::fs::write(
         pg_folder.join("shopdb_srv2_full.dump.manifest.json"),
@@ -3275,6 +3280,7 @@ async fn standby_reseed_incremental_and_checkdb_emit_move_for_new_diff_ndf() {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         (m, tmp_f)
     };
@@ -3657,6 +3663,7 @@ async fn legacy_incremental_move_fallback_and_checkdb_recovery_clear_last_error(
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         (m, tmp_f)
     };
@@ -3951,6 +3958,7 @@ async fn legacy_incremental_move_fallback_and_checkdb_recovery_clear_last_error(
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         (m, tmp_f)
     };
@@ -4182,6 +4190,7 @@ async fn legacy_incremental_move_fallback_and_checkdb_recovery_clear_last_error(
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     let mut pg_rb_prev = StandbyDbState::empty(
         "t-pgrec",
@@ -4584,6 +4593,7 @@ async fn restore_and_standby_precommit_cancel_cleans_staging_and_leaves_target_u
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     backend
         .write_bytes(
@@ -4924,6 +4934,7 @@ async fn publish_raw_test_backup(
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     backend
         .write_bytes(
@@ -6387,6 +6398,7 @@ async fn disaster_restore_error_paths_and_rollback_safety() {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         std::fs::write(
             tier.join(m.manifest_file_name()),
@@ -6970,6 +6982,7 @@ async fn postgres_standby_and_promote_edge_branches() {
         recovery_sidecar: None,
         lzlab_variant: None,
         worm_lock_until_utc: None,
+        pg_pitr: None,
     };
     let manifest_dirs = HashMap::from([(pg_manifest.backup_id, "DB2WORM/pgapp/FULL".to_string())]);
 

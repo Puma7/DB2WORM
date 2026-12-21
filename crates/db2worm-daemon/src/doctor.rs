@@ -1730,21 +1730,40 @@ async fn check_database_target_with_opts(
             } else if pg_cfg.ca_cert_path.is_some() {
                 pg_cfg.ssl_mode = "verify-ca".to_string();
             }
-            let ver = match check_pg_tool_version(&pg_cfg, "pg_dump").await {
+            let is_physical =
+                db.pg_backup_mode == crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal;
+            let tool_name = if is_physical {
+                "pg_basebackup"
+            } else {
+                "pg_dump"
+            };
+            let ver = match check_pg_tool_version(&pg_cfg, tool_name).await {
                 Ok(v) => v,
                 Err(err) => {
                     return DoctorCheck {
                         name: check_name,
                         status: CheckStatus::Fail,
-                        detail: format!("PostgreSQL client tool `pg_dump` unavailable: {err}"),
+                        detail: format!("PostgreSQL client tool `{tool_name}` unavailable: {err}"),
                     };
                 }
             };
             // Verify real authentication + database presence via `psql` when available (#102).
+            // Physical `pg_basebackup` targets back up the entire PostgreSQL cluster under the
+            // configured cluster label, so `db.name` does not need to match a single `pg_database` row.
             match discover_postgres_databases(&pg_cfg).await {
                 Ok(dbs) => {
-                    // PostgreSQL database identifiers are case-sensitive (#39).
-                    if let Some(found) = dbs.iter().find(|d| d.name == db.name) {
+                    if is_physical {
+                        DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Ok,
+                            detail: format!(
+                                "PostgreSQL authenticated for physical cluster pg_basebackup '{}' ({} user database(s), {ver})",
+                                db.name,
+                                dbs.len()
+                            ),
+                        }
+                    } else if let Some(found) = dbs.iter().find(|d| d.name == db.name) {
+                        // PostgreSQL database identifiers are case-sensitive (#39).
                         DoctorCheck {
                             name: check_name,
                             status: CheckStatus::Ok,
@@ -2167,6 +2186,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         });
@@ -2747,6 +2767,7 @@ mod tests {
             mssql_lsn: None,
             source_id: None,
             pg_globals_status: None,
+            pg_pitr: None,
             archive_format: crate::jobs::ArchiveFormat::SevenZip,
             subfolder_per_database: true,
             local_archive_path: None,

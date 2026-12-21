@@ -47,6 +47,38 @@ pub enum PgGlobalsStatus {
     Skipped,
 }
 
+/// Physical PostgreSQL PITR metadata (`pg_basebackup` + archived WAL segments) embedded in
+/// manifests so `db2worm-restore` can reconstruct gap-free WAL chains without SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PgPitrMetadata {
+    /// PostgreSQL timeline ID (`>= 1`).
+    pub timeline_id: u32,
+    /// Starting 24-hex WAL segment filename for physical `FULL` (`pg_basebackup`) manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_wal: Option<String>,
+    /// Stopping 24-hex WAL segment filename for physical `FULL` (`pg_basebackup`) manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_wal: Option<String>,
+    /// Exact 24-hex WAL segment filename for archived `LOG` (WAL) manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_segment_name: Option<String>,
+    /// Auxiliary PostgreSQL archive file passed to `archive_command` (`<24-hex>.<8-hex>.backup`
+    /// backup-history file or `<8-hex>.history` timeline-history file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary_file_name: Option<String>,
+    /// Optional PostgreSQL WAL segment size in bytes (power of two in `1 MiB..=1 GiB`; defaults to 16 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_segsize_bytes: Option<u64>,
+    /// Optional verified latest transaction commit timestamp recorded inside this WAL segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commit_utc: Option<DateTime<Utc>>,
+    /// Aggregate uncompressed byte size across ALL members bundled in a physical `FULL`
+    /// `pg_basebackup` archive (`base.tar` + `pg_wal.tar` + `backup_manifest` + `<oid>.tar`
+    /// tablespaces) so restore extraction limits and disk checks budget multi-GiB tablespaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_uncompressed_bytes: Option<u64>,
+}
+
 /// SQL Server LSN, recovery-fork, native boundary, timezone offset & filelist metadata embedded
 /// in the manifest so a restore chain can be rebuilt from the NAS even after total server loss.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +170,9 @@ pub struct BackupManifest {
     /// or frozen at upload time from configured `worm_lock_days`; absent on legacy manifests).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worm_lock_until_utc: Option<DateTime<Utc>>,
+    /// Optional physical PostgreSQL PITR metadata (`pg_basebackup` WAL range or archived WAL segment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pg_pitr: Option<PgPitrMetadata>,
 }
 
 impl BackupManifest {
@@ -242,6 +277,22 @@ impl BackupManifest {
             return Err(CoreError::InvalidManifest(
                 "PostgreSQL manifest must not carry mssql_lsn metadata".to_string(),
             ));
+        }
+        if self.engine == DatabaseEngine::MsSql && self.pg_pitr.is_some() {
+            return Err(CoreError::InvalidManifest(
+                "MS SQL manifest must not carry pg_pitr metadata".to_string(),
+            ));
+        }
+        if let Some(pitr) = &self.pg_pitr {
+            validate_pg_pitr_metadata(pitr, self.backup_kind)?;
+            if let Some(total) = pitr.total_uncompressed_bytes
+                && total < self.original_size_bytes
+            {
+                return Err(CoreError::InvalidManifest(format!(
+                    "pg_pitr.total_uncompressed_bytes ({total}) must be >= original_size_bytes ({})",
+                    self.original_size_bytes
+                )));
+            }
         }
         if !crate::is_valid_sha256_hex(&self.archive_sha256) {
             return Err(CoreError::InvalidManifest(
@@ -393,6 +444,130 @@ impl BackupManifest {
         parsed.validate()?;
         Ok(parsed)
     }
+}
+
+const MIN_PG_WAL_SEGSIZE_BYTES: u64 = 1024 * 1024;
+const MAX_PG_WAL_SEGSIZE_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn validate_pg_wal_hex(raw: &str, expected_timeline: u32, field: &str) -> Result<(), CoreError> {
+    if raw.len() != 24 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::InvalidManifest(format!(
+            "pg_pitr.{field} must be a 24-character hex WAL filename (got '{raw}')"
+        )));
+    }
+    let tl = u32::from_str_radix(&raw[..8], 16).map_err(|_| {
+        CoreError::InvalidManifest(format!("pg_pitr.{field} has invalid timeline prefix"))
+    })?;
+    if tl != expected_timeline {
+        return Err(CoreError::InvalidManifest(format!(
+            "pg_pitr.{field} timeline ({tl}) does not match pg_pitr.timeline_id ({expected_timeline})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pg_auxiliary_file(raw: &str, expected_timeline: u32) -> Result<(), CoreError> {
+    if let Some(stem) = raw.strip_suffix(".history") {
+        if stem.len() == 8 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let tl = u32::from_str_radix(stem, 16).map_err(|_| {
+                CoreError::InvalidManifest(
+                    "pg_pitr.auxiliary_file_name has invalid timeline history prefix".to_string(),
+                )
+            })?;
+            if tl == expected_timeline {
+                return Ok(());
+            }
+            return Err(CoreError::InvalidManifest(format!(
+                "pg_pitr.auxiliary_file_name timeline ({tl}) does not match pg_pitr.timeline_id ({expected_timeline})"
+            )));
+        }
+    } else if let Some(stem) = raw.strip_suffix(".backup")
+        && let Some((wal_part, off_part)) = stem.split_once('.')
+        && off_part.len() == 8
+        && off_part.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return validate_pg_wal_hex(wal_part, expected_timeline, "auxiliary_file_name");
+    }
+    Err(CoreError::InvalidManifest(format!(
+        "pg_pitr.auxiliary_file_name must be '<8-hex>.history' or '<24-hex>.<8-hex>.backup' (got '{raw}')"
+    )))
+}
+
+fn validate_pg_pitr_metadata(pitr: &PgPitrMetadata, kind: BackupKind) -> Result<(), CoreError> {
+    if pitr.timeline_id == 0 {
+        return Err(CoreError::InvalidManifest(
+            "pg_pitr.timeline_id must be >= 1".to_string(),
+        ));
+    }
+    if let Some(segsize) = pitr.wal_segsize_bytes
+        && (!segsize.is_power_of_two()
+            || !(MIN_PG_WAL_SEGSIZE_BYTES..=MAX_PG_WAL_SEGSIZE_BYTES).contains(&segsize))
+    {
+        return Err(CoreError::InvalidManifest(format!(
+            "pg_pitr.wal_segsize_bytes must be a power of two in 1 MiB..=1 GiB (got {segsize})"
+        )));
+    }
+    if let Some(total) = pitr.total_uncompressed_bytes {
+        if kind != BackupKind::Full {
+            return Err(CoreError::InvalidManifest(
+                "pg_pitr.total_uncompressed_bytes is only valid on BackupKind::Full".to_string(),
+            ));
+        }
+        if total == 0 || total > i64::MAX as u64 {
+            return Err(CoreError::InvalidManifest(
+                "pg_pitr.total_uncompressed_bytes must be within 1..=i64::MAX".to_string(),
+            ));
+        }
+    }
+    match kind {
+        BackupKind::Full => {
+            let (Some(start), Some(stop)) = (pitr.start_wal.as_deref(), pitr.stop_wal.as_deref())
+            else {
+                return Err(CoreError::InvalidManifest(
+                    "pg_pitr on FULL basebackup requires both start_wal and stop_wal".to_string(),
+                ));
+            };
+            if pitr.wal_segment_name.is_some() || pitr.auxiliary_file_name.is_some() {
+                return Err(CoreError::InvalidManifest(
+                    "pg_pitr on FULL basebackup must not set wal_segment_name or auxiliary_file_name"
+                        .to_string(),
+                ));
+            }
+            validate_pg_wal_hex(start, pitr.timeline_id, "start_wal")?;
+            validate_pg_wal_hex(stop, pitr.timeline_id, "stop_wal")?;
+        }
+        BackupKind::Log => {
+            if pitr.start_wal.is_some() || pitr.stop_wal.is_some() {
+                return Err(CoreError::InvalidManifest(
+                    "pg_pitr on LOG archive must not set start_wal or stop_wal".to_string(),
+                ));
+            }
+            match (
+                pitr.wal_segment_name.as_deref(),
+                pitr.auxiliary_file_name.as_deref(),
+            ) {
+                (Some(wal), None) => {
+                    validate_pg_wal_hex(wal, pitr.timeline_id, "wal_segment_name")?;
+                }
+                (None, Some(aux)) => {
+                    validate_pg_auxiliary_file(aux, pitr.timeline_id)?;
+                }
+                _ => {
+                    return Err(CoreError::InvalidManifest(
+                        "pg_pitr on LOG archive requires exactly one of wal_segment_name or auxiliary_file_name"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        BackupKind::Diff => {
+            return Err(CoreError::InvalidManifest(
+                "pg_pitr is only valid for FULL (pg_basebackup) or LOG (WAL/history) backups, not DIFF"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 const WINDOWS_RESERVED_DEVICES: &[&str] = &[

@@ -234,6 +234,16 @@ impl Default for StorageTargetConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgreSqlBackupMode {
+    /// Logical per-database `pg_dump -Fc` + `pg_dumpall --globals-only` (default).
+    #[default]
+    LogicalDump,
+    /// Cluster-wide physical `pg_basebackup --format=tar --wal-method=stream` for continuous WAL PITR.
+    PhysicalBaseAndWal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseTargetConfig {
     pub name: String,
@@ -263,6 +273,9 @@ pub struct DatabaseTargetConfig {
     /// Fail PostgreSQL backup if `pg_dumpall --globals-only` cannot export cluster roles/tablespaces (#72).
     #[serde(default)]
     pub require_pg_globals: bool,
+    /// PostgreSQL backup engine mode (`logical_dump` default vs opt-in `physical_base_and_wal` for WAL-PITR).
+    #[serde(default)]
+    pub pg_backup_mode: PostgreSqlBackupMode,
     /// Enable SQL Server native backup compression (default `false` so 7-Zip performs single-pass compression).
     #[serde(default)]
     pub sql_compress: bool,
@@ -1205,6 +1218,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: Some(365_000),
             require_pg_globals: false,
+            pg_backup_mode: PostgreSqlBackupMode::LogicalDump,
             sql_compress: false,
             enabled: true,
         });

@@ -48,10 +48,10 @@ pub use benchmark::{
 };
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig,
-    LZLAB_SELFTEST_CACHE_FILE, LzLabDaemonConfig, OperatingMode, RemoteVerifyMode, ScheduleConfig,
-    SmbTransportEncryption, StorageTargetConfig, Theme, UpdateChannel, UpdateConfig,
-    ensure_lzlab_self_tested, extract_tailscale_ip_from_storage, is_loopback_bind,
-    resolve_lzlab_archiver, resolve_lzlab_archiver_for_restore,
+    LZLAB_SELFTEST_CACHE_FILE, LzLabDaemonConfig, OperatingMode, PostgreSqlBackupMode,
+    RemoteVerifyMode, ScheduleConfig, SmbTransportEncryption, StorageTargetConfig, Theme,
+    UpdateChannel, UpdateConfig, ensure_lzlab_self_tested, extract_tailscale_ip_from_storage,
+    is_loopback_bind, resolve_lzlab_archiver, resolve_lzlab_archiver_for_restore,
 };
 pub use config_history::{
     CONFIG_HISTORY_DIR_NAME, ConfigDiffKind, ConfigDiffLine, ConfigHistoryError,
@@ -97,17 +97,18 @@ pub use jobs::{
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, escape_prometheus_label, render_prometheus_metrics};
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY,
-    PendingUploadRecord, PipelineError, PipelineExecutionOptions, ProducedBackup,
-    STAGING_MARKER_FILE, StorageTestUploadReport, UPLOAD_AB_BENCHMARK_DEFAULT_MIB,
+    PendingUploadRecord, PgWalArchiveOutcome, PipelineError, PipelineExecutionOptions,
+    ProducedBackup, STAGING_MARKER_FILE, StorageTestUploadReport, UPLOAD_AB_BENCHMARK_DEFAULT_MIB,
     UPLOAD_AB_BENCHMARK_MAX_MIB, UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_BENCHMARKS_FILE,
     UploadAbBenchmarkReport, UploadBenchmarkDiagnosis, UploadBenchmarkRunResult,
-    UploadBenchmarkStore, check_network_gate, cleanup_expired_worm_probes,
-    cleanup_stale_restore_test_dirs, cleanup_stale_staging_dirs, diagnose_upload_bottleneck,
-    effective_smb_require_encryption, estimate_restore_test_local_work_bytes,
-    execute_automated_restore_test, execute_automated_restore_test_with_timelines,
-    execute_backup_pipeline, execute_backup_pipeline_with_options, format_transfer_throughput,
-    list_pending_uploads, open_configured_storage, parse_smb_transport_encryption_strict,
-    render_upload_benchmark_text, replay_pending_uploads, run_storage_ab_upload_benchmark,
+    UploadBenchmarkStore, archive_postgres_wal_segment, archive_postgres_wal_segment_with_backend,
+    check_network_gate, cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs,
+    cleanup_stale_staging_dirs, diagnose_upload_bottleneck, effective_smb_require_encryption,
+    estimate_restore_test_local_work_bytes, execute_automated_restore_test,
+    execute_automated_restore_test_with_timelines, execute_backup_pipeline,
+    execute_backup_pipeline_with_options, format_transfer_throughput, list_pending_uploads,
+    open_configured_storage, parse_smb_transport_encryption_strict, render_upload_benchmark_text,
+    replay_pending_uploads, run_storage_ab_upload_benchmark,
     run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
     upload_worm_test_file_to_backend,
 };

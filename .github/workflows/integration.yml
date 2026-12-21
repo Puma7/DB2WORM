@@ -59,6 +59,7 @@ jobs:
 
       - name: Install PostgreSQL 17 client tools & 7-Zip
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends 7zip curl ca-certificates gnupg
           sudo install -d /usr/share/postgresql-common/pgdg
@@ -68,6 +69,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client-17
           pg_dump --version
+          pg_basebackup --version
+          ls -l /usr/lib/postgresql/*/bin/pg_verifybackup || true
           7z i | head -n 5
 
       - name: Install Rust toolchain
@@ -86,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test \
-            -c "CREATE TABLE integration_check (id INT PRIMARY KEY, marker TEXT NOT NULL); INSERT INTO integration_check VALUES (1, 'db2worm-verified-row');"
+            -c "CREATE EXTENSION IF NOT EXISTS amcheck; CREATE TABLE integration_check (id INT PRIMARY KEY, marker TEXT NOT NULL); INSERT INTO integration_check VALUES (1, 'db2worm-verified-row');"
 
           WORKDIR="$(mktemp -d)"
           trap 'rm -rf "${WORKDIR}" || true' EXIT
@@ -134,6 +137,30 @@ jobs:
           [jobs.schedule]
           restore_test_enabled = true
           allow_restore_test_on_source_server = true
+
+          [[jobs]]
+          id = "job-pg-pitr"
+          name = "CI PostgreSQL Physical Basebackup (WAL-PITR)"
+          enabled = true
+          connection_id = "pg-ci"
+          selection_mode = "selected"
+          selected_databases = ["pg_cluster"]
+
+          [jobs.options]
+          pg_backup_mode = "physical_base_and_wal"
+
+          [[restore_tasks]]
+          id = "pg-hotspare"
+          name = "CI PostgreSQL Hotspare Mirror"
+          enabled = true
+          source_database = "db2worm_test"
+          source_worm_subdir = "DB2WORM"
+          target_connection_id = "pg-ci"
+          target_database_name = "db2worm_pg_hotspare"
+          restore_mode = "recovery"
+          overwrite_existing = true
+          poll_interval_minutes = 15
+          verify_checkdb = true
 
           [schedule]
           full_hour_utc = 1
@@ -201,7 +228,113 @@ jobs:
             -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest "${DUMP_FILE}"
           ROW="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest -tAc "SELECT marker FROM integration_check WHERE id = 1;")"
           test "${ROW}" = "db2worm-verified-row"
-          echo "PostgreSQL 17 native backup + LiveDbRestoreVerifier + foreign guard + portable restore PASSED"
+
+          # Live PostgreSQL 17 Hotspare Mirror (atomic staging-DB swap + amcheck + zero leftover staging DBs)
+          ./target/debug/db2wormd run-standby --config "${WORKDIR}/db2worm.toml" --task pg-hotspare --verify-now
+          HS_ROW1="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_pg_hotspare -tAc "SELECT marker FROM integration_check WHERE id = 1;")"
+          test "${HS_ROW1}" = "db2worm-verified-row"
+          LEFTOVER="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COUNT(*) FROM pg_database WHERE datname LIKE 'db2worm_pg_hotspare_db2worm_%';")"
+          test "${LEFTOVER}" = "0"
+          HS_COMMENT="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COALESCE(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = 'db2worm_pg_hotspare';")"
+          test -z "${HS_COMMENT}"
+
+          # Second update -> atomic swap replaces live Hotspare with row 2 while cleaning staging/old DBs
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test \
+            -c "INSERT INTO integration_check VALUES (2, 'hotspare-atomic-swap-row-2');"
+          sleep 1
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-ci --action full
+          ./target/debug/db2wormd run-standby --config "${WORKDIR}/db2worm.toml" --task pg-hotspare
+          HS_ROW2="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_pg_hotspare -tAc "SELECT marker FROM integration_check WHERE id = 2;")"
+          test "${HS_ROW2}" = "hotspare-atomic-swap-row-2"
+          LEFTOVER2="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COUNT(*) FROM pg_database WHERE datname LIKE 'db2worm_pg_hotspare_db2worm_%';")"
+          test "${LEFTOVER2}" = "0"
+          # Simulate a mid-swap crash right after `RENAME target -> old` and verify automatic recovery!
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test \
+            -c "INSERT INTO integration_check VALUES (3, 'hotspare-crash-recovery-row-3');"
+          sleep 1
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-ci --action full
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "COMMENT ON DATABASE db2worm_pg_hotspare IS 'DB2WORM_MANAGED_HOTSPARE_OLD';" \
+            -c "ALTER DATABASE db2worm_pg_hotspare RENAME TO db2worm_pg_hotspare_db2worm_old;"
+          ./target/debug/db2wormd run-standby --config "${WORKDIR}/db2worm.toml" --task pg-hotspare
+          HS_ROW_RECOVERED="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_pg_hotspare -tAc "SELECT marker FROM integration_check WHERE id = 3;")"
+          test "${HS_ROW_RECOVERED}" = "hotspare-crash-recovery-row-3"
+          LEFTOVER3="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COUNT(*) FROM pg_database WHERE datname LIKE 'db2worm_pg_hotspare_db2worm_%';")"
+          test "${LEFTOVER3}" = "0"
+          echo "PostgreSQL 17 Hotspare atomic staging-DB swap + mid-swap crash recovery + amcheck PASSED"
+
+          # Live PostgreSQL 17 Physical pg_basebackup + db2wormd archive-wal + db2worm-restore PITR kit
+          # Enable replication authentication in container pg_hba.conf so pg_basebackup can connect over TCP
+          HBA_FILE="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SHOW hba_file;")"
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "COPY (SELECT 'host replication postgres all scram-sha-256') TO PROGRAM 'cat >> ${HBA_FILE}';" \
+            -c "SELECT pg_reload_conf();"
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-pitr --action full
+          BASE_7Z="$(find "${WORKDIR}/nas/DB2WORM/pg_cluster/FULL" -name '*.7z' | head -n 1)"
+          test -n "${BASE_7Z}"
+          mkdir -p "${WORKDIR}/base-inspect" "${WORKDIR}/wal-extract" "${WORKDIR}/pitr-out"
+          7z x "-p${DB2WORM_7Z_PASSWORD}" "-o${WORKDIR}/base-inspect" "${BASE_7Z}" >/dev/null
+          test -f "${WORKDIR}/base-inspect/base.tar"
+          test -f "${WORKDIR}/base-inspect/backup_manifest"
+          test -f "${WORKDIR}/base-inspect/pg_wal.tar"
+          tar -xf "${WORKDIR}/base-inspect/pg_wal.tar" -C "${WORKDIR}/wal-extract"
+          FIRST_WAL=""
+          for wal_path in "${WORKDIR}/wal-extract"/[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]; do
+            test -f "${wal_path}"
+            wal_name="$(basename "${wal_path}")"
+            if [ -z "${FIRST_WAL}" ]; then FIRST_WAL="${wal_name}"; fi
+            ./target/debug/db2wormd archive-wal \
+              --config "${WORKDIR}/db2worm.toml" \
+              --wal-path "${wal_path}" \
+              --wal-file "${wal_name}" \
+              --database pg_cluster \
+              --json
+          done
+          test -n "${FIRST_WAL}"
+          # Re-archiving the same WAL segment must succeed idempotently (`already_archived: true`)
+          IDEMP_JSON="$(./target/debug/db2wormd archive-wal --config "${WORKDIR}/db2worm.toml" --wal-path "${WORKDIR}/wal-extract/${FIRST_WAL}" --wal-file "${FIRST_WAL}" --database pg_cluster --json)"
+          echo "${IDEMP_JSON}" | grep -q '"already_archived": true'
+
+          # Archive a PostgreSQL timeline-history (`.history`) and backup-history (`.backup`) file
+          printf '1\t0/2000000\tci-timeline-switch\n' > "${WORKDIR}/00000002.history"
+          ./target/debug/db2wormd archive-wal \
+            --config "${WORKDIR}/db2worm.toml" \
+            --wal-path "${WORKDIR}/00000002.history" \
+            --wal-file "00000002.history" \
+            --database pg_cluster \
+            --json | grep -q '"already_archived": false'
+          printf 'START WAL LOCATION: 0/2000028\n' > "${WORKDIR}/${FIRST_WAL}.00000028.backup"
+          ./target/debug/db2wormd archive-wal \
+            --config "${WORKDIR}/db2worm.toml" \
+            --wal-path "${WORKDIR}/${FIRST_WAL}.00000028.backup" \
+            --wal-file "${FIRST_WAL}.00000028.backup" \
+            --database pg_cluster \
+            --json | grep -q '"already_archived": false'
+
+          # Portable zero-SQLite PITR scan & prepare using a RELATIVE --output-dir -> verify canonical paths + `.history`
+          ./target/debug/db2worm-restore --local-dir "${WORKDIR}/nas" --subdir DB2WORM scan | grep -q "pg_cluster"
+          (
+            cd "${WORKDIR}"
+            "${GITHUB_WORKSPACE}/target/debug/db2worm-restore" \
+              --local-dir "${WORKDIR}/nas" \
+              --subdir DB2WORM \
+              prepare \
+              --engine postgres \
+              --database pg_cluster \
+              --output-dir ./pitr-out
+          )
+          test -f "${WORKDIR}/pitr-out/basebackup/base.tar"
+          test -f "${WORKDIR}/pitr-out/basebackup/backup_manifest"
+          test -f "${WORKDIR}/pitr-out/wal_archive/${FIRST_WAL}"
+          test -f "${WORKDIR}/pitr-out/wal_archive/00000002.history"
+          test -f "${WORKDIR}/pitr-out/recovery.signal"
+          test -f "${WORKDIR}/pitr-out/postgresql.auto.conf.pitr"
+          test -f "${WORKDIR}/pitr-out/restore-pitr.sh"
+          test -f "${WORKDIR}/pitr-out/restore-pitr.ps1"
+          CANON_WAL="$(realpath "${WORKDIR}/pitr-out/wal_archive")"
+          grep -Fq "restore_command = 'cp ''${CANON_WAL}/%f'' ''%p'''" "${WORKDIR}/pitr-out/postgresql.auto.conf.pitr"
+          grep -q "recovery_target_action = 'promote'" "${WORKDIR}/pitr-out/postgresql.auto.conf.pitr"
+          echo "PostgreSQL 17 native backup + Hotspare atomic swap + physical pg_basebackup/WAL-PITR PASSED"
 
   s3-object-lock-native-roundtrip:
     name: Native S3 Object Lock (TLS Compliance WORM) + PostgreSQL 17 + Recovery Sheet & /metrics Gate
@@ -227,6 +360,7 @@ jobs:
 
       - name: Install PostgreSQL 17 client tools & 7-Zip
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends 7zip curl ca-certificates gnupg openssl
           sudo install -d /usr/share/postgresql-common/pgdg
@@ -630,6 +764,7 @@ jobs:
 
       - name: Install 7-Zip
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends 7zip
 

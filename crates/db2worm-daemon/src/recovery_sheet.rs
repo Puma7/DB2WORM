@@ -1465,6 +1465,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         store
             .record_backup("nas", "DB2WORM/erp/FULL/erp.7z", &manifest)
@@ -1524,6 +1525,7 @@ mod tests {
                 sql_server_staging_dir: None,
                 msdb_cleanup_retention_days: None,
                 require_pg_globals: false,
+                pg_backup_mode: Default::default(),
                 sql_compress: false,
                 enabled: true,
             });

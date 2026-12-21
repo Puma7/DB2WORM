@@ -3,19 +3,27 @@ pub mod client;
 pub mod error;
 
 pub use chain::{
-    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgRestorePlan, PgWalSegmentInfo,
-    format_wal_filename, next_wal_coords, next_wal_coords_with_segsize, parse_wal_filename,
+    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgArchiveFileKind, PgBaseBackupInfo, PgRestorePlan,
+    PgWalSegmentInfo, build_pg_staging_db_name, format_wal_filename, lsn_to_wal_filename,
+    next_wal_coords, next_wal_coords_with_segsize, parse_pg_archive_filename,
+    parse_pg_backup_manifest_wal_range, parse_pg_lsn, parse_pg_wal_segment_size_bytes,
+    parse_pg_waldump_last_commit_utc, parse_wal_filename, render_pg_pitr_auto_conf,
     resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
 };
 pub use client::{
-    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_RESTORE_TEST_COMMENT_MARKER,
-    PgConfig, PgDatabaseInfo, PgTargetDbOwnership, build_pg_basebackup_args, build_pg_dump_args,
+    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER,
+    PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo, PgHotsparePreSwapPlan,
+    PgHotspareSlotState, PgTargetDbOwnership, build_pg_basebackup_args, build_pg_dump_args,
     build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
-    build_pg_restore_live_args, build_pg_restore_verify_args, build_psql_discover_args,
-    check_pg_tool_version, discover_postgres_databases, dump_database_and_verify, dump_globals,
-    dump_globals_with_fallback, parse_pg_target_db_ownership, parse_psql_discover_output,
-    query_postgres_db_ownership, restore_database_and_verify, run_basebackup_and_verify,
-    validate_pg_database_name,
+    build_pg_restore_live_args, build_pg_restore_verify_args, build_pg_verifybackup_args,
+    build_psql_cluster_size_args, build_psql_discover_args, check_pg_tool_version,
+    discover_postgres_databases, dump_database_and_verify, dump_globals,
+    dump_globals_with_fallback, extract_pg_backup_manifest_wal_range_from_file,
+    extract_pg_wal_last_commit_utc, parse_pg_cluster_size_bytes, parse_pg_hotspare_slot_state,
+    parse_pg_server_major_version, parse_pg_target_db_ownership, parse_psql_discover_output,
+    plan_pg_hotspare_pre_swap, query_postgres_cluster_size_bytes, query_postgres_db_ownership,
+    query_postgres_server_major_version, query_postgres_wal_segment_size,
+    restore_database_and_verify, run_basebackup_and_verify, validate_pg_database_name,
 };
 pub use error::PgError;
 
@@ -428,5 +436,347 @@ mod tests {
             parse_pg_target_db_ownership("FOREIGN\n"),
             PgTargetDbOwnership::Foreign
         );
+
+        // Hotspare slot parser & crash-recoverable pre-swap state machine
+        assert_eq!(
+            parse_pg_hotspare_slot_state(""),
+            PgHotspareSlotState::NotFound
+        );
+        assert_eq!(
+            parse_pg_hotspare_slot_state(PG_RESTORE_TEST_COMMENT_MARKER),
+            PgHotspareSlotState::ManagedStage
+        );
+        assert_eq!(
+            parse_pg_hotspare_slot_state(PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER),
+            PgHotspareSlotState::ManagedSwapOld
+        );
+        assert_eq!(
+            parse_pg_hotspare_slot_state("FOREIGN"),
+            PgHotspareSlotState::OtherExisting
+        );
+
+        // Crash right after `target -> old` before `stage -> target`: recover `old -> target`!
+        assert_eq!(
+            plan_pg_hotspare_pre_swap(
+                PgHotspareSlotState::NotFound,
+                PgHotspareSlotState::ManagedStage,
+                PgHotspareSlotState::ManagedSwapOld,
+                "db_stage",
+                "db_old",
+            )
+            .unwrap(),
+            PgHotsparePreSwapPlan {
+                recover_old_to_target: true,
+                drop_old_db: false,
+                drop_stage_db: true,
+            }
+        );
+        // Crash right after `stage -> target` before dropping `old`: drop `old` safely!
+        assert_eq!(
+            plan_pg_hotspare_pre_swap(
+                PgHotspareSlotState::OtherExisting,
+                PgHotspareSlotState::NotFound,
+                PgHotspareSlotState::ManagedSwapOld,
+                "db_stage",
+                "db_old",
+            )
+            .unwrap(),
+            PgHotsparePreSwapPlan {
+                recover_old_to_target: false,
+                drop_old_db: true,
+                drop_stage_db: false,
+            }
+        );
+        // Foreign `stage` or `old` fails closed!
+        assert!(
+            plan_pg_hotspare_pre_swap(
+                PgHotspareSlotState::OtherExisting,
+                PgHotspareSlotState::OtherExisting,
+                PgHotspareSlotState::NotFound,
+                "db_stage",
+                "db_old",
+            )
+            .is_err()
+        );
+        assert!(
+            plan_pg_hotspare_pre_swap(
+                PgHotspareSlotState::OtherExisting,
+                PgHotspareSlotState::NotFound,
+                PgHotspareSlotState::OtherExisting,
+                "db_stage",
+                "db_old",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pg_lsn_wal_range_waldump_staging_name_and_pitr_conf_helpers_are_exact() {
+        // 1. parse_pg_lsn (including exact 8-hex boundary and 9-hex leading-zero overflow checks)
+        assert_eq!(parse_pg_lsn("0/2000028").unwrap(), 0x0000_0000_0200_0028);
+        assert_eq!(parse_pg_lsn("1/00000028").unwrap(), 0x0000_0001_0000_0028);
+        assert_eq!(
+            parse_pg_lsn("12345678/87654321").unwrap(),
+            0x1234_5678_8765_4321
+        );
+        assert_eq!(parse_pg_lsn("0/0").unwrap(), 0);
+        for bad in [
+            "no-slash",
+            "/123",
+            "1/",
+            "000000001/0",
+            "0/000000001",
+            "123456789/0",
+            "0/123456789",
+            "ZZ/0",
+            "0/GG",
+        ] {
+            assert!(parse_pg_lsn(bad).is_err(), "expected LSN {bad:?} to fail");
+        }
+
+        // 2. lsn_to_wal_filename (start vs end boundary, wraparound, custom segsizes, invalid timeline)
+        assert!(lsn_to_wal_filename(0, 0x200_0028, DEFAULT_PG_WAL_SEGSIZE_BYTES, false).is_err());
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x0200_0028, DEFAULT_PG_WAL_SEGSIZE_BYTES, false).unwrap(),
+            "000000010000000000000002"
+        );
+        // Exact 16 MiB boundary (`0x0300_0000`): end boundary maps to preceding segment 2, start maps to 3!
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x0300_0000, DEFAULT_PG_WAL_SEGSIZE_BYTES, true).unwrap(),
+            "000000010000000000000002"
+        );
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x0300_0000, DEFAULT_PG_WAL_SEGSIZE_BYTES, false).unwrap(),
+            "000000010000000000000003"
+        );
+        assert_eq!(
+            lsn_to_wal_filename(1, 0, DEFAULT_PG_WAL_SEGSIZE_BYTES, true).unwrap(),
+            "000000010000000000000000"
+        );
+        assert_eq!(
+            lsn_to_wal_filename(
+                2,
+                0x0000_0001_0000_0028,
+                DEFAULT_PG_WAL_SEGSIZE_BYTES,
+                false
+            )
+            .unwrap(),
+            "000000020000000100000000"
+        );
+        // Custom 64 MiB, min 1 MiB, max 1 GiB, and invalid segsize fallback to 16 MiB
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x0800_0000, 64 * 1024 * 1024, false).unwrap(),
+            "000000010000000000000002"
+        );
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x0020_0000, 1024 * 1024, false).unwrap(),
+            "000000010000000000000002"
+        );
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x4000_0000, 1024 * 1024 * 1024, false).unwrap(),
+            "000000010000000000000001"
+        );
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x0200_0000, 3 * 1024 * 1024, false).unwrap(),
+            "000000010000000000000002"
+        );
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x0200_0000, 512 * 1024, false).unwrap(),
+            "000000010000000000000002"
+        );
+        assert_eq!(
+            lsn_to_wal_filename(1, 0x0200_0000, 2 * 1024 * 1024 * 1024, false).unwrap(),
+            "000000010000000000000002"
+        );
+
+        // 3. parse_pg_backup_manifest_wal_range (including multi-range timeline selection -> latest)
+        let manifest_json = r#"{ "Files": [], "WAL-Ranges": [ { "Timeline": 1, "Start-LSN": "0/1000028", "End-LSN": "0/2000000" }, { "Timeline": 2, "Start-LSN": "0/2000028", "End-LSN": "0/3000100" } ], "Manifest-Checksum": "abc" }"#;
+        let (tl, start_wal, stop_wal) =
+            parse_pg_backup_manifest_wal_range(manifest_json, DEFAULT_PG_WAL_SEGSIZE_BYTES)
+                .unwrap();
+        assert_eq!(tl, 2);
+        assert_eq!(start_wal, "000000020000000000000002");
+        assert_eq!(stop_wal, "000000020000000000000003");
+
+        // Equal start/end LSN on exact segment boundary keeps stop_wal == start_wal
+        let eq_json = r#""WAL-Ranges": [ { "Timeline": 1, "Start-LSN": "0/2000000", "End-LSN": "0/2000000" } ]"#;
+        let (_, eq_start, eq_stop) =
+            parse_pg_backup_manifest_wal_range(eq_json, DEFAULT_PG_WAL_SEGSIZE_BYTES).unwrap();
+        assert_eq!(eq_start, "000000010000000000000002");
+        assert_eq!(eq_stop, "000000010000000000000002");
+
+        // Error branches: missing key, missing brackets, empty array, invalid JSON, End < Start
+        assert!(parse_pg_backup_manifest_wal_range("{}", DEFAULT_PG_WAL_SEGSIZE_BYTES).is_err());
+        assert!(
+            parse_pg_backup_manifest_wal_range(
+                r#""WAL-Ranges": 123"#,
+                DEFAULT_PG_WAL_SEGSIZE_BYTES
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pg_backup_manifest_wal_range(r#""WAL-Ranges": ["#, DEFAULT_PG_WAL_SEGSIZE_BYTES)
+                .is_err()
+        );
+        assert!(
+            parse_pg_backup_manifest_wal_range(r#""WAL-Ranges": []"#, DEFAULT_PG_WAL_SEGSIZE_BYTES)
+                .is_err()
+        );
+        assert!(
+            parse_pg_backup_manifest_wal_range(
+                r#""WAL-Ranges": [bad]"#,
+                DEFAULT_PG_WAL_SEGSIZE_BYTES
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pg_backup_manifest_wal_range(
+                r#""WAL-Ranges": [{"Timeline":1,"Start-LSN":"0/3000000","End-LSN":"0/2000000"}]"#,
+                DEFAULT_PG_WAL_SEGSIZE_BYTES
+            )
+            .is_err()
+        );
+
+        // 4. parse_pg_waldump_last_commit_utc (test UTC, GMT, and numeric offset independently!)
+        assert_eq!(
+            parse_pg_waldump_last_commit_utc("desc: COMMIT 2026-12-16 02:10:00.000000 UTC"),
+            Some(utc(2, 10))
+        );
+        assert_eq!(
+            parse_pg_waldump_last_commit_utc("desc: COMMIT 2026-12-16 02:05:00 GMT"),
+            Some(utc(2, 5))
+        );
+        let dump_out = "\
+rmgr: Transaction len: 46, tx: 100, desc: COMMIT 2026-12-16 02:10:00.000000 UTC\n\
+rmgr: Transaction len: 46, tx: 101, desc: ABORT 2026-12-16 03:00:00 UTC\n\
+rmgr: Transaction len: 46, tx: 102, desc: COMMIT 2026-12-16 04:15:00+02:00; rels:\n\
+rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
+        assert_eq!(parse_pg_waldump_last_commit_utc(dump_out), Some(utc(2, 15)));
+        assert_eq!(
+            parse_pg_waldump_last_commit_utc("desc: COMMIT 2026-12-16 02:10:00 PST"),
+            None
+        );
+        assert_eq!(parse_pg_waldump_last_commit_utc("no commits here"), None);
+
+        // 5. build_pg_staging_db_name (short, exact 63-byte boundary, long collision-free + UTF-8)
+        assert_eq!(
+            build_pg_staging_db_name("appdb", "_db2worm_stage"),
+            "appdb_db2worm_stage"
+        );
+        let exact_49 = "a".repeat(49);
+        let exact_res = build_pg_staging_db_name(&exact_49, "_db2worm_stage");
+        assert_eq!(exact_res.len(), 63);
+        assert_eq!(exact_res, format!("{exact_49}_db2worm_stage"));
+
+        let long_a = format!("{}_alpha", "x".repeat(55));
+        let long_b = format!("{}_beta!", "x".repeat(55));
+        let st_a = build_pg_staging_db_name(&long_a, "_db2worm_stage");
+        let st_b = build_pg_staging_db_name(&long_b, "_db2worm_stage");
+        assert_eq!(st_a, format!("{}_75583854_db2worm_stage", "x".repeat(40)));
+        assert!(st_b.len() == 63 && st_b.ends_with("_db2worm_stage"));
+        assert_ne!(st_a, st_b);
+        // Byte 40 lands inside a 2-byte UTF-8 char ('ä'), exercising char-boundary walkback (`cut -= 1`).
+        let utf8_long = format!("a{}", "ä".repeat(30));
+        let st_u = build_pg_staging_db_name(&utf8_long, "_db2worm_stage");
+        assert_eq!(st_u.len(), 62);
+        assert!(st_u.ends_with("_db2worm_stage"));
+
+        // 6. render_pg_pitr_auto_conf (POSIX with quote + GUC backslash escape, fractional seconds, root `/`, Windows, errors)
+        let frac_ts = utc(2, 15) + chrono::Duration::milliseconds(900);
+        let posix =
+            render_pg_pitr_auto_conf("/var/tmp/o'brien/wal/", 2, Some(frac_ts), false).unwrap();
+        assert!(
+            posix.contains(r"restore_command = 'cp ''/var/tmp/o''\\''''brien/wal/%f'' ''%p'''")
+        );
+        assert!(posix.contains("recovery_target_timeline = '2'"));
+        assert!(posix.contains("recovery_target_time = '2026-12-16 02:15:00.900+00'"));
+        assert!(posix.contains("recovery_target_inclusive = 'true'"));
+        assert!(posix.contains("recovery_target_action = 'promote'"));
+
+        let root_posix = render_pg_pitr_auto_conf("/", 1, None, false).unwrap();
+        assert!(root_posix.contains("restore_command = 'cp ''/%f'' ''%p'''"));
+        assert!(!root_posix.contains("recovery_target_time ="));
+
+        // 7. parse_pg_archive_filename (WAL segment, .backup history, .history timeline, invalid)
+        let wal_k = parse_pg_archive_filename("000000010000000a000000fe").unwrap();
+        assert_eq!(wal_k.timeline_id(), 1);
+        assert_eq!(wal_k.canonical_name(), "000000010000000A000000FE");
+        assert!(matches!(wal_k, PgArchiveFileKind::WalSegment { .. }));
+
+        let hist_k = parse_pg_archive_filename("00000002.history").unwrap();
+        assert_eq!(hist_k.timeline_id(), 2);
+        assert_eq!(hist_k.canonical_name(), "00000002.history");
+        assert!(matches!(hist_k, PgArchiveFileKind::TimelineHistory { .. }));
+
+        let bkp_k = parse_pg_archive_filename("0000000100001234000055cd.007c9330.backup").unwrap();
+        assert_eq!(bkp_k.timeline_id(), 1);
+        assert_eq!(
+            bkp_k.canonical_name(),
+            "0000000100001234000055CD.007C9330.backup"
+        );
+        assert!(matches!(bkp_k, PgArchiveFileKind::BackupHistory { .. }));
+
+        for bad_f in [
+            "000000000000000000000001",
+            "00000000.history",
+            "0002.history",
+            "0000000Z.history",
+            "0000000000001234000055CD.007C9330.backup",
+            "0000000100001234000055CD.007C.backup",
+            "0000000100001234000055CD.007C933Z.backup",
+            "0000000100001234000055CD.backup",
+            "../00000001.history",
+        ] {
+            assert!(
+                parse_pg_archive_filename(bad_f).is_err(),
+                "expected archive filename {bad_f:?} to fail"
+            );
+        }
+
+        // 8. parse_pg_wal_segment_size_bytes
+        assert_eq!(
+            parse_pg_wal_segment_size_bytes("16777216\n"),
+            Some(16 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_pg_wal_segment_size_bytes("67108864"),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_pg_wal_segment_size_bytes("1048576"),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            parse_pg_wal_segment_size_bytes("1073741824"),
+            Some(1024 * 1024 * 1024)
+        );
+        for bad_sz in ["0", "524288", "3145728", "2147483648", "16MB", ""] {
+            assert_eq!(
+                parse_pg_wal_segment_size_bytes(bad_sz),
+                None,
+                "expected segsize {bad_sz:?} to be rejected"
+            );
+        }
+
+        let win = render_pg_pitr_auto_conf("C:/O'Brien/wal/", 1, None, true).unwrap();
+        assert!(win.contains(r#"restore_command = 'copy "C:\\O''Brien\\wal\\%f" "%p"'"#));
+
+        assert!(render_pg_pitr_auto_conf("/tmp/wal", 0, None, false).is_err());
+        assert!(render_pg_pitr_auto_conf("   ", 1, None, false).is_err());
+        assert!(render_pg_pitr_auto_conf("/tmp/bad\nline", 1, None, false).is_err());
+        assert!(render_pg_pitr_auto_conf("/tmp/bad\rline", 1, None, false).is_err());
+        assert!(render_pg_pitr_auto_conf("/tmp/bad\0line", 1, None, false).is_err());
+        for bad_win in [
+            r#"C:\bad"dir"#,
+            r"C:\bad&dir",
+            r"C:\bad|dir",
+            r"C:\bad<dir",
+            r"C:\bad>dir",
+            r"C:\bad^dir",
+            r"C:\bad%dir",
+            r"C:\bad!dir",
+        ] {
+            assert!(render_pg_pitr_auto_conf(bad_win, 1, None, true).is_err());
+        }
     }
 }

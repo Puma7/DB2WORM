@@ -2900,6 +2900,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         });
@@ -3131,6 +3132,7 @@ mod tests {
                 recovery_sidecar: None,
                 lzlab_variant: None,
                 worm_lock_until_utc: None,
+                pg_pitr: None,
             }
         };
         let recent_m = make_manifest(
@@ -3335,6 +3337,7 @@ mod tests {
             sql_server_staging_dir: None,
             msdb_cleanup_retention_days: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             sql_compress: false,
             enabled: true,
         });
@@ -3415,6 +3418,7 @@ mod tests {
                 recovery_sidecar: None,
                 lzlab_variant: None,
                 worm_lock_until_utc: None,
+                pg_pitr: None,
             });
         }
         let batch_items: Vec<(&str, &str, &BackupManifest)> = many_manifests
@@ -3856,6 +3860,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         cat.record_backup(
             "primary-nas",

@@ -1183,6 +1183,19 @@ pub(super) async fn save_backup_job_handler(
                 _ => BrokenChainBehavior::GenerateError,
             },
             local_backup_copy_dir: get_s("local_backup_copy_dir").map(PathBuf::from),
+            pg_backup_mode: match get_s("pg_backup_mode").as_deref() {
+                Some("physical_base_and_wal") => {
+                    crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal
+                }
+                Some("logical_dump") => crate::config::PostgreSqlBackupMode::LogicalDump,
+                _ => current
+                    .jobs
+                    .iter()
+                    .find(|j| j.id.eq_ignore_ascii_case(&id))
+                    .map_or(crate::config::PostgreSqlBackupMode::LogicalDump, |j| {
+                        j.options.pg_backup_mode
+                    }),
+            },
         },
         notifications: JobNotificationConfig {
             notify_on_failure: get_b("notify_on_failure"),

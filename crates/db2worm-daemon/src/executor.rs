@@ -3564,6 +3564,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         cat.record_backup(&cfg.storage.target_id, "erp/FULL/b-srv-a.7z", &manifest)
             .unwrap();

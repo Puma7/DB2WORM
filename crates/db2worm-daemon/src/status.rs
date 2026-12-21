@@ -1063,6 +1063,7 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
             worm_lock_until_utc: None,
+            pg_pitr: None,
         };
         store
             .record_backup("nas", "DB2WORM/erp_prod/FULL/erp.7z", &manifest)
@@ -1132,6 +1133,7 @@ mod tests {
             trust_server_certificate: false,
             ca_cert_path: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             msdb_cleanup_retention_days: None,
             sql_compress: true,
             sql_server_staging_dir: None,
@@ -1329,6 +1331,7 @@ mod tests {
             trust_server_certificate: false,
             ca_cert_path: None,
             require_pg_globals: false,
+            pg_backup_mode: Default::default(),
             msdb_cleanup_retention_days: None,
             sql_compress: false,
             sql_server_staging_dir: None,
@@ -1499,6 +1502,7 @@ mod tests {
                     recovery_sidecar: None,
                     lzlab_variant: None,
                     worm_lock_until_utc: None,
+                    pg_pitr: None,
                 },
                 verified_worm_level: WormProtectionLevel::Verified,
             }

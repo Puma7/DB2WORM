@@ -1306,6 +1306,7 @@ pub(super) async fn add_database_handler(
         sql_server_staging_dir: prev.and_then(|p| p.sql_server_staging_dir.clone()),
         msdb_cleanup_retention_days: prev.and_then(|p| p.msdb_cleanup_retention_days),
         require_pg_globals: prev.is_some_and(|p| p.require_pg_globals),
+        pg_backup_mode: prev.map_or_else(Default::default, |p| p.pg_backup_mode),
         sql_compress: prev.is_some_and(|p| p.sql_compress),
         enabled: prev.is_none_or(|p| p.enabled),
     };
@@ -1545,6 +1546,7 @@ pub(super) async fn bulk_add_databases_handler(
             sql_server_staging_dir: prev.and_then(|p| p.sql_server_staging_dir.clone()),
             msdb_cleanup_retention_days: prev.and_then(|p| p.msdb_cleanup_retention_days),
             require_pg_globals: prev.is_some_and(|p| p.require_pg_globals),
+            pg_backup_mode: prev.map_or_else(Default::default, |p| p.pg_backup_mode),
             sql_compress: prev.is_some_and(|p| p.sql_compress),
             enabled: prev.is_none_or(|p| p.enabled),
         };
