@@ -339,6 +339,9 @@ pub struct BackgroundJobStatus {
     /// True when Tailscale is routing via a DERP relay.
     #[serde(default)]
     pub network_relayed: bool,
+    /// Negotiated storage transport summary (e.g. `SMB3.1.1 · Aes128Gcm · 1024 KiB × 2 streams`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_detail: Option<String>,
 }
 
 impl BackgroundJobStatus {
@@ -377,6 +380,7 @@ impl BackgroundJobStatus {
             transfer: None,
             network_path: None,
             network_relayed: false,
+            transport_detail: None,
         }
     }
 
@@ -719,6 +723,14 @@ impl JobProgressHandle {
                 tr.network_path = path;
                 tr.network_relayed = relayed;
             }
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    pub fn set_transport_detail(&self, detail: Option<String>) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.transport_detail = detail;
             entry.updated_at_utc = Some(Utc::now());
         }
     }

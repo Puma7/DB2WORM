@@ -69,7 +69,9 @@
                 <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Job sofort im Hintergrund starten{% else %}Start this job immediately in background{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
               </form>
               <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
-              <form method="post" action="/backup-jobs/delete" style="margin:0;">
+              <form method="post" action="/backup-jobs/delete" style="margin:0;"
+                    data-confirm-title="{% if is_de %}Backup-Job löschen?{% else %}Delete Backup Job?{% endif %}"
+                    data-confirm-message="{% if is_de %}Backup-Job „{{ j.name }}“ dauerhaft aus der Konfiguration entfernen? Bereits gesicherte WORM-Archive auf dem NAS bleiben unberührt.{% else %}Permanently remove backup job '{{ j.name }}' from configuration? Existing WORM archives on storage stay untouched.{% endif %}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ j.id }}" />
                 <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Löschen{% else %}Delete{% endif %}</button>
@@ -1837,14 +1839,14 @@
         bar.className = 'transfer-progress' + (tr.stalled ? ' is-stalled' : (tr.network_relayed ? ' is-relayed' : ''));
         bar.max = 100;
         bar.value = pctVal;
-        bar.setAttribute('aria-label', (tr.direction === 'verify_read' ? (JOB_IS_DE ? 'WORM-Prüfsumme' : 'Remote SHA-256 verify') : (JOB_IS_DE ? 'WORM-Upload' : 'WORM upload')) + ' ' + pctVal.toFixed(1) + '%');
+        bar.setAttribute('aria-label', (tr.direction === 'verify_read' ? (JOB_IS_DE ? 'WORM-Prüfsumme' : 'Remote SHA-256 verify') : (tr.direction === 'download' ? (JOB_IS_DE ? 'WORM-Download' : 'WORM download') : (JOB_IS_DE ? 'WORM-Upload' : 'WORM upload'))) + ' ' + pctVal.toFixed(1) + '%');
         tBox.appendChild(bar);
 
         const metaRow = document.createElement('div');
         metaRow.className = 'transfer-meta mono';
         const dirLbl = tr.direction === 'verify_read'
-          ? (JOB_IS_DE ? 'Verify' : 'Verify')
-          : (JOB_IS_DE ? 'Upload' : 'Upload');
+          ? 'Verify'
+          : (tr.direction === 'download' ? 'Download' : 'Upload');
         const speedMb = Number(tr.throughput_mb_s || 0);
         const speedMbit = Number(tr.throughput_mbit_s || 0);
         let txt = dirLbl + ': ' + formatBytesHuman(tr.bytes_done) + ' / ' + formatBytesHuman(tr.total_bytes) + ' (' + pctVal.toFixed(1) + '%)';
@@ -1874,16 +1876,41 @@
           netPill.textContent = (netRelayed ? '⚠ ' : '') + netPath;
           metaRow.appendChild(netPill);
         }
+        if (j.transport_detail) {
+          const trPill = document.createElement('span');
+          trPill.className = 'badge badge-info mono';
+          trPill.textContent = j.transport_detail;
+          metaRow.appendChild(trPill);
+        }
         tBox.appendChild(metaRow);
         tdProg.appendChild(tBox);
-      } else if (active && j.network_path) {
+      } else if (active && (j.network_path || j.transport_detail)) {
         const netWrap = document.createElement('div');
         netWrap.style.marginTop = '3px';
-        const netPill = document.createElement('span');
-        netPill.className = 'badge ' + (j.network_relayed ? 'badge-warn' : 'badge-ok');
-        netPill.textContent = (j.network_relayed ? '⚠ ' : '') + j.network_path;
-        netWrap.appendChild(netPill);
+        netWrap.style.display = 'flex';
+        netWrap.style.gap = '6px';
+        netWrap.style.flexWrap = 'wrap';
+        if (j.network_path) {
+          const netPill = document.createElement('span');
+          netPill.className = 'badge ' + (j.network_relayed ? 'badge-warn' : 'badge-ok');
+          netPill.textContent = (j.network_relayed ? '⚠ ' : '') + j.network_path;
+          netWrap.appendChild(netPill);
+        }
+        if (j.transport_detail) {
+          const trPill = document.createElement('span');
+          trPill.className = 'badge badge-info mono';
+          trPill.textContent = j.transport_detail;
+          netWrap.appendChild(trPill);
+        }
         tdProg.appendChild(netWrap);
+      } else if (!active && j.transport_detail) {
+        const trDone = document.createElement('div');
+        trDone.style.marginTop = '3px';
+        const trPill = document.createElement('span');
+        trPill.className = 'badge badge-info mono';
+        trPill.textContent = j.transport_detail;
+        trDone.appendChild(trPill);
+        tdProg.appendChild(trDone);
       }
 
       if (active && j.staging_bytes_written !== undefined && j.staging_bytes_written !== null) {

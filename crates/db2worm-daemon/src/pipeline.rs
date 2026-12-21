@@ -733,6 +733,40 @@ pub fn effective_smb_require_encryption(cfg: &DaemonConfig) -> bool {
     )
 }
 
+/// Formats negotiated storage transport telemetry (SMB3 dialect/cipher/chunk/streams/resumes or
+/// S3 multipart) into a concise human-readable badge for live transfer cards and audit logs.
+#[must_use]
+pub fn format_transport_telemetry_badge(
+    telemetry: &db2worm_storage::StorageTransferTelemetry,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref dialect) = telemetry.dialect {
+        parts.push(dialect.clone());
+    } else {
+        parts.push(telemetry.protocol.to_ascii_uppercase());
+    }
+    if let Some(ref cipher) = telemetry.encryption_cipher {
+        parts.push(cipher.clone());
+    }
+    if telemetry.effective_chunk_bytes > 0 {
+        let kib = telemetry.effective_chunk_bytes / 1024;
+        if telemetry.active_streams > 0 {
+            parts.push(format!(
+                "{kib} KiB × {} stream(s)",
+                telemetry.active_streams
+            ));
+        } else {
+            parts.push(format!("{kib} KiB"));
+        }
+    } else if telemetry.active_streams > 1 {
+        parts.push(format!("{} streams", telemetry.active_streams));
+    }
+    if telemetry.resumes_used > 0 {
+        parts.push(format!("{} resume(s)", telemetry.resumes_used));
+    }
+    parts.join(" · ")
+}
+
 /// Formats transfer throughput in decimal SI units (`MB/s (Mbit/s)`) matching NIC/WAN link ratings.
 #[must_use]
 pub fn format_transfer_throughput(bytes: u64, elapsed: std::time::Duration) -> String {
@@ -2066,6 +2100,9 @@ pub async fn replay_pending_uploads_with_options(
             if let Some(p) = progress {
                 p.set_protected_phase(Some(crate::ProtectedCancelPhase::Uploading));
                 p.set_phase("uploading", Some(replay_label.clone()));
+                if let Some(ref pre_tel) = backend.transport_telemetry().await {
+                    p.set_transport_detail(Some(format_transport_telemetry_badge(pre_tel)));
+                }
             }
             let upload_started = Instant::now();
             let progress_cb = make_transfer_progress_callback(progress, replay_label);
@@ -2079,6 +2116,9 @@ pub async fn replay_pending_uploads_with_options(
             )
             .await;
             if let Some(p) = progress {
+                if let Some(ref post_tel) = backend.transport_telemetry().await {
+                    p.set_transport_detail(Some(format_transport_telemetry_badge(post_tel)));
+                }
                 p.clear_transfer_progress();
                 p.set_protected_phase(None);
             }
@@ -3165,6 +3205,9 @@ pub async fn execute_backup_pipeline_with_options(
             return Err(PipelineError::Cancelled);
         }
         p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
+        if let Some(ref pre_tel) = backend.transport_telemetry().await {
+            p.set_transport_detail(Some(format_transport_telemetry_badge(pre_tel)));
+        }
     }
     let upload_opts = UploadOptions {
         subfolder_per_database: opts.subfolder_per_database,
@@ -3186,13 +3229,17 @@ pub async fn execute_backup_pipeline_with_options(
         progress_cb,
     )
     .await?;
+    let telemetry = backend.transport_telemetry().await;
+    let transport_badge = telemetry.as_ref().map(format_transport_telemetry_badge);
     if let Some(ref p) = opts.progress {
+        if let Some(ref badge) = transport_badge {
+            p.set_transport_detail(Some(badge.clone()));
+        }
         p.clear_transfer_progress();
     }
     let upload_elapsed = upload_started.elapsed();
     let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
     let upload_throughput = format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
-    let telemetry = backend.transport_telemetry().await;
     info!(
         operation_id = %op_id,
         db = %manifest.database_name,
@@ -3361,18 +3408,24 @@ pub async fn execute_backup_pipeline_with_options(
             let _ =
                 cat.update_worm_level(manifest.backup_id, &cfg.storage.target_id, verified_worm);
         }
+        let transport_suffix = transport_badge
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|b| format!(", transport={b}"))
+            .unwrap_or_default();
         cat.record_audit_event(&AuditEvent::success(
             op_id,
             "backup.complete",
             format!(
-                "{} {} uploaded ({} B in {:.1}s, {}, verify={}, worm={:?})",
+                "{} {} uploaded ({} B in {:.1}s, {}, verify={}, worm={:?}{})",
                 manifest.database_name,
                 manifest.backup_kind.as_str(),
                 manifest.archive_size_bytes,
                 upload_elapsed.as_secs_f64(),
                 upload_throughput,
                 cfg.storage.remote_verify_mode.as_str(),
-                verified_worm
+                verified_worm,
+                transport_suffix
             ),
         ))?;
         // Read ALL active/pending_delete rows for this DB+target and scope strictly by `(engine, source_id)` (#30, #121)!

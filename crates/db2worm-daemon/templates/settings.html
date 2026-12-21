@@ -32,7 +32,8 @@
   <a href="#section-cutover">6. {% if is_de %}Produktion &amp; Aktionen{% else %}Production &amp; Actions{% endif %}</a>
   <a href="#section-vault">7. {% if is_de %}Passwort-Tresor{% else %}Secret Vault{% endif %}</a>
   <a href="#section-updates">8. {% if is_de %}Software-Updates{% else %}Software Updates{% endif %}</a>
-  <a href="#section-service">9. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
+  <a href="#section-support">9. {% if is_de %}Support-Paket{% else %}Support Bundle{% endif %}</a>
+  <a href="#section-service">10. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
 </div>
 
 <!-- SERVER IDENTITY, HEALTH CHECKS & SMTP EMAIL -->
@@ -238,8 +239,8 @@
           <td>
             <div class="small">{{ c.auth }}</div>
             <div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
-              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}✓ Ready{% else %}Env missing{% endif %}</span>
-              {% if c.encrypt_connection %}<span class="badge badge-info">Encrypt</span>{% endif %}
+              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}{% if is_de %}✓ Bereit{% else %}✓ Ready{% endif %}{% else %}{% if is_de %}Env fehlt{% else %}Env missing{% endif %}{% endif %}</span>
+              {% if c.encrypt_connection %}<span class="badge badge-info">TLS</span>{% endif %}
               {% if c.trust_server_certificate %}<span class="badge badge-warn">TrustCert</span>{% endif %}
             </div>
           </td>
@@ -259,7 +260,9 @@
                 data-conn-trust="{% if c.trust_server_certificate %}1{% else %}0{% endif %}"
                 onclick="editSavedConnection(this)">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</button>
               <button type="button" class="btn btn-secondary btn-sm" data-conn-id="{{ c.id }}" data-conn-name="{{ c.name }}" onclick="testSavedConnection(this)">{% if is_de %}Testen{% else %}Test{% endif %}</button>
-              <form method="post" action="/settings/connections/remove" style="margin:0;">
+              <form method="post" action="/settings/connections/remove" style="margin:0;"
+                    data-confirm-title="{% if is_de %}DBMS-Verbindung entfernen?{% else %}Remove DBMS Connection?{% endif %}"
+                    data-confirm-message="{% if is_de %}DBMS-Verbindung „{{ c.name }}“ entfernen? Bestehende WORM-Archive bleiben unberührt; abhängige Jobs benötigen danach eine gültige Verbindung.{% else %}Remove DBMS connection '{{ c.name }}'? Existing WORM archives remain untouched; dependent jobs will need a valid connection afterward.{% endif %}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ c.id }}" />
                 <button type="submit" class="btn btn-danger btn-sm">{{ btn_remove }}</button>
@@ -456,13 +459,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     </div>
 
     <div class="type-tabs" role="tablist" aria-label="Storage Backend">
-      <button type="button" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-storage-tab="smb" onclick="selectStorageType('smb')" data-tip="{% if is_de %}Synology WriteOnce, UniFi ENAS, TrueNAS oder generische SMB3-Freigabe{% else %}Synology WriteOnce, UniFi ENAS, TrueNAS, or generic SMB3 share{% endif %}">
+      <button type="button" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-storage-tab="smb" onclick="selectStorageType('smb')" data-tip="{% if is_de %}Synology WriteOnce, UniFi ENAS, TrueNAS oder generische SMB3-Freigabe{% else %}Synology WriteOnce, UniFi ENAS, TrueNAS, or generic SMB3 share{% endif %}">
         SMB / NAS Share
       </button>
-      <button type="button" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-storage-tab="s3" onclick="selectStorageType('s3')" data-tip="{% if is_de %}S3-kompatibler Objektspeicher mit Object Lock (Compliance/Governance){% else %}S3-compatible object storage with Object Lock (Compliance/Governance){% endif %}">
+      <button type="button" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-storage-tab="s3" onclick="selectStorageType('s3')" data-tip="{% if is_de %}S3-kompatibler Objektspeicher mit Object Lock (Compliance/Governance){% else %}S3-compatible object storage with Object Lock (Compliance/Governance){% endif %}">
         S3 Object Lock
       </button>
-      <button type="button" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-storage-tab="local" onclick="selectStorageType('local')" data-tip="{% if is_de %}Lokales Verzeichnis, eingehängtes Netzlaufwerk oder Offline-USB-Festplatte{% else %}Local directory, mounted network share, or offline USB disk{% endif %}">
+      <button type="button" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-storage-tab="local" onclick="selectStorageType('local')" data-tip="{% if is_de %}Lokales Verzeichnis, eingehängtes Netzlaufwerk oder Offline-USB-Festplatte{% else %}Local directory, mounted network share, or offline USB disk{% endif %}">
         {% if is_de %}Lokal / Gemountet{% else %}Local / Mounted{% endif %}
       </button>
     </div>
@@ -533,7 +536,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             SMB UNC Share
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Netzwerkpfad der Freigabe nur im Format \\IP-oder-Host\Freigabe (z. B. \\100.64.0.10\sqlbackup). Unterordner gehören in Backup-Unterordner.{% else %}UNC path to your SMB3 share in format \\host-or-ip\share only (e.g. \\100.64.0.10\sqlbackup). Put subfolders in Backup Subdirectory.{% endif %}">?</span>
           </label>
-          <input id="smb_unc" type="text" name="smb_unc" value="{{ cfg_smb_unc }}" placeholder="\\100.64.0.10\sqlbackup" autocorrect="off" autocapitalize="none" spellcheck="false" oninput="autoSyncTailscaleIpFromStorage()" />
+          <input id="smb_unc" type="text" name="smb_unc" value="{{ cfg_smb_unc }}" placeholder="\\100.64.0.10\sqlbackup" autocorrect="off" autocapitalize="none" spellcheck="false" oninput="autoSyncTailscaleIpFromStorage(); syncSmbTransportEncryptionGuard()" />
         </div>
         <div class="field">
           <label class="field-label" for="smb_username">
@@ -684,16 +687,21 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <div class="vault-inline-box" style="margin-top:14px;">
       <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
         <div>
-          <strong>{% if is_de %}A/B Upload-Speed-Benchmark (64 KiB × 1 vs. Large-MTU × Multi-Stream){% else %}A/B Upload Speed Benchmark (64 KiB × 1 vs. Large-MTU × Multi-Stream){% endif %}</strong>
-          <div class="field-hint" style="margin-top:2px;">
-            {% if is_de %}Testet den <strong>gespeicherten</strong> Zielspeicher mit nicht-komprimierbaren <code>.part</code>-Testdaten in <code>_worm_probes/</code> und löscht beide sofort nach dem Lauf (kein WORM-Lock). Nutzt die oben gewählten Streams &amp; Large-MTU-Option für Profil B.{% else %}Benchmarks the <strong>saved</strong> storage target with incompressible <code>.part</code> payloads in <code>_worm_probes/</code> and deletes both immediately after upload (no WORM lock). Uses the selected Streams &amp; Large-MTU options above for Profile B.{% endif %}
+          <strong id="ab-benchmark-heading">{% if is_de %}A/B Upload-Speed-Benchmark &amp; Engpass-Diagnose{% else %}A/B Upload Speed Benchmark &amp; Bottleneck Diagnosis{% endif %}</strong>
+          <div id="ab-benchmark-hint" class="field-hint" style="margin-top:2px;">
+            {% if is_de %}Testet den <strong>gespeicherten</strong> Zielspeicher mit nicht-komprimierbaren <code>.part</code>-Testdaten in <code>_worm_probes/</code> und löscht beide sofort nach dem Lauf (kein WORM-Lock). Bei SMB3 wird 64 KiB × 1 gegen Large-MTU × Multi-Stream (und optional SMB-Verschlüsselung) gemessen; alle Läufe werden dauerhaft protokolliert.{% else %}Benchmarks the <strong>saved</strong> storage target with incompressible <code>.part</code> payloads in <code>_worm_probes/</code> and deletes both immediately after upload (no WORM lock). On SMB3, compares 64 KiB × 1 vs. Large-MTU × Multi-Stream (and optional SMB encryption); every run is persisted to history.{% endif %}
           </div>
         </div>
-        <div style="display:flex; align-items:center; gap:8px;">
-          <select id="ab_benchmark_mib" aria-label="Benchmark Size" style="width:auto; min-width:105px;">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+          <select id="ab_benchmark_mib" aria-label="Benchmark Size" style="width:auto; min-width:95px;">
             <option value="16" selected>16 MiB</option>
             <option value="32">32 MiB</option>
             <option value="64">64 MiB</option>
+          </select>
+          <select id="ab_benchmark_smb_enc" aria-label="Profile B SMB Encryption" style="width:auto; min-width:155px;" data-tip="{% if is_de %}Optionaler SMB3-Verschlüsselungs-Override nur für Profil B im A/B-Test (auto_in_tailscale nur bei Tailscale Strict + direkter 100.x.y.z-IP){% else %}Optional SMB3 encryption override for Profile B in this A/B test (auto_in_tailscale requires Tailscale Strict + literal 100.x.y.z IP){% endif %}">
+            <option value="">{% if is_de %}Profil B: SMB-Enc (gespeichert){% else %}Profile B: SMB Enc (saved){% endif %}</option>
+            <option value="required">{% if is_de %}Profil B: SMB3 Required{% else %}Profile B: SMB3 Required{% endif %}</option>
+            <option value="auto_in_tailscale">{% if is_de %}Profil B: Auto in Tailscale{% else %}Profile B: Auto in Tailscale{% endif %}</option>
           </select>
           <button type="button" class="btn-secondary btn-sm" id="btn-ab-benchmark" onclick="runStorageAbBenchmark()">
             {% if is_de %}A/B-Benchmark starten{% else %}Run A/B Benchmark{% endif %}
@@ -701,6 +709,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
       </div>
       <div id="storage-benchmark-result" class="inline-result" role="status" aria-live="polite"></div>
+      <details id="upload-benchmark-history-details" style="margin-top:10px;">
+        <summary class="small muted" style="cursor:pointer; font-weight:600;">
+          {% if is_de %}Upload-Benchmark-Historie (<span id="upload-bench-history-count">0</span> Läufe){% else %}Upload Benchmark History (<span id="upload-bench-history-count">0</span> runs){% endif %}
+        </summary>
+        <div id="upload-benchmark-history-wrap" style="margin-top:8px;"></div>
+      </details>
     </div>
   </div>
 
@@ -861,7 +875,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field">
           <input type="hidden" name="restore_test_enabled_present" value="1" />
           <label class="check-row">
-            <input type="checkbox" id="restore_test_enabled" name="restore_test_enabled" value="true"{% if cfg_restore_test_enabled %} checked{% endif %} />
+            <input type="checkbox" id="restore_test_enabled" name="restore_test_enabled" value="true"{% if cfg_restore_test_enabled %} checked{% endif %} onchange="updateLiveSchedulePreview()" />
             <span>{% if is_de %}Wöchentlichen Restore-Test aktivieren (Opt-in){% else %}Enable weekly automated restore test (Opt-in){% endif %}</span>
           </label>
         </div>
@@ -1202,7 +1216,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
               <button type="button" class="btn btn-secondary btn-sm" data-db-name="{{ db.name }}" onclick="testConfiguredDb(this)" data-tip="{% if is_de %}Live-Verbindung, Online-Status, Recovery-Modell und BACKUP-Rechte prüfen{% else %}Run live connection, readiness, recovery model, and BACKUP privilege check{% endif %}">
                 {% if is_de %}Testen{% else %}Test{% endif %}
               </button>
-              <form method="post" action="/settings/databases/remove" style="margin:0;">
+              <form method="post" action="/settings/databases/remove" style="margin:0;"
+                    data-confirm-title="{% if is_de %}Datenbank aus Sicherungsliste entfernen?{% else %}Remove Database Target?{% endif %}"
+                    data-confirm-message="{% if is_de %}Datenbank „{{ db.name }}“ aus der Sicherungsliste entfernen? Bereits gespeicherte WORM-Archive auf dem NAS bleiben erhalten.{% else %}Remove database '{{ db.name }}' from backup targets? Existing WORM archives on storage stay untouched.{% endif %}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="name" value="{{ db.name }}" />
                 <button type="submit" class="btn btn-danger btn-sm" data-tip="{% if is_de %}Datenbank aus der Sicherungsliste entfernen (bestehende NAS-Backups bleiben erhalten){% else %}Remove database from backup targets (existing NAS archives stay untouched){% endif %}">{{ btn_remove }}</button>
@@ -1422,11 +1438,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <h4>{{ btn_restore_test }}</h4>
       <div style="margin:6px 0;"><span class="badge badge-ok">✓ {% if is_de %}Überschreibt niemals Produktiv-DBs{% else %}Never overwrites production DBs{% endif %}</span></div>
       <p class="small muted" style="margin-bottom:12px;">
-        {% if is_de %}Lädt die neueste Backup-Kette vom NAS in einen Temp-Ordner (SHA-256 &amp; Entschlüsselung) und spielt sie isoliert als temporäre <code>&lt;db&gt;_RestoreTest</code>-DB + <code>CHECKDB</code> ein (mit sofortigem <code>DROP</code>). Bevorzugt einen separaten Standby-Server; ohne Standby-Ziel läuft der <code>_RestoreTest</code>-Fallback auf derselben Instanz (temporäre Platten-/CPU-Last, überschreibt die Produktiv-DB niemals).{% else %}Downloads the newest backup chain from NAS into a temp folder (SHA-256 &amp; decryption) and performs an isolated restore + <code>CHECKDB</code> into a temporary <code>&lt;db&gt;_RestoreTest</code> DB (dropped immediately). Prefers a separate standby server; without one, falls back to <code>_RestoreTest</code> on the same instance (temporary disk/CPU load, never overwrites the live production DB).{% endif %}
+        {% if is_de %}Lädt die neueste Backup-Kette vom NAS in einen Temp-Ordner (SHA-256 &amp; Entschlüsselung). Mit konfiguriertem Standby-Server (oder explizitem Opt-in <code>allow_restore_test_on_source_server</code>) erfolgt ein isolierter Restore + <code>CHECKDB</code> in eine temporäre <code>&lt;db&gt;_RestoreTest</code>-DB (danach sofort <code>DROP</code>). Ohne Standby-Ziel und ohne Quellserver-Opt-in führt DB2WORM sicher eine reine <strong>Archiv-/SHA-256- &amp; Entschlüsselungsprüfung</strong> (<code>ArchiveOnly</code>) aus — ohne den Produktiv-SQL-Server jemals zu berühren.{% else %}Downloads the newest backup chain from storage into a temp folder (SHA-256 &amp; decryption). With a configured standby server (or explicit <code>allow_restore_test_on_source_server</code> opt-in), runs an isolated restore + <code>CHECKDB</code> into a temporary <code>&lt;db&gt;_RestoreTest</code> DB (dropped immediately). Without a standby target or source-server opt-in, DB2WORM safely performs <strong>Archive / SHA-256 &amp; decryption verification only</strong> (<code>ArchiveOnly</code>) and never touches the production SQL Server.{% endif %}
       </p>
       <form method="post" action="/actions/restore-test">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Lädt echte Archive herunter, prüft SHA-256 &amp; Entschlüsselung und führt einen isolierten _RestoreTest (+ CHECKDB, danach DROP) aus — bevorzugt auf Standby-Server, sonst Fallback auf derselben Instanz, überschreibt niemals Produktiv-DBs{% else %}Downloads real archives, verifies SHA-256 &amp; decryption, and runs an isolated _RestoreTest (+ CHECKDB, then DROP) — prefers standby server, falls back to same instance, never overwrites production DBs{% endif %}">{{ btn_restore_test }}</button>
+        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Prüft echte WORM-Archive (Download, SHA-256 &amp; Entschlüsselung) und führt auf einem Standby-Server (oder mit explizitem Quellserver-Opt-in) einen isolierten _RestoreTest + CHECKDB aus; ohne Standby/Opt-in läuft sicher ArchiveOnly ohne Last auf der Produktiv-Instanz{% else %}Verifies real WORM archives (download, SHA-256 &amp; decryption) and runs an isolated _RestoreTest + CHECKDB on a standby server (or with explicit source-server opt-in); otherwise runs safe ArchiveOnly verification without touching production{% endif %}">{{ btn_restore_test }}</button>
       </form>
     </div>
 
@@ -1971,13 +1987,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   function selectStorageType(kind) {
     document.getElementById('storage_type_input').value = kind;
     document.querySelectorAll('[data-storage-tab]').forEach(function (btn) {
-      btn.classList.toggle('active', btn.getAttribute('data-storage-tab') === kind);
+      const isSelected = btn.getAttribute('data-storage-tab') === kind;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
     });
     ['smb', 's3', 'local'].forEach(function (k) {
       const panel = document.getElementById('panel-storage-' + k);
       if (panel) panel.classList.toggle('hidden', k !== kind);
     });
     updateTopStorageBadge(kind);
+    syncSmbTransportEncryptionGuard();
   }
 
   function syncSmbTestPw(val) {
@@ -2010,17 +2029,35 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
+  function hasLiteralTailscaleSmbHost() {
+    const unc = (document.getElementById('smb_unc')?.value || '').trim();
+    const m = /^(?:\\\\|\/\/)([^\\/]+)/.exec(unc);
+    return Boolean(m && isTailscaleIpv4(m[1]));
+  }
+
   function syncSmbTransportEncryptionGuard() {
     const netEl = document.getElementById('network_profile');
     const encEl = document.getElementById('smb_transport_encryption');
-    if (!netEl || !encEl) return;
-    const allowAuto = netEl.value === 'tailscale_strict';
-    const autoOpt = encEl.querySelector('option[value="auto_in_tailscale"]');
-    if (autoOpt) {
-      autoOpt.disabled = !allowAuto;
+    const benchEncEl = document.getElementById('ab_benchmark_smb_enc');
+    const storageKind = document.getElementById('storage_type_input')?.value || 'smb';
+    const allowAuto = Boolean(netEl && netEl.value === 'tailscale_strict' && hasLiteralTailscaleSmbHost());
+    if (encEl) {
+      const autoOpt = encEl.querySelector('option[value="auto_in_tailscale"]');
+      if (autoOpt) {
+        autoOpt.disabled = !allowAuto;
+      }
+      if (!allowAuto && encEl.value === 'auto_in_tailscale') {
+        encEl.value = 'required';
+      }
     }
-    if (!allowAuto && encEl.value === 'auto_in_tailscale') {
-      encEl.value = 'required';
+    if (benchEncEl) {
+      const isSmb = storageKind === 'smb';
+      benchEncEl.classList.toggle('hidden', !isSmb);
+      const benchAutoOpt = benchEncEl.querySelector('option[value="auto_in_tailscale"]');
+      if (benchAutoOpt) benchAutoOpt.disabled = !allowAuto;
+      if ((!isSmb || !allowAuto) && benchEncEl.value === 'auto_in_tailscale') {
+        benchEncEl.value = '';
+      }
     }
   }
   syncSmbTransportEncryptionGuard();
@@ -2062,6 +2099,122 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
+  function renderUploadBenchmarkHistory(history) {
+    const wrap = document.getElementById('upload-benchmark-history-wrap');
+    const countEl = document.getElementById('upload-bench-history-count');
+    if (countEl) countEl.textContent = String((history || []).length);
+    if (!wrap) return;
+    wrap.textContent = '';
+    if (!history || !history.length) {
+      const p = document.createElement('p');
+      p.className = 'small muted';
+      p.textContent = IS_DE
+        ? 'Noch keine Upload-Benchmarks gespeichert.'
+        : 'No upload benchmarks recorded yet.';
+      wrap.appendChild(p);
+      return;
+    }
+    const tblWrap = document.createElement('div');
+    tblWrap.className = 'table-wrap';
+    const tbl = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    (IS_DE
+      ? ['Zeitpunkt (UTC)', 'Backend / Größe', 'Profil A (Basis)', 'Profil B (Optimiert)', 'Faktor', 'Diagnose']
+      : ['Timestamp (UTC)', 'Backend / Size', 'Profile A (Baseline)', 'Profile B (Optimized)', 'Speedup', 'Diagnosis']
+    ).forEach(function (label) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = label;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    history.slice(0, 15).forEach(function (rec) {
+      const tr = document.createElement('tr');
+      const tdTs = document.createElement('td');
+      tdTs.className = 'cell-nowrap small mono';
+      tdTs.textContent = (rec.created_at_utc || '—').replace('T', ' ').slice(0, 19);
+      tr.appendChild(tdTs);
+
+      const tdBe = document.createElement('td');
+      tdBe.className = 'cell-nowrap small';
+      tdBe.textContent = (rec.backend_kind || '—') + ' · ' + (rec.payload_mib || 0) + ' MiB';
+      if (rec.tailscale_link_mode) {
+        const sub = document.createElement('div');
+        sub.className = 'muted';
+        sub.textContent = rec.tailscale_link_mode;
+        tdBe.appendChild(sub);
+      }
+      tr.appendChild(tdBe);
+
+      const a = rec.profile_a || {};
+      const tdA = document.createElement('td');
+      tdA.className = 'cell-nowrap small mono';
+      tdA.textContent = Number(a.mb_per_sec || 0).toFixed(1) + ' MB/s (' + Number(a.mbit_per_sec || 0).toFixed(0) + ' Mbit/s)';
+      tr.appendChild(tdA);
+
+      const b = rec.profile_b || {};
+      const tdB = document.createElement('td');
+      tdB.className = 'cell-wrap small mono';
+      let bTxt = Number(b.mb_per_sec || 0).toFixed(1) + ' MB/s (' + Number(b.mbit_per_sec || 0).toFixed(0) + ' Mbit/s)';
+      if (b.effective_chunk_bytes) {
+        bTxt += ' · ' + Math.round(b.effective_chunk_bytes / 1024) + ' KiB × ' + (b.active_streams || 1);
+      }
+      if (typeof rec.smb_encryption_enforced === 'boolean' && rec.backend_kind === 'smb3') {
+        bTxt += rec.smb_encryption_enforced ? ' · AES-GCM' : ' · WireGuard-only';
+      }
+      if (b.resumes_used > 0) {
+        bTxt += ' · ' + b.resumes_used + ' resume(s)';
+      }
+      tdB.textContent = bTxt;
+      tr.appendChild(tdB);
+
+      const tdSp = document.createElement('td');
+      tdSp.className = 'cell-nowrap small';
+      const spBadge = document.createElement('span');
+      const sp = Number(rec.speedup_factor || 1);
+      spBadge.className = 'badge ' + (sp >= 1.15 ? 'badge-ok' : 'badge-info');
+      spBadge.textContent = sp.toFixed(2) + '×';
+      tdSp.appendChild(spBadge);
+      tr.appendChild(tdSp);
+
+      const tdDiag = document.createElement('td');
+      tdDiag.className = 'cell-wrap small';
+      if (rec.diagnosis) {
+        const dBadge = document.createElement('span');
+        const sev = rec.diagnosis.severity || 'info';
+        dBadge.className = 'badge ' + (sev === 'warn' ? 'badge-warn' : (sev === 'ok' ? 'badge-ok' : 'badge-info'));
+        dBadge.textContent = rec.diagnosis.code || sev;
+        tdDiag.appendChild(dBadge);
+        const dTxt = document.createElement('div');
+        dTxt.className = 'muted';
+        dTxt.style.marginTop = '2px';
+        dTxt.textContent = IS_DE ? rec.diagnosis.summary_de : rec.diagnosis.summary_en;
+        tdDiag.appendChild(dTxt);
+      } else {
+        tdDiag.textContent = '—';
+      }
+      tr.appendChild(tdDiag);
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    tblWrap.appendChild(tbl);
+    wrap.appendChild(tblWrap);
+  }
+
+  async function refreshUploadBenchmarkHistory() {
+    try {
+      const resp = await fetch('/api/storage/benchmark-upload/history', { cache: 'no-store' });
+      const data = await parseJsonResponse(resp);
+      if (data && data.ok && Array.isArray(data.history)) {
+        renderUploadBenchmarkHistory(data.history);
+      }
+    } catch (_) {}
+  }
+  refreshUploadBenchmarkHistory();
+
   async function runStorageAbBenchmark() {
     const btn = document.getElementById('btn-ab-benchmark');
     if (!btn) return;
@@ -2069,6 +2222,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     const mib = parseInt(document.getElementById('ab_benchmark_mib')?.value || '16', 10) || 16;
     const streams = parseInt(document.getElementById('smb_parallel_streams')?.value || '2', 10) || 2;
     const adaptive = !!document.getElementById('smb_adaptive_large_mtu')?.checked;
+    const storageKind = document.getElementById('storage_type_input')?.value || 'smb';
+    const encOverride = storageKind === 'smb'
+      ? (document.getElementById('ab_benchmark_smb_enc')?.value || '')
+      : '';
     showInlineResult(
       'storage-benchmark-result',
       null,
@@ -2083,6 +2240,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         payload_mib: mib,
         profile_b_adaptive_large_mtu: adaptive,
         profile_b_parallel_streams: streams,
+        profile_b_smb_transport_encryption: encOverride || null,
         smb_password_once: document.getElementById('storage_smb_password_once')?.value || ''
       };
       const resp = await fetch('/api/storage/benchmark-upload', {
@@ -2106,9 +2264,22 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const r = data.report;
       const a = r.profile_a;
       const b = r.profile_b;
+      const fmtProf = function (p, includeEnc) {
+        let s = p.mb_per_sec + ' MB/s (' + p.mbit_per_sec + ' Mbit/s) · ' + p.elapsed_ms + ' ms';
+        if (p.effective_chunk_bytes) {
+          s += ' · ' + Math.round(p.effective_chunk_bytes / 1024) + ' KiB × ' + p.active_streams + ' Stream(s)';
+        }
+        if (includeEnc && r.backend_kind === 'smb3' && typeof r.smb_encryption_enforced === 'boolean') {
+          s += r.smb_encryption_enforced ? ' · SMB3 AES-GCM' : ' · WireGuard-only';
+        }
+        if (p.resumes_used > 0) {
+          s += ' · ' + p.resumes_used + ' resume(s)';
+        }
+        return s;
+      };
       const lines = [
-        (IS_DE ? 'Profil A (' : 'Profile A (') + a.label + '): ' + a.mb_per_sec + ' MB/s (' + a.mbit_per_sec + ' Mbit/s) · ' + a.elapsed_ms + ' ms' + (a.effective_chunk_bytes ? (' · ' + Math.round(a.effective_chunk_bytes / 1024) + ' KiB × ' + a.active_streams + ' Stream(s)') : ''),
-        (IS_DE ? 'Profil B (' : 'Profile B (') + b.label + '): ' + b.mb_per_sec + ' MB/s (' + b.mbit_per_sec + ' Mbit/s) · ' + b.elapsed_ms + ' ms' + (b.effective_chunk_bytes ? (' · ' + Math.round(b.effective_chunk_bytes / 1024) + ' KiB × ' + b.active_streams + ' Stream(s)') : '')
+        (IS_DE ? 'Profil A (' : 'Profile A (') + a.label + '): ' + fmtProf(a, false),
+        (IS_DE ? 'Profil B (' : 'Profile B (') + b.label + '): ' + fmtProf(b, true)
       ];
       if (r.negotiated) {
         lines.push(
@@ -2120,6 +2291,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       if (r.tailscale_link_mode) {
         lines.push((IS_DE ? 'Netzwerkpfad: ' : 'Network Path: ') + r.tailscale_link_mode);
       }
+      if (r.diagnosis) {
+        const diagSum = IS_DE ? r.diagnosis.summary_de : r.diagnosis.summary_en;
+        const diagRec = IS_DE ? r.diagnosis.recommendation_de : r.diagnosis.recommendation_en;
+        lines.push((IS_DE ? 'Diagnose (' : 'Diagnosis (') + r.diagnosis.code + '): ' + diagSum);
+        if (diagRec) {
+          lines.push((IS_DE ? 'Empfehlung: ' : 'Recommendation: ') + diagRec);
+        }
+      }
       if (!a.cleanup_ok || !b.cleanup_ok) {
         lines.push((IS_DE ? 'Warnung Bereinigung: ' : 'Cleanup warning: ') + [a.cleanup_warning, b.cleanup_warning].filter(Boolean).join('; '));
       } else {
@@ -2130,6 +2309,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       lines.push('op=' + r.operation_id);
       showInlineResult('storage-benchmark-result', true, data.summary, lines);
+      await refreshUploadBenchmarkHistory();
+      const histDetails = document.getElementById('upload-benchmark-history-details');
+      if (histDetails) histDetails.open = true;
     } catch (e) {
       showInlineResult(
         'storage-benchmark-result',
@@ -2425,17 +2607,15 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   });
 
-  // Copy least-privilege SQL templates cleanly
+  // Copy least-privilege SQL templates cleanly (works over HTTP via app.js fallback)
   document.addEventListener('click', function (ev) {
     const copyBtn = ev.target.closest('.js-copy-pre');
     if (!copyBtn) return;
     const pre = document.getElementById(copyBtn.getAttribute('data-copy-target') || '');
-    if (!pre || !navigator.clipboard) return;
-    navigator.clipboard.writeText(pre.textContent || '').then(function () {
-      const orig = copyBtn.textContent;
-      copyBtn.textContent = IS_DE ? '✓ Kopiert!' : '✓ Copied!';
-      setTimeout(function () { copyBtn.textContent = orig; }, 1600);
-    }).catch(function () {});
+    if (!pre) return;
+    if (typeof window.db2wormCopyText === 'function') {
+      window.db2wormCopyText(pre.textContent || '', copyBtn);
+    }
   });
 
   // Auto-sync Tailscale Target IP (100.64.0.0/10) from SMB UNC or S3 Endpoint so users never type it twice.
@@ -2525,10 +2705,15 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
     const prevRt = document.getElementById('prev-rt');
     if (prevRt) {
-      const daysDe = ['', 'Montags', 'Dienstags', 'Mittwochs', 'Donnerstags', 'Freitags', 'Samstags', 'Sonntags'];
-      const daysEn = ['', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
-      const dayLabel = (IS_DE ? daysDe[rw] : daysEn[rw]) || '';
-      prevRt.textContent = dayLabel + ' ' + pad2(rh) + ':' + pad2(rm) + ' UTC (' + (IS_DE ? 'isoliert als _RestoreTest, überschreibt nie Prod-DB' : 'isolated _RestoreTest, never overwrites prod DB') + ')';
+      const rtEnabled = !!document.getElementById('restore_test_enabled')?.checked;
+      if (!rtEnabled) {
+        prevRt.textContent = IS_DE ? 'Deaktiviert (Opt-in)' : 'Disabled (opt-in)';
+      } else {
+        const daysDe = ['', 'Montags', 'Dienstags', 'Mittwochs', 'Donnerstags', 'Freitags', 'Samstags', 'Sonntags'];
+        const daysEn = ['', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
+        const dayLabel = (IS_DE ? daysDe[rw] : daysEn[rw]) || '';
+        prevRt.textContent = dayLabel + ' ' + pad2(rh) + ':' + pad2(rm) + ' UTC (' + (IS_DE ? 'isoliert / ArchiveOnly ohne Prod-Eingriff' : 'isolated / ArchiveOnly, never touches prod DB') + ')';
+      }
     }
   }
 
@@ -2562,11 +2747,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     const fallbackMsg = IS_DE
       ? 'Starkes 32-Zeichen-Passwort generiert! Bitte jetzt kopieren, extern sichern und auf "Sicher speichern" klicken.'
       : 'Strong 32-char password generated! Copy it into your external password manager now, then click "Save to Vault".';
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(pw).then(function () {
-        showInlineResult('sz-vault-result', true, copiedMsg, []);
-      }).catch(function () {
-        showInlineResult('sz-vault-result', true, fallbackMsg, []);
+    if (typeof window.db2wormCopyText === 'function') {
+      window.db2wormCopyText(pw).then(function (ok) {
+        showInlineResult('sz-vault-result', true, ok ? copiedMsg : fallbackMsg, []);
       });
     } else {
       showInlineResult('sz-vault-result', true, fallbackMsg, []);

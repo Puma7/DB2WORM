@@ -451,6 +451,7 @@
     let pollTimer = null;
 
     function fmtBytes(b) {
+      if (typeof window.db2wormFormatBytes === 'function') return window.db2wormFormatBytes(b);
       const n = Number(b);
       if (!Number.isFinite(n) || n < 0) return '—';
       if (n < 1024) return n + ' B';
@@ -460,16 +461,23 @@
       return v.toFixed(v >= 100 ? 1 : 2) + ' ' + u[i];
     }
     function fmtDur(secs) {
+      if (typeof window.db2wormFormatDuration === 'function') return window.db2wormFormatDuration(secs);
       const s = Math.max(0, Math.floor(Number(secs) || 0));
       const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
       if (h > 0) return h + 'h ' + m + 'm ' + r + 's';
       if (m > 0) return m + 'm ' + r + 's';
       return r + 's';
     }
+    function fmtPhase(phase) {
+      return typeof window.db2wormFormatPhase === 'function' ? window.db2wormFormatPhase(phase) : (phase || '—');
+    }
     function renderBanner(jobs, serverNowMs) {
       const active = (jobs || []).filter(function (j) {
         return !j.finished_at_utc && (j.state === 'running' || j.state === 'queued' || j.state === 'cancelling');
       });
+      if (typeof window.db2wormSetHeaderRunningCount === 'function') {
+        window.db2wormSetHeaderRunningCount(active.length);
+      }
       if (!active.length) {
         banner.classList.add('hidden');
         banner.classList.remove('is-stalled', 'is-relayed');
@@ -496,7 +504,7 @@
         phase.className = 'muted';
         const startMs = Date.parse(j.started_at_utc || '');
         const elap = Number.isFinite(startMs) ? Math.max(0, (serverNowMs - startMs) / 1000) : 0;
-        phase.textContent = (j.phase || j.state) + (j.current_db ? ' · ' + j.current_db : '') + ' · ' + fmtDur(elap);
+        phase.textContent = fmtPhase(j.phase || j.state) + (j.current_db ? ' · ' + j.current_db : '') + ' · ' + fmtDur(elap);
         top.appendChild(phase);
         const netPath = (j.transfer && j.transfer.network_path) || j.network_path;
         const netRelayed = Boolean((j.transfer && j.transfer.network_relayed) || j.network_relayed);
@@ -506,6 +514,12 @@
           np.className = 'badge ' + (netRelayed ? 'badge-warn' : 'badge-ok');
           np.textContent = (netRelayed ? '⚠ ' : '') + netPath;
           top.appendChild(np);
+        }
+        if (j.transport_detail) {
+          const td = document.createElement('span');
+          td.className = 'badge badge-info mono';
+          td.textContent = j.transport_detail;
+          top.appendChild(td);
         }
         card.appendChild(top);
 
@@ -524,7 +538,7 @@
           const meta = document.createElement('div');
           meta.className = 'transfer-meta mono';
           meta.style.marginTop = '4px';
-          const lbl = tr.direction === 'verify_read' ? 'Verify' : 'Upload';
+          const lbl = tr.direction === 'verify_read' ? 'Verify' : (tr.direction === 'download' ? 'Download' : 'Upload');
           let txt = lbl + ': ' + fmtBytes(tr.bytes_done) + ' / ' + fmtBytes(tr.total_bytes) + ' (' + pct.toFixed(1) + '%)';
           const spd = Number(tr.throughput_mb_s || 0);
           if (spd > 0) txt += ' · ' + spd.toFixed(1) + ' MB/s (' + Number(tr.throughput_mbit_s || 0).toFixed(0) + ' Mbit/s)';
@@ -548,6 +562,18 @@
         }
         itemsEl.appendChild(card);
       });
+      if (active.length > 3) {
+        const more = document.createElement('div');
+        more.className = 'small muted';
+        more.style.marginTop = '4px';
+        const link = document.createElement('a');
+        link.href = '/backup-jobs?lang={{ lang }}&theme={{ theme }}#live-activity';
+        link.textContent = DASH_IS_DE
+          ? ('+' + (active.length - 3) + ' weitere aktive Jobs im Live-Monitor anzeigen →')
+          : ('+' + (active.length - 3) + ' more active jobs in Live Monitor →');
+        more.appendChild(link);
+        itemsEl.appendChild(more);
+      }
       banner.classList.toggle('is-stalled', anyStalled);
       banner.classList.toggle('is-relayed', !anyStalled && anyRelayed);
       banner.classList.remove('hidden');

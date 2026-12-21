@@ -67,7 +67,19 @@
       }
     });
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && tip.classList.contains('visible')) hideTip();
+      if (e.key === 'Escape' && tip.classList.contains('visible')) {
+        hideTip();
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.closest && e.target.closest('.help-tip[data-tip]')) {
+        const help = e.target.closest('.help-tip[data-tip]');
+        e.preventDefault();
+        if (activeEl === help && tip.classList.contains('visible')) {
+          hideTip();
+        } else {
+          showTip(help);
+        }
+      }
     });
     document.addEventListener('focusin', function (e) {
       const target = e.target.closest('[data-tip]');
@@ -81,6 +93,210 @@
 
   const currentLang = (document.documentElement.getAttribute('lang') || 'en').toLowerCase() === 'de' ? 'de' : 'en';
   const isDe = currentLang === 'de';
+
+  document.querySelectorAll('.help-tip[data-tip]').forEach(function (el) {
+    if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
+    if (!el.hasAttribute('aria-label')) {
+      el.setAttribute('aria-label', isDe ? 'Hilfe anzeigen' : 'Show help');
+    }
+  });
+
+  // Shared formatting & UX helpers reused across Dashboard, Backup Jobs, Restore, Settings, and Wizards
+  function formatBytesHuman(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n < 1024) return n + ' B';
+    const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+    let v = n / 1024;
+    let idx = 0;
+    while (v >= 1024 && idx < units.length - 1) {
+      v /= 1024;
+      idx++;
+    }
+    return v.toFixed(v >= 100 ? 1 : 2) + ' ' + units[idx];
+  }
+  function formatDurationSecs(secs) {
+    const s = Math.max(0, Math.floor(Number(secs) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return h + 'h ' + m + 'm ' + rem + 's';
+    if (m > 0) return m + 'm ' + rem + 's';
+    return rem + 's';
+  }
+  function formatPhaseLabel(phase) {
+    const mapDe = {
+      queued: 'In Warteschlange',
+      preflight: 'Vorprüfung & Verbindung',
+      discovering: 'Datenbanken ermitteln',
+      sql_backup: 'SQL-Backup läuft',
+      compressing: 'Kompression (7-Zip / LZLab)',
+      protecting: 'LZLab Paritätsschutz (.lzf / .lzr)',
+      repairing: 'LZLab Paritäts-Reparatur',
+      verifying: 'Archivprüfung (7z t / LZLab audit / SHA-256)',
+      uploading: 'WORM-Upload',
+      verifying_remote: 'WORM-Prüfsumme verifizieren (SHA-256)',
+      cleanup: 'Staging aufräumen',
+      reconstructing: 'WORM-Kette prüfen',
+      downloading: 'Download vom WORM-Speicher',
+      extracting: '7-Zip Entpacken & Entschlüsseln',
+      restoring_db: 'Datenbank-Restore läuft (Point of No Return)',
+      checkdb: 'Integritätsprüfung (DBCC CHECKDB)',
+      restore_test: 'Restore-Test / Disaster Recovery',
+      standby: 'Hotspare-Sync / CHECKDB',
+      benchmark: 'Kompressions-Benchmark',
+      completed: 'Abgeschlossen',
+      failed: 'Fehlgeschlagen',
+      cancelled: 'Abgebrochen'
+    };
+    const mapEn = {
+      queued: 'Queued',
+      preflight: 'Preflight & Storage Connect',
+      discovering: 'Discovering Databases',
+      sql_backup: 'Database Backup',
+      compressing: 'Compressing (7-Zip / LZLab)',
+      protecting: 'LZLab Parity Protection (.lzf / .lzr)',
+      repairing: 'LZLab Parity Repair',
+      verifying: 'Verifying (7z t / LZLab audit / SHA-256)',
+      uploading: 'WORM Upload',
+      verifying_remote: 'Verifying Remote SHA-256',
+      cleanup: 'Cleaning Staging',
+      reconstructing: 'Scanning WORM Chain',
+      downloading: 'Downloading from WORM Storage',
+      extracting: '7-Zip Extracting & Decrypting',
+      restoring_db: 'Restoring Database (Point of No Return)',
+      checkdb: 'Integrity Check (DBCC CHECKDB)',
+      restore_test: 'Restore Test / Disaster Recovery',
+      standby: 'Hotspare Sync / CHECKDB',
+      benchmark: 'Compression Benchmark',
+      completed: 'Completed',
+      failed: 'Failed',
+      cancelled: 'Cancelled'
+    };
+    const key = String(phase || '').toLowerCase();
+    return (isDe ? mapDe[key] : mapEn[key]) || (phase || '—');
+  }
+  window.db2wormFormatBytes = formatBytesHuman;
+  window.db2wormFormatDuration = formatDurationSecs;
+  window.db2wormFormatPhase = formatPhaseLabel;
+
+  // HTTP-safe clipboard helper (works over plain HTTP loopback/LAN/Tailscale where navigator.clipboard is restricted).
+  // Never disables the button during feedback and toggles a trailing NBSP for repeated screen-reader announcements.
+  let copyAnnounceToggle = false;
+  function fallbackExecCopy(text) {
+    const prevFocus = document.activeElement;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (_) {
+      ok = false;
+    }
+    ta.remove();
+    if (prevFocus && typeof prevFocus.focus === 'function') {
+      try { prevFocus.focus({ preventScroll: true }); } catch (_) {}
+    }
+    return ok;
+  }
+  window.db2wormCopyText = async function (text, btn, statusEl) {
+    const payload = String(text == null ? '' : text);
+    let ok = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(payload);
+        ok = true;
+      } catch (_) {
+        ok = fallbackExecCopy(payload);
+      }
+    } else {
+      ok = fallbackExecCopy(payload);
+    }
+    if (ok && btn) {
+      if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+      clearTimeout(Number(btn.dataset.copyTimer || 0));
+      btn.textContent = isDe ? '✓ Kopiert!' : '✓ Copied!';
+      btn.dataset.copyTimer = String(setTimeout(function () {
+        btn.textContent = btn.dataset.origLabel || btn.textContent;
+      }, 1600));
+    }
+    if (statusEl) {
+      copyAnnounceToggle = !copyAnnounceToggle;
+      const suffix = copyAnnounceToggle ? '\u00A0' : '';
+      statusEl.textContent = (ok
+        ? (isDe ? 'In die Zwischenablage kopiert.' : 'Copied to clipboard.')
+        : (isDe ? 'Kopieren fehlgeschlagen — bitte manuell markieren.' : 'Copy failed — please select and copy manually.')) + suffix;
+    }
+    return ok;
+  };
+
+  // Native <dialog> confirmation helper + automatic handler for destructive forms with data-confirm-message
+  const confirmDialog = document.getElementById('db2worm-confirm-dialog');
+  const confirmTitleEl = document.getElementById('db2worm-confirm-title');
+  const confirmMsgEl = document.getElementById('db2worm-confirm-msg');
+  const confirmCancelBtn = document.getElementById('db2worm-confirm-cancel');
+  const confirmOkBtn = document.getElementById('db2worm-confirm-ok');
+  let confirmResolver = null;
+  if (confirmDialog) {
+    confirmDialog.addEventListener('close', function () {
+      const decision = confirmDialog.returnValue;
+      confirmDialog.returnValue = '';
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      if (resolve) resolve(decision === 'confirm');
+    });
+  }
+  window.db2wormConfirm = function (opts) {
+    const cfg = opts || {};
+    if (!confirmDialog || typeof confirmDialog.showModal !== 'function') {
+      return Promise.resolve(window.confirm(cfg.message || (isDe ? 'Wirklich fortfahren?' : 'Continue?')));
+    }
+    if (confirmTitleEl) confirmTitleEl.textContent = cfg.title || (isDe ? 'Aktion bestätigen' : 'Confirm Action');
+    if (confirmMsgEl) confirmMsgEl.textContent = cfg.message || '';
+    if (confirmCancelBtn) confirmCancelBtn.textContent = cfg.cancelLabel || (isDe ? 'Abbrechen' : 'Cancel');
+    if (confirmOkBtn) {
+      confirmOkBtn.textContent = cfg.confirmLabel || (isDe ? 'Bestätigen' : 'Confirm');
+      confirmOkBtn.className = 'btn btn-sm ' + (cfg.danger === false ? '' : 'btn-danger');
+    }
+    confirmDialog.returnValue = '';
+    return new Promise(function (resolve) {
+      confirmResolver = resolve;
+      confirmDialog.showModal();
+    });
+  };
+  document.addEventListener('submit', function (ev) {
+    const form = ev.target;
+    if (!form || !form.matches || !form.matches('form[data-confirm-message]')) return;
+    if (form.dataset.confirmBypass === '1') {
+      delete form.dataset.confirmBypass;
+      return;
+    }
+    ev.preventDefault();
+    const submitter = ev.submitter || null;
+    window.db2wormConfirm({
+      title: form.getAttribute('data-confirm-title') || (isDe ? 'Löschen bestätigen' : 'Confirm Removal'),
+      message: form.getAttribute('data-confirm-message') || '',
+      confirmLabel: form.getAttribute('data-confirm-ok') || (submitter ? submitter.textContent.trim() : (isDe ? 'Entfernen' : 'Delete')),
+      cancelLabel: isDe ? 'Abbrechen' : 'Cancel',
+      danger: true
+    }).then(function (accepted) {
+      if (!accepted) return;
+      form.dataset.confirmBypass = '1';
+      if (typeof form.requestSubmit === 'function') {
+        form.requestSubmit(submitter || undefined);
+      } else {
+        form.submit();
+      }
+    });
+  });
   const SAFE_UI_PATHS = {
     '/': '/',
     '/backup-jobs': '/backup-jobs',
