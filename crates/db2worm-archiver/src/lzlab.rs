@@ -352,7 +352,7 @@ impl LzLabCapabilities {
     #[must_use]
     pub fn effective_max_audit_threads(&self) -> u8 {
         self.max_audit_threads
-            .map_or(2, |n| u8::try_from(n).unwrap_or(2).clamp(1, 16))
+            .map_or(2, |n| u8::try_from(n.clamp(1, 16)).unwrap_or(16))
     }
 
     #[must_use]
