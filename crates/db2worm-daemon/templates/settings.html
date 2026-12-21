@@ -1066,6 +1066,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
               <option value="2"{% if cfg_lzlab_audit_threads == "2" %} selected{% endif %}>2 Threads ({% if is_de %}Schnellere Prüfung{% else %}Faster audit{% endif %})</option>
               <option value="3"{% if cfg_lzlab_audit_threads == "3" %} selected{% endif %}>3 Threads (0.7.4+)</option>
               <option value="4"{% if cfg_lzlab_audit_threads == "4" %} selected{% endif %}>4 Threads (0.7.4+)</option>
+              <option value="5"{% if cfg_lzlab_audit_threads == "5" %} selected{% endif %}>5 Threads (0.7.4+)</option>
               <option value="6"{% if cfg_lzlab_audit_threads == "6" %} selected{% endif %}>6 Threads ({% if is_de %}Maximal · 0.7.4+{% else %}Max · 0.7.4+{% endif %})</option>
             </select>
           </div>
@@ -1078,8 +1079,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
               <option value=""{% if cfg_lzlab_decode_threads.is_empty() %} selected{% endif %}>{% if is_de %}Standard (1 Thread){% else %}Default (1 thread){% endif %}</option>
               <option value="1"{% if cfg_lzlab_decode_threads == "1" %} selected{% endif %}>1 Thread ({% if is_de %}Minimaler RAM/CPU{% else %}Minimal RAM/CPU{% endif %})</option>
               <option value="2"{% if cfg_lzlab_decode_threads == "2" %} selected{% endif %}>2 Threads (0.7.5+)</option>
+              <option value="3"{% if cfg_lzlab_decode_threads == "3" %} selected{% endif %}>3 Threads (0.7.5+)</option>
               <option value="4"{% if cfg_lzlab_decode_threads == "4" %} selected{% endif %}>4 Threads ({% if is_de %}Schneller Restore · 0.7.5+{% else %}Fast restore · 0.7.5+{% endif %})</option>
+              <option value="5"{% if cfg_lzlab_decode_threads == "5" %} selected{% endif %}>5 Threads (0.7.5+)</option>
               <option value="6"{% if cfg_lzlab_decode_threads == "6" %} selected{% endif %}>6 Threads (0.7.5+)</option>
+              <option value="7"{% if cfg_lzlab_decode_threads == "7" %} selected{% endif %}>7 Threads (0.7.5+)</option>
               <option value="8"{% if cfg_lzlab_decode_threads == "8" %} selected{% endif %}>8 Threads ({% if is_de %}Maximal · 0.7.5+{% else %}Max · 0.7.5+{% endif %})</option>
             </select>
           </div>

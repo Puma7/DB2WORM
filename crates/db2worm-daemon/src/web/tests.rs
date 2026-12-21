@@ -1218,9 +1218,11 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let cfg_path = dir.path().join("db2worm.toml");
-    let mut cfg = DaemonConfig::default();
-    cfg.data_dir = data_dir.clone();
-    cfg.network_profile = NetworkProfile::OfflineLan;
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::OfflineLan,
+        ..Default::default()
+    };
     cfg.storage.local_path = Some(dir.path().join("nas"));
     cfg.storage.smb_unc = None;
     cfg.storage.quota_gb = 4096;
@@ -1299,7 +1301,7 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
     assert_eq!(test_resp["max_decode_threads"], 8);
     let pin = test_resp["binary_sha256"].as_str().unwrap().to_string();
 
-    // 2. `/settings/save` persists audit_threads=6 & decode_threads=4
+    // 2. `/settings/save` persists audit_threads=5 & decode_threads=7 and Settings HTML preserves them
     let save_resp = client
         .post(format!("{base}/settings/save"))
         .header(header::ORIGIN, &base)
@@ -1319,20 +1321,30 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
             ("lzlab_enabled_beta", "true"),
             ("lzlab_binary_path", mock_075_str.as_str()),
             ("lzlab_expected_sha256", pin.as_str()),
-            ("lzlab_audit_threads", "6"),
-            ("lzlab_decode_threads", "4"),
+            ("lzlab_audit_threads", "5"),
+            ("lzlab_decode_threads", "7"),
         ]))
         .send()
         .await
         .unwrap();
     assert_eq!(save_resp.status(), StatusCode::OK);
     let saved_cfg = state.config_snapshot();
-    assert_eq!(saved_cfg.lzlab.audit_threads, Some(6));
-    assert_eq!(saved_cfg.lzlab.decode_threads, Some(4));
+    assert_eq!(saved_cfg.lzlab.audit_threads, Some(5));
+    assert_eq!(saved_cfg.lzlab.decode_threads, Some(7));
+    let settings_html = client
+        .get(format!("{base}/settings"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(settings_html.contains(r#"<option value="5" selected>5 Threads (0.7.4+)</option>"#));
+    assert!(settings_html.contains(r#"<option value="7" selected>7 Threads (0.7.5+)</option>"#));
 
-    // 3. `/jobs/save` accepts Hybrid (Zstd 2) and rejects Hybrid (Zstd 3)
+    // 3. `/backup-jobs/save` accepts Hybrid (Zstd 2) and rejects Hybrid (Zstd 3)
     let bad_hyb = client
-        .post(format!("{base}/jobs/save"))
+        .post(format!("{base}/backup-jobs/save"))
         .header(header::ORIGIN, &base)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(encode_form(&[
@@ -1355,7 +1367,7 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
     assert!(state.config_snapshot().jobs.is_empty());
 
     let ok_hyb = client
-        .post(format!("{base}/jobs/save"))
+        .post(format!("{base}/backup-jobs/save"))
         .header(header::ORIGIN, &base)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(encode_form(&[
@@ -1436,7 +1448,7 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
     assert_eq!(rec_resp["version"], "0.7.5");
     assert_eq!(rec_resp["report"]["schema"], 2);
     assert_eq!(rec_resp["report"]["recommendation"]["mode"], "hybrid");
-    assert_eq!(rec_resp["report"]["recommendation"]["audit_threads"], 6);
+    assert_eq!(rec_resp["report"]["recommendation"]["audit_threads"], 5);
 
     handle.abort();
 }
