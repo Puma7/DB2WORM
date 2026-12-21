@@ -1215,12 +1215,17 @@ async fn lzlab_beta_web_api_settings_jobs_and_estimate_roundtrip() {
 #[tokio::test]
 async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
     let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
     let cfg_path = dir.path().join("db2worm.toml");
     let mut cfg = DaemonConfig::default();
-    cfg.data_dir = dir.path().to_path_buf();
+    cfg.data_dir = data_dir.clone();
     cfg.network_profile = NetworkProfile::OfflineLan;
     cfg.storage.local_path = Some(dir.path().join("nas"));
     cfg.storage.smb_unc = None;
+    cfg.storage.quota_gb = 4096;
+    cfg.storage.worm_lock_days = 7;
+    cfg.storage.retention_days = 14;
     cfg.connections.push(DbmsConnectionConfig {
         id: "local-sql".to_string(),
         name: "Local SQL".to_string(),
@@ -1228,23 +1233,41 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
         host: "127.0.0.1".to_string(),
         port: Some(1433),
         instance_name: None,
-        username: Some("sa".to_string()),
-        password_env: Some("DB2WORM_MSSQL_PASSWORD".to_string()),
-        windows_auth: false,
+        windows_auth: true,
+        username: None,
+        password_env: None,
+        encrypt_connection: true,
         trust_server_certificate: true,
         ca_cert_path: None,
         sql_server_staging_dir: None,
-        msdb_cleanup_retention_days: None,
-        require_pg_globals: false,
-        pg_backup_mode: Default::default(),
-        sql_compress: false,
-        is_standby_target: false,
+        enabled: true,
     });
     cfg.save(&cfg_path).unwrap();
 
-    let (base, state, handle) = spawn_test_web(cfg, cfg_path).await;
-    let client = reqwest::Client::new();
+    let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+    let state = Arc::new(AppState::new(cfg, catalog, cfg_path));
     let csrf = state.csrf_token.clone();
+    let router = build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let encode_form = |pairs: &[(&str, &str)]| -> String {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    percent_encode_query_value(k),
+                    percent_encode_query_value(v)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    };
     let mock_075 = db2worm_archiver::mock_lzlab::build_mock_lzlab_075_binary();
     let mock_075_str = mock_075.display().to_string();
 
