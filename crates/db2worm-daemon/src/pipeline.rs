@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use db2worm_archiver::{
     ArchiveFormatKind, ArchiveProgressHooks, ArchiverError, LzLabArchiver, LzLabError,
     SevenZipArchiver,
@@ -16,13 +16,14 @@ use db2worm_catalog::{
 };
 use db2worm_core::{
     ArchiveCodec, AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine,
-    DiskGuardConfig, LZLAB_DEFAULT_PARITY_K, LZLAB_DEFAULT_ZSTD_LEVEL, LzLabArchiveVariant,
+    DiskGuardConfig, LZLAB_DEFAULT_PARITY_K, LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabArchiveVariant,
     LzLabCodec, LzLabProfile, MANIFEST_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION_V2,
     MsSqlLsnMetadata, NetworkProfile, OperationId, PgGlobalsStatus, RecoveryProtectionStatus,
-    RecoverySidecarFormat, RecoverySidecarMetadata, SecretString, WormProtectionLevel,
-    check_available_space, estimate_lzlab_lzf_bytes, estimate_lzlab_lzl_and_lzr_upper_bounds,
-    required_compression_staging_bytes, required_staging_bytes, sanitize_identifier, sha256_file,
-    sha256_file_with_cancel, validate_lzlab_job_settings_with_codec,
+    RecoverySidecarFormat, RecoverySidecarMetadata, SecretString, SmbTransportEncryption,
+    WormProtectionLevel, atomic_replace_file, check_available_space, estimate_lzlab_lzf_bytes,
+    estimate_lzlab_lzl_and_lzr_upper_bounds, required_compression_staging_bytes,
+    required_staging_bytes, sanitize_identifier, sha256_file, sha256_file_with_cancel,
+    validate_lzlab_job_settings_with_codec,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, ReconstructedDbTimeline, RestoreError, RestorePhaseCallback,
@@ -730,6 +731,40 @@ pub fn effective_smb_require_encryption(cfg: &DaemonConfig) -> bool {
         cfg.storage.smb_transport_encryption,
         extract_tailscale_ip_from_storage(&cfg.storage).is_some(),
     )
+}
+
+/// Formats negotiated storage transport telemetry (SMB3 dialect/cipher/chunk/streams/resumes or
+/// S3 multipart) into a concise human-readable badge for live transfer cards and audit logs.
+#[must_use]
+pub fn format_transport_telemetry_badge(
+    telemetry: &db2worm_storage::StorageTransferTelemetry,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref dialect) = telemetry.dialect {
+        parts.push(dialect.clone());
+    } else {
+        parts.push(telemetry.protocol.to_ascii_uppercase());
+    }
+    if let Some(ref cipher) = telemetry.encryption_cipher {
+        parts.push(cipher.clone());
+    }
+    if telemetry.effective_chunk_bytes > 0 {
+        let kib = telemetry.effective_chunk_bytes / 1024;
+        if telemetry.active_streams > 0 {
+            parts.push(format!(
+                "{kib} KiB × {} stream(s)",
+                telemetry.active_streams
+            ));
+        } else {
+            parts.push(format!("{kib} KiB"));
+        }
+    } else if telemetry.active_streams > 1 {
+        parts.push(format!("{} streams", telemetry.active_streams));
+    }
+    if telemetry.resumes_used > 0 {
+        parts.push(format!("{} resume(s)", telemetry.resumes_used));
+    }
+    parts.join(" · ")
 }
 
 /// Formats transfer throughput in decimal SI units (`MB/s (Mbit/s)`) matching NIC/WAN link ratings.
@@ -2065,6 +2100,9 @@ pub async fn replay_pending_uploads_with_options(
             if let Some(p) = progress {
                 p.set_protected_phase(Some(crate::ProtectedCancelPhase::Uploading));
                 p.set_phase("uploading", Some(replay_label.clone()));
+                if let Some(ref pre_tel) = backend.transport_telemetry().await {
+                    p.set_transport_detail(Some(format_transport_telemetry_badge(pre_tel)));
+                }
             }
             let upload_started = Instant::now();
             let progress_cb = make_transfer_progress_callback(progress, replay_label);
@@ -2078,6 +2116,9 @@ pub async fn replay_pending_uploads_with_options(
             )
             .await;
             if let Some(p) = progress {
+                if let Some(ref post_tel) = backend.transport_telemetry().await {
+                    p.set_transport_detail(Some(format_transport_telemetry_badge(post_tel)));
+                }
                 p.clear_transfer_progress();
                 p.set_protected_phase(None);
             }
@@ -3164,6 +3205,9 @@ pub async fn execute_backup_pipeline_with_options(
             return Err(PipelineError::Cancelled);
         }
         p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
+        if let Some(ref pre_tel) = backend.transport_telemetry().await {
+            p.set_transport_detail(Some(format_transport_telemetry_badge(pre_tel)));
+        }
     }
     let upload_opts = UploadOptions {
         subfolder_per_database: opts.subfolder_per_database,
@@ -3185,13 +3229,17 @@ pub async fn execute_backup_pipeline_with_options(
         progress_cb,
     )
     .await?;
+    let telemetry = backend.transport_telemetry().await;
+    let transport_badge = telemetry.as_ref().map(format_transport_telemetry_badge);
     if let Some(ref p) = opts.progress {
+        if let Some(ref badge) = transport_badge {
+            p.set_transport_detail(Some(badge.clone()));
+        }
         p.clear_transfer_progress();
     }
     let upload_elapsed = upload_started.elapsed();
     let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
     let upload_throughput = format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
-    let telemetry = backend.transport_telemetry().await;
     info!(
         operation_id = %op_id,
         db = %manifest.database_name,
@@ -3360,18 +3408,24 @@ pub async fn execute_backup_pipeline_with_options(
             let _ =
                 cat.update_worm_level(manifest.backup_id, &cfg.storage.target_id, verified_worm);
         }
+        let transport_suffix = transport_badge
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|b| format!(", transport={b}"))
+            .unwrap_or_default();
         cat.record_audit_event(&AuditEvent::success(
             op_id,
             "backup.complete",
             format!(
-                "{} {} uploaded ({} B in {:.1}s, {}, verify={}, worm={:?})",
+                "{} {} uploaded ({} B in {:.1}s, {}, verify={}, worm={:?}{})",
                 manifest.database_name,
                 manifest.backup_kind.as_str(),
                 manifest.archive_size_bytes,
                 upload_elapsed.as_secs_f64(),
                 upload_throughput,
                 cfg.storage.remote_verify_mode.as_str(),
-                verified_worm
+                verified_worm,
+                transport_suffix
             ),
         ))?;
         // Read ALL active/pending_delete rows for this DB+target and scope strictly by `(engine, source_id)` (#30, #121)!
@@ -3624,6 +3678,34 @@ pub const UPLOAD_AB_BENCHMARK_DEFAULT_MIB: u32 = 16;
 pub const UPLOAD_AB_BENCHMARK_MIN_MIB: u32 = 1;
 /// Maximum allowed payload size (`64 MiB`) for the A/B upload speed benchmark.
 pub const UPLOAD_AB_BENCHMARK_MAX_MIB: u32 = 64;
+/// Persistent JSON history file stored inside `<data_dir>/`.
+pub const UPLOAD_BENCHMARKS_FILE: &str = "upload_benchmarks.json";
+/// Maximum number of persisted upload A/B benchmark runs kept in `upload_benchmarks.json`.
+pub const MAX_UPLOAD_BENCHMARK_HISTORY: usize = 50;
+
+static UPLOAD_BENCHMARK_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Parses an explicit `smb_transport_encryption` value strictly (`required` | `auto_in_tailscale`),
+/// rejecting typos instead of silently falling back.
+pub fn parse_smb_transport_encryption_strict(raw: &str) -> Result<SmbTransportEncryption, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "required" => Ok(SmbTransportEncryption::Required),
+        "auto_in_tailscale" => Ok(SmbTransportEncryption::AutoInTailscale),
+        other => Err(format!(
+            "Invalid smb_transport_encryption '{other}' (expected 'required' or 'auto_in_tailscale')"
+        )),
+    }
+}
+
+/// Deterministic bilingual bottleneck classification derived from live A/B upload measurements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadBenchmarkDiagnosis {
+    pub code: String,
+    pub summary_en: String,
+    pub summary_de: String,
+    pub recommendation_en: String,
+    pub recommendation_de: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadBenchmarkRunResult {
@@ -3644,6 +3726,8 @@ pub struct UploadBenchmarkRunResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadAbBenchmarkReport {
     pub operation_id: OperationId,
+    #[serde(default = "Utc::now")]
+    pub created_at_utc: DateTime<Utc>,
     pub backend_kind: String,
     pub payload_mib: u32,
     pub payload_bytes: u64,
@@ -3654,6 +3738,355 @@ pub struct UploadAbBenchmarkReport {
     pub profile_b: UploadBenchmarkRunResult,
     pub speedup_factor: f64,
     pub preflight_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<UploadBenchmarkDiagnosis>,
+}
+
+/// Classifies the primary throughput bottleneck observed during an A/B upload benchmark so
+/// operators know whether to fix Tailscale NAT/DERP, SMB3 double-encryption, stream/MTU sizing,
+/// or accept physical NAS/link saturation.
+#[must_use]
+pub fn diagnose_upload_bottleneck(
+    backend_kind: &str,
+    tailscale_link_mode: Option<&str>,
+    smb_encryption_enforced: Option<bool>,
+    profile_a: &UploadBenchmarkRunResult,
+    profile_b: &UploadBenchmarkRunResult,
+    speedup_factor: f64,
+) -> UploadBenchmarkDiagnosis {
+    let ts_lower = tailscale_link_mode
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    // Match active `TailscaleLinkMode::DerpRelay` ("DERP Relay (...)") strictly — never
+    // `TailscaleLinkMode::Idle` ("Tailscale Idle (home DERP: ...)"), which is not relayed.
+    if ts_lower.starts_with("derp relay") {
+        return UploadBenchmarkDiagnosis {
+            code: "derp_relay".to_string(),
+            summary_en: format!(
+                "Tailscale traffic is relayed through DERP ({}), capping throughput at {:.1} MB/s ({:.1} Mbit/s).",
+                tailscale_link_mode.unwrap_or("DERP Relay"),
+                profile_b.mb_per_sec,
+                profile_b.mbit_per_sec
+            ),
+            summary_de: format!(
+                "Der Tailscale-Datenverkehr läuft über ein DERP-Relay ({}) und begrenzt den Durchsatz auf {:.1} MB/s ({:.1} Mbit/s).",
+                tailscale_link_mode.unwrap_or("DERP Relay"),
+                profile_b.mb_per_sec,
+                profile_b.mbit_per_sec
+            ),
+            recommendation_en: "Enable direct Tailscale P2P (allow UDP 41641 / NAT-PMP / UPnP or configure a static UDP port on server and NAS) before tuning SMB3 streams.".to_string(),
+            recommendation_de: "Direkte Tailscale-P2P-Verbindung aktivieren (UDP 41641 / NAT-PMP / UPnP freigeben oder festen UDP-Port auf Server und NAS setzen), bevor SMB3-Streams weiter optimiert werden.".to_string(),
+        };
+    }
+    let total_resumes = profile_a
+        .resumes_used
+        .saturating_add(profile_b.resumes_used);
+    if total_resumes > 0 {
+        return UploadBenchmarkDiagnosis {
+            code: "connection_instability".to_string(),
+            summary_en: format!(
+                "Auto-resume recovered from {total_resumes} transient disconnect(s) during the benchmark (Profile B: {:.1} MB/s).",
+                profile_b.mb_per_sec
+            ),
+            summary_de: format!(
+                "Auto-Resume hat {total_resumes} kurzzeitige Verbindungsabbrüche während des Benchmarks abgefangen (Profil B: {:.1} MB/s).",
+                profile_b.mb_per_sec
+            ),
+            recommendation_en: "Inspect NIC/VPN packet loss, MTU fragmentation, and NAS SMB idle limits; consider lowering parallel_streams to 1–2 if drops persist.".to_string(),
+            recommendation_de: "Paketverluste auf Netzwerkkarte/VPN, MTU-Fragmentierung und NAS-SMB-Limits prüfen; bei wiederholten Abbrüchen parallel_streams auf 1–2 begrenzen.".to_string(),
+        };
+    }
+    if backend_kind == "smb3" && speedup_factor < 0.85 {
+        return UploadBenchmarkDiagnosis {
+            code: "profile_b_regression".to_string(),
+            summary_en: format!(
+                "Profile B ({} KiB × {} stream(s): {:.1} MB/s) was significantly slower than the 64 KiB baseline ({:.1} MB/s, factor {:.2}×) — multi-stream contention or Large-MTU overhead likely hurt NAS write throughput.",
+                profile_b.effective_chunk_bytes / 1024,
+                profile_b.active_streams,
+                profile_b.mb_per_sec,
+                profile_a.mb_per_sec,
+                speedup_factor
+            ),
+            summary_de: format!(
+                "Profil B ({} KiB × {} Stream(s): {:.1} MB/s) war deutlich langsamer als die 64-KiB-Basis ({:.1} MB/s, Faktor {:.2}×) — parallele Streams oder Large-MTU-Overhead bremsen vermutlich das NAS-Schreiben.",
+                profile_b.effective_chunk_bytes / 1024,
+                profile_b.active_streams,
+                profile_b.mb_per_sec,
+                profile_a.mb_per_sec,
+                speedup_factor
+            ),
+            recommendation_en: "Reduce `storage.smb_parallel_streams` to 1 (avoids HDD/RAID write contention) and re-test; if still slower, disable `storage.smb_adaptive_large_mtu`.".to_string(),
+            recommendation_de: "`storage.smb_parallel_streams` auf 1 reduzieren (vermeidet HDD-/RAID-Schreibkonflikte) und erneut messen; falls weiter langsamer, `storage.smb_adaptive_large_mtu` deaktivieren.".to_string(),
+        };
+    }
+    if backend_kind == "smb3"
+        && smb_encryption_enforced == Some(true)
+        && ts_lower.starts_with("direct")
+        && profile_b.mb_per_sec < 65.0
+    {
+        return UploadBenchmarkDiagnosis {
+            code: "smb_encryption_over_tailscale".to_string(),
+            summary_en: format!(
+                "Direct Tailscale link with mandatory SMB3 encryption reached {:.1} MB/s ({:.1} Mbit/s); double encryption (SMB3 AES + WireGuard) may be CPU-limiting the NAS or host.",
+                profile_b.mb_per_sec, profile_b.mbit_per_sec
+            ),
+            summary_de: format!(
+                "Direkte Tailscale-Verbindung mit erzwungener SMB3-Verschlüsselung erreichte {:.1} MB/s ({:.1} Mbit/s); doppelte Verschlüsselung (SMB3-AES + WireGuard) bremst möglicherweise NAS- oder Host-CPU.",
+                profile_b.mb_per_sec, profile_b.mbit_per_sec
+            ),
+            recommendation_en: "Re-run this A/B test with Profile B set to `auto_in_tailscale` (requires `tailscale_strict` + literal Tailscale IP in SMB UNC, and NAS SMB encryption set to Auto).".to_string(),
+            recommendation_de: "A/B-Test mit Profil B auf `auto_in_tailscale` wiederholen (erfordert `tailscale_strict` + direkte Tailscale-IP im SMB-UNC sowie SMB-Verschlüsselung auf dem NAS auf „Auto“).".to_string(),
+        };
+    }
+    if backend_kind == "smb3" && speedup_factor >= 1.25 {
+        return UploadBenchmarkDiagnosis {
+            code: "large_mtu_multistream_gain".to_string(),
+            summary_en: format!(
+                "Profile B ({} KiB × {} stream(s)) improved throughput {:.2}× over the 64 KiB baseline ({:.1} → {:.1} MB/s).",
+                profile_b.effective_chunk_bytes / 1024,
+                profile_b.active_streams,
+                speedup_factor,
+                profile_a.mb_per_sec,
+                profile_b.mb_per_sec
+            ),
+            summary_de: format!(
+                "Profil B ({} KiB × {} Stream(s)) steigerte den Durchsatz um Faktor {:.2}× gegenüber 64-KiB-Basis ({:.1} → {:.1} MB/s).",
+                profile_b.effective_chunk_bytes / 1024,
+                profile_b.active_streams,
+                speedup_factor,
+                profile_a.mb_per_sec,
+                profile_b.mb_per_sec
+            ),
+            recommendation_en: "Keep Adaptive Large-MTU and these parallel stream settings saved for production backups.".to_string(),
+            recommendation_de: "Adaptives Large-MTU und diese parallele Stream-Anzahl für den Produktivbetrieb gespeichert lassen.".to_string(),
+        };
+    }
+    if backend_kind == "smb3" {
+        UploadBenchmarkDiagnosis {
+            code: "nas_or_link_ceiling".to_string(),
+            summary_en: format!(
+                "Baseline ({:.1} MB/s) and Profile B ({:.1} MB/s, {:.1} Mbit/s) are within {:.2}× — transfer is already near the physical link or NAS write ceiling.",
+                profile_a.mb_per_sec, profile_b.mb_per_sec, profile_b.mbit_per_sec, speedup_factor
+            ),
+            summary_de: format!(
+                "Basis ({:.1} MB/s) und Profil B ({:.1} MB/s, {:.1} Mbit/s) liegen bei Faktor {:.2}× — die Übertragung arbeitet bereits nahe am Leitungs- oder NAS-Schreiblimit.",
+                profile_a.mb_per_sec, profile_b.mb_per_sec, profile_b.mbit_per_sec, speedup_factor
+            ),
+            recommendation_en: "Current SMB3 transport settings saturate the available path cleanly; keep Adaptive Large-MTU enabled for larger multi-GB archives.".to_string(),
+            recommendation_de: "Die aktuellen SMB3-Einstellungen lasten den verfügbaren Pfad bereits sauber aus; Adaptives Large-MTU für große Multi-GB-Archive aktiviert lassen.".to_string(),
+        }
+    } else {
+        UploadBenchmarkDiagnosis {
+            code: "nas_or_link_ceiling".to_string(),
+            summary_en: format!(
+                "Measured {} upload throughput: Pass A {:.1} MB/s, Pass B {:.1} MB/s ({:.1} Mbit/s).",
+                backend_kind.to_ascii_uppercase(),
+                profile_a.mb_per_sec,
+                profile_b.mb_per_sec,
+                profile_b.mbit_per_sec
+            ),
+            summary_de: format!(
+                "Gemessener {}-Upload-Durchsatz: Lauf A {:.1} MB/s, Lauf B {:.1} MB/s ({:.1} Mbit/s).",
+                backend_kind.to_ascii_uppercase(),
+                profile_a.mb_per_sec,
+                profile_b.mb_per_sec,
+                profile_b.mbit_per_sec
+            ),
+            recommendation_en: "Both passes reflect your direct backend/network ceiling (SMB3 stream/MTU tuning applies to SMB3 targets only).".to_string(),
+            recommendation_de: "Beide Läufe zeigen das reale Ziel-/Netzwerklimit (SMB3-Stream-/MTU-Optionen gelten nur für SMB3-Ziele).".to_string(),
+        }
+    }
+}
+
+/// Atomic JSON store persisting upload A/B benchmark history under `<data_dir>/upload_benchmarks.json`.
+pub struct UploadBenchmarkStore;
+
+impl UploadBenchmarkStore {
+    #[must_use]
+    pub fn file_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(UPLOAD_BENCHMARKS_FILE)
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Vec<UploadAbBenchmarkReport>, String> {
+        let _guard = UPLOAD_BENCHMARK_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Self::load_unlocked(data_dir)
+    }
+
+    #[must_use]
+    pub fn latest(data_dir: &Path) -> Option<UploadAbBenchmarkReport> {
+        Self::load(data_dir).ok().and_then(|mut v| v.pop())
+    }
+
+    pub fn append(data_dir: &Path, record: &UploadAbBenchmarkReport) -> Result<(), String> {
+        let _guard = UPLOAD_BENCHMARK_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Propagate actual read/JSON-parse errors instead of silently overwriting an existing
+        // history file with a single record (`load_unlocked` already returns `Ok(vec![])` when absent).
+        let mut records = Self::load_unlocked(data_dir)?;
+        records.push(record.clone());
+        if records.len() > MAX_UPLOAD_BENCHMARK_HISTORY {
+            let excess = records.len() - MAX_UPLOAD_BENCHMARK_HISTORY;
+            records.drain(0..excess);
+        }
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| format!("failed creating data_dir '{}': {e}", data_dir.display()))?;
+        let target = Self::file_path(data_dir);
+        let tmp = target.with_extension(format!("tmp.{}", OperationId::new()));
+        let json = serde_json::to_string_pretty(&records)
+            .map_err(|e| format!("failed serializing upload benchmark history: {e}"))?;
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("failed creating '{}': {e}", tmp.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("failed writing '{}': {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("failed fsyncing '{}': {e}", tmp.display()))?;
+        }
+        atomic_replace_file(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("failed atomically saving '{}': {e}", target.display())
+        })
+    }
+
+    fn load_unlocked(data_dir: &Path) -> Result<Vec<UploadAbBenchmarkReport>, String> {
+        let path = Self::file_path(data_dir);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+        serde_json::from_str(&raw).map_err(|e| format!("failed parsing '{}': {e}", path.display()))
+    }
+}
+
+/// Renders a concise terminal summary of an A/B upload benchmark report for headless Linux/Windows CLI.
+#[must_use]
+pub fn render_upload_benchmark_text(report: &UploadAbBenchmarkReport, locale: Locale) -> String {
+    use std::fmt::Write as _;
+    let is_de = locale == Locale::De;
+    let mut out = String::with_capacity(768);
+    let _ = writeln!(
+        out,
+        "DB2WORM Upload A/B Benchmark — {} ({} MiB, op={})",
+        report.backend_kind.to_ascii_uppercase(),
+        report.payload_mib,
+        report.operation_id
+    );
+    let _ = writeln!(out, "{}", "=".repeat(72));
+    if let Some(ref neg) = report.negotiated {
+        let _ = writeln!(
+            out,
+            "{:<18} {} | Cipher={} | LargeMTU={} | MaxWrite={} KiB",
+            if is_de {
+                "SMB3 ausgehandelt:"
+            } else {
+                "SMB3 Negotiated:"
+            },
+            neg.dialect,
+            neg.encryption_cipher.as_deref().unwrap_or("none"),
+            neg.large_mtu,
+            neg.max_write_size / 1024
+        );
+    }
+    if let Some(enc) = report.smb_encryption_enforced {
+        let _ = writeln!(
+            out,
+            "{:<18} {}",
+            if is_de {
+                "SMB3-Verschl.:"
+            } else {
+                "SMB3 Encryption:"
+            },
+            if enc {
+                if is_de {
+                    "Erzwungen (required)"
+                } else {
+                    "Required"
+                }
+            } else if is_de {
+                "Auto in Tailscale (WireGuard-Tunnel)"
+            } else {
+                "Auto in Tailscale (WireGuard tunnel)"
+            }
+        );
+    }
+    if let Some(ref ts) = report.tailscale_link_mode {
+        let _ = writeln!(out, "{:<18} {}", "Tailscale:", ts);
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:<28} {:>9} {:>11} {:>8} {:>8} {:>7}",
+        if is_de { "Profil" } else { "Profile" },
+        "MB/s",
+        "Mbit/s",
+        if is_de { "Dauer" } else { "Elapsed" },
+        "Chunk",
+        "Streams"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(72));
+    for p in [&report.profile_a, &report.profile_b] {
+        let chunk_str = if p.effective_chunk_bytes > 0 {
+            format!("{} KiB", p.effective_chunk_bytes / 1024)
+        } else {
+            "-".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "{:<28} {:>9.1} {:>11.1} {:>6}ms {:>8} {:>7}",
+            p.label, p.mb_per_sec, p.mbit_per_sec, p.elapsed_ms, chunk_str, p.active_streams
+        );
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:<18} {:.2}x (Resumes: A={}, B={})",
+        if is_de {
+            "Faktor (B/A):"
+        } else {
+            "Speedup (B/A):"
+        },
+        report.speedup_factor,
+        report.profile_a.resumes_used,
+        report.profile_b.resumes_used
+    );
+    if let Some(ref diag) = report.diagnosis {
+        let _ = writeln!(
+            out,
+            "{:<18} [{}] {}",
+            if is_de { "Diagnose:" } else { "Diagnosis:" },
+            diag.code,
+            if is_de {
+                &diag.summary_de
+            } else {
+                &diag.summary_en
+            }
+        );
+        let _ = writeln!(
+            out,
+            "{:<18} {}",
+            if is_de {
+                "Empfehlung:"
+            } else {
+                "Recommendation:"
+            },
+            if is_de {
+                &diag.recommendation_de
+            } else {
+                &diag.recommendation_en
+            }
+        );
+    }
+    out
 }
 
 fn generate_incompressible_benchmark_file(
@@ -3704,12 +4137,24 @@ fn compute_mb_and_mbit_per_sec(bytes: u64, elapsed: std::time::Duration) -> (f64
 /// auto-lock never locks benchmark data.
 ///
 /// For SMB3 targets:
-/// - **Profile A (Baseline):** `64 KiB` fixed chunks × `1` TCP stream
+/// - **Profile A (Baseline):** `64 KiB` fixed chunks × `1` TCP stream using the saved encryption policy
 /// - **Profile B (Optimized):** configured `smb_adaptive_large_mtu` (`256 KiB–1 MiB`) × `smb_parallel_streams` (`1..=4`)
 pub async fn run_storage_ab_upload_benchmark(
     cfg: &DaemonConfig,
     smb_password: Option<&SecretString>,
     payload_mib: u32,
+) -> Result<UploadAbBenchmarkReport, PipelineError> {
+    run_storage_ab_upload_benchmark_with_options(cfg, smb_password, payload_mib, None).await
+}
+
+/// Runs a live A/B upload throughput benchmark while optionally overriding SMB3 transport
+/// encryption **only for Profile B** (keeping Profile A strictly on the saved encryption policy so
+/// the A/B comparison accurately measures the speedup of changing encryption).
+pub async fn run_storage_ab_upload_benchmark_with_options(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+    payload_mib: u32,
+    profile_b_smb_encryption_override: Option<crate::config::SmbTransportEncryption>,
 ) -> Result<UploadAbBenchmarkReport, PipelineError> {
     let op_id = OperationId::new();
     let clamped_mib = payload_mib.clamp(UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB);
@@ -3717,6 +4162,13 @@ pub async fn run_storage_ab_upload_benchmark(
 
     cfg.validate_smb_transport_policy()
         .map_err(PipelineError::InvalidStorageConfig)?;
+    let mut cfg_b_policy = cfg.clone();
+    if let Some(enc_override) = profile_b_smb_encryption_override {
+        cfg_b_policy.storage.smb_transport_encryption = enc_override;
+        cfg_b_policy
+            .validate_smb_transport_policy()
+            .map_err(PipelineError::InvalidStorageConfig)?;
+    }
     let preflight = check_network_gate(cfg).await?;
     let tailscale_link_mode = preflight
         .target_link_mode
@@ -3758,11 +4210,12 @@ pub async fn run_storage_ab_upload_benchmark(
                     .to_string(),
             )
         })?;
-        let require_enc = effective_smb_require_encryption(cfg);
+        let require_enc_a = effective_smb_require_encryption(cfg);
+        let require_enc_b = effective_smb_require_encryption(&cfg_b_policy);
 
-        // Profile A: Baseline 64 KiB × 1 stream
+        // Profile A: Baseline 64 KiB × 1 stream (always preserves saved SMB3 encryption policy)
         let mut cfg_a = Smb3Config::new(unc, user, pass.clone());
-        cfg_a.require_encryption = require_enc;
+        cfg_a.require_encryption = require_enc_a;
         cfg_a.adaptive_large_mtu = false;
         cfg_a.parallel_streams = 1;
         let backend_a = Smb3StorageBackend::connect(&cfg_a).await?;
@@ -3803,13 +4256,13 @@ pub async fn run_storage_ab_upload_benchmark(
             cleanup_warning: cleanup_warn_a,
         };
 
-        // Profile B: Configured Adaptive Large-MTU × N parallel streams
+        // Profile B: Configured Adaptive Large-MTU × N parallel streams (+ optional Profile B encryption override)
         let target_streams = cfg
             .storage
             .smb_parallel_streams
             .clamp(1, SMB_MAX_PARALLEL_STREAMS);
         let mut cfg_b = Smb3Config::new(unc, user, pass.clone());
-        cfg_b.require_encryption = require_enc;
+        cfg_b.require_encryption = require_enc_b;
         cfg_b.adaptive_large_mtu = cfg.storage.smb_adaptive_large_mtu;
         cfg_b.parallel_streams = target_streams;
         let backend_b = Smb3StorageBackend::connect(&cfg_b).await?;
@@ -3830,9 +4283,18 @@ pub async fn run_storage_ab_upload_benchmark(
         };
         let _ = backend_b.close().await;
         let (mb_b, mbit_b) = compute_mb_and_mbit_per_sec(bytes_b, elapsed_b);
+        let enc_suffix = if require_enc_a != require_enc_b {
+            if require_enc_b {
+                " · SMB3 AES-GCM"
+            } else {
+                " · WireGuard-only"
+            }
+        } else {
+            ""
+        };
         let profile_b = UploadBenchmarkRunResult {
             label: format!(
-                "{} × {} stream(s)",
+                "{} × {} stream(s){enc_suffix}",
                 if cfg.storage.smb_adaptive_large_mtu {
                     "Adaptive Large-MTU"
                 } else {
@@ -3859,20 +4321,33 @@ pub async fn run_storage_ab_upload_benchmark(
             1.0
         };
         let speedup_factor = (raw_speedup * 100.0).round() / 100.0;
-
-        return Ok(UploadAbBenchmarkReport {
+        let diagnosis = Some(diagnose_upload_bottleneck(
+            "smb3",
+            tailscale_link_mode.as_deref(),
+            Some(require_enc_b),
+            &profile_a,
+            &profile_b,
+            speedup_factor,
+        ));
+        let report = UploadAbBenchmarkReport {
             operation_id: op_id,
+            created_at_utc: Utc::now(),
             backend_kind: "smb3".to_string(),
             payload_mib: clamped_mib,
             payload_bytes,
             negotiated,
             tailscale_link_mode,
-            smb_encryption_enforced: Some(require_enc),
+            smb_encryption_enforced: Some(require_enc_b),
             profile_a,
             profile_b,
             speedup_factor,
             preflight_warnings: preflight.warnings,
-        });
+            diagnosis,
+        };
+        if let Err(err) = UploadBenchmarkStore::append(&cfg.data_dir, &report) {
+            warn!(operation_id = %op_id, error = %err, "Failed persisting upload benchmark history");
+        }
+        return Ok(report);
     }
 
     // Local or S3 backend: execute two clean back-to-back `.part` passes with immediate cleanup.
@@ -3938,9 +4413,17 @@ pub async fn run_storage_ab_upload_benchmark(
         1.0
     };
     let speedup_factor = (raw_speedup * 100.0).round() / 100.0;
-
-    Ok(UploadAbBenchmarkReport {
+    let diagnosis = Some(diagnose_upload_bottleneck(
+        &backend_kind,
+        tailscale_link_mode.as_deref(),
+        None,
+        &profile_a,
+        &profile_b,
+        speedup_factor,
+    ));
+    let report = UploadAbBenchmarkReport {
         operation_id: op_id,
+        created_at_utc: Utc::now(),
         backend_kind,
         payload_mib: clamped_mib,
         payload_bytes,
@@ -3951,7 +4434,12 @@ pub async fn run_storage_ab_upload_benchmark(
         profile_b,
         speedup_factor,
         preflight_warnings: preflight.warnings,
-    })
+        diagnosis,
+    };
+    if let Err(err) = UploadBenchmarkStore::append(&cfg.data_dir, &report) {
+        warn!(operation_id = %op_id, error = %err, "Failed persisting upload benchmark history");
+    }
+    Ok(report)
 }
 
 /// Uploads a small test file (either generated or user-supplied via `--file`) atomically into
@@ -7317,5 +7805,186 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(enc_err, PipelineError::UnencryptedArchiveRejected));
+    }
+
+    #[tokio::test]
+    async fn upload_benchmark_store_diagnosis_strict_parser_and_text_rendering_work() {
+        assert_eq!(
+            parse_smb_transport_encryption_strict("required").unwrap(),
+            SmbTransportEncryption::Required
+        );
+        assert_eq!(
+            parse_smb_transport_encryption_strict(" AUTO_IN_TAILSCALE ").unwrap(),
+            SmbTransportEncryption::AutoInTailscale
+        );
+        assert!(parse_smb_transport_encryption_strict("invalid").is_err());
+
+        let base = UploadBenchmarkRunResult {
+            label: "Baseline (64 KiB × 1 stream)".to_string(),
+            adaptive_large_mtu: false,
+            requested_streams: 1,
+            effective_chunk_bytes: 64 * 1024,
+            active_streams: 1,
+            resumes_used: 0,
+            bytes_uploaded: 16 * 1024 * 1024,
+            elapsed_ms: 800,
+            mb_per_sec: 20.0,
+            mbit_per_sec: 160.0,
+            cleanup_ok: true,
+            cleanup_warning: None,
+        };
+        let mut opt = base.clone();
+        opt.label = "Adaptive Large-MTU × 2 stream(s)".to_string();
+        opt.adaptive_large_mtu = true;
+        opt.effective_chunk_bytes = 1024 * 1024;
+        opt.active_streams = 2;
+        opt.mb_per_sec = 45.0;
+        opt.mbit_per_sec = 360.0;
+
+        // 1) DERP relay takes highest diagnostic precedence.
+        let d_derp = diagnose_upload_bottleneck(
+            "smb3",
+            Some("DERP Relay (fra)"),
+            Some(true),
+            &base,
+            &opt,
+            2.25,
+        );
+        assert_eq!(d_derp.code, "derp_relay");
+        assert!(d_derp.recommendation_de.contains("41641"));
+
+        // 1b) Idle peer home-DERP metadata ("Tailscale Idle (home DERP: fra)") is NOT an active relay!
+        let d_idle = diagnose_upload_bottleneck(
+            "smb3",
+            Some("Tailscale Idle (home DERP: fra)"),
+            Some(true),
+            &base,
+            &opt,
+            2.25,
+        );
+        assert_eq!(
+            d_idle.code, "large_mtu_multistream_gain",
+            "idle home-DERP metadata must not trigger derp_relay diagnosis"
+        );
+
+        // 2) Resumes flag connection instability.
+        let mut flaky = opt.clone();
+        flaky.resumes_used = 2;
+        let d_res = diagnose_upload_bottleneck(
+            "smb3",
+            Some("Direct (10.0.0.5:41641)"),
+            Some(true),
+            &base,
+            &flaky,
+            1.5,
+        );
+        assert_eq!(d_res.code, "connection_instability");
+
+        // 3) Direct Tailscale + mandatory SMB3 encryption below 65 MB/s recommends auto_in_tailscale.
+        let d_enc = diagnose_upload_bottleneck(
+            "smb3",
+            Some("Direct (10.0.0.5:41641)"),
+            Some(true),
+            &base,
+            &opt,
+            2.25,
+        );
+        assert_eq!(d_enc.code, "smb_encryption_over_tailscale");
+        assert!(d_enc.recommendation_en.contains("auto_in_tailscale"));
+
+        // 4) Large-MTU + multi-stream speedup >= 1.25x without double-encryption bottleneck.
+        let mut fast = opt.clone();
+        fast.mb_per_sec = 110.0;
+        fast.mbit_per_sec = 880.0;
+        let d_gain = diagnose_upload_bottleneck(
+            "smb3",
+            Some("Direct (10.0.0.5:41641)"),
+            Some(false),
+            &base,
+            &fast,
+            5.5,
+        );
+        assert_eq!(d_gain.code, "large_mtu_multistream_gain");
+
+        // 5) Significant Profile B slowdown must report `profile_b_regression`, not link saturation.
+        let d_reg = diagnose_upload_bottleneck("smb3", None, Some(true), &fast, &base, 0.20);
+        assert_eq!(d_reg.code, "profile_b_regression");
+        assert!(d_reg.recommendation_en.contains("smb_parallel_streams"));
+
+        // 6) Saturated SMB3 link and generic S3/local ceiling.
+        let d_sat = diagnose_upload_bottleneck("smb3", None, Some(false), &fast, &fast, 1.02);
+        assert_eq!(d_sat.code, "nas_or_link_ceiling");
+        let d_local = diagnose_upload_bottleneck("local", None, None, &base, &base, 1.0);
+        assert_eq!(d_local.code, "nas_or_link_ceiling");
+
+        // 6) Live local benchmark persists into `upload_benchmarks.json` & enforces 50-entry cap.
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let nas_dir = dir.path().join("nas");
+        std::fs::create_dir_all(&nas_dir).unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(nas_dir);
+        cfg.storage.smb_unc = None;
+
+        let report = run_storage_ab_upload_benchmark(&cfg, None, 1)
+            .await
+            .expect("local upload benchmark should succeed");
+        assert_eq!(report.backend_kind, "local");
+        assert_eq!(
+            report.diagnosis.as_ref().map(|d| d.code.as_str()),
+            Some("nas_or_link_ceiling")
+        );
+        let stored = UploadBenchmarkStore::load(&data_dir).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].operation_id, report.operation_id);
+        assert_eq!(
+            UploadBenchmarkStore::latest(&data_dir)
+                .unwrap()
+                .operation_id,
+            report.operation_id
+        );
+
+        let txt_en = render_upload_benchmark_text(&report, Locale::En);
+        let txt_de = render_upload_benchmark_text(&report, Locale::De);
+        assert!(txt_en.contains("Speedup (B/A):"));
+        assert!(txt_de.contains("Diagnose:"));
+
+        // Cap at MAX_UPLOAD_BENCHMARK_HISTORY (50)
+        for _ in 0..55 {
+            UploadBenchmarkStore::append(&data_dir, &report).unwrap();
+        }
+        assert_eq!(
+            UploadBenchmarkStore::load(&data_dir).unwrap().len(),
+            MAX_UPLOAD_BENCHMARK_HISTORY
+        );
+
+        // Corrupt existing upload_benchmarks.json must NOT be silently wiped by append()!
+        let hist_path = UploadBenchmarkStore::file_path(&data_dir);
+        let corrupt_payload = b"[{corrupt-json-preserve-me";
+        std::fs::write(&hist_path, corrupt_payload).unwrap();
+        assert!(
+            UploadBenchmarkStore::append(&data_dir, &report).is_err(),
+            "append must fail closed when existing history file is unreadable/malformed"
+        );
+        assert_eq!(
+            std::fs::read(&hist_path).unwrap(),
+            corrupt_payload,
+            "corrupt upload_benchmarks.json must remain intact on append error"
+        );
+
+        // Profile B encryption override rejects policy violations (OfflineLan + AutoInTailscale)
+        let rej = run_storage_ab_upload_benchmark_with_options(
+            &cfg,
+            None,
+            1,
+            Some(crate::config::SmbTransportEncryption::AutoInTailscale),
+        )
+        .await;
+        assert!(matches!(rej, Err(PipelineError::InvalidStorageConfig(_))));
     }
 }

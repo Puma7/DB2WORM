@@ -1770,8 +1770,21 @@ ELSE
     for (let i = 0; i < bytes.length; i++) pw += alphabet[bytes[i] & 63];
     const inp = document.getElementById(inputId);
     if (inp) { inp.value = pw; inp.type = 'text'; }
-    if (navigator.clipboard) navigator.clipboard.writeText(pw).catch(function () {});
-    showBox(resId, true, IS_DE ? '32-Zeichen-Passwort generiert & kopiert — extern sichern und auf "Tresor" klicken!' : '32-char password generated & copied — back up off-server and click "Vault"!', []);
+    const done = function (copied) {
+      showBox(
+        resId,
+        true,
+        copied
+          ? (IS_DE ? '32-Zeichen-Passwort generiert & kopiert — extern sichern und auf "Tresor" klicken!' : '32-char password generated & copied — back up off-server and click "Vault"!')
+          : (IS_DE ? '32-Zeichen-Passwort generiert — bitte kopieren, extern sichern und auf "Tresor" klicken!' : '32-char password generated — please copy, back up off-server, and click "Vault"!'),
+        []
+      );
+    };
+    if (typeof window.db2wormCopyText === 'function') {
+      window.db2wormCopyText(pw).then(done);
+    } else {
+      done(false);
+    }
   }
 
   async function wizardTestDb(prefix) {
@@ -2445,12 +2458,10 @@ ELSE
     const copyBtn = ev.target.closest('.js-copy-pre');
     if (!copyBtn) return;
     const pre = document.getElementById(copyBtn.getAttribute('data-copy-target') || '');
-    if (!pre || !navigator.clipboard) return;
-    navigator.clipboard.writeText(pre.textContent || '').then(function () {
-      const orig = copyBtn.textContent;
-      copyBtn.textContent = IS_DE ? '✓ Kopiert!' : '✓ Copied!';
-      setTimeout(function () { copyBtn.textContent = orig; }, 1500);
-    }).catch(function () {});
+    if (!pre) return;
+    if (typeof window.db2wormCopyText === 'function') {
+      window.db2wormCopyText(pre.textContent || '', copyBtn);
+    }
   });
 
   let LOCAL_SERVERS = [];

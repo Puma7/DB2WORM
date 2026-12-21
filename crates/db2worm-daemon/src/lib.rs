@@ -84,16 +84,20 @@ pub use jobs::{
     validate_multi_server_config, validate_multi_server_config_with_lzlab,
 };
 pub use pipeline::{
-    BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
-    PipelineExecutionOptions, ProducedBackup, STAGING_MARKER_FILE, StorageTestUploadReport,
-    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB, UPLOAD_AB_BENCHMARK_MIN_MIB,
-    UploadAbBenchmarkReport, UploadBenchmarkRunResult, check_network_gate,
-    cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs, cleanup_stale_staging_dirs,
+    BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY,
+    PendingUploadRecord, PipelineError, PipelineExecutionOptions, ProducedBackup,
+    STAGING_MARKER_FILE, StorageTestUploadReport, UPLOAD_AB_BENCHMARK_DEFAULT_MIB,
+    UPLOAD_AB_BENCHMARK_MAX_MIB, UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_BENCHMARKS_FILE,
+    UploadAbBenchmarkReport, UploadBenchmarkDiagnosis, UploadBenchmarkRunResult,
+    UploadBenchmarkStore, check_network_gate, cleanup_expired_worm_probes,
+    cleanup_stale_restore_test_dirs, cleanup_stale_staging_dirs, diagnose_upload_bottleneck,
     effective_smb_require_encryption, estimate_restore_test_local_work_bytes,
     execute_automated_restore_test, execute_automated_restore_test_with_timelines,
     execute_backup_pipeline, execute_backup_pipeline_with_options, format_transfer_throughput,
-    list_pending_uploads, open_configured_storage, replay_pending_uploads,
-    run_storage_ab_upload_benchmark, upload_worm_test_file, upload_worm_test_file_to_backend,
+    list_pending_uploads, open_configured_storage, parse_smb_transport_encryption_strict,
+    render_upload_benchmark_text, replay_pending_uploads, run_storage_ab_upload_benchmark,
+    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
+    upload_worm_test_file_to_backend,
 };
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,
@@ -136,7 +140,9 @@ pub use standby::{
     validate_mssql_restore_volume_space, validate_script_path_in_root,
 };
 pub use status::{
-    DaemonStatusReport, StatusDbRow, StatusNextRun, collect_daemon_status, render_status_text,
+    DaemonStatusReport, StatusCompressionBenchmarkSummary, StatusDbRow, StatusNextRun,
+    StatusSmbStreaming, StatusUploadBenchmarkSummary, collect_daemon_status, compute_next_runs,
+    render_status_text,
 };
 pub use support::{
     DEFAULT_SUPPORT_WINDOW_DAYS, MAX_SUPPORT_BUNDLE_JSON_BYTES, MAX_SUPPORT_WINDOW_DAYS,
@@ -334,6 +340,9 @@ pub struct BackgroundJobStatus {
     /// True when Tailscale is routing via a DERP relay.
     #[serde(default)]
     pub network_relayed: bool,
+    /// Negotiated storage transport summary (e.g. `SMB3.1.1 · Aes128Gcm · 1024 KiB × 2 streams`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_detail: Option<String>,
 }
 
 impl BackgroundJobStatus {
@@ -372,6 +381,7 @@ impl BackgroundJobStatus {
             transfer: None,
             network_path: None,
             network_relayed: false,
+            transport_detail: None,
         }
     }
 
@@ -718,6 +728,14 @@ impl JobProgressHandle {
         }
     }
 
+    pub fn set_transport_detail(&self, detail: Option<String>) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            entry.transport_detail = detail;
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
     pub fn update_transfer_progress(
         &self,
         direction: db2worm_storage::TransferDirection,
@@ -759,6 +777,21 @@ impl JobProgressHandle {
         if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
             entry.transfer = None;
             entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    /// Backdates the active transfer's `last_progress_utc` by `age_secs` and immediately refreshes
+    /// stall detection (used by `db2worm-lab` and unit tests to exercise stalled-transfer UI states).
+    pub fn set_transfer_last_progress_age(&self, age_secs: u64) {
+        let now = Utc::now();
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            let active = entry.is_active();
+            if let Some(ref mut tr) = entry.transfer {
+                tr.last_progress_utc = now - chrono::Duration::seconds(age_secs.min(86_400) as i64);
+                tr.refresh_stall(now, active);
+                entry.updated_at_utc = Some(now);
+            }
         }
     }
 }
@@ -2007,6 +2040,72 @@ impl JobCoordinator {
                 progress.set_phase("benchmark", None);
             }
             let summary = task_fn(Arc::clone(&state), op_id).await;
+            state.coordinator.finish_job_entry(op_id, summary);
+            run_guard.mark_completed();
+        });
+        op_id
+    }
+
+    /// Spawns a custom daemon-owned operation with full [`JobProgressHandle`] telemetry and optional
+    /// cooperative cancellation (used by `db2worm-lab` live-transfer simulators and tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_progress_task<F, Fut>(
+        &self,
+        state: Arc<AppState>,
+        action: ScheduledAction,
+        dedup_key: String,
+        job_name: String,
+        cancellable: bool,
+        task_fn: F,
+    ) -> OperationId
+    where
+        F: FnOnce(Arc<AppState>, OperationId, JobProgressHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = ActionRunSummary> + Send + 'static,
+    {
+        let op_id = match self.reserve_job_slot(&dedup_key, None) {
+            Ok(id) => id,
+            Err(existing) => return existing,
+        };
+        let cancel_handle = JobCancelHandle::new();
+        self.record_job_entry(
+            op_id,
+            BackgroundJobStatus::new_queued(op_id, action, None, Some(job_name), cancellable),
+        );
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard =
+            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
+        let exec_lock = Arc::clone(&self.execution_lock);
+        let shutdown_flag = Arc::clone(&self.shutting_down);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
+        tokio::spawn(async move {
+            let _guard = tokio::select! {
+                biased;
+                () = wait_for_shutdown_flag(&shutdown_flag, &shutdown_notify) => {
+                    state.coordinator.mark_aborted_on_shutdown(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
+                () = cancel_handle.wait_cancelled(), if cancellable => {
+                    state.coordinator.mark_cancelled_before_start(op_id, action);
+                    run_guard.mark_completed();
+                    return;
+                }
+                g = exec_lock.lock() => g,
+            };
+            if cancellable && cancel_handle.is_cancelled() {
+                state.coordinator.mark_cancelled_before_start(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
+            if state.coordinator.is_shutting_down() {
+                state.coordinator.mark_aborted_on_shutdown(op_id, action);
+                run_guard.mark_completed();
+                return;
+            }
+            state
+                .coordinator
+                .mark_running(op_id, &dedup_key, &state.catalog);
+            let summary = task_fn(Arc::clone(&state), op_id, progress).await;
             state.coordinator.finish_job_entry(op_id, summary);
             run_guard.mark_completed();
         });

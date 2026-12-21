@@ -6,9 +6,10 @@ use db2worm_catalog::{CatalogStore, DatabaseSummary, RestoreTestRecord};
 use db2worm_core::{GIB, Locale, NetworkProfile};
 use serde::Serialize;
 
+use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
 use crate::config::{DaemonConfig, OperatingMode, is_loopback_bind};
-use crate::jobs::{ServerRole, next_job_action_after};
-use crate::pipeline::list_pending_uploads;
+use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space, next_job_action_after};
+use crate::pipeline::{UploadBenchmarkStore, list_pending_uploads};
 use crate::scheduler::{ScheduledAction, next_due_action_after};
 use crate::secrets::{SecretSource, resolve_admin_token_with};
 use crate::standby::StandbyStateStore;
@@ -33,6 +34,82 @@ pub struct StatusNextRun {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct StatusSmbStreaming {
+    pub adaptive_large_mtu: bool,
+    pub parallel_streams: u8,
+    pub transport_encryption: String,
+    pub remote_verify_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusUploadBenchmarkSummary {
+    pub created_at_utc: DateTime<Utc>,
+    pub backend_kind: String,
+    pub profile_b_mb_per_sec: f64,
+    pub profile_b_mbit_per_sec: f64,
+    pub speedup_factor: f64,
+    pub diagnosis_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusCompressionBenchmarkSummary {
+    pub created_at_utc: DateTime<Utc>,
+    pub recommended_label: String,
+    pub projected_archive_gb: Option<f64>,
+    pub projected_duration_minutes: Option<f64>,
+}
+
+/// Computes sorted upcoming scheduled actions honoring `server.role` (`Hotspare` skips source
+/// backup schedules), enabled `[[jobs]]`, and legacy `[[databases]]` / default schedules.
+/// Shared by both `db2wormd status` and the Web UI Dashboard as a Single Source of Truth.
+#[must_use]
+pub fn compute_next_runs(cfg: &DaemonConfig, now_utc: DateTime<Utc>) -> Vec<StatusNextRun> {
+    let candidate_actions: &[ScheduledAction] = match cfg.mode {
+        OperatingMode::Test => &[ScheduledAction::FullCopyOnly, ScheduledAction::RestoreTest],
+        OperatingMode::Production => &[
+            ScheduledAction::FullRegular,
+            ScheduledAction::Diff,
+            ScheduledAction::Log,
+            ScheduledAction::RestoreTest,
+        ],
+    };
+    let mut next_runs = Vec::new();
+    if cfg.server.role != ServerRole::Hotspare {
+        for job in cfg.jobs.iter().filter(|j| j.enabled) {
+            if let Some((ts, act)) = candidate_actions
+                .iter()
+                .filter_map(|&a| {
+                    next_job_action_after(&job.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
+                })
+                .min_by_key(|(t, _)| *t)
+            {
+                next_runs.push(StatusNextRun {
+                    label: format!("job:{} ({act:?})", job.name),
+                    next_run_utc: ts,
+                });
+            }
+        }
+        let has_legacy = cfg.databases.iter().any(|d| d.enabled)
+            || (cfg.jobs.is_empty() && cfg.restore_tasks.is_empty());
+        if has_legacy
+            && let Some((ts, act)) = candidate_actions
+                .iter()
+                .filter_map(|&a| {
+                    next_due_action_after(&cfg.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
+                })
+                .min_by_key(|(t, _)| *t)
+        {
+            next_runs.push(StatusNextRun {
+                label: format!("default ({act:?})"),
+                next_run_utc: ts,
+            });
+        }
+    }
+    next_runs.sort_by_key(|r| r.next_run_utc);
+    next_runs
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DaemonStatusReport {
     pub generated_at_utc: DateTime<Utc>,
     pub server_name: String,
@@ -49,6 +126,9 @@ pub struct DaemonStatusReport {
     pub storage_used_bytes: u64,
     pub storage_quota_bytes: u64,
     pub storage_usage_percent: u8,
+    pub worm_locked_estimate_bytes: u64,
+    pub smb_streaming: Option<StatusSmbStreaming>,
+    pub lzlab_beta_enabled: bool,
     pub active_backup_count: u64,
     pub configured_connections: usize,
     pub configured_jobs: usize,
@@ -59,6 +139,8 @@ pub struct DaemonStatusReport {
     pub standby_synced_count: usize,
     pub standby_error_count: usize,
     pub standby_state_error: Option<String>,
+    pub latest_upload_benchmark: Option<StatusUploadBenchmarkSummary>,
+    pub latest_compression_benchmark: Option<StatusCompressionBenchmarkSummary>,
     pub next_runs: Vec<StatusNextRun>,
 }
 
@@ -82,9 +164,13 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let db_path = cfg.data_dir.join("catalog.db");
+    let catalog_store = if db_path.is_file() {
+        Some(CatalogStore::open(&db_path)?)
+    } else {
+        None
+    };
     let (summaries, active_backup_count, storage_used_bytes, last_restore_test) =
-        if db_path.is_file() {
-            let store = CatalogStore::open(&db_path)?;
+        if let Some(ref store) = catalog_store {
             let summaries = store.database_summaries()?;
             let (cnt, used) = store.active_storage_totals()?;
             let last_rt = store.list_restore_tests(1)?.into_iter().next();
@@ -180,48 +266,58 @@ where
         .map(|s| summary_to_status_row(s, locale))
         .collect();
 
-    let candidate_actions: &[ScheduledAction] = match cfg.mode {
-        OperatingMode::Test => &[ScheduledAction::FullCopyOnly, ScheduledAction::RestoreTest],
-        OperatingMode::Production => &[
-            ScheduledAction::FullRegular,
-            ScheduledAction::Diff,
-            ScheduledAction::Log,
-            ScheduledAction::RestoreTest,
-        ],
+    let comp_benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
+    let worm_proj =
+        estimate_daemon_worm_locked_space(cfg, None, catalog_store.as_ref(), &comp_benchmarks);
+    let worm_locked_estimate_bytes = worm_proj.estimate.estimated_locked_bytes;
+    let smb_streaming = if cfg.storage.local_path.is_none()
+        && cfg
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .is_none_or(|e| e.trim().is_empty())
+        && cfg
+            .storage
+            .smb_unc
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    {
+        Some(StatusSmbStreaming {
+            adaptive_large_mtu: cfg.storage.smb_adaptive_large_mtu,
+            parallel_streams: cfg.storage.smb_parallel_streams,
+            transport_encryption: cfg.storage.smb_transport_encryption.as_str().to_string(),
+            remote_verify_mode: cfg.storage.remote_verify_mode.as_str().to_string(),
+        })
+    } else {
+        None
     };
-    let mut next_runs = Vec::new();
-    if cfg.server.role != ServerRole::Hotspare {
-        for job in cfg.jobs.iter().filter(|j| j.enabled) {
-            if let Some((ts, act)) = candidate_actions
-                .iter()
-                .filter_map(|&a| {
-                    next_job_action_after(&job.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
-                })
-                .min_by_key(|(t, _)| *t)
-            {
-                next_runs.push(StatusNextRun {
-                    label: format!("job:{} ({act:?})", job.name),
-                    next_run_utc: ts,
-                });
-            }
+    let latest_upload_benchmark =
+        UploadBenchmarkStore::latest(&cfg.data_dir).map(|b| StatusUploadBenchmarkSummary {
+            created_at_utc: b.created_at_utc,
+            backend_kind: b.backend_kind,
+            profile_b_mb_per_sec: b.profile_b.mb_per_sec,
+            profile_b_mbit_per_sec: b.profile_b.mbit_per_sec,
+            speedup_factor: b.speedup_factor,
+            diagnosis_code: b.diagnosis.map(|d| d.code),
+        });
+    // `CompressionBenchmarkStore::load` returns newest-first (append_record inserts at index 0).
+    let latest_compression_benchmark = comp_benchmarks.first().map(|b| {
+        let rec_row = b
+            .results
+            .iter()
+            .find(|r| r.format == b.recommendation.format && r.level == b.recommendation.level);
+        StatusCompressionBenchmarkSummary {
+            created_at_utc: b.created_at_utc,
+            recommended_label: format_profile_label(
+                b.recommendation.format,
+                b.recommendation.level,
+            ),
+            projected_archive_gb: rec_row.map(|r| r.projected_archive_gb),
+            projected_duration_minutes: rec_row.map(|r| r.projected_duration_minutes),
         }
-        let has_legacy = cfg.databases.iter().any(|d| d.enabled)
-            || (cfg.jobs.is_empty() && cfg.restore_tasks.is_empty());
-        if has_legacy
-            && let Some((ts, act)) = candidate_actions
-                .iter()
-                .filter_map(|&a| {
-                    next_due_action_after(&cfg.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
-                })
-                .min_by_key(|(t, _)| *t)
-        {
-            next_runs.push(StatusNextRun {
-                label: format!("default ({act:?})"),
-                next_run_utc: ts,
-            });
-        }
-    }
-    next_runs.sort_by_key(|r| r.next_run_utc);
+    });
+
+    let next_runs = compute_next_runs(cfg, now_utc);
 
     Ok(DaemonStatusReport {
         generated_at_utc: now_utc,
@@ -247,6 +343,9 @@ where
         storage_used_bytes,
         storage_quota_bytes,
         storage_usage_percent,
+        worm_locked_estimate_bytes,
+        smb_streaming,
+        lzlab_beta_enabled: cfg.lzlab.enabled_beta,
         active_backup_count: active_backup_count as u64,
         configured_connections: cfg.connections.iter().filter(|c| c.enabled).count(),
         configured_jobs: cfg.jobs.iter().filter(|j| j.enabled).count(),
@@ -257,6 +356,8 @@ where
         standby_synced_count,
         standby_error_count,
         standby_state_error,
+        latest_upload_benchmark,
+        latest_compression_benchmark,
         next_runs,
     })
 }
@@ -397,14 +498,78 @@ pub fn render_status_text(
             rt.tested_at_utc.format("%Y-%m-%d %H:%M UTC")
         );
     }
+    if report.worm_locked_estimate_bytes > 0 {
+        let _ = writeln!(
+            out,
+            "{:<18} ~{}",
+            if is_de {
+                "WORM-Sperrprogn.:"
+            } else {
+                "WORM Lock Est.:"
+            },
+            fmt_bytes(report.worm_locked_estimate_bytes)
+        );
+    }
+    if let Some(ref smb) = report.smb_streaming {
+        let _ = writeln!(
+            out,
+            "{:<18} LargeMTU={} | Streams={} | Enc={} | Verify={}",
+            "SMB3 Tuning:",
+            smb.adaptive_large_mtu,
+            smb.parallel_streams,
+            smb.transport_encryption,
+            smb.remote_verify_mode
+        );
+    }
+    if report.lzlab_beta_enabled {
+        let _ = writeln!(
+            out,
+            "{:<18} {}",
+            "LZLab Beta:",
+            if is_de { "aktiviert" } else { "enabled" }
+        );
+    }
+    if let Some(ref ub) = report.latest_upload_benchmark {
+        let _ = writeln!(
+            out,
+            "{:<18} {:.1} MB/s ({:.1} Mbit/s, {:.2}x, {}, {})",
+            if is_de {
+                "Upload-Benchmark:"
+            } else {
+                "Upload Benchmark:"
+            },
+            ub.profile_b_mb_per_sec,
+            ub.profile_b_mbit_per_sec,
+            ub.speedup_factor,
+            ub.diagnosis_code.as_deref().unwrap_or("ok"),
+            ub.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+        );
+    }
+    if let Some(ref cb) = report.latest_compression_benchmark {
+        let _ = writeln!(
+            out,
+            "{:<18} {} ({})",
+            if is_de {
+                "Pack-Benchmark:"
+            } else {
+                "Pack Benchmark:"
+            },
+            cb.recommended_label,
+            cb.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+        );
+    }
     if report.enabled_standby_tasks > 0
         || report.standby_synced_count > 0
         || report.standby_error_count > 0
     {
         let _ = writeln!(
             out,
-            "{:<18} {} synced | {} errors",
-            "Hotspare:", report.standby_synced_count, report.standby_error_count
+            "{:<18} {} {} | {} {}",
+            "Hotspare:",
+            report.standby_synced_count,
+            if is_de { "synchronisiert" } else { "synced" },
+            report.standby_error_count,
+            if is_de { "Fehler" } else { "errors" }
         );
     }
 
@@ -638,6 +803,8 @@ mod tests {
         let de_text = render_status_text(&report, &dir.path().join("db2worm.toml"), Locale::De);
         assert!(de_text.contains("Konfiguration:"));
         assert!(de_text.contains("Nächste geplante Läufe (UTC):"));
+        assert!(de_text.contains("1 synchronisiert | 0 Fehler"));
+        assert!(en_text.contains("1 synced | 0 errors"));
 
         // Exercise non-loopback Tailscale vs blocked wildcard + S3/SMB/unconfigured targets + empty catalog.
         let mut bad_cfg = DaemonConfig {
@@ -816,6 +983,68 @@ mod tests {
                 .iter()
                 .any(|r| r.label.starts_with("default (")),
             "disabled legacy databases must not schedule legacy runs when [[jobs]] exists (#67)"
+        );
+
+        // CompressionBenchmarkStore stores newest-first; status must report index 0 (newest), not oldest.
+        let sample_bytes = 16 * 1024 * 1024;
+        let old_res = vec![crate::benchmark::compute_profile_metrics(
+            crate::jobs::ArchiveFormat::Zip,
+            1,
+            sample_bytes,
+            12 * 1024 * 1024,
+            1000,
+            50,
+        )];
+        let new_res = vec![crate::benchmark::compute_profile_metrics(
+            crate::jobs::ArchiveFormat::SevenZip,
+            3,
+            sample_bytes,
+            7 * 1024 * 1024,
+            1200,
+            50,
+        )];
+        let older_rec = crate::benchmark::CompressionBenchmarkRecord {
+            id: db2worm_core::OperationId::new(),
+            created_at_utc: now - chrono::Duration::days(7),
+            server_name: "SRV".to_string(),
+            os: "linux".to_string(),
+            cpu_count: 4,
+            job_id: None,
+            job_name: None,
+            seven_zip_version: "26.06".to_string(),
+            seven_zip_sha256_prefix: "aaaa".to_string(),
+            sample_source: crate::benchmark::BenchmarkSampleSource::SyntheticDbPages,
+            sample_size_bytes: sample_bytes,
+            projected_db_gb: 50,
+            threads: 2,
+            priority: crate::jobs::CompressionPriority::BelowNormal,
+            encrypted: true,
+            recommendation: crate::benchmark::select_recommendation(&old_res, 50),
+            results: old_res,
+            chosen: None,
+            lzlab_version: None,
+            lzlab_sha256_prefix: None,
+            lzlab_simd_path: None,
+        };
+        let newer_ts = now - chrono::Duration::hours(1);
+        let newer_rec = crate::benchmark::CompressionBenchmarkRecord {
+            id: db2worm_core::OperationId::new(),
+            created_at_utc: newer_ts,
+            recommendation: crate::benchmark::select_recommendation(&new_res, 50),
+            results: new_res,
+            ..older_rec.clone()
+        };
+        CompressionBenchmarkStore::append_record(&mig_cfg.data_dir, older_rec).unwrap();
+        CompressionBenchmarkStore::append_record(&mig_cfg.data_dir, newer_rec).unwrap();
+        let comp_rep = collect_daemon_status_with_env(&mig_cfg, now, Locale::En, |_| None).unwrap();
+        let latest_comp = comp_rep
+            .latest_compression_benchmark
+            .expect("latest compression benchmark must be populated");
+        assert_eq!(latest_comp.created_at_utc, newer_ts);
+        assert_eq!(
+            latest_comp.recommended_label, "7z L3",
+            "must select newest compression benchmark, got {}",
+            latest_comp.recommended_label
         );
     }
 }

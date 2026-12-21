@@ -68,9 +68,9 @@
           {% if is_de %}Interaktiver Zeitstrahl (Klick wählt Zeitpunkt){% else %}Interactive Recovery Timeline (Click any point){% endif %}
         </span>
         <span class="small muted">
-          <span style="color:#2563eb;">●</span> FULL &nbsp;
-          <span style="color:#d97706;">●</span> DIFF &nbsp;
-          <span style="color:#16a34a;">●</span> LOG
+          <span style="color:var(--accent);">●</span> FULL &nbsp;
+          <span style="color:var(--warn);">●</span> DIFF &nbsp;
+          <span style="color:var(--ok);">●</span> LOG
         </span>
       </div>
       <div class="timeline-track">
@@ -269,7 +269,9 @@
               <button type="button" class="btn btn-secondary btn-sm" data-task-id="{{ t.id }}" onclick="previewStandbyTask(this)" data-tip="{% if is_de %}Berechnet die aktuelle WORM-Kette und zeigt das fertige Mirror-Restore-Skript{% else %}Computes the live WORM chain and previews the exact standby restore script{% endif %}">
                 {% if is_de %}Plan prüfen{% else %}Preview Plan{% endif %}
               </button>
-              <form method="post" action="/restore/tasks/delete" style="margin:0;">
+              <form method="post" action="/restore/tasks/delete" style="margin:0;"
+                    data-confirm-title="{% if is_de %}Warm-Standby-Task entfernen?{% else %}Delete Warm-Standby Task?{% endif %}"
+                    data-confirm-message="{% if is_de %}Standby-Task „{{ t.name }}“ aus der Konfiguration entfernen? Bestehende Datenbanken auf dem Zielserver und WORM-Backups bleiben unberührt.{% else %}Remove standby task '{{ t.name }}' from configuration? Existing target databases and WORM backups stay untouched.{% endif %}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ t.id }}" />
                 <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Entfernen{% else %}Delete{% endif %}</button>
@@ -487,12 +489,9 @@
   }
   function copyRestoreScript(btn) {
     const text = document.getElementById('restore-script-preview')?.textContent || '';
-    if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(text).then(function () {
-      const orig = btn.textContent;
-      btn.textContent = '{% if is_de %}✓ Kopiert{% else %}✓ Copied{% endif %}';
-      setTimeout(function () { btn.textContent = orig; }, 1600);
-    }).catch(function () {});
+    if (typeof window.db2wormCopyText === 'function') {
+      window.db2wormCopyText(text, btn);
+    }
   }
 </script>
 {% endblock %}

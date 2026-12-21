@@ -67,12 +67,26 @@
           <a href="{{ current_path }}?lang=de&theme={{ theme }}" data-pref-lang="de" class="js-pref-toggle {% if lang == "de" %}active{% endif %}">DE</a>
         </div>
         <a class="theme-btn js-pref-toggle" href="{{ current_path }}?lang={{ lang }}&theme={{ alt_theme }}" data-pref-theme="{{ alt_theme }}">{{ theme_toggle_label }}</a>
+        {% if auth_active %}
+        <form method="post" action="/logout" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <button type="submit" class="btn btn-secondary btn-sm" data-tip="{% if is_de %}Admin-Sitzung sofort beenden und Sitzungs-Cookie widerrufen{% else %}Sign out and revoke this admin session cookie immediately{% endif %}">{% if is_de %}Abmelden{% else %}Sign Out{% endif %}</button>
+        </form>
+        {% endif %}
       </div>
     </div>
   </header>
   <main>
     {% block content %}{% endblock %}
   </main>
+  <dialog id="db2worm-confirm-dialog" class="confirm-dialog" aria-labelledby="db2worm-confirm-title" aria-describedby="db2worm-confirm-msg">
+    <h1 id="db2worm-confirm-title">{% if is_de %}Aktion bestätigen{% else %}Confirm Action{% endif %}</h1>
+    <p id="db2worm-confirm-msg" class="small muted"></p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" id="db2worm-confirm-cancel" class="btn btn-secondary btn-sm" autofocus>{% if is_de %}Abbrechen{% else %}Cancel{% endif %}</button>
+      <button type="submit" value="confirm" id="db2worm-confirm-ok" class="btn btn-danger btn-sm">{% if is_de %}Bestätigen{% else %}Confirm{% endif %}</button>
+    </form>
+  </dialog>
   <div id="floating-tip" role="tooltip"></div>
   <script defer src="/assets/app.js?v={{ css_version }}"></script>
 </body>

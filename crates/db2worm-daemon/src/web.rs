@@ -70,8 +70,9 @@ use crate::jobs::{
     parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
 use crate::pipeline::{
-    PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, check_network_gate,
-    open_configured_storage, run_storage_ab_upload_benchmark, upload_worm_test_file,
+    PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
+    check_network_gate, open_configured_storage, parse_smb_transport_encryption_strict,
+    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
 };
 use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
@@ -85,6 +86,7 @@ use crate::standby::{
     StandbyStateStore, build_standby_restore_plan, collect_host_health_snapshot,
     configured_scripts_dir, validate_script_path_in_root,
 };
+use crate::status::compute_next_runs;
 use crate::updater::{apply_verified_update, check_for_updates, detect_platform_install_mode};
 use crate::{CancelJobOutcome, JobCoordinator};
 
@@ -101,6 +103,8 @@ const RATE_LIMIT_AUDIT_COOLDOWN: Duration = Duration::from_secs(60);
 const HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
 const SUMMARIES_CACHE_TTL: Duration = Duration::from_secs(30);
 const SEVEN_ZIP_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_FLASH_MESSAGES: usize = 64;
+const FLASH_MESSAGE_TTL: Duration = Duration::from_secs(60);
 const MAX_WEB_BODY_BYTES: usize = 64 * 1024;
 const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
 const APP_CSS: &str = include_str!("../templates/app.css");
@@ -267,6 +271,9 @@ pub struct AppState {
     local_discovery_cache: Mutex<Option<(Instant, LocalDiscoveryReport)>>,
     /// Optional override used exclusively by `db2worm-lab` and unit tests to simulate detected local DB servers.
     simulated_local_servers: Option<Vec<DetectedDbServer>>,
+    /// Bounded server-side one-time flash store for Post/Redirect/Get (`303 See Other`) handlers.
+    /// Keeps status text out of URL query parameters so untrusted links cannot spoof alerts.
+    flash_messages: Mutex<HashMap<String, (String, bool, Instant)>>,
 }
 
 impl AppState {
@@ -302,7 +309,42 @@ impl AppState {
             seven_zip_cache: Mutex::new(None),
             local_discovery_cache: Mutex::new(None),
             simulated_local_servers: None,
+            flash_messages: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn push_flash(&self, message: String, is_error: bool) -> String {
+        let id = OperationId::new().to_string();
+        let now = Instant::now();
+        if let Ok(mut guard) = self.flash_messages.lock() {
+            guard.retain(|_, (_, _, created)| created.elapsed() < FLASH_MESSAGE_TTL);
+            while guard.len() >= MAX_FLASH_MESSAGES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, _, created))| *created)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            guard.insert(id.clone(), (message, is_error, now));
+        }
+        id
+    }
+
+    fn take_flash(&self, flash_id: Option<&str>) -> (String, bool) {
+        let Some(raw) = flash_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (String::new(), false);
+        };
+        let Ok(mut guard) = self.flash_messages.lock() else {
+            return (String::new(), false);
+        };
+        guard.retain(|_, (_, _, created)| created.elapsed() < FLASH_MESSAGE_TTL);
+        guard
+            .remove(raw)
+            .map_or_else(|| (String::new(), false), |(msg, is_err, _)| (msg, is_err))
     }
 
     /// Configures deterministic local DB server detection results (used by `db2worm-lab` and tests).
@@ -761,9 +803,148 @@ fn html_escape(raw: &str) -> String {
     out
 }
 
-fn render_login_html(error_msg: Option<&str>, locale: Locale, theme: Theme) -> String {
+/// Validates a post-login deep-link target (`?next=...`) against open-redirect and header injection.
+/// Only strictly relative Web UI paths (single leading `/`, no `//` or `\`, no control bytes, not
+/// auth/API/export endpoints) are preserved; everything else falls back safely to `/`.
+fn sanitize_login_next_path(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "/".to_string();
+    };
+    if candidate.len() > 512
+        || !candidate.starts_with('/')
+        || candidate.starts_with("//")
+        || candidate.starts_with("/\\")
+        || candidate.contains('\\')
+        || candidate.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return "/".to_string();
+    }
+    let path_only = candidate.split(['?', '#']).next().unwrap_or(candidate);
+    if path_only == "/login"
+        || path_only == "/logout"
+        || path_only.starts_with("/api/")
+        || path_only.starts_with("/assets/")
+        || path_only.starts_with("/export/")
+        || path_only.starts_with("/jobs/")
+    {
+        return "/".to_string();
+    }
+    candidate.to_string()
+}
+
+fn build_prg_redirect(
+    path: &str,
+    locale: Locale,
+    theme: Theme,
+    flash_id: &str,
+    hash: Option<&str>,
+) -> Response {
+    let mut url = format!(
+        "{path}?lang={}&theme={}&flash_id={}",
+        locale.code(),
+        theme.as_str(),
+        percent_encode_query_value(flash_id)
+    );
+    if let Some(h) = hash.filter(|s| !s.is_empty()) {
+        url.push('#');
+        url.push_str(h);
+    }
+    Redirect::to(&url).into_response()
+}
+
+/// Formats upcoming scheduled runs for both Dashboard and Settings, respecting `server.role`
+/// (`Hotspare`) and enabled `[[jobs]]` instead of showing legacy schedules when modern jobs rule.
+fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: Locale) -> String {
+    if cfg.server.role == ServerRole::Hotspare {
+        return match locale {
+            Locale::De => {
+                "Quell-Backup-Zeitpläne pausiert (Hotspare-Rolle — Warm-Standby-Sync aktiv)"
+                    .to_string()
+            }
+            Locale::En => {
+                "Source backup schedules paused (Hotspare role — Warm-Standby sync active)"
+                    .to_string()
+            }
+        };
+    }
+    if cfg.jobs.iter().any(|j| j.enabled) {
+        let upcoming = compute_next_runs(cfg, now_utc);
+        if upcoming.is_empty() {
+            return match locale {
+                Locale::De => "Nächste Läufe — keine aktiven Zeitpläne".to_string(),
+                Locale::En => "Next runs — no enabled schedules".to_string(),
+            };
+        }
+        let prefix = if locale == Locale::De {
+            "Nächste Läufe — "
+        } else {
+            "Next runs — "
+        };
+        let shown: Vec<String> = upcoming
+            .iter()
+            .take(3)
+            .map(|r| {
+                format!(
+                    "{}: {}",
+                    r.label,
+                    r.next_run_utc.format("%Y-%m-%d %H:%M UTC")
+                )
+            })
+            .collect();
+        let extra = if upcoming.len() > 3 {
+            format!(" (+{})", upcoming.len() - 3)
+        } else {
+            String::new()
+        };
+        return format!("{prefix}{}{extra}", shown.join(" | "));
+    }
+    let full_action = match cfg.mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    let fmt_next = |act: ScheduledAction| {
+        next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
+            || if locale == Locale::De { "aus" } else { "off" }.to_string(),
+            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+        )
+    };
+    match (cfg.mode, locale) {
+        (OperatingMode::Test, Locale::De) => format!(
+            "Nächste Läufe — FULL (COPY_ONLY): {} | Restore-Test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Test, Locale::En) => format!(
+            "Next runs — FULL (COPY_ONLY): {} | Restore test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Production, Locale::De) => format!(
+            "Nächste Läufe — FULL: {} | DIFF: {} | LOG: {} | Restore-Test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::Diff),
+            fmt_next(ScheduledAction::Log),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Production, Locale::En) => format!(
+            "Next runs — FULL: {} | DIFF: {} | LOG: {} | Restore test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::Diff),
+            fmt_next(ScheduledAction::Log),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+    }
+}
+
+fn render_login_html(
+    error_msg: Option<&str>,
+    locale: Locale,
+    theme: Theme,
+    next_path: &str,
+) -> String {
     let is_dark = theme == Theme::Dark;
     let is_de = locale == Locale::De;
+    let escaped_next = html_escape(&sanitize_login_next_path(Some(next_path)));
     let (bg, card_bg, border, text, muted, input_bg, input_border, err_bg, err_fg, err_border) =
         if is_dark {
             (
@@ -814,6 +995,7 @@ fn render_login_html(error_msg: Option<&str>, locale: Locale, theme: Theme) -> S
     <p style="margin:0 0 18px;font-size:13px;color:{muted};">{subtitle}</p>
     {err_block}
     <form method="post" action="/login">
+      <input type="hidden" name="next" value="{escaped_next}" />
       <label for="token" style="display:block;font-size:13px;font-weight:600;margin-bottom:6px;">{label}</label>
       <input id="token" name="token" type="password" autocomplete="current-password" required style="width:100%;box-sizing:border-box;padding:10px 12px;background:{input_bg};color:{text};border:1px solid {input_border};border-radius:8px;font-size:14px;margin-bottom:14px;" />
       <button type="submit" style="width:100%;padding:10px 14px;background:#0f766e;color:#ffffff;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;">{btn}</button>
@@ -829,12 +1011,13 @@ async fn login_page_handler(
     headers: HeaderMap,
     Query(params): Query<UiParams>,
 ) -> Response {
+    let next_path = sanitize_login_next_path(params.next.as_deref());
     if state.admin_token.is_none() {
-        return Redirect::to("/").into_response();
+        return Redirect::to(&next_path).into_response();
     }
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    Html(render_login_html(None, locale, theme)).into_response()
+    Html(render_login_html(None, locale, theme, &next_path)).into_response()
 }
 
 async fn login_submit_handler(
@@ -843,8 +1026,9 @@ async fn login_submit_handler(
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    let next_path = sanitize_login_next_path(extract_urlencoded_field(&body, "next").as_deref());
     let Some(expected) = state.admin_token.as_deref() else {
-        return Redirect::to("/").into_response();
+        return Redirect::to(&next_path).into_response();
     };
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, None);
@@ -869,7 +1053,7 @@ async fn login_submit_handler(
         };
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            Html(render_login_html(Some(msg), locale, theme)),
+            Html(render_login_html(Some(msg), locale, theme, &next_path)),
         )
             .into_response();
     }
@@ -892,7 +1076,7 @@ async fn login_submit_handler(
         };
         return (
             StatusCode::UNAUTHORIZED,
-            Html(render_login_html(Some(msg), locale, theme)),
+            Html(render_login_html(Some(msg), locale, theme, &next_path)),
         )
             .into_response();
     }
@@ -914,7 +1098,7 @@ async fn login_submit_handler(
         "{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
         SESSION_TOKEN_TTL.as_secs()
     );
-    let mut resp = Redirect::to("/").into_response();
+    let mut resp = Redirect::to(&next_path).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
@@ -1013,7 +1197,13 @@ async fn security_and_auth_middleware(
             if wants_html && req.method() == axum::http::Method::GET {
                 let cfg_snap = state.config_arc();
                 let (locale, theme) = resolve_ui_prefs(&cfg_snap, req.headers(), None);
-                (status, Html(render_login_html(None, locale, theme))).into_response()
+                let next_path =
+                    sanitize_login_next_path(req.uri().path_and_query().map(|pq| pq.as_str()));
+                (
+                    status,
+                    Html(render_login_html(None, locale, theme, &next_path)),
+                )
+                    .into_response()
             } else {
                 (status, msg).into_response()
             }
@@ -1247,6 +1437,8 @@ pub struct UiParams {
     pub stop_at: Option<String>,
     pub edit: Option<String>,
     pub new: Option<String>,
+    pub flash_id: Option<String>,
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1359,6 +1551,7 @@ pub struct StorageBenchmarkRequest {
     pub payload_mib: Option<u32>,
     pub profile_b_adaptive_large_mtu: Option<bool>,
     pub profile_b_parallel_streams: Option<u8>,
+    pub profile_b_smb_transport_encryption: Option<String>,
     pub smb_password_once: Option<String>,
 }
 
@@ -1771,6 +1964,7 @@ struct DashboardTemplate {
     hotspare_last_checkdb: String,
     hotspare_checkdb_state: String,
     csrf_token: String,
+    auth_active: bool,
 }
 
 struct BenchmarkResultRowView {
@@ -1830,6 +2024,7 @@ struct BackupJobsTemplate {
     current_path: String,
     page_title: String,
     csrf_token: String,
+    auth_active: bool,
     status_message: String,
     status_is_error: bool,
     jobs: Vec<BackupJobSummaryView>,
@@ -1921,6 +2116,7 @@ struct RestoreTemplate {
     connections: Vec<DbmsConnectionView>,
     jobs: Vec<JobOptionView>,
     csrf_token: String,
+    auth_active: bool,
     status_message: String,
     status_is_error: bool,
 }
@@ -1976,6 +2172,8 @@ struct HistoryTemplate {
     max_history_view_events: usize,
     empty_events: String,
     events: Vec<EventRowView>,
+    csrf_token: String,
+    auth_active: bool,
 }
 
 #[derive(Template)]
@@ -2102,6 +2300,7 @@ struct SettingsTemplate {
     cfg_telegram_chat_id: String,
     cfg_dead_man_switch_url: String,
     csrf_token: String,
+    auth_active: bool,
     config_toml: String,
     systemd_unit: String,
     windows_cmds: String,
@@ -2189,6 +2388,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/storage/benchmark-upload",
             post(benchmark_storage_upload_handler),
+        )
+        .route(
+            "/api/storage/benchmark-upload/history",
+            get(benchmark_storage_upload_history_handler),
         )
         .route("/api/smtp/test", post(test_smtp_handler))
         .route("/api/telegram/test", post(test_telegram_handler))
@@ -3133,42 +3336,7 @@ async fn dashboard_handler(
         String::new()
     };
     let now_utc = Utc::now();
-    let full_action = match cfg.mode {
-        OperatingMode::Test => ScheduledAction::FullCopyOnly,
-        OperatingMode::Production => ScheduledAction::FullRegular,
-    };
-    let fmt_next = |act: ScheduledAction| {
-        next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
-            || if locale == Locale::De { "aus" } else { "none" }.to_string(),
-            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-        )
-    };
-    let next_runs_summary = match (cfg.mode, locale) {
-        (OperatingMode::Test, Locale::De) => format!(
-            "Nächste Läufe — FULL (COPY_ONLY): {} | Restore-Test: {}",
-            fmt_next(full_action),
-            fmt_next(ScheduledAction::RestoreTest)
-        ),
-        (OperatingMode::Test, Locale::En) => format!(
-            "Next runs — FULL(COPY_ONLY): {} | Restore test: {}",
-            fmt_next(full_action),
-            fmt_next(ScheduledAction::RestoreTest)
-        ),
-        (OperatingMode::Production, Locale::De) => format!(
-            "Nächste Läufe — FULL: {} | DIFF: {} | LOG: {} | Restore-Test: {}",
-            fmt_next(full_action),
-            fmt_next(ScheduledAction::Diff),
-            fmt_next(ScheduledAction::Log),
-            fmt_next(ScheduledAction::RestoreTest)
-        ),
-        (OperatingMode::Production, Locale::En) => format!(
-            "Next runs — FULL: {} | DIFF: {} | LOG: {} | Restore test: {}",
-            fmt_next(full_action),
-            fmt_next(ScheduledAction::Diff),
-            fmt_next(ScheduledAction::Log),
-            fmt_next(ScheduledAction::RestoreTest)
-        ),
-    };
+    let next_runs_summary = format_next_runs_summary(&cfg, now_utc, locale);
     let next_restore_test_summary = if cfg.server.role == ServerRole::Hotspare {
         String::new()
     } else if cfg.jobs.iter().any(|j| j.enabled) {
@@ -3291,6 +3459,7 @@ async fn dashboard_handler(
         hotspare_last_checkdb,
         hotspare_checkdb_state,
         csrf_token: state.csrf_token.clone(),
+        auth_active: state.admin_token.is_some(),
     };
 
     render_template(tmpl)
@@ -3303,9 +3472,10 @@ async fn restore_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let (flash_msg, flash_err) = state.take_flash(params.flash_id.as_deref());
     let st = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
-        render_restore_page(&st, &cfg, &params, locale, theme, String::new(), false)
+        render_restore_page(&st, &cfg, &params, locale, theme, flash_msg, flash_err)
     })
     .await
     .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
@@ -3694,6 +3864,7 @@ fn render_restore_page(
             })
             .collect(),
         csrf_token: state.csrf_token.clone(),
+        auth_active: state.admin_token.is_some(),
         status_message,
         status_is_error,
     })
@@ -3725,23 +3896,14 @@ async fn render_restore_page_async(
 
 async fn render_settings_page_async(
     cfg: DaemonConfig,
-    config_path: PathBuf,
-    csrf_token: String,
+    state: Arc<AppState>,
     locale: Locale,
     theme: Theme,
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
     tokio::task::spawn_blocking(move || {
-        render_settings_page(
-            &cfg,
-            &config_path,
-            &csrf_token,
-            locale,
-            theme,
-            status_message,
-            status_is_error,
-        )
+        render_settings_page(&cfg, &state, locale, theme, status_message, status_is_error)
     })
     .await
     .unwrap_or_else(|e| Html(format!("Settings render error: {e}")))
@@ -4018,6 +4180,8 @@ async fn history_handler(
         max_history_view_events: MAX_HISTORY_VIEW_EVENTS,
         empty_events: empty_events.to_string(),
         events,
+        csrf_token: state.csrf_token.clone(),
+        auth_active: state.admin_token.is_some(),
     })
 }
 
@@ -4028,16 +4192,8 @@ async fn settings_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    render_settings_page_async(
-        cfg,
-        state.config_path.clone(),
-        state.csrf_token.clone(),
-        locale,
-        theme,
-        String::new(),
-        false,
-    )
-    .await
+    let (flash_msg, flash_err) = state.take_flash(params.flash_id.as_deref());
+    render_settings_page_async(cfg, Arc::clone(&state), locale, theme, flash_msg, flash_err).await
 }
 
 async fn save_settings_handler(
@@ -4077,16 +4233,8 @@ async fn save_settings_handler(
             "E_CUTOVER_REQUIRED",
             msg.clone(),
         ));
-        return render_settings_page(
-            &current,
-            &state.config_path,
-            &state.csrf_token,
-            ui_locale,
-            ui_theme,
-            msg,
-            true,
-        )
-        .into_response();
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
     }
 
     let parsed_numbers: Result<(), String> = (|| {
@@ -4149,8 +4297,7 @@ async fn save_settings_handler(
     if let Err(err) = parsed_numbers {
         return render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!("Rejected: {err} (op={op_id})"),
@@ -4336,16 +4483,8 @@ async fn save_settings_handler(
                     msg.clone(),
                 ));
             }
-            return render_settings_page(
-                &current,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                true,
-            )
-            .into_response();
+            return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+                .into_response();
         }
     }
 
@@ -4371,8 +4510,7 @@ async fn save_settings_handler(
             };
             let mut resp = render_settings_page(
                 &candidate,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 candidate.locale,
                 candidate.theme,
                 msg,
@@ -4394,16 +4532,7 @@ async fn save_settings_handler(
                 ));
             }
             let msg = format!("Rejected: {err} (op={op_id})");
-            render_settings_page(
-                &current,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                true,
-            )
-            .into_response()
+            render_settings_page(&current, &state, ui_locale, ui_theme, msg, true).into_response()
         }
     }
 }
@@ -4458,21 +4587,12 @@ async fn save_update_settings_handler(
                     }
                 ),
             };
-            render_settings_page(
-                &candidate,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                false,
-            )
-            .into_response()
+            render_settings_page(&candidate, &state, ui_locale, ui_theme, msg, false)
+                .into_response()
         }
         Err(err) => render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!("Failed to save update channel: {err} (op={op_id})"),
@@ -4830,8 +4950,7 @@ async fn add_database_handler(
             _ => {
                 return render_settings_page_async(
                     current,
-                    state.config_path.clone(),
-                    state.csrf_token.clone(),
+                    Arc::clone(&state),
                     ui_locale,
                     ui_theme,
                     format!(
@@ -4904,8 +5023,7 @@ async fn add_database_handler(
         }
         return render_settings_page_async(
             current,
-            state.config_path.clone(),
-            state.csrf_token.clone(),
+            Arc::clone(&state),
             ui_locale,
             ui_theme,
             format!("Rejected database target: {err} (op={op_id})"),
@@ -4930,8 +5048,7 @@ async fn add_database_handler(
             }
             return render_settings_page_async(
                 current,
-                state.config_path.clone(),
-                state.csrf_token.clone(),
+                Arc::clone(&state),
                 ui_locale,
                 ui_theme,
                 format!("Rejected database target secret key: {err} (op={op_id})"),
@@ -4959,8 +5076,7 @@ async fn add_database_handler(
             }
             return render_settings_page_async(
                 current,
-                state.config_path.clone(),
-                state.csrf_token.clone(),
+                Arc::clone(&state),
                 ui_locale,
                 ui_theme,
                 format!(
@@ -4988,8 +5104,7 @@ async fn add_database_handler(
             let msg = format!("Saved database target '{}' (op={op_id}).", target.name);
             render_settings_page_async(
                 candidate,
-                state.config_path.clone(),
-                state.csrf_token.clone(),
+                Arc::clone(&state),
                 ui_locale,
                 ui_theme,
                 msg,
@@ -5010,8 +5125,7 @@ async fn add_database_handler(
             }
             render_settings_page(
                 &current,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("Rejected database target: {err} (op={op_id})"),
@@ -5049,16 +5163,8 @@ async fn bulk_add_databases_handler(
             Locale::En => format!("No databases selected (op={op_id})."),
             Locale::De => format!("Keine Datenbanken ausgewählt (op={op_id})."),
         };
-        return render_settings_page(
-            &current,
-            &state.config_path,
-            &state.csrf_token,
-            ui_locale,
-            ui_theme,
-            msg,
-            true,
-        )
-        .into_response();
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
     }
 
     let engine_raw = extract_urlencoded_field(&body, "engine").unwrap_or_default();
@@ -5171,16 +5277,8 @@ async fn bulk_add_databases_handler(
                     names.join(", ")
                 ),
             };
-            render_settings_page(
-                &candidate,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                false,
-            )
-            .into_response()
+            render_settings_page(&candidate, &state, ui_locale, ui_theme, msg, false)
+                .into_response()
         }
         Err(err) => {
             {
@@ -5194,8 +5292,7 @@ async fn bulk_add_databases_handler(
             }
             render_settings_page(
                 &current,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("Rejected database selection: {err} (op={op_id})"),
@@ -5538,6 +5635,59 @@ async fn benchmark_storage_upload_handler(
         bench_cfg.storage.smb_parallel_streams =
             streams.clamp(1, db2worm_storage::SMB_MAX_PARALLEL_STREAMS);
     }
+    let mut profile_b_enc_override = None;
+    if let Some(raw_enc) = req
+        .profile_b_smb_transport_encryption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mode = match parse_smb_transport_encryption_strict(raw_enc) {
+            Ok(m) => m,
+            Err(err) => {
+                let op_id = OperationId::new();
+                return Json(StorageBenchmarkResponse {
+                    ok: false,
+                    summary: err,
+                    next_step: Some(match ui_locale {
+                        Locale::De => {
+                            "Erlaubte Werte: 'required' oder 'auto_in_tailscale'.".to_string()
+                        }
+                        Locale::En => {
+                            "Allowed values: 'required' or 'auto_in_tailscale'.".to_string()
+                        }
+                    }),
+                    operation_id: op_id.to_string(),
+                    report: None,
+                })
+                .into_response();
+            }
+        };
+        let mut policy_check_cfg = bench_cfg.clone();
+        policy_check_cfg.storage.smb_transport_encryption = mode;
+        if let Err(err) = policy_check_cfg.validate_smb_transport_policy() {
+            let op_id = OperationId::new();
+            let next_step = match ui_locale {
+                Locale::De => {
+                    "auto_in_tailscale erfordert network_profile = 'tailscale_strict' und eine literale Tailscale-IPv4 (100.64.0.0/10) im gespeicherten SMB UNC-Pfad."
+                        .to_string()
+                }
+                Locale::En => {
+                    "auto_in_tailscale requires network_profile = 'tailscale_strict' and a literal Tailscale IPv4 (100.64.0.0/10) in the saved SMB UNC share."
+                        .to_string()
+                }
+            };
+            return Json(StorageBenchmarkResponse {
+                ok: false,
+                summary: err.to_string(),
+                next_step: Some(next_step),
+                operation_id: op_id.to_string(),
+                report: None,
+            })
+            .into_response();
+        }
+        profile_b_enc_override = Some(mode);
+    }
     let payload_mib = req
         .payload_mib
         .filter(|&v| v > 0)
@@ -5553,7 +5703,14 @@ async fn benchmark_storage_upload_handler(
             .flatten()
     };
 
-    match run_storage_ab_upload_benchmark(&bench_cfg, smb_pw.as_ref(), payload_mib).await {
+    match run_storage_ab_upload_benchmark_with_options(
+        &bench_cfg,
+        smb_pw.as_ref(),
+        payload_mib,
+        profile_b_enc_override,
+    )
+    .await
+    {
         Ok(report) => {
             let summary = match ui_locale {
                 Locale::De => format!(
@@ -5581,11 +5738,20 @@ async fn benchmark_storage_upload_handler(
                     report.operation_id,
                     "storage.ab_benchmark",
                     format!(
-                        "{} ({}, chunk_b={} B, streams_b={})",
+                        "{} ({}, chunk_b={} B, streams_b={}, smb_enc={}, diagnosis={})",
                         summary,
                         report.backend_kind,
                         report.profile_b.effective_chunk_bytes,
-                        report.profile_b.active_streams
+                        report.profile_b.active_streams,
+                        report.smb_encryption_enforced.map_or("n/a", |v| if v {
+                            "true"
+                        } else {
+                            "false"
+                        }),
+                        report
+                            .diagnosis
+                            .as_ref()
+                            .map_or("none", |d| d.code.as_str())
                     ),
                 ));
             }
@@ -5622,6 +5788,23 @@ async fn benchmark_storage_upload_handler(
             .into_response()
         }
     }
+}
+
+/// Returns persisted A/B storage upload benchmark history (`GET /api/storage/benchmark-upload/history`),
+/// ordered newest-first, loaded from `data_dir/upload_benchmarks.json`.
+async fn benchmark_storage_upload_history_handler(State(state): State<Arc<AppState>>) -> Response {
+    let data_dir = state.config_arc().data_dir.clone();
+    let history = tokio::task::spawn_blocking(move || {
+        UploadBenchmarkStore::load(&data_dir).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let history_newest_first: Vec<UploadAbBenchmarkReport> = history.into_iter().rev().collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "history": history_newest_first,
+    }))
+    .into_response()
 }
 
 fn format_storage_benchmark_error(
@@ -7188,8 +7371,7 @@ async fn remove_database_handler(
             }
             render_settings_page(
                 &candidate,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("Removed database target '{name}' (op={op_id})."),
@@ -7199,8 +7381,7 @@ async fn remove_database_handler(
         }
         Err(err) => render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!("Failed to update config: {err} (op={op_id})"),
@@ -7271,17 +7452,8 @@ async fn backup_now_action_handler(
             "Backup dispatched in background (op={first_op}, status: /jobs/{first_op}) — Warning: No enabled databases or backup jobs configured."
         )
     };
-    render_settings_page_async(
-        cfg,
-        state.config_path.clone(),
-        state.csrf_token.clone(),
-        ui_locale,
-        ui_theme,
-        msg,
-        !has_targets,
-    )
-    .await
-    .into_response()
+    let flash_id = state.push_flash(msg, !has_targets);
+    build_prg_redirect("/settings", ui_locale, ui_theme, &flash_id, None)
 }
 
 async fn restore_test_action_handler(
@@ -7343,17 +7515,8 @@ async fn restore_test_action_handler(
             "Restore test dispatched in background (op={first_op}, status: /jobs/{first_op}) — Warning: No enabled databases or backup jobs configured."
         )
     };
-    render_settings_page_async(
-        cfg,
-        state.config_path.clone(),
-        state.csrf_token.clone(),
-        ui_locale,
-        ui_theme,
-        msg,
-        !has_targets,
-    )
-    .await
-    .into_response()
+    let flash_id = state.push_flash(msg, !has_targets);
+    build_prg_redirect("/settings", ui_locale, ui_theme, &flash_id, None)
 }
 
 async fn cutover_action_handler(
@@ -7397,21 +7560,12 @@ async fn cutover_action_handler(
                         "Operating mode switched back to TEST (COPY_ONLY FULL only, op={op_id})."
                     ),
                 };
-                render_settings_page(
-                    &fresh,
-                    &state.config_path,
-                    &state.csrf_token,
-                    ui_locale,
-                    ui_theme,
-                    msg,
-                    false,
-                )
-                .into_response()
+                render_settings_page(&fresh, &state, ui_locale, ui_theme, msg, false)
+                    .into_response()
             }
             Err(err) => render_settings_page(
                 &current,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("Failed to switch mode: {err} (op={op_id})"),
@@ -7436,16 +7590,8 @@ async fn cutover_action_handler(
                     "Activation blocked: please confirm that no competing backup tool (e.g., SqlBak) is running on this server (op={op_id})."
                 ),
             };
-            return render_settings_page(
-                &current,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                true,
-            )
-            .into_response();
+            return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+                .into_response();
         }
         if enabled_dbs.is_empty() && enabled_jobs.is_empty() {
             let msg = match ui_locale {
@@ -7456,16 +7602,8 @@ async fn cutover_action_handler(
                     "Activation blocked: at least one enabled database target or backup job is required (op={op_id})."
                 ),
             };
-            return render_settings_page(
-                &current,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                true,
-            )
-            .into_response();
+            return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+                .into_response();
         }
         let _cfg_guard = state.config_write_lock.lock().await;
         let mut fresh = state.config_snapshot();
@@ -7482,8 +7620,7 @@ async fn cutover_action_handler(
             }
             return render_settings_page(
                 &current,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("Activation blocked: {err} (op={op_id})"),
@@ -7507,16 +7644,8 @@ async fn cutover_action_handler(
                         msg.clone(),
                     ));
                 }
-                return render_settings_page(
-                    &current,
-                    &state.config_path,
-                    &state.csrf_token,
-                    ui_locale,
-                    ui_theme,
-                    msg,
-                    true,
-                )
-                .into_response();
+                return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+                    .into_response();
             }
         }
         return match save_config_async(fresh.clone(), state.config_path.clone()).await {
@@ -7538,21 +7667,12 @@ async fn cutover_action_handler(
                         "Production mode activated! Scheduled FULL, DIFF, and LOG backups are now active (op={op_id})."
                     ),
                 };
-                render_settings_page(
-                    &fresh,
-                    &state.config_path,
-                    &state.csrf_token,
-                    ui_locale,
-                    ui_theme,
-                    msg,
-                    false,
-                )
-                .into_response()
+                render_settings_page(&fresh, &state, ui_locale, ui_theme, msg, false)
+                    .into_response()
             }
             Err(err) => render_settings_page(
                 &current,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("Cutover blocked: {err} (op={op_id})"),
@@ -7573,8 +7693,7 @@ async fn cutover_action_handler(
             Err(_) => {
                 return render_settings_page(
                     &current,
-                    &state.config_path,
-                    &state.csrf_token,
+                    &state,
                     ui_locale,
                     ui_theme,
                     format!("Cutover blocked: invalid minutes_since_foreign '{raw}' (op={op_id})"),
@@ -7604,8 +7723,7 @@ async fn cutover_action_handler(
         }
         return render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!("{err} (op={op_id})"),
@@ -7627,16 +7745,8 @@ async fn cutover_action_handler(
                 msg.clone(),
             ));
         }
-        return render_settings_page(
-            &current,
-            &state.config_path,
-            &state.csrf_token,
-            ui_locale,
-            ui_theme,
-            msg,
-            true,
-        )
-        .into_response();
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
     }
 
     let mut candidate = current.clone();
@@ -7653,8 +7763,7 @@ async fn cutover_action_handler(
         }
         return render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!("Cutover blocked: {err} (op={op_id})"),
@@ -7678,16 +7787,8 @@ async fn cutover_action_handler(
                     msg.clone(),
                 ));
             }
-            return render_settings_page(
-                &current,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                true,
-            )
-            .into_response();
+            return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+                .into_response();
         }
     }
 
@@ -7896,17 +7997,9 @@ async fn cutover_action_handler(
             "Guided 3-step cutover (regular FULL + first LOG) started in background (op={cutover_op_id}). Track live progress at /jobs/{cutover_op_id} or History."
         ),
     };
-    render_settings_page_async(
-        current,
-        state.config_path.clone(),
-        state.csrf_token.clone(),
-        ui_locale,
-        ui_theme,
-        msg,
-        false,
-    )
-    .await
-    .into_response()
+    render_settings_page_async(current, Arc::clone(&state), ui_locale, ui_theme, msg, false)
+        .await
+        .into_response()
 }
 
 async fn reconstruct_action_handler(
@@ -8027,17 +8120,9 @@ async fn reconstruct_action_handler(
             "Catalog reconstruction from NAS started in background (op={recon_op_id}). Track progress at /jobs/{recon_op_id} or History."
         ),
     };
-    render_settings_page_async(
-        cfg,
-        state.config_path.clone(),
-        state.csrf_token.clone(),
-        ui_locale,
-        ui_theme,
-        msg,
-        false,
-    )
-    .await
-    .into_response()
+    render_settings_page_async(cfg, Arc::clone(&state), ui_locale, ui_theme, msg, false)
+        .await
+        .into_response()
 }
 
 async fn worm_probe_action_handler(
@@ -8173,8 +8258,7 @@ async fn worm_probe_action_handler(
             };
             render_settings_page(
                 &cfg,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!(
@@ -8198,8 +8282,7 @@ async fn worm_probe_action_handler(
             }
             render_settings_page(
                 &cfg,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("WORM probe failed: {safe_err} (op={op_id})"),
@@ -8269,16 +8352,7 @@ async fn test_upload_action_handler(
                     report.operation_id
                 ),
             };
-            render_settings_page(
-                &cfg,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                false,
-            )
-            .into_response()
+            render_settings_page(&cfg, &state, ui_locale, ui_theme, msg, false).into_response()
         }
         Err(err) => {
             let op_id = OperationId::new();
@@ -8294,8 +8368,7 @@ async fn test_upload_action_handler(
             }
             render_settings_page(
                 &cfg,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("WORM test file upload failed: {safe_err} (op={op_id})"),
@@ -8345,13 +8418,15 @@ fn redact_config_for_preview(cfg: &DaemonConfig) -> String {
 
 fn render_settings_page(
     cfg: &DaemonConfig,
-    config_path: &std::path::Path,
-    csrf_token: &str,
+    state: &AppState,
     locale: Locale,
     theme: Theme,
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
+    let config_path = state.config_path.as_path();
+    let csrf_token = state.csrf_token.as_str();
+    let auth_active = state.admin_token.is_some();
     let chrome = UiChrome::build(locale, theme, cfg.mode);
     let config_toml = redact_config_for_preview(cfg);
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/db2wormd"));
@@ -8516,42 +8591,7 @@ fn render_settings_page(
     .to_string();
 
     let now_utc = Utc::now();
-    let full_action = match cfg.mode {
-        OperatingMode::Test => ScheduledAction::FullCopyOnly,
-        OperatingMode::Production => ScheduledAction::FullRegular,
-    };
-    let fmt_next = |act: ScheduledAction| {
-        next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
-            || if locale == Locale::De { "aus" } else { "off" }.to_string(),
-            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-        )
-    };
-    let next_runs_summary = match (cfg.mode, locale) {
-        (OperatingMode::Test, Locale::De) => format!(
-            "Nächste Läufe — FULL (COPY_ONLY): {} | Restore-Test: {}",
-            fmt_next(full_action),
-            fmt_next(ScheduledAction::RestoreTest)
-        ),
-        (OperatingMode::Test, Locale::En) => format!(
-            "Next runs — FULL (COPY_ONLY): {} | Restore test: {}",
-            fmt_next(full_action),
-            fmt_next(ScheduledAction::RestoreTest)
-        ),
-        (OperatingMode::Production, Locale::De) => format!(
-            "Nächste Läufe — FULL: {} | DIFF: {} | LOG: {} | Restore-Test: {}",
-            fmt_next(full_action),
-            fmt_next(ScheduledAction::Diff),
-            fmt_next(ScheduledAction::Log),
-            fmt_next(ScheduledAction::RestoreTest)
-        ),
-        (OperatingMode::Production, Locale::En) => format!(
-            "Next runs — FULL: {} | DIFF: {} | LOG: {} | Restore test: {}",
-            fmt_next(full_action),
-            fmt_next(ScheduledAction::Diff),
-            fmt_next(ScheduledAction::Log),
-            fmt_next(ScheduledAction::RestoreTest)
-        ),
-    };
+    let next_runs_summary = format_next_runs_summary(cfg, now_utc, locale);
 
     let cfg_mode = match cfg.mode {
         OperatingMode::Test => "test",
@@ -8778,6 +8818,7 @@ fn render_settings_page(
         cfg_telegram_chat_id,
         cfg_dead_man_switch_url: cfg.notify.dead_man_switch_url.clone().unwrap_or_default(),
         csrf_token: csrf_token.to_string(),
+        auth_active,
         config_toml,
         systemd_unit,
         windows_cmds,
@@ -9716,7 +9757,7 @@ fn suggested_projected_db_gb(catalog: &Mutex<CatalogStore>) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn render_backup_jobs_page(
     cfg: &DaemonConfig,
-    csrf_token: &str,
+    state: &AppState,
     locale: Locale,
     theme: Theme,
     edit_id: Option<&str>,
@@ -9726,7 +9767,7 @@ fn render_backup_jobs_page(
 ) -> Html<String> {
     render_backup_jobs_page_with_draft_and_db_gb(
         cfg,
-        csrf_token,
+        state,
         locale,
         theme,
         edit_id,
@@ -9741,7 +9782,7 @@ fn render_backup_jobs_page(
 #[allow(clippy::too_many_arguments)]
 fn render_backup_jobs_page_with_draft(
     cfg: &DaemonConfig,
-    csrf_token: &str,
+    state: &AppState,
     locale: Locale,
     theme: Theme,
     edit_id: Option<&str>,
@@ -9752,7 +9793,7 @@ fn render_backup_jobs_page_with_draft(
 ) -> Html<String> {
     render_backup_jobs_page_with_draft_and_db_gb(
         cfg,
-        csrf_token,
+        state,
         locale,
         theme,
         edit_id,
@@ -9767,7 +9808,7 @@ fn render_backup_jobs_page_with_draft(
 #[allow(clippy::too_many_arguments)]
 fn render_backup_jobs_page_with_draft_and_db_gb(
     cfg: &DaemonConfig,
-    csrf_token: &str,
+    state: &AppState,
     locale: Locale,
     theme: Theme,
     edit_id: Option<&str>,
@@ -9836,7 +9877,8 @@ fn render_backup_jobs_page_with_draft_and_db_gb(
             "Backup Jobs"
         }
         .to_string(),
-        csrf_token: csrf_token.to_string(),
+        csrf_token: state.csrf_token.clone(),
+        auth_active: state.admin_token.is_some(),
         status_message,
         status_is_error,
         jobs: build_job_summary_views(cfg, locale),
@@ -9871,18 +9913,19 @@ async fn backup_jobs_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let (flash_msg, flash_err) = state.take_flash(params.flash_id.as_deref());
     let db_gb = suggested_projected_db_gb(&state.catalog);
     render_backup_jobs_page_with_draft_and_db_gb(
         &cfg,
-        &state.csrf_token,
+        &state,
         locale,
         theme,
         params.edit.as_deref(),
         params.new.is_some(),
         None,
         db_gb,
-        String::new(),
-        false,
+        flash_msg,
+        flash_err,
     )
 }
 
@@ -10217,7 +10260,7 @@ async fn save_backup_job_handler(
     {
         return render_backup_jobs_page_with_draft(
             &current,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             None,
@@ -10234,7 +10277,7 @@ async fn save_backup_job_handler(
     if let Some(err) = numeric_err.or(first_full_err).or(switches_err) {
         return render_backup_jobs_page_with_draft(
             &current,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             Some(&id),
@@ -10269,7 +10312,7 @@ async fn save_backup_job_handler(
             if let Some(reason) = script_err {
                 return render_backup_jobs_page_with_draft(
                     &current,
-                    &state.csrf_token,
+                    &state,
                     ui_locale,
                     ui_theme,
                     Some(&id),
@@ -10301,7 +10344,7 @@ async fn save_backup_job_handler(
             {
                 return render_backup_jobs_page_with_draft(
                     &current,
-                    &state.csrf_token,
+                    &state,
                     ui_locale,
                     ui_theme,
                     Some(&id),
@@ -10331,7 +10374,7 @@ async fn save_backup_job_handler(
                 }
                 return render_backup_jobs_page_with_draft(
                     &current,
-                    &state.csrf_token,
+                    &state,
                     ui_locale,
                     ui_theme,
                     Some(&id),
@@ -10361,20 +10404,13 @@ async fn save_backup_job_handler(
                 Locale::En => format!("Saved backup job '{name}' (op={op_id})."),
             };
             render_backup_jobs_page(
-                &candidate,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                None,
-                false,
-                msg,
-                false,
+                &candidate, &state, ui_locale, ui_theme, None, false, msg, false,
             )
             .into_response()
         }
         Err(err) => render_backup_jobs_page_with_draft(
             &current,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             Some(&id),
@@ -10418,7 +10454,7 @@ async fn delete_backup_job_handler(
             }
             render_backup_jobs_page(
                 &candidate,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 None,
@@ -10430,7 +10466,7 @@ async fn delete_backup_job_handler(
         }
         Err(err) => render_backup_jobs_page(
             &state.config_snapshot(),
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             None,
@@ -10464,17 +10500,8 @@ async fn run_backup_job_handler(
             Locale::De => format!("Backup-Job '{id}' existiert nicht in der Konfiguration."),
             Locale::En => format!("Backup job '{id}' does not exist in configuration."),
         };
-        return render_backup_jobs_page(
-            &cfg,
-            &state.csrf_token,
-            ui_locale,
-            ui_theme,
-            None,
-            false,
-            msg,
-            true,
-        )
-        .into_response();
+        return render_backup_jobs_page(&cfg, &state, ui_locale, ui_theme, None, false, msg, true)
+            .into_response();
     }
     let action = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
@@ -10494,17 +10521,14 @@ async fn run_backup_job_handler(
             "Backup job '{id}' started in the background ({action:?}, op={op_id}). Track live progress and cancellation directly below under 'Live Activity & Recent Runs'."
         ),
     };
-    render_backup_jobs_page(
-        &cfg,
-        &state.csrf_token,
+    let flash_id = state.push_flash(msg, false);
+    build_prg_redirect(
+        "/backup-jobs",
         ui_locale,
         ui_theme,
-        None,
-        false,
-        msg,
-        false,
+        &flash_id,
+        Some("live-activity"),
     )
-    .into_response()
 }
 
 async fn save_server_and_smtp_handler(
@@ -10549,8 +10573,7 @@ async fn save_server_and_smtp_handler(
             Err(_) => {
                 return render_settings_page_async(
                     current,
-                    state.config_path.clone(),
-                    state.csrf_token.clone(),
+                    Arc::clone(&state),
                     ui_locale,
                     ui_theme,
                     format!(
@@ -10574,8 +10597,7 @@ async fn save_server_and_smtp_handler(
                 _ => {
                     return render_settings_page_async(
                         current,
-                        state.config_path.clone(),
-                        state.csrf_token.clone(),
+                        Arc::clone(&state),
                         ui_locale,
                         ui_theme,
                         format!(
@@ -10638,21 +10660,12 @@ async fn save_server_and_smtp_handler(
                 Locale::De => format!("Server- & E-Mail-Einstellungen gespeichert (op={op_id})."),
                 Locale::En => format!("Server & SMTP settings saved (op={op_id})."),
             };
-            render_settings_page(
-                &candidate,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                false,
-            )
-            .into_response()
+            render_settings_page(&candidate, &state, ui_locale, ui_theme, msg, false)
+                .into_response()
         }
         Err(err) => render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!("Rejected server/SMTP settings: {err} (op={op_id})"),
@@ -10702,8 +10715,7 @@ async fn save_connection_handler(
     {
         return render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!(
@@ -10731,8 +10743,7 @@ async fn save_connection_handler(
             _ => {
                 return render_settings_page_async(
                     current,
-                    state.config_path.clone(),
-                    state.csrf_token.clone(),
+                    Arc::clone(&state),
                     ui_locale,
                     ui_theme,
                     format!(
@@ -10821,8 +10832,7 @@ async fn save_connection_handler(
             };
             render_settings_page_async(
                 candidate,
-                state.config_path.clone(),
-                state.csrf_token.clone(),
+                Arc::clone(&state),
                 ui_locale,
                 ui_theme,
                 msg,
@@ -10833,8 +10843,7 @@ async fn save_connection_handler(
         }
         Err(err) => render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!("Rejected DBMS connection: {err} (op={op_id})"),
@@ -10876,8 +10885,7 @@ async fn remove_connection_handler(
             }
             render_settings_page(
                 &candidate,
-                &state.config_path,
-                &state.csrf_token,
+                &state,
                 ui_locale,
                 ui_theme,
                 format!("Removed DBMS connection '{id}' (op={op_id})."),
@@ -10887,8 +10895,7 @@ async fn remove_connection_handler(
         }
         Err(err) => render_settings_page(
             &current,
-            &state.config_path,
-            &state.csrf_token,
+            &state,
             ui_locale,
             ui_theme,
             format!("Cannot remove DBMS connection '{id}': {err} (op={op_id})"),
@@ -11283,17 +11290,8 @@ async fn dispatch_restore_task_action(
             task.name
         ),
     };
-    render_restore_page_async(
-        Arc::clone(&state),
-        cfg,
-        UiParams::default(),
-        ui_locale,
-        ui_theme,
-        msg,
-        false,
-    )
-    .await
-    .into_response()
+    let flash_id = state.push_flash(msg, false);
+    build_prg_redirect("/restore", ui_locale, ui_theme, &flash_id, None)
 }
 
 async fn promote_restore_task_handler(
@@ -11455,17 +11453,8 @@ async fn promote_restore_task_handler(
             id
         ),
     };
-    render_restore_page_async(
-        Arc::clone(&state),
-        cfg,
-        UiParams::default(),
-        ui_locale,
-        ui_theme,
-        msg,
-        false,
-    )
-    .await
-    .into_response()
+    let flash_id = state.push_flash(msg, false);
+    build_prg_redirect("/restore", ui_locale, ui_theme, &flash_id, None)
 }
 
 async fn preview_restore_task_handler(
@@ -11657,6 +11646,7 @@ struct SetupTemplate {
     current_path: String,
     page_title: String,
     csrf_token: String,
+    auth_active: bool,
     detected_os: String,
     seven_zip_ok: bool,
     seven_zip_status: String,
@@ -11903,6 +11893,7 @@ async fn setup_wizards_handler(
             "Setup Wizards".to_string()
         },
         csrf_token: state.csrf_token.clone(),
+        auth_active: state.admin_token.is_some(),
         detected_os,
         seven_zip_ok: sz_info.0,
         seven_zip_status: sz_info.1,
@@ -16163,5 +16154,278 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[test]
+    fn sanitize_login_next_path_blocks_open_redirects_and_preserves_ui_routes() {
+        assert_eq!(sanitize_login_next_path(None), "/");
+        assert_eq!(sanitize_login_next_path(Some("")), "/");
+        assert_eq!(sanitize_login_next_path(Some("//evil.example/steal")), "/");
+        assert_eq!(sanitize_login_next_path(Some("https://evil.example/")), "/");
+        assert_eq!(sanitize_login_next_path(Some("/\\evil.example")), "/");
+        assert_eq!(
+            sanitize_login_next_path(Some("/restore\r\nX-Injected: 1")),
+            "/"
+        );
+        assert_eq!(sanitize_login_next_path(Some("/login?next=/")), "/");
+        assert_eq!(sanitize_login_next_path(Some("/logout")), "/");
+        assert_eq!(sanitize_login_next_path(Some("/api/jobs")), "/");
+        assert_eq!(sanitize_login_next_path(Some("/export/config.toml")), "/");
+        assert_eq!(sanitize_login_next_path(Some("/jobs/01ABC")), "/");
+        assert_eq!(
+            sanitize_login_next_path(Some("/restore?db=erp&lang=de")),
+            "/restore?db=erp&lang=de"
+        );
+        assert_eq!(
+            sanitize_login_next_path(Some("/backup-jobs?edit=nightly")),
+            "/backup-jobs?edit=nightly"
+        );
+    }
+
+    #[test]
+    fn format_next_runs_summary_respects_hotspare_and_modern_jobs() {
+        let now = Utc::now();
+        let mut hotspare = DaemonConfig::default();
+        hotspare.server.role = ServerRole::Hotspare;
+        let hs_en = format_next_runs_summary(&hotspare, now, Locale::En);
+        let hs_de = format_next_runs_summary(&hotspare, now, Locale::De);
+        assert!(hs_en.contains("Hotspare") && hs_en.contains("paused"));
+        assert!(hs_de.contains("Hotspare") && hs_de.contains("pausiert"));
+
+        let mut modern = DaemonConfig::default();
+        modern.jobs.push(BackupJobConfig {
+            id: "nightly".to_string(),
+            name: "Nightly".to_string(),
+            enabled: true,
+            ..Default::default()
+        });
+        let modern_en = format_next_runs_summary(&modern, now, Locale::En);
+        assert!(
+            modern_en.contains("job:Nightly"),
+            "modern jobs summary should name scheduled jobs: {modern_en}"
+        );
+
+        let legacy = DaemonConfig::default();
+        let legacy_en = format_next_runs_summary(&legacy, now, Locale::En);
+        assert!(legacy_en.contains("FULL"), "legacy summary: {legacy_en}");
+    }
+
+    #[tokio::test]
+    async fn prg_redirects_login_deeplink_signout_and_upload_benchmark_history_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let worm_dir = dir.path().join("worm");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worm_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(worm_dir);
+        cfg.storage.smb_unc = None;
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new_with_token(
+            cfg.clone(),
+            catalog,
+            cfg_path.clone(),
+            Some("super-secret-token".to_string()),
+        ));
+        let csrf = state.csrf_token.clone();
+        let router = build_router(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base = format!("http://{addr}");
+        let no_redir = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Unauthenticated deep-link GET /settings?lang=en returns 401 with hidden `next`.
+        let unauth = no_redir
+            .get(format!("{base}/settings?lang=en"))
+            .header(header::ACCEPT, "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let unauth_html = unauth.text().await.unwrap();
+        assert!(
+            unauth_html.contains(r#"name="next" value="/settings?lang=en""#),
+            "login page must preserve deep-link next target: {unauth_html}"
+        );
+
+        // 2. Submitting POST /login redirects to the preserved deep-link and sets session cookie.
+        let login_resp = no_redir
+            .post(format!("{base}/login"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(format!(
+                "token=super-secret-token&next={}",
+                percent_encode_query_value("/settings?lang=en")
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            login_resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/settings?lang=en")
+        );
+        let cookie_hdr = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("session cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 3. Authenticated page renders Sign Out form (`action="/logout"`).
+        let settings_html = no_redir
+            .get(format!("{base}/settings?lang=en"))
+            .header(header::COOKIE, &cookie_hdr)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            settings_html.contains(r#"action="/logout""#),
+            "authenticated pages must render Sign Out button"
+        );
+
+        // 4. POST /actions/backup-now returns 303 See Other (PRG) with one-time flash_id.
+        let prg_resp = no_redir
+            .post(format!("{base}/actions/backup-now?lang=en"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie_hdr)
+            .header("x-db2worm-csrf", &csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prg_resp.status(), StatusCode::SEE_OTHER);
+        let loc = prg_resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("Location header")
+            .to_string();
+        assert!(
+            loc.starts_with("/settings?") && loc.contains("flash_id="),
+            "unexpected PRG location: {loc}"
+        );
+        let first_get = no_redir
+            .get(format!("{base}{loc}"))
+            .header(header::COOKIE, &cookie_hdr)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            first_get.contains("/jobs/"),
+            "first GET after PRG must display flash message"
+        );
+        let second_get = no_redir
+            .get(format!("{base}{loc}"))
+            .header(header::COOKIE, &cookie_hdr)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !second_get.contains("Backup dispatched in background"),
+            "one-time flash must be consumed so reload does not replay"
+        );
+
+        // 5. Upload benchmark policy rejection + history endpoint (`GET /api/storage/benchmark-upload/history`).
+        let rej: serde_json::Value = no_redir
+            .post(format!("{base}/api/storage/benchmark-upload"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie_hdr)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "payload_mib": 1,
+                "profile_b_smb_transport_encryption": "auto_in_tailscale"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rej["ok"], false, "OfflineLan must reject auto_in_tailscale");
+
+        let ok_bench: serde_json::Value = no_redir
+            .post(format!("{base}/api/storage/benchmark-upload"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie_hdr)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "payload_mib": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_bench["ok"], true, "local benchmark should succeed");
+
+        let hist: serde_json::Value = no_redir
+            .get(format!("{base}/api/storage/benchmark-upload/history"))
+            .header(header::COOKIE, &cookie_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hist["ok"], true);
+        assert_eq!(hist["history"].as_array().map(Vec::len), Some(1));
+
+        handle.abort();
+
+        // 6. Unauthenticated loopback router hides Sign Out form.
+        let cat2 = CatalogStore::open(&data_dir.join("catalog2.db")).unwrap();
+        let open_state = Arc::new(AppState::new(cfg, cat2, cfg_path));
+        let open_router = build_router(open_state);
+        let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_addr = open_listener.local_addr().unwrap();
+        let open_handle = tokio::spawn(async move {
+            let _ = axum::serve(open_listener, open_router).await;
+        });
+        let open_html = no_redir
+            .get(format!("http://{open_addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !open_html.contains(r#"action="/logout""#),
+            "unauthenticated loopback mode must not show Sign Out button"
+        );
+        open_handle.abort();
     }
 }

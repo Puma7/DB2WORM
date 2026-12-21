@@ -13,7 +13,7 @@ use tokio::sync::watch;
     about = "Interactive local DB2WORM developer & QA laboratory (not bundled in releases)"
 )]
 struct Cli {
-    /// Initial scenario preset (fresh-install, healthy-backup, broken-chain-alert, hotspare-standby, disaster-recovery, remote-auth-login, multi-server-enterprise).
+    /// Initial scenario preset (fresh-install, healthy-backup, broken-chain-alert, hotspare-standby, disaster-recovery, remote-auth-login, multi-server-enterprise, windows-prod-safe-onboarding).
     #[arg(long, default_value = "healthy-backup")]
     scenario: String,
     /// Loopback port serving the REAL DB2WORM embedded Web UI.
