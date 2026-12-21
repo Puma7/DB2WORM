@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -55,20 +55,69 @@ const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
 
 static SHARED_S3_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-fn shared_s3_http_client() -> Result<reqwest::Client, StorageError> {
-    if let Some(client) = SHARED_S3_HTTP_CLIENT.get() {
-        return Ok(client.clone());
-    }
+fn s3_http_client_builder() -> reqwest::ClientBuilder {
     // Disable redirects (prevents credential/SSRF leakage, #43) and cap idle sockets for low RAM.
-    let built = reqwest::Client::builder()
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS))
         .read_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
         .pool_max_idle_per_host(12)
         .pool_idle_timeout(Duration::from_secs(90))
+}
+
+fn shared_s3_http_client() -> Result<reqwest::Client, StorageError> {
+    if let Some(client) = SHARED_S3_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = s3_http_client_builder()
         .build()
         .map_err(|e| StorageError::S3(format!("S3 HTTP client init failed: {e}")))?;
     Ok(SHARED_S3_HTTP_CLIENT.get_or_init(|| built).clone())
+}
+
+fn build_s3_http_client(ca_cert_path: Option<&Path>) -> Result<reqwest::Client, StorageError> {
+    let Some(path) = ca_cert_path else {
+        return shared_s3_http_client();
+    };
+    const MAX_CA_PEM_BYTES: u64 = 1024 * 1024;
+    let meta = std::fs::metadata(path).map_err(|e| {
+        StorageError::S3(format!(
+            "Failed to access S3 CA certificate '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if meta.len() == 0 || meta.len() > MAX_CA_PEM_BYTES {
+        return Err(StorageError::S3(format!(
+            "S3 CA certificate '{}' size ({} B) is outside allowed 1..={MAX_CA_PEM_BYTES} byte range",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let pem = std::fs::read(path).map_err(|e| {
+        StorageError::S3(format!(
+            "Failed to read S3 CA certificate '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+        StorageError::S3(format!(
+            "Invalid PEM CA certificate bundle '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if certs.is_empty() {
+        return Err(StorageError::S3(format!(
+            "S3 CA certificate '{}' contained no PEM certificates",
+            path.display()
+        )));
+    }
+    let mut builder = s3_http_client_builder();
+    for cert in certs {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
+        .build()
+        .map_err(|e| StorageError::S3(format!("S3 HTTP client init failed: {e}")))
 }
 const MAX_S3_PART_BYTES: u64 = 5 * db2worm_core::GIB;
 const MAX_S3_OBJECT_BYTES: u64 = 5 * 1024 * db2worm_core::GIB;
@@ -109,6 +158,9 @@ pub struct S3Config {
     /// Part size in bytes for streaming S3 Multipart Uploads (`0` = automatic adaptive default:
     /// `8 MiB` below `10 GiB`, `16 MiB` for archives `>= 10 GiB`, #27).
     pub multipart_part_size_bytes: usize,
+    /// Optional custom PEM CA certificate bundle for corporate PKI / self-hosted HTTPS S3 targets
+    /// (added on top of bundled WebPKI trust roots without weakening `allow_insecure_http = false`).
+    pub ca_cert_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,7 +285,7 @@ impl S3ObjectLockBackend {
                 .multipart_part_size_bytes
                 .min(MAX_CONFIGURED_S3_PART_BYTES)
         };
-        let http = shared_s3_http_client()?;
+        let http = build_s3_http_client(config.ca_cert_path.as_deref())?;
         Ok(Self {
             config,
             http,
@@ -2542,6 +2594,7 @@ mod tests {
             retention_days: 30,
             multipart_part_size_bytes: 0,
             allow_insecure_http: false,
+            ca_cert_path: None,
         };
         let backend = S3ObjectLockBackend::new(cfg).expect("s3 config");
         assert!(matches!(backend.file_size("").await, Ok(None)));
@@ -2577,6 +2630,7 @@ mod tests {
             retention_days: 30,
             multipart_part_size_bytes: 0,
             allow_insecure_http: false,
+            ca_cert_path: None,
         };
         let prefixed = S3ObjectLockBackend::new(prefixed_cfg).expect("prefixed s3 config");
         assert!(matches!(prefixed.file_size("").await, Ok(None)));
@@ -2771,6 +2825,7 @@ mod tests {
             retention_days: 0,
             allow_insecure_http: true,
             multipart_part_size_bytes: 1000,
+            ca_cert_path: None,
         })
         .expect("backend");
 
@@ -2944,6 +2999,7 @@ mod tests {
             retention_days: 0,
             allow_insecure_http: true,
             multipart_part_size_bytes: 1000,
+            ca_cert_path: None,
         })
         .expect("backend");
 
@@ -3027,5 +3083,59 @@ mod tests {
         }));
 
         server.abort();
+    }
+
+    #[test]
+    fn custom_ca_cert_bundle_loading_and_validation() {
+        const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBijCCAS+gAwIBAgIUMY172invay1rrrjNq5gTFUpurmcwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPREIyV09STSBUZXN0IENBMB4XDTI2MTIyMTA4MDYyN1oXDTM2
+MTIxODA4MDYyN1owGjEYMBYGA1UEAwwPREIyV09STSBUZXN0IENBMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAEa/hoxKUYNy3muvhBJhfwWQrn6xsQLuAIrlLziWNm
+wMDrftSBSYALVeR+av7uEMg9MtQE30/kbLuQphW8n4Pdp6NTMFEwHQYDVR0OBBYE
+FLg/pNTxgqvQ6Xu6zZ0oAoSoy0IzMB8GA1UdIwQYMBaAFLg/pNTxgqvQ6Xu6zZ0o
+AoSoy0IzMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAOvQ9Iz5
+OWe1sXyotX5k+KpFtVwX4A3RKWDS5i9/F8W+AiEAtWW+/SHx0ETb88QiErAptepL
+M2TZpbrIIBaQrhurZGM=
+-----END CERTIFICATE-----
+";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing-ca.pem");
+        assert!(matches!(
+            build_s3_http_client(Some(&missing)),
+            Err(StorageError::S3(_))
+        ));
+
+        let empty = dir.path().join("empty-ca.pem");
+        std::fs::write(&empty, b"").expect("write empty");
+        assert!(matches!(
+            build_s3_http_client(Some(&empty)),
+            Err(StorageError::S3(_))
+        ));
+
+        let invalid = dir.path().join("invalid-ca.pem");
+        std::fs::write(&invalid, b"not a pem certificate").expect("write invalid");
+        assert!(matches!(
+            build_s3_http_client(Some(&invalid)),
+            Err(StorageError::S3(_))
+        ));
+
+        let valid = dir.path().join("valid-ca.pem");
+        std::fs::write(&valid, TEST_CA_PEM).expect("write valid ca");
+        let backend = S3ObjectLockBackend::new(S3Config {
+            endpoint: "https://127.0.0.1:9000".to_string(),
+            region: "us-east-1".to_string(),
+            bucket: "worm".to_string(),
+            prefix: String::new(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: Some(S3ObjectLockMode::Compliance),
+            retention_days: 7,
+            allow_insecure_http: false,
+            multipart_part_size_bytes: 0,
+            ca_cert_path: Some(valid),
+        });
+        assert!(backend.is_ok(), "valid PEM CA bundle should build client");
     }
 }

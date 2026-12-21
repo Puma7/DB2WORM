@@ -1849,6 +1849,7 @@ mod tests {
             retention_days: 30,
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
+            ca_cert_path: None,
         })
         .unwrap();
         assert!(backend.supports_atomic_direct_put());
@@ -1914,6 +1915,7 @@ mod tests {
             retention_days: 30,
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
+            ca_cert_path: None,
         })
         .unwrap();
         gov_backend
@@ -1954,6 +1956,7 @@ mod tests {
             retention_days: 0,
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
+            ca_cert_path: None,
         })
         .unwrap();
         // `overwrite_existing` on missing key must return NotFound (never create a locked object, #120)!

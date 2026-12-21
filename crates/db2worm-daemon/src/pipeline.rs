@@ -710,6 +710,7 @@ pub async fn open_configured_storage_with_s3_override(
             allow_insecure_http: false,
             // `0` activates adaptive S3 multipart sizing (8 MiB < 10 GiB, 16 MiB >= 10 GiB).
             multipart_part_size_bytes: 0,
+            ca_cert_path: cfg.storage.s3_ca_cert_path.clone(),
         })?;
         return Ok(Box::new(s3));
     }
