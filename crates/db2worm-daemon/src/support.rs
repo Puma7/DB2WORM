@@ -103,6 +103,8 @@ pub struct SupportRedactor {
     jobs: HashMap<String, String>,
     tasks: HashMap<String, String>,
     dirs: HashMap<String, String>,
+    instances: HashMap<String, String>,
+    sources: HashMap<String, String>,
     /// `(needle_lower, replacement, require_word_boundary)` sorted longest-first before sweep.
     known_entities: Vec<(String, String, bool)>,
     known_seen: HashMap<String, String>,
@@ -415,6 +417,52 @@ impl SupportRedactor {
             return String::new();
         }
         let (alias, _) = Self::alloc_alias(&mut self.dirs, "DIR", trimmed, true);
+        self.register_known(trimmed, &alias);
+        alias
+    }
+
+    /// Pseudonymizes a catalog `source_id` (`<engine>:<host>:<port>:<instance>:<db>` or opaque
+    /// fallback) so remote hostnames, IPs, instances, and database names never leak into support
+    /// bundles even on Hotspare/Recovery servers where the source server is not in local config.
+    pub fn alias_source_id(&mut self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Some((eng, rest)) = trimmed.split_once(':')
+            && matches!(
+                eng.to_ascii_lowercase().as_str(),
+                "mssql" | "postgres" | "postgresql"
+            )
+        {
+            let host_and_tail = if let Some(bracketed) = rest.strip_prefix('[') {
+                bracketed.split_once("]:")
+            } else {
+                rest.split_once(':')
+            };
+            if let Some((host, after_host)) = host_and_tail
+                && let Some((port, after_port)) = after_host.split_once(':')
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && let Some((inst, db)) = after_port.split_once(':')
+            {
+                let eng_norm = eng.to_ascii_lowercase();
+                let host_alias = self.alias_host(host);
+                let inst_trimmed = inst.trim();
+                let inst_alias = if inst_trimmed.is_empty() || inst_trimmed == "-" {
+                    "-".to_string()
+                } else {
+                    let (a, _) = Self::alloc_alias(&mut self.instances, "INST", inst_trimmed, true);
+                    self.register_known(inst_trimmed, &a);
+                    a
+                };
+                let db_alias = self.alias_db(db);
+                let aliased = format!("{eng_norm}:{host_alias}:{port}:{inst_alias}:{db_alias}");
+                self.register_known(trimmed, &aliased);
+                return aliased;
+            }
+        }
+        let (alias, _) = Self::alloc_alias(&mut self.sources, "SOURCE", trimmed, true);
         self.register_known(trimmed, &alias);
         alias
     }
@@ -2140,6 +2188,9 @@ pub async fn generate_support_bundle(
         if let Ok(summaries) = store.database_summaries() {
             for s in &summaries {
                 let _ = redactor.alias_db(&s.database_name);
+                if let Some(ref sid) = s.source_id {
+                    let _ = redactor.alias_source_id(sid);
+                }
             }
         }
         if let Ok(rts) = store.list_restore_tests(DEFAULT_MAX_RESTORE_TESTS) {
@@ -2305,7 +2356,10 @@ pub async fn generate_support_bundle(
                 .into_iter()
                 .map(|row| RedactedStatusDbRow {
                     database_alias: redactor.alias_db(&row.database_name),
-                    source_id: row.source_id.as_deref().map(|s| redactor.redact_text(s)),
+                    source_id: row
+                        .source_id
+                        .as_deref()
+                        .map(|s| redactor.alias_source_id(s)),
                     engine: row.engine,
                     backup_count: row.backup_count,
                     latest_full_utc: row.latest_full_utc,
@@ -3585,6 +3639,102 @@ mod tests {
             !ws.problems[0].contains("100.64.55.88"),
             "watcher problem Tailscale IP must be redacted: {}",
             ws.problems[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn support_bundle_pseudonymizes_remote_catalog_source_id_components() {
+        let mut r = SupportRedactor::new();
+        assert_eq!(r.alias_source_id("   "), "");
+        let structured = r.alias_source_id("mssql:customer-sql-prod:1433:FinanceInstance:ERP");
+        assert_eq!(structured, "mssql:HOST_1:1433:INST_1:DB_1");
+        let ipv6_sid = r.alias_source_id("postgres:[2001:db8::5]:5432:-:BillingDb");
+        assert_eq!(ipv6_sid, "postgres:IPV6_1:5432:-:DB_2");
+        let opaque_sid = r.alias_source_id("custom-legacy-cluster/erp");
+        assert_eq!(opaque_sid, "SOURCE_1");
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let now = Utc::now();
+        let remote_manifest = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "RemoteErpDb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now - chrono::Duration::hours(1),
+            created_at_epoch: (now - chrono::Duration::hours(1)).timestamp(),
+            archive_file_name: "RemoteErpDb_FULL.7z".to_string(),
+            archive_size_bytes: 512,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "RemoteErpDb.bak".to_string(),
+            original_size_bytes: 2048,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 1,
+            server_free_bytes: 100_000,
+            worm_level_at_upload: WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            pg_globals_status: None,
+            source_id: Some("mssql:customer-sql-prod:1433:FinanceInstance:RemoteErpDb".to_string()),
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+        };
+        cat.record_backup(
+            "primary-nas",
+            "DB2WORM/RemoteErpDb_FULL.7z",
+            &remote_manifest,
+        )
+        .unwrap();
+        cat.record_audit_event(&AuditEvent::success(
+            OperationId::new(),
+            "standby.sync",
+            "Synced RemoteErpDb from customer-sql-prod (FinanceInstance)",
+        ))
+        .unwrap();
+        drop(cat);
+
+        let bundle = generate_support_bundle(
+            &cfg,
+            &dir.path().join("db2worm.toml"),
+            None,
+            &SupportBundleOptions {
+                include_doctor: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let json = bundle
+            .to_bounded_pretty_json(MAX_SUPPORT_BUNDLE_JSON_BYTES)
+            .unwrap();
+        for forbidden in ["customer-sql-prod", "FinanceInstance", "RemoteErpDb"] {
+            assert!(
+                !json.contains(forbidden),
+                "support bundle leaked remote catalog source_id component '{forbidden}': {json}"
+            );
+        }
+        let st = bundle.status.as_ref().expect("status present");
+        assert_eq!(st.databases.len(), 1);
+        let row = &st.databases[0];
+        let sid = row.source_id.as_deref().expect("aliased source_id present");
+        assert!(
+            sid.starts_with("mssql:HOST_")
+                && sid.contains(":1433:INST_")
+                && sid.ends_with(&format!(":{}", row.database_alias)),
+            "unexpected pseudonymized source_id '{sid}' (db alias '{}')",
+            row.database_alias
         );
     }
 }

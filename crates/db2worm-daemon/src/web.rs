@@ -12674,6 +12674,130 @@ struct WizardReconstructResponse {
     operation_id: String,
 }
 
+#[derive(Debug, Default)]
+struct WizardStorageOverrideInput {
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    local_path: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
+    subdir: Option<String>,
+}
+
+/// Applies transient Wizard storage overrides onto a cloned `DaemonConfig` without mutating
+/// saved `db2worm.toml`, keeping reconstruct, plan CLI generation, and live disaster execution
+/// consistent across SMB3, S3, and Local targets.
+fn apply_wizard_storage_override(cfg: &mut DaemonConfig, input: WizardStorageOverrideInput) {
+    if let Some(np) = clean_opt(input.network_profile) {
+        cfg.network_profile = match np.as_str() {
+            "offline_lan" => NetworkProfile::OfflineLan,
+            _ => NetworkProfile::TailscaleStrict,
+        };
+    }
+    if input.tailscale_target_ip.is_some() {
+        cfg.tailscale_target_ip = clean_opt(input.tailscale_target_ip);
+    }
+    if input.smb_unc.is_some() {
+        cfg.storage.smb_unc = clean_opt(input.smb_unc);
+    }
+    if input.smb_username.is_some() {
+        cfg.storage.smb_username = clean_opt(input.smb_username);
+    }
+    if input.local_path.is_some() {
+        cfg.storage.local_path = clean_opt(input.local_path).map(PathBuf::from);
+    }
+    if input.s3_endpoint.is_some() {
+        cfg.storage.s3_endpoint = clean_opt(input.s3_endpoint);
+    }
+    if input.s3_region.is_some() {
+        cfg.storage.s3_region = clean_opt(input.s3_region);
+    }
+    if input.s3_bucket.is_some() {
+        cfg.storage.s3_bucket = clean_opt(input.s3_bucket);
+    }
+    if let Some(st) = clean_opt(input.storage_type) {
+        match st.as_str() {
+            "smb" => {
+                cfg.storage.local_path = None;
+                cfg.storage.s3_endpoint = None;
+                cfg.storage.s3_region = None;
+                cfg.storage.s3_bucket = None;
+            }
+            "s3" => {
+                cfg.storage.local_path = None;
+                cfg.storage.smb_unc = None;
+                cfg.storage.smb_username = None;
+            }
+            "local" => {
+                cfg.storage.smb_unc = None;
+                cfg.storage.smb_username = None;
+                cfg.storage.s3_endpoint = None;
+                cfg.storage.s3_region = None;
+                cfg.storage.s3_bucket = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(raw_sub) = input.subdir {
+        cfg.storage.subdir = raw_sub.trim().to_string();
+    }
+    if cfg.network_profile == NetworkProfile::TailscaleStrict && cfg.tailscale_target_ip.is_none() {
+        cfg.tailscale_target_ip = extract_tailscale_ip_from_storage(&cfg.storage);
+    }
+    // Fail-safe tighten SMB3 encryption if the override moved away from TailscaleStrict or a literal Tailscale IP.
+    if cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
+        && crate::pipeline::effective_smb_require_encryption(cfg)
+    {
+        cfg.storage.smb_transport_encryption = SmbTransportEncryption::Required;
+    }
+}
+
+/// Returns `(same_smb, same_s3)` comparing an overridden candidate storage target against the
+/// persisted `db2worm.toml` config for `#92` credential anti-exfiltration enforcement.
+fn wizard_storage_matches_saved(candidate: &DaemonConfig, saved: &DaemonConfig) -> (bool, bool) {
+    let saved_is_local = saved.storage.local_path.is_some();
+    let saved_is_s3 = !saved_is_local
+        && saved
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    let saved_is_smb = !saved_is_local && !saved_is_s3;
+
+    let same_smb = saved_is_smb
+        && candidate.storage.local_path.is_none()
+        && candidate.storage.s3_endpoint.is_none()
+        && candidate
+            .storage
+            .smb_unc
+            .as_deref()
+            .map(str::trim)
+            .zip(saved.storage.smb_unc.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b));
+    let same_s3 = saved_is_s3
+        && candidate.storage.local_path.is_none()
+        && candidate
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .zip(saved.storage.s3_endpoint.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+        && candidate
+            .storage
+            .s3_bucket
+            .as_deref()
+            .map(str::trim)
+            .zip(saved.storage.s3_bucket.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| !a.is_empty() && a == b);
+    (same_smb, same_s3)
+}
+
 async fn wizard_reconstruct_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -12686,83 +12810,24 @@ async fn wizard_reconstruct_handler(
     let saved_cfg = state.config_snapshot();
     let mut scan_cfg = saved_cfg.clone();
 
-    if let Some(np) = clean_opt(req.network_profile) {
-        scan_cfg.network_profile = match np.as_str() {
-            "offline_lan" => NetworkProfile::OfflineLan,
-            _ => NetworkProfile::TailscaleStrict,
-        };
-    }
-    if req.tailscale_target_ip.is_some() {
-        scan_cfg.tailscale_target_ip = clean_opt(req.tailscale_target_ip);
-    }
-    if req.smb_unc.is_some() {
-        scan_cfg.storage.smb_unc = clean_opt(req.smb_unc);
-    }
-    if req.smb_username.is_some() {
-        scan_cfg.storage.smb_username = clean_opt(req.smb_username);
-    }
-    if req.local_path.is_some() {
-        scan_cfg.storage.local_path = clean_opt(req.local_path).map(PathBuf::from);
-    }
-    if req.s3_endpoint.is_some() {
-        scan_cfg.storage.s3_endpoint = clean_opt(req.s3_endpoint);
-    }
-    if req.s3_region.is_some() {
-        scan_cfg.storage.s3_region = clean_opt(req.s3_region);
-    }
-    if req.s3_bucket.is_some() {
-        scan_cfg.storage.s3_bucket = clean_opt(req.s3_bucket);
-    }
-    if let Some(st) = clean_opt(req.storage_type) {
-        match st.as_str() {
-            "smb" => {
-                scan_cfg.storage.local_path = None;
-                scan_cfg.storage.s3_endpoint = None;
-                scan_cfg.storage.s3_bucket = None;
-            }
-            "s3" => {
-                scan_cfg.storage.local_path = None;
-                scan_cfg.storage.smb_unc = None;
-            }
-            "local" => {
-                scan_cfg.storage.smb_unc = None;
-                scan_cfg.storage.s3_endpoint = None;
-                scan_cfg.storage.s3_bucket = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(raw_sub) = req.subdir {
-        scan_cfg.storage.subdir = raw_sub.trim().to_string();
-    }
-    if scan_cfg.network_profile == NetworkProfile::TailscaleStrict
-        && scan_cfg.tailscale_target_ip.is_none()
-    {
-        scan_cfg.tailscale_target_ip = extract_tailscale_ip_from_storage(&scan_cfg.storage);
-    }
+    apply_wizard_storage_override(
+        &mut scan_cfg,
+        WizardStorageOverrideInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            local_path: req.local_path,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            subdir: req.subdir,
+        },
+    );
 
     // Anti-exfiltration guard (#92): never send stored vault/env SMB or S3 credentials to an unsaved target!
-    let same_smb = scan_cfg
-        .storage
-        .smb_unc
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-    let same_s3 = scan_cfg
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-        && scan_cfg
-            .storage
-            .s3_bucket
-            .as_deref()
-            .map(str::trim)
-            .zip(saved_cfg.storage.s3_bucket.as_deref().map(str::trim))
-            .is_some_and(|(a, b)| a == b);
+    let (same_smb, same_s3) = wizard_storage_matches_saved(&scan_cfg, &saved_cfg);
 
     let pw_once = req
         .smb_password_once
@@ -13904,6 +13969,15 @@ struct WizardDisasterPlanRequest {
     stop_at_utc: Option<String>,
     target_database: Option<String>,
     allow_overwrite: Option<bool>,
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    local_path: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -14069,6 +14143,22 @@ async fn wizard_disaster_plan_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
+    let mut plan_cfg = cfg.clone();
+    apply_wizard_storage_override(
+        &mut plan_cfg,
+        WizardStorageOverrideInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            local_path: req.local_path,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            subdir: None,
+        },
+    );
     let db_name = req.database.trim().to_string();
     if db_name.is_empty() {
         return Json(WizardDisasterPlanResponse {
@@ -14317,7 +14407,7 @@ async fn wizard_disaster_plan_handler(
         m.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1) || m.recovery_sidecar.is_some()
     });
     let cli_command = build_restore_prepare_cli_command(
-        &cfg,
+        &plan_cfg,
         &plan_subdir,
         &db_name,
         is_pg,
@@ -14578,7 +14668,18 @@ struct WizardDisasterExecuteRequest {
     confirm_overwrite: Option<bool>,
     run_checkdb: Option<bool>,
     relocate_data_dir: Option<String>,
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    local_path: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
     smb_password_once: Option<String>,
+    s3_access_key_once: Option<String>,
+    s3_secret_key_once: Option<String>,
     archive_password_once: Option<String>,
 }
 
@@ -14693,6 +14794,123 @@ async fn wizard_disaster_execute_handler(
             .into_response();
         }
     };
+
+    let has_storage_override = req.storage_type.is_some()
+        || req.network_profile.is_some()
+        || req.tailscale_target_ip.is_some()
+        || req.smb_unc.is_some()
+        || req.smb_username.is_some()
+        || req.local_path.is_some()
+        || req.s3_endpoint.is_some()
+        || req.s3_region.is_some()
+        || req.s3_bucket.is_some();
+
+    let mut exec_cfg = cfg.clone();
+    apply_wizard_storage_override(
+        &mut exec_cfg,
+        WizardStorageOverrideInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            local_path: req.local_path,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            subdir: Some(subdir.clone()),
+        },
+    );
+
+    if exec_cfg.storage.local_path.is_none()
+        && exec_cfg.storage.s3_endpoint.is_none()
+        && exec_cfg.storage.smb_unc.is_none()
+    {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: "Select a WORM storage target (SMB UNC, S3 endpoint/bucket, or local path) in Step 1 before executing live disaster restore.".to_string(),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    if let Err(err) = exec_cfg.validate_smb_transport_policy() {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: format!("Storage transport security policy blocked disaster restore: {err}"),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    let smb_once = clean_opt(req.smb_password_once).map(SecretString::new);
+    let s3_ak_once = clean_opt(req.s3_access_key_once).map(SecretString::new);
+    let s3_sk_once = clean_opt(req.s3_secret_key_once).map(SecretString::new);
+    let s3_keys_once = match (s3_ak_once, s3_sk_once) {
+        (Some(ak), Some(sk)) => Some((ak, sk)),
+        (Some(_), None) | (None, Some(_)) => {
+            return Json(WizardDisasterExecuteResponse {
+                ok: false,
+                summary: "Provide both one-time S3 Access Key and Secret Key together before starting live disaster restore against an S3 endpoint.".to_string(),
+                job_id: None,
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+        (None, None) => None,
+    };
+    let arch_once = clean_opt(req.archive_password_once).map(SecretString::new);
+
+    // Anti-exfiltration guard (#92): never send stored vault/env SMB or S3 credentials to an unsaved target!
+    let (same_smb, same_s3) = wizard_storage_matches_saved(&exec_cfg, &cfg);
+    if exec_cfg.storage.local_path.is_none()
+        && exec_cfg.storage.s3_endpoint.is_some()
+        && !same_s3
+        && s3_keys_once.is_none()
+    {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: "S3 target differs from saved configuration — enter one-time S3 Access & Secret Keys or save storage settings first before starting live disaster restore (#92).".to_string(),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    if exec_cfg.storage.local_path.is_none()
+        && exec_cfg.storage.s3_endpoint.is_none()
+        && exec_cfg.storage.smb_unc.is_some()
+        && !same_smb
+        && smb_once.is_none()
+    {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: "SMB target differs from saved configuration — enter a one-time SMB password or save storage settings first before starting live disaster restore (#92).".to_string(),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    let storage_override = if has_storage_override || s3_keys_once.is_some() {
+        let allow_stored_storage_secrets = if exec_cfg.storage.local_path.is_some() {
+            false
+        } else if exec_cfg.storage.s3_endpoint.is_some() {
+            same_s3 && s3_keys_once.is_none()
+        } else {
+            same_smb
+        };
+        Some(crate::DisasterStorageOverride {
+            network_profile: exec_cfg.network_profile,
+            tailscale_target_ip: exec_cfg.tailscale_target_ip,
+            storage: exec_cfg.storage,
+            allow_stored_storage_secrets,
+            s3_keys_override: s3_keys_once,
+        })
+    } else {
+        None
+    };
+
     let dr_req = DisasterRestoreRequest {
         source_database: source_db.clone(),
         // Preserve `Some("")` for explicit legacy untagged timelines vs `None` (requires unique source).
@@ -14704,15 +14922,14 @@ async fn wizard_disaster_execute_handler(
         run_checkdb: req.run_checkdb.unwrap_or(true),
         relocate_data_dir: clean_opt(req.relocate_data_dir).map(PathBuf::from),
     };
-    let smb_once = clean_opt(req.smb_password_once).map(SecretString::new);
-    let arch_once = clean_opt(req.archive_password_once).map(SecretString::new);
 
-    let job_id = state.coordinator.spawn_disaster_restore(
+    let job_id = state.coordinator.spawn_disaster_restore_with_storage(
         Arc::clone(&state),
         conn_id,
         dr_req,
         smb_once,
         arch_once,
+        storage_override,
     );
     Json(WizardDisasterExecuteResponse {
         ok: true,
@@ -16783,7 +17000,7 @@ mod tests {
             header_encrypted: true,
             compression_level: 1,
             server_free_bytes: 10_000,
-            worm_level_at_upload: db2worm_core::WormProtectionLevel::ActiveVerified,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Verified,
             mssql_lsn: None,
             tool_version: "1.0.0".to_string(),
             source_id: None,
@@ -16870,6 +17087,217 @@ mod tests {
             StatusCode::SEE_OTHER,
             "legitimate login must succeed without lockout from cross-origin attempts"
         );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wizard_disaster_plan_and_execute_carry_selected_storage_with_92_guard() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::TailscaleStrict,
+            tailscale_target_ip: Some("100.64.0.10".to_string()),
+            ..Default::default()
+        };
+        cfg.storage.smb_unc = Some(r"\\100.64.0.10\saved_share".to_string());
+        cfg.storage.smb_username = Some("saved_ro".to_string());
+        cfg.storage.local_path = None;
+        cfg.storage.subdir = "DB2WORM".to_string();
+        cfg.connections.push(DbmsConnectionConfig {
+            id: "local-sql".to_string(),
+            name: "Local SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let now = Utc::now();
+        let manifest = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: db2worm_core::BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "DrAppDb".to_string(),
+            backup_kind: db2worm_core::BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "DrAppDb_FULL.7z".to_string(),
+            archive_size_bytes: 1024,
+            archive_sha256: "b".repeat(64),
+            original_file_name: "DrAppDb.dump".to_string(),
+            original_size_bytes: 2048,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 1,
+            server_free_bytes: 100_000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            source_id: Some("postgres:127.0.0.1:5432:-:DrAppDb".to_string()),
+            pg_globals_status: None,
+            archive_codec: Some(db2worm_core::ArchiveCodec::SevenZip),
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+        };
+        cat.record_backup(&cfg.storage.target_id, "DB2WORM/DrAppDb_FULL.7z", &manifest)
+            .unwrap();
+
+        let state = Arc::new(AppState::new(cfg, cat, cfg_path));
+        let csrf = state.csrf_token.clone();
+        let router = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. /api/wizard/disaster/plan reflects Wizard 3's overridden S3 storage in cli_command!
+        let plan_resp: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "DrAppDb",
+                "engine": "postgresql",
+                "source_id": "postgres:127.0.0.1:5432:-:DrAppDb",
+                "source_worm_subdir": "DB2WORM",
+                "target_database": "DrAppDb_Recovered",
+                "storage_type": "s3",
+                "s3_endpoint": "https://dr-minio.example.internal:9000",
+                "s3_region": "eu-central-1",
+                "s3_bucket": "dr-worm-bucket"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan_resp["ok"], true, "plan response: {plan_resp}");
+        let cli_cmd = plan_resp["cli_command"].as_str().unwrap_or("");
+        assert!(
+            cli_cmd.contains("--s3-endpoint 'https://dr-minio.example.internal:9000'")
+                && cli_cmd.contains("--s3-region 'eu-central-1'")
+                && cli_cmd.contains("--s3-bucket 'dr-worm-bucket'"),
+            "CLI command must use Wizard 3 selected S3 storage, got: {cli_cmd}"
+        );
+        assert!(
+            !cli_cmd.contains("saved_share"),
+            "CLI command must not leak old saved SMB share: {cli_cmd}"
+        );
+
+        // 2. /api/wizard/disaster/execute rejects unsaved SMB target without one-time password (#92).
+        let smb_blocked: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": "local-sql",
+                "source_database": "DrAppDb",
+                "target_database": "DrAppDb_Recovered",
+                "storage_type": "smb",
+                "network_profile": "offline_lan",
+                "smb_unc": r"\\10.99.0.5\other_share",
+                "smb_username": "dr_ro"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(smb_blocked["ok"], false);
+        assert!(
+            smb_blocked["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("#92"),
+            "expected #92 SMB guard rejection, got: {smb_blocked}"
+        );
+
+        // 3. /api/wizard/disaster/execute rejects unsaved S3 target without one-time keys (#92).
+        let s3_blocked: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": "local-sql",
+                "source_database": "DrAppDb",
+                "target_database": "DrAppDb_Recovered",
+                "storage_type": "s3",
+                "network_profile": "offline_lan",
+                "s3_endpoint": "https://dr-minio.example.internal:9000",
+                "s3_bucket": "dr-worm-bucket"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s3_blocked["ok"], false);
+        assert!(
+            s3_blocked["summary"].as_str().unwrap_or("").contains("#92"),
+            "expected #92 S3 guard rejection, got: {s3_blocked}"
+        );
+
+        // 4. /api/wizard/disaster/execute rejects half-supplied S3 one-time credentials.
+        let s3_half: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": "local-sql",
+                "source_database": "DrAppDb",
+                "target_database": "DrAppDb_Recovered",
+                "storage_type": "s3",
+                "network_profile": "offline_lan",
+                "s3_endpoint": "https://dr-minio.example.internal:9000",
+                "s3_bucket": "dr-worm-bucket",
+                "s3_access_key_once": "ONLY_ACCESS_KEY"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s3_half["ok"], false);
+        assert!(
+            s3_half["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Access Key and Secret Key"),
+            "expected paired S3 credentials error, got: {s3_half}"
+        );
+
         handle.abort();
     }
 }

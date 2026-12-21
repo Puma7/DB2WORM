@@ -24,7 +24,7 @@ use crate::pipeline::{
     LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
     execute_automated_restore_test_with_timelines_and_progress,
     execute_backup_pipeline_with_options, open_configured_storage,
-    replay_pending_uploads_with_options,
+    open_configured_storage_with_s3_override, replay_pending_uploads_with_options,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -3066,6 +3066,37 @@ pub async fn execute_one_time_disaster_restore_with_progress(
     op_id: OperationId,
     progress: Option<crate::JobProgressHandle>,
 ) -> DisasterRestoreOutcome {
+    execute_one_time_disaster_restore_with_storage_and_progress(
+        cfg,
+        catalog,
+        target_connection_id,
+        req,
+        smb_password_override,
+        None,
+        true,
+        archive_password_override,
+        op_id,
+        progress,
+    )
+    .await
+}
+
+/// Same as [`execute_one_time_disaster_restore_with_progress`], supporting per-run one-time S3
+/// credentials and strict `#92` anti-exfiltration isolation (`allow_stored_storage_secrets = false`
+/// prevents falling back to stored Vault/env SMB or S3 credentials for unsaved recovery targets).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    target_connection_id: &str,
+    req: &DisasterRestoreRequest,
+    smb_password_override: Option<&db2worm_core::SecretString>,
+    s3_keys_override: Option<(&db2worm_core::SecretString, &db2worm_core::SecretString)>,
+    allow_stored_storage_secrets: bool,
+    archive_password_override: Option<&db2worm_core::SecretString>,
+    op_id: OperationId,
+    progress: Option<crate::JobProgressHandle>,
+) -> DisasterRestoreOutcome {
     let make_cancelled = || DisasterRestoreOutcome {
         operation_id: op_id,
         source_database: req.source_database.clone(),
@@ -3127,9 +3158,28 @@ pub async fn execute_one_time_disaster_restore_with_progress(
     let archiver = SevenZipConfig::discover()
         .and_then(SevenZipArchiver::new)
         .ok();
-    let smb_pw = smb_password_override
-        .cloned()
-        .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD"));
+    if !allow_stored_storage_secrets
+        && cfg.storage.local_path.is_none()
+        && cfg
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        && s3_keys_override.is_none()
+    {
+        return make_err(
+            "One-time S3 Access & Secret Keys are required for an unsaved S3 recovery target (#92)."
+                .to_string(),
+        );
+    }
+    let smb_pw = if allow_stored_storage_secrets {
+        smb_password_override
+            .cloned()
+            .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD"))
+    } else {
+        smb_password_override.cloned()
+    };
     let archive_pw = archive_password_override
         .cloned()
         .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
@@ -3138,10 +3188,10 @@ pub async fn execute_one_time_disaster_restore_with_progress(
         tokio::select! {
             biased;
             () = p.wait_cancelled_while_unprotected() => return make_cancelled(),
-            res = open_configured_storage(cfg, smb_pw.as_ref()) => res,
+            res = open_configured_storage_with_s3_override(cfg, smb_pw.as_ref(), s3_keys_override) => res,
         }
     } else {
-        open_configured_storage(cfg, smb_pw.as_ref()).await
+        open_configured_storage_with_s3_override(cfg, smb_pw.as_ref(), s3_keys_override).await
     };
     let backend = match backend_res {
         Ok(b) => b,
@@ -3151,6 +3201,14 @@ pub async fn execute_one_time_disaster_restore_with_progress(
                 && !pw.expose().is_empty()
             {
                 safe = safe.replace(pw.expose(), "***");
+            }
+            if let Some((ak, sk)) = s3_keys_override {
+                if !ak.expose().is_empty() {
+                    safe = safe.replace(ak.expose(), "***");
+                }
+                if !sk.expose().is_empty() {
+                    safe = safe.replace(sk.expose(), "***");
+                }
             }
             return make_err(format!(
                 "WORM storage connection failed for disaster restore: {safe}"

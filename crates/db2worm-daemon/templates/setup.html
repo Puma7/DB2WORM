@@ -1150,14 +1150,14 @@ ELSE
       <div class="field-grid-3">
         <div class="field">
           <label class="field-label" for="w3_net_profile">{% if is_de %}Netzwerkprofil{% else %}Network Profile{% endif %}</label>
-          <select id="w3_net_profile">
+          <select id="w3_net_profile" onchange="invalidateW3Plan()">
             <option value="tailscale_strict"{% if cfg_network_profile == "tailscale_strict" %} selected{% endif %}>Tailscale Strict</option>
             <option value="offline_lan"{% if cfg_network_profile == "offline_lan" %} selected{% endif %}>Air-Gapped Offline LAN</option>
           </select>
         </div>
         <div class="field">
           <label class="field-label" for="w3_ts_ip">Tailscale Target IP</label>
-          <input id="w3_ts_ip" type="text" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.x.y" oninput="syncWizFromTsIp('w3')" />
+          <input id="w3_ts_ip" type="text" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.x.y" oninput="syncWizFromTsIp('w3'); invalidateW3Plan()" />
         </div>
         <div class="field">
           <label class="field-label" for="w3_subdir">{% if is_de %}WORM-Unterordner{% else %}WORM Subdir{% endif %}</label>
@@ -1168,11 +1168,11 @@ ELSE
       <div id="w3-st-smb" role="tabpanel" aria-labelledby="w3-tab-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="w3_smb_unc">SMB UNC Share</label>
-          <input id="w3_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w3', true)" />
+          <input id="w3_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w3', true); invalidateW3Plan()" />
         </div>
         <div class="field">
           <label class="field-label" for="w3_smb_user">{% if is_de %}Read-Only SMB-Benutzer{% else %}Read-Only SMB User{% endif %}</label>
-          <input id="w3_smb_user" type="text" value="{{ cfg_smb_username }}" />
+          <input id="w3_smb_user" type="text" value="{{ cfg_smb_username }}" oninput="invalidateW3Plan()" />
         </div>
         <div class="field" style="grid-column:1 / -1;">
           <label class="field-label" for="w3_smb_once">{% if is_de %}Optionales Einmal-SMB-Passwort (nur im RAM){% else %}Optional One-Time SMB Password (RAM only){% endif %}</label>
@@ -1183,9 +1183,9 @@ ELSE
         </div>
       </div>
       <div id="w3-st-s3" role="tabpanel" aria-labelledby="w3-tab-s3" class="field-grid-3 {% if active_storage_type != "s3" %}hidden{% endif %}" style="margin-top:10px;">
-        <div class="field"><label class="field-label" for="w3_s3_endpoint">S3 Endpoint</label><input id="w3_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" oninput="syncWizTsIp('w3', true)" /></div>
-        <div class="field"><label class="field-label" for="w3_s3_region">S3 Region</label><input id="w3_s3_region" type="text" value="{{ cfg_s3_region }}" /></div>
-        <div class="field"><label class="field-label" for="w3_s3_bucket">S3 Bucket</label><input id="w3_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" /></div>
+        <div class="field"><label class="field-label" for="w3_s3_endpoint">S3 Endpoint</label><input id="w3_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" oninput="syncWizTsIp('w3', true); invalidateW3Plan()" /></div>
+        <div class="field"><label class="field-label" for="w3_s3_region">S3 Region</label><input id="w3_s3_region" type="text" value="{{ cfg_s3_region }}" oninput="invalidateW3Plan()" /></div>
+        <div class="field"><label class="field-label" for="w3_s3_bucket">S3 Bucket</label><input id="w3_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" oninput="invalidateW3Plan()" /></div>
         <div class="field" style="grid-column:1 / -1;">
           <div class="field-grid-2">
             <div class="field">
@@ -1209,7 +1209,7 @@ ELSE
       </div>
       <div id="w3-st-local" role="tabpanel" aria-labelledby="w3-tab-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
         <label class="field-label" for="w3_local_path">{% if is_de %}Lokaler WORM-Pfad{% else %}Local WORM Path{% endif %}</label>
-        <input id="w3_local_path" type="text" value="{{ cfg_local_path }}" />
+        <input id="w3_local_path" type="text" value="{{ cfg_local_path }}" oninput="invalidateW3Plan()" />
       </div>
       <div class="field" style="margin-top:12px;">
         <label class="field-label" for="w3_enc_once">{% if is_de %}Archiv-Passwort für Entschlüsselung (<code>DB2WORM_7Z_PASSWORD</code> — Tresor oder einmalig){% else %}Archive Decryption Password (<code>DB2WORM_7Z_PASSWORD</code> — Vault or one-time){% endif %}</label>
@@ -1769,6 +1769,9 @@ ELSE
       document.getElementById(prefix + '-st-' + k)?.classList.toggle('hidden', k !== kind);
       document.getElementById(prefix + '-st-guide-' + k)?.classList.toggle('hidden', k !== kind);
     });
+    if (prefix === 'w3' && typeof invalidateW3Plan === 'function') {
+      invalidateW3Plan();
+    }
   }
 
   const wizardAutoSmbHost = { w1: '100.64.0.10', w2: '100.64.0.10', w3: '100.64.0.10' };
@@ -2256,13 +2259,27 @@ ELSE
     }
   }
 
+  function collectW3StorageFields() {
+    return {
+      storage_type: document.getElementById('w3_storage_type')?.value || null,
+      network_profile: document.getElementById('w3_net_profile')?.value || null,
+      tailscale_target_ip: document.getElementById('w3_ts_ip')?.value ?? null,
+      smb_unc: document.getElementById('w3_smb_unc')?.value ?? null,
+      smb_username: document.getElementById('w3_smb_user')?.value ?? null,
+      local_path: document.getElementById('w3_local_path')?.value ?? null,
+      s3_endpoint: document.getElementById('w3_s3_endpoint')?.value ?? null,
+      s3_region: document.getElementById('w3_s3_region')?.value ?? null,
+      s3_bucket: document.getElementById('w3_s3_bucket')?.value ?? null
+    };
+  }
+
   async function computeW3Plan() {
     const db = selectedW3Db();
     invalidateW3Plan();
     if (!db) return;
     const seq = ++w3PlanSeq;
     try {
-      const d = await apiPost('/api/wizard/disaster/plan', {
+      const d = await apiPost('/api/wizard/disaster/plan', Object.assign(collectW3StorageFields(), {
         database: db.name,
         engine: db.engine || null,
         source_id: typeof db.source_id === 'string' ? db.source_id : null,
@@ -2270,7 +2287,7 @@ ELSE
         stop_at_utc: document.getElementById('w3_stop_at').value || null,
         target_database: document.getElementById('w3_target_db').value || (db.name + '_Recovered'),
         allow_overwrite: !!document.getElementById('w3_allow_overwrite')?.checked
-      });
+      }));
       if (seq !== w3PlanSeq) return;
       if (d.ok) {
         w3PlanValid = true;
@@ -2592,7 +2609,7 @@ ELSE
     }
     showBox('w3-exec-res', null, IS_DE ? 'Starte Live Disaster Recovery & DBCC CHECKDB im Hintergrund…' : 'Starting Live Disaster Recovery & DBCC CHECKDB in background…', []);
     try {
-      const d = await apiPost('/api/wizard/disaster/execute', {
+      const d = await apiPost('/api/wizard/disaster/execute', Object.assign(collectW3StorageFields(), {
         target_connection_id: document.getElementById('w3_target_conn').value,
         source_database: db.name,
         source_id: typeof db.source_id === 'string' ? db.source_id : null,
@@ -2603,9 +2620,11 @@ ELSE
         confirm_overwrite: !!document.getElementById('w3_confirm_overwrite')?.checked,
         run_checkdb: !!document.getElementById('w3_run_checkdb')?.checked,
         relocate_data_dir: document.getElementById('w3_relocate_data_dir')?.value.trim() || null,
-        smb_password_once: document.getElementById('w3_smb_once').value || null,
-        archive_password_once: document.getElementById('w3_enc_once').value || null
-      });
+        smb_password_once: getWizardPasswordValue('w3_smb_once'),
+        s3_access_key_once: getWizardPasswordValue('w3_s3_ak'),
+        s3_secret_key_once: getWizardPasswordValue('w3_s3_sk'),
+        archive_password_once: getWizardPasswordValue('w3_enc_once')
+      }));
       showBox('w3-exec-res', !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
       if (d.ok && d.job_id) {
         pollBackgroundJob(d.job_id, 'w3-exec-res');

@@ -509,7 +509,7 @@
     const itemsEl = document.getElementById('restore-live-jobs-items');
     if (!box || !titleEl || !itemsEl) return;
     const isDe = {% if is_de %}true{% else %}false{% endif %};
-    const restoreActions = ['standbysync', 'standbyverify', 'disasterrestore', 'restoretest'];
+    const restoreActions = ['restoretest', 'standby', 'disasterrestore'];
     let timer = null;
     async function pollRestoreJobs() {
       clearTimeout(timer);
@@ -520,7 +520,7 @@
         if (resp.ok) {
           const data = await resp.json();
           const active = ((data && data.jobs) || []).filter(function (j) {
-            const act = String(j.action || '').toLowerCase();
+            const act = String(j.action || '').toLowerCase().replace(/[_-]/g, '');
             return !j.finished_at_utc &&
               (j.state === 'running' || j.state === 'queued' || j.state === 'cancelling') &&
               restoreActions.some(function (k) { return act.includes(k); });
