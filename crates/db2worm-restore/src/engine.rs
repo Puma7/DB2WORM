@@ -638,7 +638,13 @@ pub fn build_mssql_best_reachable_from_manifests(
 #[must_use]
 pub fn estimate_required_extract_bytes(selected: &[&BackupManifest]) -> u64 {
     let total_extracted: u64 = selected.iter().fold(0u64, |acc, m| {
-        acc.saturating_add(m.original_size_bytes.max(m.archive_size_bytes))
+        let raw_uncompressed = m
+            .pg_pitr
+            .as_ref()
+            .and_then(|p| p.total_uncompressed_bytes)
+            .unwrap_or(m.original_size_bytes)
+            .max(m.original_size_bytes);
+        acc.saturating_add(raw_uncompressed.max(m.archive_size_bytes))
     });
     let max_archive = selected
         .iter()
@@ -1660,7 +1666,15 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
     .await?;
 
     let base_tar_file = base_dir.join(&base_manifest.original_file_name);
-    let base_slack = MIN_PG_BASEBACKUP_EXTRACT_SLACK_BYTES.max(base_manifest.archive_size_bytes);
+    let member_extra = base_manifest
+        .pg_pitr
+        .as_ref()
+        .and_then(|p| p.total_uncompressed_bytes)
+        .map(|total| total.saturating_sub(base_manifest.original_size_bytes))
+        .unwrap_or(0);
+    let base_slack = member_extra
+        .saturating_add(MIN_PG_BASEBACKUP_EXTRACT_SLACK_BYTES)
+        .max(base_manifest.archive_size_bytes);
     extract_verified_archive_step(
         &local_base_archive,
         &base_dir,
@@ -1790,7 +1804,7 @@ pub fn generate_postgres_pitr_restore_script(
 ) -> Result<String, RestoreError> {
     for (oid, _) in tablespace_tars {
         if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(RestoreError::InvalidTarget(format!(
+            return Err(RestoreError::InvalidTargetName(format!(
                 "Invalid PostgreSQL tablespace OID '{oid}'"
             )));
         }
@@ -3762,6 +3776,7 @@ mod tests {
                 auxiliary_file_name: None,
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: None,
+                total_uncompressed_bytes: Some(base_bytes.len() as u64 + 1024),
             }),
         );
         let m_wal1 = mk_pg_m(
@@ -3778,6 +3793,7 @@ mod tests {
                 auxiliary_file_name: None,
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: Some(t1),
+                total_uncompressed_bytes: None,
             }),
         );
         let m_wal2 = mk_pg_m(
@@ -3794,6 +3810,7 @@ mod tests {
                 auxiliary_file_name: None,
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: Some(t2),
+                total_uncompressed_bytes: None,
             }),
         );
         let m_hist_old = mk_pg_m(
@@ -3810,6 +3827,7 @@ mod tests {
                 auxiliary_file_name: Some("0000000a.history".to_string()),
                 wal_segsize_bytes: None,
                 last_commit_utc: None,
+                total_uncompressed_bytes: None,
             }),
         );
         let m_hist_new = mk_pg_m(
@@ -3826,6 +3844,7 @@ mod tests {
                 auxiliary_file_name: Some("0000000A.history".to_string()),
                 wal_segsize_bytes: None,
                 last_commit_utc: None,
+                total_uncompressed_bytes: None,
             }),
         );
         let m_bkp_hist = mk_pg_m(
@@ -3842,7 +3861,20 @@ mod tests {
                 auxiliary_file_name: Some("000000010000000000000002.00000028.backup".to_string()),
                 wal_segsize_bytes: None,
                 last_commit_utc: None,
+                total_uncompressed_bytes: None,
             }),
+        );
+
+        // Verify `estimate_required_extract_bytes` budgets aggregate physical member size (e.g. 10 GiB tablespace)
+        let mut big_ts_base = m_base.clone();
+        big_ts_base
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .total_uncompressed_bytes = Some(10 * 1024 * 1024 * 1024);
+        assert_eq!(
+            estimate_required_extract_bytes(&[&big_ts_base]),
+            10 * 1024 * 1024 * 1024 + big_ts_base.archive_size_bytes
         );
 
         // Verify `.wal`, `.history`, `.backup` raw detection on V1 manifests + separation from logical `select_latest_postgres_manifest`
@@ -3960,6 +3992,7 @@ mod tests {
             auxiliary_file_name: None,
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: None,
+            total_uncompressed_bytes: None,
         });
         let mut wal_3f = m_wal1.clone();
         wal_3f.pg_pitr = Some(db2worm_core::PgPitrMetadata {
@@ -3970,6 +4003,7 @@ mod tests {
             auxiliary_file_name: None,
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: Some(t1),
+            total_uncompressed_bytes: None,
         });
         let mut wal_00 = m_wal2.clone();
         wal_00.pg_pitr = Some(db2worm_core::PgPitrMetadata {
@@ -3980,6 +4014,7 @@ mod tests {
             auxiliary_file_name: None,
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: Some(t2),
+            total_uncompressed_bytes: None,
         });
         let plan_64m = build_postgres_pitr_plan_from_manifests(
             &[fake_mssql, logical_before.clone(), base_64m, wal_3f, wal_00],
@@ -4294,7 +4329,7 @@ mod tests {
                     &[(bad_oid.to_string(), "/tmp/ts.tar".to_string())],
                     false,
                 ),
-                Err(RestoreError::InvalidTarget(_))
+                Err(RestoreError::InvalidTargetName(_))
             ));
         }
     }

@@ -3356,6 +3356,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
                     auxiliary_file_name: None,
                     wal_segsize_bytes: Some(16 * 1024 * 1024),
                     last_commit_utc: None,
+                    total_uncompressed_bytes: Some(11),
                 }),
             })
         }

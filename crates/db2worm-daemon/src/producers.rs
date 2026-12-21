@@ -723,10 +723,13 @@ impl BackupProducer for PostgresBackupProducer {
                 )));
             }
             let original_size_bytes = std::fs::metadata(&base_tar_path)?.len();
+            let mut total_uncompressed_bytes = original_size_bytes;
             let mut sidecar_files: Vec<PathBuf> = Vec::new();
             for entry in std::fs::read_dir(&base_dir)? {
                 let path = entry?.path();
                 if path.is_file() && path != base_tar_path {
+                    total_uncompressed_bytes =
+                        total_uncompressed_bytes.saturating_add(std::fs::metadata(&path)?.len());
                     sidecar_files.push(path);
                 }
             }
@@ -737,6 +740,7 @@ impl BackupProducer for PostgresBackupProducer {
                 start_wal = %start_wal,
                 stop_wal = %stop_wal,
                 wal_segsize_bytes = wal_segsize,
+                total_uncompressed_bytes,
                 sidecars = sidecar_files.len(),
                 "PostgreSQL physical pg_basebackup created and verified for WAL-PITR"
             );
@@ -760,6 +764,7 @@ impl BackupProducer for PostgresBackupProducer {
                     auxiliary_file_name: None,
                     wal_segsize_bytes: Some(wal_segsize),
                     last_commit_utc: None,
+                    total_uncompressed_bytes: Some(total_uncompressed_bytes),
                 }),
             });
         }

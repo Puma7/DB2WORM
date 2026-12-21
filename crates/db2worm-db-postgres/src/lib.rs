@@ -11,15 +11,17 @@ pub use chain::{
     resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
 };
 pub use client::{
-    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_RESTORE_TEST_COMMENT_MARKER,
-    PgConfig, PgDatabaseInfo, PgTargetDbOwnership, build_pg_basebackup_args, build_pg_dump_args,
+    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER,
+    PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo, PgHotsparePreSwapPlan,
+    PgHotspareSlotState, PgTargetDbOwnership, build_pg_basebackup_args, build_pg_dump_args,
     build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
     build_pg_restore_live_args, build_pg_restore_verify_args, build_psql_discover_args,
     check_pg_tool_version, discover_postgres_databases, dump_database_and_verify, dump_globals,
     dump_globals_with_fallback, extract_pg_backup_manifest_wal_range_from_file,
-    extract_pg_wal_last_commit_utc, parse_pg_target_db_ownership, parse_psql_discover_output,
-    query_postgres_db_ownership, query_postgres_wal_segment_size, restore_database_and_verify,
-    run_basebackup_and_verify, validate_pg_database_name,
+    extract_pg_wal_last_commit_utc, parse_pg_hotspare_slot_state, parse_pg_target_db_ownership,
+    parse_psql_discover_output, plan_pg_hotspare_pre_swap, query_postgres_db_ownership,
+    query_postgres_wal_segment_size, restore_database_and_verify, run_basebackup_and_verify,
+    validate_pg_database_name,
 };
 pub use error::PgError;
 
@@ -432,18 +434,96 @@ mod tests {
             parse_pg_target_db_ownership("FOREIGN\n"),
             PgTargetDbOwnership::Foreign
         );
+
+        // Hotspare slot parser & crash-recoverable pre-swap state machine
+        assert_eq!(
+            parse_pg_hotspare_slot_state(""),
+            PgHotspareSlotState::NotFound
+        );
+        assert_eq!(
+            parse_pg_hotspare_slot_state(PG_RESTORE_TEST_COMMENT_MARKER),
+            PgHotspareSlotState::ManagedStage
+        );
+        assert_eq!(
+            parse_pg_hotspare_slot_state(PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER),
+            PgHotspareSlotState::ManagedSwapOld
+        );
+        assert_eq!(
+            parse_pg_hotspare_slot_state("FOREIGN"),
+            PgHotspareSlotState::OtherExisting
+        );
+
+        // Crash right after `target -> old` before `stage -> target`: recover `old -> target`!
+        assert_eq!(
+            plan_pg_hotspare_pre_swap(
+                PgHotspareSlotState::NotFound,
+                PgHotspareSlotState::ManagedStage,
+                PgHotspareSlotState::ManagedSwapOld,
+                "db_stage",
+                "db_old",
+            )
+            .unwrap(),
+            PgHotsparePreSwapPlan {
+                recover_old_to_target: true,
+                drop_old_db: false,
+                drop_stage_db: true,
+            }
+        );
+        // Crash right after `stage -> target` before dropping `old`: drop `old` safely!
+        assert_eq!(
+            plan_pg_hotspare_pre_swap(
+                PgHotspareSlotState::OtherExisting,
+                PgHotspareSlotState::NotFound,
+                PgHotspareSlotState::ManagedSwapOld,
+                "db_stage",
+                "db_old",
+            )
+            .unwrap(),
+            PgHotsparePreSwapPlan {
+                recover_old_to_target: false,
+                drop_old_db: true,
+                drop_stage_db: false,
+            }
+        );
+        // Foreign `stage` or `old` fails closed!
+        assert!(
+            plan_pg_hotspare_pre_swap(
+                PgHotspareSlotState::OtherExisting,
+                PgHotspareSlotState::OtherExisting,
+                PgHotspareSlotState::NotFound,
+                "db_stage",
+                "db_old",
+            )
+            .is_err()
+        );
+        assert!(
+            plan_pg_hotspare_pre_swap(
+                PgHotspareSlotState::OtherExisting,
+                PgHotspareSlotState::NotFound,
+                PgHotspareSlotState::OtherExisting,
+                "db_stage",
+                "db_old",
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn pg_lsn_wal_range_waldump_staging_name_and_pitr_conf_helpers_are_exact() {
-        // 1. parse_pg_lsn
+        // 1. parse_pg_lsn (including exact 8-hex boundary and 9-hex leading-zero overflow checks)
         assert_eq!(parse_pg_lsn("0/2000028").unwrap(), 0x0000_0000_0200_0028);
         assert_eq!(parse_pg_lsn("1/00000028").unwrap(), 0x0000_0001_0000_0028);
+        assert_eq!(
+            parse_pg_lsn("12345678/87654321").unwrap(),
+            0x1234_5678_8765_4321
+        );
         assert_eq!(parse_pg_lsn("0/0").unwrap(), 0);
         for bad in [
             "no-slash",
             "/123",
             "1/",
+            "000000001/0",
+            "0/000000001",
             "123456789/0",
             "0/123456789",
             "ZZ/0",
@@ -555,7 +635,15 @@ mod tests {
             .is_err()
         );
 
-        // 4. parse_pg_waldump_last_commit_utc
+        // 4. parse_pg_waldump_last_commit_utc (test UTC, GMT, and numeric offset independently!)
+        assert_eq!(
+            parse_pg_waldump_last_commit_utc("desc: COMMIT 2026-12-16 02:10:00.000000 UTC"),
+            Some(utc(2, 10))
+        );
+        assert_eq!(
+            parse_pg_waldump_last_commit_utc("desc: COMMIT 2026-12-16 02:05:00 GMT"),
+            Some(utc(2, 5))
+        );
         let dump_out = "\
 rmgr: Transaction len: 46, tx: 100, desc: COMMIT 2026-12-16 02:10:00.000000 UTC\n\
 rmgr: Transaction len: 46, tx: 101, desc: ABORT 2026-12-16 03:00:00 UTC\n\
@@ -591,11 +679,13 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         assert_eq!(st_u.len(), 62);
         assert!(st_u.ends_with("_db2worm_stage"));
 
-        // 6. render_pg_pitr_auto_conf (POSIX with quote, fractional seconds, root `/`, Windows, errors)
+        // 6. render_pg_pitr_auto_conf (POSIX with quote + GUC backslash escape, fractional seconds, root `/`, Windows, errors)
         let frac_ts = utc(2, 15) + chrono::Duration::milliseconds(900);
         let posix =
             render_pg_pitr_auto_conf("/var/tmp/o'brien/wal/", 2, Some(frac_ts), false).unwrap();
-        assert!(posix.contains(r"restore_command = 'cp ''/var/tmp/o''\''''brien/wal/%f'' ''%p'''"));
+        assert!(
+            posix.contains(r"restore_command = 'cp ''/var/tmp/o''\\''''brien/wal/%f'' ''%p'''")
+        );
         assert!(posix.contains("recovery_target_timeline = '2'"));
         assert!(posix.contains("recovery_target_time = '2026-12-16 02:15:00.900+00'"));
         assert!(posix.contains("recovery_target_inclusive = 'true'"));
@@ -667,7 +757,7 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         }
 
         let win = render_pg_pitr_auto_conf("C:/O'Brien/wal/", 1, None, true).unwrap();
-        assert!(win.contains(r#"restore_command = 'copy "C:\O''Brien\wal\%f" "%p"'"#));
+        assert!(win.contains(r#"restore_command = 'copy "C:\\O''Brien\\wal\\%f" "%p"'"#));
 
         assert!(render_pg_pitr_auto_conf("/tmp/wal", 0, None, false).is_err());
         assert!(render_pg_pitr_auto_conf("   ", 1, None, false).is_err());

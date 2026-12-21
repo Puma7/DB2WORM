@@ -247,7 +247,20 @@ jobs:
           test "${HS_ROW2}" = "hotspare-atomic-swap-row-2"
           LEFTOVER2="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COUNT(*) FROM pg_database WHERE datname LIKE 'db2worm_pg_hotspare_db2worm_%';")"
           test "${LEFTOVER2}" = "0"
-          echo "PostgreSQL 17 Hotspare atomic staging-DB swap + amcheck PASSED"
+          # Simulate a mid-swap crash right after `RENAME target -> old` and verify automatic recovery!
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test \
+            -c "INSERT INTO integration_check VALUES (3, 'hotspare-crash-recovery-row-3');"
+          sleep 1
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-ci --action full
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "COMMENT ON DATABASE db2worm_pg_hotspare IS 'DB2WORM_MANAGED_HOTSPARE_OLD';" \
+            -c "ALTER DATABASE db2worm_pg_hotspare RENAME TO db2worm_pg_hotspare_db2worm_old;"
+          ./target/debug/db2wormd run-standby --config "${WORKDIR}/db2worm.toml" --task pg-hotspare
+          HS_ROW_RECOVERED="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_pg_hotspare -tAc "SELECT marker FROM integration_check WHERE id = 3;")"
+          test "${HS_ROW_RECOVERED}" = "hotspare-crash-recovery-row-3"
+          LEFTOVER3="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COUNT(*) FROM pg_database WHERE datname LIKE 'db2worm_pg_hotspare_db2worm_%';")"
+          test "${LEFTOVER3}" = "0"
+          echo "PostgreSQL 17 Hotspare atomic staging-DB swap + mid-swap crash recovery + amcheck PASSED"
 
           # Live PostgreSQL 17 Physical pg_basebackup + db2wormd archive-wal + db2worm-restore PITR kit
           ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-pitr --action full
@@ -313,7 +326,7 @@ jobs:
           test -f "${WORKDIR}/pitr-out/restore-pitr.sh"
           test -f "${WORKDIR}/pitr-out/restore-pitr.ps1"
           CANON_WAL="$(realpath "${WORKDIR}/pitr-out/wal_archive")"
-          grep -q "restore_command = 'cp ${CANON_WAL}/%f %p'" "${WORKDIR}/pitr-out/postgresql.auto.conf.pitr"
+          grep -Fq "restore_command = 'cp ''${CANON_WAL}/%f'' ''%p'''" "${WORKDIR}/pitr-out/postgresql.auto.conf.pitr"
           grep -q "recovery_target_action = 'promote'" "${WORKDIR}/pitr-out/postgresql.auto.conf.pitr"
           echo "PostgreSQL 17 native backup + Hotspare atomic swap + physical pg_basebackup/WAL-PITR PASSED"
 

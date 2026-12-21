@@ -1822,6 +1822,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
                     auxiliary_file_name: None,
                     wal_segsize_bytes: Some(wal_segsize),
                     last_commit_utc: commit_ts,
+                    total_uncompressed_bytes: None,
                 },
                 commit_ts,
             )
@@ -1836,6 +1837,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
                 auxiliary_file_name: Some(canonical_name.clone()),
                 wal_segsize_bytes: None,
                 last_commit_utc: None,
+                total_uncompressed_bytes: None,
             },
             None,
         ),

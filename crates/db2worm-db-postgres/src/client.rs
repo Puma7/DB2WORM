@@ -814,6 +814,13 @@ fn is_missing_drop_force_syntax_error(err: &PgError) -> bool {
 /// never drops a foreign `<db>_RestoreTest` database.
 pub const PG_RESTORE_TEST_COMMENT_MARKER: &str = "DB2WORM_MANAGED_RESTORE_TEST";
 
+/// Comment marker stamped onto a live PostgreSQL Hotspare database immediately BEFORE renaming it
+/// to `<target>_db2worm_old`. Because PostgreSQL tracks database comments by OID (`pg_shdescription`),
+/// the displaced snapshot inherits this marker atomically across `ALTER DATABASE RENAME`, allowing
+/// crash recovery on the next run to restore `<target>_db2worm_old` back to `<target>` if a crash
+/// occurred between the two rename statements.
+pub const PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER: &str = "DB2WORM_MANAGED_HOTSPARE_OLD";
+
 /// Ownership status of a candidate PostgreSQL verification database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PgTargetDbOwnership {
@@ -822,8 +829,29 @@ pub enum PgTargetDbOwnership {
     Foreign,
 }
 
+/// Ownership state of a PostgreSQL database slot inspected during crash-recoverable Hotspare cutover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgHotspareSlotState {
+    NotFound,
+    ManagedStage,
+    ManagedSwapOld,
+    OtherExisting,
+}
+
+/// Recovery and cleanup actions required before creating a fresh PostgreSQL Hotspare staging DB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgHotsparePreSwapPlan {
+    /// A previous swap crashed after `RENAME target -> old` and before `RENAME stage -> target`:
+    /// immediately rename `old_db` back to `target_db` so live availability is restored first.
+    pub recover_old_to_target: bool,
+    /// Safely drop a leftover DB2WORM-managed `old_db` after a completed swap.
+    pub drop_old_db: bool,
+    /// Safely drop a leftover DB2WORM-managed `stage_db` from an interrupted staging run.
+    pub drop_stage_db: bool,
+}
+
 /// Parses `psql -t -A` output from `query_postgres_db_ownership` (`""` -> `NotFound`,
-/// `"managed"` -> `ManagedRestoreTest`, anything else -> `Foreign`).
+/// `PG_RESTORE_TEST_COMMENT_MARKER` -> `ManagedRestoreTest`, anything else -> `Foreign`).
 #[must_use]
 pub fn parse_pg_target_db_ownership(stdout: &str) -> PgTargetDbOwnership {
     let trimmed = stdout.trim();
@@ -836,12 +864,64 @@ pub fn parse_pg_target_db_ownership(stdout: &str) -> PgTargetDbOwnership {
     }
 }
 
-/// Queries whether `target_db` exists on PostgreSQL and whether its database comment carries
-/// DB2WORM's `DB2WORM_MANAGED_RESTORE_TEST` ownership marker.
-pub async fn query_postgres_db_ownership(
-    cfg: &PgConfig,
-    target_db: &str,
-) -> Result<PgTargetDbOwnership, PgError> {
+/// Parses `psql -t -A` output for Hotspare swap slots, distinguishing staging DBs, displaced
+/// mid-swap live DBs (`PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER`), and foreign databases.
+#[must_use]
+pub fn parse_pg_hotspare_slot_state(stdout: &str) -> PgHotspareSlotState {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        PgHotspareSlotState::NotFound
+    } else if trimmed == PG_RESTORE_TEST_COMMENT_MARKER {
+        PgHotspareSlotState::ManagedStage
+    } else if trimmed == PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER {
+        PgHotspareSlotState::ManagedSwapOld
+    } else {
+        PgHotspareSlotState::OtherExisting
+    }
+}
+
+/// Computes the fail-closed pre-swap recovery/cleanup plan for a PostgreSQL Hotspare sync.
+/// Refuses to touch any foreign `stage_db` or `old_db` lacking DB2WORM's ownership comments.
+pub fn plan_pg_hotspare_pre_swap(
+    target: PgHotspareSlotState,
+    stage: PgHotspareSlotState,
+    old: PgHotspareSlotState,
+    stage_db: &str,
+    old_db: &str,
+) -> Result<PgHotsparePreSwapPlan, PgError> {
+    let drop_stage_db = match stage {
+        PgHotspareSlotState::NotFound => false,
+        PgHotspareSlotState::ManagedStage => true,
+        PgHotspareSlotState::ManagedSwapOld | PgHotspareSlotState::OtherExisting => {
+            return Err(PgError::InvalidConfig(format!(
+                "Refusing PostgreSQL atomic staging swap: database '{stage_db}' already exists without DB2WORM staging ownership marker"
+            )));
+        }
+    };
+    let (recover_old_to_target, drop_old_db) = match old {
+        PgHotspareSlotState::NotFound => (false, false),
+        PgHotspareSlotState::ManagedSwapOld => {
+            if target == PgHotspareSlotState::NotFound {
+                (true, false)
+            } else {
+                (false, true)
+            }
+        }
+        PgHotspareSlotState::ManagedStage => (false, true),
+        PgHotspareSlotState::OtherExisting => {
+            return Err(PgError::InvalidConfig(format!(
+                "Refusing PostgreSQL atomic staging swap: database '{old_db}' already exists without DB2WORM ownership marker"
+            )));
+        }
+    };
+    Ok(PgHotsparePreSwapPlan {
+        recover_old_to_target,
+        drop_old_db,
+        drop_stage_db,
+    })
+}
+
+async fn query_postgres_db_comment_raw(cfg: &PgConfig, target_db: &str) -> Result<String, PgError> {
     cfg.validate()?;
     validate_pg_database_name(target_db)?;
     let escaped_lit = target_db.replace('\'', "''");
@@ -866,8 +946,25 @@ pub async fn query_postgres_db_ownership(
         "-c".to_string(),
         sql,
     ];
-    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    run_pg_command_capture(cfg, "psql", &args).await
+}
+
+/// Queries whether `target_db` exists on PostgreSQL and whether its database comment carries
+/// DB2WORM's `DB2WORM_MANAGED_RESTORE_TEST` ownership marker.
+pub async fn query_postgres_db_ownership(
+    cfg: &PgConfig,
+    target_db: &str,
+) -> Result<PgTargetDbOwnership, PgError> {
+    let stdout = query_postgres_db_comment_raw(cfg, target_db).await?;
     Ok(parse_pg_target_db_ownership(&stdout))
+}
+
+async fn query_postgres_hotspare_slot_state(
+    cfg: &PgConfig,
+    target_db: &str,
+) -> Result<PgHotspareSlotState, PgError> {
+    let stdout = query_postgres_db_comment_raw(cfg, target_db).await?;
+    Ok(parse_pg_hotspare_slot_state(&stdout))
 }
 
 async fn run_psql_admin_sql(cfg: &PgConfig, sql: &str) -> Result<(), PgError> {
@@ -1054,30 +1151,54 @@ pub async fn restore_database_and_verify(
 
     // Atomic Staging-DB Swap path (`drop_after = false`): live `target_db` is never dropped
     // until the replacement dump has been 100% restored and verified inside `stage_db`!
-    let initial_target_own = query_postgres_db_ownership(cfg, target_db).await?;
-    if !overwrite_existing && initial_target_own != PgTargetDbOwnership::NotFound {
-        return Err(PgError::InvalidConfig(format!(
-            "Target PostgreSQL database '{target_db}' already exists and overwrite_existing = false"
-        )));
-    }
-
     let stage_db = build_pg_staging_db_name(target_db, "_db2worm_stage");
     let old_db = build_pg_staging_db_name(target_db, "_db2worm_old");
     let quoted_stage = format!("\"{}\"", stage_db.replace('"', "\"\""));
     let quoted_old = format!("\"{}\"", old_db.replace('"', "\"\""));
 
-    for (cand_name, cand_quoted) in [(&stage_db, &quoted_stage), (&old_db, &quoted_old)] {
-        match query_postgres_db_ownership(cfg, cand_name).await? {
-            PgTargetDbOwnership::NotFound => {}
-            PgTargetDbOwnership::ManagedRestoreTest => {
-                drop_database_force(cfg, cand_name, cand_quoted).await?;
-            }
-            PgTargetDbOwnership::Foreign => {
-                return Err(PgError::InvalidConfig(format!(
-                    "Refusing PostgreSQL atomic staging swap: database '{cand_name}' already exists without DB2WORM ownership marker"
-                )));
-            }
-        }
+    let initial_target_state = query_postgres_hotspare_slot_state(cfg, target_db).await?;
+    let stage_state = query_postgres_hotspare_slot_state(cfg, &stage_db).await?;
+    let old_state = query_postgres_hotspare_slot_state(cfg, &old_db).await?;
+    let pre_swap = plan_pg_hotspare_pre_swap(
+        initial_target_state,
+        stage_state,
+        old_state,
+        &stage_db,
+        &old_db,
+    )?;
+
+    if pre_swap.recover_old_to_target {
+        terminate_pg_database_sessions(cfg, &old_db).await;
+        run_psql_admin_sql(
+            cfg,
+            &format!("ALTER DATABASE {quoted_old} RENAME TO {quoted_target};"),
+        )
+        .await?;
+        let _ = run_psql_admin_sql(
+            cfg,
+            &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
+        )
+        .await;
+        warn!(
+            target_db = %target_db,
+            old_db = %old_db,
+            "Recovered interrupted PostgreSQL Hotspare swap by renaming preserved snapshot back to live target"
+        );
+    }
+
+    if !overwrite_existing
+        && (initial_target_state != PgHotspareSlotState::NotFound || pre_swap.recover_old_to_target)
+    {
+        return Err(PgError::InvalidConfig(format!(
+            "Target PostgreSQL database '{target_db}' already exists and overwrite_existing = false"
+        )));
+    }
+
+    if pre_swap.drop_stage_db {
+        drop_database_force(cfg, &stage_db, &quoted_stage).await?;
+    }
+    if pre_swap.drop_old_db {
+        drop_database_force(cfg, &old_db, &quoted_old).await?;
     }
 
     run_psql_admin_sql(cfg, &format!("CREATE DATABASE {quoted_stage};")).await?;
@@ -1105,15 +1226,28 @@ pub async fn restore_database_and_verify(
         }
     };
 
-    // Atomic cutover: terminate stray staging sessions, then swap `stage_db` -> `target_db`.
+    // Crash-recoverable cutover: stamp `PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER` onto `target_db`
+    // BEFORE renaming `target -> old` so `old_db` atomically inherits the recovery marker the
+    // instant the rename commits (zero unmarked race window if the daemon crashes mid-swap).
     terminate_pg_database_sessions(cfg, &stage_db).await;
-    let current_target_own = query_postgres_db_ownership(cfg, target_db).await?;
-    if current_target_own != PgTargetDbOwnership::NotFound {
+    let current_target_state = query_postgres_hotspare_slot_state(cfg, target_db).await?;
+    if current_target_state != PgHotspareSlotState::NotFound {
         if !overwrite_existing {
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(PgError::InvalidConfig(format!(
                 "Target PostgreSQL database '{target_db}' appeared before swap while overwrite_existing = false"
             )));
+        }
+        if let Err(err) = run_psql_admin_sql(
+            cfg,
+            &format!(
+                "COMMENT ON DATABASE {quoted_target} IS '{PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER}';"
+            ),
+        )
+        .await
+        {
+            let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+            return Err(err);
         }
         terminate_pg_database_sessions(cfg, target_db).await;
         if let Err(err) = run_psql_admin_sql(
@@ -1122,6 +1256,11 @@ pub async fn restore_database_and_verify(
         )
         .await
         {
+            let _ = run_psql_admin_sql(
+                cfg,
+                &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
+            )
+            .await;
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(err);
         }
@@ -1137,18 +1276,19 @@ pub async fn restore_database_and_verify(
                 &format!("ALTER DATABASE {quoted_old} RENAME TO {quoted_target};"),
             )
             .await;
+            let _ = run_psql_admin_sql(
+                cfg,
+                &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
+            )
+            .await;
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(err);
         }
-        // Clear DB2WORM staging marker from the newly live Hotspare DB and mark old snapshot for drop.
+        // Clear DB2WORM staging marker from the newly live Hotspare DB (`old_db` already carries
+        // `PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER` atomically from before the rename).
         let _ = run_psql_admin_sql(
             cfg,
             &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
-        )
-        .await;
-        let _ = run_psql_admin_sql(
-            cfg,
-            &format!("COMMENT ON DATABASE {quoted_old} IS '{PG_RESTORE_TEST_COMMENT_MARKER}';"),
         )
         .await;
         if let Err(err) = drop_database_force(cfg, &old_db, &quoted_old).await {

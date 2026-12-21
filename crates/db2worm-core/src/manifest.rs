@@ -72,6 +72,11 @@ pub struct PgPitrMetadata {
     /// Optional verified latest transaction commit timestamp recorded inside this WAL segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_commit_utc: Option<DateTime<Utc>>,
+    /// Aggregate uncompressed byte size across ALL members bundled in a physical `FULL`
+    /// `pg_basebackup` archive (`base.tar` + `pg_wal.tar` + `backup_manifest` + `<oid>.tar`
+    /// tablespaces) so restore extraction limits and disk checks budget multi-GiB tablespaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_uncompressed_bytes: Option<u64>,
 }
 
 /// SQL Server LSN, recovery-fork, native boundary, timezone offset & filelist metadata embedded
@@ -280,6 +285,14 @@ impl BackupManifest {
         }
         if let Some(pitr) = &self.pg_pitr {
             validate_pg_pitr_metadata(pitr, self.backup_kind)?;
+            if let Some(total) = pitr.total_uncompressed_bytes
+                && total < self.original_size_bytes
+            {
+                return Err(CoreError::InvalidManifest(format!(
+                    "pg_pitr.total_uncompressed_bytes ({total}) must be >= original_size_bytes ({})",
+                    self.original_size_bytes
+                )));
+            }
         }
         if !crate::is_valid_sha256_hex(&self.archive_sha256) {
             return Err(CoreError::InvalidManifest(
@@ -493,6 +506,18 @@ fn validate_pg_pitr_metadata(pitr: &PgPitrMetadata, kind: BackupKind) -> Result<
         return Err(CoreError::InvalidManifest(format!(
             "pg_pitr.wal_segsize_bytes must be a power of two in 1 MiB..=1 GiB (got {segsize})"
         )));
+    }
+    if let Some(total) = pitr.total_uncompressed_bytes {
+        if kind != BackupKind::Full {
+            return Err(CoreError::InvalidManifest(
+                "pg_pitr.total_uncompressed_bytes is only valid on BackupKind::Full".to_string(),
+            ));
+        }
+        if total == 0 || total > i64::MAX as u64 {
+            return Err(CoreError::InvalidManifest(
+                "pg_pitr.total_uncompressed_bytes must be within 1..=i64::MAX".to_string(),
+            ));
+        }
     }
     match kind {
         BackupKind::Full => {

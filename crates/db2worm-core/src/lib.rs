@@ -1148,12 +1148,30 @@ mod tests {
             auxiliary_file_name: None,
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: None,
+            total_uncompressed_bytes: Some(base.original_size_bytes + 4096),
         });
         assert!(mssql_with_pitr.validate().is_err());
 
         let mut pg_full = mssql_with_pitr;
         pg_full.engine = DatabaseEngine::PostgreSql;
         assert!(pg_full.validate().is_ok());
+
+        let mut pg_full_exact_total = pg_full.clone();
+        pg_full_exact_total
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .total_uncompressed_bytes = Some(pg_full.original_size_bytes);
+        assert!(pg_full_exact_total.validate().is_ok());
+
+        for bad_total in [0u64, pg_full.original_size_bytes - 1, (i64::MAX as u64) + 1] {
+            let mut m = pg_full.clone();
+            m.pg_pitr.as_mut().unwrap().total_uncompressed_bytes = Some(bad_total);
+            assert!(
+                m.validate().is_err(),
+                "expected total_uncompressed_bytes {bad_total} to fail"
+            );
+        }
 
         let mut pg_zero_tl = pg_full.clone();
         pg_zero_tl.pg_pitr.as_mut().unwrap().timeline_id = 0;
@@ -1222,8 +1240,17 @@ mod tests {
             auxiliary_file_name: None,
             wal_segsize_bytes: None,
             last_commit_utc: Some(now),
+            total_uncompressed_bytes: None,
         });
         assert!(pg_log.validate().is_ok());
+
+        let mut pg_log_with_total = pg_log.clone();
+        pg_log_with_total
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .total_uncompressed_bytes = Some(pg_log.original_size_bytes);
+        assert!(pg_log_with_total.validate().is_err());
 
         // Valid auxiliary `.history` and `.backup` files + negative validation guards
         let mut pg_hist = pg_log.clone();
@@ -1235,6 +1262,7 @@ mod tests {
             auxiliary_file_name: Some("00000002.history".to_string()),
             wal_segsize_bytes: None,
             last_commit_utc: None,
+            total_uncompressed_bytes: None,
         });
         assert!(pg_hist.validate().is_ok());
 
@@ -1268,6 +1296,7 @@ mod tests {
             auxiliary_file_name: Some("0000000100001234000055CD.007C9330.backup".to_string()),
             wal_segsize_bytes: None,
             last_commit_utc: None,
+            total_uncompressed_bytes: None,
         });
         assert!(pg_bkp.validate().is_ok());
 
