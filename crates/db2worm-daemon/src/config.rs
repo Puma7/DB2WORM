@@ -426,7 +426,7 @@ fn resolve_lzlab_archiver_for_restore_with_discovery(
         found
     } else if cfg.lzlab.enabled_beta {
         return Err(
-            "LZLab Beta is enabled, but no external `lzlab` 0.7.2 binary was found (set [lzlab].binary_path in Settings)".to_string(),
+            "LZLab Beta is enabled, but no external `lzlab` 0.7.2–0.7.4 binary was found (set [lzlab].binary_path in Settings)".to_string(),
         );
     } else {
         return Ok(None);
@@ -447,7 +447,7 @@ fn build_lzlab_from_config(
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(db2worm_archiver::find_lzlab_binary)
         .ok_or_else(|| {
-            "LZLab Beta is enabled, but no external `lzlab` 0.7.2 binary was found (set [lzlab].binary_path in Settings)".to_string()
+            "LZLab Beta is enabled, but no external `lzlab` 0.7.2–0.7.4 binary was found (set [lzlab].binary_path in Settings)".to_string()
         })?;
     let mut lcfg = db2worm_archiver::LzLabConfig::new(path);
     lcfg.low_priority = low_priority;
@@ -853,7 +853,7 @@ impl DaemonConfig {
             .is_some_and(|t| !matches!(t, 1 | 2))
         {
             return Err(ConfigError::Validation(
-                "lzlab.audit_threads must be 1 or 2 for LZLab 0.7.2".to_string(),
+                "lzlab.audit_threads must be 1 or 2 for LZLab 0.7.2–0.7.4".to_string(),
             ));
         }
         crate::jobs::validate_multi_server_config_with_lzlab(
