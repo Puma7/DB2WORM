@@ -1058,3 +1058,130 @@ pub(super) async fn export_support_bundle_handler(
     }
     resp
 }
+
+pub(super) async fn export_recovery_sheet_md_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> Response {
+    export_recovery_sheet_inner(state, headers, params, RecoverySheetFormat::Markdown).await
+}
+
+pub(super) async fn export_recovery_sheet_html_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> Response {
+    export_recovery_sheet_inner(state, headers, params, RecoverySheetFormat::Html).await
+}
+
+async fn export_recovery_sheet_inner(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    params: UiParams,
+    format: RecoverySheetFormat,
+) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    let cfg = state.config_arc();
+    let (locale, _) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let now = Utc::now();
+    let st = Arc::clone(&state);
+    let rendered_res = tokio::task::spawn_blocking(move || -> String {
+        let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let doc = generate_recovery_sheet(&cfg, &st.config_path, Some(&cat), now, locale);
+        let body = match format {
+            RecoverySheetFormat::Markdown => render_recovery_sheet_markdown(&doc, locale),
+            RecoverySheetFormat::Html => render_recovery_sheet_html(&doc, locale),
+        };
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            OperationId::new(),
+            "diagnostics.recovery_sheet_exported",
+            format!(
+                "Exported offline disaster recovery sheet (format={}, lang={}, databases={}, bytes={})",
+                format.as_str(),
+                locale.code(),
+                doc.databases.len(),
+                body.len()
+            ),
+        ));
+        body
+    })
+    .await;
+
+    let body = match rendered_res {
+        Ok(text) => text,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed generating recovery sheet: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let filename = default_recovery_sheet_filename(now, format);
+    let content_type = match format {
+        RecoverySheetFormat::Markdown => "text/markdown; charset=utf-8",
+        RecoverySheetFormat::Html => "text/html; charset=utf-8",
+    };
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    resp
+}
+
+pub(super) async fn metrics_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    let cfg = state.config_arc();
+    let live = state.coordinator.list_jobs_snapshot(1);
+    let now = Utc::now();
+    let st = Arc::clone(&state);
+    let rendered = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let report = {
+            let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            collect_daemon_status_from_store(&cfg, Some(&cat), now, Locale::En, |k| {
+                std::env::var(k).ok()
+            })
+            .map_err(|e| e.to_string())?
+        };
+        let standby = StandbyStateStore::load_checked(&cfg.data_dir).ok();
+        Ok(render_prometheus_metrics(
+            &report,
+            standby.as_ref(),
+            live.running_count,
+            live.queued_count,
+            now,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+
+    match rendered {
+        Ok(body) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed rendering Prometheus metrics: {err}"),
+        )
+            .into_response(),
+    }
+}

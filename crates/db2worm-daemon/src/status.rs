@@ -2,8 +2,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use db2worm_catalog::{CatalogStore, DatabaseSummary, RestoreTestRecord};
-use db2worm_core::{GIB, Locale, NetworkProfile};
+use db2worm_catalog::{CatalogBackupRow, CatalogStore, DatabaseSummary, RestoreTestRecord};
+use db2worm_core::{
+    ArchiveCodec, BackupKind, BackupManifest, DatabaseEngine, GIB, Locale, NetworkProfile,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
@@ -61,6 +63,149 @@ pub fn load_watcher_status_snapshot(cfg: &DaemonConfig) -> Option<WatcherStatusS
     }
     let raw = std::fs::read_to_string(&path).ok()?;
     serde_json::from_str::<WatcherStatusSnapshot>(&raw).ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChainGenerationSummary {
+    pub full_backup_id: String,
+    pub full_created_utc: DateTime<Utc>,
+    pub is_copy_only: bool,
+    pub diff_count: usize,
+    pub log_count: usize,
+    pub covered_until_utc: DateTime<Utc>,
+    pub total_archive_bytes: u64,
+    pub storage_share_pct: u8,
+    pub worm_lock_expires_utc: DateTime<Utc>,
+    pub worm_locked_remaining_days: i64,
+    pub is_worm_locked: bool,
+    pub has_lsn_gap: bool,
+    pub codec_summary: String,
+}
+
+/// Groups a database's active catalog rows into FULL-anchored backup generations with storage
+/// share, WORM lock expiry countdown, and MS SQL LSN continuity gap detection (newest first).
+#[must_use]
+pub fn build_database_chain_overview(
+    rows: &[CatalogBackupRow],
+    worm_lock_days: u32,
+    now_utc: DateTime<Utc>,
+) -> Vec<ChainGenerationSummary> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&BackupManifest> = rows.iter().map(|r| &r.manifest).collect();
+    sorted.sort_by(|a, b| {
+        a.created_at_utc
+            .cmp(&b.created_at_utc)
+            .then_with(|| a.backup_id.to_string().cmp(&b.backup_id.to_string()))
+    });
+
+    let mut generations: Vec<Vec<&BackupManifest>> = Vec::new();
+    let mut current_regular_idx: Option<usize> = None;
+    for m in sorted {
+        if m.backup_kind == BackupKind::Full {
+            generations.push(vec![m]);
+            if !m.is_copy_only {
+                current_regular_idx = Some(generations.len() - 1);
+            }
+        } else if let Some(idx) = current_regular_idx {
+            generations[idx].push(m);
+        }
+    }
+
+    let grand_total_bytes: u128 = generations
+        .iter()
+        .flat_map(|g| g.iter())
+        .map(|m| u128::from(m.archive_size_bytes))
+        .sum();
+
+    let mut out = Vec::with_capacity(generations.len());
+    for group in generations {
+        let Some(&full) = group.first() else {
+            continue;
+        };
+        let mut diff_count = 0usize;
+        let mut log_count = 0usize;
+        let mut total_archive_bytes = 0u64;
+        let mut latest_member_utc = full.created_at_utc;
+        let mut has_lzlab = false;
+        let mut has_non_lzlab = false;
+        let mut any_encrypted = false;
+
+        for m in &group {
+            match m.backup_kind {
+                BackupKind::Full => {}
+                BackupKind::Diff => diff_count += 1,
+                BackupKind::Log => log_count += 1,
+            }
+            total_archive_bytes = total_archive_bytes.saturating_add(m.archive_size_bytes);
+            if m.created_at_utc > latest_member_utc {
+                latest_member_utc = m.created_at_utc;
+            }
+            if m.archive_codec == Some(ArchiveCodec::LzLabV1) {
+                has_lzlab = true;
+            } else {
+                has_non_lzlab = true;
+            }
+            if m.encrypted {
+                any_encrypted = true;
+            }
+        }
+
+        let (covered_until_utc, has_lsn_gap) = if full.engine == DatabaseEngine::MsSql
+            && group.len() > 1
+        {
+            let owned: Vec<BackupManifest> = group.iter().map(|m| (*m).clone()).collect();
+            match db2worm_restore::build_mssql_best_reachable_from_manifests(&owned, None) {
+                Ok(best) => (
+                    best.plan.covered_until_utc,
+                    best.limitation.is_some() || best.plan.covered_until_utc < latest_member_utc,
+                ),
+                Err(_) => (full.created_at_utc, true),
+            }
+        } else {
+            (latest_member_utc, false)
+        };
+
+        let storage_share_pct = if grand_total_bytes > 0 {
+            ((u128::from(total_archive_bytes) * 100) / grand_total_bytes).min(100) as u8
+        } else {
+            0
+        };
+        let worm_lock_expires_utc =
+            latest_member_utc + chrono::Duration::days(i64::from(worm_lock_days));
+        let remaining_secs = (worm_lock_expires_utc - now_utc).num_seconds();
+        let is_worm_locked = remaining_secs > 0;
+        let worm_locked_remaining_days = if remaining_secs > 0 {
+            (remaining_secs + 86_399) / 86_400
+        } else {
+            0
+        };
+        let codec_summary = match (has_lzlab, has_non_lzlab) {
+            (true, false) => "LZLab (.lzl)".to_string(),
+            (true, true) => "Mixed (7z + LZLab)".to_string(),
+            (false, _) if any_encrypted => "7z AES-256".to_string(),
+            (false, _) => "7z / ZIP".to_string(),
+        };
+
+        out.push(ChainGenerationSummary {
+            full_backup_id: full.backup_id.to_string(),
+            full_created_utc: full.created_at_utc,
+            is_copy_only: full.is_copy_only,
+            diff_count,
+            log_count,
+            covered_until_utc,
+            total_archive_bytes,
+            storage_share_pct,
+            worm_lock_expires_utc,
+            worm_locked_remaining_days,
+            is_worm_locked,
+            has_lsn_gap,
+            codec_summary,
+        });
+    }
+    out.reverse();
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -221,8 +366,23 @@ where
     } else {
         None
     };
+    collect_daemon_status_from_store(cfg, catalog_store.as_ref(), now_utc, locale, env_lookup)
+}
+
+/// Collects a daemon status snapshot using an already-open [`CatalogStore`] (used by both the
+/// CLI `status` command and the `/metrics` HTTP endpoint without opening a second SQLite handle).
+pub fn collect_daemon_status_from_store<F>(
+    cfg: &DaemonConfig,
+    catalog_store: Option<&CatalogStore>,
+    now_utc: DateTime<Utc>,
+    locale: Locale,
+    env_lookup: F,
+) -> Result<DaemonStatusReport, Box<dyn std::error::Error>>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let (summaries, active_backup_count, storage_used_bytes, last_restore_test) =
-        if let Some(ref store) = catalog_store {
+        if let Some(store) = catalog_store {
             let summaries = store.database_summaries()?;
             let (cnt, used) = store.active_storage_totals()?;
             let last_rt = store.list_restore_tests(1)?.into_iter().next();
@@ -319,8 +479,7 @@ where
         .collect();
 
     let comp_benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
-    let worm_proj =
-        estimate_daemon_worm_locked_space(cfg, None, catalog_store.as_ref(), &comp_benchmarks);
+    let worm_proj = estimate_daemon_worm_locked_space(cfg, None, catalog_store, &comp_benchmarks);
     let worm_locked_estimate_bytes = worm_proj.estimate.estimated_locked_bytes;
     let smb_streaming = if cfg.storage.local_path.is_none()
         && cfg
@@ -442,7 +601,9 @@ fn fmt_opt_ts(ts: Option<DateTime<Utc>>) -> String {
     )
 }
 
-fn fmt_bytes(bytes: u64) -> String {
+/// Formats a byte count into a compact human-readable binary unit (`B`, `KiB`, `MiB`, `GiB`).
+#[must_use]
+pub fn format_bytes_human(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     if bytes >= GIB {
         format!("{:.2} GiB", bytes as f64 / GIB as f64)
@@ -453,6 +614,10 @@ fn fmt_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    format_bytes_human(bytes)
 }
 
 /// Renders a compact, scannable terminal dashboard suitable for headless Linux SSH sessions.
@@ -1177,5 +1342,168 @@ mod tests {
             render_status_text(&ws_rep, Path::new("/etc/db2worm/db2worm.toml"), Locale::En);
         assert!(ws_txt_en.contains("ALERT"));
         assert!(ws_txt_en.contains("tailscale serve --bg 9942"));
+    }
+
+    #[test]
+    fn chain_overview_groups_generations_detects_lsn_gaps_and_worm_expiry() {
+        use db2worm_core::MsSqlLsnMetadata;
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 21, 12, 0, 0).unwrap();
+        assert!(build_database_chain_overview(&[], 30, now).is_empty());
+
+        let mk_row = |kind: BackupKind,
+                      created: DateTime<Utc>,
+                      size: u64,
+                      copy_only: bool,
+                      lsn: Option<MsSqlLsnMetadata>,
+                      codec: Option<ArchiveCodec>,
+                      encrypted: bool| {
+            let id = BackupId::new();
+            CatalogBackupRow {
+                target_id: "nas".to_string(),
+                rel_path: format!("db/{id}.7z"),
+                manifest: BackupManifest {
+                    schema_version: MANIFEST_SCHEMA_VERSION,
+                    backup_id: id,
+                    engine: DatabaseEngine::MsSql,
+                    database_name: "erp".to_string(),
+                    backup_kind: kind,
+                    is_copy_only: copy_only,
+                    created_at_utc: created,
+                    created_at_epoch: created.timestamp(),
+                    archive_file_name: format!("{id}.7z"),
+                    archive_size_bytes: size,
+                    archive_sha256: "a".repeat(64),
+                    original_file_name: "erp.bak".to_string(),
+                    original_size_bytes: size * 2,
+                    encrypted,
+                    header_encrypted: encrypted,
+                    compression_level: 3,
+                    server_free_bytes: 100 * GIB,
+                    worm_level_at_upload: WormProtectionLevel::Verified,
+                    mssql_lsn: lsn,
+                    tool_version: "1.0.0-rc.22".to_string(),
+                    source_id: None,
+                    pg_globals_status: None,
+                    archive_codec: codec,
+                    original_sha256: None,
+                    recovery_sidecar: None,
+                    lzlab_variant: None,
+                },
+                verified_worm_level: WormProtectionLevel::Verified,
+            }
+        };
+
+        // Older unlocked generation (40 days ago, copy-only, LZLab)
+        let old_full = mk_row(
+            BackupKind::Full,
+            now - chrono::Duration::days(40),
+            100,
+            true,
+            None,
+            Some(ArchiveCodec::LzLabV1),
+            false,
+        );
+        // Current intact regular FULL + DIFF + LOG (1 day ago -> locked for ~29d under 30d WORM)
+        let f_ts = now - chrono::Duration::days(1);
+        let d_ts = f_ts + chrono::Duration::hours(4);
+        let l_ts = d_ts + chrono::Duration::hours(1);
+        let cur_full = mk_row(
+            BackupKind::Full,
+            f_ts,
+            500,
+            false,
+            Some(MsSqlLsnMetadata {
+                backup_set_guid: "g-full".to_string(),
+                database_backup_lsn: "100".to_string(),
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "100".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-1".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(f_ts),
+                backup_finish_utc: Some(f_ts),
+                server_utc_offset_minutes: None,
+                has_backup_checksums: Some(true),
+                logical_files: vec![],
+            }),
+            None,
+            true,
+        );
+        let cur_diff = mk_row(
+            BackupKind::Diff,
+            d_ts,
+            200,
+            false,
+            Some(MsSqlLsnMetadata {
+                backup_set_guid: "g-diff".to_string(),
+                database_backup_lsn: "100".to_string(),
+                first_lsn: "200".to_string(),
+                last_lsn: "300".to_string(),
+                checkpoint_lsn: "200".to_string(),
+                differential_base_guid: Some("g-full".to_string()),
+                recovery_fork_id: "fork-1".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(d_ts),
+                backup_finish_utc: Some(d_ts),
+                server_utc_offset_minutes: None,
+                has_backup_checksums: Some(true),
+                logical_files: vec![],
+            }),
+            Some(ArchiveCodec::LzLabV1),
+            false,
+        );
+        // Disconnected LOG with LSN gap (first_lsn 999 > diff last_lsn 300)
+        let gap_log = mk_row(
+            BackupKind::Log,
+            l_ts,
+            200,
+            false,
+            Some(MsSqlLsnMetadata {
+                backup_set_guid: "g-log".to_string(),
+                database_backup_lsn: "100".to_string(),
+                first_lsn: "999".to_string(),
+                last_lsn: "1050".to_string(),
+                checkpoint_lsn: "999".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-1".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(l_ts),
+                backup_finish_utc: Some(l_ts),
+                server_utc_offset_minutes: None,
+                has_backup_checksums: Some(true),
+                logical_files: vec![],
+            }),
+            None,
+            true,
+        );
+
+        let chains =
+            build_database_chain_overview(&[gap_log, cur_full, old_full, cur_diff], 30, now);
+        assert_eq!(chains.len(), 2);
+        // Newest first
+        assert_eq!(chains[0].diff_count, 1);
+        assert_eq!(chains[0].log_count, 1);
+        assert_eq!(chains[0].total_archive_bytes, 900);
+        assert_eq!(chains[0].storage_share_pct, 90);
+        assert!(chains[0].is_worm_locked);
+        assert!(chains[0].worm_locked_remaining_days >= 29);
+        assert!(chains[0].has_lsn_gap);
+        assert_eq!(chains[0].codec_summary, "Mixed (7z + LZLab)");
+
+        // Older copy-only generation
+        assert!(chains[1].is_copy_only);
+        assert!(!chains[1].is_worm_locked);
+        assert_eq!(chains[1].worm_locked_remaining_days, 0);
+        assert_eq!(chains[1].storage_share_pct, 10);
+        assert_eq!(chains[1].codec_summary, "LZLab (.lzl)");
+
+        // Unencrypted 7z/ZIP & zero-byte edge case
+        let zero_row = mk_row(BackupKind::Full, now, 0, false, None, None, false);
+        let zero_chains = build_database_chain_overview(&[zero_row], 0, now);
+        assert_eq!(zero_chains[0].storage_share_pct, 0);
+        assert_eq!(zero_chains[0].codec_summary, "7z / ZIP");
+        assert!(!zero_chains[0].is_worm_locked);
     }
 }

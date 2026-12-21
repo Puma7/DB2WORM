@@ -131,6 +131,7 @@ pub(super) fn render_restore_page(
     let mut latest_utc = String::new();
     let mut is_postgres = false;
     let mut has_backups = false;
+    let mut chain_generations = Vec::new();
 
     if !selected_db.is_empty() {
         let mut rows = state
@@ -196,6 +197,69 @@ pub(super) fn render_restore_page(
         let timeline_start = total_pts.saturating_sub(36);
         timeline_points = rows[timeline_start..].iter().map(make_point).collect();
         recovery_points = rows.iter().rev().take(200).map(make_point).collect();
+
+        let now_utc = Utc::now();
+        chain_generations =
+            build_database_chain_overview(&rows, cfg.storage.worm_lock_days, now_utc)
+                .into_iter()
+                .take(24)
+                .map(|g| {
+                    let (worm_lock_badge_class, worm_lock_label) = if g.is_worm_locked {
+                        let lbl = if locale == Locale::De {
+                            format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
+                        } else {
+                            format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
+                        };
+                        ("badge-ok", lbl)
+                    } else {
+                        let lbl = if locale == Locale::De {
+                            "Entsperrt (abgelaufen)".to_string()
+                        } else {
+                            "Unlocked (expired)".to_string()
+                        };
+                        ("badge-info", lbl)
+                    };
+                    let (status_badge_class, status_label) = if g.has_lsn_gap {
+                        let lbl = if locale == Locale::De {
+                            "⚠ LSN-Lücke".to_string()
+                        } else {
+                            "⚠ LSN Gap".to_string()
+                        };
+                        ("badge-warn", lbl)
+                    } else {
+                        let lbl = if locale == Locale::De {
+                            "✓ Intakt".to_string()
+                        } else {
+                            "✓ Intact".to_string()
+                        };
+                        ("badge-ok", lbl)
+                    };
+                    ChainGenerationView {
+                        full_created_utc: g
+                            .full_created_utc
+                            .format("%Y-%m-%d %H:%M UTC")
+                            .to_string(),
+                        is_copy_only: g.is_copy_only,
+                        diff_count: g.diff_count,
+                        log_count: g.log_count,
+                        covered_until_utc: g
+                            .covered_until_utc
+                            .format("%Y-%m-%d %H:%M UTC")
+                            .to_string(),
+                        size_label: format_bytes_human(g.total_archive_bytes),
+                        storage_share_pct: g.storage_share_pct,
+                        worm_lock_expires_utc: g
+                            .worm_lock_expires_utc
+                            .format("%Y-%m-%d")
+                            .to_string(),
+                        worm_lock_badge_class,
+                        worm_lock_label,
+                        status_badge_class,
+                        status_label,
+                        codec_summary: g.codec_summary,
+                    }
+                })
+                .collect();
 
         let parsed_stop: Result<Option<DateTime<Utc>>, String> = if stop_at.trim().is_empty() {
             Ok(None)
@@ -435,6 +499,8 @@ pub(super) fn render_restore_page(
         latest_utc,
         is_postgres,
         has_backups,
+        worm_lock_days: cfg.storage.worm_lock_days,
+        chain_generations,
         restore_tasks: build_restore_task_views(cfg, locale),
         connections: build_connection_views_with_vault(cfg, &vault_snap),
         jobs: cfg
