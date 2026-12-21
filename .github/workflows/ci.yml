@@ -235,6 +235,42 @@ jobs:
               "watch_regex": "^crates/db2worm-storage/(src|tests)/"
             },
             {
+              "label": "db2worm-storage (s3 1/2)",
+              "cache_key": "storage-s3",
+              "crate": "db2worm-storage",
+              "files": "--file crates/db2worm-storage/src/s3.rs",
+              "extra_mutants_args": "--re (parse_s3_endpoint|extract_host_from_endpoint|object_lock_headers|check_s3_head_status|classify_s3_403_body|check_s3_status|is_retryable_s3_part_status|choose_adaptive_s3_part_size|compute_effective_part_size|map_put_status|build_sigv4_headers|rfc3986_percent_encode|xml_escape_text|extract_s3_xml_error_code|check_s3_xml_error|verify_s3_success_result|parse_list_objects_v2_xml|parse_list_object_versions_page_xml|parse_single_xml_text)",
+              "shard": "0/2",
+              "watch_regex": "^crates/db2worm-storage/(src|tests)/"
+            },
+            {
+              "label": "db2worm-storage (s3 2/2)",
+              "cache_key": "storage-s3",
+              "crate": "db2worm-storage",
+              "files": "--file crates/db2worm-storage/src/s3.rs",
+              "extra_mutants_args": "--re (parse_s3_endpoint|extract_host_from_endpoint|object_lock_headers|check_s3_head_status|classify_s3_403_body|check_s3_status|is_retryable_s3_part_status|choose_adaptive_s3_part_size|compute_effective_part_size|map_put_status|build_sigv4_headers|rfc3986_percent_encode|xml_escape_text|extract_s3_xml_error_code|check_s3_xml_error|verify_s3_success_result|parse_list_objects_v2_xml|parse_list_object_versions_page_xml|parse_single_xml_text)",
+              "shard": "1/2",
+              "watch_regex": "^crates/db2worm-storage/(src|tests)/"
+            },
+            {
+              "label": "db2worm-restore (1/2)",
+              "cache_key": "restore",
+              "crate": "db2worm-restore",
+              "files": "--file crates/db2worm-restore/src/engine.rs",
+              "extra_mutants_args": "--re (is_raw_unarchived_manifest|manifests_to_mssql_headers|build_mssql_plan_from_manifests|build_mssql_best_reachable_from_manifests|estimate_required_extract_bytes|generate_mssql_restore_script|select_latest_postgres_manifest|validate_pg_target_db|generate_postgres_restore_script|generate_postgres_restore_powershell_script|shell_quote_safe|ps_quote_safe)",
+              "shard": "0/2",
+              "watch_regex": "^crates/db2worm-restore/(src|tests)/"
+            },
+            {
+              "label": "db2worm-restore (2/2)",
+              "cache_key": "restore",
+              "crate": "db2worm-restore",
+              "files": "--file crates/db2worm-restore/src/engine.rs",
+              "extra_mutants_args": "--re (is_raw_unarchived_manifest|manifests_to_mssql_headers|build_mssql_plan_from_manifests|build_mssql_best_reachable_from_manifests|estimate_required_extract_bytes|generate_mssql_restore_script|select_latest_postgres_manifest|validate_pg_target_db|generate_postgres_restore_script|generate_postgres_restore_powershell_script|shell_quote_safe|ps_quote_safe)",
+              "shard": "1/2",
+              "watch_regex": "^crates/db2worm-restore/(src|tests)/"
+            },
+            {
               "label": "db2worm-db-mssql",
               "cache_key": "mssql",
               "crate": "db2worm-db-mssql",
@@ -449,7 +485,7 @@ jobs:
         # External network/socket/SCM entrypoints are tested via docker/docker-compose.test.yml.
         run: >
           cargo llvm-cov nextest --workspace
-          --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale/src/cli\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-lab/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web(/.*|\.rs)|db2worm-daemon/src/pipeline\.rs|db2worm-daemon/src/producers\.rs|db2worm-daemon/src/executor\.rs|db2worm-daemon/src/doctor\.rs)$'
+          --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale/src/cli\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-lab/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web(/.*|\.rs)|db2worm-daemon/src/pipeline(/.*|\.rs)|db2worm-daemon/src/producers\.rs|db2worm-daemon/src/executor\.rs|db2worm-daemon/src/doctor\.rs)$'
           --fail-under-lines 95
           --summary-only
 

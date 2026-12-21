@@ -1,0 +1,348 @@
+use super::*;
+
+/// Persistent warm-standby cursor & verification state file under `<data_dir>/standby_state.json`.
+pub const STANDBY_STATE_FILE: &str = "standby_state.json";
+
+/// Persisted cursor and verification state for one `(task_id, source_key)` warm-standby database.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StandbyDbState {
+    pub task_id: String,
+    pub source_key: String,
+    pub source_database: String,
+    pub target_database: String,
+    pub engine: DatabaseEngine,
+    pub applied_full_guid: Option<String>,
+    pub applied_recovery_fork_id: Option<String>,
+    pub applied_last_lsn: Option<String>,
+    pub applied_backup_id: Option<String>,
+    pub covered_until_utc: Option<DateTime<Utc>>,
+    pub last_sync_utc: Option<DateTime<Utc>>,
+    pub last_checkdb_utc: Option<DateTime<Utc>>,
+    pub last_checkdb_passed: Option<bool>,
+    pub last_checkdb_summary: Option<String>,
+    pub verified_full_guid: Option<String>,
+    pub last_applied_steps: usize,
+    pub last_error: Option<String>,
+    /// Hard failover fence set by Emergency Promote (`WITH RECOVERY`): refuses automatic re-seed (#113).
+    #[serde(default)]
+    pub promoted_at_utc: Option<DateTime<Utc>>,
+    /// Most recent FULL backup GUID on which isolated `DBCC CHECKDB` / PG check was attempted (pass OR fail, #113).
+    #[serde(default)]
+    pub last_attempted_checkdb_full_guid: Option<String>,
+    /// Timestamp of the last CHECKDB attempt (used for cooldown on repeated failures, #113).
+    #[serde(default)]
+    pub last_attempted_checkdb_utc: Option<DateTime<Utc>>,
+    /// Last applied restore mode (`NoRecovery` / `Standby` / `Recovery`) for mode-transition detection (#113).
+    #[serde(default)]
+    pub applied_restore_mode: Option<RestoreMirrorMode>,
+    /// Cumulative logical file metadata from the applied FULL+DIFF+LOG chain for incremental WITH MOVE (#70).
+    #[serde(default)]
+    pub applied_logical_files: Vec<MsSqlLogicalFile>,
+}
+
+impl StandbyDbState {
+    #[must_use]
+    pub fn empty(
+        task_id: impl Into<String>,
+        source_key: impl Into<String>,
+        source_database: impl Into<String>,
+        target_database: impl Into<String>,
+        engine: DatabaseEngine,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            source_key: source_key.into(),
+            source_database: source_database.into(),
+            target_database: target_database.into(),
+            engine,
+            applied_full_guid: None,
+            applied_recovery_fork_id: None,
+            applied_last_lsn: None,
+            applied_backup_id: None,
+            covered_until_utc: None,
+            last_sync_utc: None,
+            last_checkdb_utc: None,
+            last_checkdb_passed: None,
+            last_checkdb_summary: None,
+            verified_full_guid: None,
+            last_applied_steps: 0,
+            last_error: None,
+            promoted_at_utc: None,
+            last_attempted_checkdb_full_guid: None,
+            last_attempted_checkdb_utc: None,
+            applied_restore_mode: None,
+            applied_logical_files: Vec::new(),
+        }
+    }
+}
+
+/// Atomic JSON store tracking incremental warm-standby restore progress and `DBCC CHECKDB` results.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StandbyStateStore {
+    pub entries: BTreeMap<String, StandbyDbState>,
+}
+
+impl StandbyStateStore {
+    #[must_use]
+    pub fn entry_key(task_id: &str, source_key: &str) -> String {
+        Self::entry_key_for_engine(DatabaseEngine::MsSql, task_id, source_key)
+    }
+
+    #[must_use]
+    pub fn entry_key_for_engine(engine: DatabaseEngine, task_id: &str, source_key: &str) -> String {
+        format!(
+            "{}::{}",
+            task_id.trim().to_ascii_lowercase(),
+            db2worm_core::source_id_key(engine, source_key)
+        )
+    }
+
+    /// Loads `standby_state.json`, failing closed (`Err`) if the file exists (or existence cannot
+    /// be determined) but cannot be read or parsed. All sync/promote/scheduler decision paths MUST
+    /// call this instead of `load` so a transient lock or corrupt file never drops failover fences (#14).
+    pub fn load_checked(data_dir: &Path) -> Result<Self, String> {
+        let path = data_dir.join(STANDBY_STATE_FILE);
+        match path.try_exists() {
+            Ok(false) => return Ok(Self::default()),
+            Ok(true) => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed checking standby state file '{}': {err}",
+                    path.display()
+                ));
+            }
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|err| {
+            format!(
+                "failed reading standby state file '{}': {err}",
+                path.display()
+            )
+        })?;
+        serde_json::from_str(&raw).map_err(|err| {
+            format!(
+                "failed parsing standby state file '{}': {err}",
+                path.display()
+            )
+        })
+    }
+
+    /// Display-only loader that logs and returns an empty store when `standby_state.json` cannot be
+    /// read or parsed. Mutating sync/promote/scheduler paths MUST use [`Self::load_checked`] (#14).
+    #[must_use]
+    pub fn load(data_dir: &Path) -> Self {
+        match Self::load_checked(data_dir) {
+            Ok(store) => store,
+            Err(err) => {
+                warn!(error = %err, "Failed loading standby_state.json; returning empty state for read-only display (#14)");
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(data_dir).map_err(|e| format!("create data_dir failed: {e}"))?;
+        let path = data_dir.join(STANDBY_STATE_FILE);
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize standby state failed: {e}"))?;
+        let tmp = data_dir.join(format!(".standby_state.{}.tmp", OperationId::new()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("create standby state tmp failed: {e}"))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("write standby state tmp failed: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("sync standby state tmp failed: {e}"))?;
+        }
+        db2worm_core::atomic_replace_file(&tmp, &path)
+            .map_err(|e| format!("atomic replace standby_state.json failed: {e}"))
+    }
+
+    #[must_use]
+    pub fn get(&self, task_id: &str, source_key: &str) -> Option<&StandbyDbState> {
+        self.entries.get(&Self::entry_key(task_id, source_key))
+    }
+
+    #[must_use]
+    pub fn get_for_engine(
+        &self,
+        engine: DatabaseEngine,
+        task_id: &str,
+        source_key: &str,
+    ) -> Option<&StandbyDbState> {
+        let key = Self::entry_key_for_engine(engine, task_id, source_key);
+        if let Some(found) = self.entries.get(&key)
+            && (engine != DatabaseEngine::PostgreSql
+                || (found.engine == DatabaseEngine::PostgreSql
+                    && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &found.source_key)
+                        == db2worm_core::source_id_key(DatabaseEngine::PostgreSql, source_key)))
+        {
+            return Some(found);
+        }
+        // Preserve pre-upgrade lowercased PostgreSQL entries only when their stored `source_key`
+        // matches case-sensitively, so `Shop` and `shop` can never collide (#65).
+        if engine == DatabaseEngine::PostgreSql {
+            let legacy_key = Self::entry_key(task_id, source_key);
+            if legacy_key != key
+                && let Some(entry) = self.entries.get(&legacy_key)
+                && entry.engine == DatabaseEngine::PostgreSql
+                && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &entry.source_key)
+                    == db2worm_core::source_id_key(DatabaseEngine::PostgreSql, source_key)
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    pub fn upsert(&mut self, state: StandbyDbState) {
+        let key = Self::entry_key_for_engine(state.engine, &state.task_id, &state.source_key);
+        if state.engine == DatabaseEngine::PostgreSql {
+            let state_src_key =
+                db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &state.source_key);
+            // If a legacy lowercased entry for a DIFFERENT-case PG DB occupies `key`, relocate it
+            // to its case-preserving key instead of overwriting its cursor or failover fence (#65).
+            let relocate = self.entries.get(&key).and_then(|e| {
+                if e.engine == DatabaseEngine::PostgreSql
+                    && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &e.source_key)
+                        != state_src_key
+                {
+                    let new_k = Self::entry_key_for_engine(e.engine, &e.task_id, &e.source_key);
+                    (new_k != key).then_some(new_k)
+                } else {
+                    None
+                }
+            });
+            if let Some(new_k) = relocate
+                && let Some(existing) = self.entries.remove(&key)
+            {
+                self.entries.insert(new_k, existing);
+            }
+            let legacy_key = Self::entry_key(&state.task_id, &state.source_key);
+            if legacy_key != key
+                && self.entries.get(&legacy_key).is_some_and(|e| {
+                    e.engine == DatabaseEngine::PostgreSql
+                        && db2worm_core::source_id_key(DatabaseEngine::PostgreSql, &e.source_key)
+                            == state_src_key
+                })
+            {
+                self.entries.remove(&legacy_key);
+            }
+        }
+        self.entries.insert(key, state);
+    }
+
+    #[must_use]
+    pub fn entries_for_task(&self, task_id: &str) -> Vec<&StandbyDbState> {
+        let prefix = format!("{}::", task_id.trim().to_ascii_lowercase());
+        self.entries
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, v)| v)
+            .collect()
+    }
+}
+
+/// Persistent ownership registry tracking temporary `<db>_RestoreTest` databases created by
+/// DB2WORM so crash recovery can clean up its own stale test DBs while refusing to drop foreign DBs.
+pub const OWNED_RESTORE_TEST_DBS_FILE: &str = "owned_restore_test_dbs.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RestoreTestOwnershipStore {
+    #[serde(default)]
+    pub owned_keys: BTreeSet<String>,
+}
+
+impl RestoreTestOwnershipStore {
+    /// Builds a canonical ownership key scoped by engine, endpoint, and database name
+    /// (case-insensitive for MS SQL, exact-case for PostgreSQL).
+    #[must_use]
+    pub fn build_key(
+        engine: DatabaseEngine,
+        host: &str,
+        port: Option<u16>,
+        instance_name: Option<&str>,
+        target_db: &str,
+    ) -> String {
+        let default_port = match engine {
+            DatabaseEngine::MsSql => 1433,
+            DatabaseEngine::PostgreSql => 5432,
+        };
+        let eff_port = port.unwrap_or(default_port);
+        let inst = instance_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "-".to_string());
+        let engine_slug = match engine {
+            DatabaseEngine::MsSql => "mssql",
+            DatabaseEngine::PostgreSql => "postgresql",
+        };
+        format!(
+            "{engine_slug}:{}:{eff_port}:{inst}:{}",
+            host.trim().to_ascii_lowercase(),
+            db2worm_core::db_name_key(engine, target_db),
+        )
+    }
+
+    /// Loads `<data_dir>/owned_restore_test_dbs.json`, failing closed on corrupt JSON or I/O errors.
+    pub fn load_checked(data_dir: &Path) -> Result<Self, String> {
+        let path = data_dir.join(OWNED_RESTORE_TEST_DBS_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
+                format!(
+                    "Failed parsing restore-test ownership registry '{}': {err}",
+                    path.display()
+                )
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(format!(
+                "Failed reading restore-test ownership registry '{}': {err}",
+                path.display()
+            )),
+        }
+    }
+
+    #[must_use]
+    pub fn is_owned(&self, key: &str) -> bool {
+        self.owned_keys.contains(key)
+    }
+
+    pub fn record_owned(&mut self, data_dir: &Path, key: String) -> Result<(), String> {
+        self.owned_keys.insert(key);
+        self.save(data_dir)
+    }
+
+    pub fn remove_owned(&mut self, data_dir: &Path, key: &str) -> Result<(), String> {
+        if self.owned_keys.remove(key) {
+            self.save(data_dir)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self, data_dir: &Path) -> Result<(), String> {
+        use std::io::Write as _;
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let target = data_dir.join(OWNED_RESTORE_TEST_DBS_FILE);
+        let tmp = data_dir.join(format!(
+            ".{OWNED_RESTORE_TEST_DBS_FILE}.{}.tmp",
+            OperationId::new()
+        ));
+        let payload = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = f.write_all(&payload).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
+        drop(f);
+        db2worm_core::atomic_replace_file(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+    }
+}
