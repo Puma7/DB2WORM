@@ -10847,5 +10847,67 @@ mod tests {
             "expected Msg 4338 + WITH RECOVERY guidance, got: {}",
             pitr_out.summary
         );
+
+        // 3) Custom `relocate_data_dir`: rejects control characters, falls back when blank,
+        //    and routes WITH MOVE to the explicit custom directory when provided!
+        let bad_reloc = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "PitrErp".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "PitrErp_RelocBad".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: false,
+                relocate_data_dir: Some(PathBuf::from("E:\\Bad\nDir")),
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &low_space_exec,
+            OperationId::new(),
+        )
+        .await;
+        assert!(!bad_reloc.passed);
+        assert!(bad_reloc.summary.contains("must not contain newlines"));
+
+        let custom_reloc = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "PitrErp".to_string(),
+                source_id: None,
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "PitrErp_CustomMove".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: false,
+                relocate_data_dir: Some(PathBuf::from(r"E:\CustomMove")),
+            },
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &low_space_exec,
+            OperationId::new(),
+        )
+        .await;
+        assert!(
+            custom_reloc.passed,
+            "custom relocate_data_dir onto roomy E:\\ volume must succeed: {}",
+            custom_reloc.summary
+        );
+        assert!(
+            low_space_exec
+                .executed_sql
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.contains(r"E:\CustomMove")),
+            "expected RESTORE WITH MOVE to target E:\\CustomMove"
+        );
     }
 }

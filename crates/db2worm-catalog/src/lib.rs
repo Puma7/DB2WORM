@@ -3057,6 +3057,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count_no_sc, 0);
+
+        // Live v4 -> v5 migration backfills `sidecar_size_bytes` from existing `manifest_json` rows.
+        let v4_path = dir.path().join("v4_upgrade.db");
+        {
+            let conn = rusqlite::Connection::open(&v4_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);
+                 INSERT INTO schema_migrations (version, applied_at_utc) VALUES (4, '2026-12-01T00:00:00Z');
+                 CREATE TABLE backups (
+                     backup_id TEXT NOT NULL,
+                     target_id TEXT NOT NULL,
+                     database_name TEXT NOT NULL,
+                     engine TEXT NOT NULL,
+                     backup_kind TEXT NOT NULL,
+                     is_copy_only INTEGER NOT NULL,
+                     created_at_epoch INTEGER NOT NULL,
+                     archive_size_bytes INTEGER NOT NULL,
+                     archive_sha256 TEXT NOT NULL,
+                     rel_path TEXT NOT NULL,
+                     verified_worm_level TEXT NOT NULL,
+                     manifest_json TEXT NOT NULL,
+                     lifecycle_state TEXT NOT NULL DEFAULT 'active',
+                     PRIMARY KEY (backup_id, target_id)
+                 );
+                 CREATE INDEX idx_backups_lifecycle_time_size
+                     ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO backups (
+                     backup_id, target_id, database_name, engine, backup_kind, is_copy_only,
+                     created_at_epoch, archive_size_bytes, archive_sha256, rel_path,
+                     verified_worm_level, manifest_json, lifecycle_state
+                 ) VALUES (?1, 'nas-1', 'ShopDB', 'ms_sql', 'full', 0, ?2, 1000, ?3, 'ShopDB/FULL/shop.7z', 'verified', ?4, 'active')",
+                rusqlite::params![
+                    m.backup_id.to_string(),
+                    m.created_at_epoch,
+                    m.archive_sha256,
+                    m.to_pretty_json().unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+        let upgraded = CatalogStore::open(&v4_path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), 5);
+        assert_eq!(upgraded.active_storage_totals().unwrap(), (1, 1250));
     }
 
     trait TempHelper {

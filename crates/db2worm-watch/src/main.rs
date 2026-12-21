@@ -1681,6 +1681,27 @@ mod tests {
             corrupt_arch_rep.problems
         );
 
+        // 6b. `require_worm_locked = true` enforces WORM lock on paired `.lzf` sidecar too (fresh + cached).
+        std::fs::write(&arch, b"encrypted-7z-archive-data").unwrap();
+        let mut worm_cfg = cfg.clone();
+        worm_cfg.require_worm_locked = true;
+        worm_cfg.worm_lock_grace_minutes = 5;
+        worm_cfg.verify_scrub_ttl_hours = 168;
+        let locked_check = run_nas_audit(&worm_cfg, now + chrono::Duration::minutes(30)).unwrap();
+        assert!(!locked_check.healthy);
+        assert!(
+            locked_check.problems.iter().any(|p| {
+                p.contains("Degraded parity protection")
+                    && p.contains("recovery sidecar")
+                    && p.contains("NOT WORM-locked")
+            }),
+            "expected sidecar WORM-lock violation: {:?}",
+            locked_check.problems
+        );
+        // Second run within scrub TTL hits cached `immutable_checked` branch cleanly.
+        let locked_cached = run_nas_audit(&worm_cfg, now + chrono::Duration::minutes(31)).unwrap();
+        assert!(!locked_cached.healthy);
+
         std::fs::remove_file(&arch).unwrap();
         let missing_arch_rep = run_nas_audit(&cfg, now + chrono::Duration::hours(2)).unwrap();
         assert_eq!(
