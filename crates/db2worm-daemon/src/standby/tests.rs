@@ -7399,3 +7399,48 @@ async fn postgres_standby_and_promote_edge_branches() {
             .any(|e| e.target_database == "ErpAlreadyOnline" && e.promoted_at_utc.is_some())
     );
 }
+
+#[test]
+fn render_pg_pitr_prepare_runbook_directs_to_staged_kit_scripts_without_relative_restore_command() {
+    let covered = chrono::DateTime::parse_from_rfc3339("2026-12-21T10:15:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let target = chrono::DateTime::parse_from_rfc3339("2026-12-21T10:12:30Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let prep = "db2worm-restore --smb-unc //nas/worm prepare --engine postgres --database pg_cluster --stop-at 2026-12-21T10:12:30Z --output-dir ./restore-kit";
+
+    let unix = render_pg_pitr_prepare_runbook(
+        "pg_cluster",
+        prep,
+        2,
+        4,
+        covered,
+        Some(target),
+        "./restore-kit/",
+        false,
+    );
+    assert!(unix.contains(prep));
+    assert!(unix.contains("./restore-kit/restore-pitr.sh"));
+    assert!(unix.contains("Timeline: 2 | WAL segments: 4 | Target: 2026-12-21T10:12:30Z"));
+    assert!(unix.contains("tablespace"));
+    assert!(
+        !unix.contains("restore_command ="),
+        "pre-staging runbook must never emit relative restore_command paths"
+    );
+
+    let win = render_pg_pitr_prepare_runbook(
+        "pg_cluster",
+        prep,
+        2,
+        4,
+        covered,
+        None,
+        "./restore-kit",
+        true,
+    );
+    assert!(win.contains(prep));
+    assert!(win.contains(".\\restore-kit\\restore-pitr.ps1"));
+    assert!(win.contains("latest reachable (2026-12-21T10:15:00Z)"));
+    assert!(!win.contains("restore_command ="));
+}

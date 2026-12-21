@@ -2667,33 +2667,16 @@ pub(super) async fn wizard_disaster_plan_handler(
     if is_pg {
         match select_postgres_restore_strategy(&manifests, target_utc) {
             Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
-                let script = match generate_postgres_pitr_restore_script(
-                    "./restore-kit/basebackup/base.tar",
-                    "./restore-kit/wal_archive",
+                let script = render_pg_pitr_prepare_runbook(
+                    &db_name,
+                    &cli_command,
                     plan.base_backup.timeline_id,
+                    plan.wal_segments.len(),
+                    plan.covered_until_utc,
                     plan.target_utc,
-                    &[],
+                    "./restore-kit",
                     cfg!(windows),
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return Json(WizardDisasterPlanResponse {
-                            ok: false,
-                            engine: "postgresql".to_string(),
-                            covered_until_utc: plan
-                                .covered_until_utc
-                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                            steps: Vec::new(),
-                            total_archive_bytes: 0,
-                            limitation: None,
-                            restore_script: String::new(),
-                            cli_command,
-                            error: Some(format!("PITR restore script generation failed: {e}")),
-                            operation_id: op_id.to_string(),
-                        })
-                        .into_response();
-                    }
-                };
+                );
                 let mut steps = Vec::with_capacity(1 + plan.wal_segments.len());
                 let mut total_archive_bytes = 0u64;
                 let base_m = manifests
@@ -2746,7 +2729,10 @@ pub(super) async fn wizard_disaster_plan_handler(
                         .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
                     steps,
                     total_archive_bytes,
-                    limitation: None,
+                    limitation: Some(
+                        "PostgreSQL physical pg_basebackup + WAL PITR recovers an entire PGDATA cluster offline. Run Step 1 (`db2worm-restore prepare`) and execute the generated `restore-pitr.sh` / `restore-pitr.ps1` script from `./restore-kit` so canonical `wal_archive` paths and all user-defined tablespaces are preserved."
+                            .to_string(),
+                    ),
                     restore_script: script,
                     cli_command,
                     error: None,

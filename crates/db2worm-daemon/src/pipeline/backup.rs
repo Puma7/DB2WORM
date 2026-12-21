@@ -1958,9 +1958,11 @@ pub async fn archive_postgres_wal_segment_with_backend(
     };
     let disk_guard = DiskGuardConfig::with_min_free_gb(cfg.server.min_free_disk_gb, 200);
     let lzlab_archiver = if wal_ctx.recovery_parity_k.is_some() && cfg.lzlab.enabled_beta {
-        match resolve_lzlab_archiver(cfg) {
+        match resolve_lzlab_archiver(cfg, None, true) {
             Ok(Some(arch)) => {
-                ensure_lzlab_self_tested(&cfg.data_dir, &arch).await?;
+                ensure_lzlab_self_tested(&cfg.data_dir, &arch)
+                    .await
+                    .map_err(PipelineError::Producer)?;
                 Some(arch)
             }
             Ok(None) => {
@@ -1978,7 +1980,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
         archive_format,
         subfolder_per_database: wal_ctx.subfolder_per_database,
         recovery_parity_k: wal_ctx.recovery_parity_k,
-        lzlab_archiver: lzlab_archiver.as_ref(),
+        lzlab: lzlab_archiver,
         ..Default::default()
     };
 

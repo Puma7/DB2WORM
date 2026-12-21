@@ -335,7 +335,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                         &timeline.manifests,
                         Some(&timeline.manifest_dirs),
                         &plan,
-                        Some(archiver),
+                        archiver,
                         archive_password,
                         &work_dir,
                         &stage_hooks,

@@ -1941,7 +1941,7 @@ async fn execute_single_postgres_standby_db_with_progress(
                 target_database: target_db.to_string(),
                 sync_action: "error".to_string(),
                 applied_steps: 0,
-                covered_until_utc: Some(plan.covered_until_utc),
+                covered_until_utc: Some(plan.covered_until_utc.to_rfc3339()),
                 checkdb_ran: false,
                 checkdb_passed: None,
                 checkdb_summary: None,

@@ -434,17 +434,15 @@ pub(super) fn render_restore_page(
                                 "./restore-kit",
                                 uses_lzlab,
                             );
-                            let rendered = generate_postgres_pitr_restore_script(
-                                "./restore-kit/basebackup/base.tar",
-                                "./restore-kit/wal_archive",
+                            sql_preview = render_pg_pitr_prepare_runbook(
+                                db_for_cli,
+                                &prep_cmd,
                                 plan.base_backup.timeline_id,
+                                plan.wal_segments.len(),
+                                plan.covered_until_utc,
                                 plan.target_utc,
-                                &[],
+                                "./restore-kit",
                                 cfg!(windows),
-                            )
-                            .unwrap_or_else(|e| format!("# error: {e}"));
-                            sql_preview = format!(
-                                "# Step 1: Extract & verify PostgreSQL physical PITR kit (pg_basebackup + WAL) from WORM storage:\n#   {prep_cmd}\n\n{rendered}"
                             );
                         }
                         Ok(PgRestoreStrategy::LogicalDump(manifest)) => {

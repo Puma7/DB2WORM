@@ -34,10 +34,10 @@ use db2worm_notify::{
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, PgRestoreStrategy, build_mssql_best_reachable_from_manifests,
     build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
-    generate_postgres_pitr_restore_script, generate_postgres_restore_script,
-    generate_postgres_restore_script_with_options, has_postgres_pitr_manifests,
-    reconstruct_all_timelines, reconstruct_all_timelines_with_diagnostics,
-    select_pg_timeline_history_manifests, select_postgres_restore_strategy,
+    generate_postgres_restore_script, generate_postgres_restore_script_with_options,
+    has_postgres_pitr_manifests, reconstruct_all_timelines,
+    reconstruct_all_timelines_with_diagnostics, select_pg_timeline_history_manifests,
+    select_postgres_restore_strategy,
 };
 use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,7 @@ use crate::service::{render_systemd_unit, render_windows_service_commands};
 use crate::standby::{
     DisasterRestoreRequest, HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan,
     StandbyStateStore, build_standby_restore_plan, collect_host_health_snapshot,
-    configured_scripts_dir, validate_script_path_in_root,
+    configured_scripts_dir, render_pg_pitr_prepare_runbook, validate_script_path_in_root,
 };
 use crate::status::{
     build_database_chain_overview, collect_daemon_status_from_store, compute_next_runs,
@@ -1533,6 +1533,7 @@ struct RestoreDbOption {
     selected: bool,
 }
 
+#[derive(Clone)]
 struct RecoveryPointOption {
     timestamp_rfc3339: String,
     timestamp_url_encoded: String,

@@ -1255,14 +1255,14 @@ pub fn validate_multi_server_config_with_lzlab(
         }
         if !task.target_connection_id.trim().is_empty() {
             let key = task.target_connection_id.trim().to_ascii_lowercase();
-            match conn_enabled.get(&key) {
+            match conn_info.get(&key) {
                 None => {
                     return Err(format!(
                         "Restore task '{}' references unknown target_connection_id '{}'",
                         task.name, task.target_connection_id
                     ));
                 }
-                Some(false) if task.enabled => {
+                Some((false, _)) if task.enabled => {
                     return Err(format!(
                         "Enabled restore task '{}' references disabled target_connection_id '{}'",
                         task.name, task.target_connection_id
