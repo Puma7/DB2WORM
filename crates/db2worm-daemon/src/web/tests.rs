@@ -2997,7 +2997,17 @@ async fn wizards_keep_one_entry_per_server_and_preserve_customizations() {
     );
 
     // The next server gets its own password key; saved servers expose theirs to the wizard form.
-    assert_eq!(next_free_db_password_key(&after), "DB2WORM_DB_PASSWORD_2");
+    assert_eq!(
+        next_free_db_password_key(&after, DEFAULT_DB_PASSWORD_KEY),
+        "DB2WORM_DB_PASSWORD_2"
+    );
+    let mut with_hotspare = after.clone();
+    with_hotspare.connections[0].windows_auth = false;
+    with_hotspare.connections[0].password_env = Some(DEFAULT_HOTSPARE_PASSWORD_KEY.to_string());
+    assert_eq!(
+        next_free_db_password_key(&with_hotspare, DEFAULT_HOTSPARE_PASSWORD_KEY),
+        "DB2WORM_HOTSPARE_DB_PASSWORD_2"
+    );
     let html = client
         .get(format!("{base}/setup"))
         .send()

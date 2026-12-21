@@ -11,7 +11,8 @@
      data-s3-sk-env="{{ s3_secret_key_env }}"
      data-config-path="{{ pg_archive_config_path }}"
      data-catalog="{{ catalog_dbs_json }}"
-     data-next-db-pw-key="{{ next_db_pw_key }}"></div>
+     data-next-db-pw-key="{{ next_db_pw_key }}"
+     data-next-hotspare-pw-key="{{ next_hotspare_pw_key }}"></div>
 <div id="wizard-saved-connections" class="hidden">
   {% for c in connections %}
   <span data-engine="{{ c.engine_slug }}" data-host="{{ c.host }}" data-port="{{ c.port_input }}" data-instance="{{ c.instance_name }}" data-pw-env="{{ c.password_env }}"></span>
@@ -341,15 +342,15 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="field-grid-3" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="w1_db_host">Host</label>
-          <input id="w1_db_host" type="text" value="127.0.0.1" onchange="syncW1DbKey()" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="w1_db_host" type="text" value="127.0.0.1" onchange="syncDbKey('w1')" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="w1_db_port">{% if is_de %}Port (optional){% else %}Port (optional){% endif %}</label>
-          <input id="w1_db_port" type="number" onchange="syncW1DbKey()" min="1" max="65535" placeholder="1433 / 5432" />
+          <input id="w1_db_port" type="number" onchange="syncDbKey('w1')" min="1" max="65535" placeholder="1433 / 5432" />
         </div>
         <div class="field" id="w1_instance_wrap">
           <label class="field-label" for="w1_db_instance">{% if is_de %}MS SQL Instanz (optional){% else %}MS SQL Instance (optional){% endif %}</label>
-          <input id="w1_db_instance" type="text" onchange="syncW1DbKey()" placeholder="JTLWAWI" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="w1_db_instance" type="text" onchange="syncDbKey('w1')" placeholder="JTLWAWI" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="w1_db_user">{% if is_de %}Benutzername{% else %}Username{% endif %}</label>
@@ -357,7 +358,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="field">
           <label class="field-label" for="w1_db_pw_env">{% if is_de %}Tresor-/Env-Schlüsselname{% else %}Vault / Env Secret Key{% endif %}</label>
-          <input id="w1_db_pw_env" type="text" value="{{ next_db_pw_key }}" oninput="w1DbKeyManuallyEdited = true" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          <input id="w1_db_pw_env" type="text" value="{{ next_db_pw_key }}" oninput="dbKeyManuallyEdited.w1 = true" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="w1_db_pw_val">{% if is_de %}Passwort (Tresor / Test){% else %}Password (Vault / Test){% endif %}</label>
@@ -950,13 +951,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <option value="postgresql">PostgreSQL (14+)</option>
           </select>
         </div>
-        <div class="field"><label class="field-label" for="w2_db_host">Host</label><input id="w2_db_host" type="text" value="127.0.0.1" /></div>
-        <div class="field"><label class="field-label" for="w2_db_port">Port (optional)</label><input id="w2_db_port" type="number" min="1" max="65535" placeholder="1433 / 5432" /></div>
-        <div class="field" id="w2_instance_wrap"><label class="field-label" for="w2_db_instance">MS SQL Instance</label><input id="w2_db_instance" type="text" placeholder="HOTSPARE" /></div>
+        <div class="field"><label class="field-label" for="w2_db_host">Host</label><input id="w2_db_host" onchange="syncDbKey('w2')" type="text" value="127.0.0.1" /></div>
+        <div class="field"><label class="field-label" for="w2_db_port">Port (optional)</label><input id="w2_db_port" onchange="syncDbKey('w2')" type="number" min="1" max="65535" placeholder="1433 / 5432" /></div>
+        <div class="field" id="w2_instance_wrap"><label class="field-label" for="w2_db_instance">MS SQL Instance</label><input id="w2_db_instance" onchange="syncDbKey('w2')" type="text" placeholder="HOTSPARE" /></div>
         <div class="field"><label class="field-label" for="w2_db_user">{% if is_de %}Restore-Login{% else %}Restore Login{% endif %}</label><input id="w2_db_user" type="text" placeholder="db2worm_restore" oninput="autoUncheckWinAuth('w2')" /></div>
         <div class="field">
           <label class="field-label" for="w2_db_pw_env">{% if is_de %}Tresor-Key{% else %}Vault Key{% endif %}</label>
-          <input id="w2_db_pw_env" type="text" value="DB2WORM_HOTSPARE_DB_PASSWORD" />
+          <input id="w2_db_pw_env" type="text" value="{{ next_hotspare_pw_key }}" oninput="dbKeyManuallyEdited.w2 = true" />
         </div>
       </div>
       <div class="pw-input-row" style="margin-top:10px;">
@@ -1717,7 +1718,7 @@ ELSE
     document.getElementById('w1_verify_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1-pg-mode-wrap')?.classList.toggle('hidden', eng !== 'postgresql');
     syncW1PgPitrUi();
-    syncW1DbKey();
+    syncDbKey('w1');
     updateW1WormEstimate();
   }
 
@@ -1797,21 +1798,42 @@ ELSE
     }
   })();
 
-  let w1DbKeyManuallyEdited = false;
+  const dbKeyManuallyEdited = { w1: false, w2: false };
 
   // Suggests the Vault key for the entered server: a saved server keeps its own key, a new server
   // gets a free one, so its password never overwrites the password of another server.
-  function syncW1DbKey() {
-    const keyEl = document.getElementById('w1_db_pw_env');
-    if (!keyEl || w1DbKeyManuallyEdited) return;
-    const val = function (id) { return (document.getElementById(id)?.value || '').trim().toLowerCase(); };
+  function syncDbKey(prefix) {
+    const keyEl = document.getElementById(prefix + '_db_pw_env');
+    if (!keyEl || dbKeyManuallyEdited[prefix]) return;
+    const val = function (id) { return (document.getElementById(prefix + id)?.value || '').trim().toLowerCase(); };
     const match = Array.from(document.querySelectorAll('#wizard-saved-connections span')).find(function (c) {
-      return (c.dataset.engine || '') === val('w1_engine')
-        && (c.dataset.host || '').toLowerCase() === val('w1_db_host')
-        && (c.dataset.port || '') === val('w1_db_port')
-        && (c.dataset.instance || '').toLowerCase() === val('w1_db_instance');
+      return (c.dataset.engine || '') === val('_engine')
+        && (c.dataset.host || '').toLowerCase() === val('_db_host')
+        && (c.dataset.port || '') === val('_db_port')
+        && (c.dataset.instance || '').toLowerCase() === (val('_engine') === 'mssql' ? val('_db_instance') : '');
     });
-    keyEl.value = match ? (match.dataset.pwEnv || 'DB2WORM_DB_PASSWORD') : (BOOT.dataset.nextDbPwKey || 'DB2WORM_DB_PASSWORD');
+    const nextFree = prefix === 'w2' ? BOOT.dataset.nextHotsparePwKey : BOOT.dataset.nextDbPwKey;
+    keyEl.value = match ? (match.dataset.pwEnv || 'DB2WORM_DB_PASSWORD') : nextFree;
+  }
+
+  // Re-reads saved servers and free keys after a wizard saved one, so the next server configured
+  // without a page reload does not get the key that was just assigned.
+  async function refreshDbKeySuggestions() {
+    try {
+      const resp = await fetch('/setup');
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const doc = new DOMParser().parseFromString(await resp.text(), 'text/html');
+      const fresh = doc.getElementById('wizard-saved-connections');
+      const boot = doc.getElementById(BOOT.id);
+      if (!fresh || !boot) throw new Error('unexpected response');
+      document.getElementById('wizard-saved-connections').replaceWith(document.adoptNode(fresh));
+      BOOT.dataset.nextDbPwKey = boot.dataset.nextDbPwKey;
+      BOOT.dataset.nextHotsparePwKey = boot.dataset.nextHotsparePwKey;
+      dbKeyManuallyEdited.w1 = false;
+      dbKeyManuallyEdited.w2 = false;
+      syncDbKey('w1');
+      syncDbKey('w2');
+    } catch (e) { console.warn('Could not refresh password key suggestions: ' + e); }
   }
 
   function autoUncheckWinAuth(prefix) {
@@ -1837,6 +1859,7 @@ ELSE
     document.getElementById('w2_trust_wrap')?.classList.toggle('hidden', !isMsSql);
     document.getElementById('w2-lp-mssql-box')?.classList.toggle('hidden', !isMsSql);
     document.getElementById('w2-lp-pg-box')?.classList.toggle('hidden', isMsSql);
+    syncDbKey('w2');
   }
 
   function selectGuideOs(group, os) {
@@ -2753,7 +2776,10 @@ ELSE
         const confirmWrap = document.getElementById('w1-worm-confirm-wrap');
         if (confirmWrap) confirmWrap.classList.remove('hidden');
       }
-      if (d.ok) wizardVaultedPasswords.clear();
+      if (d.ok) {
+        wizardVaultedPasswords.clear();
+        await refreshDbKeySuggestions();
+      }
       if (d.ok && Array.isArray(d.job_ids) && d.job_ids.length) {
         pollBackgroundJob(d.job_ids[0], 'w1-apply-res');
       }
@@ -2795,7 +2821,10 @@ ELSE
         start_initial_sync: !!document.getElementById('w2_start_now')?.checked
       });
       showBox('w2-apply-res', !!d.ok, d.summary || 'Done', ['server_role=' + d.server_role, 'op=' + d.operation_id]);
-      if (d.ok) wizardVaultedPasswords.clear();
+      if (d.ok) {
+        wizardVaultedPasswords.clear();
+        await refreshDbKeySuggestions();
+      }
       if (d.ok && Array.isArray(d.job_ids) && d.job_ids.length) {
         pollBackgroundJob(d.job_ids[0], 'w2-apply-res');
       }
@@ -2982,8 +3011,8 @@ ELSE
       document.getElementById('w1_db_instance').value = srv.instance_name || '';
       const winCb = document.getElementById('w1_win_auth');
       if (winCb) winCb.checked = !!srv.suggested_windows_auth;
-      w1DbKeyManuallyEdited = false;
-      syncW1DbKey();
+      dbKeyManuallyEdited.w1 = false;
+      syncDbKey('w1');
       setW1Step(2);
       showBox(
         'w1-prefill-notice',
@@ -3001,6 +3030,8 @@ ELSE
       document.getElementById('w2_db_host').value = srv.host || '127.0.0.1';
       document.getElementById('w2_db_port').value = srv.port ? String(srv.port) : '';
       document.getElementById('w2_db_instance').value = srv.instance_name || '';
+      dbKeyManuallyEdited.w2 = false;
+      syncDbKey('w2');
       const winCb = document.getElementById('w2_win_auth');
       if (winCb) winCb.checked = !!srv.suggested_windows_auth;
       showBox('w2-db-res', true, (IS_DE ? 'Hotspare-Server übernommen: ' : 'Hotspare target pre-filled: ') + srv.display_name, []);
@@ -3083,7 +3114,7 @@ ELSE
     selectGuideOs('w3', initialOs);
     loadLocalDbServers(false);
     toggleW1EncryptUi();
-    syncW1DbKey();
+    syncDbKey('w1');
     toggleW2EngineFields();
     toggleW3QcEngineFields();
     syncWizTsIp('w1');

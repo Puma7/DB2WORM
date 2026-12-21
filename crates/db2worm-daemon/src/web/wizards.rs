@@ -77,6 +77,7 @@ pub(super) struct SetupTemplate {
     pub(super) telegram_secret_ready: bool,
     pub(super) db_secret_ready: bool,
     pub(super) next_db_pw_key: String,
+    pub(super) next_hotspare_pw_key: String,
     pub(super) connections: Vec<DbmsConnectionView>,
     pub(super) catalog_dbs_json: String,
     pub(super) pg_archive_config_path: String,
@@ -303,7 +304,9 @@ pub(super) async fn setup_wizards_handler(
         .unwrap_or_default();
 
     let catalog_dbs_json = serde_json::to_string(&catalog_dbs).unwrap_or_else(|_| "[]".to_string());
-    let next_db_pw_key = next_free_db_password_key(&cfg_for_bg);
+    let next_db_pw_key = next_free_db_password_key(&cfg_for_bg, DEFAULT_DB_PASSWORD_KEY);
+    let next_hotspare_pw_key =
+        next_free_db_password_key(&cfg_for_bg, DEFAULT_HOTSPARE_PASSWORD_KEY);
     let tmpl = SetupTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -403,6 +406,7 @@ pub(super) async fn setup_wizards_handler(
         telegram_secret_ready: vault_snap.source_for(&tg_env).is_configured(),
         db_secret_ready: vault_snap.source_for(&next_db_pw_key).is_configured(),
         next_db_pw_key,
+        next_hotspare_pw_key,
         connections: build_connection_views_with_vault(&cfg_for_bg, &vault_snap),
         catalog_dbs_json,
         pg_archive_config_path: resolve_absolute_config_path_display(&state.config_path),
@@ -694,9 +698,9 @@ pub(super) async fn wizard_doctor_handler(
         .then(|| clean_opt(req.instance_name))
         .flatten();
     let default_pw_key = if wiz_mode == "hotspare" {
-        "DB2WORM_HOTSPARE_DB_PASSWORD"
+        DEFAULT_HOTSPARE_PASSWORD_KEY
     } else {
-        "DB2WORM_DB_PASSWORD"
+        DEFAULT_DB_PASSWORD_KEY
     };
     let pw_env = clean_opt(req.password_env).or_else(|| Some(default_pw_key.to_string()));
     if let Some(ref env_name) = pw_env
@@ -1613,15 +1617,17 @@ fn wizard_hotspare_task_id(cfg: &DaemonConfig, conn_id: &str) -> String {
     wizard_entry_id(WIZARD_HOTSPARE_TASK_ID, conn_id, &existing)
 }
 
-/// Returns `DB2WORM_DB_PASSWORD`, or the next free `DB2WORM_DB_PASSWORD_<n>` when saved connections
-/// already use it, so onboarding a second server never overwrites the first server's password.
-pub(super) fn next_free_db_password_key(cfg: &DaemonConfig) -> String {
-    const DEFAULT_KEY: &str = "DB2WORM_DB_PASSWORD";
+pub(super) const DEFAULT_DB_PASSWORD_KEY: &str = "DB2WORM_DB_PASSWORD";
+pub(super) const DEFAULT_HOTSPARE_PASSWORD_KEY: &str = "DB2WORM_HOTSPARE_DB_PASSWORD";
+
+/// Returns `base_key`, or the next free `<base_key>_<n>` when saved connections already use it, so
+/// onboarding a second server never overwrites the first server's password.
+pub(super) fn next_free_db_password_key(cfg: &DaemonConfig, base_key: &str) -> String {
     let in_use = |key: &str| {
         let matches = |env: Option<&str>| {
             env.map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_KEY)
+                .unwrap_or(DEFAULT_DB_PASSWORD_KEY)
                 .eq_ignore_ascii_case(key)
         };
         cfg.connections
@@ -1632,10 +1638,10 @@ pub(super) fn next_free_db_password_key(cfg: &DaemonConfig) -> String {
                 .iter()
                 .any(|d| !d.windows_auth && matches(d.password_env.as_deref()))
     };
-    let mut key = DEFAULT_KEY.to_string();
+    let mut key = base_key.to_string();
     let mut n = 2u32;
     while in_use(&key) {
-        key = format!("{DEFAULT_KEY}_{n}");
+        key = format!("{base_key}_{n}");
         n += 1;
     }
     key
