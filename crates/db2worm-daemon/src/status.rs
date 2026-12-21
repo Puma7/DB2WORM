@@ -2247,6 +2247,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut pg_wal2_pre = mk_row(
             BackupKind::Log,
@@ -2270,6 +2271,7 @@ mod tests {
             last_commit_utc: Some(now - chrono::Duration::hours(2) - chrono::Duration::minutes(6)),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let commit_ts = now - chrono::Duration::minutes(30);
         let mut pg_wal3 = mk_row(
@@ -2293,6 +2295,7 @@ mod tests {
             last_commit_utc: Some(commit_ts),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let intact_pg = build_database_chain_overview(
             &[pg_wal2_pre, pg_full.clone(), pg_wal3.clone()],
@@ -2482,6 +2485,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4 * GIB),
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         };
         store
@@ -2500,6 +2504,7 @@ mod tests {
             last_commit_utc: Some(now - chrono::Duration::minutes(5)),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         store
             .record_backup(

@@ -73,6 +73,10 @@ pub struct PgPitrMetadata {
     /// Optional verified latest transaction commit timestamp recorded inside this WAL segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_commit_utc: Option<DateTime<Utc>>,
+    /// `true` when `pg_waldump` read this WAL segment completely. Only then does a missing
+    /// `last_commit_utc` prove that the segment holds no commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wal_commits_inspected: bool,
     /// Aggregate uncompressed byte size across ALL members bundled in a physical `FULL`
     /// `pg_basebackup` archive (`base.tar` + `pg_wal.tar` + `backup_manifest` + `<oid>.tar`
     /// tablespaces) so restore extraction limits and disk checks budget multi-GiB tablespaces.

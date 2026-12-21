@@ -2810,7 +2810,10 @@ pub(super) async fn wizard_disaster_plan_handler(
                         codec_badge: format_manifest_codec_badge(wm),
                     });
                 }
-                for (_, hm) in select_pg_timeline_history_manifests(&manifests) {
+                for (_, hm) in select_pg_timeline_history_manifests(
+                    &manifests,
+                    plan.base_backup.system_identifier,
+                ) {
                     total_archive_bytes = total_archive_bytes.saturating_add(hm.archive_size_bytes);
                     steps.push(WizardDisasterPlanStep {
                         kind: "HISTORY".to_string(),

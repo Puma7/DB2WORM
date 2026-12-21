@@ -1487,13 +1487,24 @@ pub fn select_postgres_best_reachable_strategy(
 
 /// Collects the latest archived PostgreSQL timeline-history manifests (`<8-hex>.history`) so
 /// `wal_archive/` includes timeline history files needed during multi-timeline PITR recovery.
+/// Clusters number their timelines independently, so files of another cluster than
+/// `base_system_identifier` are left out and files of the same cluster win over unlabelled ones.
 #[must_use]
 pub fn select_pg_timeline_history_manifests(
     manifests: &[BackupManifest],
+    base_system_identifier: Option<u64>,
 ) -> Vec<(String, &BackupManifest)> {
+    let identifier = |m: &BackupManifest| m.pg_pitr.as_ref().and_then(|p| p.system_identifier);
+    let rank = |m: &BackupManifest| (identifier(m) == base_system_identifier, m.created_at_utc);
     let mut by_name: BTreeMap<String, &BackupManifest> = BTreeMap::new();
     for m in manifests {
-        if m.engine != DatabaseEngine::PostgreSql || m.backup_kind != BackupKind::Log {
+        if m.engine != DatabaseEngine::PostgreSql
+            || m.backup_kind != BackupKind::Log
+            || !db2worm_db_postgres::pg_system_identifiers_compatible(
+                identifier(m),
+                base_system_identifier,
+            )
+        {
             continue;
         }
         if let Some(aux) = m
@@ -1504,7 +1515,7 @@ pub fn select_pg_timeline_history_manifests(
         {
             let canonical = format!("{}.history", stem.to_ascii_uppercase());
             match by_name.get(&canonical) {
-                Some(prev) if prev.created_at_utc >= m.created_at_utc => {}
+                Some(prev) if rank(prev) >= rank(m) => {}
                 _ => {
                     by_name.insert(canonical, m);
                 }
@@ -1605,7 +1616,8 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
             .ok_or_else(|| RestoreError::NoManifestsFound(seg.path.clone()))?;
         wal_pairs.push((seg.file_name.clone(), wm));
     }
-    let history_pairs = select_pg_timeline_history_manifests(manifests);
+    let history_pairs =
+        select_pg_timeline_history_manifests(manifests, plan.base_backup.system_identifier);
     let wal_files_staged = wal_pairs.len();
     let history_files_staged = history_pairs.len();
     let staged_archive_items: Vec<(String, &BackupManifest)> =
@@ -3873,6 +3885,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(base_bytes.len() as u64 + 1024),
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         let m_wal1 = mk_pg_m(
@@ -3891,6 +3904,7 @@ mod tests {
                 last_commit_utc: Some(t1),
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         let m_wal2 = mk_pg_m(
@@ -3909,6 +3923,7 @@ mod tests {
                 last_commit_utc: Some(t2),
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         let m_hist_old = mk_pg_m(
@@ -3927,6 +3942,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         let m_hist_new = mk_pg_m(
@@ -3945,6 +3961,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         let m_bkp_hist = mk_pg_m(
@@ -3963,6 +3980,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
 
@@ -4121,13 +4139,36 @@ mod tests {
             m_hist_new.clone(),
         ];
         let hist_rev_input = [m_hist_new.clone(), m_hist_old.clone(), m_bkp_hist.clone()];
-        let hist_fwd = select_pg_timeline_history_manifests(&hist_fwd_input);
-        let hist_rev = select_pg_timeline_history_manifests(&hist_rev_input);
+        let hist_fwd = select_pg_timeline_history_manifests(&hist_fwd_input, None);
+        let hist_rev = select_pg_timeline_history_manifests(&hist_rev_input, None);
         assert_eq!(hist_fwd.len(), 1);
         assert_eq!(hist_fwd[0].0, "0000000A.history");
         assert_eq!(hist_fwd[0].1.archive_file_name, "h_new.history");
         assert_eq!(hist_rev.len(), 1);
         assert_eq!(hist_rev[0].1.archive_file_name, "h_new.history");
+
+        let labelled = |m: &BackupManifest, name: &str, id: u64| {
+            let mut m = m.clone();
+            m.archive_file_name = name.to_string();
+            m.pg_pitr.as_mut().unwrap().system_identifier = Some(id);
+            m
+        };
+        let selected = |input: &[BackupManifest], id| {
+            select_pg_timeline_history_manifests(input, id)
+                .into_iter()
+                .map(|(_, m)| m.archive_file_name.clone())
+                .collect::<Vec<_>>()
+        };
+        let own = labelled(&m_hist_old, "own.history", 1);
+        let foreign = labelled(&m_hist_new, "foreign.history", 2);
+        for input in [
+            [own.clone(), m_hist_new.clone(), foreign.clone()],
+            [foreign.clone(), m_hist_new.clone(), own.clone()],
+        ] {
+            assert_eq!(selected(&input, Some(1)), ["own.history"]);
+            assert_eq!(selected(&input, Some(3)), ["h_new.history"]);
+        }
+        assert!(selected(std::slice::from_ref(&foreign), Some(1)).is_empty());
 
         // Custom 64 MiB segsize wraparound (`0x3F -> 0x00`) in `build_postgres_pitr_plan_from_manifests`
         let mut base_64m = m_base.clone();
@@ -4141,6 +4182,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut wal_3f = m_wal1.clone();
         wal_3f.pg_pitr = Some(db2worm_core::PgPitrMetadata {
@@ -4153,6 +4195,7 @@ mod tests {
             last_commit_utc: Some(t1),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut wal_00 = m_wal2.clone();
         wal_00.pg_pitr = Some(db2worm_core::PgPitrMetadata {
@@ -4165,6 +4208,7 @@ mod tests {
             last_commit_utc: Some(t2),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let plan_64m = build_postgres_pitr_plan_from_manifests(
             &[fake_mssql, logical_before.clone(), base_64m, wal_3f, wal_00],
@@ -4285,6 +4329,7 @@ mod tests {
             last_commit_utc: Some(t3),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let post_gap_set = [
             m_base.clone(),

@@ -834,6 +834,7 @@ impl BackupProducer for PostgresBackupProducer {
                     last_commit_utc: None,
                     total_uncompressed_bytes: Some(total_uncompressed_bytes),
                     system_identifier,
+                    wal_commits_inspected: false,
                 }),
             });
         }

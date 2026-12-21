@@ -495,7 +495,10 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 };
                 match pg_strategy {
                     PgRestoreStrategy::PhysicalPitr(plan) => {
-                        let history_manifests = select_pg_timeline_history_manifests(&tl.manifests);
+                        let history_manifests = select_pg_timeline_history_manifests(
+                            &tl.manifests,
+                            plan.base_backup.system_identifier,
+                        );
                         let mut selected_manifests: Vec<&_> = tl
                             .manifests
                             .iter()

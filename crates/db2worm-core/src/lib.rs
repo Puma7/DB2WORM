@@ -1170,6 +1170,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096 + 4096),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         assert!(mssql_with_pitr.validate().is_err());
 
@@ -1264,6 +1265,7 @@ mod tests {
             last_commit_utc: Some(now),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         assert!(pg_log.validate().is_ok());
 
@@ -1287,6 +1289,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         assert!(pg_hist.validate().is_ok());
 
@@ -1322,6 +1325,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         assert!(pg_bkp.validate().is_ok());
         let mut pg_partial = pg_bkp.clone();

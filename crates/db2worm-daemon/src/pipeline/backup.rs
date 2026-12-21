@@ -2003,7 +2003,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
             {
                 pg_tool_cfg.pg_bin_dir = Some(bin_dir);
             }
-            let commit_ts =
+            let scan =
                 db2worm_db_postgres::extract_pg_wal_last_commit_utc(&pg_tool_cfg, wal_path).await;
             (
                 PgPitrMetadata {
@@ -2013,11 +2013,12 @@ pub async fn archive_postgres_wal_segment_with_backend(
                     wal_segment_name: Some(canonical_name.clone()),
                     auxiliary_file_name: None,
                     wal_segsize_bytes: Some(wal_segsize),
-                    last_commit_utc: commit_ts,
+                    last_commit_utc: scan.last_commit_utc,
                     total_uncompressed_bytes: None,
                     system_identifier,
+                    wal_commits_inspected: scan.inspected,
                 },
-                commit_ts,
+                scan.last_commit_utc,
             )
         }
         db2worm_db_postgres::PgArchiveFileKind::BackupHistory { .. }
@@ -2033,6 +2034,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier,
+                wal_commits_inspected: false,
             },
             None,
         ),

@@ -402,7 +402,10 @@ pub(super) fn render_restore_page(
                                     codec_badge: format_manifest_codec_badge(matched),
                                 });
                             }
-                            for (_, hm) in select_pg_timeline_history_manifests(&manifests) {
+                            for (_, hm) in select_pg_timeline_history_manifests(
+                                &manifests,
+                                plan.base_backup.system_identifier,
+                            ) {
                                 if hm.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1)
                                     || hm.recovery_sidecar.is_some()
                                 {

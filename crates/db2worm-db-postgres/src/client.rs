@@ -1611,26 +1611,37 @@ pub async fn restore_database_and_verify(
     probe_args.insert(0, "--schema-only".to_string());
     let probe_res = run_pg_command(cfg, "pg_restore", &probe_args, true).await;
     drop_database_force(cfg, &stage_db, &quoted_stage).await?;
-    let ownership = match probe_res {
+    let warn_skipped_ownership = |err: &PgError| {
+        warn!(
+            target_db = %target_db,
+            error = %err,
+            "Restoring without owners and GRANTs because the target server lacks a role or privilege. Next step: create the roles (see the globals.sql of the backup) and sync again, or grant access manually"
+        );
+    };
+    let mut ownership = match probe_res {
         Ok(()) => PgOwnership::Keep,
         Err(err) if is_pg_role_error(&err) => {
-            warn!(
-                target_db = %target_db,
-                error = %err,
-                "Restoring without owners and GRANTs because the target server lacks a role or privilege. Next step: create the roles (see the globals.sql of the backup) and sync again, or grant access manually"
-            );
+            warn_skipped_ownership(&err);
             PgOwnership::Skip
         }
         Err(err) => return Err(err),
     };
-    let locale_kept =
-        create_marked_stage_database(cfg, &stage_db, &quoted_stage, &definition).await?;
-
-    let restore_args = build_pg_restore_live_args(cfg, &stage_db, dump_file, ownership);
-    if let Err(err) = run_pg_command(cfg, "pg_restore", &restore_args, true).await {
-        let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
-        return Err(err);
-    }
+    let locale_kept = loop {
+        let locale_kept =
+            create_marked_stage_database(cfg, &stage_db, &quoted_stage, &definition).await?;
+        let restore_args = build_pg_restore_live_args(cfg, &stage_db, dump_file, ownership);
+        let Err(err) = run_pg_command(cfg, "pg_restore", &restore_args, true).await else {
+            break locale_kept;
+        };
+        let drop_res = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+        // Owners and GRANTs of large objects are data entries, so the schema probe misses them.
+        if ownership == PgOwnership::Skip || !is_pg_role_error(&err) {
+            return Err(err);
+        }
+        drop_res?;
+        warn_skipped_ownership(&err);
+        ownership = PgOwnership::Skip;
+    };
     if ownership == PgOwnership::Keep
         && let Some(owner) = &definition.owner
         && let Err(err) = run_psql_admin_sql(
@@ -1847,7 +1858,15 @@ fn list_versioned_pg_tools(exe: &str) -> Vec<PathBuf> {
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-async fn run_pg_waldump_once(bin: &Path, wal_path: &Path) -> (bool, Option<DateTime<Utc>>) {
+/// Result of reading the commit records of one WAL segment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PgWalCommitScan {
+    /// The whole segment was read. `false` when `pg_waldump` is missing, failed or timed out.
+    pub inspected: bool,
+    pub last_commit_utc: Option<DateTime<Utc>>,
+}
+
+async fn run_pg_waldump_once(bin: &Path, wal_path: &Path) -> PgWalCommitScan {
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
     let mut cmd = Command::new(bin);
@@ -1867,10 +1886,10 @@ async fn run_pg_waldump_once(bin: &Path, wal_path: &Path) -> (bool, Option<DateT
     .kill_on_drop(true);
 
     let Ok(mut child) = cmd.spawn() else {
-        return (false, None);
+        return PgWalCommitScan::default();
     };
     let Some(stdout) = child.stdout.take() else {
-        return (false, None);
+        return PgWalCommitScan::default();
     };
     let scan_fut = async move {
         let mut reader = BufReader::new(stdout);
@@ -1888,12 +1907,14 @@ async fn run_pg_waldump_once(bin: &Path, wal_path: &Path) -> (bool, Option<DateT
             }
             line.clear();
         }
-        let ok = child.wait().await.is_ok_and(|s| s.success());
-        (ok, latest)
+        PgWalCommitScan {
+            inspected: child.wait().await.is_ok_and(|s| s.success()),
+            last_commit_utc: latest,
+        }
     };
     tokio::time::timeout(Duration::from_secs(15), scan_fut)
         .await
-        .unwrap_or((false, None))
+        .unwrap_or_default()
 }
 
 /// Best-effort extracts the latest verified transaction `COMMIT` UTC timestamp from a PostgreSQL
@@ -1901,14 +1922,11 @@ async fn run_pg_waldump_once(bin: &Path, wal_path: &Path) -> (bool, Option<DateT
 /// When `cfg.pg_bin_dir` is unset and the default `pg_waldump` exits non-zero (e.g. XLP_MAGIC
 /// cross-major mismatch on a multi-version PostgreSQL host), probes installed versioned
 /// `pg_waldump` binaries cleanly until one succeeds.
-pub async fn extract_pg_wal_last_commit_utc(
-    cfg: &PgConfig,
-    wal_path: &Path,
-) -> Option<DateTime<Utc>> {
+pub async fn extract_pg_wal_last_commit_utc(cfg: &PgConfig, wal_path: &Path) -> PgWalCommitScan {
     let primary = cfg.resolve_tool("pg_waldump");
-    let (ok, latest) = run_pg_waldump_once(&primary, wal_path).await;
-    if ok || latest.is_some() {
-        return latest;
+    let scan = run_pg_waldump_once(&primary, wal_path).await;
+    if scan.inspected || scan.last_commit_utc.is_some() {
+        return scan;
     }
     #[cfg(unix)]
     if cfg.pg_bin_dir.is_none() {
@@ -1916,13 +1934,13 @@ pub async fn extract_pg_wal_last_commit_utc(
             if cand == primary {
                 continue;
             }
-            let (cand_ok, cand_ts) = run_pg_waldump_once(&cand, wal_path).await;
-            if cand_ok || cand_ts.is_some() {
-                return cand_ts;
+            let scan = run_pg_waldump_once(&cand, wal_path).await;
+            if scan.inspected || scan.last_commit_utc.is_some() {
+                return scan;
             }
         }
     }
-    None
+    PgWalCommitScan::default()
 }
 
 /// Validates PostgreSQL `backup_manifest` header & trailing checksum by reading only the first

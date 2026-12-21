@@ -3226,6 +3226,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let wal02_pre_base = mk_pg(
@@ -3241,6 +3242,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let wal02_tl2 = mk_pg(
@@ -3256,6 +3258,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let hist_expired = mk_pg(
@@ -3271,6 +3274,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let bkp_expired = mk_pg(
@@ -3286,6 +3290,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let retained_base = mk_pg(
@@ -3301,6 +3306,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4096),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let fresh_base = mk_pg(
@@ -3316,6 +3322,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4096),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
 
@@ -3356,6 +3363,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4096),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let expired_anchor_base = mk_pg(
@@ -3371,6 +3379,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4096),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let wal03_bridge = mk_pg(
@@ -3386,6 +3395,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let wal04_bridge = mk_pg(
@@ -3401,6 +3411,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let wal05_retained = mk_pg(
@@ -3416,6 +3427,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         let plan2 = plan_retention(
@@ -3459,6 +3471,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4096),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         );
         fresh_copy_only_base.is_copy_only = true;
@@ -3513,6 +3526,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
             system_identifier: None,
+            wal_commits_inspected: false,
         };
         let mk_wal_meta = |tl: u32, wal: &str, commit: Option<chrono::DateTime<Utc>>| {
             db2worm_core::PgPitrMetadata {
@@ -3525,6 +3539,7 @@ mod tests {
                 last_commit_utc: commit,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }
         };
 
@@ -3788,6 +3803,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4096),
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         let wal_02 = mk_pg(
@@ -3806,6 +3822,7 @@ mod tests {
                 last_commit_utc: Some(now - Duration::minutes(119)),
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         let wal_03 = mk_pg(
@@ -3824,6 +3841,7 @@ mod tests {
                 last_commit_utc: Some(commit_03),
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         let wal_05_detached = mk_pg(
@@ -3842,6 +3860,7 @@ mod tests {
                 last_commit_utc: Some(commit_05),
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         store
@@ -3874,6 +3893,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4096),
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         store
@@ -3918,6 +3938,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(4096),
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         locked_base.worm_lock_until_utc = Some(lock_late);
@@ -3937,6 +3958,7 @@ mod tests {
                 last_commit_utc: Some(now - Duration::minutes(80)),
                 total_uncompressed_bytes: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             }),
         );
         locked_wal.worm_lock_until_utc = Some(lock_early);

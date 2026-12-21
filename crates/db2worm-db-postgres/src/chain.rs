@@ -33,6 +33,9 @@ pub struct PgWalSegmentInfo {
     /// Verified latest transaction commit timestamp recorded inside this WAL segment (#19).
     #[serde(default)]
     pub last_commit_utc: Option<DateTime<Utc>>,
+    /// Whether the segment was read completely, see `PgPitrMetadata::wal_commits_inspected`.
+    #[serde(default)]
+    pub wal_commits_inspected: bool,
     /// Cluster `system_identifier` from the segment header, unknown for older archives.
     #[serde(default)]
     pub system_identifier: Option<u64>,
@@ -52,15 +55,16 @@ pub struct PgRestorePlan {
 }
 
 impl PgRestorePlan {
-    /// Latest point in time for which the archive demonstrably kept up. Trailing segments without
-    /// any commit prove that archiving works on an idle cluster, so their arrival time counts. A
-    /// trailing segment that does contain commits counts only up to its last commit, which keeps
-    /// delayed archiving visible (#19).
+    /// Latest point in time for which the archive demonstrably kept up. Trailing segments that were
+    /// read completely and hold no commit prove that archiving works on an idle cluster, so their
+    /// arrival time counts. A trailing segment that contains commits counts only up to its last
+    /// commit, and one that could not be read counts for nothing, which keeps delayed archiving
+    /// visible (#19).
     #[must_use]
     pub fn archive_current_until_utc(&self) -> DateTime<Utc> {
         self.wal_segments
             .last()
-            .filter(|seg| seg.last_commit_utc.is_none())
+            .filter(|seg| seg.wal_commits_inspected && seg.last_commit_utc.is_none())
             .map_or(self.covered_until_utc, |seg| {
                 self.covered_until_utc.max(seg.archived_at_utc)
             })
@@ -125,6 +129,7 @@ pub fn extract_pg_pitr_chain_inputs(
                         archived_at_utc: m.created_at_utc,
                         last_commit_utc: pitr.last_commit_utc,
                         system_identifier: pitr.system_identifier,
+                        wal_commits_inspected: pitr.wal_commits_inspected,
                     });
                 }
             }

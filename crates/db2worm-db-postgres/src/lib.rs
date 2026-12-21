@@ -16,7 +16,7 @@ pub use chain::{
 pub use client::{
     DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER,
     PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo, PgDumpDatabaseDefinition,
-    PgHotsparePreSwapPlan, PgHotspareSlotState, PgOwnership, PgTargetDbOwnership,
+    PgHotsparePreSwapPlan, PgHotspareSlotState, PgOwnership, PgTargetDbOwnership, PgWalCommitScan,
     build_pg_basebackup_args, build_pg_dump_args, build_pg_dumpall_globals_args,
     build_pg_dumpall_globals_no_passwords_args, build_pg_restore_live_args,
     build_pg_restore_verify_args, build_pg_verifybackup_args, build_psql_cluster_size_args,
@@ -111,6 +111,7 @@ mod tests {
                 archived_at_utc: utc(1, 55),
                 last_commit_utc: Some(utc(1, 55)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
@@ -118,6 +119,7 @@ mod tests {
                 archived_at_utc: utc(2, 1),
                 last_commit_utc: Some(utc(2, 1)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000000".to_string(),
@@ -125,6 +127,7 @@ mod tests {
                 archived_at_utc: utc(2, 15),
                 last_commit_utc: Some(utc(2, 15)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000001".to_string(),
@@ -132,6 +135,7 @@ mod tests {
                 archived_at_utc: utc(2, 30),
                 last_commit_utc: Some(utc(2, 30)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         ];
 
@@ -150,6 +154,7 @@ mod tests {
                 archived_at_utc: utc(4, 0),
                 last_commit_utc: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
@@ -157,6 +162,7 @@ mod tests {
                 archived_at_utc: utc(4, 0),
                 last_commit_utc: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         ];
         assert!(matches!(
@@ -184,6 +190,7 @@ mod tests {
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: Some(utc(1, 55)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
@@ -191,6 +198,7 @@ mod tests {
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: Some(utc(2, 0)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         ];
         let pre_base_plan =
@@ -205,6 +213,7 @@ mod tests {
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
@@ -212,6 +221,7 @@ mod tests {
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: None,
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000000".to_string(),
@@ -219,6 +229,7 @@ mod tests {
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: Some(utc(2, 0)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         ];
         assert!(
@@ -232,6 +243,7 @@ mod tests {
             archived_at_utc: utc(2, 1),
             last_commit_utc: Some(utc(2, 1)),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         assert!(
             resolve_pg_pitr_chain(std::slice::from_ref(&base), &loop2_eq, None)
@@ -257,6 +269,7 @@ mod tests {
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: Some(utc(2, 0)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000000".to_string(),
@@ -264,6 +277,7 @@ mod tests {
                 archived_at_utc: utc(2, 5),
                 last_commit_utc: Some(utc(2, 5)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         ];
         let plan_64m = resolve_pg_pitr_chain_with_segsize(
@@ -284,6 +298,7 @@ mod tests {
             archived_at_utc: utc(2, 5),
             last_commit_utc: Some(utc(2, 5)),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         wals_with_extra.push(PgWalSegmentInfo {
             file_name: "000000010000000200000002".to_string(),
@@ -291,6 +306,7 @@ mod tests {
             archived_at_utc: utc(2, 45),
             last_commit_utc: Some(utc(2, 45)),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let early = resolve_pg_pitr_chain(
             std::slice::from_ref(&base),
@@ -323,6 +339,7 @@ mod tests {
                 archived_at_utc: utc(1, 50),
                 last_commit_utc: Some(utc(1, 50)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             wals[1].clone(),
             wals[2].clone(),
@@ -420,6 +437,7 @@ mod tests {
             archived_at_utc: utc(2, 10),
             last_commit_utc: Some(utc(2, 10)),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let older_wins_coverage = resolve_pg_best_reachable_chain(
             &[base.clone(), newer_shorter_tl2],
@@ -560,6 +578,7 @@ mod tests {
                 archived_at_utc: utc(2, 1),
                 last_commit_utc: Some(utc(2, 1)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
             PgWalSegmentInfo {
                 file_name: "000000020000000100000003".to_string(),
@@ -567,6 +586,7 @@ mod tests {
                 archived_at_utc: utc(2, 5),
                 last_commit_utc: Some(utc(2, 5)),
                 system_identifier: None,
+                wal_commits_inspected: false,
             },
         ];
         let tie_prefer_gap_free =
@@ -617,6 +637,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         };
         let p_wal_old = db2worm_core::PgPitrMetadata {
             timeline_id: 1,
@@ -628,6 +649,7 @@ mod tests {
             last_commit_utc: Some(utc(2, 0)),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         };
         let p_aux = db2worm_core::PgPitrMetadata {
             timeline_id: 1,
@@ -639,6 +661,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         };
         let mut p_base_eq = p_base.clone();
         p_base_eq.wal_segsize_bytes = Some(32 * 1024 * 1024);
@@ -1148,6 +1171,7 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
             archived_at_utc: utc(2, minute),
             last_commit_utc: commit.map(|m| utc(2, m)),
             system_identifier: id,
+            wal_commits_inspected: false,
         }
     }
 
@@ -1222,9 +1246,15 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         let delayed = resolve_pg_pitr_chain(&base, &wals, None).unwrap();
         assert_eq!(delayed.archive_current_until_utc(), utc(2, 10));
         wals.push(wal("000000010000000000000003", 50, None, None));
+        let unread = resolve_pg_pitr_chain(&base, &wals, None).unwrap();
+        assert_eq!(unread.archive_current_until_utc(), utc(2, 10));
+        wals[2].wal_commits_inspected = true;
         let idle = resolve_pg_pitr_chain(&base, &wals, None).unwrap();
         assert_eq!(idle.covered_until_utc, utc(2, 10));
         assert_eq!(idle.archive_current_until_utc(), utc(2, 50));
+        wals[2].last_commit_utc = Some(utc(2, 45));
+        let busy = resolve_pg_pitr_chain(&base, &wals, None).unwrap();
+        assert_eq!(busy.archive_current_until_utc(), utc(2, 45));
     }
 
     #[test]

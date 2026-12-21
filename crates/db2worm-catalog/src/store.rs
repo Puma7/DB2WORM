@@ -1877,6 +1877,7 @@ fn best_pg_physical_pitr_summary(
                 archived_at_utc: item.created_at_utc,
                 last_commit_utc: pitr.last_commit_utc,
                 system_identifier: pitr.system_identifier,
+                wal_commits_inspected: pitr.wal_commits_inspected,
             });
         }
     }

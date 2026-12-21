@@ -3524,6 +3524,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
                     last_commit_utc: None,
                     total_uncompressed_bytes: Some(11),
                     system_identifier: None,
+                    wal_commits_inspected: false,
                 }),
             })
         }

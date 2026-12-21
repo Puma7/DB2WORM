@@ -2476,6 +2476,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut pg_wal3 = make_manifest(
             "pg_cluster",
@@ -2496,6 +2497,7 @@ mod tests {
             last_commit_utc: Some(now - Duration::minutes(10)),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         pg_backend.put(
             "DB2WORM/pg_cluster/FULL/pg_base.7z",
@@ -2582,6 +2584,7 @@ mod tests {
             last_commit_utc: Some(now - Duration::minutes(50)),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         pg_backend.put(
             "DB2WORM/pg_cluster/LOG/000000010000000000000002.wal",
@@ -2691,6 +2694,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut wal_3f = pg_wal2.clone();
         wal_3f.created_at_utc = now - Duration::minutes(45);
@@ -2704,6 +2708,7 @@ mod tests {
             last_commit_utc: Some(now - Duration::minutes(45)),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut wal_00 = pg_wal3.clone();
         wal_00.created_at_utc = now - Duration::minutes(35);
@@ -2717,6 +2722,7 @@ mod tests {
             last_commit_utc: Some(now - Duration::minutes(35)),
             total_uncompressed_bytes: None,
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let plan_64m = crate::audit::validate_pg_pitr_bucket(&[wal_3f, base_64m, wal_00])
             .unwrap()
@@ -2746,6 +2752,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
             system_identifier: None,
+            wal_commits_inspected: false,
         });
         let new_logical_bytes = b"fresh-logical-dump".to_vec();
         let new_logical_full = make_manifest(
