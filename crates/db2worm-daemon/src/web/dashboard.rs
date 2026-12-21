@@ -1089,9 +1089,14 @@ async fn export_recovery_sheet_inner(
     let (locale, _) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let now = Utc::now();
     let st = Arc::clone(&state);
-    let rendered_res = tokio::task::spawn_blocking(move || -> String {
+    let rendered_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
         let doc = generate_recovery_sheet(&cfg, &st.config_path, Some(&cat), now, locale);
+        if let Some(err) = doc.catalog_error {
+            return Err(format!(
+                "Refusing to export incomplete recovery sheet: {err}"
+            ));
+        }
         let body = match format {
             RecoverySheetFormat::Markdown => render_recovery_sheet_markdown(&doc, locale),
             RecoverySheetFormat::Html => render_recovery_sheet_html(&doc, locale),
@@ -1107,9 +1112,11 @@ async fn export_recovery_sheet_inner(
                 body.len()
             ),
         ));
-        body
+        Ok(body)
     })
-    .await;
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
 
     let body = match rendered_res {
         Ok(text) => text,

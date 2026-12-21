@@ -208,6 +208,10 @@ pub struct RecoverySheetDocument {
     pub alert_channels_summary: Vec<String>,
     pub key_checks: Vec<KeyCheckEntry>,
     pub databases: Vec<RecoverySheetDatabase>,
+    /// Populated when an existing catalog failed to query database summaries so callers never
+    /// silently mistake a corrupt/unreadable catalog for an empty backup history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_error: Option<String>,
 }
 
 #[must_use]
@@ -429,53 +433,59 @@ where
         DatabaseEngine::MsSql => r"C:\DB2WORM-Restore",
     };
 
-    if let Some(store) = catalog
-        && let Ok(summaries) = store.database_summaries()
-    {
-        for s in summaries {
-            let source_id = s
-                .source_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string);
-            let target_db = format!("{}_RestoreTest", s.database_name);
-            let prepare_command = build_restore_prepare_cli_command(
-                cfg,
-                &cfg.storage.subdir,
-                &s.database_name,
-                s.engine == DatabaseEngine::PostgreSql,
-                Some(source_id.as_deref().unwrap_or("")),
-                &target_db,
-                false,
-                None,
-                default_out_dir(s.engine),
-                cfg.lzlab.enabled_beta,
-            );
-            let key = (
-                format!("{:?}", s.engine),
-                format!(
-                    "{}::{}",
-                    db_name_key(s.engine, &s.database_name),
-                    source_id
+    let mut catalog_error = None;
+    if let Some(store) = catalog {
+        match store.database_summaries() {
+            Ok(summaries) => {
+                for s in summaries {
+                    let source_id = s
+                        .source_id
                         .as_deref()
-                        .map(|sid| source_id_key(s.engine, sid))
-                        .unwrap_or_default()
-                ),
-            );
-            db_entries.insert(
-                key,
-                RecoverySheetDatabase {
-                    database_name: s.database_name,
-                    engine: s.engine,
-                    source_id,
-                    backup_count: s.backup_count,
-                    latest_full_utc: s.latest_full_utc,
-                    recoverable_until_utc: s.recoverable_until_utc,
-                    worm_level: s.worm_level.label(locale).to_string(),
-                    prepare_command,
-                },
-            );
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    let target_db = format!("{}_RestoreTest", s.database_name);
+                    let prepare_command = build_restore_prepare_cli_command(
+                        cfg,
+                        &cfg.storage.subdir,
+                        &s.database_name,
+                        s.engine == DatabaseEngine::PostgreSql,
+                        Some(source_id.as_deref().unwrap_or("")),
+                        &target_db,
+                        false,
+                        None,
+                        default_out_dir(s.engine),
+                        cfg.lzlab.enabled_beta,
+                    );
+                    let key = (
+                        format!("{:?}", s.engine),
+                        format!(
+                            "{}::{}",
+                            db_name_key(s.engine, &s.database_name),
+                            source_id
+                                .as_deref()
+                                .map(|sid| source_id_key(s.engine, sid))
+                                .unwrap_or_default()
+                        ),
+                    );
+                    db_entries.insert(
+                        key,
+                        RecoverySheetDatabase {
+                            database_name: s.database_name,
+                            engine: s.engine,
+                            source_id,
+                            backup_count: s.backup_count,
+                            latest_full_utc: s.latest_full_utc,
+                            recoverable_until_utc: s.recoverable_until_utc,
+                            worm_level: s.worm_level.label(locale).to_string(),
+                            prepare_command,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                catalog_error = Some(format!("Catalog database_summaries query failed: {err}"));
+            }
         }
     }
 
@@ -609,6 +619,7 @@ where
         alert_channels_summary,
         key_checks,
         databases: db_entries.into_values().collect(),
+        catalog_error,
     }
 }
 
@@ -659,6 +670,24 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
         }
     );
     let _ = writeln!(out);
+    if let Some(ref cat_err) = doc.catalog_error {
+        let _ = writeln!(
+            out,
+            "> **{}:** {} (`{}`)",
+            if is_de {
+                "WARNUNG — KATALOG UNVOLLSTÄNDIG"
+            } else {
+                "WARNING — CATALOG INCOMPLETE"
+            },
+            if is_de {
+                "Die lokale Katalog-Datenbank konnte nicht gelesen werden; die unten stehende Inventarliste ist möglicherweise unvollständig."
+            } else {
+                "The local catalog database could not be read; the inventory below may be incomplete."
+            },
+            cat_err
+        );
+        let _ = writeln!(out);
+    }
 
     let _ = writeln!(
         out,
@@ -1068,6 +1097,23 @@ li {{ margin-bottom: 6px; }}
             "This sheet intentionally contains ZERO plaintext passwords or API tokens. Verify secrets from your offline vault against the 12-hex key-check fingerprints below."
         }
     );
+    if let Some(ref cat_err) = doc.catalog_error {
+        let _ = writeln!(
+            out,
+            "<div class=\"notice\" role=\"alert\"><strong>{}</strong> {} <code>{}</code></div>",
+            if is_de {
+                "WARNUNG — KATALOG UNVOLLSTÄNDIG:"
+            } else {
+                "WARNING — CATALOG INCOMPLETE:"
+            },
+            if is_de {
+                "Die lokale Katalog-Datenbank konnte nicht gelesen werden; die Inventarliste ist möglicherweise unvollständig."
+            } else {
+                "The local catalog database could not be read; the inventory below may be incomplete."
+            },
+            html_escape(cat_err)
+        );
+    }
 
     let _ = write!(
         out,
@@ -1701,5 +1747,21 @@ mod tests {
         );
         assert!(cmd_s3.contains("--s3-endpoint"));
         assert!(cmd_s3.contains("--engine postgres"));
+
+        // Explicit catalog_error warning rendering in both Markdown & HTML (escaped)
+        let mut degraded = doc;
+        degraded.catalog_error = Some("sqlite <corrupt>".to_string());
+        assert!(
+            render_recovery_sheet_markdown(&degraded, Locale::De).contains("KATALOG UNVOLLSTÄNDIG")
+        );
+        assert!(
+            render_recovery_sheet_markdown(&degraded, Locale::En).contains("CATALOG INCOMPLETE")
+        );
+        let deg_html = render_recovery_sheet_html(&degraded, Locale::En);
+        assert!(deg_html.contains("CATALOG INCOMPLETE"));
+        assert!(deg_html.contains("sqlite &lt;corrupt&gt;"));
+        assert!(
+            render_recovery_sheet_html(&degraded, Locale::De).contains("KATALOG UNVOLLSTÄNDIG")
+        );
     }
 }

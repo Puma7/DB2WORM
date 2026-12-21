@@ -464,8 +464,8 @@ fn run_recovery_sheet_cmd(
     let locale = Locale::parse_or_default(lang);
     let fmt = RecoverySheetFormat::parse_or_default(format_raw);
     let db_path = cfg.data_dir.join("catalog.db");
-    let catalog = if db_path.is_file() {
-        db2worm_catalog::CatalogStore::open(&db_path).ok()
+    let catalog = if db_path.try_exists()? {
+        Some(db2worm_catalog::CatalogStore::open(&db_path)?)
     } else {
         None
     };
@@ -476,6 +476,9 @@ fn run_recovery_sheet_cmd(
         chrono::Utc::now(),
         locale,
     );
+    if let Some(ref err) = doc.catalog_error {
+        return Err(format!("Refusing to export incomplete recovery sheet: {err}").into());
+    }
     let rendered = match fmt {
         RecoverySheetFormat::Markdown => render_recovery_sheet_markdown(&doc, locale),
         RecoverySheetFormat::Html => render_recovery_sheet_html(&doc, locale),
