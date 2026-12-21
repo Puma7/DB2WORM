@@ -4252,7 +4252,11 @@ mod tests {
         assert!(Path::new(&kit.recovery_signal_path).is_file());
         let auto_conf = std::fs::read_to_string(&kit.auto_conf_path).unwrap();
         assert!(auto_conf.contains("restore_command ="));
-        assert!(auto_conf.contains(&kit.wal_archive_dir));
+        let expected_wal_in_conf = kit
+            .wal_archive_dir
+            .replace('\\', "\\\\")
+            .replace('\'', "''");
+        assert!(auto_conf.contains(&expected_wal_in_conf));
         assert!(auto_conf.contains("recovery_target_time = '2026-12-21 10:10:00+00'"));
         assert!(auto_conf.contains("recovery_target_action = 'promote'"));
 
