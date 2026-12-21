@@ -1406,7 +1406,7 @@ fn live_hotspare_comment(mark: &PgWriteMark) -> String {
 
 /// Reads a [`PgWriteMark`]. Autovacuum, analyze and temporary tables do not change it.
 ///
-/// - `writes`: rows changed in user tables and in the system catalogs of this database, except the
+/// - `writes`: rows changed in permanent tables and in the system catalogs of this database, except the
 ///   catalogs that temporary tables or analyze also write to.
 /// - `stats`: a crash resets the server-wide time, `pg_stat_reset()` the time of the database.
 /// - `schema`: row versions of permanent objects in the catalogs that `writes` leaves out, and the
@@ -1435,7 +1435,7 @@ versions AS (
 )
 SELECT CASE WHEN current_setting('track_counts')::boolean THEN concat(
   'writes=', (SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint
-    FROM pg_stat_all_tables WHERE relid IN (SELECT relid FROM pg_stat_user_tables)
+    FROM pg_stat_all_tables WHERE relid IN (SELECT oid FROM kept)
     OR relid IN (SELECT oid FROM pg_class WHERE relnamespace = 'pg_catalog'::regnamespace
       AND NOT relisshared AND relname NOT IN ('pg_class', 'pg_attribute', 'pg_attrdef', 'pg_index',
       'pg_sequence', 'pg_constraint', 'pg_type', 'pg_namespace', 'pg_depend', 'pg_inherits',
