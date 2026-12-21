@@ -1607,12 +1607,13 @@ impl BackupProducer for StaticPgWalProducer {
     }
 }
 
-/// Resolved PostgreSQL job context (`source_id`, `password_env`, and `archive_format`) matching
-/// `db_name` so `db2wormd archive-wal` uses the exact same timeline identity and encryption secret
-/// as the scheduled `pg_basebackup` job.
+/// Resolved PostgreSQL job context (`source_id`, `encrypt`, `password_env`, and `archive_format`)
+/// matching `db_name` so `db2wormd archive-wal` uses the exact same timeline identity and
+/// encryption settings/secret as the scheduled `pg_basebackup` job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PgWalJobContext {
     pub source_id: Option<String>,
+    pub encrypt: bool,
     pub password_env: String,
     pub archive_format: ArchiveFormat,
 }
@@ -1643,6 +1644,7 @@ pub(super) fn resolve_pg_wal_job_context(
                 &mut tier1,
                 PgWalJobContext {
                     source_id: Some(crate::producers::build_source_id(d, db_name)),
+                    encrypt: cfg.encrypt_archives,
                     password_env: "DB2WORM_7Z_PASSWORD".to_string(),
                     archive_format: default_format,
                 },
@@ -1669,6 +1671,7 @@ pub(super) fn resolve_pg_wal_job_context(
             let pw_env = job.compression.password_env.trim();
             PgWalJobContext {
                 source_id: Some(crate::producers::build_source_id(&target, db_name)),
+                encrypt: job.compression.encrypt,
                 password_env: if pw_env.is_empty() {
                     "DB2WORM_7Z_PASSWORD".to_string()
                 } else {
@@ -1696,11 +1699,13 @@ pub(super) fn resolve_pg_wal_job_context(
     match chosen.len() {
         0 => Ok(PgWalJobContext {
             source_id: None,
+            encrypt: cfg.encrypt_archives,
             password_env: "DB2WORM_7Z_PASSWORD".to_string(),
             archive_format: default_format,
         }),
         1 => Ok(chosen.into_iter().next().unwrap_or(PgWalJobContext {
             source_id: None,
+            encrypt: cfg.encrypt_archives,
             password_env: "DB2WORM_7Z_PASSWORD".to_string(),
             archive_format: default_format,
         })),
@@ -1709,8 +1714,9 @@ pub(super) fn resolve_pg_wal_job_context(
                 .iter()
                 .map(|c| {
                     format!(
-                        "{} (env={}, fmt={:?})",
+                        "{} (encrypt={}, env={}, fmt={:?})",
                         c.source_id.as_deref().unwrap_or("<none>"),
+                        c.encrypt,
                         c.password_env,
                         c.archive_format
                     )
@@ -1904,7 +1910,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
     };
 
     let wal_ctx = resolve_pg_wal_job_context(cfg, db_name)?;
-    if cfg.encrypt_archives
+    if wal_ctx.encrypt
         && matches!(
             wal_ctx.archive_format,
             ArchiveFormat::None | ArchiveFormat::LzLab
@@ -1912,13 +1918,15 @@ pub async fn archive_postgres_wal_segment_with_backend(
     {
         return Err(PipelineError::UnencryptedArchiveRejected);
     }
+    let mut effective_cfg = cfg.clone();
+    effective_cfg.encrypt_archives = wal_ctx.encrypt;
     let producer = StaticPgWalProducer {
         wal_path: wal_path.to_path_buf(),
         wal_file: canonical_name.clone(),
         source_id: wal_ctx.source_id,
         pitr,
     };
-    let archive_format = if cfg.encrypt_archives || archiver.is_some() {
+    let archive_format = if wal_ctx.encrypt || archiver.is_some() {
         match wal_ctx.archive_format {
             ArchiveFormat::Zip => ArchiveFormat::Zip,
             ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => {
@@ -1937,7 +1945,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
     };
 
     let outcome = execute_backup_pipeline_with_options(
-        cfg,
+        &effective_cfg,
         &producer,
         archiver,
         backend,
@@ -1966,8 +1974,8 @@ pub async fn archive_postgres_wal_segment_with_backend(
 }
 
 /// High-level CLI entrypoint for `db2wormd archive-wal`: opens configured storage, resolves Vault/env
-/// archive password (honoring the matching physical job's `compression.password_env` and archive
-/// format) and 7-Zip binary, and archives the WAL segment atomically onto WORM storage.
+/// archive password (honoring the matching physical job's `compression.encrypt`, `password_env`, and
+/// archive format) and 7-Zip binary, and archives the WAL segment atomically onto WORM storage.
 pub async fn archive_postgres_wal_segment(
     cfg: &DaemonConfig,
     catalog: &Mutex<CatalogStore>,
@@ -1983,7 +1991,7 @@ pub async fn archive_postgres_wal_segment(
         ));
     }
     let wal_ctx = resolve_pg_wal_job_context(cfg, db_name)?;
-    let archive_pw = if cfg.encrypt_archives {
+    let archive_pw = if wal_ctx.encrypt {
         if matches!(
             wal_ctx.archive_format,
             ArchiveFormat::None | ArchiveFormat::LzLab
@@ -2005,7 +2013,7 @@ pub async fn archive_postgres_wal_segment(
             ArchiveFormatKind::SevenZip
         }
     };
-    let archiver = if cfg.encrypt_archives {
+    let archiver = if wal_ctx.encrypt {
         let mut sz = SevenZipConfig::discover()?;
         sz.format = sz_kind;
         Some(SevenZipArchiver::new(sz)?)

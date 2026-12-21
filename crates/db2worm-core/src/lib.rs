@@ -1158,13 +1158,14 @@ mod tests {
         pg_full.engine = DatabaseEngine::PostgreSql;
         assert!(pg_full.validate().is_ok());
 
-        let mut pg_full_exact_total = pg_full.clone();
-        pg_full_exact_total
-            .pg_pitr
-            .as_mut()
-            .unwrap()
-            .total_uncompressed_bytes = Some(pg_full.original_size_bytes);
-        assert!(pg_full_exact_total.validate().is_ok());
+        for ok_total in [pg_full.original_size_bytes, i64::MAX as u64] {
+            let mut m = pg_full.clone();
+            m.pg_pitr.as_mut().unwrap().total_uncompressed_bytes = Some(ok_total);
+            assert!(
+                m.validate().is_ok(),
+                "expected total_uncompressed_bytes {ok_total} to pass"
+            );
+        }
 
         for bad_total in [0u64, pg_full.original_size_bytes - 1, (i64::MAX as u64) + 1] {
             let mut m = pg_full.clone();

@@ -94,11 +94,7 @@ fn protect_pg_pitr_dependencies(
 
     let mut required_wal_ranges: Vec<(u32, String, String)> = Vec::new();
     for m in db_manifests {
-        if !retained_ids.contains(&m.backup_id)
-            || m.engine != DatabaseEngine::PostgreSql
-            || m.backup_kind != BackupKind::Log
-            || m.is_copy_only
-        {
+        if !retained_ids.contains(&m.backup_id) {
             continue;
         }
         let Some(pitr) = &m.pg_pitr else {
@@ -293,7 +289,7 @@ pub fn plan_retention(
                 if !retained_ids.contains(&m.backup_id)
                     || m.backup_kind == BackupKind::Full
                     || m.is_copy_only
-                    || (m.engine == DatabaseEngine::PostgreSql && m.pg_pitr.is_some())
+                    || m.pg_pitr.is_some()
                 {
                     continue;
                 }

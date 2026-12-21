@@ -3311,6 +3311,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         ctx_a.source_id.as_deref(),
         Some("postgres:127.0.0.1:5432:-:pg_cluster")
     );
+    assert!(ctx_a.encrypt);
     assert_eq!(ctx_a.password_env, "DB2WORM_7Z_PASSWORD");
     assert_eq!(ctx_a.archive_format, ArchiveFormat::SevenZip);
 
@@ -3319,6 +3320,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         ctx_b.source_id.as_deref(),
         Some("postgres:10.0.0.22:5432:-:pg_cluster_b")
     );
+    assert!(ctx_b.encrypt);
     assert_eq!(ctx_b.password_env, "PG_CUSTOM_7Z_PW");
     assert_eq!(ctx_b.archive_format, ArchiveFormat::Zip);
 
@@ -3326,10 +3328,11 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
     multi_cfg.jobs[1].selected_databases = vec!["pg_cluster".to_string()];
     assert!(resolve_pg_wal_job_context(&multi_cfg, "pg_cluster").is_err());
 
-    // Incompatible `encrypt_archives = true` + job `ArchiveFormat::None` fails closed!
+    // Incompatible job `compression.encrypt = true` + `ArchiveFormat::None` fails closed even when global `encrypt_archives = false`!
     let mut enc_conflict = multi_cfg.clone();
     enc_conflict.jobs.pop();
-    enc_conflict.encrypt_archives = true;
+    enc_conflict.encrypt_archives = false;
+    enc_conflict.jobs[0].compression.encrypt = true;
     enc_conflict.jobs[0].compression.format = ArchiveFormat::None;
     assert!(matches!(
         archive_postgres_wal_segment_with_backend(
@@ -3347,6 +3350,34 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         .await,
         Err(PipelineError::UnencryptedArchiveRejected)
     ));
+
+    // Intentionally unencrypted job (`compression.encrypt = false`, `format = None`) succeeds even when global `encrypt_archives = true`!
+    let mut unenc_job = enc_conflict.clone();
+    unenc_job.encrypt_archives = true;
+    unenc_job.jobs[0].compression.encrypt = false;
+    unenc_job.jobs[0].compression.format = ArchiveFormat::None;
+    let unenc_res = archive_postgres_wal_segment_with_backend(
+        &unenc_job,
+        &backend,
+        None,
+        &catalog,
+        &wal_path,
+        "000000010000000000000006",
+        "pg_cluster",
+        None,
+        WormProtectionLevel::Configured,
+        OperationId::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!unenc_res.already_archived);
+    assert!(
+        unenc_res
+            .archive_file_name
+            .as_deref()
+            .unwrap()
+            .ends_with(".wal")
+    );
 
     // 4. Multi-file physical pg_basebackup rejects ArchiveFormat::None cleanly.
     struct FakePhysicalBaseProducer;
