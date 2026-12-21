@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.23] - 2026-12-21
+
 ### Added
 - **Per-Object WORM Lock Expiry (`worm_lock_until_utc`):** Added backward-compatible `worm_lock_until_utc` to `BackupManifest` populated from real S3 Object Lock `HeadObject` (`x-amz-object-lock-retain-until-date`) prior to `.manifest.json` publication (or frozen from `worm_lock_days` at actual remote upload time on NAS WriteOnce targets), honored directly by `plan_retention` and surfaced accurately on `/restore` (distinguishing exact per-object lock dates from `~` policy estimates on legacy manifests and checking the earliest chain member deadline).
 - **Web UI Parity for `s3_ca_cert_path` & Interactive Recovery-Key-Check Verifier:** Exposed optional S3 custom PEM CA bundle paths (`storage.s3_ca_cert_path`) across Settings and all three Setup Wizards (including `#92` anti-exfiltration validation on unsaved S3 CA swaps), plus an interactive in-memory Recovery-Key-Check verifier modal (`POST /api/secrets/verify-fingerprint`, constant-time comparison, rate-limited, zero plaintext logging) in Settings and Setup Wizard 1 to cryptographically confirm an operator's off-server archive password copy before activating Production mode.
