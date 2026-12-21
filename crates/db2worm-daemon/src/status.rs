@@ -90,6 +90,11 @@ pub struct ChainGenerationSummary {
     pub codec_summary: String,
 }
 
+fn row_stored_bytes(m: &BackupManifest) -> u64 {
+    let sidecar_bytes = m.recovery_sidecar.as_ref().map_or(0u64, |s| s.size_bytes);
+    m.archive_size_bytes.saturating_add(sidecar_bytes)
+}
+
 fn worm_level_rank(level: WormProtectionLevel) -> u8 {
     match level {
         WormProtectionLevel::Standard => 0,
@@ -167,7 +172,7 @@ pub fn build_database_chain_overview(
     let grand_total_bytes: u128 = generations
         .iter()
         .flat_map(|g| g.iter())
-        .map(|r| u128::from(r.manifest.archive_size_bytes))
+        .map(|r| u128::from(row_stored_bytes(&r.manifest)))
         .sum();
 
     let mut out = Vec::with_capacity(generations.len());
@@ -192,7 +197,7 @@ pub fn build_database_chain_overview(
                 BackupKind::Diff => diff_count += 1,
                 BackupKind::Log => log_count += 1,
             }
-            total_archive_bytes = total_archive_bytes.saturating_add(m.archive_size_bytes);
+            total_archive_bytes = total_archive_bytes.saturating_add(row_stored_bytes(m));
             if m.created_at_utc > latest_member_utc {
                 latest_member_utc = m.created_at_utc;
             }
@@ -1773,5 +1778,34 @@ mod tests {
         assert_eq!(co_chains[0].log_count, 1);
         assert_eq!(co_chains[0].total_archive_bytes, 520);
         assert!(co_chains[0].has_lsn_gap);
+
+        // Detached LZLab recovery sidecar bytes MUST be included in generation totals & share %.
+        let mut with_sidecar = mk_row(BackupKind::Full, hf_ts, 400, false, None, None, true);
+        with_sidecar.manifest.recovery_sidecar = Some(db2worm_core::RecoverySidecarMetadata {
+            file_name: "erp.7z.lzf".to_string(),
+            size_bytes: 100,
+            sha256: "e".repeat(64),
+            format: db2worm_core::RecoverySidecarFormat::Lzrf01,
+            parity_k: 4,
+            tool_version: "0.7.2".to_string(),
+            tool_sha256: None,
+            status: db2worm_core::RecoveryProtectionStatus::Verified,
+        });
+        let without_sidecar = mk_row(
+            BackupKind::Full,
+            hf_ts + chrono::Duration::minutes(1),
+            500,
+            false,
+            None,
+            None,
+            true,
+        );
+        let sidecar_chains =
+            build_database_chain_overview(&[with_sidecar, without_sidecar], 30, now);
+        assert_eq!(sidecar_chains.len(), 2);
+        assert_eq!(sidecar_chains[0].total_archive_bytes, 500);
+        assert_eq!(sidecar_chains[0].storage_share_pct, 50);
+        assert_eq!(sidecar_chains[1].total_archive_bytes, 500);
+        assert_eq!(sidecar_chains[1].storage_share_pct, 50);
     }
 }

@@ -339,9 +339,11 @@ where
             },
         ));
     }
+    // Deduplicate by exact trimmed name (case-sensitive) so Linux jobs using distinct
+    // `archive_key` vs `ARCHIVE_KEY` env vars both retain their own verification fingerprint.
     for job in &cfg.jobs {
         let env_name = job.compression.password_env.trim();
-        if !env_name.is_empty() && seen_keys.insert(env_name.to_ascii_uppercase()) {
+        if !env_name.is_empty() && seen_keys.insert(env_name.to_string()) {
             key_checks.push(resolve_entry(
                 env_name,
                 if is_de {
@@ -377,10 +379,10 @@ where
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("DB2WORM_S3_SECRET_KEY");
-        if seen_keys.insert(ak_env.to_ascii_uppercase()) {
+        if seen_keys.insert(ak_env.to_string()) {
             key_checks.push(resolve_entry(ak_env, "S3 Access Key ID"));
         }
-        if seen_keys.insert(sk_env.to_ascii_uppercase()) {
+        if seen_keys.insert(sk_env.to_string()) {
             key_checks.push(resolve_entry(sk_env, "S3 Secret Access Key"));
         }
     }
@@ -1503,12 +1505,24 @@ mod tests {
         };
         missing_job.compression.password_env = "DB2WORM_MISSING_KEY".to_string();
         cfg.jobs.push(missing_job);
+        // Case-distinct lowercase variant of default key MUST NOT be dropped by deduplication!
+        let mut lower_default_job = BackupJobConfig {
+            id: "j3".to_string(),
+            connection_id: "pg1".to_string(),
+            ..Default::default()
+        };
+        lower_default_job.compression.password_env = "db2worm_7z_password".to_string();
+        cfg.jobs.push(lower_default_job);
 
         // Preserve leading/trailing whitespace in env secret bytes (exact parity with backup runtime)
-        // AND verify lowercase configured secret name matches uppercase env var fallback.
+        // AND verify lowercase configured secret name matches uppercase env var fallback while
+        // distinct lowercase env var values stay separate from uppercase ones.
         let env_secret = "  Env7zMasterSecret#2026!  ";
+        let lower_env_secret = "Lower7zJobSecret#2026!";
         let job_env_secret = "MixedCaseJobSecret!2026";
         let expected_fp = compute_key_check_fingerprint(&SecretString::new(env_secret.to_string()));
+        let expected_lower_fp =
+            compute_key_check_fingerprint(&SecretString::new(lower_env_secret.to_string()));
         let expected_job_fp =
             compute_key_check_fingerprint(&SecretString::new(job_env_secret.to_string()));
         let doc = generate_recovery_sheet_with_env(
@@ -1519,6 +1533,7 @@ mod tests {
             Locale::De,
             |k| match k {
                 "DB2WORM_7Z_PASSWORD" => Some(env_secret.to_string()),
+                "db2worm_7z_password" => Some(lower_env_secret.to_string()),
                 "DB2WORM_JOB_KEY" => Some(job_env_secret.to_string()),
                 _ => None,
             },
@@ -1549,6 +1564,11 @@ mod tests {
                 && k.verification_fingerprint.as_deref() == Some(expected_fp.as_str())
         }));
         assert!(doc.key_checks.iter().any(|k| {
+            k.key_name == "db2worm_7z_password"
+                && k.source == SecretSource::Env
+                && k.verification_fingerprint.as_deref() == Some(expected_lower_fp.as_str())
+        }));
+        assert!(doc.key_checks.iter().any(|k| {
             k.key_name == "db2worm_job_key"
                 && k.source == SecretSource::Env
                 && k.verification_fingerprint.as_deref() == Some(expected_job_fp.as_str())
@@ -1571,12 +1591,14 @@ mod tests {
 
         for rendered in [&md_de, &md_en, &html_de, &html_en] {
             assert!(!rendered.contains("Env7zMasterSecret"));
+            assert!(!rendered.contains("Lower7zJobSecret"));
             assert!(!rendered.contains("MixedCaseJobSecret"));
             assert!(!rendered.contains("SmbVaultSecret999!"));
             assert!(!rendered.contains("SmtpSecretShouldNeverLeak"));
             assert!(!rendered.contains("secret-token-xyz"));
             assert!(!rendered.contains("secret-uuid-123"));
             assert!(rendered.contains(&expected_fp));
+            assert!(rendered.contains(&expected_lower_fp));
             assert!(rendered.contains(&expected_job_fp));
             assert!(rendered.contains("--lzlab-bin"));
             assert!(rendered.contains("--lzlab-sha256"));
