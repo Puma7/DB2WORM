@@ -3096,3 +3096,50 @@ async fn postgres_names_stay_case_sensitive_and_connection_paths_can_be_cleared(
     );
     handle.abort();
 }
+
+#[tokio::test]
+async fn failover_promotion_does_not_wait_for_running_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = DaemonConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let catalog = CatalogStore::open(&dir.path().join("catalog.db")).unwrap();
+    let state = Arc::new(AppState::new(cfg, catalog, dir.path().join("db2worm.toml")));
+    let _running_backup = state.coordinator.execution_lock().lock_owned().await;
+
+    let (urgent_tx, urgent_rx) = tokio::sync::oneshot::channel();
+    let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
+    let summary = |op_id| ActionRunSummary {
+        operation_id: op_id,
+        action: ScheduledAction::RestoreTest,
+        succeeded_dbs: Vec::new(),
+        failed_dbs: Vec::new(),
+        preflight_warnings: Vec::new(),
+        alert_decision: "none".to_string(),
+        dead_man_pinged: false,
+    };
+    state.coordinator.spawn_serialized_task(
+        Arc::clone(&state),
+        ScheduledAction::RestoreTest,
+        "reconstruct:t".to_string(),
+        move |_, op_id| async move {
+            let _ = queued_tx.send(());
+            summary(op_id)
+        },
+    );
+    state.coordinator.spawn_urgent_task(
+        Arc::clone(&state),
+        ScheduledAction::RestoreTest,
+        "promote:t".to_string(),
+        move |_, op_id| async move {
+            let _ = urgent_tx.send(());
+            summary(op_id)
+        },
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), urgent_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(queued_rx.try_recv().is_err());
+}

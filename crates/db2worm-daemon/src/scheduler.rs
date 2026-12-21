@@ -156,7 +156,9 @@ pub enum CutoverError {
     #[error("Cutover failed during regular FULL backup — automatically rolled back to Test mode")]
     FullBackupFailed,
 
-    #[error("Cutover failed during first LOG backup — automatically rolled back to Test mode")]
+    #[error(
+        "Cutover failed during first LOG backup — automatically rolled back to Test mode. Next step: Fix the LOG error and run the cutover again. If you return to the previous backup tool instead, run a FULL with it first, because its DIFF and LOG backups no longer fit its last FULL"
+    )]
     FirstLogFailed,
 
     #[error("Invalid cutover transition: expected phase '{expected:?}', currently in '{actual:?}'")]

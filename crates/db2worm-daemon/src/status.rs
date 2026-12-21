@@ -1361,6 +1361,7 @@ mod tests {
                 last_attempted_checkdb_utc: None,
                 applied_restore_mode: None,
                 applied_logical_files: Vec::new(),
+                pg_write_protected: false,
             },
         );
         sb.save(&data_dir).unwrap();
@@ -1505,6 +1506,7 @@ mod tests {
             last_attempted_checkdb_utc: None,
             applied_restore_mode: None,
             applied_logical_files: Vec::new(),
+            pg_write_protected: false,
         });
         sb.save(&test_mode_cfg.data_dir).unwrap();
         let sb_rep =

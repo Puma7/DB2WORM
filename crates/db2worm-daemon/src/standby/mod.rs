@@ -18,14 +18,15 @@ use db2worm_db_mssql::{
     RestorePlan, TargetDbState, build_mssql_restore_step_sql_with_checksum,
     build_relocate_dest_path, quote_ident, quote_literal,
 };
-use db2worm_db_postgres::PgTargetDbOwnership;
+use db2worm_db_postgres::{PgHotspareStatus, PgRestorePurpose, PgTargetDbOwnership};
 use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy, RestoreError,
     RestorePhaseCallback, RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
     build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script_with_options,
-    reconstruct_all_timelines_with_diagnostics, select_postgres_restore_strategy,
-    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
+    manifests_to_mssql_headers, reconstruct_all_timelines_with_diagnostics,
+    select_postgres_restore_strategy, stage_and_decrypt_chain_with_hooks,
+    stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{StorageBackend, TransferProgressCallback, normalize_rel_path};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,10 @@ const MAX_SCRIPT_OUTPUT_BYTES: u64 = 64 * 1024;
 
 /// Cooldown in hours before retrying a failed isolated `DBCC CHECKDB` / PG check on the same FULL backup (#113).
 const FAILED_CHECKDB_COOLDOWN_HOURS: i64 = 6;
+
+/// Serialises standby syncs with failover promotion: both change the target database and
+/// `standby_state.json`. Promotion takes only this lock, so a long backup never delays it.
+pub(crate) static STANDBY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Deterministic 32-bit FNV-1a hash for bounded disambiguation suffixes.
 fn fnv1a_32(input: &str) -> u32 {
@@ -250,5 +255,6 @@ use self::executor::{
     resolve_mssql_relocate_dirs, step_recovery_for_mode,
 };
 use self::planner::{
-    check_mssql_target_volume_space, has_active_checkdb_failure, opt_eq_ignore_ascii_case,
+    check_mssql_target_volume_space, follow_seeded_chain, has_active_checkdb_failure,
+    opt_eq_ignore_ascii_case,
 };

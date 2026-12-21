@@ -365,7 +365,7 @@
                 </div>
                 <label class="check-row small" style="margin-bottom:6px; white-space:normal;">
                   <input type="checkbox" name="confirm_promote" value="true" required />
-                  <span>{% if is_de %}Ja, Standby-DB jetzt per WITH RECOVERY beschreibbar ONLINE schalten (pausiert Task &amp; beendet Log-Shipping){% else %}Yes, promote standby DB read-write ONLINE via WITH RECOVERY (pauses task &amp; stops log shipping){% endif %}</span>
+                  <span>{% if t.is_mssql %}{% if is_de %}Ja, Standby-DB jetzt per WITH RECOVERY beschreibbar ONLINE schalten (pausiert Task &amp; beendet Log-Shipping){% else %}Yes, promote standby DB read-write ONLINE via WITH RECOVERY (pauses task &amp; stops log shipping){% endif %}{% else %}{% if is_de %}Ja, diese Hotspare-Datenbank wird jetzt produktiv genutzt (pausiert den Task; DB2WORM überschreibt sie nicht mehr){% else %}Yes, this hotspare database is now used in production (pauses the task; DB2WORM no longer overwrites it){% endif %}{% endif %}</span>
                 </label>
                 <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Failover jetzt auslösen{% else %}Promote ONLINE Now{% endif %}</button>
               </form>

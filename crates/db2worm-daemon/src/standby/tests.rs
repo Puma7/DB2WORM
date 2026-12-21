@@ -371,7 +371,8 @@ struct MockStandbyExecutor {
     disconnected: Mutex<Vec<String>>,
     dropped: Mutex<Vec<String>>,
     promoted: Mutex<Vec<String>>,
-    pg_calls: Mutex<Vec<(String, bool, bool)>>,
+    pg_calls: Mutex<Vec<(String, bool, PgRestorePurpose)>>,
+    pg_hotspare: Mutex<Result<PgHotspareStatus, String>>,
     inject_checkdb_corruption: Mutex<bool>,
     inject_checkdb_exec_err: Mutex<bool>,
     inject_pg_err: Mutex<bool>,
@@ -390,6 +391,7 @@ impl MockStandbyExecutor {
             dropped: Mutex::new(Vec::new()),
             promoted: Mutex::new(Vec::new()),
             pg_calls: Mutex::new(Vec::new()),
+            pg_hotspare: Mutex::new(Ok(PgHotspareStatus::NotFound)),
             inject_checkdb_corruption: Mutex::new(false),
             inject_checkdb_exec_err: Mutex::new(false),
             inject_pg_err: Mutex::new(false),
@@ -568,19 +570,41 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
         Ok(())
     }
 
+    async fn query_postgres_db_ownership(
+        &self,
+        _db_name: &str,
+    ) -> Result<PgTargetDbOwnership, String> {
+        Ok(match *self.pg_hotspare.lock().unwrap() {
+            Ok(PgHotspareStatus::NotFound) => PgTargetDbOwnership::NotFound,
+            _ => PgTargetDbOwnership::Foreign,
+        })
+    }
+
+    async fn query_postgres_hotspare(&self, _db_name: &str) -> Result<PgHotspareStatus, String> {
+        self.pg_hotspare.lock().unwrap().clone()
+    }
+
+    async fn release_postgres_hotspare(&self, _db_name: &str) -> Result<(), String> {
+        *self.pg_hotspare.lock().unwrap() = Ok(PgHotspareStatus::Foreign);
+        Ok(())
+    }
+
     async fn restore_and_verify_postgres(
         &self,
         target_db: &str,
         _dump_path: &Path,
         overwrite_existing: bool,
-        drop_after: bool,
+        purpose: PgRestorePurpose,
     ) -> Result<String, String> {
         self.pg_calls
             .lock()
             .unwrap()
-            .push((target_db.to_string(), overwrite_existing, drop_after));
+            .push((target_db.to_string(), overwrite_existing, purpose));
         if *self.inject_pg_err.lock().unwrap() {
             return Err("simulated pg_restore failure".to_string());
+        }
+        if purpose == PgRestorePurpose::Hotspare {
+            *self.pg_hotspare.lock().unwrap() = Ok(PgHotspareStatus::Managed { written: false });
         }
         Ok(format!("pg_restore verified {target_db} (12 relations)"))
     }
@@ -765,6 +789,16 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
             RestoreMirrorMode::NoRecovery
         ),
         StandbySyncDecision::RefusedPromotedOrOnline { .. }
+    ));
+    // Any other state may be a promoted database after a reboot or a crash.
+    assert!(matches!(
+        plan_incremental_standby_sync(
+            &full_chain,
+            Some(&st),
+            TargetDbState::Other("RECOVERING".to_string()),
+            RestoreMirrorMode::Standby
+        ),
+        StandbySyncDecision::RefusedPromotedOrOnline { reason } if reason.contains("Next step")
     ));
     // Explicit `promoted_at_utc` fence refuses overwrite even in Recovery mode or when NotFound (#113)!
     let mut promoted_st = st.clone();
@@ -981,7 +1015,47 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         false,
         now + chrono::Duration::days(1)
     ));
-    let wrong_hour = Utc.with_ymd_and_hms(2026, 12, 18, 4, 0, 0).unwrap();
+    // A check that another job delayed is caught up within four hours, but not repeated then.
+    let delayed = Utc.with_ymd_and_hms(2026, 12, 18, 6, 59, 0).unwrap();
+    assert!(should_run_checkdb(
+        &task,
+        None,
+        "guid-full-1",
+        false,
+        delayed
+    ));
+    assert!(!should_run_checkdb(
+        &task,
+        Some(&st),
+        "guid-full-2",
+        false,
+        delayed
+    ));
+    let mut late_task = task.clone();
+    late_task.checkdb_hour_utc = Some(23);
+    let after_midnight = Utc.with_ymd_and_hms(2026, 12, 19, 0, 30, 0).unwrap();
+    assert!(should_run_checkdb(
+        &late_task,
+        None,
+        "guid-full-1",
+        false,
+        after_midnight
+    ));
+    // That catch-up does not count for the slot of the next night, a daytime check does.
+    let mut caught_up = st.clone();
+    let next_night = Utc.with_ymd_and_hms(2026, 12, 19, 23, 5, 0).unwrap();
+    for (attempted, due) in [
+        (after_midnight, true),
+        (after_midnight + chrono::Duration::minutes(149), true),
+        (after_midnight + chrono::Duration::minutes(150), false),
+        (next_night - chrono::Duration::minutes(5), false),
+    ] {
+        caught_up.last_attempted_checkdb_utc = Some(attempted);
+        let run =
+            |full: &str| should_run_checkdb(&late_task, Some(&caught_up), full, false, next_night);
+        assert_eq!(run("guid-full-1"), due, "{attempted}");
+    }
+    let wrong_hour = Utc.with_ymd_and_hms(2026, 12, 18, 7, 0, 0).unwrap();
     assert!(!should_run_checkdb(
         &task,
         None,
@@ -1573,7 +1647,10 @@ async fn live_standby_sync_checkdb_corruption_and_failover_promote_work_e2e() {
     let pg_calls = executor.pg_calls.lock().unwrap().clone();
     // Single live restore+verify avoids wasteful PG double-restore on initial sync (#113)!
     assert_eq!(pg_calls.len(), 1);
-    assert_eq!(pg_calls[0], ("shopdb".to_string(), true, false));
+    assert_eq!(
+        pg_calls[0],
+        ("shopdb".to_string(), true, PgRestorePurpose::Hotspare)
+    );
 
     // Second PG run is UpToDate
     let pg_run2 = execute_standby_task_with_executor(
@@ -1609,20 +1686,12 @@ async fn live_standby_sync_checkdb_corruption_and_failover_promote_work_e2e() {
     assert!(pg_force.results[0].checkdb_ran);
     assert_eq!(
         executor.pg_calls.lock().unwrap().last().cloned(),
-        Some(("shopdb_db2worm_check".to_string(), true, true))
+        Some((
+            "shopdb_db2worm_check".to_string(),
+            true,
+            PgRestorePurpose::Test
+        ))
     );
-
-    // PG promote returns clear diagnostic
-    let pg_promo = promote_standby_task_with_executor(
-        &pg_task,
-        &pg_conn,
-        &data_dir,
-        None,
-        &executor,
-        OperationId::new(),
-    )
-    .await;
-    assert_eq!(pg_promo.failed_dbs.len(), 1);
 
     // PG verify failure path records failed RestoreTestRecord
     *executor.inject_pg_err.lock().unwrap() = true;
@@ -2974,7 +3043,11 @@ async fn one_time_disaster_restore_covers_mssql_pitr_overwrite_checkdb_and_postg
     assert_eq!(pg_ok.files_restored, 1);
     assert_eq!(
         executor.pg_calls.lock().unwrap().as_slice(),
-        &[("shopdb_Recovered".to_string(), false, false)]
+        &[(
+            "shopdb_Recovered".to_string(),
+            false,
+            PgRestorePurpose::Live
+        )]
     );
 
     // 3c) PostgreSQL executor error path
@@ -4793,12 +4866,16 @@ impl StandbyTargetExecutor for HookedStandbyExecutor<'_> {
     async fn promote_mssql_database(&self, db_name: &str) -> Result<(), String> {
         self.inner.promote_mssql_database(db_name).await
     }
+    async fn query_postgres_hotspare(&self, db_name: &str) -> Result<PgHotspareStatus, String> {
+        self.inner.query_postgres_hotspare(db_name).await
+    }
+
     async fn restore_and_verify_postgres(
         &self,
         target_db: &str,
         dump_path: &Path,
         overwrite_existing: bool,
-        drop_after: bool,
+        purpose: PgRestorePurpose,
     ) -> Result<String, String> {
         if let Some(ref handle) = self.assert_ponr_on_pg {
             assert_eq!(
@@ -4808,7 +4885,7 @@ impl StandbyTargetExecutor for HookedStandbyExecutor<'_> {
             );
         }
         self.inner
-            .restore_and_verify_postgres(target_db, dump_path, overwrite_existing, drop_after)
+            .restore_and_verify_postgres(target_db, dump_path, overwrite_existing, purpose)
             .await
     }
 }
@@ -5549,7 +5626,7 @@ async fn standby_postgres_progress_and_wildcard_between_dbs_cancel() {
     assert!(!sum3.cancelled);
     assert!(sum3.failed_dbs.is_empty());
     assert_eq!(mock2.pg_calls.lock().unwrap().len(), 1);
-    assert!(mock2.pg_calls.lock().unwrap()[0].2);
+    assert_eq!(mock2.pg_calls.lock().unwrap()[0].2, PgRestorePurpose::Test);
 
     // 2) Wildcard `*` standby: DB 1 (PgAlpha) succeeds, DB 2 (PgBeta) cancels pre-commit!
     let wild_task = RestoreMirrorTaskConfig {
@@ -6198,7 +6275,7 @@ async fn standby_state_host_health_and_planner_edge_branches() {
             _target_db: &str,
             _dump_file: &Path,
             _allow_overwrite: bool,
-            _drop_after: bool,
+            _purpose: PgRestorePurpose,
         ) -> Result<String, String> {
             Ok("ok".to_string())
         }
@@ -6476,12 +6553,21 @@ async fn disaster_restore_error_paths_and_rollback_safety() {
         async fn promote_mssql_database(&self, _db: &str) -> Result<(), String> {
             Ok(())
         }
+        async fn query_postgres_db_ownership(
+            &self,
+            _db: &str,
+        ) -> Result<PgTargetDbOwnership, String> {
+            Ok(PgTargetDbOwnership::NotFound)
+        }
+        async fn query_postgres_hotspare(&self, _db: &str) -> Result<PgHotspareStatus, String> {
+            Ok(PgHotspareStatus::NotFound)
+        }
         async fn restore_and_verify_postgres(
             &self,
             _target_db: &str,
             _dump_file: &Path,
             _allow_overwrite: bool,
-            _drop_after: bool,
+            _purpose: PgRestorePurpose,
         ) -> Result<String, String> {
             self.pg_restore.lock().unwrap().clone()
         }
@@ -6937,12 +7023,21 @@ async fn postgres_standby_and_promote_edge_branches() {
         async fn promote_mssql_database(&self, _db: &str) -> Result<(), String> {
             self.promote.lock().unwrap().clone()
         }
+        async fn query_postgres_db_ownership(
+            &self,
+            _db: &str,
+        ) -> Result<PgTargetDbOwnership, String> {
+            Ok(PgTargetDbOwnership::NotFound)
+        }
+        async fn query_postgres_hotspare(&self, _db: &str) -> Result<PgHotspareStatus, String> {
+            Ok(PgHotspareStatus::NotFound)
+        }
         async fn restore_and_verify_postgres(
             &self,
             _target_db: &str,
             _dump_file: &Path,
             _allow_overwrite: bool,
-            _drop_after: bool,
+            _purpose: PgRestorePurpose,
         ) -> Result<String, String> {
             self.pg_restore.lock().unwrap().clone()
         }
@@ -7443,4 +7538,284 @@ fn render_pg_pitr_prepare_runbook_directs_to_staged_kit_scripts_without_relative
     assert!(win.contains(".\\restore-kit\\restore-pitr.ps1"));
     assert!(win.contains("latest reachable (2026-12-21T10:15:00Z)"));
     assert!(!win.contains("restore_command ="));
+}
+
+fn hotspare_conn(id: &str, engine: DatabaseEngine) -> DbmsConnectionConfig {
+    DbmsConnectionConfig {
+        id: id.to_string(),
+        name: format!("Hotspare {id}"),
+        engine,
+        host: "192.0.2.50".to_string(),
+        port: None,
+        instance_name: None,
+        windows_auth: false,
+        username: None,
+        password_env: None,
+        encrypt_connection: true,
+        trust_server_certificate: false,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    }
+}
+
+#[tokio::test]
+async fn postgres_hotspare_is_never_overwritten_after_failover_or_when_foreign() {
+    let Ok(sz_cfg) = db2worm_archiver::SevenZipConfig::discover() else {
+        assert!(std::env::var_os("CI").is_none(), "7-Zip must exist in CI");
+        return;
+    };
+    let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let backend = db2worm_storage::LocalStorageBackend::new(dir.path().join("worm")).unwrap();
+    let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+    let pw = SecretString::new("StandbyTestPass#2026!".to_string());
+    let executor = MockStandbyExecutor::new();
+    let conn = hotspare_conn("pg-b", DatabaseEngine::PostgreSql);
+    let task = RestoreMirrorTaskConfig {
+        id: "rt-pg".to_string(),
+        source_database: "shop".to_string(),
+        source_worm_subdir: "DB2WORM".to_string(),
+        target_connection_id: "pg-b".to_string(),
+        overwrite_existing: true,
+        verify_checkdb: false,
+        ..Default::default()
+    };
+    let publish = |minutes: i64| {
+        publish_test_archive(
+            &backend,
+            &archiver,
+            "DB2WORM",
+            "shop",
+            DatabaseEngine::PostgreSql,
+            BackupKind::Full,
+            "shop_FULL.dump",
+            b"PGDMP\x01\x0e\x00test-pg-custom-dump",
+            &pw,
+            Utc::now() - chrono::Duration::minutes(minutes),
+            None,
+        )
+    };
+    let sync = async || {
+        execute_standby_task_with_executor(
+            &task,
+            &conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await
+    };
+    let set = |status| *executor.pg_hotspare.lock().unwrap() = status;
+    let restores = || executor.pg_calls.lock().unwrap().len();
+
+    // An unrelated database with the target name stays untouched.
+    publish(60).await;
+    set(Ok(PgHotspareStatus::Foreign));
+    let foreign = sync().await;
+    assert_eq!(foreign.results[0].sync_action, "refused_foreign");
+    set(Err("connection refused".to_string()));
+    assert_eq!(sync().await.results[0].sync_action, "error");
+    assert_eq!(restores(), 0);
+
+    // First sync marks the mirror, and mirrors from before the mark existed stay usable.
+    set(Ok(PgHotspareStatus::NotFound));
+    assert_eq!(sync().await.results[0].sync_action, "pg_restore");
+    assert_eq!(
+        *executor.pg_hotspare.lock().unwrap(),
+        Ok(PgHotspareStatus::Managed { written: false })
+    );
+    publish(50).await;
+    set(Ok(PgHotspareStatus::Foreign));
+    // This mirror was created with a mark, so a database without one is not the mirror.
+    assert_eq!(sync().await.results[0].sync_action, "refused_foreign");
+    assert_eq!(restores(), 1);
+    // Mirrors from before the mark existed are still updated.
+    let mut state = StandbyStateStore::load(&data_dir);
+    let mut old_mirror = state.get("rt-pg", "shop").unwrap().clone();
+    assert!(old_mirror.pg_write_protected);
+    old_mirror.pg_write_protected = false;
+    state.upsert(old_mirror);
+    state.save(&data_dir).unwrap();
+    assert_eq!(sync().await.results[0].sync_action, "pg_restore");
+    assert_eq!(restores(), 2);
+
+    // An application wrote to the mirror: a new dump must not replace it.
+    publish(40).await;
+    set(Ok(PgHotspareStatus::Managed { written: true }));
+    let written = sync().await;
+    assert_eq!(written.results[0].sync_action, "refused_promoted");
+    assert!(written.failed_dbs[0].1.contains("Emergency Failover"));
+    assert_eq!(restores(), 2);
+
+    // Promotion sets the fence and removes the mark, also when the write mark cannot be read.
+    set(Err("track_counts is off".to_string()));
+    let promo = promote_standby_task_with_executor(
+        &task,
+        &conn,
+        &data_dir,
+        None,
+        &executor,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(promo.promoted_dbs, ["shop"]);
+    assert_eq!(
+        *executor.pg_hotspare.lock().unwrap(),
+        Ok(PgHotspareStatus::Foreign)
+    );
+    set(Ok(PgHotspareStatus::Managed { written: false }));
+    assert_eq!(sync().await.results[0].sync_action, "refused_promoted");
+    assert_eq!(restores(), 2);
+}
+
+#[tokio::test]
+async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
+    let Ok(sz_cfg) = db2worm_archiver::SevenZipConfig::discover() else {
+        assert!(std::env::var_os("CI").is_none(), "7-Zip must exist in CI");
+        return;
+    };
+    let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let backend = db2worm_storage::LocalStorageBackend::new(dir.path().join("worm")).unwrap();
+    let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+    let pw = SecretString::new("StandbyTestPass#2026!".to_string());
+    let executor = MockStandbyExecutor::new();
+    let conn = hotspare_conn("sql-b", DatabaseEngine::MsSql);
+    let task = RestoreMirrorTaskConfig {
+        id: "rt-sql".to_string(),
+        source_database: "erp".to_string(),
+        source_worm_subdir: "DB2WORM".to_string(),
+        target_connection_id: "sql-b".to_string(),
+        restore_mode: RestoreMirrorMode::Standby,
+        overwrite_existing: true,
+        verify_checkdb: false,
+        ..Default::default()
+    };
+    let t0 = Utc::now() - chrono::Duration::minutes(60);
+    let publish = |kind: BackupKind, minute: i64, first: u32, last: u32, base: Option<&str>| {
+        publish_test_archive(
+            &backend,
+            &archiver,
+            "DB2WORM",
+            "erp",
+            DatabaseEngine::MsSql,
+            kind,
+            "erp.bak",
+            b"MSSQL-PAYLOAD",
+            &pw,
+            t0 + chrono::Duration::minutes(minute),
+            Some(MsSqlLsnMetadata {
+                first_lsn: first.to_string(),
+                last_lsn: last.to_string(),
+                checkpoint_lsn: first.to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: format!("guid-{minute}"),
+                differential_base_guid: base.map(str::to_string),
+                recovery_fork_id: "fork-1".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+        )
+    };
+    let sync = async || {
+        let run = execute_standby_task_with_executor(
+            &task,
+            &conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(run.failed_dbs.is_empty(), "{:?}", run.failed_dbs);
+        (
+            run.results[0].sync_action.clone(),
+            run.results[0].applied_steps,
+        )
+    };
+    let mut manifests = vec![
+        publish(BackupKind::Full, 0, 100, 200, None).await,
+        publish(BackupKind::Log, 10, 200, 300, None).await,
+    ];
+    assert_eq!(sync().await, ("full_reseed".to_string(), 2));
+
+    // A new FULL without a later LOG: the mirror waits instead of being rebuilt.
+    manifests.push(publish(BackupKind::Full, 20, 300, 350, None).await);
+    assert_eq!(sync().await, ("up_to_date".to_string(), 0));
+    // The next LOG is applied alone, and a DIFF of the new FULL is never used.
+    manifests.push(publish(BackupKind::Diff, 25, 350, 360, Some("guid-20")).await);
+    manifests.push(publish(BackupKind::Log, 30, 300, 400, None).await);
+    assert_eq!(sync().await, ("incremental".to_string(), 1));
+    assert_eq!(sync().await, ("up_to_date".to_string(), 0));
+    let state = StandbyStateStore::load(&data_dir);
+    let cursor = state.get("rt-sql", "erp").unwrap().clone();
+    assert_eq!(cursor.applied_full_guid.as_deref(), Some("guid-0"));
+    assert_eq!(cursor.applied_last_lsn.as_deref(), Some("400"));
+
+    // A daily FULL does not restart the wait for the next LOG.
+    let mut second_full = manifests[2].clone();
+    second_full.created_at_utc += chrono::Duration::hours(20);
+    let lsn = second_full.mssql_lsn.as_mut().unwrap();
+    lsn.first_lsn = "360".to_string();
+    lsn.checkpoint_lsn = "360".to_string();
+    lsn.last_lsn = "370".to_string();
+    lsn.backup_set_guid = "guid-second".to_string();
+    let daily = [&manifests[..3], &[second_full]].concat();
+
+    // Without LOGs the mirror is rebuilt after a day, without the old FULL or in another fork at once.
+    let newest = |ms: &[BackupManifest]| build_mssql_plan_from_manifests(ms, None).unwrap();
+    let follow = |ms: &[BackupManifest], prev: &StandbyDbState, hours: i64| {
+        let now = t0 + chrono::Duration::minutes(20) + chrono::Duration::hours(hours);
+        follow_seeded_chain(ms, &newest(ms), prev, now)
+    };
+    assert!(follow(&manifests[..3], &cursor, 23).is_some());
+    assert!(follow(&manifests[..3], &cursor, 24).is_none());
+    assert!(follow(&daily, &cursor, 23).is_some());
+    assert!(follow(&daily, &cursor, 24).is_none());
+    assert!(follow(&manifests, &cursor, 100).is_some());
+    // An old backup of an abandoned fork with higher LSNs does not end the wait.
+    let mut abandoned = manifests[2].clone();
+    abandoned.created_at_utc -= chrono::Duration::hours(48);
+    let lsn = abandoned.mssql_lsn.as_mut().unwrap();
+    lsn.last_lsn = "9000".to_string();
+    lsn.backup_set_guid = "guid-abandoned".to_string();
+    lsn.recovery_fork_id = "fork-0".to_string();
+    let with_abandoned = [&[abandoned], &manifests[..3]].concat();
+    assert!(follow(&with_abandoned, &cursor, 23).is_some());
+    assert!(follow(&with_abandoned, &cursor, 24).is_none());
+    // LOGs stop after one of them passed the FULL, but DIFFs continue.
+    let mut later_diff = manifests[3].clone();
+    later_diff.created_at_utc += chrono::Duration::hours(20) - chrono::Duration::minutes(5);
+    later_diff.mssql_lsn.as_mut().unwrap().last_lsn = "600".to_string();
+    let diffs = [&manifests[..], &[later_diff]].concat();
+    assert!(follow(&diffs, &cursor, 43).is_some());
+    assert!(follow(&diffs, &cursor, 44).is_none());
+    // The source was restored to an earlier point: its new FULL starts another fork.
+    let mut forked = manifests.clone();
+    let lsn = forked[2].mssql_lsn.as_mut().unwrap();
+    lsn.recovery_fork_id = "fork-2".to_string();
+    assert!(follow(&forked[..3], &cursor, 1).is_none());
+    assert!(follow(&manifests[1..], &cursor, 1).is_none());
+    assert!(follow(&manifests[..2], &cursor, 1).is_none());
+    let fulls = [manifests[0].clone(), manifests[2].clone()];
+    assert!(follow(&fulls, &cursor, 1).is_none());
+
+    // A gap in the LOG chain ends in a rebuild from the new FULL.
+    publish(BackupKind::Full, 40, 500, 550, None).await;
+    publish(BackupKind::Log, 50, 520, 600, None).await;
+    assert_eq!(sync().await.0, "full_reseed");
 }

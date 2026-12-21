@@ -38,6 +38,9 @@ pub struct StandbyDbState {
     /// Cumulative logical file metadata from the applied FULL+DIFF+LOG chain for incremental WITH MOVE (#70).
     #[serde(default)]
     pub applied_logical_files: Vec<MsSqlLogicalFile>,
+    /// The PostgreSQL mirror was created with a write mark. Without the mark it is not ours anymore.
+    #[serde(default)]
+    pub pg_write_protected: bool,
 }
 
 impl StandbyDbState {
@@ -72,6 +75,7 @@ impl StandbyDbState {
             last_attempted_checkdb_utc: None,
             applied_restore_mode: None,
             applied_logical_files: Vec::new(),
+            pg_write_protected: false,
         }
     }
 }

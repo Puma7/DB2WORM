@@ -302,6 +302,67 @@ pub(super) fn opt_eq_ignore_ascii_case(a: Option<&str>, b: &str) -> bool {
     a.is_some_and(|v| v.eq_ignore_ascii_case(b))
 }
 
+/// How long a mirror waits for the next LOG while newer FULL or DIFF backups exist before it is
+/// rebuilt from them.
+const LOG_BRIDGE_WAIT_HOURS: i64 = 24;
+
+/// Returns the chain from the FULL that seeded the mirror, when it still carries the mirror forward.
+///
+/// A new FULL does not interrupt the LOG chain. Following the old chain spares the daily rebuild,
+/// during which no failover target exists. DIFFs of the new FULL cannot be applied to such a mirror,
+/// so the old FULL stays its anchor. `None` means the mirror needs the `newest` chain.
+#[must_use]
+pub(super) fn follow_seeded_chain(
+    manifests: &[BackupManifest],
+    newest: &RestorePlan,
+    prev: &StandbyDbState,
+    now_utc: DateTime<Utc>,
+) -> Option<RestorePlan> {
+    let seed_guid = prev.applied_full_guid.as_deref()?;
+    let new_full = newest.steps.first()?;
+    if new_full.backup_set_guid.eq_ignore_ascii_case(seed_guid) {
+        return None;
+    }
+    let old_chain: Vec<BackupManifest> = manifests
+        .iter()
+        .filter(|m| {
+            m.backup_kind != BackupKind::Full
+                || m.mssql_lsn
+                    .as_ref()
+                    .is_some_and(|l| l.backup_set_guid.eq_ignore_ascii_case(seed_guid))
+        })
+        .cloned()
+        .collect();
+    let followed = build_mssql_plan_from_manifests(&old_chain, None).ok()?;
+    let last = followed.steps.last()?;
+    // LSNs of different recovery forks are not comparable: the source was restored in between.
+    if !last
+        .recovery_fork_id
+        .eq_ignore_ascii_case(&new_full.recovery_fork_id)
+    {
+        return None;
+    }
+    if last.last_lsn >= newest.steps.last()?.last_lsn {
+        return Some(followed);
+    }
+    // The wait starts at the first FULL or DIFF past the old chain. Later ones do not restart it.
+    let waiting_since = manifests_to_mssql_headers(manifests)
+        .ok()?
+        .iter()
+        .filter(|h| h.backup_kind != BackupKind::Log && !h.is_damaged)
+        .filter(|h| {
+            h.recovery_fork_id
+                .eq_ignore_ascii_case(&last.recovery_fork_id)
+        })
+        .filter(|h| h.last_lsn > last.last_lsn)
+        .map(|h| h.backup_finish_utc)
+        .min()
+        .unwrap_or(new_full.backup_finish_utc);
+    let waiting_for_log = last.backup_kind == BackupKind::Log
+        && now_utc - waiting_since < chrono::Duration::hours(LOG_BRIDGE_WAIT_HOURS);
+    waiting_for_log.then_some(followed)
+}
+
 /// Computes the minimal MS SQL restore action (`UpToDate`, `TransitionToStandby`, `ApplyIncremental`,
 /// `FullReseed`, or `RefusedPromotedOrOnline` when failover protection trips, #113).
 #[must_use]
@@ -358,9 +419,11 @@ pub fn plan_incremental_standby_sync(
         };
     }
     if !matches!(db_state, TargetDbState::Restoring | TargetDbState::Standby) {
-        return StandbySyncDecision::FullReseed {
-            reason: format!("Target database is {db_state:?} instead of RESTORING/STANDBY"),
-            steps: plan.steps.clone(),
+        // RECOVERING, SUSPECT, OFFLINE and so on: this may be a promoted database after a reboot.
+        return StandbySyncDecision::RefusedPromotedOrOnline {
+            reason: format!(
+                "Target database is {db_state:?} instead of RESTORING/STANDBY and may hold live data; refusing automatic overwrite. Next step: check it on the target server. If it is only a broken mirror, drop it and the next sync rebuilds it."
+            ),
         };
     }
 
@@ -428,6 +491,29 @@ pub fn plan_incremental_standby_sync(
     }
 }
 
+/// How long a nightly check that could not start in its hour (another job was running) is caught up.
+const CHECKDB_CATCH_UP_HOURS: i64 = 4;
+
+/// Start of the nightly CHECKDB slot that `now_utc` falls into, including the catch-up time.
+fn checkdb_slot_start(hour: u32, now_utc: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let today = now_utc.date_naive().and_hms_opt(hour, 0, 0)?.and_utc();
+    let slot = if today <= now_utc {
+        today
+    } else {
+        today - chrono::Duration::days(1)
+    };
+    (now_utc - slot < chrono::Duration::hours(CHECKDB_CATCH_UP_HOURS)).then_some(slot)
+}
+
+/// Whether a CHECKDB attempt at `attempted` already covers the nightly slot.
+fn covers_checkdb_slot(attempted: DateTime<Utc>, slot: DateTime<Utc>) -> bool {
+    // An attempt shortly after midnight may be the catch-up of the previous night.
+    let previous_night_ends =
+        slot - chrono::Duration::days(1) + chrono::Duration::hours(CHECKDB_CATCH_UP_HOURS);
+    attempted >= slot
+        || (attempted.date_naive() == slot.date_naive() && attempted >= previous_night_ends)
+}
+
 /// Decides whether isolated `DBCC CHECKDB` / PostgreSQL verification should run for this database now.
 /// Enforces case-insensitive GUID matching and a cooldown on repeated failures for the same FULL so a
 /// corrupted backup never causes a 24/7 infinite full-restore loop (#113).
@@ -446,19 +532,22 @@ pub fn should_run_checkdb(
         return false;
     }
     if let Some(hour) = task.checkdb_hour_utc {
-        if now_utc.hour() != hour {
+        let Some(slot) = checkdb_slot_start(hour, now_utc) else {
             return false;
-        }
+        };
         if let Some(prev) = prev_state {
-            let last_attempt = prev.last_attempted_checkdb_utc.or(prev.last_checkdb_utc);
-            let same_day = last_attempt.is_some_and(|t| t.date_naive() == now_utc.date_naive());
+            let done = prev
+                .last_attempted_checkdb_utc
+                .or(prev.last_checkdb_utc)
+                .is_some_and(|t| covers_checkdb_slot(t, slot));
             let same_full =
                 opt_eq_ignore_ascii_case(prev.verified_full_guid.as_deref(), current_full_id)
                     || opt_eq_ignore_ascii_case(
                         prev.last_attempted_checkdb_full_guid.as_deref(),
                         current_full_id,
                     );
-            if same_day && same_full {
+            // The catch-up time is only for a missed check, not for a second one after a new FULL.
+            if done && (same_full || now_utc.hour() != hour) {
                 return false;
             }
         }
@@ -516,7 +605,7 @@ pub fn standby_task_is_due(
 
     if task.verify_checkdb
         && let Some(hour) = task.checkdb_hour_utc
-        && now_utc.hour() == hour
+        && let Some(slot) = checkdb_slot_start(hour, now_utc)
     {
         let recent_dispatch = last_dispatched_utc.is_some_and(|t| {
             now_utc.signed_duration_since(t).abs() < chrono::Duration::minutes(15)
@@ -527,7 +616,7 @@ pub fn standby_task_is_due(
                     e.promoted_at_utc.is_none()
                         && e.last_attempted_checkdb_utc
                             .or(e.last_checkdb_utc)
-                            .is_none_or(|t| t.date_naive() != now_utc.date_naive())
+                            .is_none_or(|t| !covers_checkdb_slot(t, slot))
                 }))
         {
             return true;

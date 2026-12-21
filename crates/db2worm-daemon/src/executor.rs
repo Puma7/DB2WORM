@@ -3066,6 +3066,8 @@ pub async fn execute_standby_mirror_task_with_progress(
         return make_cancelled(task.name);
     }
 
+    let _standby_guard = crate::standby::STANDBY_LOCK.lock().await;
+
     let Some(target_conn) = cfg
         .connections
         .iter()
@@ -3216,7 +3218,7 @@ pub async fn execute_standby_mirror_task_with_progress(
 }
 
 /// Executes Emergency Disaster-Recovery Failover (`RESTORE DATABASE [db] WITH RECOVERY`)
-/// for a configured MS SQL warm-standby task, writes an audit event, and notifies operators.
+/// for a configured warm-standby task (PostgreSQL mirrors only get the fence against further syncs), writes an audit event, and notifies operators.
 pub async fn promote_standby_mirror_task(
     cfg: &DaemonConfig,
     catalog: &Mutex<CatalogStore>,
@@ -3260,6 +3262,7 @@ pub async fn promote_standby_mirror_task(
         };
     };
 
+    let _standby_guard = crate::standby::STANDBY_LOCK.lock().await;
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
     let summary = promote_standby_task_with_executor(
         &task,
@@ -3303,7 +3306,7 @@ pub async fn promote_standby_mirror_task(
                     task.name, target_conn.name
                 ),
                 format!(
-                    "Warm-standby database(s) promoted to read-write ONLINE via WITH RECOVERY: {}",
+                    "Hotspare database(s) promoted to read-write ONLINE, syncs into them have stopped: {}",
                     summary.promoted_dbs.join(", ")
                 ),
             )

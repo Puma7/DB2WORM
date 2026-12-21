@@ -2109,6 +2109,38 @@ impl JobCoordinator {
         F: FnOnce(Arc<AppState>, OperationId) -> Fut + Send + 'static,
         Fut: Future<Output = ActionRunSummary> + Send + 'static,
     {
+        let lock = Some(Arc::clone(&self.execution_lock));
+        self.spawn_control_task(state, action, dedup_key, lock, task_fn)
+    }
+
+    /// Like [`Self::spawn_serialized_task`], but starts at once instead of queueing behind running
+    /// backups. For emergencies that bring their own locking, such as failover promotion.
+    pub fn spawn_urgent_task<F, Fut>(
+        &self,
+        state: Arc<AppState>,
+        action: ScheduledAction,
+        dedup_key: String,
+        task_fn: F,
+    ) -> OperationId
+    where
+        F: FnOnce(Arc<AppState>, OperationId) -> Fut + Send + 'static,
+        Fut: Future<Output = ActionRunSummary> + Send + 'static,
+    {
+        self.spawn_control_task(state, action, dedup_key, None, task_fn)
+    }
+
+    fn spawn_control_task<F, Fut>(
+        &self,
+        state: Arc<AppState>,
+        action: ScheduledAction,
+        dedup_key: String,
+        lock: Option<Arc<tokio::sync::Mutex<()>>>,
+        task_fn: F,
+    ) -> OperationId
+    where
+        F: FnOnce(Arc<AppState>, OperationId) -> Fut + Send + 'static,
+        Fut: Future<Output = ActionRunSummary> + Send + 'static,
+    {
         let op_id = match self.reserve_job_slot(&dedup_key, None) {
             Ok(id) => id,
             Err(existing) => return existing,
@@ -2122,7 +2154,6 @@ impl JobCoordinator {
         let progress = self.make_progress_handle(op_id, cancel_handle.clone());
         let mut run_guard =
             self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle);
-        let exec_lock = Arc::clone(&self.execution_lock);
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
@@ -2133,7 +2164,12 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
-                g = exec_lock.lock() => g,
+                g = async {
+                    match lock {
+                        Some(lock) => Some(lock.lock_owned().await),
+                        None => None,
+                    }
+                } => g,
             };
             if state.coordinator.is_shutting_down() {
                 state.coordinator.mark_aborted_on_shutdown(op_id, action);

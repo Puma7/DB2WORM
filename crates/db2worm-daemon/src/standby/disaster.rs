@@ -870,7 +870,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                     target_db,
                     Path::new(&dump_path),
                     req.allow_overwrite,
-                    false,
+                    PgRestorePurpose::Live,
                 )
                 .await
             {

@@ -15,9 +15,10 @@ use db2worm_db_mssql::{
 };
 use db2worm_db_postgres::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, DEFAULT_POSTGRES_PORT, PgConfig, PgDatabaseInfo,
-    PgTargetDbOwnership, dump_database_and_verify, dump_globals_with_fallback,
-    extract_pg_backup_manifest_wal_range_from_file, query_postgres_cluster_size_bytes,
-    query_postgres_db_ownership, query_postgres_system_identifier, query_postgres_wal_segment_size,
+    PgHotspareStatus, PgRestorePurpose, PgTargetDbOwnership, dump_database_and_verify,
+    dump_globals_with_fallback, extract_pg_backup_manifest_wal_range_from_file,
+    query_postgres_cluster_size_bytes, query_postgres_db_ownership, query_postgres_hotspare,
+    query_postgres_system_identifier, query_postgres_wal_segment_size, release_postgres_hotspare,
     restore_database_and_verify, run_basebackup_and_verify,
 };
 use tracing::{info, warn};
@@ -1340,23 +1341,29 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
             .map_err(|e| e.to_string())
     }
 
+    async fn query_postgres_hotspare(&self, db_name: &str) -> Result<PgHotspareStatus, String> {
+        query_postgres_hotspare(&self.build_pg_config()?, db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn release_postgres_hotspare(&self, db_name: &str) -> Result<(), String> {
+        release_postgres_hotspare(&self.build_pg_config()?, db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn restore_and_verify_postgres(
         &self,
         target_db: &str,
         dump_path: &Path,
         overwrite_existing: bool,
-        drop_after: bool,
+        purpose: PgRestorePurpose,
     ) -> Result<String, String> {
         let pg_cfg = self.build_pg_config()?;
-        restore_database_and_verify(
-            &pg_cfg,
-            target_db,
-            dump_path,
-            overwrite_existing,
-            drop_after,
-        )
-        .await
-        .map_err(|e| e.to_string())
+        restore_database_and_verify(&pg_cfg, target_db, dump_path, overwrite_existing, purpose)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1676,7 +1683,12 @@ pub(crate) async fn verify_postgres_restore_with_executor<E: StandbyTargetExecut
         .record_owned(data_dir_root, owner_key.clone())
         .map_err(PipelineError::Producer)?;
     let res = executor
-        .restore_and_verify_postgres(target_db, Path::new(dump_path), overwrite_existing, true)
+        .restore_and_verify_postgres(
+            target_db,
+            Path::new(dump_path),
+            overwrite_existing,
+            PgRestorePurpose::Test,
+        )
         .await
         .map_err(PipelineError::Producer);
     // Remove ownership record whenever the temporary DB was dropped — including when `pg_restore`
@@ -1874,7 +1886,7 @@ mod tests {
                 target_db: &str,
                 _dump_path: &Path,
                 overwrite_existing: bool,
-                _drop_after: bool,
+                _purpose: PgRestorePurpose,
             ) -> Result<String, String> {
                 self.pg_restored
                     .lock()

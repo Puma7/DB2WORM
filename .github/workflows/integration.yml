@@ -236,7 +236,8 @@ jobs:
           LEFTOVER="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COUNT(*) FROM pg_database WHERE datname LIKE 'db2worm_pg_hotspare_db2worm_%';")"
           test "${LEFTOVER}" = "0"
           HS_COMMENT="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COALESCE(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = 'db2worm_pg_hotspare';")"
-          test -z "${HS_COMMENT}"
+          # The live hotspare carries the write mark that protects it after a failover.
+          [[ "${HS_COMMENT}" =~ ^DB2WORM_MANAGED_HOTSPARE\ writes=[0-9]+\ stats= ]]
 
           # Second update -> atomic swap replaces live Hotspare with row 2 while cleaning staging/old DBs
           PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test \
@@ -261,7 +262,18 @@ jobs:
           test "${HS_ROW_RECOVERED}" = "hotspare-crash-recovery-row-3"
           LEFTOVER3="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SELECT COUNT(*) FROM pg_database WHERE datname LIKE 'db2worm_pg_hotspare_db2worm_%';")"
           test "${LEFTOVER3}" = "0"
-          echo "PostgreSQL 17 Hotspare atomic staging-DB swap + mid-swap crash recovery + amcheck PASSED"
+          # An application wrote to the hotspare: the next sync must refuse to replace it.
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_pg_hotspare \
+            -c "INSERT INTO integration_check VALUES (4, 'written-after-failover');"
+          sleep 1
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-ci --action full
+          if ./target/debug/db2wormd run-standby --config "${WORKDIR}/db2worm.toml" --task pg-hotspare; then
+            echo "Hotspare sync replaced a database that an application had written to" >&2
+            exit 1
+          fi
+          HS_ROW4="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_pg_hotspare -tAc "SELECT marker FROM integration_check WHERE id = 4;")"
+          test "${HS_ROW4}" = "written-after-failover"
+          echo "PostgreSQL 17 Hotspare atomic staging-DB swap + mid-swap crash recovery + write protection + amcheck PASSED"
 
           # Live PostgreSQL 17 Physical pg_basebackup + db2wormd archive-wal + db2worm-restore PITR kit
           # Enable replication authentication in container pg_hba.conf so pg_basebackup can connect over TCP

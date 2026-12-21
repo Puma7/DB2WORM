@@ -14,9 +14,10 @@ pub use chain::{
     resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
 };
 pub use client::{
-    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER,
-    PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo, PgDumpDatabaseDefinition,
-    PgHotsparePreSwapPlan, PgHotspareSlotState, PgOwnership, PgTargetDbOwnership, PgWalCommitScan,
+    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_LIVE_COMMENT_MARKER,
+    PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER, PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo,
+    PgDumpDatabaseDefinition, PgHotsparePreSwapPlan, PgHotspareSlotState, PgHotspareStatus,
+    PgOwnership, PgRestorePurpose, PgTargetDbOwnership, PgWalCommitScan, PgWriteMark,
     build_pg_basebackup_args, build_pg_dump_args, build_pg_dumpall_globals_args,
     build_pg_dumpall_globals_no_passwords_args, build_pg_restore_live_args,
     build_pg_restore_verify_args, build_pg_verifybackup_args, build_psql_cluster_size_args,
@@ -24,10 +25,11 @@ pub use client::{
     dump_database_and_verify, dump_globals, dump_globals_with_fallback,
     extract_pg_backup_manifest_wal_range_from_file, extract_pg_wal_last_commit_utc,
     is_pg_role_error, parse_pg_cluster_size_bytes, parse_pg_dump_database_definition,
-    parse_pg_hotspare_slot_state, parse_pg_server_major_version, parse_pg_target_db_ownership,
-    parse_psql_discover_output, plan_pg_hotspare_pre_swap, query_postgres_cluster_size_bytes,
-    query_postgres_db_ownership, query_postgres_server_major_version,
-    query_postgres_system_identifier, query_postgres_wal_segment_size, restore_database_and_verify,
+    parse_pg_hotspare_slot_state, parse_pg_hotspare_write_mark, parse_pg_server_major_version,
+    parse_pg_target_db_ownership, parse_psql_discover_output, plan_pg_hotspare_pre_swap,
+    query_postgres_cluster_size_bytes, query_postgres_db_ownership, query_postgres_hotspare,
+    query_postgres_server_major_version, query_postgres_system_identifier,
+    query_postgres_wal_segment_size, release_postgres_hotspare, restore_database_and_verify,
     run_basebackup_and_verify, validate_pg_database_name,
 };
 pub use error::PgError;
@@ -1185,6 +1187,44 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
             finished_at_utc: utc(2, 0),
             verified: true,
             system_identifier: id,
+        }
+    }
+
+    #[test]
+    fn hotspare_write_mark_is_parsed_strictly() {
+        let mark = PgWriteMark {
+            writes: 42,
+            state: "1797800000.5/- schema=0f".to_string(),
+        };
+        let comment = format!("{PG_HOTSPARE_LIVE_COMMENT_MARKER} {mark}\n");
+        assert_eq!(parse_pg_hotspare_write_mark(&comment), Some(mark.clone()));
+        assert_eq!(
+            parse_pg_hotspare_slot_state(&comment),
+            PgHotspareSlotState::OtherExisting
+        );
+        // During a swap the previous database keeps its mark next to the recovery marker.
+        let displaced = format!("{PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER} {mark}");
+        assert_eq!(parse_pg_hotspare_write_mark(&displaced), Some(mark.clone()));
+        assert_eq!(
+            parse_pg_hotspare_slot_state(&displaced),
+            PgHotspareSlotState::ManagedSwapOld
+        );
+        // A marked staging database is a leftover. A live mirror with the staging name is not.
+        let staged = format!("{PG_RESTORE_TEST_COMMENT_MARKER} {mark}");
+        assert_eq!(parse_pg_hotspare_write_mark(&staged), Some(mark));
+        assert_eq!(
+            parse_pg_hotspare_slot_state(&staged),
+            PgHotspareSlotState::ManagedStage
+        );
+        for other in [
+            "",
+            "FOREIGN",
+            "DB2WORM_MANAGED_HOTSPARE_OLD",
+            "writes=42 stats=1/2",
+            "DB2WORM_MANAGED_HOTSPARE writes=42",
+            "DB2WORM_MANAGED_HOTSPARE writes=x stats=1/2",
+        ] {
+            assert_eq!(parse_pg_hotspare_write_mark(other), None);
         }
     }
 
