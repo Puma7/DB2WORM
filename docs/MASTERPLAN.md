@@ -78,8 +78,9 @@ flowchart TB
 1. **Tailscale Pre-Flight Gate (or Explicit Offline-LAN Profile):**
    * Checks tailnet IP (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`), backend state `Running`, peer online status, Windows Unattended Mode, and Key Expiry (`< 30 days` warning).
    * `OfflineLan` profile operates 100% without internet using enforced SMB3 transport encryption and signing.
-2. **Zero-OS-Mount Pure-Rust SMB3 (`smb`):**
+2. **Zero-OS-Mount Pure-Rust SMB3 (`smb`) & Multi-Minute Outage Resilience:**
    * Eliminates `net use`, `mount.cifs`, exposed Explorer shares, Windows error `1219`, and cross-job `SYSTEM` session drops between `FULL` and `LOG`.
+   * Adaptive Large-MTU (`256 KiB–1 MiB`), `1..=4` parallel streams, true zero double-encryption inside Tailscale (`auto_in_tailscale` with `EncryptionMode::Disabled` + automatic `Allowed` fallback), `FileAllocationInformation` extent pre-allocation, `spawn_blocking` prefetch readers, and progress-resetting multi-minute outage resilience (`storage.upload_outage_tolerance_secs`, default `600 s`) with byte-verified `.part` / HTTP `Range` resume across SMB3, S3, and daemon startup.
 3. **Honest 4-Level WORM Model & Atomic Upload Protocol:**
    * **`Verified`**: Per-file immutability confirmed via S3 Compliance Object Lock `HeadObject` inside `db2wormd` (while `db2worm-watch` audits Synology WriteOnce independently into `watcher_status.json`).
    * **`Configured`**: Active WORM probe passed (write -> auto-lock wait -> overwrite & delete rejected with `AccessDenied`).
