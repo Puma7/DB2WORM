@@ -5986,7 +5986,10 @@ async fn standby_state_host_health_and_planner_edge_branches() {
 
     // 3. host_health: low-disk & empty-connection warnings, script validation errors,
     //    extension resolvers, and failing script exit code.
-    let mut cfg = DaemonConfig::for_config_path(&dir.path().join("db2worm.toml"));
+    let mut cfg = DaemonConfig::for_config_path(
+        &dir.path().join("db2worm.toml"),
+        Some(dir.path().to_path_buf()),
+    );
     cfg.server.health_check_enabled = true;
     cfg.server.min_free_disk_gb = u64::MAX;
     cfg.connections.clear();
@@ -6139,10 +6142,16 @@ async fn standby_state_host_health_and_planner_edge_branches() {
     #[async_trait]
     impl StandbyTargetExecutor for NoVolStatsExec {
         async fn query_mssql_db_state(&self, _db: &str) -> Result<TargetDbState, String> {
-            Ok(TargetDbState::Missing)
+            Ok(TargetDbState::NotFound)
         }
         async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
             Ok((r"C:\Data".to_string(), r"C:\Log".to_string()))
+        }
+        async fn read_mssql_filelist(
+            &self,
+            _server_backup_path: &str,
+        ) -> Result<Vec<MsSqlLogicalFile>, String> {
+            Ok(Vec::new())
         }
         async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
             Err("VIEW SERVER STATE denied".to_string())
@@ -6153,6 +6162,9 @@ async fn standby_state_host_health_and_planner_edge_branches() {
         ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
             Err("sys.master_files denied".to_string())
         }
+        async fn disconnect_mssql_sessions(&self, _db: &str) -> Result<(), String> {
+            Ok(())
+        }
         async fn execute_mssql_sql(&self, _sql: &str) -> Result<(), String> {
             Ok(())
         }
@@ -6161,9 +6173,13 @@ async fn standby_state_host_health_and_planner_edge_branches() {
                 database_name: "d".to_string(),
                 passed: true,
                 summary: "ok".to_string(),
+                issues: Vec::new(),
             })
         }
-        async fn drop_mssql_db_if_exists(&self, _db: &str) -> Result<(), String> {
+        async fn drop_mssql_database(&self, _db: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn promote_mssql_database(&self, _db: &str) -> Result<(), String> {
             Ok(())
         }
         async fn restore_and_verify_postgres(
