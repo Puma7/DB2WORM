@@ -453,10 +453,115 @@ pub fn render_pg_pitr_auto_conf(
     if let Some(ts) = stop_at_utc {
         conf.push_str(&format!(
             "recovery_target_time = '{}'\n",
-            ts.format("%Y-%m-%d %H:%M:%S+00")
+            ts.format("%Y-%m-%d %H:%M:%S%.f+00")
         ));
         conf.push_str("recovery_target_inclusive = 'true'\n");
     }
     conf.push_str("recovery_target_action = 'promote'\n");
     Ok(conf)
+}
+
+/// Classification of a valid filename passed by PostgreSQL to `archive_command` (`%f`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgArchiveFileKind {
+    WalSegment {
+        timeline_id: u32,
+        log_id: u32,
+        seg_id: u32,
+        canonical_name: String,
+    },
+    /// Backup-history file (`<24-hex-wal>.<8-hex-offset>.backup`).
+    BackupHistory {
+        timeline_id: u32,
+        canonical_name: String,
+    },
+    /// Timeline-history file (`<8-hex-timeline>.history`).
+    TimelineHistory {
+        timeline_id: u32,
+        canonical_name: String,
+    },
+}
+
+impl PgArchiveFileKind {
+    #[must_use]
+    pub const fn timeline_id(&self) -> u32 {
+        match self {
+            Self::WalSegment { timeline_id, .. }
+            | Self::BackupHistory { timeline_id, .. }
+            | Self::TimelineHistory { timeline_id, .. } => *timeline_id,
+        }
+    }
+
+    #[must_use]
+    pub fn canonical_name(&self) -> &str {
+        match self {
+            Self::WalSegment { canonical_name, .. }
+            | Self::BackupHistory { canonical_name, .. }
+            | Self::TimelineHistory { canonical_name, .. } => canonical_name,
+        }
+    }
+}
+
+/// Parses and validates any PostgreSQL `archive_command` `%f` filename:
+/// 24-hex WAL segment, `<24-hex>.<8-hex>.backup` backup-history file, or `<8-hex>.history`
+/// timeline-history file (rejecting traversal, timeline 0, `.partial`, or arbitrary filenames).
+pub fn parse_pg_archive_filename(name: &str) -> Result<PgArchiveFileKind, PgError> {
+    let trimmed = name.trim();
+    if let Ok((tl, log_id, seg_id)) = parse_wal_filename(trimmed) {
+        if tl == 0 {
+            return Err(PgError::InvalidWalFilename(name.to_string()));
+        }
+        return Ok(PgArchiveFileKind::WalSegment {
+            timeline_id: tl,
+            log_id,
+            seg_id,
+            canonical_name: format_wal_filename(tl, log_id, seg_id),
+        });
+    }
+    if let Some(stem) = trimmed.strip_suffix(".history")
+        && stem.len() == 8
+        && stem.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let tl = u32::from_str_radix(stem, 16)
+            .map_err(|_| PgError::InvalidWalFilename(name.to_string()))?;
+        if tl == 0 {
+            return Err(PgError::InvalidWalFilename(name.to_string()));
+        }
+        return Ok(PgArchiveFileKind::TimelineHistory {
+            timeline_id: tl,
+            canonical_name: format!("{tl:08X}.history"),
+        });
+    }
+    if let Some(stem) = trimmed.strip_suffix(".backup")
+        && let Some((wal_part, off_part)) = stem.split_once('.')
+        && off_part.len() == 8
+        && off_part.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok((tl, log_id, seg_id)) = parse_wal_filename(wal_part)
+        && tl > 0
+    {
+        return Ok(PgArchiveFileKind::BackupHistory {
+            timeline_id: tl,
+            canonical_name: format!(
+                "{}.{}.backup",
+                format_wal_filename(tl, log_id, seg_id),
+                off_part.to_ascii_uppercase()
+            ),
+        });
+    }
+    Err(PgError::InvalidWalFilename(name.to_string()))
+}
+
+/// Parses `psql -t -A -c "SELECT setting::bigint FROM pg_settings WHERE name = 'wal_segment_size';"`
+/// output into a validated power-of-two byte count in `1 MiB..=1 GiB`.
+#[must_use]
+pub fn parse_pg_wal_segment_size_bytes(stdout: &str) -> Option<u64> {
+    let bytes = stdout.trim().parse::<u64>().ok()?;
+    if bytes.is_power_of_two()
+        && bytes >= MIN_PG_WAL_SEGSIZE_BYTES
+        && bytes <= MAX_PG_WAL_SEGSIZE_BYTES
+    {
+        Some(bytes)
+    } else {
+        None
+    }
 }

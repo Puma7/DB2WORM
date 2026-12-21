@@ -214,7 +214,10 @@ pub fn is_raw_unarchived_manifest(manifest: &BackupManifest) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    matches!(ext.as_deref(), Some("bak" | "trn" | "dump" | "wal"))
+    matches!(
+        ext.as_deref(),
+        Some("bak" | "trn" | "dump" | "wal" | "history" | "backup")
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -489,20 +492,40 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                 }
             }
             DatabaseEngine::PostgreSql => {
-                if has_postgres_pitr_manifests(&manifests) {
-                    match build_postgres_pitr_plan_from_manifests(&manifests, None) {
-                        Ok(plan) => (Some(plan.covered_until_utc), None, None),
-                        Err(err) => (None, Some(err.to_string()), None),
+                let pitr_res = has_postgres_pitr_manifests(&manifests)
+                    .then(|| build_postgres_pitr_plan_from_manifests(&manifests, None));
+                let logical_res = select_latest_postgres_manifest(&manifests, None).ok();
+                match (pitr_res, logical_res) {
+                    (Some(Ok(plan)), Some(logical)) => {
+                        if logical.created_at_utc > plan.covered_until_utc {
+                            (
+                                Some(logical.created_at_utc),
+                                None,
+                                logical.pg_globals_status.clone(),
+                            )
+                        } else {
+                            (Some(plan.covered_until_utc), None, None)
+                        }
                     }
-                } else {
-                    match select_latest_postgres_manifest(&manifests, None) {
-                        Ok(m) => (Some(m.created_at_utc), None, m.pg_globals_status.clone()),
-                        Err(_) => (
-                            None,
-                            Some("No PostgreSQL FULL dump found".to_string()),
-                            None,
-                        ),
-                    }
+                    (Some(Ok(plan)), None) => (Some(plan.covered_until_utc), None, None),
+                    (Some(Err(err)), Some(logical)) => (
+                        Some(logical.created_at_utc),
+                        Some(format!(
+                            "Physical PITR chain incomplete ({err}); logical pg_dump available"
+                        )),
+                        logical.pg_globals_status.clone(),
+                    ),
+                    (Some(Err(err)), None) => (None, Some(err.to_string()), None),
+                    (None, Some(logical)) => (
+                        Some(logical.created_at_utc),
+                        None,
+                        logical.pg_globals_status.clone(),
+                    ),
+                    (None, None) => (
+                        None,
+                        Some("No PostgreSQL FULL dump found".to_string()),
+                        None,
+                    ),
                 }
             }
         };
@@ -1415,6 +1438,108 @@ pub fn build_postgres_pitr_plan_from_manifests(
     )?)
 }
 
+/// Resolved PostgreSQL restore strategy for a timeline and optional point-in-time target.
+#[derive(Debug, Clone)]
+pub enum PgRestoreStrategy<'a> {
+    /// Physical `pg_basebackup` + contiguous WAL PITR chain.
+    PhysicalPitr(PgRestorePlan),
+    /// Logical `pg_dump` FULL snapshot.
+    LogicalDump(&'a BackupManifest),
+}
+
+/// Chooses between physical `pg_basebackup` + WAL PITR and logical `pg_dump` FULL snapshots on
+/// pure or mixed PostgreSQL timelines based on `target_utc` and intact coverage.
+pub fn select_postgres_restore_strategy(
+    manifests: &[BackupManifest],
+    target_utc: Option<DateTime<Utc>>,
+) -> Result<PgRestoreStrategy<'_>, RestoreError> {
+    let physical = has_postgres_pitr_manifests(manifests)
+        .then(|| build_postgres_pitr_plan_from_manifests(manifests, target_utc));
+    let logical = select_latest_postgres_manifest(manifests, target_utc);
+    match (physical, logical) {
+        (Some(Ok(plan)), Ok(logical_m)) => {
+            if logical_m.created_at_utc > plan.covered_until_utc {
+                Ok(PgRestoreStrategy::LogicalDump(logical_m))
+            } else {
+                Ok(PgRestoreStrategy::PhysicalPitr(plan))
+            }
+        }
+        (Some(Ok(plan)), Err(_)) => Ok(PgRestoreStrategy::PhysicalPitr(plan)),
+        (Some(Err(_)), Ok(logical_m)) => Ok(PgRestoreStrategy::LogicalDump(logical_m)),
+        (Some(Err(pitr_err)), Err(_)) => Err(pitr_err),
+        (None, Ok(logical_m)) => Ok(PgRestoreStrategy::LogicalDump(logical_m)),
+        (None, Err(logical_err)) => Err(logical_err),
+    }
+}
+
+/// Collects the latest archived PostgreSQL timeline-history manifests (`<8-hex>.history`) so
+/// `wal_archive/` includes timeline history files needed during multi-timeline PITR recovery.
+#[must_use]
+pub fn select_pg_timeline_history_manifests(
+    manifests: &[BackupManifest],
+) -> Vec<(String, &BackupManifest)> {
+    let mut by_name: BTreeMap<String, &BackupManifest> = BTreeMap::new();
+    for m in manifests {
+        if m.engine != DatabaseEngine::PostgreSql || m.backup_kind != BackupKind::Log {
+            continue;
+        }
+        if let Some(aux) = m
+            .pg_pitr
+            .as_ref()
+            .and_then(|p| p.auxiliary_file_name.as_deref())
+            && let Some(stem) = aux.strip_suffix(".history")
+        {
+            let canonical = format!("{}.history", stem.to_ascii_uppercase());
+            match by_name.get(&canonical) {
+                Some(prev) if prev.created_at_utc >= m.created_at_utc => {}
+                _ => {
+                    by_name.insert(canonical, m);
+                }
+            }
+        }
+    }
+    by_name.into_iter().collect()
+}
+
+fn canonicalize_clean_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    raw.into_owned()
+}
+
+/// Discovers PostgreSQL tablespace tarballs (`<numeric-oid>.tar`) extracted alongside `base.tar`
+/// in `basebackup/`, returning deterministically sorted `(oid, canonical_tar_path)` pairs.
+fn discover_pg_tablespace_tars(base_dir: &Path) -> Result<Vec<(String, String)>, RestoreError> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for entry in std::fs::read_dir(base_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(oid) = fname.strip_suffix(".tar")
+            && !oid.is_empty()
+            && oid.bytes().all(|b| b.is_ascii_digit())
+        {
+            found.push((oid.to_string(), canonicalize_clean_path(&path)));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
 /// Paths produced when staging a PostgreSQL physical PITR recovery kit (`basebackup` + `wal_archive`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedPgPitrKit {
@@ -1424,6 +1549,8 @@ pub struct StagedPgPitrKit {
     pub recovery_signal_path: String,
     pub auto_conf_path: String,
     pub wal_files_staged: usize,
+    pub history_files_staged: usize,
+    pub tablespace_tars: Vec<(String, String)>,
 }
 
 /// Minimum extra extraction budget for PostgreSQL `pg_basebackup` archives containing
@@ -1431,9 +1558,9 @@ pub struct StagedPgPitrKit {
 const MIN_PG_BASEBACKUP_EXTRACT_SLACK_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Downloads, verifies SHA-256 (with optional LZLab parity repair), and decrypts/extracts a
-/// PostgreSQL physical PITR chain (`pg_basebackup` + every required WAL segment) into
-/// `extract_dir/basebackup/` and `extract_dir/wal_archive/`, writing `recovery.signal` and
-/// `postgresql.auto.conf.pitr`.
+/// PostgreSQL physical PITR chain (`pg_basebackup` + every required WAL segment + archived
+/// timeline `.history` files) into `extract_dir/basebackup/` and `extract_dir/wal_archive/`,
+/// writing `recovery.signal` and `postgresql.auto.conf.pitr` with absolute canonical paths.
 #[allow(clippy::too_many_arguments)]
 pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
     backend: &dyn StorageBackend,
@@ -1457,19 +1584,23 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
         .get(plan.base_backup.path.as_str())
         .copied()
         .ok_or_else(|| RestoreError::NoManifestsFound(plan.base_backup.path.clone()))?;
-    let mut wal_pairs: Vec<(&PgWalSegmentInfo, &BackupManifest)> =
-        Vec::with_capacity(plan.wal_segments.len());
+    let mut wal_pairs: Vec<(String, &BackupManifest)> = Vec::with_capacity(plan.wal_segments.len());
     for seg in &plan.wal_segments {
         let wm = by_archive
             .get(seg.path.as_str())
             .copied()
             .ok_or_else(|| RestoreError::NoManifestsFound(seg.path.clone()))?;
-        wal_pairs.push((seg, wm));
+        wal_pairs.push((seg.file_name.clone(), wm));
     }
+    let history_pairs = select_pg_timeline_history_manifests(manifests);
+    let wal_files_staged = wal_pairs.len();
+    let history_files_staged = history_pairs.len();
+    let staged_archive_items: Vec<(String, &BackupManifest)> =
+        wal_pairs.into_iter().chain(history_pairs).collect();
 
-    let mut all_selected: Vec<&BackupManifest> = Vec::with_capacity(1 + wal_pairs.len());
+    let mut all_selected: Vec<&BackupManifest> = Vec::with_capacity(1 + staged_archive_items.len());
     all_selected.push(base_manifest);
-    for (_, wm) in &wal_pairs {
+    for (_, wm) in &staged_archive_items {
         all_selected.push(*wm);
     }
 
@@ -1493,7 +1624,7 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
     let root = normalize_rel_path(base_subdir)?;
     let safe_db = sanitize_identifier(&base_manifest.database_name);
     let db_dir = join_rel(&root, &safe_db);
-    let total_steps = 1 + wal_pairs.len();
+    let total_steps = 1 + staged_archive_items.len();
 
     // 1. Download, verify, and extract physical `pg_basebackup` archive into `basebackup/`.
     let base_tier = manifest_dirs
@@ -1550,9 +1681,10 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
             actual: actual_base_size,
         });
     }
+    let tablespace_tars = discover_pg_tablespace_tars(&base_dir)?;
 
-    // 2. Download, verify, and stage every required WAL segment into `wal_archive/<24-hex-name>`.
-    for (idx, (seg, wm)) in wal_pairs.iter().enumerate() {
+    // 2. Download, verify, and stage every required WAL segment and `.history` file into `wal_archive/`.
+    for (idx, (target_name, wm)) in staged_archive_items.iter().enumerate() {
         if hooks.is_cancelled() {
             return Err(RestoreError::Cancelled);
         }
@@ -1600,7 +1732,7 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
             archiver,
             password,
             0,
-            &seg.file_name,
+            target_name,
             hooks,
         )
         .await?;
@@ -1612,12 +1744,14 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
                 actual: actual_wal_size,
             });
         }
-        let final_wal_path = wal_dir.join(&seg.file_name);
+        let final_wal_path = wal_dir.join(target_name);
         atomic_replace_file(&extracted_wal, &final_wal_path)?;
         let _ = std::fs::remove_dir_all(&wal_step_dir);
     }
 
-    let wal_dir_str = wal_dir.to_string_lossy().into_owned();
+    // Canonicalize paths to absolute form before rendering `postgresql.auto.conf.pitr` so
+    // `restore_command` resolves reliably regardless of PostgreSQL's working directory ($PGDATA).
+    let wal_dir_str = canonicalize_clean_path(&wal_dir);
     let recovery_signal = extract_dir.join("recovery.signal");
     std::fs::write(&recovery_signal, b"")?;
     let auto_conf_content = render_pg_pitr_auto_conf(
@@ -1632,25 +1766,35 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
     cleanup_guard.disarm();
     let _ = std::fs::remove_dir_all(&archive_tmp);
     Ok(StagedPgPitrKit {
-        basebackup_dir: base_dir.to_string_lossy().into_owned(),
-        base_tar_path: base_tar_file.to_string_lossy().into_owned(),
+        basebackup_dir: canonicalize_clean_path(&base_dir),
+        base_tar_path: canonicalize_clean_path(&base_tar_file),
         wal_archive_dir: wal_dir_str,
-        recovery_signal_path: recovery_signal.to_string_lossy().into_owned(),
-        auto_conf_path: auto_conf_path.to_string_lossy().into_owned(),
-        wal_files_staged: wal_pairs.len(),
+        recovery_signal_path: canonicalize_clean_path(&recovery_signal),
+        auto_conf_path: canonicalize_clean_path(&auto_conf_path),
+        wal_files_staged,
+        history_files_staged,
+        tablespace_tars,
     })
 }
 
 /// Generates a POSIX (`windows = false`) or PowerShell (`windows = true`) operator script to
-/// extract a staged PostgreSQL physical `pg_basebackup` + WAL archive into a fresh `PGDATA`
-/// directory and configure `recovery.signal` + `postgresql.auto.conf` for PITR promotion.
+/// extract a staged PostgreSQL physical `pg_basebackup` (+ optional `<oid>.tar` tablespaces) and
+/// WAL archive into a fresh `PGDATA` directory with `recovery.signal` and `postgresql.auto.conf`.
 pub fn generate_postgres_pitr_restore_script(
     base_tar_path: &str,
     wal_archive_dir: &str,
     timeline_id: u32,
     stop_at_utc: Option<DateTime<Utc>>,
+    tablespace_tars: &[(String, String)],
     windows: bool,
 ) -> Result<String, RestoreError> {
+    for (oid, _) in tablespace_tars {
+        if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RestoreError::InvalidTarget(format!(
+                "Invalid PostgreSQL tablespace OID '{oid}'"
+            )));
+        }
+    }
     let auto_conf = render_pg_pitr_auto_conf(wal_archive_dir, timeline_id, stop_at_utc, windows)?;
     if windows {
         let q_tar = ps_quote_safe(base_tar_path)?;
@@ -1665,6 +1809,26 @@ pub fn generate_postgres_pitr_restore_script(
         script.push_str(&format!(
             "tar.exe -xf {q_tar} -C $PGDATA; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
         ));
+        if !tablespace_tars.is_empty() {
+            script.push_str("$tsMap = Join-Path $PGDATA 'tablespace_map'\n");
+            script.push_str("if (Test-Path $tsMap) { Remove-Item -LiteralPath $tsMap -Force }\n");
+            script.push_str("$pgdataAbs = (Resolve-Path -LiteralPath $PGDATA).Path\n");
+            script.push_str("$tblspcRoot = \"${pgdataAbs}_tablespaces\"\n");
+            script.push_str("$pgTblspc = Join-Path $pgdataAbs 'pg_tblspc'\n");
+            script.push_str("New-Item -ItemType Directory -Path $pgTblspc -Force | Out-Null\n");
+            script.push_str("New-Item -ItemType Directory -Path $tblspcRoot -Force | Out-Null\n");
+            for (oid, ts_tar) in tablespace_tars {
+                let q_ts = ps_quote_safe(ts_tar)?;
+                script.push_str(&format!(
+                    "$tsDir = Join-Path $tblspcRoot '{oid}'\n\
+New-Item -ItemType Directory -Path $tsDir -Force | Out-Null\n\
+tar.exe -xf {q_ts} -C $tsDir; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+$tsLink = Join-Path $pgTblspc '{oid}'\n\
+if (Test-Path $tsLink) {{ Remove-Item -LiteralPath $tsLink -Force }}\n\
+New-Item -ItemType Junction -Path $tsLink -Target $tsDir | Out-Null\n"
+                ));
+            }
+        }
         script.push_str("New-Item -ItemType File -Path (Join-Path $PGDATA 'recovery.signal') -Force | Out-Null\n");
         script.push_str("$pitrConf = @'\n");
         script.push_str(&auto_conf);
@@ -1681,6 +1845,22 @@ pub fn generate_postgres_pitr_restore_script(
         script.push_str("if [ -e \"$PGDATA\" ]; then echo \"Target PGDATA '$PGDATA' already exists\" >&2; exit 1; fi\n");
         script.push_str("mkdir -p \"$PGDATA\"\nchmod 700 \"$PGDATA\"\n");
         script.push_str(&format!("tar -xf {q_tar} -C \"$PGDATA\"\n"));
+        if !tablespace_tars.is_empty() {
+            script.push_str("PGDATA_ABS=\"$(cd \"$PGDATA\" && pwd)\"\n");
+            script.push_str("rm -f \"$PGDATA_ABS/tablespace_map\"\n");
+            script.push_str("mkdir -p \"$PGDATA_ABS/pg_tblspc\"\n");
+            script.push_str("TBLSPC_ROOT=\"${PGDATA_ABS}_tablespaces\"\n");
+            script.push_str("mkdir -p \"$TBLSPC_ROOT\"\nchmod 700 \"$TBLSPC_ROOT\"\n");
+            for (oid, ts_tar) in tablespace_tars {
+                let q_ts = shell_quote_safe(ts_tar)?;
+                script.push_str(&format!(
+                    "mkdir -p \"$TBLSPC_ROOT/{oid}\"\n\
+chmod 700 \"$TBLSPC_ROOT/{oid}\"\n\
+tar -xf {q_ts} -C \"$TBLSPC_ROOT/{oid}\"\n\
+ln -sfn \"$TBLSPC_ROOT/{oid}\" \"$PGDATA_ABS/pg_tblspc/{oid}\"\n"
+                ));
+            }
+        }
         script.push_str(": > \"$PGDATA/recovery.signal\"\n");
         script.push_str("cat >> \"$PGDATA/postgresql.auto.conf\" <<'DB2WORM_PITR_EOF'\n");
         script.push_str(&auto_conf);
@@ -3504,22 +3684,32 @@ mod tests {
     async fn postgres_physical_pitr_plan_reconstruction_staging_and_scripts_work_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         let nas = dir.path().join("nas");
-        let out = dir.path().join("restore_out");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        // Deliberately non-canonical path (`sub/..`) to verify canonicalization of staged PITR paths.
+        let out = dir.path().join("sub").join("..").join("restore_out");
         let full_dir = nas.join("DB2WORM").join("pgcluster").join("FULL");
         let log_dir = nas.join("DB2WORM").join("pgcluster").join("LOG");
         std::fs::create_dir_all(&full_dir).unwrap();
         std::fs::create_dir_all(&log_dir).unwrap();
 
+        let t_before = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 9, 0, 0).unwrap();
         let t0 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 10, 0, 0).unwrap();
         let t1 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 10, 5, 0).unwrap();
         let t2 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 10, 10, 0).unwrap();
+        let t3 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 10, 15, 0).unwrap();
 
         let base_bytes = b"simulated-pg-base-tar-payload";
         let wal1_bytes = b"wal-segment-000000010000000000000002";
         let wal2_bytes = b"wal-segment-000000010000000000000003";
+        let hist_old_bytes = b"1\t0/2000000\told-history\n";
+        let hist_new_bytes = b"1\t0/3000000\tnew-history\n";
+        let bkp_hist_bytes = b"START WAL LOCATION: 0/2000028\n";
         std::fs::write(full_dir.join("base.tar"), base_bytes).unwrap();
         std::fs::write(log_dir.join("w1.wal"), wal1_bytes).unwrap();
         std::fs::write(log_dir.join("w2.wal"), wal2_bytes).unwrap();
+        std::fs::write(log_dir.join("h_old.history"), hist_old_bytes).unwrap();
+        std::fs::write(log_dir.join("h_new.history"), hist_new_bytes).unwrap();
+        std::fs::write(log_dir.join("b1.backup"), bkp_hist_bytes).unwrap();
 
         let mk_pg_m =
             |kind: BackupKind,
@@ -3569,6 +3759,7 @@ mod tests {
                 start_wal: Some("000000010000000000000002".to_string()),
                 stop_wal: Some("000000010000000000000002".to_string()),
                 wal_segment_name: None,
+                auxiliary_file_name: None,
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: None,
             }),
@@ -3584,6 +3775,7 @@ mod tests {
                 start_wal: None,
                 stop_wal: None,
                 wal_segment_name: Some("000000010000000000000002".to_string()),
+                auxiliary_file_name: None,
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: Some(t1),
             }),
@@ -3599,37 +3791,164 @@ mod tests {
                 start_wal: None,
                 stop_wal: None,
                 wal_segment_name: Some("000000010000000000000003".to_string()),
+                auxiliary_file_name: None,
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: Some(t2),
             }),
         );
+        let m_hist_old = mk_pg_m(
+            BackupKind::Log,
+            t1,
+            "h_old.history",
+            "0000000a.history",
+            hist_old_bytes,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 10,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: None,
+                auxiliary_file_name: Some("0000000a.history".to_string()),
+                wal_segsize_bytes: None,
+                last_commit_utc: None,
+            }),
+        );
+        let m_hist_new = mk_pg_m(
+            BackupKind::Log,
+            t2,
+            "h_new.history",
+            "0000000A.history",
+            hist_new_bytes,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 10,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: None,
+                auxiliary_file_name: Some("0000000A.history".to_string()),
+                wal_segsize_bytes: None,
+                last_commit_utc: None,
+            }),
+        );
+        let m_bkp_hist = mk_pg_m(
+            BackupKind::Log,
+            t1,
+            "b1.backup",
+            "000000010000000000000002.00000028.backup",
+            bkp_hist_bytes,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: None,
+                auxiliary_file_name: Some("000000010000000000000002.00000028.backup".to_string()),
+                wal_segsize_bytes: None,
+                last_commit_utc: None,
+            }),
+        );
 
-        // Verify `.wal` raw detection + separation from logical `select_latest_postgres_manifest`
-        let mut raw_wal_v1 = m_wal1.clone();
-        raw_wal_v1.schema_version = db2worm_core::MANIFEST_SCHEMA_VERSION;
-        raw_wal_v1.archive_codec = None;
-        assert!(is_raw_unarchived_manifest(&raw_wal_v1));
-        let mut logical_pg = m_base.clone();
-        logical_pg.backup_id = BackupId::new();
-        logical_pg.pg_pitr = None;
-        logical_pg.archive_file_name = "logical.dump".to_string();
-        logical_pg.original_file_name = "logical.dump".to_string();
+        // Verify `.wal`, `.history`, `.backup` raw detection on V1 manifests + separation from logical `select_latest_postgres_manifest`
+        for raw_src in [&m_wal1, &m_hist_new, &m_bkp_hist] {
+            let mut raw_v1 = raw_src.clone();
+            raw_v1.schema_version = db2worm_core::MANIFEST_SCHEMA_VERSION;
+            raw_v1.archive_codec = None;
+            assert!(is_raw_unarchived_manifest(&raw_v1));
+        }
+
+        let mut logical_before = m_base.clone();
+        logical_before.backup_id = BackupId::new();
+        logical_before.created_at_utc = t_before;
+        logical_before.created_at_epoch = t_before.timestamp();
+        logical_before.pg_pitr = None;
+        logical_before.pg_globals_status = Some(db2worm_core::PgGlobalsStatus::Included);
+        logical_before.archive_file_name = "logical_before.dump".to_string();
+        logical_before.original_file_name = "logical_before.dump".to_string();
+
+        let mut logical_eq = logical_before.clone();
+        logical_eq.backup_id = BackupId::new();
+        logical_eq.created_at_utc = t2;
+        logical_eq.created_at_epoch = t2.timestamp();
+        logical_eq.archive_file_name = "logical_eq.dump".to_string();
+
+        let mut logical_newer = logical_before.clone();
+        logical_newer.backup_id = BackupId::new();
+        logical_newer.created_at_utc = t3;
+        logical_newer.created_at_epoch = t3.timestamp();
+        logical_newer.archive_file_name = "logical_newer.dump".to_string();
+
         assert_eq!(
-            select_latest_postgres_manifest(&[m_base.clone(), logical_pg.clone()], None)
+            select_latest_postgres_manifest(&[m_base.clone(), logical_before.clone()], None)
                 .unwrap()
                 .archive_file_name,
-            "logical.dump"
+            "logical_before.dump"
         );
         assert!(select_latest_postgres_manifest(std::slice::from_ref(&m_base), None).is_err());
         assert!(has_postgres_pitr_manifests(std::slice::from_ref(&m_base)));
         assert!(!has_postgres_pitr_manifests(std::slice::from_ref(
-            &logical_pg
+            &logical_before
         )));
-        let mut fake_mssql = logical_pg.clone();
+        let mut fake_mssql = logical_before.clone();
         fake_mssql.engine = DatabaseEngine::MsSql;
         assert!(!has_postgres_pitr_manifests(std::slice::from_ref(
             &fake_mssql
         )));
+
+        // Mixed-timeline strategy selection (before physical base, inside PITR range, equal timestamp, newer logical, broken physical fallback)
+        assert!(select_postgres_restore_strategy(&[], None).is_err());
+        assert!(matches!(
+            select_postgres_restore_strategy(std::slice::from_ref(&logical_before), None).unwrap(),
+            PgRestoreStrategy::LogicalDump(m) if m.archive_file_name == "logical_before.dump"
+        ));
+        assert!(matches!(
+            select_postgres_restore_strategy(
+                &[logical_before.clone(), m_base.clone(), m_wal1.clone(), m_wal2.clone()],
+                Some(t_before)
+            )
+            .unwrap(),
+            PgRestoreStrategy::LogicalDump(m) if m.archive_file_name == "logical_before.dump"
+        ));
+        assert!(matches!(
+            select_postgres_restore_strategy(
+                &[logical_eq.clone(), m_base.clone(), m_wal1.clone(), m_wal2.clone()],
+                Some(t2)
+            )
+            .unwrap(),
+            PgRestoreStrategy::PhysicalPitr(p) if p.covered_until_utc == t2
+        ));
+        assert!(matches!(
+            select_postgres_restore_strategy(
+                &[logical_newer.clone(), m_base.clone(), m_wal1.clone(), m_wal2.clone()],
+                None
+            )
+            .unwrap(),
+            PgRestoreStrategy::LogicalDump(m) if m.archive_file_name == "logical_newer.dump"
+        ));
+        assert!(matches!(
+            select_postgres_restore_strategy(
+                &[logical_before.clone(), m_base.clone(), m_wal2.clone()],
+                None
+            )
+            .unwrap(),
+            PgRestoreStrategy::LogicalDump(m) if m.archive_file_name == "logical_before.dump"
+        ));
+        assert!(select_postgres_restore_strategy(&[m_base.clone(), m_wal2.clone()], None).is_err());
+
+        // Timeline-history manifest selection deduplicates newer-wins regardless of input order and ignores non-history items
+        let hist_fwd = select_pg_timeline_history_manifests(&[
+            fake_mssql.clone(),
+            m_base.clone(),
+            m_bkp_hist.clone(),
+            m_hist_old.clone(),
+            m_hist_new.clone(),
+        ]);
+        let hist_rev = select_pg_timeline_history_manifests(&[
+            m_hist_new.clone(),
+            m_hist_old.clone(),
+            m_bkp_hist.clone(),
+        ]);
+        assert_eq!(hist_fwd.len(), 1);
+        assert_eq!(hist_fwd[0].0, "0000000A.history");
+        assert_eq!(hist_fwd[0].1.archive_file_name, "h_new.history");
+        assert_eq!(hist_rev.len(), 1);
+        assert_eq!(hist_rev[0].1.archive_file_name, "h_new.history");
 
         // Custom 64 MiB segsize wraparound (`0x3F -> 0x00`) in `build_postgres_pitr_plan_from_manifests`
         let mut base_64m = m_base.clone();
@@ -3638,6 +3957,7 @@ mod tests {
             start_wal: Some("00000001000000010000003F".to_string()),
             stop_wal: Some("000000010000000200000000".to_string()),
             wal_segment_name: None,
+            auxiliary_file_name: None,
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: None,
         });
@@ -3647,6 +3967,7 @@ mod tests {
             start_wal: None,
             stop_wal: None,
             wal_segment_name: Some("00000001000000010000003F".to_string()),
+            auxiliary_file_name: None,
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: Some(t1),
         });
@@ -3656,17 +3977,18 @@ mod tests {
             start_wal: None,
             stop_wal: None,
             wal_segment_name: Some("000000010000000200000000".to_string()),
+            auxiliary_file_name: None,
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: Some(t2),
         });
         let plan_64m = build_postgres_pitr_plan_from_manifests(
-            &[fake_mssql, logical_pg, base_64m, wal_3f, wal_00],
+            &[fake_mssql, logical_before.clone(), base_64m, wal_3f, wal_00],
             Some(t2),
         )
         .unwrap();
         assert_eq!(plan_64m.wal_segments.len(), 2);
 
-        // Write manifests to simulated WORM backend & test BOTH broken (gap) and intact reconstruction
+        // Write manifests to simulated WORM backend & test BOTH broken (gap), mixed-fallback, and intact reconstruction
         std::fs::write(
             full_dir.join(m_base.manifest_file_name()),
             m_base.to_pretty_json().unwrap(),
@@ -3685,9 +4007,49 @@ mod tests {
         assert!(gap_report.timelines[0].recoverable_until_utc.is_none());
         assert!(gap_report.timelines[0].chain_limitation.is_some());
 
+        // Mixed timeline with broken physical PITR + valid logical dump reports logical recoverability + physical limitation
+        std::fs::write(
+            full_dir.join(logical_before.manifest_file_name()),
+            logical_before.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        let mixed_broken = reconstruct_all_timelines_with_diagnostics(&backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(
+            mixed_broken.timelines[0].recoverable_until_utc,
+            Some(t_before)
+        );
+        assert!(
+            mixed_broken.timelines[0]
+                .chain_limitation
+                .as_deref()
+                .is_some_and(|s| s.contains("logical pg_dump available"))
+        );
+        assert_eq!(
+            mixed_broken.timelines[0].latest_pg_globals_status,
+            Some(db2worm_core::PgGlobalsStatus::Included)
+        );
+
+        // Restore missing WAL1 + timeline history + backup history
         std::fs::write(
             log_dir.join(m_wal1.manifest_file_name()),
             m_wal1.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            log_dir.join(m_hist_old.manifest_file_name()),
+            m_hist_old.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            log_dir.join(m_hist_new.manifest_file_name()),
+            m_hist_new.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            log_dir.join(m_bkp_hist.manifest_file_name()),
+            m_bkp_hist.to_pretty_json().unwrap(),
         )
         .unwrap();
 
@@ -3698,6 +4060,26 @@ mod tests {
         let tl = &report.timelines[0];
         assert_eq!(tl.recoverable_until_utc, Some(t2));
         assert!(tl.chain_limitation.is_none());
+
+        // Newer logical dump on mixed timeline advances recoverable_until_utc to logical_newer
+        std::fs::write(
+            full_dir.join(logical_newer.manifest_file_name()),
+            logical_newer.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        let mixed_newer_logical = reconstruct_all_timelines_with_diagnostics(&backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(
+            mixed_newer_logical.timelines[0].recoverable_until_utc,
+            Some(t3)
+        );
+        assert!(mixed_newer_logical.timelines[0].chain_limitation.is_none());
+        assert_eq!(
+            mixed_newer_logical.timelines[0].latest_pg_globals_status,
+            Some(db2worm_core::PgGlobalsStatus::Included)
+        );
+        std::fs::remove_file(full_dir.join(logical_newer.manifest_file_name())).unwrap();
 
         // Plan & stage full PITR kit (including WAL gap error check when WAL1 missing)
         let broken_plan =
@@ -3787,11 +4169,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(kit.wal_files_staged, 2);
+        assert_eq!(kit.history_files_staged, 1);
+        assert!(kit.tablespace_tars.is_empty());
         assert!(!out.join("_archives").exists());
+        // All staged paths must be canonicalized absolute paths (no `..` segments).
+        for p in [
+            &kit.basebackup_dir,
+            &kit.base_tar_path,
+            &kit.wal_archive_dir,
+            &kit.recovery_signal_path,
+            &kit.auto_conf_path,
+        ] {
+            assert!(Path::new(p).is_absolute(), "expected absolute path: {p}");
+            assert!(!p.contains(".."), "expected canonical path without ..: {p}");
+        }
         let recorded = phases.lock().unwrap();
-        assert!(recorded.iter().any(|p| p.contains("(1/3)")));
-        assert!(recorded.iter().any(|p| p.contains("(2/3)")));
-        assert!(recorded.iter().any(|p| p.contains("(3/3)")));
+        assert!(recorded.iter().any(|p| p.contains("(1/4)")));
+        assert!(recorded.iter().any(|p| p.contains("(2/4)")));
+        assert!(recorded.iter().any(|p| p.contains("(3/4)")));
+        assert!(recorded.iter().any(|p| p.contains("(4/4)")));
         drop(recorded);
         assert_eq!(std::fs::read(&kit.base_tar_path).unwrap(), base_bytes);
         assert_eq!(
@@ -3804,35 +4200,102 @@ mod tests {
                 .unwrap(),
             wal2_bytes
         );
+        assert_eq!(
+            std::fs::read(Path::new(&kit.wal_archive_dir).join("0000000A.history")).unwrap(),
+            hist_new_bytes
+        );
         assert!(Path::new(&kit.recovery_signal_path).is_file());
         let auto_conf = std::fs::read_to_string(&kit.auto_conf_path).unwrap();
         assert!(auto_conf.contains("restore_command ="));
+        assert!(auto_conf.contains(&kit.wal_archive_dir));
         assert!(auto_conf.contains("recovery_target_time = '2026-12-21 10:10:00+00'"));
         assert!(auto_conf.contains("recovery_target_action = 'promote'"));
 
-        // POSIX and PowerShell PITR scripts
+        // Tablespace tarball discovery ignores base.tar, pg_wal.tar, non-numeric tars, and dirs
+        let ts_probe = dir.path().join("ts_probe");
+        std::fs::create_dir_all(ts_probe.join("99999.tar")).unwrap();
+        std::fs::write(ts_probe.join("base.tar"), b"b").unwrap();
+        std::fs::write(ts_probe.join("pg_wal.tar"), b"w").unwrap();
+        std::fs::write(ts_probe.join("backup_manifest"), b"{}").unwrap();
+        std::fs::write(ts_probe.join(".tar"), b"x").unwrap();
+        std::fs::write(ts_probe.join("1638a.tar"), b"x").unwrap();
+        std::fs::write(ts_probe.join("16385.tar"), b"ts2").unwrap();
+        std::fs::write(ts_probe.join("16384.tar"), b"ts1").unwrap();
+        let discovered_ts = discover_pg_tablespace_tars(&ts_probe).unwrap();
+        assert_eq!(discovered_ts.len(), 2);
+        assert_eq!(discovered_ts[0].0, "16384");
+        assert_eq!(discovered_ts[1].0, "16385");
+        assert!(discovered_ts[0].1.ends_with("16384.tar"));
+
+        // POSIX and PowerShell PITR scripts without tablespaces
         let sh = generate_postgres_pitr_restore_script(
             &kit.base_tar_path,
             "/var/tmp/wal_archive",
             1,
             Some(t2),
+            &[],
             false,
         )
         .unwrap();
         assert!(sh.contains("tar -xf"));
         assert!(sh.contains("recovery.signal"));
         assert!(sh.contains("postgresql.auto.conf"));
+        assert!(!sh.contains("tablespace_map"));
 
         let ps = generate_postgres_pitr_restore_script(
             r"C:\Restore\base.tar",
             r"C:\Restore\wal_archive",
             1,
             Some(t2),
+            &[],
             true,
         )
         .unwrap();
         assert!(ps.contains("tar.exe -xf"));
         assert!(ps.contains("recovery.signal"));
         assert!(ps.contains("postgresql.auto.conf"));
+        assert!(!ps.contains("tablespace_map"));
+
+        // POSIX and PowerShell PITR scripts WITH custom tablespace tarballs
+        let ts_sh = generate_postgres_pitr_restore_script(
+            &kit.base_tar_path,
+            "/var/tmp/wal_archive",
+            1,
+            Some(t2),
+            &[("16384".to_string(), "/var/tmp/16384.tar".to_string())],
+            false,
+        )
+        .unwrap();
+        assert!(ts_sh.contains("rm -f \"$PGDATA_ABS/tablespace_map\""));
+        assert!(ts_sh.contains("tar -xf '/var/tmp/16384.tar' -C \"$TBLSPC_ROOT/16384\""));
+        assert!(ts_sh.contains("ln -sfn \"$TBLSPC_ROOT/16384\" \"$PGDATA_ABS/pg_tblspc/16384\""));
+
+        let ts_ps = generate_postgres_pitr_restore_script(
+            r"C:\Restore\base.tar",
+            r"C:\Restore\wal_archive",
+            1,
+            Some(t2),
+            &[("16384".to_string(), r"C:\Restore\16384.tar".to_string())],
+            true,
+        )
+        .unwrap();
+        assert!(ts_ps.contains("Remove-Item -LiteralPath $tsMap -Force"));
+        assert!(ts_ps.contains("tar.exe -xf 'C:\\Restore\\16384.tar' -C $tsDir"));
+        assert!(ts_ps.contains("New-Item -ItemType Junction -Path $tsLink -Target $tsDir"));
+
+        // Invalid tablespace OID rejected cleanly
+        for bad_oid in ["", "16384;rm -rf /", "abc"] {
+            assert!(matches!(
+                generate_postgres_pitr_restore_script(
+                    "/tmp/base.tar",
+                    "/tmp/wal",
+                    1,
+                    None,
+                    &[(bad_oid.to_string(), "/tmp/ts.tar".to_string())],
+                    false,
+                ),
+                Err(RestoreError::InvalidTarget(_))
+            ));
+        }
     }
 }

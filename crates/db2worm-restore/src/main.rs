@@ -12,14 +12,14 @@ use db2worm_core::{
     translate,
 };
 use db2worm_restore::{
-    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError, RestoreStageHooks,
-    build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
-    build_postgres_pitr_plan_from_manifests, estimate_required_extract_bytes,
-    generate_mssql_restore_script_with_options, generate_postgres_pitr_restore_script,
+    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy, RestoreError,
+    RestoreStageHooks, build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
+    estimate_required_extract_bytes, generate_mssql_restore_script_with_options,
+    generate_postgres_pitr_restore_script,
     generate_postgres_restore_powershell_script_with_options,
-    generate_postgres_restore_script_with_options, has_postgres_pitr_manifests,
-    is_raw_unarchived_manifest, reconstruct_all_timelines_with_diagnostics,
-    select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
+    generate_postgres_restore_script_with_options, is_raw_unarchived_manifest,
+    reconstruct_all_timelines_with_diagnostics, select_pg_timeline_history_manifests,
+    select_postgres_restore_strategy, stage_and_decrypt_chain_with_hooks,
     stage_and_decrypt_postgres_dump_with_hooks, stage_and_decrypt_postgres_pitr_chain_with_hooks,
 };
 #[cfg(test)]
@@ -466,125 +466,136 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             };
 
             if tl.engine == DatabaseEngine::PostgreSql {
-                if has_postgres_pitr_manifests(&tl.manifests) {
-                    let plan = build_postgres_pitr_plan_from_manifests(&tl.manifests, stop_utc)?;
-                    let selected_manifests: Vec<&_> = tl
-                        .manifests
-                        .iter()
-                        .filter(|m| {
-                            m.archive_file_name == plan.base_backup.path
-                                || plan
-                                    .wal_segments
-                                    .iter()
-                                    .any(|w| w.path == m.archive_file_name)
-                        })
-                        .collect();
-                    let needs_7z = selected_manifests.iter().any(|m| {
-                        m.effective_codec() != ArchiveCodec::LzLabV1
-                            && !is_raw_unarchived_manifest(m)
-                    });
-                    let archiver = if needs_7z {
-                        let cap = estimate_required_extract_bytes(&selected_manifests)
-                            .saturating_mul(2)
-                            .max(256 * 1024 * 1024);
-                        Some(SevenZipArchiver::new(
-                            SevenZipConfig::discover()?.with_max_extract_bytes(cap),
-                        )?)
-                    } else {
-                        None
-                    };
-                    let kit = stage_and_decrypt_postgres_pitr_chain_with_hooks(
-                        backend.as_ref(),
-                        &cli.subdir,
-                        &tl.manifests,
-                        Some(&tl.manifest_dirs),
-                        &plan,
-                        archiver.as_ref(),
-                        pw.as_ref(),
-                        &output_dir,
-                        &stage_hooks,
-                    )
-                    .await?;
-                    let sh_script = generate_postgres_pitr_restore_script(
-                        &kit.base_tar_path,
-                        &kit.wal_archive_dir,
-                        plan.base_backup.timeline_id,
-                        plan.target_utc,
-                        false,
-                    )?;
-                    let ps_script = generate_postgres_pitr_restore_script(
-                        &kit.base_tar_path,
-                        &kit.wal_archive_dir,
-                        plan.base_backup.timeline_id,
-                        plan.target_utc,
-                        true,
-                    )?;
-                    let sh_path = output_dir.join("restore-pitr.sh");
-                    let ps_path = output_dir.join("restore-pitr.ps1");
-                    std::fs::write(&sh_path, &sh_script)?;
-                    std::fs::write(&ps_path, &ps_script)?;
-                    info!(
-                        operation_id = %op_id,
-                        wal_files = kit.wal_files_staged,
-                        sh = %sh_path.display(),
-                        ps1 = %ps_path.display(),
-                        "PostgreSQL physical PITR restore kit prepared"
-                    );
-                    println!(
-                        "PostgreSQL physical PITR kit prepared ({} WAL segment(s)): {}, {}, and {}",
-                        kit.wal_files_staged,
-                        kit.recovery_signal_path,
-                        sh_path.display(),
-                        ps_path.display()
-                    );
-                } else {
-                    let manifest = select_latest_postgres_manifest(&tl.manifests, stop_utc)?;
-                    let needs_7z = manifest.effective_codec() != ArchiveCodec::LzLabV1
-                        && !is_raw_unarchived_manifest(manifest);
-                    let archiver = if !needs_7z {
-                        None
-                    } else {
-                        let cap =
-                            estimate_required_extract_bytes(&[manifest]).max(64 * 1024 * 1024);
-                        Some(SevenZipArchiver::new(
-                            SevenZipConfig::discover()?.with_max_extract_bytes(cap),
-                        )?)
-                    };
-                    let (dump_path, globals_path) = stage_and_decrypt_postgres_dump_with_hooks(
-                        backend.as_ref(),
-                        &cli.subdir,
-                        manifest,
-                        Some(&tl.manifest_dirs),
-                        archiver.as_ref(),
-                        pw.as_ref(),
-                        &output_dir,
-                        &stage_hooks,
-                    )
-                    .await?;
-                    let sh_script = generate_postgres_restore_script_with_options(
-                        &dest_db,
-                        allow_overwrite,
-                        renamed_safe_target,
-                        &dump_path,
-                        globals_path.as_deref(),
-                    )?;
-                    let ps_script = generate_postgres_restore_powershell_script_with_options(
-                        &dest_db,
-                        allow_overwrite,
-                        renamed_safe_target,
-                        &dump_path,
-                        globals_path.as_deref(),
-                    )?;
-                    let sh_path = output_dir.join("restore.sh");
-                    let ps_path = output_dir.join("restore.ps1");
-                    std::fs::write(&sh_path, &sh_script)?;
-                    std::fs::write(&ps_path, &ps_script)?;
-                    info!(operation_id = %op_id, sh = %sh_path.display(), ps1 = %ps_path.display(), "PostgreSQL restore kit prepared");
-                    println!(
-                        "Restore scripts written to: {} and {}",
-                        sh_path.display(),
-                        ps_path.display()
-                    );
+                match select_postgres_restore_strategy(&tl.manifests, stop_utc)? {
+                    PgRestoreStrategy::PhysicalPitr(plan) => {
+                        let history_manifests = select_pg_timeline_history_manifests(&tl.manifests);
+                        let mut selected_manifests: Vec<&_> = tl
+                            .manifests
+                            .iter()
+                            .filter(|m| {
+                                m.archive_file_name == plan.base_backup.path
+                                    || plan
+                                        .wal_segments
+                                        .iter()
+                                        .any(|w| w.path == m.archive_file_name)
+                            })
+                            .collect();
+                        for (_, hm) in &history_manifests {
+                            selected_manifests.push(*hm);
+                        }
+                        let needs_7z = selected_manifests.iter().any(|m| {
+                            m.effective_codec() != ArchiveCodec::LzLabV1
+                                && !is_raw_unarchived_manifest(m)
+                        });
+                        let archiver = if needs_7z {
+                            let cap = estimate_required_extract_bytes(&selected_manifests)
+                                .saturating_mul(2)
+                                .max(256 * 1024 * 1024);
+                            Some(SevenZipArchiver::new(
+                                SevenZipConfig::discover()?.with_max_extract_bytes(cap),
+                            )?)
+                        } else {
+                            None
+                        };
+                        let kit = stage_and_decrypt_postgres_pitr_chain_with_hooks(
+                            backend.as_ref(),
+                            &cli.subdir,
+                            &tl.manifests,
+                            Some(&tl.manifest_dirs),
+                            &plan,
+                            archiver.as_ref(),
+                            pw.as_ref(),
+                            &output_dir,
+                            &stage_hooks,
+                        )
+                        .await?;
+                        let sh_script = generate_postgres_pitr_restore_script(
+                            &kit.base_tar_path,
+                            &kit.wal_archive_dir,
+                            plan.base_backup.timeline_id,
+                            plan.target_utc,
+                            &kit.tablespace_tars,
+                            false,
+                        )?;
+                        let ps_script = generate_postgres_pitr_restore_script(
+                            &kit.base_tar_path,
+                            &kit.wal_archive_dir,
+                            plan.base_backup.timeline_id,
+                            plan.target_utc,
+                            &kit.tablespace_tars,
+                            true,
+                        )?;
+                        let sh_path = output_dir.join("restore-pitr.sh");
+                        let ps_path = output_dir.join("restore-pitr.ps1");
+                        std::fs::write(&sh_path, &sh_script)?;
+                        std::fs::write(&ps_path, &ps_script)?;
+                        info!(
+                            operation_id = %op_id,
+                            wal_files = kit.wal_files_staged,
+                            history_files = kit.history_files_staged,
+                            tablespaces = kit.tablespace_tars.len(),
+                            sh = %sh_path.display(),
+                            ps1 = %ps_path.display(),
+                            "PostgreSQL physical PITR restore kit prepared"
+                        );
+                        println!(
+                            "PostgreSQL physical PITR kit prepared ({} WAL segment(s), {} history file(s), {} tablespace(s)): {}, {}, and {}",
+                            kit.wal_files_staged,
+                            kit.history_files_staged,
+                            kit.tablespace_tars.len(),
+                            kit.recovery_signal_path,
+                            sh_path.display(),
+                            ps_path.display()
+                        );
+                    }
+                    PgRestoreStrategy::LogicalDump(manifest) => {
+                        let needs_7z = manifest.effective_codec() != ArchiveCodec::LzLabV1
+                            && !is_raw_unarchived_manifest(manifest);
+                        let archiver = if !needs_7z {
+                            None
+                        } else {
+                            let cap =
+                                estimate_required_extract_bytes(&[manifest]).max(64 * 1024 * 1024);
+                            Some(SevenZipArchiver::new(
+                                SevenZipConfig::discover()?.with_max_extract_bytes(cap),
+                            )?)
+                        };
+                        let (dump_path, globals_path) = stage_and_decrypt_postgres_dump_with_hooks(
+                            backend.as_ref(),
+                            &cli.subdir,
+                            manifest,
+                            Some(&tl.manifest_dirs),
+                            archiver.as_ref(),
+                            pw.as_ref(),
+                            &output_dir,
+                            &stage_hooks,
+                        )
+                        .await?;
+                        let sh_script = generate_postgres_restore_script_with_options(
+                            &dest_db,
+                            allow_overwrite,
+                            renamed_safe_target,
+                            &dump_path,
+                            globals_path.as_deref(),
+                        )?;
+                        let ps_script = generate_postgres_restore_powershell_script_with_options(
+                            &dest_db,
+                            allow_overwrite,
+                            renamed_safe_target,
+                            &dump_path,
+                            globals_path.as_deref(),
+                        )?;
+                        let sh_path = output_dir.join("restore.sh");
+                        let ps_path = output_dir.join("restore.ps1");
+                        std::fs::write(&sh_path, &sh_script)?;
+                        std::fs::write(&ps_path, &ps_script)?;
+                        info!(operation_id = %op_id, sh = %sh_path.display(), ps1 = %ps_path.display(), "PostgreSQL restore kit prepared");
+                        println!(
+                            "Restore scripts written to: {} and {}",
+                            sh_path.display(),
+                            ps_path.display()
+                        );
+                    }
                 }
             } else {
                 let (plan, effective_stop) = if latest_reachable {

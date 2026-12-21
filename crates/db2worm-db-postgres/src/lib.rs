@@ -3,9 +3,10 @@ pub mod client;
 pub mod error;
 
 pub use chain::{
-    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgRestorePlan, PgWalSegmentInfo,
-    build_pg_staging_db_name, format_wal_filename, lsn_to_wal_filename, next_wal_coords,
-    next_wal_coords_with_segsize, parse_pg_backup_manifest_wal_range, parse_pg_lsn,
+    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgArchiveFileKind, PgBaseBackupInfo, PgRestorePlan,
+    PgWalSegmentInfo, build_pg_staging_db_name, format_wal_filename, lsn_to_wal_filename,
+    next_wal_coords, next_wal_coords_with_segsize, parse_pg_archive_filename,
+    parse_pg_backup_manifest_wal_range, parse_pg_lsn, parse_pg_wal_segment_size_bytes,
     parse_pg_waldump_last_commit_utc, parse_wal_filename, render_pg_pitr_auto_conf,
     resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
 };
@@ -17,8 +18,8 @@ pub use client::{
     check_pg_tool_version, discover_postgres_databases, dump_database_and_verify, dump_globals,
     dump_globals_with_fallback, extract_pg_backup_manifest_wal_range_from_file,
     extract_pg_wal_last_commit_utc, parse_pg_target_db_ownership, parse_psql_discover_output,
-    query_postgres_db_ownership, restore_database_and_verify, run_basebackup_and_verify,
-    validate_pg_database_name,
+    query_postgres_db_ownership, query_postgres_wal_segment_size, restore_database_and_verify,
+    run_basebackup_and_verify, validate_pg_database_name,
 };
 pub use error::PgError;
 
@@ -590,18 +591,80 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         assert_eq!(st_u.len(), 62);
         assert!(st_u.ends_with("_db2worm_stage"));
 
-        // 6. render_pg_pitr_auto_conf (POSIX with quote, root `/`, Windows, stop_at, errors)
+        // 6. render_pg_pitr_auto_conf (POSIX with quote, fractional seconds, root `/`, Windows, errors)
+        let frac_ts = utc(2, 15) + chrono::Duration::milliseconds(900);
         let posix =
-            render_pg_pitr_auto_conf("/var/tmp/o'brien/wal/", 2, Some(utc(2, 15)), false).unwrap();
+            render_pg_pitr_auto_conf("/var/tmp/o'brien/wal/", 2, Some(frac_ts), false).unwrap();
         assert!(posix.contains(r"restore_command = 'cp ''/var/tmp/o''\''''brien/wal/%f'' ''%p'''"));
         assert!(posix.contains("recovery_target_timeline = '2'"));
-        assert!(posix.contains("recovery_target_time = '2026-12-16 02:15:00+00'"));
+        assert!(posix.contains("recovery_target_time = '2026-12-16 02:15:00.900+00'"));
         assert!(posix.contains("recovery_target_inclusive = 'true'"));
         assert!(posix.contains("recovery_target_action = 'promote'"));
 
         let root_posix = render_pg_pitr_auto_conf("/", 1, None, false).unwrap();
         assert!(root_posix.contains("restore_command = 'cp ''/%f'' ''%p'''"));
-        assert!(!root_posix.contains("recovery_target_time"));
+        assert!(!root_posix.contains("recovery_target_time ="));
+
+        // 7. parse_pg_archive_filename (WAL segment, .backup history, .history timeline, invalid)
+        let wal_k = parse_pg_archive_filename("000000010000000a000000fe").unwrap();
+        assert_eq!(wal_k.timeline_id(), 1);
+        assert_eq!(wal_k.canonical_name(), "000000010000000A000000FE");
+        assert!(matches!(wal_k, PgArchiveFileKind::WalSegment { .. }));
+
+        let hist_k = parse_pg_archive_filename("00000002.history").unwrap();
+        assert_eq!(hist_k.timeline_id(), 2);
+        assert_eq!(hist_k.canonical_name(), "00000002.history");
+        assert!(matches!(hist_k, PgArchiveFileKind::TimelineHistory { .. }));
+
+        let bkp_k = parse_pg_archive_filename("0000000100001234000055cd.007c9330.backup").unwrap();
+        assert_eq!(bkp_k.timeline_id(), 1);
+        assert_eq!(
+            bkp_k.canonical_name(),
+            "0000000100001234000055CD.007C9330.backup"
+        );
+        assert!(matches!(bkp_k, PgArchiveFileKind::BackupHistory { .. }));
+
+        for bad_f in [
+            "000000000000000000000001",
+            "00000000.history",
+            "0002.history",
+            "0000000Z.history",
+            "0000000000001234000055CD.007C9330.backup",
+            "0000000100001234000055CD.007C.backup",
+            "0000000100001234000055CD.007C933Z.backup",
+            "0000000100001234000055CD.backup",
+            "../00000001.history",
+        ] {
+            assert!(
+                parse_pg_archive_filename(bad_f).is_err(),
+                "expected archive filename {bad_f:?} to fail"
+            );
+        }
+
+        // 8. parse_pg_wal_segment_size_bytes
+        assert_eq!(
+            parse_pg_wal_segment_size_bytes("16777216\n"),
+            Some(16 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_pg_wal_segment_size_bytes("67108864"),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_pg_wal_segment_size_bytes("1048576"),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            parse_pg_wal_segment_size_bytes("1073741824"),
+            Some(1024 * 1024 * 1024)
+        );
+        for bad_sz in ["0", "524288", "3145728", "2147483648", "16MB", ""] {
+            assert_eq!(
+                parse_pg_wal_segment_size_bytes(bad_sz),
+                None,
+                "expected segsize {bad_sz:?} to be rejected"
+            );
+        }
 
         let win = render_pg_pitr_auto_conf("C:/O'Brien/wal/", 1, None, true).unwrap();
         assert!(win.contains(r#"restore_command = 'copy "C:\O''Brien\wal\%f" "%p"'"#));

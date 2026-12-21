@@ -9,7 +9,8 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::chain::{
-    build_pg_staging_db_name, parse_pg_backup_manifest_wal_range, parse_pg_waldump_last_commit_utc,
+    build_pg_staging_db_name, parse_pg_backup_manifest_wal_range, parse_pg_wal_segment_size_bytes,
+    parse_pg_waldump_last_commit_utc,
 };
 use crate::error::PgError;
 
@@ -1009,6 +1010,7 @@ async fn verify_restored_postgres_database(
 /// - when `drop_after = false` (Hotspare Mirror / Disaster Restore): restores and verifies into an
 ///   isolated `<target>_db2worm_stage` database first, then performs an atomic `ALTER DATABASE RENAME`
 ///   swap so an existing live Hotspare stays 100% online if `pg_restore` or verification fails!
+///
 /// NEVER drops a pre-existing database when `overwrite_existing = false` (#114).
 pub async fn restore_database_and_verify(
     cfg: &PgConfig,
@@ -1176,6 +1178,36 @@ pub async fn restore_database_and_verify(
     Ok(format!(
         "pg_restore --exit-on-error + atomic staging swap + {verify_note} on '{target_db}'"
     ))
+}
+
+/// Queries the connected PostgreSQL cluster's `wal_segment_size` in bytes from `pg_settings`
+/// (supports non-default 1 MiB..=1 GiB clusters such as 64 MiB WAL segments).
+pub async fn query_postgres_wal_segment_size(cfg: &PgConfig) -> Result<u64, PgError> {
+    cfg.validate()?;
+    let args = vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        "postgres".to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "-t".to_string(),
+        "-A".to_string(),
+        "-c".to_string(),
+        "SELECT setting::bigint FROM pg_settings WHERE name = 'wal_segment_size';".to_string(),
+    ];
+    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    parse_pg_wal_segment_size_bytes(&stdout).ok_or_else(|| {
+        PgError::InvalidConfig(format!(
+            "unexpected PostgreSQL wal_segment_size value '{}'",
+            stdout.trim()
+        ))
+    })
 }
 
 /// Reads the trailing 64 KiB window of a PostgreSQL 13+ `backup_manifest` file in O(1) RAM and

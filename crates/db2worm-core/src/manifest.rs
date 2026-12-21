@@ -62,6 +62,10 @@ pub struct PgPitrMetadata {
     /// Exact 24-hex WAL segment filename for archived `LOG` (WAL) manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_segment_name: Option<String>,
+    /// Auxiliary PostgreSQL archive file passed to `archive_command` (`<24-hex>.<8-hex>.backup`
+    /// backup-history file or `<8-hex>.history` timeline-history file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary_file_name: Option<String>,
     /// Optional PostgreSQL WAL segment size in bytes (power of two in `1 MiB..=1 GiB`; defaults to 16 MiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_segsize_bytes: Option<u64>,
@@ -449,6 +453,33 @@ fn validate_pg_wal_hex(raw: &str, expected_timeline: u32, field: &str) -> Result
     Ok(())
 }
 
+fn validate_pg_auxiliary_file(raw: &str, expected_timeline: u32) -> Result<(), CoreError> {
+    if let Some(stem) = raw.strip_suffix(".history") {
+        if stem.len() == 8 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let tl = u32::from_str_radix(stem, 16).map_err(|_| {
+                CoreError::InvalidManifest(
+                    "pg_pitr.auxiliary_file_name has invalid timeline history prefix".to_string(),
+                )
+            })?;
+            if tl == expected_timeline {
+                return Ok(());
+            }
+            return Err(CoreError::InvalidManifest(format!(
+                "pg_pitr.auxiliary_file_name timeline ({tl}) does not match pg_pitr.timeline_id ({expected_timeline})"
+            )));
+        }
+    } else if let Some(stem) = raw.strip_suffix(".backup")
+        && let Some((wal_part, off_part)) = stem.split_once('.')
+        && off_part.len() == 8
+        && off_part.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return validate_pg_wal_hex(wal_part, expected_timeline, "auxiliary_file_name");
+    }
+    Err(CoreError::InvalidManifest(format!(
+        "pg_pitr.auxiliary_file_name must be '<8-hex>.history' or '<24-hex>.<8-hex>.backup' (got '{raw}')"
+    )))
+}
+
 fn validate_pg_pitr_metadata(pitr: &PgPitrMetadata, kind: BackupKind) -> Result<(), CoreError> {
     if pitr.timeline_id == 0 {
         return Err(CoreError::InvalidManifest(
@@ -471,30 +502,42 @@ fn validate_pg_pitr_metadata(pitr: &PgPitrMetadata, kind: BackupKind) -> Result<
                     "pg_pitr on FULL basebackup requires both start_wal and stop_wal".to_string(),
                 ));
             };
-            if pitr.wal_segment_name.is_some() {
+            if pitr.wal_segment_name.is_some() || pitr.auxiliary_file_name.is_some() {
                 return Err(CoreError::InvalidManifest(
-                    "pg_pitr on FULL basebackup must not set wal_segment_name".to_string(),
+                    "pg_pitr on FULL basebackup must not set wal_segment_name or auxiliary_file_name"
+                        .to_string(),
                 ));
             }
             validate_pg_wal_hex(start, pitr.timeline_id, "start_wal")?;
             validate_pg_wal_hex(stop, pitr.timeline_id, "stop_wal")?;
         }
         BackupKind::Log => {
-            let Some(wal) = pitr.wal_segment_name.as_deref() else {
-                return Err(CoreError::InvalidManifest(
-                    "pg_pitr on LOG WAL segment requires wal_segment_name".to_string(),
-                ));
-            };
             if pitr.start_wal.is_some() || pitr.stop_wal.is_some() {
                 return Err(CoreError::InvalidManifest(
-                    "pg_pitr on LOG WAL segment must not set start_wal or stop_wal".to_string(),
+                    "pg_pitr on LOG archive must not set start_wal or stop_wal".to_string(),
                 ));
             }
-            validate_pg_wal_hex(wal, pitr.timeline_id, "wal_segment_name")?;
+            match (
+                pitr.wal_segment_name.as_deref(),
+                pitr.auxiliary_file_name.as_deref(),
+            ) {
+                (Some(wal), None) => {
+                    validate_pg_wal_hex(wal, pitr.timeline_id, "wal_segment_name")?;
+                }
+                (None, Some(aux)) => {
+                    validate_pg_auxiliary_file(aux, pitr.timeline_id)?;
+                }
+                _ => {
+                    return Err(CoreError::InvalidManifest(
+                        "pg_pitr on LOG archive requires exactly one of wal_segment_name or auxiliary_file_name"
+                            .to_string(),
+                    ));
+                }
+            }
         }
         BackupKind::Diff => {
             return Err(CoreError::InvalidManifest(
-                "pg_pitr is only valid for FULL (pg_basebackup) or LOG (WAL) backups, not DIFF"
+                "pg_pitr is only valid for FULL (pg_basebackup) or LOG (WAL/history) backups, not DIFF"
                     .to_string(),
             ));
         }

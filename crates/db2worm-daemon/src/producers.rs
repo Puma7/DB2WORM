@@ -17,7 +17,7 @@ use db2worm_db_postgres::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, DEFAULT_POSTGRES_PORT, PgConfig, PgTargetDbOwnership,
     dump_database_and_verify, dump_globals_with_fallback,
     extract_pg_backup_manifest_wal_range_from_file, query_postgres_db_ownership,
-    restore_database_and_verify, run_basebackup_and_verify,
+    query_postgres_wal_segment_size, restore_database_and_verify, run_basebackup_and_verify,
 };
 use tracing::{info, warn};
 
@@ -693,18 +693,27 @@ impl BackupProducer for PostgresBackupProducer {
                     ))
                 })?;
 
+            let wal_segsize = match query_postgres_wal_segment_size(&pg_cfg).await {
+                Ok(sz) => sz,
+                Err(err) => {
+                    warn!(
+                        database = database_name,
+                        error = %err,
+                        default_bytes = DEFAULT_PG_WAL_SEGSIZE_BYTES,
+                        "Failed querying PostgreSQL wal_segment_size; falling back to 16 MiB default"
+                    );
+                    DEFAULT_PG_WAL_SEGSIZE_BYTES
+                }
+            };
             let manifest_path = base_dir.join("backup_manifest");
             let (timeline_id, start_wal, stop_wal) =
-                extract_pg_backup_manifest_wal_range_from_file(
-                    &manifest_path,
-                    DEFAULT_PG_WAL_SEGSIZE_BYTES,
-                )
-                .await
-                .map_err(|e| {
-                    PipelineError::Producer(format!(
-                        "Failed extracting WAL-Ranges from PostgreSQL backup_manifest: {e}"
-                    ))
-                })?;
+                extract_pg_backup_manifest_wal_range_from_file(&manifest_path, wal_segsize)
+                    .await
+                    .map_err(|e| {
+                        PipelineError::Producer(format!(
+                            "Failed extracting WAL-Ranges from PostgreSQL backup_manifest: {e}"
+                        ))
+                    })?;
 
             let base_tar_path = base_dir.join("base.tar");
             if !base_tar_path.is_file() {
@@ -727,6 +736,7 @@ impl BackupProducer for PostgresBackupProducer {
                 timeline_id,
                 start_wal = %start_wal,
                 stop_wal = %stop_wal,
+                wal_segsize_bytes = wal_segsize,
                 sidecars = sidecar_files.len(),
                 "PostgreSQL physical pg_basebackup created and verified for WAL-PITR"
             );
@@ -747,7 +757,8 @@ impl BackupProducer for PostgresBackupProducer {
                     start_wal: Some(start_wal),
                     stop_wal: Some(stop_wal),
                     wal_segment_name: None,
-                    wal_segsize_bytes: Some(DEFAULT_PG_WAL_SEGSIZE_BYTES),
+                    auxiliary_file_name: None,
+                    wal_segsize_bytes: Some(wal_segsize),
                     last_commit_utc: None,
                 }),
             });

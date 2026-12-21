@@ -1145,6 +1145,7 @@ mod tests {
             start_wal: Some("000000010000000000000002".to_string()),
             stop_wal: Some("000000010000000000000003".to_string()),
             wal_segment_name: None,
+            auxiliary_file_name: None,
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: None,
         });
@@ -1184,9 +1185,23 @@ mod tests {
             Some("000000010000000000000002".to_string());
         assert!(pg_full_extra_wal.validate().is_err());
 
-        let mut pg_full_bad_hex = pg_full.clone();
-        pg_full_bad_hex.pg_pitr.as_mut().unwrap().start_wal = Some("short".to_string());
-        assert!(pg_full_bad_hex.validate().is_err());
+        let mut pg_full_extra_aux = pg_full.clone();
+        pg_full_extra_aux
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .auxiliary_file_name = Some("00000001.history".to_string());
+        assert!(pg_full_extra_aux.validate().is_err());
+
+        // Test BOTH wrong length AND 24-char non-hex (kills `||` -> `&&` in `validate_pg_wal_hex`)!
+        let mut pg_full_bad_len = pg_full.clone();
+        pg_full_bad_len.pg_pitr.as_mut().unwrap().start_wal = Some("short".to_string());
+        assert!(pg_full_bad_len.validate().is_err());
+
+        let mut pg_full_non_hex = pg_full.clone();
+        pg_full_non_hex.pg_pitr.as_mut().unwrap().start_wal =
+            Some("0000000100000000000000ZZ".to_string());
+        assert!(pg_full_non_hex.validate().is_err());
 
         let mut pg_full_wrong_tl = pg_full.clone();
         pg_full_wrong_tl.pg_pitr.as_mut().unwrap().stop_wal =
@@ -1204,10 +1219,69 @@ mod tests {
             start_wal: None,
             stop_wal: None,
             wal_segment_name: Some("000000010000000000000004".to_string()),
+            auxiliary_file_name: None,
             wal_segsize_bytes: None,
             last_commit_utc: Some(now),
         });
         assert!(pg_log.validate().is_ok());
+
+        // Valid auxiliary `.history` and `.backup` files + negative validation guards
+        let mut pg_hist = pg_log.clone();
+        pg_hist.pg_pitr = Some(PgPitrMetadata {
+            timeline_id: 2,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: None,
+            auxiliary_file_name: Some("00000002.history".to_string()),
+            wal_segsize_bytes: None,
+            last_commit_utc: None,
+        });
+        assert!(pg_hist.validate().is_ok());
+
+        let mut pg_hist_wrong_tl = pg_hist.clone();
+        pg_hist_wrong_tl
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .auxiliary_file_name = Some("00000001.history".to_string());
+        assert!(pg_hist_wrong_tl.validate().is_err());
+
+        let mut pg_hist_bad_hex = pg_hist.clone();
+        pg_hist_bad_hex
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .auxiliary_file_name = Some("0000000Z.history".to_string());
+        assert!(pg_hist_bad_hex.validate().is_err());
+
+        let mut pg_hist_short = pg_hist.clone();
+        pg_hist_short.pg_pitr.as_mut().unwrap().auxiliary_file_name =
+            Some("0002.history".to_string());
+        assert!(pg_hist_short.validate().is_err());
+
+        let mut pg_bkp = pg_log.clone();
+        pg_bkp.pg_pitr = Some(PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: None,
+            auxiliary_file_name: Some("0000000100001234000055CD.007C9330.backup".to_string()),
+            wal_segsize_bytes: None,
+            last_commit_utc: None,
+        });
+        assert!(pg_bkp.validate().is_ok());
+
+        for bad_aux in [
+            "0000000100001234000055CD.007C.backup",
+            "0000000100001234000055CD.007C933Z.backup",
+            "0000000200001234000055CD.007C9330.backup",
+            "0000000100001234000055CD.backup",
+            "random.txt",
+        ] {
+            let mut m = pg_bkp.clone();
+            m.pg_pitr.as_mut().unwrap().auxiliary_file_name = Some(bad_aux.to_string());
+            assert!(m.validate().is_err(), "expected aux {bad_aux:?} to fail");
+        }
 
         let mut pg_log_missing_wal = pg_log.clone();
         pg_log_missing_wal
@@ -1216,6 +1290,11 @@ mod tests {
             .unwrap()
             .wal_segment_name = None;
         assert!(pg_log_missing_wal.validate().is_err());
+
+        let mut pg_log_both = pg_log.clone();
+        pg_log_both.pg_pitr.as_mut().unwrap().auxiliary_file_name =
+            Some("00000001.history".to_string());
+        assert!(pg_log_both.validate().is_err());
 
         let mut pg_log_with_start = pg_log.clone();
         pg_log_with_start.pg_pitr.as_mut().unwrap().start_wal =
