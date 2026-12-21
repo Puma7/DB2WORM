@@ -1977,18 +1977,22 @@ trust_server_certificate = true\n"
         assert!(!parsed_legacy.tailscale_require_direct);
 
         // Strict Tailscale profile permits `tailscale_require_direct = true` and round-trips it.
-        let mut strict_cfg = DaemonConfig::default();
-        strict_cfg.network_profile = NetworkProfile::TailscaleStrict;
-        strict_cfg.tailscale_require_direct = true;
+        let strict_cfg = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            tailscale_require_direct: true,
+            ..Default::default()
+        };
         assert!(strict_cfg.validate().is_ok());
         let roundtrip: DaemonConfig =
             toml::from_str(&strict_cfg.to_pretty_toml().unwrap()).unwrap();
         assert!(roundtrip.tailscale_require_direct);
 
         // OfflineLan + `tailscale_require_direct = true` fails validation deterministically.
-        let mut bad_cfg = DaemonConfig::default();
-        bad_cfg.network_profile = NetworkProfile::OfflineLan;
-        bad_cfg.tailscale_require_direct = true;
+        let bad_cfg = DaemonConfig {
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_require_direct: true,
+            ..Default::default()
+        };
         let err = bad_cfg.validate().unwrap_err().to_string();
         assert!(err.contains("tailscale_require_direct"));
         assert!(err.contains("offline_lan"));

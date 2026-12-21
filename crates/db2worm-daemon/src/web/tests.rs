@@ -2787,10 +2787,13 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         .send()
         .await
         .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let save_html = save_resp.text().await.unwrap();
     assert!(
-        save_resp.status().is_redirection(),
-        "expected redirect on valid tailscale_require_direct save, got {}",
-        save_resp.status()
+        save_html.contains("Einstellungen gespeichert")
+            || save_html.contains("Settings saved successfully"),
+        "expected settings save confirmation, got snippet: {}",
+        save_html.chars().take(300).collect::<String>()
     );
     assert!(
         DaemonConfig::load(&cfg_path)
