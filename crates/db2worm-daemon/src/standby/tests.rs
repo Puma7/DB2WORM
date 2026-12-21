@@ -6301,3 +6301,554 @@ async fn standby_state_host_health_and_planner_edge_branches() {
     .await;
     assert!(!r_missing.passed && r_missing.error.is_some());
 }
+
+#[tokio::test]
+async fn disaster_restore_error_paths_and_rollback_safety() {
+    let dir = tempdir().unwrap();
+    let nas_dir = dir.path().join("nas");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&nas_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let backend = db2worm_storage::LocalStorageBackend::new(&nas_dir).unwrap();
+    let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+
+    // Helper to seed a raw unarchived MS SQL FULL backup on WORM (no 7-Zip needed).
+    let seed_mssql = |sub_folder: &str, db_name: &str, file_name: &str, source_id: Option<&str>| {
+        let tier = nas_dir.join("DB2WORM").join(sub_folder).join("FULL");
+        std::fs::create_dir_all(&tier).unwrap();
+        let bytes = b"raw-mssql-full-bak-bytes";
+        std::fs::write(tier.join(file_name), bytes).unwrap();
+        let mut m = sample_mssql_manifest();
+        m.backup_id = BackupId::new();
+        m.database_name = db_name.to_string();
+        m.archive_file_name = file_name.to_string();
+        m.original_file_name = file_name.to_string();
+        m.archive_size_bytes = bytes.len() as u64;
+        m.original_size_bytes = bytes.len() as u64;
+        m.archive_sha256 = db2worm_storage::sha256_hex(bytes);
+        m.encrypted = false;
+        m.header_encrypted = false;
+        m.compression_level = 0;
+        m.source_id = source_id.map(ToString::to_string);
+        std::fs::write(
+            tier.join(m.manifest_file_name()),
+            m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Seed two distinct sources for the same DB name + one legacy/untagged timeline.
+    seed_mssql(
+        "srv1_erp",
+        "ErpDb",
+        "erp_s1.bak",
+        Some("mssql:srv1:1433:-:ErpDb"),
+    );
+    seed_mssql(
+        "srv2_erp",
+        "ErpDb",
+        "erp_s2.bak",
+        Some("mssql:srv2:1433:-:ErpDb"),
+    );
+    seed_mssql("legacy_erp", "LegacyDb", "legacy.bak", None);
+
+    // Seed a raw PostgreSQL FULL dump.
+    {
+        let tier = nas_dir.join("DB2WORM").join("pgdb").join("FULL");
+        std::fs::create_dir_all(&tier).unwrap();
+        let bytes = b"PGDMP-raw-dump-bytes";
+        std::fs::write(tier.join("pgdb_full.dump"), bytes).unwrap();
+        let now = Utc::now();
+        let m = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "pgdb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "pgdb_full.dump".to_string(),
+            archive_size_bytes: bytes.len() as u64,
+            archive_sha256: db2worm_storage::sha256_hex(bytes),
+            original_file_name: "pgdb_full.dump".to_string(),
+            original_size_bytes: bytes.len() as u64,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 200 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.22".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+            worm_lock_until_utc: None,
+        };
+        std::fs::write(
+            tier.join(m.manifest_file_name()),
+            m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[derive(Default)]
+    struct FaultyExec {
+        db_state: Mutex<Result<TargetDbState, String>>,
+        default_dirs: Mutex<Result<(String, String), String>>,
+        filelist: Mutex<Result<Vec<MsSqlLogicalFile>, String>>,
+        disconnect: Mutex<Result<(), String>>,
+        fail_first_restore_sql: Mutex<bool>,
+        executed_sql: Mutex<Vec<String>>,
+        checkdb: Mutex<Result<CheckDbReport, String>>,
+        pg_restore: Mutex<Result<String, String>>,
+    }
+
+    impl FaultyExec {
+        fn healthy() -> Self {
+            Self {
+                db_state: Mutex::new(Ok(TargetDbState::NotFound)),
+                default_dirs: Mutex::new(Ok((r"C:\Data".to_string(), r"C:\Log".to_string()))),
+                filelist: Mutex::new(Ok(vec![MsSqlLogicalFile {
+                    logical_name: "LegacyDb".to_string(),
+                    physical_name: r"C:\Orig\LegacyDb.mdf".to_string(),
+                    file_type: "D".to_string(),
+                    size_bytes: Some(1024),
+                }])),
+                disconnect: Mutex::new(Ok(())),
+                fail_first_restore_sql: Mutex::new(false),
+                executed_sql: Mutex::new(Vec::new()),
+                checkdb: Mutex::new(Ok(CheckDbReport {
+                    database_name: "LegacyDb_DR".to_string(),
+                    passed: true,
+                    summary: "ok".to_string(),
+                    issues: Vec::new(),
+                })),
+                pg_restore: Mutex::new(Ok("ok".to_string())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StandbyTargetExecutor for FaultyExec {
+        async fn query_mssql_db_state(&self, _db: &str) -> Result<TargetDbState, String> {
+            self.db_state.lock().unwrap().clone()
+        }
+        async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
+            self.default_dirs.lock().unwrap().clone()
+        }
+        async fn read_mssql_filelist(
+            &self,
+            _server_backup_path: &str,
+        ) -> Result<Vec<MsSqlLogicalFile>, String> {
+            self.filelist.lock().unwrap().clone()
+        }
+        async fn disconnect_mssql_sessions(&self, _db: &str) -> Result<(), String> {
+            self.disconnect.lock().unwrap().clone()
+        }
+        async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
+            self.executed_sql.lock().unwrap().push(sql.to_string());
+            if *self.fail_first_restore_sql.lock().unwrap() && sql.contains("RESTORE DATABASE") {
+                return Err("simulated RESTORE failure".to_string());
+            }
+            Ok(())
+        }
+        async fn run_mssql_checkdb(&self, _db: &str) -> Result<CheckDbReport, String> {
+            self.checkdb.lock().unwrap().clone()
+        }
+        async fn drop_mssql_database(&self, _db: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn promote_mssql_database(&self, _db: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn restore_and_verify_postgres(
+            &self,
+            _target_db: &str,
+            _dump_file: &Path,
+            _allow_overwrite: bool,
+            _drop_after: bool,
+        ) -> Result<String, String> {
+            self.pg_restore.lock().unwrap().clone()
+        }
+    }
+
+    let ms_conn = DbmsConnectionConfig {
+        id: "dr-ms".to_string(),
+        name: "DR MS".to_string(),
+        engine: DatabaseEngine::MsSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(1433),
+        instance_name: None,
+        windows_auth: true,
+        username: None,
+        password_env: None,
+        encrypt_connection: true,
+        trust_server_certificate: false,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    };
+    let pg_conn = DbmsConnectionConfig {
+        id: "dr-pg".to_string(),
+        name: "DR PG".to_string(),
+        engine: DatabaseEngine::PostgreSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(5432),
+        instance_name: None,
+        windows_auth: false,
+        username: Some("postgres".to_string()),
+        password_env: None,
+        encrypt_connection: false,
+        trust_server_certificate: false,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    };
+
+    let exec = FaultyExec::healthy();
+    // 1. Ambiguous multi-source timeline rejected cleanly.
+    let amb = execute_one_time_disaster_restore_with_executor(
+        &DisasterRestoreRequest {
+            source_database: "ErpDb".to_string(),
+            source_id: None,
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_database: "ErpDb_DR".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: false,
+            relocate_data_dir: None,
+        },
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!amb.passed && amb.summary.contains("Ambiguous disaster restore"));
+
+    // 2. query_mssql_db_state Err.
+    *exec.db_state.lock().unwrap() = Err("tds timeout".to_string());
+    let st_err = execute_one_time_disaster_restore_with_executor(
+        &DisasterRestoreRequest {
+            source_database: "LegacyDb".to_string(),
+            source_id: Some(String::new()),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_database: "LegacyDb_DR".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: false,
+            relocate_data_dir: None,
+        },
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!st_err.passed && st_err.summary.contains("Failed querying target DB"));
+    *exec.db_state.lock().unwrap() = Ok(TargetDbState::NotFound);
+
+    // 3. query_mssql_default_dirs Err (both empty relocate_data_dir and None).
+    *exec.default_dirs.lock().unwrap() = Err("default dirs denied".to_string());
+    for reloc in [Some(PathBuf::from("   ")), None] {
+        let dir_err = execute_one_time_disaster_restore_with_executor(
+            &DisasterRestoreRequest {
+                source_database: "LegacyDb".to_string(),
+                source_id: Some(String::new()),
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_database: "LegacyDb_DR".to_string(),
+                stop_at_utc: None,
+                allow_overwrite: false,
+                run_checkdb: false,
+                relocate_data_dir: reloc,
+            },
+            &ms_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &exec,
+            OperationId::new(),
+        )
+        .await;
+        assert!(!dir_err.passed && dir_err.summary.contains("default data/log paths"));
+    }
+    *exec.default_dirs.lock().unwrap() = Ok((r"C:\Data".to_string(), r"C:\Log".to_string()));
+
+    // 4. read_mssql_filelist Err on legacy manifest without logical_files.
+    *exec.filelist.lock().unwrap() = Err("filelist error".to_string());
+    let fl_err = execute_one_time_disaster_restore_with_executor(
+        &DisasterRestoreRequest {
+            source_database: "LegacyDb".to_string(),
+            source_id: Some(String::new()),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_database: "LegacyDb_DR".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: false,
+            relocate_data_dir: None,
+        },
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!fl_err.passed && fl_err.summary.contains("RESTORE FILELISTONLY"));
+    *exec.filelist.lock().unwrap() = Ok(vec![MsSqlLogicalFile {
+        logical_name: "LegacyDb".to_string(),
+        physical_name: r"C:\Orig\LegacyDb.mdf".to_string(),
+        file_type: "D".to_string(),
+        size_bytes: Some(1024),
+    }]);
+
+    // 5. Existing ONLINE target overwrite: disconnect failure + RESTORE SQL failure triggers SET MULTI_USER rollback!
+    *exec.db_state.lock().unwrap() = Ok(TargetDbState::Online);
+    *exec.disconnect.lock().unwrap() = Err("kill session denied".to_string());
+    let disc_err = execute_one_time_disaster_restore_with_executor(
+        &DisasterRestoreRequest {
+            source_database: "LegacyDb".to_string(),
+            source_id: Some(String::new()),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_database: "LegacyDb".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: true,
+            run_checkdb: false,
+            relocate_data_dir: None,
+        },
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!disc_err.passed && disc_err.summary.contains("Failed disconnecting sessions"));
+
+    *exec.disconnect.lock().unwrap() = Ok(());
+    *exec.fail_first_restore_sql.lock().unwrap() = true;
+    let sql_err = execute_one_time_disaster_restore_with_executor(
+        &DisasterRestoreRequest {
+            source_database: "LegacyDb".to_string(),
+            source_id: Some(String::new()),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_database: "LegacyDb".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: true,
+            run_checkdb: false,
+            relocate_data_dir: None,
+        },
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!sql_err.passed && sql_err.summary.contains("RESTORE step 1/1"));
+    assert!(
+        exec.executed_sql
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("SET MULTI_USER"))
+    );
+    *exec.fail_first_restore_sql.lock().unwrap() = false;
+    *exec.db_state.lock().unwrap() = Ok(TargetDbState::NotFound);
+
+    // 6. DBCC CHECKDB error & DBCC CHECKDB corruption (`passed: false`).
+    *exec.checkdb.lock().unwrap() = Err("checkdb timeout".to_string());
+    let chk_err = execute_one_time_disaster_restore_with_executor(
+        &DisasterRestoreRequest {
+            source_database: "LegacyDb".to_string(),
+            source_id: Some(String::new()),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_database: "LegacyDb_DR".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: true,
+            relocate_data_dir: None,
+        },
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!chk_err.passed && chk_err.summary.contains("DBCC CHECKDB failed"));
+
+    *exec.checkdb.lock().unwrap() = Ok(CheckDbReport {
+        database_name: "LegacyDb_DR".to_string(),
+        passed: false,
+        summary: "Found 2 allocation errors".to_string(),
+        issues: vec!["Msg 8928".to_string()],
+    });
+    let chk_corrupt = execute_one_time_disaster_restore_with_executor(
+        &DisasterRestoreRequest {
+            source_database: "LegacyDb".to_string(),
+            source_id: Some(String::new()),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_database: "LegacyDb_DR".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: true,
+            relocate_data_dir: None,
+        },
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!chk_corrupt.passed);
+    assert_eq!(chk_corrupt.checkdb_passed, Some(false));
+    assert!(chk_corrupt.error.is_some());
+
+    // 7. PostgreSQL restore error path.
+    *exec.pg_restore.lock().unwrap() = Err("pg_restore exit 1".to_string());
+    let pg_err = execute_one_time_disaster_restore_with_executor(
+        &DisasterRestoreRequest {
+            source_database: "pgdb".to_string(),
+            source_id: None,
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_database: "pgdb_DR".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: false,
+            relocate_data_dir: None,
+        },
+        &pg_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!pg_err.passed && pg_err.summary.contains("PostgreSQL restore failed"));
+
+    // 8. executor.rs fail-closed guards: promote on PG conn, promote & execute on corrupt standby_state.json,
+    //    and invalid WORM subdir on execute_standby_task_with_executor.
+    let mut bad_task = RestoreMirrorTaskConfig {
+        id: "t-guard".to_string(),
+        name: "Guard Task".to_string(),
+        enabled: true,
+        source_job_id: None,
+        source_database: "NoSuchDb".to_string(),
+        source_worm_subdir: "../bad".to_string(),
+        target_connection_id: "dr-ms".to_string(),
+        target_database_name: Some("NoSuchDb_Standby".to_string()),
+        restore_mode: RestoreMirrorMode::NoRecovery,
+        relocate_data_dir: None,
+        overwrite_existing: true,
+        run_after_backup: false,
+        poll_interval_minutes: 15,
+        verify_checkdb: false,
+        checkdb_hour_utc: None,
+    };
+    let pg_prom = promote_standby_task_with_executor(
+        &bad_task,
+        &pg_conn,
+        &data_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(pg_prom.failed_dbs.len(), 1);
+
+    // Corrupt standby_state.json blocks BOTH promote and execute fail-closed.
+    let bad_state_dir = dir.path().join("corrupt_state");
+    std::fs::create_dir_all(&bad_state_dir).unwrap();
+    std::fs::write(bad_state_dir.join(STANDBY_STATE_FILE), "{corrupt").unwrap();
+    let corrupt_prom = promote_standby_task_with_executor(
+        &bad_task,
+        &ms_conn,
+        &bad_state_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(corrupt_prom.failed_dbs[0].1.contains("standby_state.json"));
+
+    let corrupt_exec = execute_standby_task_with_executor_opt(
+        &bad_task,
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &bad_state_dir,
+        None,
+        &exec,
+        false,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!corrupt_exec.failed_dbs.is_empty());
+
+    // Invalid WORM subdir and unmatched DB on clean state dir.
+    let bad_sub = execute_standby_task_with_executor_opt(
+        &bad_task,
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        false,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!bad_sub.failed_dbs.is_empty());
+
+    bad_task.source_worm_subdir = "DB2WORM".to_string();
+    let no_match = execute_standby_task_with_executor_opt(
+        &bad_task,
+        &ms_conn,
+        &backend,
+        None,
+        &catalog,
+        &data_dir,
+        None,
+        &exec,
+        false,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!no_match.failed_dbs.is_empty());
+}
