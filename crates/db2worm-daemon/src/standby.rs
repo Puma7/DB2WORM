@@ -5069,6 +5069,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         }
     }
 
@@ -5668,6 +5669,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         db2worm_storage::upload_backup_atomic(backend, subdir, &archive_path, &manifest)
             .await
@@ -6832,6 +6834,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &raw_file, &m)
                 .await
@@ -7581,6 +7584,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             std::fs::write(
                 folder.join(format!("{fname}.manifest.json")),
@@ -8058,6 +8062,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             pg_folder.join("shopdb_srv2_full.dump.manifest.json"),
@@ -8298,6 +8303,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             (m, tmp_f)
         };
@@ -8676,6 +8682,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             (m, tmp_f)
         };
@@ -8969,6 +8976,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             (m, tmp_f)
         };
@@ -9203,6 +9211,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let mut pg_rb_prev = StandbyDbState::empty(
             "t-pgrec",
@@ -9607,6 +9616,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         backend
             .write_bytes(
@@ -9949,6 +9959,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         backend
             .write_bytes(

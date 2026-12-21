@@ -10,7 +10,9 @@ use db2worm_core::{
 };
 use tracing::{debug, info, warn};
 
-use crate::backend::{StorageBackend, TransferProgressCallback, join_rel, normalize_rel_path};
+use crate::backend::{
+    ArtifactWormStatus, StorageBackend, TransferProgressCallback, join_rel, normalize_rel_path,
+};
 use crate::error::StorageError;
 
 /// Default grace period before an unknown `.part` file is treated as abandoned (#16).
@@ -119,6 +121,10 @@ pub struct UploadOutcome {
     pub stuck_part_files: usize,
     pub stuck_part_bytes: u64,
     pub stuck_part_warning: Option<String>,
+    /// Native per-artifact WORM lock status queried right after archive upload (e.g. S3 `HEAD`).
+    pub verified_worm_status: Option<ArtifactWormStatus>,
+    /// Final per-object `worm_lock_until_utc` persisted inside the published `.manifest.json`.
+    pub published_worm_lock_until_utc: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,7 +245,6 @@ pub async fn upload_backup_atomic_with_progress(
     }
 
     let archive_rel = join_rel(&target_dir, &manifest.archive_file_name);
-    let manifest_json = manifest.to_pretty_json()?;
     let manifest_name = manifest.manifest_file_name();
     let manifest_rel = join_rel(&target_dir, &manifest_name);
 
@@ -282,6 +287,11 @@ pub async fn upload_backup_atomic_with_progress(
         } else {
             None
         };
+        let verified_worm_status = backend
+            .verify_artifact_lock_status(&archive_rel)
+            .await
+            .ok()
+            .flatten();
         info!(
             archive = %archive_rel,
             sidecar = recovery_sidecar_rel_path.as_deref().unwrap_or("none"),
@@ -296,6 +306,8 @@ pub async fn upload_backup_atomic_with_progress(
             stuck_part_files,
             stuck_part_bytes,
             stuck_part_warning,
+            verified_worm_status,
+            published_worm_lock_until_utc: remote_manifest.worm_lock_until_utc,
         });
     }
 
@@ -334,6 +346,29 @@ pub async fn upload_backup_atomic_with_progress(
         recovery_sidecar_rel_path = Some(sidecar_rel);
     }
 
+    // Query native per-object WORM lock status (e.g. S3 Object Lock HEAD `retain-until-date`)
+    // right after archive upload so the published `.manifest.json` records the true server-assigned
+    // lock expiry (and never persists a fabricated lock expiry for mutable `Standard` objects).
+    let mut published_manifest = manifest.clone();
+    let verified_worm_status = backend
+        .verify_artifact_lock_status(&archive_rel)
+        .await
+        .ok()
+        .flatten();
+    if let Some(lock_status) = verified_worm_status {
+        published_manifest.worm_lock_until_utc = if matches!(
+            lock_status.level,
+            WormProtectionLevel::Configured | WormProtectionLevel::Verified
+        ) {
+            lock_status
+                .retain_until_utc
+                .or(published_manifest.worm_lock_until_utc)
+        } else {
+            None
+        };
+    }
+    let manifest_json = published_manifest.to_pretty_json()?;
+
     // Manifest is always published LAST as the atomic commit signal once archive (+ optional sidecar) are verified.
     if backend.supports_atomic_direct_put() {
         backend
@@ -369,7 +404,7 @@ pub async fn upload_backup_atomic_with_progress(
             &archive_rel,
             recovery_sidecar_rel_path.as_deref(),
             &manifest_rel,
-            manifest,
+            &published_manifest,
             archive_sha_verified,
             sidecar_sha_verified,
             options.verify_remote_archive_sha256,
@@ -382,7 +417,7 @@ pub async fn upload_backup_atomic_with_progress(
         archive = %archive_rel,
         sidecar = recovery_sidecar_rel_path.as_deref().unwrap_or("none"),
         manifest = %manifest_rel,
-        size = manifest.archive_size_bytes,
+        size = published_manifest.archive_size_bytes,
         "Atomic WORM-safe backup upload completed"
     );
 
@@ -394,6 +429,8 @@ pub async fn upload_backup_atomic_with_progress(
         stuck_part_files,
         stuck_part_bytes,
         stuck_part_warning,
+        verified_worm_status,
+        published_worm_lock_until_utc: published_manifest.worm_lock_until_utc,
     })
 }
 
@@ -938,6 +975,7 @@ mod protocol_tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         assert!(
             upload_backup_atomic(&local, "DB2WORM", &fake_src, &m)
@@ -1201,6 +1239,7 @@ mod protocol_tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
 
         for (i, mode) in [
@@ -1540,6 +1579,7 @@ mod protocol_tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
@@ -1595,6 +1635,7 @@ mod protocol_tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let archive_rel = "DB2WORM/erp/FULL/check.7z";
         let manifest_rel = "DB2WORM/erp/FULL/check.7z.manifest.json";
@@ -1740,6 +1781,7 @@ mod protocol_tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
 
         let fast_opts = UploadOptions {
@@ -1987,6 +2029,7 @@ mod protocol_tests {
                 status: RecoveryProtectionStatus::Verified,
             }),
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
 
         // 1. Missing local_recovery_sidecar_path fails fast BEFORE uploading archive.

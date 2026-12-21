@@ -3812,6 +3812,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             cat.record_backup(&cfg.storage.target_id, "DB2WORM/ERP/test.7z", &m)
                 .unwrap();
@@ -3910,6 +3911,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         cat.record_backup("legacy-other-nas", "DB2WORM/OldDB/old.7z", &old_m)
             .unwrap();
@@ -3990,6 +3992,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let ms_small_id = db2worm_core::BackupId::new();
         let ms_small_base = db2worm_core::BackupManifest::build_base_name(
@@ -4025,6 +4028,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let mixed_cat_dir = tempfile::tempdir().unwrap();
         let mixed_cat = CatalogStore::open(&mixed_cat_dir.path().join("m.db")).unwrap();
@@ -4252,6 +4256,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             }
         };
         partial_cat
@@ -4563,6 +4568,7 @@ mod tests {
                 original_sha256: sc.as_ref().map(|_| "b".repeat(64)),
                 recovery_sidecar: sc,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             }
         };
 

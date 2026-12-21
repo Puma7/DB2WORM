@@ -134,6 +134,10 @@ pub struct BackupManifest {
     /// Optional LZLab `.lzl` profile & codec variant (V2 manifests; absent on legacy pre-0.7.1 `.lzl` backups).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lzlab_variant: Option<LzLabArchiveVariant>,
+    /// Optional per-object WORM immutability deadline (`retain_until_utc` from S3 Object Lock `HEAD`
+    /// or frozen at upload time from configured `worm_lock_days`; absent on legacy manifests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worm_lock_until_utc: Option<DateTime<Utc>>,
 }
 
 impl BackupManifest {

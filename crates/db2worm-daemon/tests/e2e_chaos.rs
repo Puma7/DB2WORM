@@ -119,6 +119,7 @@ fn build_mssql_manifest(
         original_sha256: None,
         recovery_sidecar: None,
         lzlab_variant: None,
+        worm_lock_until_utc: None,
     }
 }
 

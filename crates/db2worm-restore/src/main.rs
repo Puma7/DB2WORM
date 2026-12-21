@@ -1260,6 +1260,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
 
         let mf = mk_m(
@@ -1504,6 +1505,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
@@ -1617,6 +1619,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             flat_full.join(raw_mssql_m.manifest_file_name()),
@@ -1655,6 +1658,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             flat_full.join(raw_pg_m.manifest_file_name()),
@@ -1992,6 +1996,7 @@ mod tests {
                 status: db2worm_core::RecoveryProtectionStatus::Verified,
             }),
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let sibling_manifest_path = dir.path().join("db_damaged.7z.manifest.json");
         std::fs::write(

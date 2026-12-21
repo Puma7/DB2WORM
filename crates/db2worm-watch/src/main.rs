@@ -496,6 +496,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             dir.join(manifest.manifest_file_name()),
@@ -886,6 +887,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             bad_dir.join(missing_arch_manifest.manifest_file_name()),
@@ -1007,6 +1009,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             std::fs::write(
                 dir.join(m.manifest_file_name()),
@@ -1085,6 +1088,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             srv_low_dir.join(low_m.manifest_file_name()),
@@ -1164,6 +1168,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             b2_nas
@@ -1321,6 +1326,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             std::fs::write(
                 dir.join(m.manifest_file_name()),
@@ -1429,6 +1435,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             stale_full_dir.join(stale_m.manifest_file_name()),
@@ -1488,6 +1495,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             pg_dir.join(pg_m.manifest_file_name()),
@@ -1571,6 +1579,7 @@ mod tests {
                 status: RecoveryProtectionStatus::Verified,
             }),
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         std::fs::write(
             full_dir.join(manifest.manifest_file_name()),

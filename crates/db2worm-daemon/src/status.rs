@@ -80,16 +80,19 @@ pub struct ChainGenerationSummary {
     pub total_archive_bytes: u64,
     pub storage_share_pct: u8,
     pub worm_level: WormProtectionLevel,
-    /// Policy-derived estimate of when the FULL anchor's WORM lock expires under the current
-    /// `worm_lock_days` setting (actual NAS/S3 object locks were assigned independently at upload).
+    /// Per-object WORM lock expiry of the FULL anchor (taken directly from `manifest.worm_lock_until_utc`
+    /// when recorded at upload/S3 `HEAD`, or estimated from the current `worm_lock_days` policy on legacy manifests).
     pub worm_lock_expires_utc: DateTime<Utc>,
-    /// Remaining days under the current `worm_lock_days` policy estimate (0 when expired or non-WORM).
+    /// True when `worm_lock_expires_utc` was estimated from the current `worm_lock_days` policy
+    /// (legacy manifests lacking per-object `worm_lock_until_utc`), false when exact per-object data exists.
+    pub worm_lock_is_estimated: bool,
+    /// Remaining WORM-locked days of the FULL anchor (0 when expired or non-WORM).
     pub worm_locked_remaining_days: i64,
-    /// True when the FULL anchor is still within the current `worm_lock_days` policy estimate
+    /// True when the FULL anchor is still within its WORM lock window
     /// and carries `Configured` or `Verified` file-level WORM protection.
     pub is_worm_locked: bool,
-    /// True when the FULL anchor's policy lock window has expired while newer DIFF/LOG members
-    /// in this generation are still within the lock window (partial chain protection estimate).
+    /// True when the FULL anchor's WORM lock has expired while newer DIFF/LOG members
+    /// in this generation are still within their lock window (partial chain protection).
     pub is_partially_worm_locked: bool,
     pub has_lsn_gap: bool,
     pub codec_summary: String,
@@ -239,11 +242,22 @@ pub fn build_database_chain_overview(
             .map_or(0, |pct| pct.min(100) as u8);
         // Whole-chain WORM protection depends on the earliest required member (the FULL anchor):
         // S3 Object Lock and NAS WriteOnce set per-object retention independently, so uploading a
-        // newer LOG does NOT extend the FULL anchor's lock. Track both the FULL anchor expiry and
-        // whether newer members remain partially locked after the FULL becomes mutable.
+        // newer LOG does NOT extend the FULL anchor's lock. Prefer exact per-object
+        // `manifest.worm_lock_until_utc` recorded at upload / S3 HEAD, falling back to the current
+        // `worm_lock_days` policy (flagged as estimated) only for legacy manifests.
         let lock_duration = chrono::Duration::days(i64::from(worm_lock_days));
-        let worm_lock_expires_utc = full.created_at_utc + lock_duration;
-        let latest_member_lock_expires_utc = latest_member_utc + lock_duration;
+        let member_lock_expiry = |m: &BackupManifest| -> (DateTime<Utc>, bool) {
+            match m.worm_lock_until_utc {
+                Some(exact) => (exact, false),
+                None => (m.created_at_utc + lock_duration, true),
+            }
+        };
+        let (worm_lock_expires_utc, worm_lock_is_estimated) = member_lock_expiry(full);
+        let latest_member_lock_expires_utc = group
+            .iter()
+            .map(|r| member_lock_expiry(&r.manifest).0)
+            .max()
+            .unwrap_or(worm_lock_expires_utc);
         let full_remaining_secs = (worm_lock_expires_utc - now_utc).num_seconds();
         let latest_remaining_secs = (latest_member_lock_expires_utc - now_utc).num_seconds();
         let has_file_worm = matches!(
@@ -282,6 +296,7 @@ pub fn build_database_chain_overview(
             storage_share_pct,
             worm_level: weakest_worm,
             worm_lock_expires_utc,
+            worm_lock_is_estimated,
             worm_locked_remaining_days,
             is_worm_locked,
             is_partially_worm_locked,
@@ -1039,6 +1054,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         store
             .record_backup("nas", "DB2WORM/erp_prod/FULL/erp.7z", &manifest)
@@ -1474,6 +1490,7 @@ mod tests {
                     original_sha256: None,
                     recovery_sidecar: None,
                     lzlab_variant: None,
+                    worm_lock_until_utc: None,
                 },
                 verified_worm_level: WormProtectionLevel::Verified,
             }
@@ -1844,5 +1861,54 @@ mod tests {
         assert_eq!(single_chains.len(), 1);
         assert_eq!(single_chains[0].covered_until_utc, native_finish);
         assert!(!single_chains[0].has_lsn_gap);
+        assert!(single_chains[0].worm_lock_is_estimated);
+
+        // Exact per-object `worm_lock_until_utc` MUST NOT drift when `worm_lock_days` policy changes!
+        let mut exact_full = mk_row(
+            BackupKind::Full,
+            now - chrono::Duration::days(10),
+            400,
+            false,
+            None,
+            None,
+            true,
+        );
+        // Originally uploaded with 7d lock -> already expired 3d ago even though policy is now 30d!
+        exact_full.manifest.worm_lock_until_utc = Some(now - chrono::Duration::days(3));
+        let mut exact_log = mk_row(
+            BackupKind::Log,
+            now - chrono::Duration::days(1),
+            100,
+            false,
+            None,
+            None,
+            true,
+        );
+        exact_log.manifest.worm_lock_until_utc = Some(now + chrono::Duration::days(6));
+        let exact_partial = build_database_chain_overview(&[exact_full, exact_log], 30, now);
+        assert_eq!(exact_partial.len(), 1);
+        assert!(!exact_partial[0].worm_lock_is_estimated);
+        assert!(!exact_partial[0].is_worm_locked);
+        assert!(exact_partial[0].is_partially_worm_locked);
+        assert_eq!(
+            exact_partial[0].worm_lock_expires_utc,
+            now - chrono::Duration::days(3)
+        );
+
+        let mut exact_locked = mk_row(
+            BackupKind::Full,
+            now - chrono::Duration::days(20),
+            400,
+            false,
+            None,
+            None,
+            true,
+        );
+        // Originally uploaded with 30d lock -> still locked 10d even when current policy is lowered to 7d!
+        exact_locked.manifest.worm_lock_until_utc = Some(now + chrono::Duration::days(10));
+        let exact_ok = build_database_chain_overview(&[exact_locked], 7, now);
+        assert!(!exact_ok[0].worm_lock_is_estimated);
+        assert!(exact_ok[0].is_worm_locked);
+        assert_eq!(exact_ok[0].worm_locked_remaining_days, 10);
     }
 }

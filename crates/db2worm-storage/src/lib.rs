@@ -8,8 +8,8 @@ pub mod s3;
 pub mod smb3;
 
 pub use backend::{
-    RemoteEntry, StorageBackend, StorageTransferTelemetry, TransferDirection, TransferProgress,
-    TransferProgressCallback, join_rel, normalize_rel_path,
+    ArtifactWormStatus, RemoteEntry, StorageBackend, StorageTransferTelemetry, TransferDirection,
+    TransferProgress, TransferProgressCallback, join_rel, normalize_rel_path,
 };
 pub use error::StorageError;
 pub use local::LocalStorageBackend;
@@ -82,6 +82,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         }
     }
 
@@ -967,6 +968,96 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+        assert_eq!(
+            backend
+                .verify_artifact_lock_status("DB2WORM/eazybusiness/FULL/any.7z")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Verify default `verify_artifact_lock_status` delegates to `verify_artifact_protection`
+        struct LevelOnlyBackend(LocalStorageBackend);
+        #[async_trait::async_trait]
+        impl StorageBackend for LevelOnlyBackend {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.0.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.0.list_dir(rel_dir).await
+            }
+            async fn write_file_from_local(
+                &self,
+                local_path: &std::path::Path,
+                rel_dest: &str,
+            ) -> Result<u64, StorageError> {
+                self.0.write_file_from_local(local_path, rel_dest).await
+            }
+            async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+                self.0.write_bytes(rel_dest, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.read_bytes(rel_path).await
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                self.0.file_size(rel_path).await
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.0.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.0.overwrite_existing(r, d).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.0.delete_file(rel_path).await
+            }
+            async fn verify_artifact_protection(
+                &self,
+                _rel_path: &str,
+            ) -> Result<Option<WormProtectionLevel>, StorageError> {
+                Ok(Some(WormProtectionLevel::Configured))
+            }
+        }
+        let level_only = LevelOnlyBackend(LocalStorageBackend::new(nas_dir.path()).unwrap());
+        assert_eq!(
+            level_only
+                .verify_artifact_lock_status("DB2WORM/eazybusiness/FULL/any.7z")
+                .await
+                .unwrap(),
+            Some(ArtifactWormStatus {
+                level: WormProtectionLevel::Configured,
+                retain_until_utc: None,
+            })
+        );
+        // Uploading to a backend that reports `Configured` without a server-side retain-until date
+        // must preserve the manifest's pre-filled `worm_lock_until_utc` (kills protocol.rs mutants).
+        let level_dir = tempdir().unwrap();
+        let level_upload_backend =
+            LevelOnlyBackend(LocalStorageBackend::new(level_dir.path()).unwrap());
+        let mut frozen_manifest = sample_manifest(&local_archive, "frozen_lock.7z");
+        let frozen_until = chrono::DateTime::parse_from_rfc3339("2027-01-15T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        frozen_manifest.worm_lock_until_utc = Some(frozen_until);
+        let frozen_outcome = upload_backup_atomic(
+            &level_upload_backend,
+            "DB2WORM",
+            &local_archive,
+            &frozen_manifest,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            frozen_outcome.published_worm_lock_until_utc,
+            Some(frozen_until)
+        );
+        assert_eq!(
+            frozen_outcome.verified_worm_status,
+            Some(ArtifactWormStatus {
+                level: WormProtectionLevel::Configured,
+                retain_until_utc: None,
+            })
         );
         let manifest = sample_manifest(&local_archive, "truncated.7z");
         let err = upload_backup_atomic(&backend, "DB2WORM", &local_archive, &manifest)
@@ -1858,6 +1949,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome.stuck_part_files, 0);
+        // S3 Object Lock HEAD verification before manifest publication MUST embed the real
+        // server-assigned `retain_until_utc` directly into the published `.manifest.json`!
+        let verified_status = outcome
+            .verified_worm_status
+            .expect("S3 upload should capture verified lock status");
+        assert_eq!(verified_status.level, WormProtectionLevel::Verified);
+        assert!(verified_status.retain_until_utc.is_some());
+        assert_eq!(
+            outcome.published_worm_lock_until_utc,
+            verified_status.retain_until_utc
+        );
+        let remote_manifest_bytes = backend
+            .read_bytes(&outcome.manifest_rel_path)
+            .await
+            .unwrap();
+        let remote_manifest =
+            BackupManifest::from_json(std::str::from_utf8(&remote_manifest_bytes).unwrap())
+                .unwrap();
+        assert_eq!(
+            remote_manifest.worm_lock_until_utc,
+            verified_status.retain_until_utc
+        );
+
+        // Idempotent retry on already-published S3 backup preserves `published_worm_lock_until_utc` & `verified_worm_status`!
+        let retry_outcome = upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &archive,
+            &manifest,
+            &UploadOptions {
+                allow_idempotent_retry: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            retry_outcome.published_worm_lock_until_utc,
+            verified_status.retain_until_utc
+        );
+        assert_eq!(
+            retry_outcome.verified_worm_status.map(|s| s.level),
+            Some(WormProtectionLevel::Verified)
+        );
 
         // Zero `.part` versions should exist on S3 because Multipart Upload published directly (#28)!
         {
@@ -1959,6 +2094,25 @@ mod tests {
             ca_cert_path: None,
         })
         .unwrap();
+        // Uploading to an unlocked (Standard) S3 bucket MUST clear any pre-filled `worm_lock_until_utc`!
+        let mut unlocked_manifest = sample_manifest(&archive, "eazybusiness_FULL_unlocked.7z");
+        unlocked_manifest.worm_lock_until_utc = Some(Utc::now() + chrono::Duration::days(30));
+        let unlocked_out =
+            upload_backup_atomic(&unlocked_backend, "DB2WORM", &archive, &unlocked_manifest)
+                .await
+                .unwrap();
+        assert_eq!(
+            unlocked_out.verified_worm_status.map(|s| s.level),
+            Some(WormProtectionLevel::Standard)
+        );
+        assert_eq!(unlocked_out.published_worm_lock_until_utc, None);
+        let unlocked_rm_bytes = unlocked_backend
+            .read_bytes(&unlocked_out.manifest_rel_path)
+            .await
+            .unwrap();
+        let unlocked_rm =
+            BackupManifest::from_json(std::str::from_utf8(&unlocked_rm_bytes).unwrap()).unwrap();
+        assert_eq!(unlocked_rm.worm_lock_until_utc, None);
         // `overwrite_existing` on missing key must return NotFound (never create a locked object, #120)!
         assert!(matches!(
             unlocked_backend

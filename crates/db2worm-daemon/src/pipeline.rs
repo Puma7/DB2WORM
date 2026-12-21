@@ -265,6 +265,29 @@ async fn sync_verified_archive_durable(
     }
 }
 
+/// Computes the initial per-object WORM lock expiry timestamp frozen at upload time for
+/// policy-backed WORM targets (e.g. Synology WriteOnce / QNAP SnapLock) where the storage
+/// backend does not expose a per-object retain-until API.
+///
+/// For native Object Lock backends (S3), `upload_backup_atomic_with_progress` subsequently
+/// overrides this with the true server-assigned `x-amz-object-lock-retain-until-date` header
+/// (or clears it to `None` when the uploaded object is actually mutable `Standard`).
+pub(crate) fn initial_worm_lock_until(
+    honest_worm: WormProtectionLevel,
+    worm_lock_days: u32,
+    created_at_utc: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if worm_lock_days == 0
+        || !matches!(
+            honest_worm,
+            WormProtectionLevel::Configured | WormProtectionLevel::Verified
+        )
+    {
+        return None;
+    }
+    Some(created_at_utc + chrono::Duration::days(i64::from(worm_lock_days)))
+}
+
 /// Removes the raw native backup file (`.bak`/`.trn`/`.dump`) and optional sidecars immediately
 /// after 7-Zip/ZIP creation, `7z t` integrity verification, SHA-256 hashing, durable archive
 /// synchronization, and (for protected commits) durable `pending_uploads` journal persistence —
@@ -1534,14 +1557,14 @@ pub async fn replay_pending_uploads_with_options(
             }
             other => other,
         };
-        let (local_archive_path, local_sidecar_path, manifest) = match cached_valid {
+        let (local_archive_path, local_sidecar_path, mut manifest) = match cached_valid {
             Some(triple) => triple,
             None => {
                 if !rec.local_native_path.is_file() {
                     // If a prior run crashed after remote WORM verification + staging deletion but
                     // before deleting the pending `.json` journal, verify remote archive+manifest
                     // and finalize cleanly instead of wedging the LOG chain permanently (#24).
-                    if let Some(m) = rec.manifest.clone() {
+                    if let Some(mut m) = rec.manifest.clone() {
                         let clean_base = db2worm_storage::normalize_rel_path(&cfg.storage.subdir)?;
                         let target_dir = if rec.subfolder_per_database {
                             db2worm_storage::join_rel(
@@ -1564,6 +1587,32 @@ pub async fn replay_pending_uploads_with_options(
                             let (remote_sha, _) =
                                 backend.compute_remote_sha256(&archive_rel).await?;
                             if remote_sha.eq_ignore_ascii_case(&m.archive_sha256) {
+                                // Refresh per-object WORM lock metadata from the already-published remote manifest
+                                // and live backend HEAD check so the SQLite catalog matches WORM ground truth.
+                                if let Ok(raw) =
+                                    backend.read_bytes_capped(&manifest_rel, 1024 * 1024).await
+                                    && let Ok(text) = String::from_utf8(raw)
+                                    && let Ok(remote_m) = BackupManifest::from_json(&text)
+                                {
+                                    m.worm_lock_until_utc = remote_m.worm_lock_until_utc;
+                                }
+                                let verified_status = backend
+                                    .verify_artifact_lock_status(&archive_rel)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let verified_worm = verified_status
+                                    .map(|s| cfg.storage.vendor_profile.clamp_level(s.level))
+                                    .unwrap_or(m.worm_level_at_upload);
+                                if !matches!(
+                                    verified_worm,
+                                    WormProtectionLevel::Configured | WormProtectionLevel::Verified
+                                ) {
+                                    m.worm_lock_until_utc = None;
+                                } else if m.worm_lock_until_utc.is_none() {
+                                    m.worm_lock_until_utc =
+                                        verified_status.and_then(|s| s.retain_until_utc);
+                                }
                                 let mut sidecar_warning: Option<String> = None;
                                 if let Some(ref sc) = m.recovery_sidecar {
                                     let sidecar_rel =
@@ -1590,6 +1639,13 @@ pub async fn replay_pending_uploads_with_options(
                                 }
                                 if let Ok(cat) = catalog.lock() {
                                     cat.record_backup(&cfg.storage.target_id, &archive_rel, &m)?;
+                                    if verified_worm != m.worm_level_at_upload {
+                                        let _ = cat.update_worm_level(
+                                            m.backup_id,
+                                            &cfg.storage.target_id,
+                                            verified_worm,
+                                        );
+                                    }
                                     if let Some(warn_msg) = sidecar_warning {
                                         let _ = cat.record_audit_event(&AuditEvent::failure(
                                             op_id,
@@ -2059,6 +2115,11 @@ pub async fn replay_pending_uploads_with_options(
                             codec: rec.lzlab_codec,
                         },
                     ),
+                    worm_lock_until_utc: initial_worm_lock_until(
+                        honest_worm,
+                        cfg.storage.worm_lock_days,
+                        rec.created_at_utc,
+                    ),
                 };
                 let archive_durable = sync_verified_archive_durable(
                     rec.archive_format,
@@ -2106,6 +2167,7 @@ pub async fn replay_pending_uploads_with_options(
         let manifest_rel = db2worm_storage::join_rel(&target_dir, &manifest.manifest_file_name());
 
         let mut replay_throughput: Option<String> = None;
+        let mut replay_verified_worm_status: Option<db2worm_storage::ArtifactWormStatus> = None;
         if manifest.recovery_sidecar.is_none()
             && backend.file_size(&archive_rel).await? == Some(manifest.archive_size_bytes)
         {
@@ -2119,7 +2181,25 @@ pub async fn replay_pending_uploads_with_options(
                     },
                 ));
             }
+            replay_verified_worm_status = backend
+                .verify_artifact_lock_status(&archive_rel)
+                .await
+                .ok()
+                .flatten();
             if backend.file_size(&manifest_rel).await?.unwrap_or(0) == 0 {
+                if let Some(lock_status) = replay_verified_worm_status {
+                    let eff_level = cfg.storage.vendor_profile.clamp_level(lock_status.level);
+                    manifest.worm_lock_until_utc = if matches!(
+                        eff_level,
+                        WormProtectionLevel::Configured | WormProtectionLevel::Verified
+                    ) {
+                        lock_status
+                            .retain_until_utc
+                            .or(manifest.worm_lock_until_utc)
+                    } else {
+                        None
+                    };
+                }
                 let manifest_json = manifest.to_pretty_json()?;
                 if backend.supports_atomic_direct_put() {
                     match backend
@@ -2165,6 +2245,11 @@ pub async fn replay_pending_uploads_with_options(
                         }
                     }
                 }
+            } else if let Ok(raw) = backend.read_bytes_capped(&manifest_rel, 1024 * 1024).await
+                && let Ok(text) = String::from_utf8(raw)
+                && let Ok(remote_m) = BackupManifest::from_json(&text)
+            {
+                manifest.worm_lock_until_utc = remote_m.worm_lock_until_utc;
             }
         } else {
             let upload_opts = UploadOptions {
@@ -2202,7 +2287,9 @@ pub async fn replay_pending_uploads_with_options(
                 p.clear_transfer_progress();
                 p.set_protected_phase(None);
             }
-            let _ = upload_res?;
+            let uploaded = upload_res?;
+            manifest.worm_lock_until_utc = uploaded.published_worm_lock_until_utc;
+            replay_verified_worm_status = uploaded.verified_worm_status;
             let upload_elapsed = upload_started.elapsed();
             let throughput =
                 format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
@@ -2226,8 +2313,28 @@ pub async fn replay_pending_uploads_with_options(
             return Err(PipelineError::RemoteVerificationFailed(archive_rel));
         }
 
+        let replay_verified_worm = replay_verified_worm_status
+            .map(|s| cfg.storage.vendor_profile.clamp_level(s.level))
+            .unwrap_or(manifest.worm_level_at_upload);
+        if !matches!(
+            replay_verified_worm,
+            WormProtectionLevel::Configured | WormProtectionLevel::Verified
+        ) {
+            manifest.worm_lock_until_utc = None;
+        } else if manifest.worm_lock_until_utc.is_none() {
+            manifest.worm_lock_until_utc =
+                replay_verified_worm_status.and_then(|s| s.retain_until_utc);
+        }
+
         if let Ok(cat) = catalog.lock() {
             cat.record_backup(&cfg.storage.target_id, &archive_rel, &manifest)?;
+            if replay_verified_worm != manifest.worm_level_at_upload {
+                let _ = cat.update_worm_level(
+                    manifest.backup_id,
+                    &cfg.storage.target_id,
+                    replay_verified_worm,
+                );
+            }
             let speed_note = replay_throughput
                 .as_deref()
                 .map_or_else(String::new, |tp| format!(", {tp}"));
@@ -3211,7 +3318,7 @@ pub async fn execute_backup_pipeline_with_options(
     } else {
         MANIFEST_SCHEMA_VERSION
     };
-    let manifest = BackupManifest {
+    let mut manifest = BackupManifest {
         schema_version,
         backup_id,
         engine: produced.engine,
@@ -3243,6 +3350,7 @@ pub async fn execute_backup_pipeline_with_options(
                 codec: opts.lzlab_codec,
             },
         ),
+        worm_lock_until_utc: initial_worm_lock_until(honest_worm, cfg.storage.worm_lock_days, now),
     };
 
     // Persist the verified archive (+ optional parity sidecar) BEFORE updating `pending_uploads` or
@@ -3309,6 +3417,30 @@ pub async fn execute_backup_pipeline_with_options(
         progress_cb,
     )
     .await?;
+    // Propagate server-verified per-object WORM lock status (e.g. S3 Object Lock HEAD
+    // `retain-until-date`) immediately so both the optional secondary local copy and the
+    // SQLite catalog match the published remote `.manifest.json`.
+    let lock_status = match uploaded.verified_worm_status {
+        Some(status) => Some(status),
+        None => backend
+            .verify_artifact_lock_status(&uploaded.archive_rel_path)
+            .await
+            .ok()
+            .flatten(),
+    };
+    let verified_worm = match lock_status {
+        Some(status) => cfg.storage.vendor_profile.clamp_level(status.level),
+        None => honest_worm,
+    };
+    manifest.worm_lock_until_utc = uploaded.published_worm_lock_until_utc;
+    if !matches!(
+        verified_worm,
+        WormProtectionLevel::Configured | WormProtectionLevel::Verified
+    ) {
+        manifest.worm_lock_until_utc = None;
+    } else if manifest.worm_lock_until_utc.is_none() {
+        manifest.worm_lock_until_utc = lock_status.and_then(|s| s.retain_until_utc);
+    }
     let telemetry = backend.transport_telemetry().await;
     let transport_badge = telemetry.as_ref().map(format_transport_telemetry_badge);
     if let Some(ref p) = opts.progress {
@@ -3464,15 +3596,6 @@ pub async fn execute_backup_pipeline_with_options(
         let _ = std::fs::remove_file(pending_record_path(&cfg.data_dir, backup_id));
     }
     let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
-
-    // 6b. Per-artifact immutability verification (e.g., S3 Object Lock HEAD check, #29)
-    let verified_worm = match backend
-        .verify_artifact_protection(&uploaded.archive_rel_path)
-        .await
-    {
-        Ok(Some(level)) => cfg.storage.vendor_profile.clamp_level(level),
-        Ok(None) | Err(_) => honest_worm,
-    };
 
     // 7. Record backup & audit event in reconstructible SQLite catalog (never hold Mutex across `.await`)
     let (existing, all_manifests, pending_rows) = {
@@ -6605,6 +6728,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let upload_opts = UploadOptions {
             subfolder_per_database: true,
@@ -8143,5 +8267,33 @@ mod tests {
         assert!(!tests[0].passed);
         assert_eq!(tests[0].database_name, "ProductionDB");
         assert!(tests[0].summary.contains("Restore test failed:"));
+    }
+
+    #[test]
+    fn initial_worm_lock_until_respects_level_and_days() {
+        let created = chrono::DateTime::parse_from_rfc3339("2026-12-20T01:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let expected = created + chrono::Duration::days(30);
+        assert_eq!(
+            initial_worm_lock_until(WormProtectionLevel::Configured, 30, created),
+            Some(expected)
+        );
+        assert_eq!(
+            initial_worm_lock_until(WormProtectionLevel::Verified, 30, created),
+            Some(expected)
+        );
+        assert_eq!(
+            initial_worm_lock_until(WormProtectionLevel::Standard, 30, created),
+            None
+        );
+        assert_eq!(
+            initial_worm_lock_until(WormProtectionLevel::SnapshotProtected, 30, created),
+            None
+        );
+        assert_eq!(
+            initial_worm_lock_until(WormProtectionLevel::Configured, 0, created),
+            None
+        );
     }
 }

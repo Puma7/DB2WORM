@@ -58,6 +58,21 @@ fn parse_lsn(raw: &str) -> Option<u128> {
     raw.parse::<u128>().ok()
 }
 
+/// Checks whether a backup artifact is still protected by WORM immutability at `now_utc`.
+/// When the manifest records an explicit per-object `worm_lock_until_utc` deadline (e.g. from
+/// S3 Object Lock `HEAD` or frozen at upload time), that exact timestamp takes precedence over
+/// the current mutable `policy.worm_lock_days` setting; legacy manifests fall back to `worm_cutoff`.
+fn is_protected_by_worm(
+    manifest: &BackupManifest,
+    worm_cutoff: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    match manifest.worm_lock_until_utc {
+        Some(lock_until) => lock_until > now_utc,
+        None => manifest.created_at_utc >= worm_cutoff,
+    }
+}
+
 /// Computes a canonical grouping key matching database case-sensitivity rules:
 /// MS SQL identifiers are case-insensitive; PostgreSQL identifiers preserve case (#36).
 #[must_use]
@@ -115,13 +130,15 @@ pub fn plan_retention(
             m.backup_kind == BackupKind::Full
                 && !m.is_copy_only
                 && m.created_at_utc >= fresh_cutoff
-                && (m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff)
+                && (m.created_at_utc >= retention_cutoff
+                    || is_protected_by_worm(m, worm_cutoff, now_utc))
         });
         let has_fresh_copy_only_full = db_manifests.iter().any(|m| {
             m.backup_kind == BackupKind::Full
                 && m.is_copy_only
                 && m.created_at_utc >= fresh_cutoff
-                && (m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff)
+                && (m.created_at_utc >= retention_cutoff
+                    || is_protected_by_worm(m, worm_cutoff, now_utc))
         });
 
         // Self-contained copy-only FULLs may prune in Test mode once a fresh copy-only (or regular) FULL exists (#67).
@@ -148,8 +165,8 @@ pub fn plan_retention(
             let last_lsn = m.mssql_lsn.as_ref().and_then(|l| parse_lsn(&l.last_lsn));
             parsed_lsns.push((first_lsn, last_lsn));
 
-            let is_retained =
-                m.created_at_utc >= retention_cutoff || m.created_at_utc >= worm_cutoff;
+            let is_retained = m.created_at_utc >= retention_cutoff
+                || is_protected_by_worm(m, worm_cutoff, now_utc);
             if is_retained {
                 retained_ids.insert(m.backup_id);
             } else if !m.is_copy_only {
@@ -295,7 +312,7 @@ pub fn plan_retention(
             if !m.is_copy_only && !has_fresh_regular_full {
                 continue;
             }
-            if m.created_at_utc >= worm_cutoff {
+            if is_protected_by_worm(m, worm_cutoff, now_utc) {
                 protected_by_worm += 1;
                 continue;
             }

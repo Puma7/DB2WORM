@@ -1743,6 +1743,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         assert!(scoped_archiver_for_manifest(&arch, &m, 1024).is_err());
     }
@@ -1782,6 +1783,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
 
         // 1. Database literally named `FULL` under `<root>/FULL/FULL/`.
@@ -1950,6 +1952,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let m_log = BackupManifest {
             schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
@@ -1988,6 +1991,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let manifests = vec![m_full.clone(), m_log.clone()];
         let plan = build_mssql_plan_from_manifests(&manifests, None).unwrap();
@@ -2138,6 +2142,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
 
         // 3a) Cancel during PG downloading
@@ -2295,6 +2300,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
 
             let pids: Arc<Mutex<Vec<Option<u32>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2434,6 +2440,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
             let ms_manifests = vec![ms_manifest];
             let ms_plan = build_mssql_plan_from_manifests(&ms_manifests, None).unwrap();
@@ -2585,6 +2592,7 @@ mod tests {
                 status: db2worm_core::RecoveryProtectionStatus::Verified,
             }),
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         let up = upload_backup_atomic_with_options(
             &backend,
@@ -2713,6 +2721,7 @@ mod tests {
                 profile: LzLabProfile::Compact,
                 codec: db2worm_core::LzLabCodec::Lz4,
             }),
+            worm_lock_until_utc: None,
         };
         let pg_up = upload_backup_atomic_with_options(
             &backend,

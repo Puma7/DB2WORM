@@ -70,6 +70,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         }
     }
 
@@ -1235,6 +1236,82 @@ mod tests {
         assert_eq!(mix_plan.deletable.len(), 1);
         assert!(mix_plan.deletable[0].is_copy_only);
 
+        // Per-object `worm_lock_until_utc` takes strict precedence over mutable `policy.worm_lock_days`:
+        // 1) Old backup with active `worm_lock_until_utc = now + 1s` stays protected even when policy worm_lock_days = 0.
+        let mut locked_obj = mk_manifest_at(
+            "per_obj",
+            BackupKind::Full,
+            now - Duration::days(45),
+            GIB,
+            false,
+        );
+        locked_obj.worm_lock_until_utc = Some(now + Duration::seconds(1));
+        // 2) Backup with `worm_lock_until_utc == now` (exact expiry boundary) is deletable even when policy worm_lock_days = 30!
+        let mut exact_exp_obj = mk_manifest_at(
+            "per_obj",
+            BackupKind::Full,
+            now - Duration::days(10),
+            GIB,
+            false,
+        );
+        exact_exp_obj.worm_lock_until_utc = Some(now);
+        // 3) Backup with `worm_lock_until_utc = now - 1d` is deletable even when policy worm_lock_days = 30!
+        let mut past_exp_obj = mk_manifest_at(
+            "per_obj",
+            BackupKind::Full,
+            now - Duration::days(12),
+            GIB,
+            false,
+        );
+        past_exp_obj.worm_lock_until_utc = Some(now - Duration::days(1));
+        // 4) Legacy manifest without `worm_lock_until_utc` falls back to `worm_cutoff` (protected when policy = 30d).
+        let legacy_in_worm = mk_manifest_at(
+            "per_obj",
+            BackupKind::Full,
+            now - Duration::days(15),
+            GIB,
+            false,
+        );
+        let fresh_per_obj = mk_manifest_at(
+            "per_obj",
+            BackupKind::Full,
+            now - Duration::hours(2),
+            GIB,
+            false,
+        );
+        let short_ret_long_worm = RetentionPolicy {
+            retention_days: 7,
+            worm_lock_days: 30,
+            require_fresh_full_hours: 48,
+        };
+        let per_obj_plan = plan_retention(
+            &[
+                locked_obj.clone(),
+                exact_exp_obj.clone(),
+                past_exp_obj.clone(),
+                legacy_in_worm.clone(),
+                fresh_per_obj.clone(),
+            ],
+            &short_ret_long_worm,
+            now,
+        );
+        assert!(!per_obj_plan.aborted_no_fresh_full);
+        assert_eq!(per_obj_plan.protected_by_worm, 2); // locked_obj + legacy_in_worm
+        let del_ids: Vec<_> = per_obj_plan.deletable.iter().map(|m| m.backup_id).collect();
+        assert_eq!(del_ids.len(), 2);
+        assert!(del_ids.contains(&exact_exp_obj.backup_id));
+        assert!(del_ids.contains(&past_exp_obj.backup_id));
+
+        // Even with policy `worm_lock_days = 0`, `locked_obj` (with `worm_lock_until_utc = now + 1s`) stays protected!
+        let zero_worm_pol = RetentionPolicy {
+            retention_days: 7,
+            worm_lock_days: 0,
+            require_fresh_full_hours: 48,
+        };
+        let zero_worm_plan = plan_retention(&[locked_obj, fresh_per_obj], &zero_worm_pol, now);
+        assert_eq!(zero_worm_plan.protected_by_worm, 1);
+        assert!(zero_worm_plan.deletable.is_empty());
+
         // Anchor via DIFF protects FULL + DIFF + post-DIFF bridge/quiet LOGs + overlapping pre-timestamp LOG
         // while allowing pre-DIFF LOGs, equal-LSN pre-timestamp LOGs, and expired COPY_ONLY LOGs to prune
         // (kills parse_lsn None/Some(0)/Some(1), line 171 `||`->`&&`, line 187 `>`->`>=`, line 188 `&&`->`||`!)
@@ -2369,6 +2446,7 @@ mod tests {
                 original_sha256: None,
                 recovery_sidecar: None,
                 lzlab_variant: None,
+                worm_lock_until_utc: None,
             };
 
         let ms_upper = mk("Sales", DatabaseEngine::MsSql, BackupKind::Full, 60);
