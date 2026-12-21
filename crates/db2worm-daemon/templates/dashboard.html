@@ -34,6 +34,56 @@
   </div>
 </div>
 {% endif %}
+{% if tailscale_derp_active %}
+<div class="alert alert-err" id="dashboard-derp-warning-banner" role="alert">
+  <div>
+    <strong>
+      {% if is_de %}
+        ⚠ Tailscale-Datenverkehr läuft über DERP-Ersatzserver ({{ tailscale_link_label }}) — Uploads stark gedrosselt (~1–5 MB/s)!
+      {% else %}
+        ⚠ Tailscale traffic is routed via a DERP relay ({{ tailscale_link_label }}) — uploads are severely throttled (~1–5 MB/s)!
+      {% endif %}
+    </strong>
+    <div class="small" style="margin-top:4px;">
+      {% if is_de %}
+        Statt einer direkten WireGuard-UDP-Verbindung laufen Sicherungen über den Tailscale-Relay-Server{% if !tailscale_derp_region.is_empty() %} (<code>{{ tailscale_derp_region }}</code>){% endif %}. Öffne UDP Port <code>41641</code> in Server-/Hoster-Firewall (z. B. Hetzner Robot) oder NAS-Router und aktiviere optional den DERP-Blocker{% if tailscale_require_direct %} (bereits aktiv){% endif %}.
+      {% else %}
+        Backups are currently relayed through a Tailscale DERP server{% if !tailscale_derp_region.is_empty() %} (<code>{{ tailscale_derp_region }}</code>){% endif %} instead of a direct WireGuard UDP link. Open UDP port <code>41641</code> on your server/provider firewall (e.g. Hetzner Robot) or NAS router and optionally enable the Direct-UDP guard{% if tailscale_require_direct %} (already active){% endif %}.
+      {% endif %}
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#tailscale-direct-panel">
+      {% if is_de %}Direktverbindung &amp; Firewall prüfen →{% else %}Fix Direct Link &amp; Firewall →{% endif %}
+    </a>
+  </div>
+</div>
+{% endif %}
+{% if worm_probe_unconfirmed %}
+<div class="alert alert-info" id="dashboard-worm-probe-banner">
+  <div>
+    <strong>
+      {% if is_de %}
+        WORM-Schutz für {{ worm_vendor_label }} noch nicht per WORM-Probe bestätigt (aktuell: <code>Standard</code>)
+      {% else %}
+        WORM protection for {{ worm_vendor_label }} is not yet confirmed via WORM Probe (currently: <code>Standard</code>)
+      {% endif %}
+    </strong>
+    <div class="small" style="margin-top:4px;">
+      {% if is_de %}
+        DB2WORM kennzeichnet Archive ehrlich als <code>Standard</code>, bis die einmalige WORM-Probe bestätigt hat, dass dein NAS Überschreiben und Löschen aktiv blockiert.
+      {% else %}
+        DB2WORM honestly marks archives as <code>Standard</code> until the one-time WORM Probe verifies that your NAS actively blocks overwrite and delete operations.
+      {% endif %}
+    </div>
+  </div>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-worm-test">
+      {% if is_de %}WORM-Probe jetzt ausführen →{% else %}Run WORM Probe Now →{% endif %}
+    </a>
+  </div>
+</div>
+{% endif %}
 
 <!-- LIVE ACTIVE BACKUP / UPLOAD PROGRESS BANNER (auto-hidden when idle) -->
 <section id="dashboard-live-transfer-banner" class="card live-transfer-banner hidden" role="status" aria-live="polite">

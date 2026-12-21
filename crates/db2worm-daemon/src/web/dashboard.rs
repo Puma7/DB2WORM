@@ -24,6 +24,8 @@ pub(super) async fn dashboard_handler(
         sb_state,
         connections,
         watcher_snap,
+        ts_link_state,
+        observed_worm_level,
     ) = tokio::task::spawn_blocking(move || {
         let benchmarks = CompressionBenchmarkStore::load(&cfg_bg.data_dir).unwrap_or_default();
         let target_scope = (!cfg_bg.storage.target_id.trim().is_empty())
@@ -55,6 +57,9 @@ pub(super) async fn dashboard_handler(
         let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
         let connections = build_connection_views(&cfg_bg);
         let watcher_snap = load_watcher_status_snapshot(&cfg_bg);
+        let ts_link_state = load_observed_tailscale_link_state(&cfg_bg.data_dir);
+        let observed_worm_level =
+            load_observed_worm_level(&cfg_bg.data_dir, &cfg_bg.storage.target_id);
         (
             summaries,
             samples,
@@ -65,6 +70,8 @@ pub(super) async fn dashboard_handler(
             sb_state,
             connections,
             watcher_snap,
+            ts_link_state,
+            observed_worm_level,
         )
     })
     .await
@@ -79,6 +86,8 @@ pub(super) async fn dashboard_handler(
             StandbyStateStore::default(),
             Vec::new(),
             None,
+            None,
+            WormProtectionLevel::Standard,
         )
     });
 
@@ -444,6 +453,27 @@ pub(super) async fn dashboard_handler(
         None => (false, true, String::new(), 0, 0, 0, String::new()),
     };
 
+    let tailscale_derp_active = cfg.network_profile == NetworkProfile::TailscaleStrict
+        && ts_link_state.as_ref().is_some_and(|s| s.is_relayed);
+    let tailscale_derp_region = ts_link_state
+        .as_ref()
+        .and_then(|s| s.derp_region.clone())
+        .unwrap_or_default();
+    let tailscale_link_label = ts_link_state
+        .as_ref()
+        .map(|s| s.link_mode_label.clone())
+        .unwrap_or_default();
+    let worm_probe_unconfirmed = matches!(
+        cfg.storage.vendor_profile,
+        NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UniFiEnasWorm
+    ) && observed_worm_level == WormProtectionLevel::Standard;
+    let worm_vendor_label = match cfg.storage.vendor_profile {
+        NasVendorProfile::SynologyWriteOnce => "Synology WriteOnce",
+        NasVendorProfile::UniFiEnasWorm => "UniFi ENAS WORM",
+        _ => "",
+    }
+    .to_string();
+
     let tmpl = DashboardTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -501,6 +531,12 @@ pub(super) async fn dashboard_handler(
         watcher_problems_count,
         watcher_degraded_sidecars,
         watcher_summary_detail,
+        tailscale_derp_active,
+        tailscale_derp_region,
+        tailscale_link_label,
+        tailscale_require_direct: cfg.tailscale_require_direct,
+        worm_probe_unconfirmed,
+        worm_vendor_label,
         csrf_token: state.csrf_token.clone(),
         auth_active: state.admin_token.is_some(),
     };

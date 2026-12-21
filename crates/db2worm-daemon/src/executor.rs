@@ -407,7 +407,47 @@ pub async fn execute_scheduled_action_with_job_options(
         };
     }
 
-    let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+    let smb_active = cfg.storage.local_path.is_none()
+        && cfg
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .is_none_or(|ep| ep.trim().is_empty());
+    let smb_pw = if smb_active {
+        match crate::secrets::resolve_secret_checked(&cfg.data_dir, "DB2WORM_SMB_PASSWORD") {
+            Ok(secret) => secret,
+            Err(vault_err) => {
+                let msg = crate::secrets::format_vault_access_hint(&cfg.data_dir, &vault_err);
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "executor.preflight",
+                        "E_VAULT_ACCESS",
+                        msg.clone(),
+                    ));
+                }
+                return finalize_with_notify_opts(
+                    cfg,
+                    op_id,
+                    action,
+                    &action_scope,
+                    succeeded_dbs,
+                    vec![("secret_vault".to_string(), msg)],
+                    vec![ProblemKey::new(
+                        "secret_vault",
+                        &action_scope,
+                        "E_VAULT_ACCESS",
+                    )],
+                    preflight_warnings,
+                    job_opts.notify_on_failure,
+                    false,
+                )
+                .await;
+            }
+        }
+    } else {
+        None
+    };
     let pw_env_name = if job_opts.archive_password_env.trim().is_empty() {
         "DB2WORM_7Z_PASSWORD"
     } else {
@@ -445,9 +485,37 @@ pub async fn execute_scheduled_action_with_job_options(
             )
             .await;
         }
-        match crate::secrets::resolve_secret(&cfg.data_dir, pw_env_name) {
-            Some(secret) => Some(secret),
-            None => {
+        match crate::secrets::resolve_secret_checked(&cfg.data_dir, pw_env_name) {
+            Ok(Some(secret)) => Some(secret),
+            Err(vault_err) => {
+                let msg = crate::secrets::format_vault_access_hint(&cfg.data_dir, &vault_err);
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "executor.preflight",
+                        "E_VAULT_ACCESS",
+                        msg.clone(),
+                    ));
+                }
+                return finalize_with_notify_opts(
+                    cfg,
+                    op_id,
+                    action,
+                    &action_scope,
+                    succeeded_dbs,
+                    vec![("secret_vault".to_string(), msg)],
+                    vec![ProblemKey::new(
+                        "secret_vault",
+                        &action_scope,
+                        "E_VAULT_ACCESS",
+                    )],
+                    preflight_warnings,
+                    job_opts.notify_on_failure,
+                    false,
+                )
+                .await;
+            }
+            Ok(None) => {
                 let msg = format!(
                     "encrypt_archives = true, but {pw_env_name} is unset or blank (set env var or save in Settings -> Secret Vault) — aborting to prevent plaintext WORM upload"
                 );
@@ -484,11 +552,16 @@ pub async fn execute_scheduled_action_with_job_options(
 
     // Network pre-flight gate MUST run BEFORE opening storage connections (#70).
     // Ride out transient ISP/Tailscale outages within `storage.upload_outage_tolerance_secs`
-    // while failing fast on permanent misconfiguration, expired keys, or missing Tailscale.
+    // while failing fast on permanent misconfiguration, expired keys, DERP-guard blocks, or missing Tailscale.
+    let mut network_path_label: Option<String> = None;
     match check_network_gate_with_outage_retry(cfg, job_opts.progress.as_ref(), op_id).await {
         Ok(report) => {
-            if let (Some(p), Some(mode)) = (&job_opts.progress, &report.target_link_mode) {
-                p.set_network_path(Some(mode.summary_label()), mode.is_relayed());
+            if let Some(ref mode) = report.target_link_mode {
+                let label = mode.summary_label();
+                network_path_label = Some(label.clone());
+                if let Some(ref p) = job_opts.progress {
+                    p.set_network_path(Some(label), mode.is_relayed());
+                }
             }
             preflight_warnings = report.warnings;
             if !preflight_warnings.is_empty()
@@ -511,6 +584,18 @@ pub async fn execute_scheduled_action_with_job_options(
                 dispatch_preflight_warning_alert(cfg, op_id, &expiry_warnings).await;
             } else {
                 clear_preflight_warning_alert(cfg, op_id).await;
+            }
+            // Also alert proactively (deduplicated) whenever Tailscale falls back to a throttled
+            // DERP relay while `tailscale_require_direct = false`, and auto-clear once Direct UDP returns.
+            let derp_warnings: Vec<String> = preflight_warnings
+                .iter()
+                .filter(|w| w.contains("routed through DERP relay"))
+                .cloned()
+                .collect();
+            if !derp_warnings.is_empty() {
+                dispatch_derp_relay_warning_alert(cfg, op_id, &derp_warnings).await;
+            } else {
+                clear_derp_relay_warning_alert(cfg, op_id).await;
             }
         }
         Err(PipelineError::Cancelled) => {
@@ -1109,6 +1194,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     recovery_parity_k: job_opts.recovery_parity_k,
                     lzlab: lzlab_archiver.clone(),
                     override_stuck_part_breaker: job_opts.override_stuck_part_breaker,
+                    network_path_label: network_path_label.clone(),
                 };
                 let result = Box::pin(execute_backup_pipeline_with_options(
                     cfg,
@@ -1343,6 +1429,79 @@ async fn clear_preflight_warning_alert(cfg: &DaemonConfig, op_id: OperationId) {
                 severity: "RECOVERY".to_string(),
                 title: "ALL CLEAR: DB2WORM Tailscale key expiry resolved".to_string(),
                 body: "Tailscale pre-flight no longer reports an expiring node key.".to_string(),
+            })
+            .await;
+        if notifier.has_alert_channels() && !disp.all_succeeded() {
+            state_committed = false;
+        }
+    }
+    if state_committed && (next_state != cur || !state_path.is_file()) {
+        let _ = next_state.save(&state_path);
+    }
+}
+
+async fn dispatch_derp_relay_warning_alert(
+    cfg: &DaemonConfig,
+    op_id: OperationId,
+    warnings: &[String],
+) {
+    let state_path = cfg.data_dir.join("daemon_alert_state.json");
+    let cur = AlertState::load(&state_path).unwrap_or_default();
+    let keys = vec![ProblemKey::new("tailscale", "derp", "W_DERP_RELAY")];
+    let (decision, next_state) = plan_scoped_alert_transition(
+        &cur,
+        "tailscale.derp",
+        &keys,
+        cfg.notify.reminder_hours,
+        Utc::now(),
+    );
+    if matches!(
+        decision,
+        AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
+    ) && let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg))
+    {
+        let disp = notifier
+            .dispatch_report(&NotificationMessage {
+                operation_id: op_id,
+                severity: "WARNING".to_string(),
+                title: "DB2WORM Tailscale DERP Relay Warning (Throttled Uploads)".to_string(),
+                body: format!(
+                    "{}\n\nNext step: Open UDP port 41641 on the server/hoster firewall (e.g. Hetzner Robot) or NAS router and verify via Settings -> Diagnose Tailscale Direct Link.",
+                    warnings.join("\n")
+                ),
+            })
+            .await;
+        if !notifier.has_alert_channels() || disp.all_succeeded() {
+            let _ = next_state.save(&state_path);
+        }
+    }
+}
+
+async fn clear_derp_relay_warning_alert(cfg: &DaemonConfig, op_id: OperationId) {
+    let state_path = cfg.data_dir.join("daemon_alert_state.json");
+    let cur = AlertState::load(&state_path).unwrap_or_default();
+    if !cur.scoped.contains_key("tailscale.derp") {
+        return;
+    }
+    let (decision, next_state) = plan_scoped_alert_transition(
+        &cur,
+        "tailscale.derp",
+        &[],
+        cfg.notify.reminder_hours,
+        Utc::now(),
+    );
+    let mut state_committed = true;
+    if matches!(decision, AlertDecision::SendRecovery)
+        && let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg))
+    {
+        let disp = notifier
+            .dispatch_report(&NotificationMessage {
+                operation_id: op_id,
+                severity: "RECOVERY".to_string(),
+                title: "ALL CLEAR: DB2WORM Tailscale Direct UDP link restored".to_string(),
+                body:
+                    "Tailscale backup traffic is no longer routed through a throttled DERP relay."
+                        .to_string(),
             })
             .await;
         if notifier.has_alert_channels() && !disp.all_succeeded() {
@@ -3409,6 +3568,8 @@ pub(crate) fn is_transient_network_gate_error(err: &PipelineError) -> bool {
                 || lower.contains("needsmachineauth")
                 || lower.contains("current: stopped")
                 || lower.contains("no tailscale peer with target ip")
+                || lower.contains("direct udp link is required")
+                || lower.contains("tailscale_require_direct")
             {
                 return false;
             }
@@ -4235,6 +4396,12 @@ mod tests {
         assert!(!is_transient_network_gate_error(
             &PipelineError::PreflightBlocked(
                 "No Tailscale peer with target IP 100.64.0.99 found in the active tailnet."
+                    .to_string()
+            )
+        ));
+        assert!(!is_transient_network_gate_error(
+            &PipelineError::PreflightBlocked(
+                "Tailscale direct UDP link is required (`tailscale_require_direct = true`), but target peer 'nas' (100.64.0.10) is routed through DERP relay 'fra'."
                     .to_string()
             )
         ));

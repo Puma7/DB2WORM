@@ -1667,6 +1667,8 @@ pub struct RedactedConfigSummary {
     pub encrypt_archives: bool,
     pub recovery_key_confirmed: bool,
     pub tailscale_target_ip_alias: Option<String>,
+    pub tailscale_require_direct: bool,
+    pub observed_tailscale_relayed: Option<bool>,
     pub min_free_disk_gb: u64,
     pub health_check_enabled: bool,
     pub update_channel: String,
@@ -2258,6 +2260,9 @@ fn build_redacted_config(
         cached_selftest_features: cached_lz_st.map(|r| r.capabilities.features_summary()),
     };
 
+    let observed_tailscale_relayed =
+        crate::pipeline::load_observed_tailscale_link_state(&cfg.data_dir).map(|st| st.is_relayed);
+
     RedactedConfigSummary {
         bind_addr_redacted: redactor.redact_bind_addr(&cfg.bind_addr),
         encrypt_archives: cfg.encrypt_archives,
@@ -2266,6 +2271,8 @@ fn build_redacted_config(
             .tailscale_target_ip
             .as_deref()
             .map(|ip| redactor.alias_host(ip)),
+        tailscale_require_direct: cfg.tailscale_require_direct,
+        observed_tailscale_relayed,
         min_free_disk_gb: cfg.server.min_free_disk_gb,
         health_check_enabled: cfg.server.health_check_enabled,
         update_channel: cfg.updates.channel.as_str().to_string(),

@@ -12,14 +12,15 @@ use db2worm_daemon::{
     build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
     default_benchmark_profiles, execute_named_backup_job_with_override,
     execute_scheduled_action_with_job_options, execute_standby_mirror_task,
-    generate_recovery_sheet, generate_secure_admin_token, generate_support_bundle,
-    list_config_snapshots, parse_smb_transport_encryption_strict, render_benchmark_text,
-    render_recovery_sheet_html, render_recovery_sheet_markdown, render_status_text,
-    render_systemd_unit, render_upload_benchmark_text, render_windows_service_commands,
-    resolve_admin_token, resolve_secret, rollback_config_to_snapshot, run_compression_benchmark,
-    run_daemon_server, run_doctor, run_storage_ab_upload_benchmark_with_options,
-    save_admin_token_in_vault, service::start_windows_service, upload_worm_test_file,
-    validate_action_for_mode, write_support_bundle_file,
+    format_vault_access_hint, generate_recovery_sheet, generate_secure_admin_token,
+    generate_support_bundle, list_config_snapshots, parse_smb_transport_encryption_strict,
+    render_benchmark_text, render_recovery_sheet_html, render_recovery_sheet_markdown,
+    render_status_text, render_systemd_unit, render_upload_benchmark_text,
+    render_windows_service_commands, resolve_admin_token, resolve_secret_checked,
+    rollback_config_to_snapshot, run_compression_benchmark, run_daemon_server, run_doctor,
+    run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
+    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
+    write_support_bundle_file,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -405,10 +406,39 @@ fn derive_cli_next_step(err: &(dyn std::error::Error + 'static), locale: Locale)
     if lower.contains("not found. run `db2wormd init-config") {
         return "Create a starter config with `db2wormd init-config --output <path>` or pass the existing file via `--config <path>`.".to_string();
     }
+    if lower.contains("encrypted secret vault")
+        || lower.contains("secret vault i/o")
+        || lower.contains("secrets.enc.json")
+        || lower.contains("os error 5")
+        || lower.contains("ntfs permissions")
+    {
+        return "Run this command in an elevated Administrator PowerShell (Windows) or as the `db2worm` service user (Linux), or run the action directly inside the Web UI.".to_string();
+    }
+    if lower.contains("smb password missing")
+        || lower.contains("db2worm_smb_password")
+        || lower.contains("s3 access key")
+        || lower.contains("s3 secret key")
+        || lower.contains("db2worm_7z_password")
+    {
+        return "Save the missing credential under Settings -> Secret Vault in the Web UI (or set the environment variable in this shell), then retry.".to_string();
+    }
+    if lower.contains("tailscale_require_direct")
+        || lower.contains("direct udp link is required")
+        || lower.contains("derp relay")
+    {
+        return "Open UDP port 41641 on the server/hoster firewall (Hetzner Robot: max 10 rules, no commas) or NAS router so `tailscale ping <ip>` connects directly, or disable `tailscale_require_direct` in Settings.".to_string();
+    }
     if lower.contains("tailscale") {
         return translate(locale, MessageKey::NextStepCheckTailscale).to_string();
     }
-    if lower.contains("worm") || lower.contains("quota") || lower.contains("auto-lock") {
+    if lower.contains("worm-locked")
+        || lower.contains("worm auto-lock")
+        || lower.contains("worm probe")
+        || lower.contains("worm folder")
+        || lower.contains("worm_lock")
+        || lower.contains("quota")
+        || lower.contains("auto-lock")
+    {
         return translate(locale, MessageKey::NextStepCheckWormConfig).to_string();
     }
     if lower.contains("sql server") || lower.contains("tds") || lower.contains("mssql") {
@@ -995,7 +1025,18 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                     cfg.storage.worm_lock_days
                 );
             }
-            let smb_pw = db2worm_daemon::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+            let smb_active = cfg.storage.local_path.is_none()
+                && cfg
+                    .storage
+                    .s3_endpoint
+                    .as_deref()
+                    .is_none_or(|e| e.trim().is_empty());
+            let smb_pw = if smb_active {
+                resolve_secret_checked(&cfg.data_dir, "DB2WORM_SMB_PASSWORD")
+                    .map_err(|err| format_vault_access_hint(&cfg.data_dir, &err))?
+            } else {
+                None
+            };
             let report =
                 upload_worm_test_file(&cfg, smb_pw.as_ref(), file.as_deref(), note.as_deref())
                     .await?;
@@ -1216,7 +1257,18 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 check_b.storage.smb_transport_encryption = enc_override;
                 check_b.validate_smb_transport_policy()?;
             }
-            let smb_pw = resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+            let smb_active = cfg.storage.local_path.is_none()
+                && cfg
+                    .storage
+                    .s3_endpoint
+                    .as_deref()
+                    .is_none_or(|e| e.trim().is_empty());
+            let smb_pw = if smb_active {
+                resolve_secret_checked(&cfg.data_dir, "DB2WORM_SMB_PASSWORD")
+                    .map_err(|err| format_vault_access_hint(&cfg.data_dir, &err))?
+            } else {
+                None
+            };
             let report = run_storage_ab_upload_benchmark_with_options(
                 &cfg,
                 smb_pw.as_ref(),
@@ -7657,5 +7709,45 @@ mod tests {
             resolve_archive_wal_database_name(&cfg, Some("analytics_pg_cluster")).unwrap(),
             "analytics_pg_cluster"
         );
+    }
+
+    #[test]
+    fn derive_cli_next_step_handles_vault_smb_derp_and_avoids_db2worm_false_positive() {
+        let smb_err = std::io::Error::other(
+            "Storage target configuration incomplete: SMB password missing (set `DB2WORM_SMB_PASSWORD` or save in Secret Vault).",
+        );
+        let smb_step = derive_cli_next_step(&smb_err, Locale::En);
+        assert!(
+            smb_step.contains("Secret Vault") && !smb_step.contains("Administrator PowerShell"),
+            "missing SMB password must suggest Secret Vault, not NTFS elevation: {smb_step}"
+        );
+        assert!(
+            !smb_step.contains("Auto-Lock"),
+            "DB2WORM env var name must never trigger NAS WORM Auto-Lock advice: {smb_step}"
+        );
+
+        let vault_err = std::io::Error::other(
+            "Encrypted Secret Vault at 'C:\\ProgramData\\DB2WORM\\data\\secrets.enc.json' could not be read due to Windows NTFS permissions (os error 5).",
+        );
+        let vault_step = derive_cli_next_step(&vault_err, Locale::En);
+        assert!(vault_step.contains("Administrator PowerShell"));
+
+        let missing_pw_only = std::io::Error::other(
+            "Storage target configuration incomplete: SMB password missing (set `DB2WORM_SMB_PASSWORD`).",
+        );
+        let missing_step = derive_cli_next_step(&missing_pw_only, Locale::En);
+        assert!(missing_step.contains("Secret Vault"));
+        assert!(!missing_step.contains("Auto-Lock"));
+
+        let derp_err = std::io::Error::other(
+            "Tailscale direct UDP link is required (`tailscale_require_direct = true`), routed through DERP relay 'fra'.",
+        );
+        let derp_step = derive_cli_next_step(&derp_err, Locale::En);
+        assert!(derp_step.contains("41641"));
+        assert!(derp_step.contains("Hetzner Robot"));
+
+        let worm_err = std::io::Error::other("WORM Auto-Lock grace period blocked delete");
+        let worm_step = derive_cli_next_step(&worm_err, Locale::En);
+        assert!(worm_step.contains("Auto-Lock") || worm_step.contains("WORM"));
     }
 }

@@ -64,7 +64,8 @@ use crate::doctor::{
 use crate::executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
     execute_named_backup_job_with_options, execute_scheduled_action_with_job_options,
-    format_restore_test_target_label, promote_standby_mirror_task, save_observed_worm_level,
+    format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
+    save_observed_worm_level,
 };
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -77,7 +78,8 @@ use crate::jobs::{
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
-    check_network_gate, open_configured_storage, open_configured_storage_interactive,
+    check_network_gate, diagnose_configured_tailscale, load_observed_tailscale_link_state,
+    open_configured_storage, open_configured_storage_interactive,
     parse_smb_transport_encryption_strict, run_storage_ab_upload_benchmark_with_options,
     upload_worm_test_file,
 };
@@ -933,6 +935,8 @@ pub struct SettingsForm {
     pub lzlab_decode_threads: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
+    pub tailscale_require_direct_present: Option<String>,
+    pub tailscale_require_direct: Option<String>,
     pub vendor_profile: Option<String>,
     pub storage_type: Option<String>,
     pub smb_unc: Option<String>,
@@ -986,6 +990,7 @@ pub struct StorageTestRequest {
     pub csrf_token: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
+    pub tailscale_require_direct: Option<bool>,
     pub vendor_profile: Option<String>,
     pub storage_type: Option<String>,
     pub smb_unc: Option<String>,
@@ -1439,6 +1444,12 @@ struct DashboardTemplate {
     watcher_problems_count: usize,
     watcher_degraded_sidecars: usize,
     watcher_summary_detail: String,
+    tailscale_derp_active: bool,
+    tailscale_derp_region: String,
+    tailscale_link_label: String,
+    tailscale_require_direct: bool,
+    worm_probe_unconfirmed: bool,
+    worm_vendor_label: String,
     csrf_token: String,
     auth_active: bool,
 }
@@ -1786,6 +1797,11 @@ struct SettingsTemplate {
     lzlab_selftest_summary: String,
     cfg_network_profile: String,
     cfg_tailscale_target_ip: String,
+    cfg_tailscale_require_direct: bool,
+    tailscale_observed_label: String,
+    tailscale_observed_relayed: bool,
+    tailscale_observed_direct: bool,
+    worm_probe_unconfirmed: bool,
     cfg_vendor_profile: String,
     cfg_smb_unc: String,
     cfg_smb_username: String,
@@ -1913,8 +1929,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/lzlab/recommend", post(recommend_lzlab_handler))
         .route("/api/storage/test", post(test_storage_connection_handler))
         .route(
+            "/api/network/tailscale-diagnose",
+            post(diagnose_tailscale_handler),
+        )
+        .route(
             "/api/storage/benchmark-upload",
             post(benchmark_storage_upload_handler),
+        )
+        .route(
+            "/api/storage/benchmark-upload/apply",
+            post(apply_upload_benchmark_recommendation_handler),
         )
         .route(
             "/api/storage/benchmark-upload/history",

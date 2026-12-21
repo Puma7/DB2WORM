@@ -229,6 +229,12 @@ pub(super) async fn save_settings_handler(
     if form.tailscale_target_ip.is_some() {
         candidate.tailscale_target_ip = clean_opt(form.tailscale_target_ip);
     }
+    if form.tailscale_require_direct_present.as_deref() == Some("1") {
+        candidate.tailscale_require_direct = form
+            .tailscale_require_direct
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    }
     if let Some(vp) = form.vendor_profile.as_deref() {
         candidate.storage.vendor_profile = parse_vendor_profile(vp);
     }
@@ -1716,6 +1722,9 @@ pub(super) async fn test_storage_connection_handler(
     if req.tailscale_target_ip.is_some() {
         test_cfg.tailscale_target_ip = clean_opt(req.tailscale_target_ip);
     }
+    if let Some(req_direct) = req.tailscale_require_direct {
+        test_cfg.tailscale_require_direct = req_direct;
+    }
     if let Some(vp) = req.vendor_profile.as_deref() {
         test_cfg.storage.vendor_profile = parse_vendor_profile(vp);
     }
@@ -2196,6 +2205,244 @@ pub(super) async fn benchmark_storage_upload_history_handler(
         "history": history_newest_first,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct TailscaleDiagnoseRequest {
+    pub csrf_token: Option<String>,
+    pub target_ip: Option<String>,
+    pub network_profile: Option<String>,
+    pub require_direct_link: Option<bool>,
+    pub lang: Option<String>,
+}
+
+/// Runs an active Tailscale Direct-UDP diagnostic (`status --json` + `ping --until-direct` + `netcheck`)
+/// and returns beginner-friendly firewall remediation steps (`POST /api/network/tailscale-diagnose`).
+pub(super) async fn diagnose_tailscale_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TailscaleDiagnoseRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let cfg = state.config_snapshot();
+    let ui_locale = req
+        .lang
+        .as_deref()
+        .map(Locale::parse_or_default)
+        .unwrap_or(cfg.locale);
+    let mut probe_cfg = cfg.clone();
+    if let Some(net) = req.network_profile.as_deref() {
+        probe_cfg.network_profile = if net.eq_ignore_ascii_case("offline_lan") {
+            NetworkProfile::OfflineLan
+        } else {
+            NetworkProfile::TailscaleStrict
+        };
+    }
+    if let Some(req_direct) = req.require_direct_link {
+        probe_cfg.tailscale_require_direct = req_direct;
+    }
+
+    let op_id = OperationId::new();
+    match diagnose_configured_tailscale(&probe_cfg, req.target_ip.as_deref(), ui_locale).await {
+        Ok(diag) => {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "network.tailscale_diagnose",
+                    format!(
+                        "status={}, path={}, direct={}, relayed={}",
+                        diag.status, diag.link_mode_label, diag.is_direct, diag.is_relayed
+                    ),
+                ));
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "operation_id": op_id.to_string(),
+                "diagnostics": diag,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let err_text = err.to_string();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "network.tailscale_diagnose",
+                    "E_TAILSCALE_DIAGNOSE",
+                    err_text.clone(),
+                ));
+            }
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": err_text,
+            }))
+            .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ApplyUploadBenchmarkRequest {
+    pub csrf_token: Option<String>,
+    pub smb_parallel_streams: Option<u8>,
+    pub smb_adaptive_large_mtu: Option<bool>,
+    pub smb_transport_encryption: Option<String>,
+    pub lang: Option<String>,
+}
+
+/// Applies recommended SMB3 upload tuning settings from the A/B Upload Benchmark in one click
+/// with full policy validation, automatic config history snapshot, and atomic TOML persistence
+/// (`POST /api/storage/benchmark-upload/apply`).
+pub(super) async fn apply_upload_benchmark_recommendation_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ApplyUploadBenchmarkRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let current = state.config_snapshot();
+    let ui_locale = req
+        .lang
+        .as_deref()
+        .map(Locale::parse_or_default)
+        .unwrap_or(current.locale);
+
+    if req.smb_parallel_streams.is_none()
+        && req.smb_adaptive_large_mtu.is_none()
+        && req.smb_transport_encryption.is_none()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": if ui_locale == Locale::De {
+                    "Keine Upload-Einstellung zum Übernehmen angegeben."
+                } else {
+                    "No upload setting specified to apply."
+                },
+            })),
+        )
+            .into_response();
+    }
+
+    let mut candidate = current.clone();
+    if let Some(streams) = req.smb_parallel_streams {
+        if streams == 0 || streams > db2worm_storage::SMB_MAX_PARALLEL_STREAMS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!(
+                        "smb_parallel_streams must be 1..={} (got {streams})",
+                        db2worm_storage::SMB_MAX_PARALLEL_STREAMS
+                    ),
+                })),
+            )
+                .into_response();
+        }
+        candidate.storage.smb_parallel_streams = streams;
+    }
+    if let Some(large_mtu) = req.smb_adaptive_large_mtu {
+        candidate.storage.smb_adaptive_large_mtu = large_mtu;
+    }
+    if let Some(raw_enc) = req.smb_transport_encryption.as_deref() {
+        match parse_smb_transport_encryption_strict(raw_enc) {
+            Ok(enc) => candidate.storage.smb_transport_encryption = enc,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": err,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Err(err) = candidate.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })),
+        )
+            .into_response();
+    }
+
+    let op_id = OperationId::new();
+    let cfg_path = state.config_path.clone();
+    let data_dir = candidate.data_dir.clone();
+    let to_save = candidate.clone();
+    let save_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _ = capture_config_snapshot_if_changed(&data_dir, &cfg_path, "upload-benchmark-apply");
+        to_save.save(&cfg_path).map_err(|e| e.to_string())
+    })
+    .await;
+
+    match save_res {
+        Ok(Ok(())) => {
+            let streams = candidate.storage.smb_parallel_streams;
+            let large_mtu = candidate.storage.smb_adaptive_large_mtu;
+            let enc = candidate
+                .storage
+                .smb_transport_encryption
+                .as_str()
+                .to_string();
+            state.replace_config(candidate);
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "storage.ab_benchmark.apply",
+                    format!("Applied recommended SMB3 settings: streams={streams}, large_mtu={large_mtu}, enc={enc}"),
+                ));
+            }
+            let summary = if ui_locale == Locale::De {
+                format!(
+                    "Empfohlene SMB3-Upload-Einstellungen gespeichert (Streams={streams}, Large-MTU={}, Verschlüsselung={enc}).",
+                    if large_mtu { "an" } else { "aus" }
+                )
+            } else {
+                format!(
+                    "Saved recommended SMB3 upload settings (streams={streams}, large_mtu={large_mtu}, encryption={enc})."
+                )
+            };
+            Json(serde_json::json!({
+                "ok": true,
+                "operation_id": op_id.to_string(),
+                "summary": summary,
+                "smb_parallel_streams": streams,
+                "smb_adaptive_large_mtu": large_mtu,
+                "smb_transport_encryption": enc,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Failed to save db2worm.toml: {err}"),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Save task failed: {err}"),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) fn format_storage_benchmark_error(
@@ -4866,6 +5113,19 @@ pub(super) fn render_settings_page(
         }
     };
 
+    let ts_observed = load_observed_tailscale_link_state(&cfg.data_dir);
+    let tailscale_observed_label = ts_observed
+        .as_ref()
+        .map(|s| s.link_mode_label.clone())
+        .unwrap_or_default();
+    let tailscale_observed_relayed = ts_observed.as_ref().is_some_and(|s| s.is_relayed);
+    let tailscale_observed_direct = ts_observed.as_ref().is_some_and(|s| s.is_direct);
+    let observed_worm = load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
+    let worm_probe_unconfirmed = matches!(
+        cfg.storage.vendor_profile,
+        NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UniFiEnasWorm
+    ) && observed_worm == WormProtectionLevel::Standard;
+
     render_template(SettingsTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -5001,6 +5261,11 @@ pub(super) fn render_settings_page(
         }
         .to_string(),
         cfg_tailscale_target_ip: cfg.tailscale_target_ip.clone().unwrap_or_default(),
+        cfg_tailscale_require_direct: cfg.tailscale_require_direct,
+        tailscale_observed_label,
+        tailscale_observed_relayed,
+        tailscale_observed_direct,
+        worm_probe_unconfirmed,
         cfg_vendor_profile: vendor_profile_slug(cfg.storage.vendor_profile).to_string(),
         cfg_smb_unc: cfg.storage.smb_unc.clone().unwrap_or_default(),
         cfg_smb_username: cfg.storage.smb_username.clone().unwrap_or_default(),

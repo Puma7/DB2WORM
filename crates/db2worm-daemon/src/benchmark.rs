@@ -637,27 +637,84 @@ pub fn select_recommendation(
         .filter(|r| r.projected_duration_minutes <= RECOMMENDATION_MAX_MINUTES)
         .collect();
 
-    if let Some(best) = within_budget.into_iter().max_by(|a, b| {
+    if let Some(best_savings) = within_budget.iter().copied().max_by(|a, b| {
         a.space_savings_percent
             .total_cmp(&b.space_savings_percent)
             .then_with(|| b.duration_ms.cmp(&a.duration_ms))
     }) {
+        // Practical time/size sweet-spot: if a faster profile achieves virtually identical space
+        // savings (within 1.5 percentage points) while running >= 20% faster AND saving >= 2 min
+        // (e.g. `7z L1` 71.9% in 42 min vs `7z L3` 72.0% in 69 min on a 140 GiB DB), recommend
+        // the faster profile so large production backup windows stay lean.
+        const NEAR_OPTIMAL_SAVINGS_MARGIN_PCT: f64 = 1.5;
+        const FASTER_RUNTIME_RATIO_THRESHOLD: f64 = 0.80;
+        const MIN_MINUTES_SAVED_FOR_SPEED_PREFERENCE: f64 = 2.0;
+
+        if let Some(sweet_spot) = within_budget
+            .iter()
+            .copied()
+            .filter(|r| {
+                (r.format != best_savings.format || r.level != best_savings.level)
+                    && r.space_savings_percent
+                        >= best_savings.space_savings_percent - NEAR_OPTIMAL_SAVINGS_MARGIN_PCT
+                    && r.projected_duration_minutes
+                        <= best_savings.projected_duration_minutes * FASTER_RUNTIME_RATIO_THRESHOLD
+                    && (best_savings.projected_duration_minutes - r.projected_duration_minutes)
+                        >= MIN_MINUTES_SAVED_FOR_SPEED_PREFERENCE
+            })
+            .min_by(|a, b| {
+                a.projected_duration_minutes
+                    .total_cmp(&b.projected_duration_minutes)
+                    .then_with(|| b.space_savings_percent.total_cmp(&a.space_savings_percent))
+            })
+        {
+            let saved_min = (best_savings.projected_duration_minutes
+                - sweet_spot.projected_duration_minutes)
+                .max(0.0);
+            let savings_diff_pp =
+                (best_savings.space_savings_percent - sweet_spot.space_savings_percent).max(0.0);
+            return BenchmarkRecommendation {
+                format: sweet_spot.format,
+                level: sweet_spot.level,
+                reason_en: format!(
+                    "Best speed/size balance ({:.1}% savings, ~{:.1} GiB, ~{:.0} min for {projected_db_gb} GiB) — saves ~{:.0} min vs {} ({:.1}% savings) for only {:.1} pp size difference.",
+                    sweet_spot.space_savings_percent,
+                    sweet_spot.projected_archive_gb,
+                    sweet_spot.projected_duration_minutes,
+                    saved_min,
+                    best_savings.label,
+                    best_savings.space_savings_percent,
+                    savings_diff_pp
+                ),
+                reason_de: format!(
+                    "Bestes Zeit-/Größen-Verhältnis ({:.1}% Ersparnis, ~{:.1} GiB, ~{:.0} Min. für {projected_db_gb} GiB) — spart ~{:.0} Min. ggü. {} ({:.1}% Ersparnis) bei nur {:.1} Prozentpunkten Größenunterschied.",
+                    sweet_spot.space_savings_percent,
+                    sweet_spot.projected_archive_gb,
+                    sweet_spot.projected_duration_minutes,
+                    saved_min,
+                    best_savings.label,
+                    best_savings.space_savings_percent,
+                    savings_diff_pp
+                ),
+            };
+        }
+
         return BenchmarkRecommendation {
-            format: best.format,
-            level: best.level,
+            format: best_savings.format,
+            level: best_savings.level,
             reason_en: format!(
                 "Best savings ({:.1}%) within {:.0} min target for {projected_db_gb} GiB (~{:.1} GiB archive, ~{:.0} min).",
-                best.space_savings_percent,
+                best_savings.space_savings_percent,
                 RECOMMENDATION_MAX_MINUTES,
-                best.projected_archive_gb,
-                best.projected_duration_minutes
+                best_savings.projected_archive_gb,
+                best_savings.projected_duration_minutes
             ),
             reason_de: format!(
                 "Beste Ersparnis ({:.1}%) innerhalb von {:.0} Min. Ziel für {projected_db_gb} GiB (~{:.1} GiB Archiv, ~{:.0} Min.).",
-                best.space_savings_percent,
+                best_savings.space_savings_percent,
                 RECOMMENDATION_MAX_MINUTES,
-                best.projected_archive_gb,
-                best.projected_duration_minutes
+                best_savings.projected_archive_gb,
+                best_savings.projected_duration_minutes
             ),
         };
     }
@@ -1489,6 +1546,60 @@ mod tests {
 
         let empty_rec = select_recommendation(&[], 120);
         assert_eq!(empty_rec.level, 3);
+
+        // Real-world 140 GiB case: `7z L1` (71.9%, ~42 min) beats `7z L3` (72.0%, ~69 min) because
+        // it saves ~27 min (>= 20% faster & >= 2 min) for only 0.1 pp size difference!
+        let sample_32 = 32 * MIB;
+        let l1_140 = compute_profile_metrics(
+            ArchiveFormat::SevenZip,
+            1,
+            sample_32,
+            (sample_32 as f64 * 0.281) as u64,
+            566,
+            140,
+        );
+        let l3_140 = compute_profile_metrics(
+            ArchiveFormat::SevenZip,
+            3,
+            sample_32,
+            (sample_32 as f64 * 0.280) as u64,
+            925,
+            140,
+        );
+        let zip1_140 = compute_profile_metrics(
+            ArchiveFormat::Zip,
+            1,
+            sample_32,
+            (sample_32 as f64 * 0.328) as u64,
+            400,
+            140,
+        );
+        let rec_140 = select_recommendation(&[l1_140, l3_140, zip1_140], 140);
+        assert_eq!(rec_140.format, ArchiveFormat::SevenZip);
+        assert_eq!(rec_140.level, 1);
+        assert!(rec_140.reason_en.contains("saves ~"));
+        assert!(rec_140.reason_de.contains("spart ~"));
+
+        // For a small 1 GiB DB where runtime difference is < 2 min, highest savings (`7z L5`) still wins.
+        let l1_1g = compute_profile_metrics(
+            ArchiveFormat::SevenZip,
+            1,
+            sample_32,
+            (sample_32 as f64 * 0.281) as u64,
+            566,
+            1,
+        );
+        let l5_1g = compute_profile_metrics(
+            ArchiveFormat::SevenZip,
+            5,
+            sample_32,
+            (sample_32 as f64 * 0.271) as u64,
+            2160,
+            1,
+        );
+        let rec_1g = select_recommendation(&[l1_1g, l5_1g], 1);
+        assert_eq!(rec_1g.format, ArchiveFormat::SevenZip);
+        assert_eq!(rec_1g.level, 5);
 
         assert_eq!(format_profile_label(ArchiveFormat::None, 0), "none L0");
 

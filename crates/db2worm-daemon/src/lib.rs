@@ -97,20 +97,21 @@ pub use jobs::{
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, escape_prometheus_label, render_prometheus_metrics};
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY,
-    PendingUploadRecord, PgWalArchiveOutcome, PipelineError, PipelineExecutionOptions,
-    ProducedBackup, STAGING_MARKER_FILE, StorageTestUploadReport, UPLOAD_AB_BENCHMARK_DEFAULT_MIB,
-    UPLOAD_AB_BENCHMARK_MAX_MIB, UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_BENCHMARKS_FILE,
-    UploadAbBenchmarkReport, UploadBenchmarkDiagnosis, UploadBenchmarkRunResult,
-    UploadBenchmarkStore, archive_postgres_wal_segment, archive_postgres_wal_segment_with_backend,
-    check_network_gate, cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs,
-    cleanup_stale_staging_dirs, diagnose_upload_bottleneck, effective_smb_require_encryption,
+    ObservedTailscaleLinkState, PendingUploadRecord, PgWalArchiveOutcome, PipelineError,
+    PipelineExecutionOptions, ProducedBackup, STAGING_MARKER_FILE, StorageTestUploadReport,
+    TAILSCALE_LINK_STATE_FILE, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB,
+    UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_BENCHMARKS_FILE, UploadAbBenchmarkReport,
+    UploadBenchmarkDiagnosis, UploadBenchmarkRunResult, UploadBenchmarkStore,
+    archive_postgres_wal_segment, archive_postgres_wal_segment_with_backend, check_network_gate,
+    cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs, cleanup_stale_staging_dirs,
+    diagnose_configured_tailscale, diagnose_upload_bottleneck, effective_smb_require_encryption,
     estimate_restore_test_local_work_bytes, execute_automated_restore_test,
     execute_automated_restore_test_with_timelines, execute_backup_pipeline,
     execute_backup_pipeline_with_options, format_transfer_throughput, list_pending_uploads,
-    open_configured_storage, parse_smb_transport_encryption_strict, render_upload_benchmark_text,
-    replay_pending_uploads, run_storage_ab_upload_benchmark,
-    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
-    upload_worm_test_file_to_backend,
+    load_observed_tailscale_link_state, open_configured_storage,
+    parse_smb_transport_encryption_strict, render_upload_benchmark_text, replay_pending_uploads,
+    run_storage_ab_upload_benchmark, run_storage_ab_upload_benchmark_with_options,
+    save_observed_tailscale_link_state, upload_worm_test_file, upload_worm_test_file_to_backend,
 };
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,
@@ -129,9 +130,10 @@ pub use scheduler::{
 };
 pub use secrets::{
     ADMIN_TOKEN_VAULT_KEY, SecretSource, SecretVault, VAULT_FILE_NAME, VAULT_KEY_FILE_NAME,
-    VaultError, clear_admin_token_in_vault, delete_secret, generate_secure_admin_token,
-    list_vault_keys, resolve_admin_token, resolve_secret, save_admin_token_in_vault, save_secret,
-    secret_source, validate_secret_key,
+    VaultError, clear_admin_token_in_vault, delete_secret, format_vault_access_hint,
+    generate_secure_admin_token, list_vault_keys, resolve_admin_token, resolve_secret,
+    resolve_secret_checked, save_admin_token_in_vault, save_secret, secret_source,
+    validate_secret_key,
 };
 pub use service::{
     MAX_RING_LOG_BYTES, MAX_RING_LOG_LINES, MAX_SERVICE_LOG_BYTES, ServiceLogMakeWriter,
