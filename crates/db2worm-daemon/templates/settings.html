@@ -3384,11 +3384,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     if (!dlg || !metaEl || !diffEl || !confirmBtn) return;
 
     let selectedSnapshotId = null;
+    let diffRequestSeq = 0;
 
     document.querySelectorAll('.js-open-config-rollback').forEach(function (btn) {
       btn.addEventListener('click', async function () {
         const snapId = btn.dataset.snapshotId || '';
         if (!snapId) return;
+        const reqSeq = ++diffRequestSeq;
         selectedSnapshotId = snapId;
         metaEl.textContent = (IS_DE ? 'Lade Diff für Snapshot ' : 'Loading diff for snapshot ') + snapId + '…';
         diffEl.textContent = '';
@@ -3398,6 +3400,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         try {
           const resp = await fetch('/api/config/history/' + encodeURIComponent(snapId) + '/diff');
           const data = await parseJsonResponse(resp);
+          if (reqSeq !== diffRequestSeq || !dlg.open || selectedSnapshotId !== snapId) {
+            return;
+          }
           if (!data.ok) {
             metaEl.textContent = data.error || 'Failed to load diff';
             return;
@@ -3420,12 +3425,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           });
           confirmBtn.disabled = false;
         } catch (err) {
+          if (reqSeq !== diffRequestSeq || !dlg.open || selectedSnapshotId !== snapId) {
+            return;
+          }
           metaEl.textContent = String(err);
         }
       });
     });
 
     dlg.addEventListener('close', async function () {
+      diffRequestSeq += 1;
       const choice = dlg.returnValue;
       dlg.returnValue = '';
       const targetId = selectedSnapshotId;

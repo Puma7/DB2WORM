@@ -55,10 +55,10 @@ pub use config::{
 };
 pub use config_history::{
     CONFIG_HISTORY_DIR_NAME, ConfigDiffKind, ConfigDiffLine, ConfigHistoryError,
-    ConfigSnapshotMeta, MAX_CONFIG_HISTORY, build_redacted_rollback_diff, capture_config_snapshot,
-    capture_config_snapshot_if_changed, config_history_dir, diff_toml_texts, list_config_snapshots,
-    load_config_snapshot, redact_config_for_display, rollback_config_to_snapshot,
-    validate_snapshot_id,
+    ConfigRollbackOutcome, ConfigSnapshotMeta, MAX_CONFIG_HISTORY, build_redacted_rollback_diff,
+    capture_config_snapshot, capture_config_snapshot_if_changed, config_history_dir,
+    diff_toml_texts, list_config_snapshots, load_config_snapshot, redact_config_for_display,
+    rollback_config_to_snapshot, validate_snapshot_id,
 };
 pub use discovery::{
     DetectedDbServer, DetectedEngineKind, LocalDiscoveryReport, SqlBrowserInstance, SupportLevel,

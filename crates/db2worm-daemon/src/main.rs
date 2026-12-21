@@ -734,8 +734,8 @@ fn run_config_cmd(action: ConfigCommands) -> Result<(), Box<dyn std::error::Erro
             json,
         } => {
             let resolved_data = resolve_data_dir_for_config_cmd(&config, data_dir);
-            let (meta, _restored) =
-                rollback_config_to_snapshot(&resolved_data, &config, id.as_deref())?;
+            let outcome = rollback_config_to_snapshot(&resolved_data, &config, id.as_deref())?;
+            let meta = outcome.snapshot;
             if json {
                 println!(
                     "{}",
@@ -743,6 +743,7 @@ fn run_config_cmd(action: ConfigCommands) -> Result<(), Box<dyn std::error::Erro
                         "ok": true,
                         "config_path": config.display().to_string(),
                         "rolled_back_to": meta,
+                        "pre_rollback_snapshot_saved": outcome.pre_rollback_snapshot_saved,
                     }))?
                 );
             } else {
@@ -753,9 +754,15 @@ fn run_config_cmd(action: ConfigCommands) -> Result<(), Box<dyn std::error::Erro
                     meta.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC"),
                     meta.reason
                 );
-                println!(
-                    "Previous config was saved as a 'pre-rollback' snapshot. Restart db2wormd if running."
-                );
+                if outcome.pre_rollback_snapshot_saved {
+                    println!(
+                        "Previous config was saved as a 'pre-rollback' snapshot. Restart db2wormd if running."
+                    );
+                } else {
+                    println!(
+                        "No separate 'pre-rollback' snapshot was needed (previous config was identical or unreadable). Restart db2wormd if running."
+                    );
+                }
             }
             Ok(())
         }

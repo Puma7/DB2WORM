@@ -57,6 +57,13 @@ pub struct ConfigSnapshotMeta {
     pub sha256_prefix: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ConfigRollbackOutcome {
+    pub snapshot: ConfigSnapshotMeta,
+    pub restored_config: DaemonConfig,
+    pub pre_rollback_snapshot_saved: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfigDiffKind {
@@ -160,6 +167,18 @@ fn sanitize_reason_slug(raw: &str) -> String {
 fn sha256_hex_bytes(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     hex::encode(digest)
+}
+
+/// Formats a TOML parse failure using ONLY its byte span (never source excerpts or values)
+/// so malformed secret-bearing lines (e.g. webhook URLs) can never leak into logs or errors.
+fn sanitize_toml_parse_error(err: &toml::de::Error) -> String {
+    match err.span() {
+        Some(span) => format!(
+            "TOML syntax or schema error at bytes {}..{}",
+            span.start, span.end
+        ),
+        None => "TOML syntax or schema error".to_string(),
+    }
 }
 
 fn parse_snapshot_meta_from_stem(
@@ -340,10 +359,10 @@ fn capture_config_snapshot_unlocked(
         return Ok(None);
     }
     let current_text = String::from_utf8(current_bytes.clone())
-        .map_err(|e| ConfigHistoryError::TomlParse(format!("non-UTF-8 config: {e}")))?;
+        .map_err(|_| ConfigHistoryError::TomlParse("config file is not valid UTF-8".to_string()))?;
     // Only archive syntactically valid `DaemonConfig` TOML so rollback targets are always parseable.
-    let _: DaemonConfig =
-        toml::from_str(&current_text).map_err(|e| ConfigHistoryError::TomlParse(e.to_string()))?;
+    let _: DaemonConfig = toml::from_str(&current_text)
+        .map_err(|e| ConfigHistoryError::TomlParse(sanitize_toml_parse_error(&e)))?;
 
     let existing = list_snapshots_unlocked(data_dir)?;
     let current_sha = sha256_hex_bytes(&current_bytes);
@@ -414,10 +433,11 @@ fn load_config_snapshot_unlocked(
         return Err(ConfigHistoryError::NotFound(clean_id));
     }
     let bytes = read_snapshot_file_bounded(&path)?;
-    let raw = String::from_utf8(bytes.clone())
-        .map_err(|e| ConfigHistoryError::TomlParse(format!("non-UTF-8 snapshot: {e}")))?;
-    let parsed: DaemonConfig =
-        toml::from_str(&raw).map_err(|e| ConfigHistoryError::TomlParse(e.to_string()))?;
+    let raw = String::from_utf8(bytes.clone()).map_err(|_| {
+        ConfigHistoryError::TomlParse("snapshot file is not valid UTF-8".to_string())
+    })?;
+    let parsed: DaemonConfig = toml::from_str(&raw)
+        .map_err(|e| ConfigHistoryError::TomlParse(sanitize_toml_parse_error(&e)))?;
     let meta =
         parse_snapshot_meta_from_stem(&clean_id, bytes.len() as u64, &bytes).unwrap_or_else(|| {
             ConfigSnapshotMeta {
@@ -529,11 +549,15 @@ pub fn build_redacted_rollback_diff(
 /// Validates snapshot `id` (or the latest snapshot if `None`), saves the current on-disk
 /// `db2worm.toml` as a `"pre-rollback"` snapshot so even rollbacks are reversible, and atomically
 /// writes the restored `DaemonConfig` back to `config_path`.
+///
+/// If the live `db2worm.toml` is syntactically broken (emergency CLI rescue), rollback still
+/// proceeds with `pre_rollback_snapshot_saved = false`. Any I/O error while saving the
+/// `pre-rollback` snapshot fails closed BEFORE overwriting a valid live config.
 pub fn rollback_config_to_snapshot(
     data_dir: &Path,
     config_path: &Path,
     id: Option<&str>,
-) -> Result<(ConfigSnapshotMeta, DaemonConfig), ConfigHistoryError> {
+) -> Result<ConfigRollbackOutcome, ConfigHistoryError> {
     let _guard = CONFIG_HISTORY_IO_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -554,16 +578,27 @@ pub fn rollback_config_to_snapshot(
     restored_cfg.validate()?;
 
     // Snapshot the current config as `pre-rollback` so the rollback itself can be undone.
+    // Allow emergency rollback when live `db2worm.toml` is broken TOML, but fail closed on
+    // I/O errors so a valid live config is never overwritten without preserving an undo copy.
     let restored_toml = restored_cfg.to_pretty_toml()?;
-    let _ = capture_config_snapshot_unlocked(
+    let pre_rollback_snapshot_saved = match capture_config_snapshot_unlocked(
         data_dir,
         config_path,
         "pre-rollback",
         Some(restored_toml.as_bytes()),
-    );
+    ) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(ConfigHistoryError::TomlParse(_)) => false,
+        Err(err) => return Err(err),
+    };
 
     restored_cfg.save(config_path)?;
-    Ok((meta, restored_cfg))
+    Ok(ConfigRollbackOutcome {
+        snapshot: meta,
+        restored_config: restored_cfg,
+        pre_rollback_snapshot_saved,
+    })
 }
 
 #[cfg(test)]
@@ -654,10 +689,10 @@ mod tests {
         );
 
         // Rollback to latest snapshot (v12) restores sql-prod-12 AND records a `pre-rollback` snapshot of v13
-        let (rolled_meta, restored) =
-            rollback_config_to_snapshot(&data_dir, &cfg_path, None).unwrap();
-        assert_eq!(rolled_meta.id, snaps[0].id);
-        assert_eq!(restored.server.server_name, "sql-prod-12");
+        let rb = rollback_config_to_snapshot(&data_dir, &cfg_path, None).unwrap();
+        assert_eq!(rb.snapshot.id, snaps[0].id);
+        assert!(rb.pre_rollback_snapshot_saved);
+        assert_eq!(rb.restored_config.server.server_name, "sql-prod-12");
         assert_eq!(
             DaemonConfig::load(&cfg_path).unwrap().server.server_name,
             "sql-prod-12"
@@ -667,8 +702,9 @@ mod tests {
         assert_eq!(after_rb[0].reason, "pre-rollback");
 
         // Rolling back again with None undoes the rollback back to sql-prod-13!
-        let (_, undone) = rollback_config_to_snapshot(&data_dir, &cfg_path, None).unwrap();
-        assert_eq!(undone.server.server_name, "sql-prod-13");
+        let undone = rollback_config_to_snapshot(&data_dir, &cfg_path, None).unwrap();
+        assert!(undone.pre_rollback_snapshot_saved);
+        assert_eq!(undone.restored_config.server.server_name, "sql-prod-13");
     }
 
     #[test]
@@ -708,15 +744,23 @@ mod tests {
             Err(ConfigHistoryError::NotFound(_))
         ));
 
-        // Corrupt snapshot file must be rejected BEFORE touching live db2worm.toml
+        // Corrupt snapshot file must be rejected BEFORE touching live db2worm.toml, and its
+        // error message must NEVER echo raw secret-bearing lines from the broken TOML!
         let hist_dir = config_history_dir(&data_dir);
         std::fs::create_dir_all(&hist_dir).unwrap();
         let bad_id = "20261221T010203Z_0123456789_corrupt";
-        std::fs::write(hist_dir.join(format!("{bad_id}.toml")), "not valid = [toml").unwrap();
-        assert!(matches!(
-            rollback_config_to_snapshot(&data_dir, &cfg_path, Some(bad_id)),
-            Err(ConfigHistoryError::TomlParse(_))
-        ));
+        std::fs::write(
+            hist_dir.join(format!("{bad_id}.toml")),
+            "webhook_urls = \"https://hooks.example/SECRET_LEAK_TOKEN\" [broken",
+        )
+        .unwrap();
+        let corrupt_err = rollback_config_to_snapshot(&data_dir, &cfg_path, Some(bad_id))
+            .expect_err("corrupt snapshot must fail");
+        assert!(matches!(corrupt_err, ConfigHistoryError::TomlParse(_)));
+        assert!(
+            !corrupt_err.to_string().contains("SECRET_LEAK_TOKEN"),
+            "TOML parse error must never echo source excerpts"
+        );
         // Live config remains completely untouched!
         assert_eq!(
             DaemonConfig::load(&cfg_path).unwrap().server.server_name,

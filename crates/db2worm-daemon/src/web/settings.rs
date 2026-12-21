@@ -975,37 +975,49 @@ pub(super) async fn config_rollback_handler(
     let requested_id = req.id.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let (meta, mut restored) =
+        let mut outcome =
             rollback_config_to_snapshot(&data_dir, &cfg_path, requested_id.as_deref())?;
-        crate::anchor_relative_data_dir(&mut restored, &cfg_path);
-        Ok::<_, crate::config_history::ConfigHistoryError>((meta, restored))
+        crate::anchor_relative_data_dir(&mut outcome.restored_config, &cfg_path);
+        Ok::<_, crate::config_history::ConfigHistoryError>(outcome)
     })
     .await;
 
     match res {
-        Ok(Ok((meta, restored))) => {
-            state.replace_config(restored);
+        Ok(Ok(outcome)) => {
+            let meta = outcome.snapshot;
+            state.replace_config(outcome.restored_config);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
                     "config.rollback",
                     format!(
-                        "Rolled back db2worm.toml to snapshot '{}' (created={}, reason={})",
+                        "Rolled back db2worm.toml to snapshot '{}' (created={}, reason={}, pre_rollback_saved={})",
                         meta.id,
                         meta.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC"),
-                        meta.reason
+                        meta.reason,
+                        outcome.pre_rollback_snapshot_saved
                     ),
                 ));
             }
-            let summary = match ui_locale {
-                Locale::De => format!(
+            let summary = match (ui_locale, outcome.pre_rollback_snapshot_saved) {
+                (Locale::De, true) => format!(
                     "Konfiguration auf Snapshot '{}' ({}) zurückgesetzt. Der vorherige Stand wurde als 'pre-rollback'-Snapshot gesichert (op={op_id}).",
                     meta.id,
                     meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
                 ),
-                Locale::En => format!(
+                (Locale::De, false) => format!(
+                    "Konfiguration auf Snapshot '{}' ({}) zurückgesetzt (op={op_id}).",
+                    meta.id,
+                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                ),
+                (Locale::En, true) => format!(
                     "Configuration rolled back to snapshot '{}' ({}). Your previous config was saved as a 'pre-rollback' snapshot (op={op_id}).",
+                    meta.id,
+                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                ),
+                (Locale::En, false) => format!(
+                    "Configuration rolled back to snapshot '{}' ({}) (op={op_id}).",
                     meta.id,
                     meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
                 ),
