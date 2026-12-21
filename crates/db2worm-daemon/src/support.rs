@@ -467,6 +467,112 @@ impl SupportRedactor {
         alias
     }
 
+    /// Converts an unstructured `db2worm-watch` problem line into a zero-leak diagnostic summary
+    /// using strict allowlist categorization and structured DB/`source_id` pseudonymization so
+    /// watcher-only databases, hostnames, instances, and archive filenames never leak on hosts
+    /// whose local config/catalog does not list them.
+    pub fn summarize_watcher_problem(&mut self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("Database '")
+            && let Some((label, reason)) = rest.split_once("': ")
+        {
+            let lower_label = label.to_ascii_lowercase();
+            let sid_split = lower_label
+                .find(" (mssql:")
+                .or_else(|| lower_label.find(" (postgres:"))
+                .or_else(|| lower_label.find(" (postgresql:"));
+            let target = if let Some(idx) = sid_split
+                && let Some(sid_part) = label[idx + 2..].strip_suffix(')')
+            {
+                let db_alias = self.alias_db(&label[..idx]);
+                let sid_alias = self.alias_source_id(sid_part);
+                format!("{db_alias} ({sid_alias})")
+            } else if label.split_once(':').is_some_and(|(eng, _)| {
+                matches!(
+                    eng.to_ascii_lowercase().as_str(),
+                    "mssql" | "postgres" | "postgresql"
+                )
+            }) {
+                self.alias_source_id(label)
+            } else {
+                self.alias_db(label)
+            };
+            let cat = if reason.contains("no backup manifests found") {
+                "no backup manifests found on NAS"
+            } else if reason.contains("latest FULL backup is too old") {
+                "latest FULL backup is too old"
+            } else if reason.contains("no FULL backup found") {
+                "no FULL backup found on NAS"
+            } else if reason.contains("latest DIFF backup is too old") {
+                "latest DIFF backup is too old"
+            } else if reason.contains("no DIFF backup found") {
+                "no DIFF backup found on NAS"
+            } else if reason.contains("latest LOG backup is too old") {
+                "latest LOG backup is too old"
+            } else if reason.contains("no LOG backup found") {
+                "no LOG backup found on NAS"
+            } else if reason.contains("recoverable chain stops") && reason.contains("FULL") {
+                "recoverable chain exceeds max FULL age"
+            } else if reason.contains("recoverable chain stops") {
+                "recoverable chain exceeds max LOG age"
+            } else if reason.contains("broken restore chain") {
+                "broken restore chain"
+            } else {
+                "freshness or chain issue (details omitted for privacy)"
+            };
+            return format!("Database '{target}': {cat}");
+        }
+        if trimmed.starts_with("Stuck partial upload") {
+            return "Stuck partial upload (.part) found on NAS".to_string();
+        }
+        if trimmed.starts_with("Orphaned archive") {
+            return "Orphaned archive without manifest found on NAS".to_string();
+        }
+        if trimmed.starts_with("No backup manifests found") {
+            return "No backup manifests found under backup root".to_string();
+        }
+        if trimmed.starts_with("Degraded parity protection") {
+            return if trimmed.contains("NOT WORM-locked") {
+                "Degraded parity protection: recovery sidecar not WORM-locked".to_string()
+            } else if trimmed.contains("size mismatch") {
+                "Degraded parity protection: recovery sidecar size mismatch".to_string()
+            } else if trimmed.contains("SHA-256 mismatch") {
+                "Degraded parity protection: recovery sidecar SHA-256 mismatch".to_string()
+            } else if trimmed.contains("missing on NAS") {
+                "Degraded parity protection: recovery sidecar missing on NAS".to_string()
+            } else {
+                "Degraded parity protection: recovery sidecar unreadable".to_string()
+            };
+        }
+        if trimmed.contains("NOT WORM-locked") {
+            return "Backup archive not WORM-locked after grace period".to_string();
+        }
+        if trimmed.starts_with("Missing backup archive") {
+            return "Missing backup archive for manifest".to_string();
+        }
+        if trimmed.starts_with("Manifest ")
+            || trimmed.starts_with("Invalid UTF-8 manifest")
+            || trimmed.starts_with("Invalid manifest")
+        {
+            return "Invalid or oversized backup manifest on NAS".to_string();
+        }
+        if trimmed.starts_with("Backup server") && trimmed.contains("free space") {
+            return "Backup server free space critically low".to_string();
+        }
+        if trimmed.starts_with("NAS backup quota") {
+            return "NAS backup quota nearly full".to_string();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("sha-256")
+            || lower.contains("checksum")
+            || lower.contains("size mismatch")
+            || lower.contains("corrupt")
+        {
+            return "Backup archive integrity or checksum error on NAS".to_string();
+        }
+        "Unclassified watcher problem (details omitted to prevent identifier leakage)".to_string()
+    }
+
     pub fn redact_bind_addr(&mut self, raw: &str) -> String {
         let trimmed = raw.trim();
         if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
@@ -2634,7 +2740,7 @@ pub async fn generate_support_bundle(
             problems: ws
                 .problems
                 .iter()
-                .map(|p| redactor.redact_text(p))
+                .map(|p| redactor.summarize_watcher_problem(p))
                 .collect(),
         });
 
@@ -3636,8 +3742,8 @@ mod tests {
         assert!(!ws.healthy);
         assert_eq!(ws.degraded_sidecars, 1);
         assert!(
-            !ws.problems[0].contains("100.64.55.88"),
-            "watcher problem Tailscale IP must be redacted: {}",
+            !ws.problems[0].contains("100.64.55.88") && !ws.problems[0].contains("CorpSecretDb"),
+            "watcher problem Tailscale IP and unknown DB must not leak: {}",
             ws.problems[0]
         );
     }
@@ -3652,6 +3758,53 @@ mod tests {
         assert_eq!(ipv6_sid, "postgres:IPV6_1:5432:-:DB_2");
         let opaque_sid = r.alias_source_id("custom-legacy-cluster/erp");
         assert_eq!(opaque_sid, "SOURCE_1");
+
+        // Verify allowlist watcher problem sanitizer covers every audit category without leaking identifiers
+        let watcher_cases = [
+            "Database 'UnknownCustDb (mssql:cust-db01:1433:PayrollInst:UnknownCustDb)': no backup manifests found on NAS",
+            "Database 'UnknownCustDb (mssql:cust-db01:1433:PayrollInst:UnknownCustDb)': latest FULL backup is too old (last: 2026-12-01T00:00:00Z, max 24h)",
+            "Database 'UnknownCustDb': no FULL backup found on NAS",
+            "Database 'postgres:pg-cust:5432:-:PgSecretDb': latest DIFF backup is too old (last: 2026-12-01T00:00:00Z, max 60 min)",
+            "Database 'UnknownCustDb': no DIFF backup found on NAS",
+            "Database 'UnknownCustDb': latest LOG backup is too old (last: 2026-12-01T00:00:00Z, max 30 min)",
+            "Database 'UnknownCustDb': no LOG backup found on NAS",
+            "Database 'UnknownCustDb': recoverable chain stops at 2026-12-01T00:00:00Z, exceeding max FULL age (24h)",
+            "Database 'UnknownCustDb': recoverable chain stops at 2026-12-01T00:00:00Z, exceeding max LOG age (30 min)",
+            "Database 'UnknownCustDb': broken restore chain: missing LSN for SecretFile.7z",
+            "Database 'UnknownCustDb': unexpected custom failure mentioning SecretHost",
+            "Stuck partial upload found on NAS (> 24h old): UnknownCustDb_FULL.7z.part",
+            "Orphaned archive without manifest (> 30 min old): UnknownCustDb/UnknownCustDb_FULL.7z",
+            "No backup manifests found under backup root (empty mount or wrong subdirectory)",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' is NOT WORM-locked after 15 min grace period",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' size mismatch (expected 10 B, got 5 B)",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' SHA-256 mismatch",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' is missing on NAS",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': failed to read recovery sidecar 'UnknownCustDb_FULL.7z.lzf': permission denied",
+            "Archive 'UnknownCustDb_FULL.7z' is NOT WORM-locked after 15 min grace period",
+            "Missing backup archive for manifest 'UnknownCustDb/m.json': UnknownCustDb_FULL.7z",
+            "Invalid manifest 'UnknownCustDb/m.json': syntax error",
+            "Backup server (mssql:cust-db01:1433:PayrollInst) free space critically low: 1 GB free (min 50 GB)",
+            "NAS backup quota nearly full: 95% used (950 GB of 1000 GB)",
+            "Failed to read 'UnknownCustDb_FULL.7z' for checksum verification: IO error",
+            "Completely unrecognized watcher alert mentioning SecretHost and UnknownCustDb",
+        ];
+        for raw in watcher_cases {
+            let clean = r.summarize_watcher_problem(raw);
+            for secret in [
+                "UnknownCustDb",
+                "cust-db01",
+                "PayrollInst",
+                "pg-cust",
+                "PgSecretDb",
+                "SecretFile",
+                "SecretHost",
+            ] {
+                assert!(
+                    !clean.contains(secret),
+                    "watcher problem leaked '{secret}': raw='{raw}' -> clean='{clean}'"
+                );
+            }
+        }
 
         let dir = tempdir().unwrap();
         let data_dir = dir.path().join("data");
@@ -3705,8 +3858,29 @@ mod tests {
         ))
         .unwrap();
         drop(cat);
+        // Also seed a watcher_status.json referencing a watcher-only customer DB absent from config & catalog!
+        std::fs::write(
+            data_dir.join(crate::status::WATCHER_STATUS_FILENAME),
+            serde_json::json!({
+                "checked_at_utc": now,
+                "manifests_total": 3,
+                "manifests_verified_now": 1,
+                "worm_readonly_archives": 3,
+                "worm_immutable_archives": 3,
+                "orphaned_archives": 0,
+                "degraded_sidecars": 0,
+                "total_used_bytes": 4096,
+                "problems": [
+                    "Database 'WatcherOnlyERP (mssql:watcher-only-host:1433:WatcherOnlyInst:WatcherOnlyERP)': latest FULL backup is too old (last: 2026-12-01T00:00:00Z, max 24h)"
+                ],
+                "healthy": false,
+                "alert_decision": "send_new_alert"
+            })
+            .to_string(),
+        )
+        .unwrap();
 
-        let bundle = generate_support_bundle(
+        let mut bundle = generate_support_bundle(
             &cfg,
             &dir.path().join("db2worm.toml"),
             None,
@@ -3719,10 +3893,17 @@ mod tests {
         let json = bundle
             .to_bounded_pretty_json(MAX_SUPPORT_BUNDLE_JSON_BYTES)
             .unwrap();
-        for forbidden in ["customer-sql-prod", "FinanceInstance", "RemoteErpDb"] {
+        for forbidden in [
+            "customer-sql-prod",
+            "FinanceInstance",
+            "RemoteErpDb",
+            "WatcherOnlyERP",
+            "watcher-only-host",
+            "WatcherOnlyInst",
+        ] {
             assert!(
                 !json.contains(forbidden),
-                "support bundle leaked remote catalog source_id component '{forbidden}': {json}"
+                "support bundle leaked remote/watcher identifier '{forbidden}': {json}"
             );
         }
         let st = bundle.status.as_ref().expect("status present");
@@ -3735,6 +3916,18 @@ mod tests {
                 && sid.ends_with(&format!(":{}", row.database_alias)),
             "unexpected pseudonymized source_id '{sid}' (db alias '{}')",
             row.database_alias
+        );
+        let ws = bundle
+            .watcher_status
+            .as_ref()
+            .expect("watcher status present");
+        assert!(
+            ws.problems[0].starts_with("Database 'DB_")
+                && ws.problems[0].contains("(mssql:HOST_")
+                && ws.problems[0].contains(":1433:INST_")
+                && ws.problems[0].ends_with("': latest FULL backup is too old"),
+            "unexpected sanitized watcher problem: {}",
+            ws.problems[0]
         );
     }
 }
