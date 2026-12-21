@@ -380,9 +380,30 @@ impl S3ObjectLockBackend {
         OutageBudget::new(self.outage_policy())
     }
 
-    /// Executes a signed S3 HTTP request with full wall-clock outage retries on transport errors
-    /// and transient HTTP `408/429/5xx` statuses, re-signing SigV4 timestamps on every retry so
-    /// multi-minute outages never expire request signatures.
+    /// Cryptographically confirms whether `rel_dest` already holds the exact `expected_bytes` and
+    /// full SHA-256 digest of this multipart upload (never trusting size alone, so a pre-existing
+    /// foreign object of identical length can never be misattributed to a dropped completion).
+    async fn verify_ambiguous_complete_committed(
+        &self,
+        rel_dest: &str,
+        expected_bytes: u64,
+        expected_sha256: &str,
+    ) -> Result<bool, StorageError> {
+        if expected_sha256.is_empty() {
+            return Ok(false);
+        }
+        if self.file_size(rel_dest).await? != Some(expected_bytes) {
+            return Ok(false);
+        }
+        let (remote_sha, remote_len) = self
+            .compute_remote_sha256_with_progress(rel_dest, None)
+            .await?;
+        Ok(remote_len == expected_bytes && remote_sha.eq_ignore_ascii_case(expected_sha256))
+    }
+
+    /// Executes a signed S3 HTTP request with full wall-clock outage retries on transient transport
+    /// errors and HTTP `408/429/5xx` statuses, failing fast on permanent TLS/PKI errors and
+    /// re-signing SigV4 timestamps on every retry so multi-minute outages never expire signatures.
     async fn send_s3_with_outage_retry<F>(
         &self,
         op_name: &str,
@@ -417,7 +438,9 @@ impl S3ObjectLockBackend {
                     return Ok(resp);
                 }
                 Err(err) => {
-                    if let Some(backoff) = budget.next_delay() {
+                    if is_retryable_s3_transport_error(&err)
+                        && let Some(backoff) = budget.next_delay()
+                    {
                         warn!(
                             op = op_name,
                             path = %rel_path,
@@ -765,7 +788,9 @@ impl S3ObjectLockBackend {
                         .map(|_| ());
                 }
                 Err(err) => {
-                    if let Some(backoff) = budget.next_delay() {
+                    if is_retryable_s3_transport_error(&err)
+                        && let Some(backoff) = budget.next_delay()
+                    {
                         warn!(
                             path = %rel_dest,
                             error = %err,
@@ -967,7 +992,9 @@ impl S3ObjectLockBackend {
                                         ));
                                     }
                                     Err(err) => {
-                                        if let Some(backoff) = part_budget.next_delay() {
+                                        if is_retryable_s3_transport_error(&err)
+                                            && let Some(backoff) = part_budget.next_delay()
+                                        {
                                             warn!(
                                                 path = %rel_dest,
                                                 part = this_part_num,
@@ -1053,15 +1080,15 @@ impl S3ObjectLockBackend {
             // S3 requires `<Part>` entries in CompleteMultipartUpload to be sorted by ascending PartNumber.
             completed_parts.sort_by_key(|(num, _, _)| *num);
 
-            if let Some(exp) = expected_sha256 {
-                let full_sha = actual_full_sha.unwrap_or_default();
-                if !full_sha.eq_ignore_ascii_case(exp) {
-                    return Err(StorageError::RemoteChecksumMismatch {
-                        path: rel_dest.to_string(),
-                        expected: exp.to_string(),
-                        actual: full_sha,
-                    });
-                }
+            let uploaded_full_sha = actual_full_sha.unwrap_or_default();
+            if let Some(exp) = expected_sha256
+                && !uploaded_full_sha.eq_ignore_ascii_case(exp)
+            {
+                return Err(StorageError::RemoteChecksumMismatch {
+                    path: rel_dest.to_string(),
+                    expected: exp.to_string(),
+                    actual: uploaded_full_sha,
+                });
             }
 
             // Step 3: CompleteMultipartUpload (`POST ?uploadId=...`) with full wall-clock outage
@@ -1134,15 +1161,22 @@ impl S3ObjectLockBackend {
                             continue;
                         }
                         // If a prior completion actually succeeded on S3 before a dropped response,
-                        // retry returns 404 NoSuchUpload; verify final published object size before failing.
+                        // retry returns 404 NoSuchUpload; cryptographically verify size + SHA-256
+                        // against this upload's bytes before accepting (never trusting size alone).
                         if prev_sent
                             && status == reqwest::StatusCode::NOT_FOUND
-                            && self.file_size(rel_dest).await? == Some(total_bytes)
+                            && self
+                                .verify_ambiguous_complete_committed(
+                                    rel_dest,
+                                    total_bytes,
+                                    &uploaded_full_sha,
+                                )
+                                .await?
                         {
                             info!(
                                 path = %rel_dest,
                                 total_bytes,
-                                "Confirmed S3 CompleteMultipartUpload already committed object before previous response drop"
+                                "Confirmed S3 CompleteMultipartUpload already committed matching SHA-256 object before previous response drop"
                             );
                             throttle.finish(total_bytes);
                             return Ok(total_bytes);
@@ -1223,7 +1257,10 @@ impl S3ObjectLockBackend {
                         return Ok(total_bytes);
                     }
                     Err(err) => {
-                        if let Some(backoff) = complete_budget.next_delay() {
+                        let retryable = is_retryable_s3_transport_error(&err);
+                        if retryable
+                            && let Some(backoff) = complete_budget.next_delay()
+                        {
                             warn!(
                                 path = %rel_dest,
                                 error = %err,
@@ -1237,13 +1274,23 @@ impl S3ObjectLockBackend {
                             tokio::time::sleep(backoff).await;
                             continue;
                         }
-                        // Before returning failure or aborting, check whether an earlier Complete
-                        // attempt already committed the full object on S3!
-                        if self.file_size(rel_dest).await.ok().flatten() == Some(total_bytes) {
+                        // Before returning failure or aborting on a retryable transport drop,
+                        // cryptographically verify whether an earlier Complete attempt already
+                        // committed this exact upload's bytes (matching size + full SHA-256).
+                        if retryable
+                            && self
+                                .verify_ambiguous_complete_committed(
+                                    rel_dest,
+                                    total_bytes,
+                                    &uploaded_full_sha,
+                                )
+                                .await
+                                .unwrap_or(false)
+                        {
                             info!(
                                 path = %rel_dest,
                                 total_bytes,
-                                "Confirmed S3 object already committed after CompleteMultipartUpload transport error"
+                                "Confirmed S3 object already committed with matching SHA-256 after CompleteMultipartUpload transport error"
                             );
                             throttle.finish(total_bytes);
                             return Ok(total_bytes);
@@ -1428,6 +1475,44 @@ fn check_s3_status(op: &str, path: &str, status: reqwest::StatusCode) -> Result<
         return Err(StorageError::S3(format!("{op} returned HTTP {status}")));
     }
     Ok(())
+}
+
+/// Returns `true` when an error message along a `reqwest::Error` source chain indicates a
+/// permanent TLS/PKI configuration failure (untrusted CA, expired certificate, hostname mismatch)
+/// that must fail fast instead of consuming the multi-minute outage retry budget.
+pub(crate) fn is_permanent_s3_tls_error_text(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("unknown issuer")
+        || lower.contains("notvalidforname")
+        || lower.contains("invalid peer")
+        || lower.contains("self signed")
+        || lower.contains("self-signed")
+        || lower.contains("badsignature")
+        || lower.contains("bad signature")
+        || lower.contains("untrusted")
+        || lower.contains("ca cert")
+        || lower.contains("invalid dns name")
+}
+
+/// Returns `true` when a `reqwest::Error` represents a transient transport/network failure
+/// eligible for outage retries (excludes permanent builder, redirect, and TLS certificate errors).
+fn is_retryable_s3_transport_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() || err.is_redirect() {
+        return false;
+    }
+    if is_permanent_s3_tls_error_text(&err.to_string()) {
+        return false;
+    }
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if is_permanent_s3_tls_error_text(&cause.to_string()) {
+            return false;
+        }
+        source = cause.source();
+    }
+    true
 }
 
 fn is_retryable_s3_part_status(status: reqwest::StatusCode) -> bool {
@@ -3330,7 +3415,7 @@ mod tests {
                             .into_bytes();
                             out.extend_from_slice(tail);
                             let _ = sock.write_all(&out).await;
-                        } else if n % 2 == 0 {
+                        } else if n.is_multiple_of(2) {
                             // Truncate mid-stream after 1200 bytes to force Range resume!
                             let mut out = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3765,5 +3850,148 @@ M2TZpbrIIBaQrhurZGM=
 
         // 4. `xml_escape_text` escapes all XML special characters accurately.
         assert_eq!(xml_escape_text(r#"a&b<c>d"e"#), "a&amp;b&lt;c&gt;d&quot;e");
+
+        // 5. Permanent TLS/PKI error classifier excludes cert failures while keeping transient I/O retryable.
+        assert!(is_permanent_s3_tls_error_text(
+            "invalid peer certificate: UnknownIssuer"
+        ));
+        assert!(is_permanent_s3_tls_error_text(
+            "invalid peer certificate: NotValidForName"
+        ));
+        assert!(is_permanent_s3_tls_error_text(
+            "self-signed certificate in certificate chain"
+        ));
+        assert!(is_permanent_s3_tls_error_text(
+            "certificate has expired or is not yet valid"
+        ));
+        assert!(!is_permanent_s3_tls_error_text("connection reset by peer"));
+        assert!(!is_permanent_s3_tls_error_text("operation timed out"));
+        assert!(!is_permanent_s3_tls_error_text(
+            "unexpected EOF during handshake"
+        ));
+    }
+
+    #[tokio::test]
+    async fn s3_rejects_foreign_same_size_object_on_ambiguous_complete_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let abort_hits = Arc::new(AtomicUsize::new(0));
+        let ab_s = Arc::clone(&abort_hits);
+
+        // Server already holds a DIFFERENT object of the EXACT same length (2400 bytes of 0x99)
+        // at the target key while `CompleteMultipartUpload` fails with 503 then 404.
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let ab_c = Arc::clone(&ab_s);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let first_line = head_str.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST ") && first_line.contains("uploads=") {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-foreign</UploadId></InitiateMultipartUploadResult>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("PUT ") && first_line.contains("partNumber=") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("POST ") && first_line.contains("uploadId=") {
+                        // Drop connection immediately to trigger ambiguous completion fallback!
+                        return;
+                    } else if first_line.starts_with("HEAD ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2400\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET ") {
+                        // Different content of IDENTICAL length (2400 B of 0x99 vs uploaded 0x33)!
+                        let foreign = vec![0x99u8; 2400];
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            foreign.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(&foreign);
+                        let _ = sock.write_all(&out).await;
+                    } else if first_line.starts_with("DELETE ") {
+                        ab_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let backend = S3ObjectLockBackend::new(S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "eu-central-1".to_string(),
+            bucket: "worm".to_string(),
+            prefix: "db2worm".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: None,
+            retention_days: 0,
+            allow_insecure_http: true,
+            multipart_part_size_bytes: 1000,
+            ca_cert_path: None,
+            outage_tolerance_secs: 0,
+        })
+        .expect("backend");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("ours.7z");
+        std::fs::write(&file_path, vec![0x33u8; 2400]).expect("write");
+
+        let err = backend
+            .write_file_from_local(&file_path, "db/collision.7z")
+            .await
+            .expect_err("must reject foreign same-size object on dropped CompleteMultipartUpload");
+        assert!(matches!(err, StorageError::S3(_)), "got: {err:?}");
+        assert_eq!(
+            abort_hits.load(Ordering::SeqCst),
+            1,
+            "uncommitted multipart upload must be aborted"
+        );
+        server.abort();
     }
 }

@@ -2015,7 +2015,7 @@ mod tests {
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
             ca_cert_path: None,
-            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
+            outage_tolerance_secs: 1,
         })
         .unwrap();
         assert!(backend.supports_atomic_direct_put());
@@ -2126,7 +2126,7 @@ mod tests {
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
             ca_cert_path: None,
-            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
+            outage_tolerance_secs: 1,
         })
         .unwrap();
         gov_backend
@@ -2168,7 +2168,7 @@ mod tests {
             allow_insecure_http: true,
             multipart_part_size_bytes: 1024,
             ca_cert_path: None,
-            outage_tolerance_secs: DEFAULT_OUTAGE_TOLERANCE_SECS,
+            outage_tolerance_secs: 1,
         })
         .unwrap();
         // Uploading to an unlocked (Standard) S3 bucket MUST clear any pre-filled `worm_lock_until_utc`!

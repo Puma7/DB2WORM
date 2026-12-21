@@ -4364,11 +4364,12 @@ mod tests {
         assert!(!executor_outage_policy(&cfg).max_outage.is_zero());
 
         // 4. Operator cancellation aborts wait immediately
+        const CANCEL_SCHED: &[Duration] = &[Duration::from_secs(5)];
         let coord = crate::JobCoordinator::new();
         let cancel = crate::JobCancelHandle::new();
         let handle = coord.make_progress_handle(op_id, cancel.clone());
         let cancel_err = retry_startup_with_outage_budget::<usize, _, _, _>(
-            OutageRetryPolicy::with_schedule(Duration::from_secs(10), &[Duration::from_secs(5)]),
+            OutageRetryPolicy::with_schedule(Duration::from_secs(10), CANCEL_SCHED),
             Some(&handle),
             "storage_connect",
             op_id,
