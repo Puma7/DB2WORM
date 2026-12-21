@@ -303,6 +303,10 @@ pub struct DaemonConfig {
     /// Optional external LZLab 0.7.2 (CLI 3) integration (Beta — `.lzf` repair parity & `.lzl` Zstd/Fast1/LZ4 container).
     #[serde(default)]
     pub lzlab: LzLabDaemonConfig,
+    /// Optional explicit path to a `db2worm-watch` status JSON file (`watcher_status.json`).
+    /// When omitted, `<data_dir>/watcher_status.json` is auto-detected if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher_status_path: Option<PathBuf>,
 }
 
 /// Configuration for the optional, user-supplied external `lzlab` 0.7.2 (CLI 3) binary (Beta).
@@ -508,6 +512,7 @@ impl Default for DaemonConfig {
             restore_tasks: Vec::new(),
             updates: UpdateConfig::default(),
             lzlab: LzLabDaemonConfig::default(),
+            watcher_status_path: None,
         }
     }
 }

@@ -124,8 +124,6 @@ for bin in db2wormd db2worm-restore db2worm-watch 7zz; do
 done
 UPGRADE_IN_PROGRESS=0
 rm -f "${UNIT_PATH}.prev"
-
-UPGRADE_IN_PROGRESS=0
 UNIT_TMP=""
 
 rollback_upgrade() {
@@ -214,8 +212,12 @@ if [[ ! -f "${ETC_DIR}/db2worm.env" ]]; then
 # Uncomment and set required secrets before switching to Production mode:
 # DB2WORM_7Z_PASSWORD=
 # DB2WORM_SMB_PASSWORD=
+# DB2WORM_S3_ACCESS_KEY=
+# DB2WORM_S3_SECRET_KEY=
 # DB2WORM_MSSQL_PASSWORD=
 # DB2WORM_PG_PASSWORD=
+# DB2WORM_TELEGRAM_BOT_TOKEN=
+# DB2WORM_SMTP_PASSWORD=
 # DB2WORM_ADMIN_TOKEN=
 EOF
   chown "${SERVICE_USER}:${SERVICE_GROUP}" "${ETC_DIR}/db2worm.env"

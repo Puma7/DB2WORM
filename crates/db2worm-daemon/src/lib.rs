@@ -65,7 +65,8 @@ pub use executor::{
     execute_named_backup_job, execute_named_backup_job_with_op_id,
     execute_named_backup_job_with_options, execute_named_backup_job_with_override,
     execute_named_backup_job_with_progress, execute_one_time_disaster_restore,
-    execute_one_time_disaster_restore_with_progress, execute_scheduled_action,
+    execute_one_time_disaster_restore_with_progress,
+    execute_one_time_disaster_restore_with_storage_and_progress, execute_scheduled_action,
     execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
     execute_standby_mirror_task, execute_standby_mirror_task_with_progress,
     format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
@@ -141,8 +142,8 @@ pub use standby::{
 };
 pub use status::{
     DaemonStatusReport, StatusCompressionBenchmarkSummary, StatusDbRow, StatusNextRun,
-    StatusSmbStreaming, StatusUploadBenchmarkSummary, collect_daemon_status, compute_next_runs,
-    render_status_text,
+    StatusSmbStreaming, StatusUploadBenchmarkSummary, WatcherStatusSnapshot, collect_daemon_status,
+    compute_next_runs, load_watcher_status_snapshot, render_status_text,
 };
 pub use support::{
     DEFAULT_SUPPORT_WINDOW_DAYS, MAX_SUPPORT_BUNDLE_JSON_BYTES, MAX_SUPPORT_WINDOW_DAYS,
@@ -977,6 +978,19 @@ impl Drop for RunningCountGuard {
     }
 }
 
+/// Optional per-run storage target and one-time credential override for Wizard 3 one-time
+/// Disaster Recovery restores when recovering from a different WORM target than saved in
+/// `db2worm.toml`.
+#[derive(Debug)]
+pub struct DisasterStorageOverride {
+    pub network_profile: db2worm_core::NetworkProfile,
+    pub tailscale_target_ip: Option<String>,
+    pub storage: StorageTargetConfig,
+    /// When `false` (unsaved remote target, #92), never fall back to stored Vault/env SMB or S3 secrets.
+    pub allow_stored_storage_secrets: bool,
+    pub s3_keys_override: Option<(db2worm_core::SecretString, db2worm_core::SecretString)>,
+}
+
 /// Daemon-owned background job coordinator (#13, #60, #61, #62, #88, #104, #124):
 /// - Owns manual & scheduled backup jobs (legacy & named `[[jobs]]`), standby syncs, and operator
 ///   tasks so closing a browser tab never aborts an active run.
@@ -1271,7 +1285,7 @@ impl JobCoordinator {
                 }
                 _ => format!("{label} ({action:?}) cancellation requested by operator"),
             };
-            let _ = cat.record_audit_event(&AuditEvent::failure(
+            let _ = cat.record_audit_event(&AuditEvent::warning(
                 op_id,
                 "job.cancelled",
                 "CANCELLED",
@@ -1759,6 +1773,27 @@ impl JobCoordinator {
         smb_password_override: Option<db2worm_core::SecretString>,
         archive_password_override: Option<db2worm_core::SecretString>,
     ) -> OperationId {
+        self.spawn_disaster_restore_with_storage(
+            state,
+            target_connection_id,
+            req,
+            smb_password_override,
+            archive_password_override,
+            None,
+        )
+    }
+
+    /// Same as [`Self::spawn_disaster_restore`], applying an explicit Wizard 3 WORM storage target
+    /// & one-time S3 credential override without mutating saved `db2worm.toml`.
+    pub fn spawn_disaster_restore_with_storage(
+        &self,
+        state: Arc<AppState>,
+        target_connection_id: String,
+        req: DisasterRestoreRequest,
+        smb_password_override: Option<db2worm_core::SecretString>,
+        archive_password_override: Option<db2worm_core::SecretString>,
+        storage_override: Option<DisasterStorageOverride>,
+    ) -> OperationId {
         let dedup_key = format!(
             "disaster:{}:{}",
             target_connection_id.trim().to_ascii_lowercase(),
@@ -1824,13 +1859,62 @@ impl JobCoordinator {
                 .mark_running(op_id, &dedup_key, &state.catalog);
             progress.set_phase("reconstructing", Some(req.target_database.clone()));
             progress.set_current_db(Some(req.target_database.clone()), 0, 1);
-            let cfg_snap = state.config_snapshot();
-            let outcome = execute_one_time_disaster_restore_with_progress(
+            let mut cfg_snap = state.config_snapshot();
+            let (allow_stored_storage_secrets, s3_keys_override) =
+                if let Some(ov) = storage_override {
+                    let still_matches_saved = if ov.storage.local_path.is_some() {
+                        false
+                    } else if ov.storage.s3_endpoint.is_some() {
+                        cfg_snap.storage.local_path.is_none()
+                            && ov
+                                .storage
+                                .s3_endpoint
+                                .as_deref()
+                                .map(str::trim)
+                                .zip(cfg_snap.storage.s3_endpoint.as_deref().map(str::trim))
+                                .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+                            && ov
+                                .storage
+                                .s3_bucket
+                                .as_deref()
+                                .map(str::trim)
+                                .zip(cfg_snap.storage.s3_bucket.as_deref().map(str::trim))
+                                .is_some_and(|(a, b)| !a.is_empty() && a == b)
+                    } else {
+                        cfg_snap.storage.local_path.is_none()
+                            && cfg_snap
+                                .storage
+                                .s3_endpoint
+                                .as_deref()
+                                .map(str::trim)
+                                .is_none_or(str::is_empty)
+                            && ov
+                                .storage
+                                .smb_unc
+                                .as_deref()
+                                .map(str::trim)
+                                .zip(cfg_snap.storage.smb_unc.as_deref().map(str::trim))
+                                .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+                    };
+                    cfg_snap.network_profile = ov.network_profile;
+                    cfg_snap.tailscale_target_ip = ov.tailscale_target_ip;
+                    cfg_snap.storage = ov.storage;
+                    (
+                        ov.allow_stored_storage_secrets && still_matches_saved,
+                        ov.s3_keys_override,
+                    )
+                } else {
+                    (true, None)
+                };
+            let s3_refs = s3_keys_override.as_ref().map(|(ak, sk)| (ak, sk));
+            let outcome = execute_one_time_disaster_restore_with_storage_and_progress(
                 &cfg_snap,
                 &state.catalog,
                 &target_connection_id,
                 &req,
                 smb_password_override.as_ref(),
+                s3_refs,
+                allow_stored_storage_secrets,
                 archive_password_override.as_ref(),
                 op_id,
                 Some(progress),

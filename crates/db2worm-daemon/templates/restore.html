@@ -139,6 +139,7 @@
             <th>#</th>
             <th>{% if is_de %}Typ{% else %}Type{% endif %}</th>
             <th>{% if is_de %}Abgeschlossen (UTC){% else %}Finished (UTC){% endif %}</th>
+            <th>{% if is_de %}Format / Parität{% else %}Codec / Parity{% endif %}</th>
             <th>{% if is_de %}Archivdatei{% else %}Archive{% endif %}</th>
           </tr>
         </thead>
@@ -148,6 +149,7 @@
             <td class="cell-nowrap">{{ loop.index }}</td>
             <td class="cell-nowrap"><span class="badge badge-info">{{ step.kind }}</span></td>
             <td class="cell-nowrap">{{ step.finished_utc }}</td>
+            <td class="cell-nowrap"><span class="badge badge-ok">{{ step.codec_badge }}</span></td>
             <td class="cell-mono">{{ step.archive }}</td>
           </tr>
           {% endfor %}
@@ -183,6 +185,14 @@
     <strong>{{ status_message }}</strong>
   </div>
   {% endif %}
+
+  <div id="restore-live-jobs-box" class="alert alert-info hidden" style="margin-bottom:14px;" role="status" aria-live="polite">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+      <strong id="restore-live-jobs-title"></strong>
+      <a class="btn btn-secondary btn-sm" id="restore-live-jobs-link" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}#live-activity">{% if is_de %}Live-Monitor öffnen →{% else %}Open Live Monitor →{% endif %}</a>
+    </div>
+    <div id="restore-live-jobs-items" style="margin-top:8px;"></div>
+  </div>
 
   {% if !restore_tasks.is_empty() %}
   <div class="table-wrap" style="margin-bottom:16px;">
@@ -303,7 +313,11 @@
       </tbody>
     </table>
   </div>
-  <div id="standby-preview-box" class="inline-result" style="margin-bottom:16px;" role="status"></div>
+  <div id="standby-preview-box" class="inline-result" style="margin-bottom:12px;" role="status"></div>
+  <div id="standby-preview-script-head" class="card-header hidden" style="margin-bottom:6px;">
+    <strong class="small">{% if is_de %}Standby-Restore-Skript-Vorschau{% else %}Standby Restore Script Preview{% endif %}</strong>
+    <button type="button" class="btn btn-secondary btn-sm js-copy-pre" data-copy-target="standby-preview-script">{% if is_de %}Skript kopieren{% else %}Copy Script{% endif %}</button>
+  </div>
   <pre id="standby-preview-script" class="hidden"></pre>
   {% endif %}
 
@@ -400,23 +414,12 @@
 </div>
 
 <script>
-  async function parseJsonResponse(resp) {
-    const text = await resp.text();
-    if (!resp.ok) {
-      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
-    }
-    try {
-      return JSON.parse(text);
-    } catch (_) {
-      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
-    }
-  }
-
   async function previewStandbyTask(btn) {
     const taskId = btn.dataset.taskId || '';
     btn.disabled = true;
     const box = document.getElementById('standby-preview-box');
     const pre = document.getElementById('standby-preview-script');
+    const preHead = document.getElementById('standby-preview-script-head');
     box.className = 'inline-result show info';
     box.textContent = '{% if is_de %}Berechne Standby-Restore-Plan…{% else %}Computing standby mirror plan…{% endif %}';
     try {
@@ -425,17 +428,19 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': '{{ csrf_token }}' },
         body: JSON.stringify({ csrf_token: '{{ csrf_token }}', task_id: taskId })
       });
-      const data = await parseJsonResponse(resp);
+      const data = await window.db2wormParseJsonResponse(resp);
       if (!data.ok || !data.plan) {
         box.className = 'inline-result show err';
         box.textContent = data.error || 'Preview failed';
         pre.classList.add('hidden');
+        if (preHead) preHead.classList.add('hidden');
         return;
       }
       box.className = 'inline-result show ok';
       box.textContent = data.plan.task_name + ': ' + data.plan.source_database + ' → ' + data.plan.target_database + ' (' + data.plan.step_count + ' step(s), covered until ' + data.plan.covered_until_utc + ', op=' + data.operation_id + ')';
       pre.textContent = data.plan.script_preview;
       pre.classList.remove('hidden');
+      if (preHead) preHead.classList.remove('hidden');
     } catch (e) {
       box.className = 'inline-result show err';
       box.textContent = String(e);
@@ -452,7 +457,10 @@
     if (engine) url.searchParams.set('engine', engine);
     if (custom) url.searchParams.set('stop_at', custom);
     url.searchParams.set('lang', '{{ lang }}');
-    url.searchParams.set('theme', '{{ theme }}');
+    const curTheme = typeof window.db2wormActiveTheme === 'function'
+      ? window.db2wormActiveTheme()
+      : (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
+    url.searchParams.set('theme', curTheme);
     window.location.href = url.toString();
   }
   function editStandbyTask(btn) {
@@ -493,5 +501,81 @@
       window.db2wormCopyText(text, btn);
     }
   }
+
+  // Compact live progress strip for active Standby / Restore / DR background jobs on /restore
+  (function initRestoreLiveJobs() {
+    const box = document.getElementById('restore-live-jobs-box');
+    const titleEl = document.getElementById('restore-live-jobs-title');
+    const itemsEl = document.getElementById('restore-live-jobs-items');
+    if (!box || !titleEl || !itemsEl) return;
+    const isDe = {% if is_de %}true{% else %}false{% endif %};
+    const restoreActions = ['restoretest', 'standby', 'disasterrestore'];
+    let timer = null;
+    async function pollRestoreJobs() {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      let nextDelay = 12000;
+      try {
+        const resp = await fetch('/api/jobs', { cache: 'no-store' });
+        if (resp.ok) {
+          const data = await resp.json();
+          const active = ((data && data.jobs) || []).filter(function (j) {
+            const act = String(j.action || '').toLowerCase().replace(/[_-]/g, '');
+            return !j.finished_at_utc &&
+              (j.state === 'running' || j.state === 'queued' || j.state === 'cancelling') &&
+              restoreActions.some(function (k) { return act.includes(k); });
+          });
+          if (!active.length) {
+            box.classList.add('hidden');
+            itemsEl.textContent = '';
+          } else {
+            nextDelay = 3000;
+            titleEl.textContent = isDe
+              ? ('Aktive Restore-/Standby-Vorgänge (' + active.length + ')')
+              : ('Active Restore / Standby Operations (' + active.length + ')');
+            itemsEl.textContent = '';
+            active.slice(0, 3).forEach(function (j) {
+              const row = document.createElement('div');
+              row.className = 'small';
+              row.style.marginTop = '4px';
+              const phaseLabel = typeof window.db2wormFormatPhase === 'function'
+                ? window.db2wormFormatPhase(j.phase || j.state)
+                : (j.phase || j.state);
+              let line = (j.job_name || j.action) + ' — ' + phaseLabel;
+              if (j.current_db) line += ' · ' + j.current_db;
+              row.textContent = line;
+              itemsEl.appendChild(row);
+              if (j.transfer) {
+                const tr = j.transfer;
+                const pct = Math.max(0, Math.min(100, Number(tr.percent || 0)));
+                const bar = document.createElement('progress');
+                bar.className = 'transfer-progress';
+                bar.max = 100;
+                bar.value = pct;
+                bar.style.marginTop = '4px';
+                itemsEl.appendChild(bar);
+                const meta = document.createElement('div');
+                meta.className = 'small mono muted';
+                const fb = typeof window.db2wormFormatBytes === 'function' ? window.db2wormFormatBytes : function (v) { return v + ' B'; };
+                const fd = typeof window.db2wormFormatDuration === 'function' ? window.db2wormFormatDuration : function (v) { return v + 's'; };
+                let m = fb(tr.bytes_done) + ' / ' + fb(tr.total_bytes) + ' (' + pct.toFixed(1) + '%)';
+                if (Number(tr.throughput_mb_s || 0) > 0) m += ' · ' + Number(tr.throughput_mb_s).toFixed(1) + ' MB/s';
+                if (tr.eta_secs !== undefined && tr.eta_secs !== null) m += ' · ETA ' + fd(tr.eta_secs);
+                meta.textContent = m;
+                itemsEl.appendChild(meta);
+              }
+            });
+            box.classList.remove('hidden');
+          }
+        }
+      } catch (_) {}
+      if (!document.hidden) timer = setTimeout(pollRestoreJobs, nextDelay);
+    }
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) clearTimeout(timer);
+      else pollRestoreJobs();
+    });
+    document.addEventListener('DOMContentLoaded', pollRestoreJobs);
+  })();
 </script>
 {% endblock %}

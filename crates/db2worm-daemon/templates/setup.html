@@ -7,6 +7,8 @@
      data-theme="{{ theme }}"
      data-detected-os="{{ detected_os }}"
      data-tg-env="{{ telegram_token_env }}"
+     data-s3-ak-env="{{ s3_access_key_env }}"
+     data-s3-sk-env="{{ s3_secret_key_env }}"
      data-catalog="{{ catalog_dbs_json }}"></div>
 
 <!-- ==================== VIEW 1: 3-WIZARD HUB ==================== -->
@@ -135,7 +137,7 @@
       <span class="badge badge-info">server_role = "backup"</span>
     </div>
     <div class="wiz-stepper" id="w1-stepper">
-      <button type="button" class="wiz-step-chip active" data-step="1" onclick="setW1Step(1)">1. {% if is_de %}System &amp; Engine{% else %}System &amp; Engine{% endif %}</button>
+      <button type="button" class="wiz-step-chip active" aria-current="step" data-step="1" onclick="setW1Step(1)">1. {% if is_de %}System &amp; Engine{% else %}System &amp; Engine{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="2" onclick="setW1Step(2)">2. {% if is_de %}Datenbank &amp; Auswahl{% else %}Database &amp; Pick{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="3" onclick="setW1Step(3)">3. {% if is_de %}WORM-Ziel &amp; Test{% else %}WORM Target &amp; Test{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="4" onclick="setW1Step(4)">4. {% if is_de %}Zeitplan &amp; Alarme{% else %}Schedule &amp; Alerts{% endif %}</button>
@@ -199,11 +201,11 @@
       </div>
 
       <div class="wiz-choice-grid" style="margin-top:12px;">
-        <button type="button" class="wiz-choice-card selected" id="w1-eng-mssql" onclick="selectW1Engine('mssql')">
+        <button type="button" class="wiz-choice-card selected" aria-pressed="true" id="w1-eng-mssql" onclick="selectW1Engine('mssql')">
           <strong>Microsoft SQL Server (2019+)</strong>
           <div class="small muted" style="margin-top:4px;">{% if is_de %}Native BACKUP DATABASE/LOG, WITH CHECKSUM &amp; msdb-LSN-Ketten (kein CREATE DATABASE nötig; ältere Versionen können funktionieren).{% else %}Native BACKUP DATABASE/LOG, WITH CHECKSUM &amp; msdb LSN chains (no CREATE DATABASE needed; older versions may work).{% endif %}</div>
         </button>
-        <button type="button" class="wiz-choice-card" id="w1-eng-pg" onclick="selectW1Engine('postgresql')">
+        <button type="button" class="wiz-choice-card" aria-pressed="false" id="w1-eng-pg" onclick="selectW1Engine('postgresql')">
           <strong>PostgreSQL (14+)</strong>
           <div class="small muted" style="margin-top:4px;">{% if is_de %}pg_dump -Fc + globals.sql + pg_restore --list (ältere Versionen können funktionieren).{% else %}pg_dump -Fc + globals.sql + pg_restore --list (older versions may work).{% endif %}</div>
         </button>
@@ -421,10 +423,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <!-- W1 STEP 3 -->
     <div class="w1-step hidden" data-step="3" style="margin-top:16px;">
       <h3>3. {% if is_de %}WORM-Zielspeicher &amp; Netzwerk{% else %}WORM Storage Target &amp; Network{% endif %}</h3>
-      <div class="type-tabs" style="margin-top:10px;">
-        <button type="button" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w1-st="smb" onclick="selectWizStorage('w1','smb')">SMB3 / NAS</button>
-        <button type="button" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w1-st="s3" onclick="selectWizStorage('w1','s3')">S3 Object Lock</button>
-        <button type="button" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-w1-st="local" onclick="selectWizStorage('w1','local')">{% if is_de %}Lokal / USB{% else %}Local / USB{% endif %}</button>
+      <div class="type-tabs" role="tablist" aria-label="{% if is_de %}Speicher-Backend{% else %}Storage Backend{% endif %}" style="margin-top:10px;">
+        <button type="button" id="w1-tab-smb" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w1-st="smb" onclick="selectWizStorage('w1','smb')">SMB3 / NAS</button>
+        <button type="button" id="w1-tab-s3" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w1-st="s3" onclick="selectWizStorage('w1','s3')">S3 Object Lock</button>
+        <button type="button" id="w1-tab-local" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-w1-st="local" onclick="selectWizStorage('w1','local')">{% if is_de %}Lokal / USB{% else %}Local / USB{% endif %}</button>
       </div>
       <input type="hidden" id="w1_storage_type" value="{{ active_storage_type }}" />
       <div class="field-grid-2">
@@ -445,6 +447,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <option value="synology_write_once"{% if cfg_vendor_profile == "synology_write_once" %} selected{% endif %}>Synology DSM WriteOnce</option>
             <option value="s3_object_lock"{% if cfg_vendor_profile == "s3_object_lock" %} selected{% endif %}>S3 Object Lock</option>
             <option value="ubiquiti_unifi_enas"{% if cfg_vendor_profile == "ubiquiti_unifi_enas" %} selected{% endif %}>Ubiquiti UniFi ENAS</option>
+            <option value="ubiquiti_unifi_unas"{% if cfg_vendor_profile == "ubiquiti_unifi_unas" %} selected{% endif %}>Ubiquiti UniFi UNAS (Snapshots)</option>
             <option value="truenas"{% if cfg_vendor_profile == "truenas" %} selected{% endif %}>TrueNAS ZFS Snapshot</option>
             <option value="generic_smb"{% if cfg_vendor_profile == "generic_smb" %} selected{% endif %}>Generic SMB3 NAS</option>
             <option value="local_usb_offline"{% if cfg_vendor_profile == "local_usb_offline" %} selected{% endif %}>Local / Offline USB</option>
@@ -471,7 +474,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <span class="small">{% if is_de %}Auf WORM-Speichern sind hochgeladene Archive bis zum Ablauf der Sperre unlöschbar (z. B. 60 GiB komprimiert × 30 Tage = ~1,8 TiB). Starte die Erprobung deshalb in einem <strong>separaten Test-Ordner mit kurzer Sperrfrist (z. B. 7 Tage)</strong>, bevor du auf das endgültige 30-Tage-Ziel umstellst.{% else %}On WORM targets every uploaded archive stays undeletable until its lock expires (e.g. 60 GiB compressed × 30 days = ~1.8 TiB). Start your trial in a <strong>separate trial folder with a short lock period (e.g. 7 days)</strong> before switching to the final 30-day target.{% endif %}</span>
       </div>
 
-      <div id="w1-st-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
+      <div id="w1-st-smb" role="tabpanel" aria-labelledby="w1-tab-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="w1_smb_unc">SMB UNC Share</label>
           <input id="w1_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w1', true)" autocorrect="off" autocapitalize="none" spellcheck="false" />
@@ -485,27 +488,48 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <label class="field-label" for="w1_smb_pw">SMB Password (<code>DB2WORM_SMB_PASSWORD</code>)</label>
           <div class="pw-input-row">
             <input id="w1_smb_pw" type="password" autocomplete="new-password" placeholder="{% if smb_secret_ready %}{% if is_de %}Bereits im Tresor — neu zum Ändern/Testen{% else %}Already in Vault — enter to rotate/test{% endif %}{% else %}••••••••{% endif %}" />
+            <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w1_smb_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
             <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_SMB_PASSWORD', 'w1_smb_pw', 'w1-st-vault-res')">{% if is_de %}Sicher im Tresor speichern{% else %}Save to Vault{% endif %}</button>
           </div>
         </div>
       </div>
 
-      <div id="w1-st-s3" class="field-grid-3 {% if active_storage_type != "s3" %}hidden{% endif %}" style="margin-top:10px;">
+      <div id="w1-st-s3" role="tabpanel" aria-labelledby="w1-tab-s3" class="field-grid-3 {% if active_storage_type != "s3" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="w1_s3_endpoint">S3 Endpoint</label>
           <input id="w1_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" placeholder="https://100.64.20.10:9000" oninput="syncWizTsIp('w1', true)" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label class="field-label" for="w1_s3_region">S3 Region</label>
-          <input id="w1_s3_region" type="text" value="{{ cfg_s3_region }}" />
+          <input id="w1_s3_region" type="text" value="{{ cfg_s3_region }}" placeholder="eu-central-1" />
         </div>
         <div class="field">
           <label class="field-label" for="w1_s3_bucket">S3 Bucket</label>
-          <input id="w1_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" />
+          <input id="w1_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" placeholder="db2worm-immutable" />
+        </div>
+        <div class="field" style="grid-column:1 / -1;">
+          <div class="field-grid-2">
+            <div class="field">
+              <label class="field-label" for="w1_s3_ak">S3 Access Key (<code>{{ s3_access_key_env }}</code>)</label>
+              <div class="pw-input-row">
+                <input id="w1_s3_ak" type="password" autocomplete="new-password" placeholder="Access Key ID…" />
+                <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w1_s3_ak" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_AK_ENV, 'w1_s3_ak', 'w1-st-vault-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="field-label" for="w1_s3_sk">S3 Secret Key (<code>{{ s3_secret_key_env }}</code>)</label>
+              <div class="pw-input-row">
+                <input id="w1_s3_sk" type="password" autocomplete="new-password" placeholder="Secret Access Key…" />
+                <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w1_s3_sk" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_SK_ENV, 'w1_s3_sk', 'w1-st-vault-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div id="w1-st-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
+      <div id="w1-st-local" role="tabpanel" aria-labelledby="w1-tab-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
         <label class="field-label" for="w1_local_path">{% if is_de %}Lokaler Pfad{% else %}Local Directory Path{% endif %}</label>
         <input id="w1_local_path" type="text" value="{{ cfg_local_path }}" placeholder="D:\DB2WORM_Backups" />
       </div>
@@ -567,6 +591,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div id="w1-enc-fields">
           <div class="pw-input-row" style="margin-top:8px;">
             <input id="w1_enc_pw" type="password" autocomplete="new-password" placeholder="{% if seven_zip_secret_ready %}{% if is_de %}Bereits im Tresor — neu zum Rotieren{% else %}Already in Vault — enter to rotate{% endif %}{% else %}{% if is_de %}Starkes Archiv-Passwort eingeben oder generieren…{% else %}Enter or generate strong archive password…{% endif %}{% endif %}" />
+            <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w1_enc_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
             <button type="button" class="btn-secondary btn-sm" onclick="wizardGenPassword('w1_enc_pw', 'w1-enc-res')">{% if is_de %}Generieren &amp; Kopieren{% else %}Generate &amp; Copy{% endif %}</button>
             <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_7Z_PASSWORD', 'w1_enc_pw', 'w1-enc-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
           </div>
@@ -588,15 +613,15 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="sub-panel">
         <div class="sub-panel-title"><span>{% if is_de %}Zeitplan-Vorlage (UTC){% else %}Schedule Preset (UTC){% endif %}</span></div>
         <div class="wiz-choice-grid">
-          <button type="button" class="wiz-choice-card selected" data-preset="standard" onclick="selectW1Preset('standard')">
+          <button type="button" class="wiz-choice-card selected" aria-pressed="true" data-preset="standard" onclick="selectW1Preset('standard')">
             <strong>{% if is_de %}Standard KMU (Empfohlen){% else %}Standard SMB (Recommended){% endif %}</strong>
             <div class="small muted">FULL 01:05 · DIFF 4h (05–21 :05) · LOG 10m (:05, :15…)</div>
           </button>
-          <button type="button" class="wiz-choice-card" data-preset="tight" onclick="selectW1Preset('tight')">
+          <button type="button" class="wiz-choice-card" aria-pressed="false" data-preset="tight" onclick="selectW1Preset('tight')">
             <strong>{% if is_de %}Hohe Sicherheit (5 Min. RPO){% else %}Tight RPO (5 min){% endif %}</strong>
             <div class="small muted">FULL 01:05 · DIFF 2h (03–23 :05) · LOG 5m (:02, :07…)</div>
           </button>
-          <button type="button" class="wiz-choice-card" data-preset="daily" onclick="selectW1Preset('daily')">
+          <button type="button" class="wiz-choice-card" aria-pressed="false" data-preset="daily" onclick="selectW1Preset('daily')">
             <strong>{% if is_de %}Nur Nacht-FULL{% else %}Nightly FULL Only{% endif %}</strong>
             <div class="small muted">FULL 01:05 UTC ({% if is_de %}kein DIFF/LOG{% else %}no DIFF/LOG{% endif %})</div>
           </button>
@@ -610,10 +635,6 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div class="field" style="justify-content:flex-end;">
             <div id="w1-worm-estimate-box" class="alert alert-ok" style="margin:0; display:block;">
               <div id="w1-worm-estimate-text" class="small">{% if is_de %}Trage die ungefähre DB-Größe ein, um die WORM-Sperrbindung vor dem ersten Upload zu prüfen.{% else %}Enter approximate DB size to preview locked WORM space before your first upload.{% endif %}</div>
-              <label id="w1-worm-confirm-wrap" class="check-row hidden" style="margin-top:6px;">
-                <input id="w1_confirm_worm_space" type="checkbox" />
-                <span><strong>{% if is_de %}Bestätigt: &ge;50 % des freien NAS-Kontingents werden gesperrt — fortfahren{% else %}Confirmed: &ge;50% of free NAS quota will be locked — continue{% endif %}</strong></span>
-              </label>
             </div>
           </div>
         </div>
@@ -714,6 +735,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           {% if is_de %}Du musst den separaten Auditor <strong>nicht</strong> installieren — <code>db2wormd</code> läuft vollständig eigenständig. Wenn du zusätzlich eine unabhängige Überwachung auf dem NAS wünschst, findest du den Einzeiler jederzeit in der Dokumentation.{% else %}Installing the separate NAS auditor is completely <strong>optional</strong> — <code>db2wormd</code> runs fully standalone. You can optionally add <code>db2worm-watch</code> on your NAS or a second host anytime later.{% endif %}
         </div>
       </div>
+      <div id="w1-worm-confirm-wrap" class="alert alert-warn hidden" style="margin-top:12px;">
+        <div id="w1-worm-step5-summary" class="small" style="margin-bottom:6px;"></div>
+        <label class="check-row">
+          <input id="w1_confirm_worm_space" type="checkbox" />
+          <span><strong>{% if is_de %}Bestätigt: &ge;50 % des freien NAS-Kontingents werden WORM-gesperrt — jetzt aktivieren{% else %}Confirmed: &ge;50% of free NAS quota will be WORM-locked — activate now{% endif %}</strong></span>
+        </label>
+      </div>
       <div id="w1-apply-res" class="inline-result" role="status" aria-live="polite"></div>
     </div>
 
@@ -739,7 +767,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <span class="badge badge-ok">server_role = "hotspare"</span>
     </div>
     <div class="wiz-stepper" id="w2-stepper">
-      <button type="button" class="wiz-step-chip active" data-step="1" onclick="setW2Step(1)">1. {% if is_de %}WORM-Quelle &amp; Scan{% else %}WORM Source &amp; Scan{% endif %}</button>
+      <button type="button" class="wiz-step-chip active" aria-current="step" data-step="1" onclick="setW2Step(1)">1. {% if is_de %}WORM-Quelle &amp; Scan{% else %}WORM Source &amp; Scan{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="2" onclick="setW2Step(2)">2. {% if is_de %}Hotspare-DB testen{% else %}Test Hotspare DB{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="3" onclick="setW2Step(3)">3. {% if is_de %}Sync &amp; CHECKDB{% else %}Sync &amp; CHECKDB{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="4" onclick="setW2Step(4)">4. {% if is_de %}Korruptions-Alarme{% else %}Corruption Alerts{% endif %}</button>
@@ -750,10 +778,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <div class="w2-step" data-step="1" style="margin-top:16px;">
       <h3>1. {% if is_de %}WORM-Speicher anbinden (Read-Only reicht!) &amp; NAS scannen{% else %}Connect WORM Storage (Read-Only suffices!) &amp; Scan NAS{% endif %}</h3>
       <p class="small muted">{% if is_de %}Best Practice: Verwende auf dem Hotspare-Server einen reinen Read-Only-NAS-Benutzer. Server B erkennt automatisch DB2WORM-Backups mit <code>.manifest.json</code>-Begleitdatei (ohne SQLite von Server A). Fremde <code>.7z</code>-Archive (z. B. von SqlBak) werden nicht automatisch erkannt.{% else %}Best practice: Use a Read-Only NAS account on the Hotspare server. Server B auto-detects DB2WORM backups with <code>.manifest.json</code> sidecar files (zero SQLite from Server A). Bare <code>.7z</code> archives from other tools (e.g. SqlBak) are not auto-detected.{% endif %}</p>
-      <div class="type-tabs" style="margin-top:10px;">
-        <button type="button" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w2-st="smb" onclick="selectWizStorage('w2','smb')">SMB3 / NAS</button>
-        <button type="button" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w2-st="s3" onclick="selectWizStorage('w2','s3')">S3 Object Lock</button>
-        <button type="button" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-w2-st="local" onclick="selectWizStorage('w2','local')">{% if is_de %}Lokal{% else %}Local{% endif %}</button>
+      <div class="type-tabs" role="tablist" aria-label="{% if is_de %}Speicher-Backend{% else %}Storage Backend{% endif %}" style="margin-top:10px;">
+        <button type="button" id="w2-tab-smb" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w2-st="smb" onclick="selectWizStorage('w2','smb')">SMB3 / NAS</button>
+        <button type="button" id="w2-tab-s3" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w2-st="s3" onclick="selectWizStorage('w2','s3')">S3 Object Lock</button>
+        <button type="button" id="w2-tab-local" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-w2-st="local" onclick="selectWizStorage('w2','local')">{% if is_de %}Lokal{% else %}Local{% endif %}</button>
       </div>
       <input type="hidden" id="w2_storage_type" value="{{ active_storage_type }}" />
       <div class="field-grid-3">
@@ -774,7 +802,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div class="small muted">{% if is_de %}Leer lassen = Freigabe-Wurzelverzeichnis.{% else %}Leave blank = share root.{% endif %}</div>
         </div>
       </div>
-      <div id="w2-st-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
+      <div id="w2-st-smb" role="tabpanel" aria-labelledby="w2-tab-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
           <label class="field-label" for="w2_smb_unc">SMB UNC Share</label>
           <input id="w2_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w2', true)" />
@@ -788,16 +816,37 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <label class="field-label" for="w2_smb_pw">SMB Password (<code>DB2WORM_SMB_PASSWORD</code>)</label>
           <div class="pw-input-row">
             <input id="w2_smb_pw" type="password" autocomplete="new-password" placeholder="••••••••" />
+            <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w2_smb_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
             <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_SMB_PASSWORD', 'w2_smb_pw', 'w2-st-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
           </div>
         </div>
       </div>
-      <div id="w2-st-s3" class="field-grid-3 {% if active_storage_type != "s3" %}hidden{% endif %}" style="margin-top:10px;">
+      <div id="w2-st-s3" role="tabpanel" aria-labelledby="w2-tab-s3" class="field-grid-3 {% if active_storage_type != "s3" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field"><label class="field-label" for="w2_s3_endpoint">S3 Endpoint</label><input id="w2_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" oninput="syncWizTsIp('w2', true)" /></div>
         <div class="field"><label class="field-label" for="w2_s3_region">S3 Region</label><input id="w2_s3_region" type="text" value="{{ cfg_s3_region }}" /></div>
         <div class="field"><label class="field-label" for="w2_s3_bucket">S3 Bucket</label><input id="w2_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" /></div>
+        <div class="field" style="grid-column:1 / -1;">
+          <div class="field-grid-2">
+            <div class="field">
+              <label class="field-label" for="w2_s3_ak">S3 Access Key (<code>{{ s3_access_key_env }}</code>)</label>
+              <div class="pw-input-row">
+                <input id="w2_s3_ak" type="password" autocomplete="new-password" placeholder="Read-Only Access Key ID…" />
+                <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w2_s3_ak" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_AK_ENV, 'w2_s3_ak', 'w2-st-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="field-label" for="w2_s3_sk">S3 Secret Key (<code>{{ s3_secret_key_env }}</code>)</label>
+              <div class="pw-input-row">
+                <input id="w2_s3_sk" type="password" autocomplete="new-password" placeholder="Read-Only Secret Key…" />
+                <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w2_s3_sk" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_SK_ENV, 'w2_s3_sk', 'w2-st-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
-      <div id="w2-st-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
+      <div id="w2-st-local" role="tabpanel" aria-labelledby="w2-tab-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
         <label class="field-label" for="w2_local_path">{% if is_de %}Lokaler WORM-Pfad{% else %}Local WORM Path{% endif %}</label>
         <input id="w2_local_path" type="text" value="{{ cfg_local_path }}" />
       </div>
@@ -1084,7 +1133,7 @@ ELSE
       <span class="badge badge-warn">{% if is_de %}Live-Restore + Skript{% else %}Live Restore + Script{% endif %}</span>
     </div>
     <div class="wiz-stepper" id="w3-stepper">
-      <button type="button" class="wiz-step-chip active" data-step="1" onclick="setW3Step(1)">1. {% if is_de %}WORM-Speicher &amp; Scan{% else %}WORM Storage &amp; Scan{% endif %}</button>
+      <button type="button" class="wiz-step-chip active" aria-current="step" data-step="1" onclick="setW3Step(1)">1. {% if is_de %}WORM-Speicher &amp; Scan{% else %}WORM Storage &amp; Scan{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="2" onclick="setW3Step(2)">2. {% if is_de %}DB &amp; Zeitpunkt{% else %}DB &amp; Point-in-Time{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="3" onclick="setW3Step(3)">3. {% if is_de %}Live-Restore / Skript{% else %}Live Restore / Script{% endif %}</button>
       <button type="button" class="wiz-step-chip" data-step="4" onclick="setW3Step(4)">4. {% if is_de %}Ergebnis &amp; RTO{% else %}Result &amp; RTO{% endif %}</button>
@@ -1093,23 +1142,83 @@ ELSE
     <!-- W3 STEP 1 -->
     <div class="w3-step" data-step="1" style="margin-top:16px;">
       <h3>1. {% if is_de %}WORM-Speicher scannen &amp; Entschlüsselung prüfen{% else %}Scan WORM Storage &amp; Check Decryption Key{% endif %}</h3>
-      <p class="small muted">{% if is_de %}Liest unveränderliche DB2WORM-Backups mit <code>.manifest.json</code>-Begleitdatei direkt vom konfigurierten NAS/S3-Ziel ein — komplett ohne alten Katalog. Fremde <code>.7z</code>-Archive (z. B. von SqlBak) werden nicht automatisch erkannt.{% else %}Scans immutable DB2WORM backups with <code>.manifest.json</code> sidecar files directly from your configured NAS/S3 target — zero old catalog required. Bare <code>.7z</code> archives from other tools (e.g. SqlBak) are not auto-detected.{% endif %}</p>
-      <div class="field-grid-2" style="margin-top:12px;">
+      <p class="small muted">{% if is_de %}Liest unveränderliche DB2WORM-Backups mit <code>.manifest.json</code>-Begleitdatei direkt vom NAS/S3- oder lokalen WORM-Ziel ein — komplett ohne alten Katalog. Fremde <code>.7z</code>-Archive (z. B. von SqlBak) werden nicht automatisch erkannt.{% else %}Scans immutable DB2WORM backups with <code>.manifest.json</code> sidecar files directly from your SMB3, S3, or local WORM target — zero old catalog required. Bare <code>.7z</code> archives from other tools (e.g. SqlBak) are not auto-detected.{% endif %}</p>
+      <div class="type-tabs" role="tablist" aria-label="{% if is_de %}WORM-Quelle{% else %}WORM Source{% endif %}" style="margin-top:10px;">
+        <button type="button" id="w3-tab-smb" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w3-st="smb" onclick="selectWizStorage('w3','smb')">SMB3 / NAS</button>
+        <button type="button" id="w3-tab-s3" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w3-st="s3" onclick="selectWizStorage('w3','s3')">S3 Object Lock</button>
+        <button type="button" id="w3-tab-local" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-w3-st="local" onclick="selectWizStorage('w3','local')">{% if is_de %}Lokal{% else %}Local{% endif %}</button>
+      </div>
+      <input type="hidden" id="w3_storage_type" value="{{ active_storage_type }}" />
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="w3_net_profile">{% if is_de %}Netzwerkprofil{% else %}Network Profile{% endif %}</label>
+          <select id="w3_net_profile" onchange="invalidateW3Plan()">
+            <option value="tailscale_strict"{% if cfg_network_profile == "tailscale_strict" %} selected{% endif %}>Tailscale Strict</option>
+            <option value="offline_lan"{% if cfg_network_profile == "offline_lan" %} selected{% endif %}>Air-Gapped Offline LAN</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="w3_ts_ip">Tailscale Target IP</label>
+          <input id="w3_ts_ip" type="text" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.x.y" oninput="syncWizFromTsIp('w3'); invalidateW3Plan()" />
+        </div>
         <div class="field">
           <label class="field-label" for="w3_subdir">{% if is_de %}WORM-Unterordner{% else %}WORM Subdir{% endif %}</label>
           <input id="w3_subdir" type="text" value="{{ cfg_subdir }}" placeholder="DB2WORM" oninput="invalidateW3Plan()" />
           <div class="small muted">{% if is_de %}Leer lassen = Freigabe-Wurzelverzeichnis scannen.{% else %}Leave blank = scan share root.{% endif %}</div>
         </div>
+      </div>
+      <div id="w3-st-smb" role="tabpanel" aria-labelledby="w3-tab-smb" class="field-grid-2 {% if active_storage_type != "smb" %}hidden{% endif %}" style="margin-top:10px;">
         <div class="field">
-          <label class="field-label" for="w3_smb_once">{% if is_de %}Optionales Einmal-SMB-Passwort (nur im RAM){% else %}Optional One-Time SMB Password (RAM only){% endif %}</label>
-          <input id="w3_smb_once" type="password" autocomplete="new-password" placeholder="{% if smb_secret_ready %}{% if is_de %}Nutzt gespeichertes Tresor-Passwort{% else %}Uses saved Vault password{% endif %}{% else %}••••••••{% endif %}" />
+          <label class="field-label" for="w3_smb_unc">SMB UNC Share</label>
+          <input id="w3_smb_unc" type="text" value="{{ cfg_smb_unc }}" placeholder="\\100.64.20.10\sqlbackup" oninput="syncWizTsIp('w3', true); invalidateW3Plan()" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="w3_smb_user">{% if is_de %}Read-Only SMB-Benutzer{% else %}Read-Only SMB User{% endif %}</label>
+          <input id="w3_smb_user" type="text" value="{{ cfg_smb_username }}" oninput="invalidateW3Plan()" />
         </div>
         <div class="field" style="grid-column:1 / -1;">
-          <label class="field-label" for="w3_enc_once">{% if is_de %}Archiv-Passwort für Entschlüsselung (<code>DB2WORM_7Z_PASSWORD</code> — Tresor oder einmalig){% else %}Archive Decryption Password (<code>DB2WORM_7Z_PASSWORD</code> — Vault or one-time){% endif %}</label>
+          <label class="field-label" for="w3_smb_once">{% if is_de %}Optionales Einmal-SMB-Passwort (nur im RAM){% else %}Optional One-Time SMB Password (RAM only){% endif %}</label>
           <div class="pw-input-row">
-            <input id="w3_enc_once" type="password" autocomplete="new-password" placeholder="{% if seven_zip_secret_ready %}{% if is_de %}Bereits im Tresor vorhanden{% else %}Already saved in Vault{% endif %}{% else %}••••••••{% endif %}" />
-            <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_7Z_PASSWORD', 'w3_enc_once', 'w3-scan-res')">{% if is_de %}In Tresor speichern{% else %}Save to Vault{% endif %}</button>
+            <input id="w3_smb_once" type="password" autocomplete="new-password" placeholder="{% if smb_secret_ready %}{% if is_de %}Nutzt gespeichertes Tresor-Passwort{% else %}Uses saved Vault password{% endif %}{% else %}••••••••{% endif %}" />
+            <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w3_smb_once" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
           </div>
+        </div>
+      </div>
+      <div id="w3-st-s3" role="tabpanel" aria-labelledby="w3-tab-s3" class="field-grid-3 {% if active_storage_type != "s3" %}hidden{% endif %}" style="margin-top:10px;">
+        <div class="field"><label class="field-label" for="w3_s3_endpoint">S3 Endpoint</label><input id="w3_s3_endpoint" type="text" value="{{ cfg_s3_endpoint }}" oninput="syncWizTsIp('w3', true); invalidateW3Plan()" /></div>
+        <div class="field"><label class="field-label" for="w3_s3_region">S3 Region</label><input id="w3_s3_region" type="text" value="{{ cfg_s3_region }}" oninput="invalidateW3Plan()" /></div>
+        <div class="field"><label class="field-label" for="w3_s3_bucket">S3 Bucket</label><input id="w3_s3_bucket" type="text" value="{{ cfg_s3_bucket }}" oninput="invalidateW3Plan()" /></div>
+        <div class="field" style="grid-column:1 / -1;">
+          <div class="field-grid-2">
+            <div class="field">
+              <label class="field-label" for="w3_s3_ak">S3 Access Key (<code>{{ s3_access_key_env }}</code>)</label>
+              <div class="pw-input-row">
+                <input id="w3_s3_ak" type="password" autocomplete="new-password" placeholder="Access Key ID…" />
+                <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w3_s3_ak" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_AK_ENV, 'w3_s3_ak', 'w3-scan-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="field-label" for="w3_s3_sk">S3 Secret Key (<code>{{ s3_secret_key_env }}</code>)</label>
+              <div class="pw-input-row">
+                <input id="w3_s3_sk" type="password" autocomplete="new-password" placeholder="Secret Access Key…" />
+                <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w3_s3_sk" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+                <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey(S3_SK_ENV, 'w3_s3_sk', 'w3-scan-res')">{% if is_de %}Tresor{% else %}Vault{% endif %}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="w3-st-local" role="tabpanel" aria-labelledby="w3-tab-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
+        <label class="field-label" for="w3_local_path">{% if is_de %}Lokaler WORM-Pfad{% else %}Local WORM Path{% endif %}</label>
+        <input id="w3_local_path" type="text" value="{{ cfg_local_path }}" oninput="invalidateW3Plan()" />
+      </div>
+      <div class="field" style="margin-top:12px;">
+        <label class="field-label" for="w3_enc_once">{% if is_de %}Archiv-Passwort für Entschlüsselung (<code>DB2WORM_7Z_PASSWORD</code> — Tresor oder einmalig){% else %}Archive Decryption Password (<code>DB2WORM_7Z_PASSWORD</code> — Vault or one-time){% endif %}</label>
+        <div class="pw-input-row">
+          <input id="w3_enc_once" type="password" autocomplete="new-password" placeholder="{% if seven_zip_secret_ready %}{% if is_de %}Bereits im Tresor vorhanden{% else %}Already saved in Vault{% endif %}{% else %}••••••••{% endif %}" />
+          <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w3_enc_once" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+          <button type="button" class="btn-success btn-sm" onclick="saveWizardSecretKey('DB2WORM_7Z_PASSWORD', 'w3_enc_once', 'w3-scan-res')">{% if is_de %}In Tresor speichern{% else %}Save to Vault{% endif %}</button>
         </div>
       </div>
       <div class="btn-row">
@@ -1158,11 +1267,11 @@ ELSE
     <div class="w3-step hidden" data-step="3" style="margin-top:16px;">
       <h3>3. {% if is_de %}Wiederherstellungs-Methode wählen (Live-Restore ODER Skript){% else %}Choose Recovery Method (Live Restore OR Script Export){% endif %}</h3>
       <div class="wiz-choice-grid" style="margin-top:10px;">
-        <button type="button" class="wiz-choice-card selected" id="w3-mode-live" onclick="selectW3Method('live')">
+        <button type="button" class="wiz-choice-card selected" aria-pressed="true" id="w3-mode-live" onclick="selectW3Method('live')">
           <strong>⚡ {% if is_de %}Option A: Geführter Live-Restore (+ DBCC CHECKDB){% else %}Option A: Guided Live Restore (+ DBCC CHECKDB){% endif %}</strong>
           <div class="small muted" style="margin-top:4px;">{% if is_de %}Lädt &amp; entschlüsselt Archive, spielt Kette mit WITH MOVE ein und prüft sofort mit DBCC CHECKDB.{% else %}Downloads &amp; decrypts archives, replays chain with WITH MOVE, and runs DBCC CHECKDB.{% endif %}</div>
         </button>
-        <button type="button" class="wiz-choice-card" id="w3-mode-script" onclick="selectW3Method('script')">
+        <button type="button" class="wiz-choice-card" aria-pressed="false" id="w3-mode-script" onclick="selectW3Method('script')">
           <strong>📋 {% if is_de %}Option B: Fertiges Restore-Skript &amp; CLI-Befehl{% else %}Option B: Verified Restore Script &amp; CLI Command{% endif %}</strong>
           <div class="small muted" style="margin-top:4px;">{% if is_de %}Kopierbereites T-SQL / psql-Skript für SSMS oder Terminal + db2worm-restore CLI.{% else %}Copy-ready T-SQL / psql script for SSMS or terminal + exact db2worm-restore CLI.{% endif %}</div>
         </button>
@@ -1220,6 +1329,7 @@ ELSE
           </div>
           <div class="pw-input-row" style="margin-top:10px;">
             <input id="w3_qc_pw" type="password" autocomplete="new-password" placeholder="{% if is_de %}Passwort (wird verschlüsselt im Tresor gespeichert){% else %}Password (encrypted in local Vault){% endif %}" />
+            <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="w3_qc_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
             <label class="check-row" id="w3_qc_win_wrap" style="margin:0 6px;"><input id="w3_qc_win_auth" type="checkbox" /><span>Windows Auth</span></label>
             <button type="button" class="btn-success btn-sm" id="w3-qc-save-btn" onclick="saveW3QuickConnection()">{% if is_de %}Ziel-Server speichern &amp; wählen ✓{% else %}Save &amp; Select Target ✓{% endif %}</button>
           </div>
@@ -1343,6 +1453,10 @@ ELSE
             <label class="field-label" for="w3_target_db">{% if is_de %}Ziel-Datenbankname (sicherer Standard *_Recovered){% else %}Target Database Name (safe default *_Recovered){% endif %}</label>
             <input id="w3_target_db" type="text" placeholder="eazybusiness_Recovered" oninput="toggleW3OverwriteConfirm(); invalidateW3Plan()" onchange="computeW3Plan()" />
           </div>
+          <div class="field" style="grid-column:1 / -1;">
+            <label class="field-label" for="w3_relocate_data_dir">{% if is_de %}Ziel-Datenordner auf dem SQL-Server (WITH MOVE, optional — ideal für abweichende Laufwerke){% else %}Target SQL Server Data Directory (WITH MOVE, optional — ideal when drive letters differ){% endif %}</label>
+            <input id="w3_relocate_data_dir" type="text" placeholder="D:\SQLData\Recovered  /  /var/opt/mssql/data" />
+          </div>
         </div>
         <div style="display:flex; flex-direction:column; gap:8px; margin-top:10px;">
           <label class="check-row">
@@ -1410,6 +1524,8 @@ ELSE
   const LANG = BOOT.dataset.lang || 'en';
   const THEME = BOOT.dataset.theme || 'light';
   const TG_ENV = BOOT.dataset.tgEnv || 'DB2WORM_TELEGRAM_BOT_TOKEN';
+  const S3_AK_ENV = BOOT.dataset.s3AkEnv || 'DB2WORM_S3_ACCESS_KEY';
+  const S3_SK_ENV = BOOT.dataset.s3SkEnv || 'DB2WORM_S3_SECRET_KEY';
   let CATALOG_DBS = [];
   try { CATALOG_DBS = JSON.parse(BOOT.dataset.catalog || '[]'); } catch (_) { CATALOG_DBS = []; }
 
@@ -1480,6 +1596,8 @@ ELSE
       const n = Number(chip.dataset.step);
       chip.classList.toggle('active', n === cur);
       chip.classList.toggle('done', n < cur);
+      if (n === cur) chip.setAttribute('aria-current', 'step');
+      else chip.removeAttribute('aria-current');
     });
     const hint = document.getElementById(prefix + '-step-hint');
     if (hint) hint.textContent = (IS_DE ? 'Schritt ' : 'Step ') + cur + ' / ' + total;
@@ -1487,7 +1605,7 @@ ELSE
     document.getElementById(prefix + '-finish')?.classList.toggle('hidden', cur < total);
   }
 
-  function setW1Step(n) { W1_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w1', W1_STEP, 5); if (W1_STEP === 4) updateW1WormEstimate(); }
+  function setW1Step(n) { W1_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w1', W1_STEP, 5); if (W1_STEP === 4 || W1_STEP === 5) updateW1WormEstimate(); }
   function stepW1(d) { if (W1_STEP + d < 1) { showHub(); return; } setW1Step(W1_STEP + d); }
   function setW2Step(n) { W2_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w2', W2_STEP, 5); }
   function stepW2(d) { if (W2_STEP + d < 1) { showHub(); return; } setW2Step(W2_STEP + d); }
@@ -1501,8 +1619,12 @@ ELSE
 
   function selectW1Engine(eng) {
     document.getElementById('w1_engine').value = eng;
-    document.getElementById('w1-eng-mssql')?.classList.toggle('selected', eng === 'mssql');
-    document.getElementById('w1-eng-pg')?.classList.toggle('selected', eng === 'postgresql');
+    const msBtn = document.getElementById('w1-eng-mssql');
+    const pgBtn = document.getElementById('w1-eng-pg');
+    msBtn?.classList.toggle('selected', eng === 'mssql');
+    pgBtn?.classList.toggle('selected', eng === 'postgresql');
+    msBtn?.setAttribute('aria-pressed', eng === 'mssql' ? 'true' : 'false');
+    pgBtn?.setAttribute('aria-pressed', eng === 'postgresql' ? 'true' : 'false');
     document.getElementById('w1-lp-mssql-box')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1-lp-pg-box')?.classList.toggle('hidden', eng !== 'postgresql');
     document.getElementById('w1_instance_wrap')?.classList.toggle('hidden', eng !== 'mssql');
@@ -1624,6 +1746,8 @@ ELSE
       const over = !!d.exceeds_free_quota;
       box.className = 'alert ' + (over ? 'alert-err' : (warn ? 'alert-warn' : 'alert-ok'));
       txt.textContent = d.summary || '';
+      const step5Sum = document.getElementById('w1-worm-step5-summary');
+      if (step5Sum) step5Sum.textContent = d.summary || '';
       if (confirmWrap) confirmWrap.classList.toggle('hidden', !warn);
     } catch (_) {}
   }
@@ -1632,22 +1756,29 @@ ELSE
     document.getElementById('w1_preset').value = p;
     updateW1WormEstimate();
     document.querySelectorAll('[data-preset]').forEach(function (btn) {
-      btn.classList.toggle('selected', btn.dataset.preset === p);
+      const sel = btn.dataset.preset === p;
+      btn.classList.toggle('selected', sel);
+      btn.setAttribute('aria-pressed', sel ? 'true' : 'false');
     });
   }
 
   function selectWizStorage(prefix, kind) {
     document.getElementById(prefix + '_storage_type').value = kind;
     document.querySelectorAll('[data-' + prefix + '-st]').forEach(function (b) {
-      b.classList.toggle('active', b.getAttribute('data-' + prefix + '-st') === kind);
+      const active = b.getAttribute('data-' + prefix + '-st') === kind;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
     });
     ['smb', 's3', 'local'].forEach(function (k) {
       document.getElementById(prefix + '-st-' + k)?.classList.toggle('hidden', k !== kind);
       document.getElementById(prefix + '-st-guide-' + k)?.classList.toggle('hidden', k !== kind);
     });
+    if (prefix === 'w3' && typeof invalidateW3Plan === 'function') {
+      invalidateW3Plan();
+    }
   }
 
-  const wizardAutoSmbHost = { w1: '100.64.0.10', w2: '100.64.0.10' };
+  const wizardAutoSmbHost = { w1: '100.64.0.10', w2: '100.64.0.10', w3: '100.64.0.10' };
 
   function syncWizTsIp(prefix, fromUserEdit) {
     const kind = document.getElementById(prefix + '_storage_type')?.value || 'smb';
@@ -1663,16 +1794,14 @@ ELSE
     } else if (kind === 's3') {
       try { host = new URL((document.getElementById(prefix + '_s3_endpoint')?.value || '').trim()).hostname; } catch (_) {}
     }
-    const ipm = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-    if (ipm && Number(ipm[1]) >= 64 && Number(ipm[1]) <= 127) {
+    if (typeof window.db2wormIsTailscaleIpv4 === 'function' && window.db2wormIsTailscaleIpv4(host)) {
       tsEl.value = host;
     }
   }
 
   function syncWizFromTsIp(prefix) {
     const ip = (document.getElementById(prefix + '_ts_ip')?.value || '').trim();
-    const ipm = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
-    if (!ipm || Number(ipm[1]) < 64 || Number(ipm[1]) > 127) return;
+    if (typeof window.db2wormIsTailscaleIpv4 !== 'function' || !window.db2wormIsTailscaleIpv4(ip)) return;
     const smbEl = document.getElementById(prefix + '_smb_unc');
     const autoHost = wizardAutoSmbHost[prefix] || '';
     if (smbEl && autoHost) {
@@ -1706,18 +1835,21 @@ ELSE
         chkOf(p + '_trust_cert')
       ].join('|');
     }
-    if (inputId === 'w1_smb_pw' || inputId === 'w2_smb_pw') {
+    if (
+      inputId === 'w1_smb_pw' || inputId === 'w2_smb_pw' || inputId === 'w3_smb_once' ||
+      inputId === 'w1_s3_ak' || inputId === 'w1_s3_sk' ||
+      inputId === 'w2_s3_ak' || inputId === 'w2_s3_sk' ||
+      inputId === 'w3_s3_ak' || inputId === 'w3_s3_sk'
+    ) {
       const p = inputId.slice(0, 2);
       return [
         valOf(p + '_storage_type'),
         valOf(p + '_smb_unc'),
         valOf(p + '_smb_user'),
         valOf(p + '_s3_endpoint'),
-        valOf(p + '_s3_bucket')
+        valOf(p + '_s3_bucket'),
+        valOf(p + '_subdir')
       ].join('|');
-    }
-    if (inputId === 'w3_smb_once') {
-      return valOf('w3_subdir');
     }
     return inputId;
   }
@@ -1763,11 +1895,7 @@ ELSE
   }
 
   function wizardGenPassword(inputId, resId) {
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#%^*_-';
-    const bytes = new Uint8Array(32);
-    window.crypto.getRandomValues(bytes);
-    let pw = '';
-    for (let i = 0; i < bytes.length; i++) pw += alphabet[bytes[i] & 63];
+    const pw = window.db2wormGeneratePassword(32);
     const inp = document.getElementById(inputId);
     if (inp) { inp.value = pw; inp.type = 'text'; }
     const done = function (copied) {
@@ -1908,6 +2036,8 @@ ELSE
         s3_endpoint: document.getElementById(prefix + '_s3_endpoint').value,
         s3_region: document.getElementById(prefix + '_s3_region').value,
         s3_bucket: document.getElementById(prefix + '_s3_bucket').value,
+        s3_access_key_once: getWizardPasswordValue(prefix + '_s3_ak'),
+        s3_secret_key_once: getWizardPasswordValue(prefix + '_s3_sk'),
         subdir: document.getElementById(prefix + '_subdir').value.trim()
       });
       const extra = (d.warnings || []).concat(['op=' + d.operation_id + ' · ' + d.elapsed_ms + ' ms']);
@@ -1999,21 +2129,21 @@ ELSE
     scanBtns.forEach(function (b) { b.disabled = true; });
     showBox(resId, null, IS_DE ? 'Scanne WORM-Manifeste vom Zielspeicher…' : 'Scanning WORM manifests from storage…', []);
     try {
-      const payload = prefix === 'w2' ? {
-        storage_type: document.getElementById('w2_storage_type').value,
-        network_profile: document.getElementById('w2_net_profile').value,
-        tailscale_target_ip: document.getElementById('w2_ts_ip').value,
-        smb_unc: document.getElementById('w2_smb_unc').value,
-        smb_username: document.getElementById('w2_smb_user').value,
-        smb_password_once: getWizardPasswordValue('w2_smb_pw'),
-        local_path: document.getElementById('w2_local_path').value,
-        s3_endpoint: document.getElementById('w2_s3_endpoint').value,
-        s3_region: document.getElementById('w2_s3_region').value,
-        s3_bucket: document.getElementById('w2_s3_bucket').value,
-        subdir: document.getElementById('w2_subdir').value.trim()
-      } : {
-        subdir: document.getElementById('w3_subdir').value.trim(),
-        smb_password_once: getWizardPasswordValue('w3_smb_once')
+      const pwInputId = prefix === 'w3' ? 'w3_smb_once' : (prefix + '_smb_pw');
+      const payload = {
+        storage_type: document.getElementById(prefix + '_storage_type').value,
+        network_profile: document.getElementById(prefix + '_net_profile').value,
+        tailscale_target_ip: document.getElementById(prefix + '_ts_ip').value,
+        smb_unc: document.getElementById(prefix + '_smb_unc').value,
+        smb_username: document.getElementById(prefix + '_smb_user').value,
+        smb_password_once: getWizardPasswordValue(pwInputId),
+        local_path: document.getElementById(prefix + '_local_path').value,
+        s3_endpoint: document.getElementById(prefix + '_s3_endpoint').value,
+        s3_region: document.getElementById(prefix + '_s3_region').value,
+        s3_bucket: document.getElementById(prefix + '_s3_bucket').value,
+        s3_access_key_once: getWizardPasswordValue(prefix + '_s3_ak'),
+        s3_secret_key_once: getWizardPasswordValue(prefix + '_s3_sk'),
+        subdir: document.getElementById(prefix + '_subdir').value.trim()
       };
       const d = await apiPost('/api/wizard/reconstruct', payload);
       if (seq === wizardScanSeq && d.ok && Array.isArray(d.databases)) {
@@ -2133,13 +2263,27 @@ ELSE
     }
   }
 
+  function collectW3StorageFields() {
+    return {
+      storage_type: document.getElementById('w3_storage_type')?.value || null,
+      network_profile: document.getElementById('w3_net_profile')?.value || null,
+      tailscale_target_ip: document.getElementById('w3_ts_ip')?.value ?? null,
+      smb_unc: document.getElementById('w3_smb_unc')?.value ?? null,
+      smb_username: document.getElementById('w3_smb_user')?.value ?? null,
+      local_path: document.getElementById('w3_local_path')?.value ?? null,
+      s3_endpoint: document.getElementById('w3_s3_endpoint')?.value ?? null,
+      s3_region: document.getElementById('w3_s3_region')?.value ?? null,
+      s3_bucket: document.getElementById('w3_s3_bucket')?.value ?? null
+    };
+  }
+
   async function computeW3Plan() {
     const db = selectedW3Db();
     invalidateW3Plan();
     if (!db) return;
     const seq = ++w3PlanSeq;
     try {
-      const d = await apiPost('/api/wizard/disaster/plan', {
+      const d = await apiPost('/api/wizard/disaster/plan', Object.assign(collectW3StorageFields(), {
         database: db.name,
         engine: db.engine || null,
         source_id: typeof db.source_id === 'string' ? db.source_id : null,
@@ -2147,12 +2291,15 @@ ELSE
         stop_at_utc: document.getElementById('w3_stop_at').value || null,
         target_database: document.getElementById('w3_target_db').value || (db.name + '_Recovered'),
         allow_overwrite: !!document.getElementById('w3_allow_overwrite')?.checked
-      });
+      }));
       if (seq !== w3PlanSeq) return;
       if (d.ok) {
         w3PlanValid = true;
         const mb = (d.total_archive_bytes / (1024 * 1024)).toFixed(1);
-        const lines = (d.steps || []).map(function (s, i) { return (i + 1) + '. [' + s.kind + '] ' + s.finished_utc + ' · ' + s.archive_file_name; });
+        const lines = (d.steps || []).map(function (s, i) {
+          const codec = s.codec_badge ? (' [' + s.codec_badge + ']') : '';
+          return (i + 1) + '. [' + s.kind + ']' + codec + ' ' + s.finished_utc + ' · ' + s.archive_file_name;
+        });
         if (d.limitation) lines.push('⚠ ' + d.limitation);
         showBox('w3-plan-res', true, (IS_DE ? 'Kette geprüft: ' : 'Chain verified: ') + d.steps.length + (IS_DE ? ' Schritte (' : ' step(s) (') + mb + ' MB) · ' + d.covered_until_utc, lines);
         const sp = document.getElementById('w3-script-pre');
@@ -2176,8 +2323,12 @@ ELSE
 
   function selectW3Method(m) {
     document.getElementById('w3_method').value = m;
-    document.getElementById('w3-mode-live')?.classList.toggle('selected', m === 'live');
-    document.getElementById('w3-mode-script')?.classList.toggle('selected', m === 'script');
+    const liveBtn = document.getElementById('w3-mode-live');
+    const scriptBtn = document.getElementById('w3-mode-script');
+    liveBtn?.classList.toggle('selected', m === 'live');
+    scriptBtn?.classList.toggle('selected', m === 'script');
+    liveBtn?.setAttribute('aria-pressed', m === 'live' ? 'true' : 'false');
+    scriptBtn?.setAttribute('aria-pressed', m === 'script' ? 'true' : 'false');
     document.getElementById('w3-live-panel')?.classList.toggle('hidden', m !== 'live');
     document.getElementById('w3-script-panel')?.classList.toggle('hidden', m !== 'script');
     const fin = document.getElementById('w3-finish');
@@ -2297,17 +2448,45 @@ ELSE
           return;
         }
         const liveParts = [];
-        if (job.phase) liveParts.push((IS_DE ? 'Phase: ' : 'Phase: ') + job.phase);
+        const fmtPhase = typeof window.db2wormFormatPhase === 'function' ? window.db2wormFormatPhase : function (p) { return p; };
+        const fmtBytes = typeof window.db2wormFormatBytes === 'function' ? window.db2wormFormatBytes : function (b) { return (Number(b) / (1024 * 1024)).toFixed(1) + ' MiB'; };
+        const fmtDur = typeof window.db2wormFormatDuration === 'function' ? window.db2wormFormatDuration : function (s) { return s + 's'; };
+        if (job.phase) liveParts.push(fmtPhase(job.phase));
         if (job.current_db) liveParts.push('DB: ' + job.current_db);
         if (job.staging_bytes_written !== undefined && job.staging_bytes_written !== null) {
-          const mib = (Number(job.staging_bytes_written) / (1024 * 1024)).toFixed(1);
-          liveParts.push('Staging: ' + mib + ' MiB');
+          liveParts.push('Staging: ' + fmtBytes(job.staging_bytes_written));
         }
         if (job.active_pid) liveParts.push('PID ' + job.active_pid);
         const statusMsg = liveParts.length
-          ? ((IS_DE ? 'Läuft im Hintergrund — Live-Monitor unter Backup-Jobs (#live-activity): ' : 'Running in background — live monitor under Backup Jobs (#live-activity): ') + liveParts.join(' · '))
+          ? ((IS_DE ? 'Läuft im Hintergrund — ' : 'Running in background — ') + liveParts.join(' · '))
           : (IS_DE ? 'Läuft im Hintergrund (op=' + jobId + ')…' : 'Running in background (op=' + jobId + ')…');
         showBox(resId, null, statusMsg, []);
+        const boxEl = document.getElementById(resId);
+        if (boxEl && job.transfer) {
+          const tr = job.transfer;
+          const pct = Math.max(0, Math.min(100, Number(tr.percent || 0)));
+          const bar = document.createElement('progress');
+          bar.className = 'transfer-progress' + (tr.stalled ? ' is-stalled' : (tr.network_relayed ? ' is-relayed' : ''));
+          bar.max = 100;
+          bar.value = pct;
+          bar.style.marginTop = '6px';
+          boxEl.appendChild(bar);
+          const meta = document.createElement('div');
+          meta.className = 'small mono muted';
+          meta.style.marginTop = '4px';
+          let tLine = fmtBytes(tr.bytes_done) + ' / ' + fmtBytes(tr.total_bytes) + ' (' + pct.toFixed(1) + '%)';
+          if (Number(tr.throughput_mb_s || 0) > 0) tLine += ' · ' + Number(tr.throughput_mb_s).toFixed(1) + ' MB/s';
+          if (!tr.stalled && tr.eta_secs !== undefined && tr.eta_secs !== null) tLine += ' · ETA ' + fmtDur(tr.eta_secs);
+          meta.textContent = tLine;
+          if (tr.network_path) {
+            const np = document.createElement('span');
+            np.className = 'badge ' + (tr.network_relayed ? 'badge-warn' : 'badge-ok');
+            np.style.marginLeft = '8px';
+            np.textContent = (tr.network_relayed ? '⚠ ' : '') + tr.network_path;
+            meta.appendChild(np);
+          }
+          boxEl.appendChild(meta);
+        }
         attachWizCancelControls(resId, jobId, job);
       } catch (_) {
         consecutiveErrors += 1;
@@ -2434,7 +2613,7 @@ ELSE
     }
     showBox('w3-exec-res', null, IS_DE ? 'Starte Live Disaster Recovery & DBCC CHECKDB im Hintergrund…' : 'Starting Live Disaster Recovery & DBCC CHECKDB in background…', []);
     try {
-      const d = await apiPost('/api/wizard/disaster/execute', {
+      const d = await apiPost('/api/wizard/disaster/execute', Object.assign(collectW3StorageFields(), {
         target_connection_id: document.getElementById('w3_target_conn').value,
         source_database: db.name,
         source_id: typeof db.source_id === 'string' ? db.source_id : null,
@@ -2444,25 +2623,18 @@ ELSE
         allow_overwrite: !!document.getElementById('w3_allow_overwrite')?.checked,
         confirm_overwrite: !!document.getElementById('w3_confirm_overwrite')?.checked,
         run_checkdb: !!document.getElementById('w3_run_checkdb')?.checked,
-        smb_password_once: document.getElementById('w3_smb_once').value || null,
-        archive_password_once: document.getElementById('w3_enc_once').value || null
-      });
+        relocate_data_dir: document.getElementById('w3_relocate_data_dir')?.value.trim() || null,
+        smb_password_once: getWizardPasswordValue('w3_smb_once'),
+        s3_access_key_once: getWizardPasswordValue('w3_s3_ak'),
+        s3_secret_key_once: getWizardPasswordValue('w3_s3_sk'),
+        archive_password_once: getWizardPasswordValue('w3_enc_once')
+      }));
       showBox('w3-exec-res', !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
       if (d.ok && d.job_id) {
         pollBackgroundJob(d.job_id, 'w3-exec-res');
       }
     } catch (e) { showBox('w3-exec-res', false, String(e), []); }
   }
-
-  document.addEventListener('click', function (ev) {
-    const copyBtn = ev.target.closest('.js-copy-pre');
-    if (!copyBtn) return;
-    const pre = document.getElementById(copyBtn.getAttribute('data-copy-target') || '');
-    if (!pre) return;
-    if (typeof window.db2wormCopyText === 'function') {
-      window.db2wormCopyText(pre.textContent || '', copyBtn);
-    }
-  });
 
   let LOCAL_SERVERS = [];
 
@@ -2696,7 +2868,7 @@ ELSE
   }
 
   // Support deep links: /setup?wizard=backup|hotspare|disaster and #wizard-* hashes + initial local server auto-discovery
-  (function () {
+  document.addEventListener('DOMContentLoaded', function () {
     const initialOs = (BOOT.dataset.detectedOs || '').toLowerCase().includes('linux') ? 'linux' : 'windows';
     selectGuideOs('w1', initialOs);
     selectGuideOs('w2', initialOs);
@@ -2707,12 +2879,13 @@ ELSE
     toggleW3QcEngineFields();
     syncWizTsIp('w1');
     syncWizTsIp('w2');
+    syncWizTsIp('w3');
     const qWiz = new URLSearchParams(window.location.search).get('wizard');
     const hWiz = (window.location.hash || '').replace(/^#wizard-/, '');
     const targetWiz = qWiz || (window.location.hash.startsWith('#wizard-') ? hWiz : '');
     if (targetWiz === 'backup' || targetWiz === 'hotspare' || targetWiz === 'disaster') {
       openWizard(targetWiz);
     }
-  })();
+  });
 </script>
 {% endblock %}

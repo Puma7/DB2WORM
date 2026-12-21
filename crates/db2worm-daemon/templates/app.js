@@ -176,9 +176,86 @@
     const key = String(phase || '').toLowerCase();
     return (isDe ? mapDe[key] : mapEn[key]) || (phase || '—');
   }
+  async function parseJsonResponse(resp) {
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
+    }
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
+    }
+  }
+  function isTailscaleIpv4(host) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host || '').trim());
+    if (!m) return false;
+    const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]), d = Number(m[4]);
+    return a === 100 && b >= 64 && b <= 127 && c <= 255 && d <= 255;
+  }
+  function generateStrongPassword(len) {
+    // 64 unambiguous characters (256 % 64 === 0 => zero modulo bias)
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#%^*_-';
+    const size = Math.max(16, Math.min(64, Number(len) || 32));
+    const bytes = new Uint8Array(size);
+    window.crypto.getRandomValues(bytes);
+    let pw = '';
+    for (let i = 0; i < bytes.length; i++) {
+      pw += alphabet[bytes[i] & 63];
+    }
+    return pw;
+  }
   window.db2wormFormatBytes = formatBytesHuman;
   window.db2wormFormatDuration = formatDurationSecs;
   window.db2wormFormatPhase = formatPhaseLabel;
+  window.db2wormParseJsonResponse = parseJsonResponse;
+  window.db2wormIsTailscaleIpv4 = isTailscaleIpv4;
+  window.db2wormGeneratePassword = generateStrongPassword;
+
+  // Global accessible password show/hide & <pre> copy delegation across all pages
+  document.addEventListener('click', function (ev) {
+    const toggleBtn = ev.target && ev.target.closest ? ev.target.closest('.js-toggle-pw') : null;
+    if (toggleBtn) {
+      const input = document.getElementById(toggleBtn.getAttribute('data-target') || '');
+      if (!input) return;
+      const showing = input.type === 'text';
+      input.type = showing ? 'password' : 'text';
+      toggleBtn.setAttribute('aria-pressed', showing ? 'false' : 'true');
+      toggleBtn.textContent = showing ? (isDe ? 'Anzeigen' : 'Show') : (isDe ? 'Verbergen' : 'Hide');
+      return;
+    }
+    const copyBtn = ev.target && ev.target.closest ? ev.target.closest('.js-copy-pre') : null;
+    if (copyBtn) {
+      const pre = document.getElementById(copyBtn.getAttribute('data-copy-target') || '');
+      if (!pre) return;
+      if (typeof window.db2wormCopyText === 'function') {
+        window.db2wormCopyText(pre.textContent || '', copyBtn);
+      }
+    }
+  });
+
+  // WAI-ARIA tablist ArrowLeft / ArrowRight / Home / End keyboard navigation
+  document.addEventListener('keydown', function (ev) {
+    const tab = ev.target && ev.target.closest ? ev.target.closest('[role="tab"]') : null;
+    if (!tab) return;
+    const list = tab.closest('[role="tablist"]');
+    if (!list) return;
+    const tabs = Array.from(list.querySelectorAll('[role="tab"]')).filter(function (el) {
+      return !el.disabled && !el.classList.contains('hidden');
+    });
+    const idx = tabs.indexOf(tab);
+    if (idx === -1 || tabs.length < 2) return;
+    let nextIdx = -1;
+    if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+    else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = tabs.length - 1;
+    if (nextIdx >= 0) {
+      ev.preventDefault();
+      tabs[nextIdx].focus();
+      tabs[nextIdx].click();
+    }
+  });
 
   // HTTP-safe clipboard helper (works over plain HTTP loopback/LAN/Tailscale where navigator.clipboard is restricted).
   // Never disables the button during feedback and toggles a trailing NBSP for repeated screen-reader announcements.
@@ -316,6 +393,7 @@
   function activeTheme() {
     return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
   }
+  window.db2wormActiveTheme = activeTheme;
 
   function sanitizePrefLang(val) {
     return val === 'de' ? 'de' : (val === 'en' ? 'en' : null);
@@ -388,6 +466,9 @@
         const nextHref = buildSafeRelativeUrl(raw, null, cleanTheme, false);
         if (nextHref) a.setAttribute('href', nextHref);
       }
+    });
+    document.querySelectorAll('form input[name="theme"]').forEach(function (inp) {
+      inp.value = cleanTheme;
     });
     document.querySelectorAll('form[method="post"], form[method="POST"]').forEach(function (form) {
       const act = form.getAttribute('action');

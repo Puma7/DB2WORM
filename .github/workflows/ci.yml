@@ -407,6 +407,9 @@ jobs:
 
       - name: Smoke-test all 3 DB2WORM binaries
         run: |
+          cargo check --locked -p db2worm-daemon
+          cargo check --locked -p db2worm-restore
+          cargo check --locked -p db2worm-watch
           cargo build --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
           ./target/debug/db2wormd --version
           ./target/debug/db2wormd print-systemd

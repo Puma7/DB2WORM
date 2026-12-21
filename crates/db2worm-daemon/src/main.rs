@@ -539,11 +539,14 @@ fn run_auth_clear_cmd(cfg_path: PathBuf) -> Result<(), Box<dyn std::error::Error
 
 async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn std::error::Error>> {
     match command {
-        Commands::InitConfig {
-            output,
-            data_dir,
-            force,
-        } => run_init_config(output, data_dir, force, op_id),
+        Commands::InitConfig { .. }
+        | Commands::RunService { .. }
+        | Commands::Status { .. }
+        | Commands::Auth { .. }
+        | Commands::PrintSystemd { .. }
+        | Commands::PrintWindowsService { .. } => {
+            unreachable!("sync CLI commands are handled directly in main() before starting Tokio")
+        }
         Commands::Serve { config: cfg_path } => {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             tokio::spawn(async move {
@@ -552,7 +555,6 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             });
             Box::pin(run_daemon_server(cfg_path, op_id, shutdown_rx)).await
         }
-        Commands::RunService { .. } => Ok(()),
         Commands::RunOnce {
             config: cfg_path,
             action,
@@ -805,27 +807,14 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             }
             Ok(())
         }
-        Commands::Status { config, lang, json } => run_status_cmd(config, &lang, json),
-        Commands::Auth { action } => run_auth_cmd(action),
-        Commands::PrintSystemd {
-            binary,
-            config,
-            data_dir,
-        } => {
-            print!("{}", render_systemd_unit(&binary, &config, &data_dir));
-            Ok(())
-        }
-        Commands::PrintWindowsService { binary, config } => {
-            print!("{}", render_windows_service_commands(&binary, &config));
-            Ok(())
-        }
         Commands::SupportBundle {
             config: cfg_path,
             days,
             skip_doctor,
             output,
         } => {
-            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            // Load unvalidated so broken configurations still yield a diagnostic bundle with `config_validation_error`.
+            let mut cfg = DaemonConfig::load_unvalidated(&cfg_path)?;
             anchor_relative_data_dir(&mut cfg, &cfg_path);
             let opts = SupportBundleOptions {
                 window_days: days,
@@ -2939,7 +2928,7 @@ mod tests {
         assert_eq!(settings_resp.status(), reqwest::StatusCode::OK);
         let settings_html = settings_resp.text().await.unwrap();
         let toml_preview = settings_html
-            .split("<pre>")
+            .split("<pre id=\"pre-config-toml\">")
             .nth(1)
             .and_then(|rest| rest.split("</pre>").next())
             .unwrap();

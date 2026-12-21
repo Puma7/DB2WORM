@@ -4,7 +4,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogStore, DatabaseSummary, RestoreTestRecord};
 use db2worm_core::{GIB, Locale, NetworkProfile};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
 use crate::config::{DaemonConfig, OperatingMode, is_loopback_bind};
@@ -15,9 +15,59 @@ use crate::secrets::{SecretSource, resolve_admin_token_with};
 use crate::standby::StandbyStateStore;
 use crate::{is_tailscale_bind, validate_bind_addr_for_profile};
 
+/// Default filename written by the optional `db2worm-watch` auditor (`--state-dir`).
+pub const WATCHER_STATUS_FILENAME: &str = "watcher_status.json";
+/// Hard upper bound on `watcher_status.json` read size to keep daemon status collection O(1) RAM.
+const MAX_WATCHER_STATUS_BYTES: u64 = 512 * 1024;
+
+/// Optional parsed snapshot from `db2worm-watch` (`watcher_status.json`).
+/// Returns `None` whenever no watcher status file exists so standalone daemons stay unaffected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatcherStatusSnapshot {
+    pub checked_at_utc: DateTime<Utc>,
+    #[serde(default)]
+    pub manifests_total: usize,
+    #[serde(default)]
+    pub manifests_verified_now: usize,
+    #[serde(default)]
+    pub worm_readonly_archives: usize,
+    #[serde(default)]
+    pub worm_immutable_archives: usize,
+    #[serde(default)]
+    pub orphaned_archives: usize,
+    #[serde(default)]
+    pub degraded_sidecars: usize,
+    #[serde(default)]
+    pub total_used_bytes: u64,
+    #[serde(default)]
+    pub problems: Vec<String>,
+    pub healthy: bool,
+    #[serde(default)]
+    pub alert_decision: String,
+}
+
+/// Loads the optional `db2worm-watch` status JSON from `cfg.watcher_status_path` (or
+/// `<data_dir>/watcher_status.json` when unset). Silently returns `None` when absent, oversized,
+/// or unreadable so the daemon never requires `db2worm-watch` to be installed.
+#[must_use]
+pub fn load_watcher_status_snapshot(cfg: &DaemonConfig) -> Option<WatcherStatusSnapshot> {
+    let path = cfg
+        .watcher_status_path
+        .clone()
+        .unwrap_or_else(|| cfg.data_dir.join(WATCHER_STATUS_FILENAME));
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WATCHER_STATUS_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<WatcherStatusSnapshot>(&raw).ok()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusDbRow {
     pub database_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub engine: String,
     pub backup_count: usize,
     pub latest_full_utc: Option<DateTime<Utc>>,
@@ -141,6 +191,8 @@ pub struct DaemonStatusReport {
     pub standby_state_error: Option<String>,
     pub latest_upload_benchmark: Option<StatusUploadBenchmarkSummary>,
     pub latest_compression_benchmark: Option<StatusCompressionBenchmarkSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher_status: Option<WatcherStatusSnapshot>,
     pub next_runs: Vec<StatusNextRun>,
 }
 
@@ -358,22 +410,21 @@ where
         standby_state_error,
         latest_upload_benchmark,
         latest_compression_benchmark,
+        watcher_status: load_watcher_status_snapshot(cfg),
         next_runs,
     })
 }
 
 fn summary_to_status_row(s: DatabaseSummary, locale: Locale) -> StatusDbRow {
-    let display = match s
+    let source_id = s
         .source_id
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-    {
-        Some(sid) => format!("{} ({sid})", s.database_name),
-        None => s.database_name,
-    };
+        .map(str::to_string);
     StatusDbRow {
-        database_name: display,
+        database_name: s.database_name,
+        source_id,
         engine: format!("{:?}", s.engine),
         backup_count: s.backup_count,
         latest_full_utc: s.latest_full_utc,
@@ -558,6 +609,32 @@ pub fn render_status_text(
             cb.created_at_utc.format("%Y-%m-%d %H:%M UTC")
         );
     }
+    if let Some(ref ws) = report.watcher_status {
+        let state_label = if ws.healthy {
+            "OK"
+        } else if is_de {
+            "ALARM"
+        } else {
+            "ALERT"
+        };
+        let _ = writeln!(
+            out,
+            "{:<18} {} | {} {} | {} {} | {} {} ({})",
+            "Watcher:",
+            state_label,
+            ws.manifests_total,
+            if is_de { "Manifeste" } else { "manifests" },
+            ws.problems.len(),
+            if is_de { "Probleme" } else { "problems" },
+            ws.degraded_sidecars,
+            if is_de {
+                "Sidecar-Warn."
+            } else {
+                "degraded sidecars"
+            },
+            ws.checked_at_utc.format("%Y-%m-%d %H:%M UTC")
+        );
+    }
     if report.enabled_standby_tasks > 0
         || report.standby_synced_count > 0
         || report.standby_error_count > 0
@@ -599,10 +676,14 @@ pub fn render_status_text(
         );
         let _ = writeln!(out, "{}", "-".repeat(72));
         for db in &report.databases {
+            let display_name = match db.source_id.as_deref() {
+                Some(sid) => format!("{} ({sid})", db.database_name),
+                None => db.database_name.clone(),
+            };
             let _ = writeln!(
                 out,
                 "{:<22} {:<10} {:<18} {:<18} {}",
-                db.database_name,
+                display_name,
                 db.engine,
                 fmt_opt_ts(db.latest_full_utc),
                 fmt_opt_ts(db.recoverable_until_utc),
@@ -633,14 +714,24 @@ pub fn render_status_text(
     }
 
     if report.bind_scope == "loopback" {
+        let port = report
+            .bind_addr
+            .parse::<std::net::SocketAddr>()
+            .map(|a| a.port())
+            .unwrap_or(8742);
+        let os_hint = if cfg!(windows) { "Windows" } else { "Linux" };
         let _ = writeln!(out);
         let _ = writeln!(
             out,
             "{}",
             if is_de {
-                "Remote-Zugriff (Linux): ssh -L 8742:127.0.0.1:8742 <user>@<host>  oder  tailscale serve --bg 8742"
+                format!(
+                    "Remote-Zugriff ({os_hint}): ssh -L {port}:127.0.0.1:{port} <user>@<host>  oder  tailscale serve --bg {port}"
+                )
             } else {
-                "Remote Access (Linux): ssh -L 8742:127.0.0.1:8742 <user>@<host>  or  tailscale serve --bg 8742"
+                format!(
+                    "Remote Access ({os_hint}): ssh -L {port}:127.0.0.1:{port} <user>@<host>  or  tailscale serve --bg {port}"
+                )
             }
         );
     }
@@ -1046,5 +1137,45 @@ mod tests {
             "must select newest compression benchmark, got {}",
             latest_comp.recommended_label
         );
+
+        // Optional watcher_status.json detection + custom loopback port hint + separate source_id
+        assert!(comp_rep.watcher_status.is_none());
+        let ws_path = mig_cfg.data_dir.join(WATCHER_STATUS_FILENAME);
+        std::fs::write(
+            &ws_path,
+            serde_json::json!({
+                "checked_at_utc": now,
+                "manifests_total": 14,
+                "manifests_verified_now": 2,
+                "worm_readonly_archives": 14,
+                "worm_immutable_archives": 14,
+                "orphaned_archives": 0,
+                "degraded_sidecars": 1,
+                "total_used_bytes": 4096,
+                "problems": ["sidecar missing on ERP"],
+                "healthy": false,
+                "alert_decision": "send_new_alert"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        mig_cfg.bind_addr = "127.0.0.1:9942".to_string();
+        let ws_rep = collect_daemon_status_with_env(&mig_cfg, now, Locale::De, |_| None).unwrap();
+        let ws = ws_rep
+            .watcher_status
+            .as_ref()
+            .expect("watcher_status.json must be auto-loaded when present");
+        assert!(!ws.healthy);
+        assert_eq!(ws.manifests_total, 14);
+        assert_eq!(ws.degraded_sidecars, 1);
+        let ws_txt_de =
+            render_status_text(&ws_rep, Path::new("/etc/db2worm/db2worm.toml"), Locale::De);
+        assert!(ws_txt_de.contains("Watcher:"));
+        assert!(ws_txt_de.contains("ALARM"));
+        assert!(ws_txt_de.contains("9942:127.0.0.1:9942"));
+        let ws_txt_en =
+            render_status_text(&ws_rep, Path::new("/etc/db2worm/db2worm.toml"), Locale::En);
+        assert!(ws_txt_en.contains("ALERT"));
+        assert!(ws_txt_en.contains("tailscale serve --bg 9942"));
     }
 }

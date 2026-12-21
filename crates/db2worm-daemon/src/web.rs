@@ -71,8 +71,9 @@ use crate::jobs::{
 };
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
-    check_network_gate, open_configured_storage, parse_smb_transport_encryption_strict,
-    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
+    check_network_gate, open_configured_storage, open_configured_storage_with_s3_override,
+    parse_smb_transport_encryption_strict, run_storage_ab_upload_benchmark_with_options,
+    upload_worm_test_file,
 };
 use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
@@ -86,7 +87,7 @@ use crate::standby::{
     StandbyStateStore, build_standby_restore_plan, collect_host_health_snapshot,
     configured_scripts_dir, validate_script_path_in_root,
 };
-use crate::status::compute_next_runs;
+use crate::status::{compute_next_runs, load_watcher_status_snapshot};
 use crate::updater::{apply_verified_update, check_for_updates, detect_platform_install_mode};
 use crate::{CancelJobOutcome, JobCoordinator};
 
@@ -1026,6 +1027,11 @@ async fn login_submit_handler(
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    // Enforce same-origin headers BEFORE rate-limit tracking so cross-site POSTs cannot
+    // lock out legitimate operators or trigger false brute-force alert storms.
+    if let Err(err) = verify_same_origin_headers(&state, &headers) {
+        return err.into_response();
+    }
     let next_path = sanitize_login_next_path(extract_urlencoded_field(&body, "next").as_deref());
     let Some(expected) = state.admin_token.as_deref() else {
         return Redirect::to(&next_path).into_response();
@@ -1473,6 +1479,8 @@ pub struct SettingsForm {
     pub lzlab_enabled_beta: Option<String>,
     pub lzlab_binary_path: Option<String>,
     pub lzlab_expected_sha256: Option<String>,
+    pub lzlab_max_memory_mib: Option<String>,
+    pub lzlab_audit_threads: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
     pub vendor_profile: Option<String>,
@@ -1488,6 +1496,7 @@ pub struct SettingsForm {
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
     pub s3_bucket: Option<String>,
+    pub s3_object_lock_mode: Option<String>,
     pub subdir: Option<String>,
     pub webhook_url: Option<String>,
     pub webhook_urls: Option<String>,
@@ -1533,6 +1542,8 @@ pub struct StorageTestRequest {
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
     pub s3_bucket: Option<String>,
+    pub s3_access_key_once: Option<String>,
+    pub s3_secret_key_once: Option<String>,
     pub subdir: Option<String>,
 }
 
@@ -1963,6 +1974,13 @@ struct DashboardTemplate {
     hotspare_last_sync: String,
     hotspare_last_checkdb: String,
     hotspare_checkdb_state: String,
+    watcher_present: bool,
+    watcher_healthy: bool,
+    watcher_checked_at: String,
+    watcher_manifests_total: usize,
+    watcher_problems_count: usize,
+    watcher_degraded_sidecars: usize,
+    watcher_summary_detail: String,
     csrf_token: String,
     auth_active: bool,
 }
@@ -2051,6 +2069,7 @@ struct PlanStepView {
     kind: String,
     finished_utc: String,
     archive: String,
+    codec_badge: String,
 }
 
 struct RestoreDbOption {
@@ -2280,6 +2299,8 @@ struct SettingsTemplate {
     cfg_lzlab_enabled_beta: bool,
     cfg_lzlab_binary_path: String,
     cfg_lzlab_expected_sha256: String,
+    cfg_lzlab_max_memory_mib: String,
+    cfg_lzlab_audit_threads: String,
     lzlab_selftest_ok: bool,
     lzlab_selftest_summary: String,
     cfg_network_profile: String,
@@ -2295,6 +2316,7 @@ struct SettingsTemplate {
     cfg_s3_endpoint: String,
     cfg_s3_region: String,
     cfg_s3_bucket: String,
+    cfg_s3_object_lock_mode: String,
     cfg_subdir: String,
     cfg_webhook_urls: String,
     cfg_telegram_chat_id: String,
@@ -3031,6 +3053,7 @@ async fn dashboard_handler(
         host,
         sb_state,
         connections,
+        watcher_snap,
     ) = tokio::task::spawn_blocking(move || {
         let benchmarks = CompressionBenchmarkStore::load(&cfg_bg.data_dir).unwrap_or_default();
         let target_scope = (!cfg_bg.storage.target_id.trim().is_empty())
@@ -3061,6 +3084,7 @@ async fn dashboard_handler(
         let host = st_bg.cached_host_health_snapshot(&cfg_bg);
         let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
         let connections = build_connection_views(&cfg_bg);
+        let watcher_snap = load_watcher_status_snapshot(&cfg_bg);
         (
             summaries,
             samples,
@@ -3070,6 +3094,7 @@ async fn dashboard_handler(
             host,
             sb_state,
             connections,
+            watcher_snap,
         )
     })
     .await
@@ -3083,6 +3108,7 @@ async fn dashboard_handler(
             state.cached_host_health_snapshot(&cfg),
             StandbyStateStore::default(),
             Vec::new(),
+            None,
         )
     });
 
@@ -3408,6 +3434,42 @@ async fn dashboard_handler(
         ),
     };
 
+    let (
+        watcher_present,
+        watcher_healthy,
+        watcher_checked_at,
+        watcher_manifests_total,
+        watcher_problems_count,
+        watcher_degraded_sidecars,
+        watcher_summary_detail,
+    ) = match watcher_snap {
+        Some(ws) => {
+            let detail = ws.problems.first().cloned().unwrap_or_else(|| {
+                if locale == Locale::De {
+                    format!(
+                        "{} Manifeste geprüft ({} schreibgeschützt / {} immutable)",
+                        ws.manifests_total, ws.worm_readonly_archives, ws.worm_immutable_archives
+                    )
+                } else {
+                    format!(
+                        "{} manifests audited ({} read-only / {} immutable)",
+                        ws.manifests_total, ws.worm_readonly_archives, ws.worm_immutable_archives
+                    )
+                }
+            });
+            (
+                true,
+                ws.healthy,
+                ws.checked_at_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
+                ws.manifests_total,
+                ws.problems.len(),
+                ws.degraded_sidecars,
+                detail,
+            )
+        }
+        None => (false, true, String::new(), 0, 0, 0, String::new()),
+    };
+
     let tmpl = DashboardTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -3458,6 +3520,13 @@ async fn dashboard_handler(
         hotspare_last_sync,
         hotspare_last_checkdb,
         hotspare_checkdb_state,
+        watcher_present,
+        watcher_healthy,
+        watcher_checked_at,
+        watcher_manifests_total,
+        watcher_problems_count,
+        watcher_degraded_sidecars,
+        watcher_summary_detail,
         csrf_token: state.csrf_token.clone(),
         auth_active: state.admin_token.is_some(),
     };
@@ -3685,10 +3754,18 @@ fn render_restore_page(
                                     .format("%Y-%m-%d %H:%M:%S")
                                     .to_string(),
                                 archive: manifest.archive_file_name.clone(),
+                                codec_badge: format_manifest_codec_badge(Some(manifest)),
                             });
                             let test_db = format!("{}_RestoreTest", manifest.database_name);
                             let safe_db = sanitize_identifier(&manifest.database_name);
-                            let globals = format!("{safe_db}_globals.sql");
+                            let dump_rel = format!(
+                                "./restore-kit/pg_{}/{}",
+                                manifest.backup_id, manifest.original_file_name
+                            );
+                            let globals = format!(
+                                "./restore-kit/pg_{}/{safe_db}_globals.sql",
+                                manifest.backup_id
+                            );
                             let has_globals = matches!(
                                 manifest.pg_globals_status,
                                 Some(
@@ -3696,13 +3773,31 @@ fn render_restore_page(
                                         | PgGlobalsStatus::IncludedNoRolePasswords
                                 )
                             );
-                            sql_preview = generate_postgres_restore_script(
+                            let uses_lzlab = manifest.archive_codec
+                                == Some(db2worm_core::ArchiveCodec::LzLabV1)
+                                || manifest.recovery_sidecar.is_some();
+                            let prep_cmd = build_restore_prepare_cli_command(
+                                cfg,
+                                &cfg.storage.subdir,
+                                &manifest.database_name,
+                                true,
+                                manifest.source_id.as_deref(),
                                 &test_db,
                                 false,
-                                &manifest.original_file_name,
+                                target_utc,
+                                "./restore-kit",
+                                uses_lzlab,
+                            );
+                            let rendered = generate_postgres_restore_script(
+                                &test_db,
+                                false,
+                                &dump_rel,
                                 has_globals.then_some(globals.as_str()),
                             )
                             .unwrap_or_else(|e| format!("# error: {e}"));
+                            sql_preview = format!(
+                                "# Step 1: Extract & verify native dump from WORM storage:\n#   {prep_cmd}\n\n{rendered}"
+                            );
                         }
                         Err(err) => plan_error = err.to_string(),
                     }
@@ -3714,7 +3809,22 @@ fn render_restore_page(
                             covered_until = plan.covered_until_utc.to_rfc3339();
                             let test_db = format!("{}_RestoreTest", plan.database_name);
                             let mut native_steps = Vec::with_capacity(plan.steps.len());
+                            let mut chain_uses_lzlab = false;
+                            let mut chain_source_id: Option<&str> = None;
                             for (idx, step) in plan.steps.iter().enumerate() {
+                                let matched = manifests
+                                    .iter()
+                                    .find(|m| m.archive_file_name == step.file_path);
+                                if let Some(m) = matched {
+                                    if m.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1)
+                                        || m.recovery_sidecar.is_some()
+                                    {
+                                        chain_uses_lzlab = true;
+                                    }
+                                    if chain_source_id.is_none() {
+                                        chain_source_id = m.source_id.as_deref();
+                                    }
+                                }
                                 plan_steps.push(PlanStepView {
                                     kind: step.backup_kind.as_str().to_string(),
                                     finished_utc: step
@@ -3722,10 +3832,8 @@ fn render_restore_page(
                                         .format("%Y-%m-%d %H:%M:%S")
                                         .to_string(),
                                     archive: step.file_path.clone(),
+                                    codec_badge: format_manifest_codec_badge(matched),
                                 });
-                                let matched = manifests
-                                    .iter()
-                                    .find(|m| m.archive_file_name == step.file_path);
                                 let native_path = if let Some(m) = matched {
                                     format!(
                                         r"C:\DB2WORM-Restore\step_{idx:03}_{}\{}",
@@ -3782,12 +3890,20 @@ fn render_restore_page(
                             } else {
                                 ""
                             };
+                            let prep_cmd = build_restore_prepare_cli_command(
+                                cfg,
+                                &cfg.storage.subdir,
+                                &plan.database_name,
+                                false,
+                                chain_source_id,
+                                &test_db,
+                                false,
+                                target_utc,
+                                r"C:\DB2WORM-Restore",
+                                chain_uses_lzlab,
+                            );
                             sql_preview = format!(
-                                "{dst_warn}-- Step 1: Extract & verify native files using:\n--   db2worm-restore prepare --database \"{}\" --output-dir C:\\DB2WORM-Restore{}\n\n{rendered}",
-                                plan.database_name,
-                                target_utc
-                                    .map(|t| format!(" --stop-at {}", t.to_rfc3339()))
-                                    .unwrap_or_default()
+                                "{dst_warn}-- Step 1: Extract & verify native files using:\n--   {prep_cmd}\n\n{rendered}"
                             );
                         }
                         Err(err) => plan_error = err.to_string(),
@@ -4292,6 +4408,28 @@ async fn save_settings_handler(
         )? {
             candidate.schedule.restore_test_minute_utc = v;
         }
+        if let Some(raw_mem) = form.lzlab_max_memory_mib.as_deref() {
+            let trimmed = raw_mem.trim();
+            candidate.lzlab.max_memory_mib = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.parse::<u64>().map_err(|_| {
+                    "lzlab_max_memory_mib must be a positive integer in MiB".to_string()
+                })?)
+            };
+        }
+        if let Some(raw_at) = form.lzlab_audit_threads.as_deref() {
+            let trimmed = raw_at.trim();
+            candidate.lzlab.audit_threads = if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .parse::<u8>()
+                        .map_err(|_| "lzlab_audit_threads must be 1 or 2".to_string())?,
+                )
+            };
+        }
         Ok(())
     })();
     if let Err(err) = parsed_numbers {
@@ -4389,6 +4527,14 @@ async fn save_settings_handler(
     }
     if form.s3_bucket.is_some() {
         candidate.storage.s3_bucket = clean_opt(form.s3_bucket);
+    }
+    if let Some(raw_lock) = form.s3_object_lock_mode.as_deref() {
+        candidate.storage.s3_object_lock_mode = match raw_lock.trim().to_ascii_lowercase().as_str()
+        {
+            "governance" => Some(db2worm_storage::S3ObjectLockMode::Governance),
+            "compliance" => Some(db2worm_storage::S3ObjectLockMode::Compliance),
+            _ => None,
+        };
     }
     if let Some(st) = form.storage_type.as_deref().map(str::trim) {
         match st.to_ascii_lowercase().as_str() {
@@ -5431,6 +5577,8 @@ async fn test_storage_connection_handler(
         .smb_password_once
         .filter(|s| !s.is_empty())
         .map(SecretString::new);
+    let s3_ak_once = clean_opt(req.s3_access_key_once).map(SecretString::new);
+    let s3_sk_once = clean_opt(req.s3_secret_key_once).map(SecretString::new);
     let smb_pw = if let Some(pw) = smb_pw_once.clone() {
         Some(pw)
     } else if same_smb_target {
@@ -5445,12 +5593,23 @@ async fn test_storage_connection_handler(
 
     let outcome: Result<(String, Vec<String>), String> = async {
         // Prevent sending stored daemon env credentials to arbitrary unsaved hosts (#92).
+        let s3_keys_once = match (s3_ak_once.as_ref(), s3_sk_once.as_ref()) {
+            (Some(ak), Some(sk)) => Some((ak, sk)),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(
+                    "Provide both one-time S3 Access Key and S3 Secret Key together to test an unsaved S3 endpoint."
+                        .to_string(),
+                );
+            }
+            (None, None) => None,
+        };
         if test_cfg.storage.local_path.is_none()
             && test_cfg.storage.s3_endpoint.is_some()
             && !same_s3_target
+            && s3_keys_once.is_none()
         {
             return Err(
-                "S3 endpoint/bucket differs from saved configuration; save settings first before testing with daemon S3 env credentials (#92)."
+                "S3 endpoint/bucket differs from saved configuration; enter one-time S3 Access & Secret Keys or save settings first so stored daemon S3 keys are never sent to an unsaved host (#92)."
                     .to_string(),
             );
         }
@@ -5521,9 +5680,13 @@ async fn test_storage_connection_handler(
             count
         } else {
             let is_s3 = test_cfg.storage.s3_endpoint.is_some();
-            let backend = open_configured_storage(&test_cfg, smb_pw.as_ref())
-                .await
-                .map_err(|e| e.to_string())?;
+            let backend = open_configured_storage_with_s3_override(
+                &test_cfg,
+                smb_pw.as_ref(),
+                s3_keys_once,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             let list_res = match backend.list_dir(&clean_base).await {
                 Ok(entries) => Ok(entries.len()),
                 Err(db2worm_storage::StorageError::NotFound(_))
@@ -5570,9 +5733,14 @@ async fn test_storage_connection_handler(
     .await;
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let redact_all = |raw: &str| {
+        let s1 = redact_secret(raw, smb_pw.as_ref());
+        let s2 = redact_secret(&s1, s3_ak_once.as_ref());
+        redact_secret(&s2, s3_sk_once.as_ref())
+    };
     match outcome {
         Ok((summary, warnings)) => {
-            let safe_summary = redact_secret(&summary, smb_pw.as_ref());
+            let safe_summary = redact_all(&summary);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -5591,7 +5759,7 @@ async fn test_storage_connection_handler(
             .into_response()
         }
         Err(raw_err) => {
-            let safe_err = redact_secret(&raw_err, smb_pw.as_ref());
+            let safe_err = redact_all(&raw_err);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -5794,12 +5962,12 @@ async fn benchmark_storage_upload_handler(
 /// ordered newest-first, loaded from `data_dir/upload_benchmarks.json`.
 async fn benchmark_storage_upload_history_handler(State(state): State<Arc<AppState>>) -> Response {
     let data_dir = state.config_arc().data_dir.clone();
-    let history = tokio::task::spawn_blocking(move || {
-        UploadBenchmarkStore::load(&data_dir).unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default();
-    let history_newest_first: Vec<UploadAbBenchmarkReport> = history.into_iter().rev().collect();
+    let history_newest_first: Vec<UploadAbBenchmarkReport> =
+        tokio::task::spawn_blocking(move || {
+            UploadBenchmarkStore::load_newest_first(&data_dir).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({
         "ok": true,
         "history": history_newest_first,
@@ -8789,6 +8957,16 @@ fn render_settings_page(
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
         cfg_lzlab_expected_sha256: cfg.lzlab.expected_sha256.clone().unwrap_or_default(),
+        cfg_lzlab_max_memory_mib: cfg
+            .lzlab
+            .max_memory_mib
+            .map(|m| m.to_string())
+            .unwrap_or_default(),
+        cfg_lzlab_audit_threads: cfg
+            .lzlab
+            .audit_threads
+            .map(|t| t.to_string())
+            .unwrap_or_default(),
         lzlab_selftest_ok,
         lzlab_selftest_summary,
         cfg_network_profile: match cfg.network_profile {
@@ -8813,6 +8991,12 @@ fn render_settings_page(
         cfg_s3_endpoint: cfg.storage.s3_endpoint.clone().unwrap_or_default(),
         cfg_s3_region: cfg.storage.s3_region.clone().unwrap_or_default(),
         cfg_s3_bucket: cfg.storage.s3_bucket.clone().unwrap_or_default(),
+        cfg_s3_object_lock_mode: match cfg.storage.s3_object_lock_mode {
+            Some(db2worm_storage::S3ObjectLockMode::Governance) => "governance",
+            Some(db2worm_storage::S3ObjectLockMode::Compliance) => "compliance",
+            None => "",
+        }
+        .to_string(),
         cfg_subdir: cfg.storage.subdir.clone(),
         cfg_webhook_urls: cfg.notify.webhook_urls.join("\n"),
         cfg_telegram_chat_id,
@@ -11006,11 +11190,10 @@ async fn save_restore_task_handler(
             .unwrap_or_else(|| current.storage.subdir.clone()),
         target_connection_id: get_s("target_connection_id").unwrap_or_default(),
         target_database_name: get_s("target_database_name"),
-        restore_mode: match get_s("restore_mode").as_deref() {
-            Some("no_recovery") => RestoreMirrorMode::NoRecovery,
-            Some("standby") => RestoreMirrorMode::Standby,
-            _ => RestoreMirrorMode::Recovery,
-        },
+        restore_mode: RestoreMirrorMode::parse_or_default(
+            get_s("restore_mode").as_deref(),
+            RestoreMirrorMode::Recovery,
+        ),
         relocate_data_dir: get_s("relocate_data_dir").map(PathBuf::from),
         overwrite_existing: get_b("overwrite_existing"),
         run_after_backup: get_b("run_after_backup"),
@@ -11664,6 +11847,8 @@ struct SetupTemplate {
     cfg_s3_endpoint: String,
     cfg_s3_region: String,
     cfg_s3_bucket: String,
+    s3_access_key_env: String,
+    s3_secret_key_env: String,
     cfg_local_path: String,
     cfg_subdir: String,
     cfg_quota_gb: u64,
@@ -11923,6 +12108,22 @@ async fn setup_wizards_handler(
             .clone()
             .unwrap_or_else(|| "us-east-1".to_string()),
         cfg_s3_bucket: cfg_for_bg.storage.s3_bucket.clone().unwrap_or_default(),
+        s3_access_key_env: cfg_for_bg
+            .storage
+            .s3_access_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DB2WORM_S3_ACCESS_KEY")
+            .to_string(),
+        s3_secret_key_env: cfg_for_bg
+            .storage
+            .s3_secret_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DB2WORM_S3_SECRET_KEY")
+            .to_string(),
         cfg_local_path: cfg_for_bg
             .storage
             .local_path
@@ -12484,6 +12685,8 @@ struct WizardReconstructRequest {
     s3_endpoint: Option<String>,
     s3_region: Option<String>,
     s3_bucket: Option<String>,
+    s3_access_key_once: Option<String>,
+    s3_secret_key_once: Option<String>,
     subdir: Option<String>,
 }
 
@@ -12494,6 +12697,130 @@ struct WizardReconstructResponse {
     reconstructed_count: usize,
     databases: Vec<WizardCatalogDb>,
     operation_id: String,
+}
+
+#[derive(Debug, Default)]
+struct WizardStorageOverrideInput {
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    local_path: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
+    subdir: Option<String>,
+}
+
+/// Applies transient Wizard storage overrides onto a cloned `DaemonConfig` without mutating
+/// saved `db2worm.toml`, keeping reconstruct, plan CLI generation, and live disaster execution
+/// consistent across SMB3, S3, and Local targets.
+fn apply_wizard_storage_override(cfg: &mut DaemonConfig, input: WizardStorageOverrideInput) {
+    if let Some(np) = clean_opt(input.network_profile) {
+        cfg.network_profile = match np.as_str() {
+            "offline_lan" => NetworkProfile::OfflineLan,
+            _ => NetworkProfile::TailscaleStrict,
+        };
+    }
+    if input.tailscale_target_ip.is_some() {
+        cfg.tailscale_target_ip = clean_opt(input.tailscale_target_ip);
+    }
+    if input.smb_unc.is_some() {
+        cfg.storage.smb_unc = clean_opt(input.smb_unc);
+    }
+    if input.smb_username.is_some() {
+        cfg.storage.smb_username = clean_opt(input.smb_username);
+    }
+    if input.local_path.is_some() {
+        cfg.storage.local_path = clean_opt(input.local_path).map(PathBuf::from);
+    }
+    if input.s3_endpoint.is_some() {
+        cfg.storage.s3_endpoint = clean_opt(input.s3_endpoint);
+    }
+    if input.s3_region.is_some() {
+        cfg.storage.s3_region = clean_opt(input.s3_region);
+    }
+    if input.s3_bucket.is_some() {
+        cfg.storage.s3_bucket = clean_opt(input.s3_bucket);
+    }
+    if let Some(st) = clean_opt(input.storage_type) {
+        match st.as_str() {
+            "smb" => {
+                cfg.storage.local_path = None;
+                cfg.storage.s3_endpoint = None;
+                cfg.storage.s3_region = None;
+                cfg.storage.s3_bucket = None;
+            }
+            "s3" => {
+                cfg.storage.local_path = None;
+                cfg.storage.smb_unc = None;
+                cfg.storage.smb_username = None;
+            }
+            "local" => {
+                cfg.storage.smb_unc = None;
+                cfg.storage.smb_username = None;
+                cfg.storage.s3_endpoint = None;
+                cfg.storage.s3_region = None;
+                cfg.storage.s3_bucket = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(raw_sub) = input.subdir {
+        cfg.storage.subdir = raw_sub.trim().to_string();
+    }
+    if cfg.network_profile == NetworkProfile::TailscaleStrict && cfg.tailscale_target_ip.is_none() {
+        cfg.tailscale_target_ip = extract_tailscale_ip_from_storage(&cfg.storage);
+    }
+    // Fail-safe tighten SMB3 encryption if the override moved away from TailscaleStrict or a literal Tailscale IP.
+    if cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
+        && crate::pipeline::effective_smb_require_encryption(cfg)
+    {
+        cfg.storage.smb_transport_encryption = SmbTransportEncryption::Required;
+    }
+}
+
+/// Returns `(same_smb, same_s3)` comparing an overridden candidate storage target against the
+/// persisted `db2worm.toml` config for `#92` credential anti-exfiltration enforcement.
+fn wizard_storage_matches_saved(candidate: &DaemonConfig, saved: &DaemonConfig) -> (bool, bool) {
+    let saved_is_local = saved.storage.local_path.is_some();
+    let saved_is_s3 = !saved_is_local
+        && saved
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    let saved_is_smb = !saved_is_local && !saved_is_s3;
+
+    let same_smb = saved_is_smb
+        && candidate.storage.local_path.is_none()
+        && candidate.storage.s3_endpoint.is_none()
+        && candidate
+            .storage
+            .smb_unc
+            .as_deref()
+            .map(str::trim)
+            .zip(saved.storage.smb_unc.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b));
+    let same_s3 = saved_is_s3
+        && candidate.storage.local_path.is_none()
+        && candidate
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .zip(saved.storage.s3_endpoint.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+        && candidate
+            .storage
+            .s3_bucket
+            .as_deref()
+            .map(str::trim)
+            .zip(saved.storage.s3_bucket.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| !a.is_empty() && a == b);
+    (same_smb, same_s3)
 }
 
 async fn wizard_reconstruct_handler(
@@ -12508,83 +12835,24 @@ async fn wizard_reconstruct_handler(
     let saved_cfg = state.config_snapshot();
     let mut scan_cfg = saved_cfg.clone();
 
-    if let Some(np) = clean_opt(req.network_profile) {
-        scan_cfg.network_profile = match np.as_str() {
-            "offline_lan" => NetworkProfile::OfflineLan,
-            _ => NetworkProfile::TailscaleStrict,
-        };
-    }
-    if req.tailscale_target_ip.is_some() {
-        scan_cfg.tailscale_target_ip = clean_opt(req.tailscale_target_ip);
-    }
-    if req.smb_unc.is_some() {
-        scan_cfg.storage.smb_unc = clean_opt(req.smb_unc);
-    }
-    if req.smb_username.is_some() {
-        scan_cfg.storage.smb_username = clean_opt(req.smb_username);
-    }
-    if req.local_path.is_some() {
-        scan_cfg.storage.local_path = clean_opt(req.local_path).map(PathBuf::from);
-    }
-    if req.s3_endpoint.is_some() {
-        scan_cfg.storage.s3_endpoint = clean_opt(req.s3_endpoint);
-    }
-    if req.s3_region.is_some() {
-        scan_cfg.storage.s3_region = clean_opt(req.s3_region);
-    }
-    if req.s3_bucket.is_some() {
-        scan_cfg.storage.s3_bucket = clean_opt(req.s3_bucket);
-    }
-    if let Some(st) = clean_opt(req.storage_type) {
-        match st.as_str() {
-            "smb" => {
-                scan_cfg.storage.local_path = None;
-                scan_cfg.storage.s3_endpoint = None;
-                scan_cfg.storage.s3_bucket = None;
-            }
-            "s3" => {
-                scan_cfg.storage.local_path = None;
-                scan_cfg.storage.smb_unc = None;
-            }
-            "local" => {
-                scan_cfg.storage.smb_unc = None;
-                scan_cfg.storage.s3_endpoint = None;
-                scan_cfg.storage.s3_bucket = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(raw_sub) = req.subdir {
-        scan_cfg.storage.subdir = raw_sub.trim().to_string();
-    }
-    if scan_cfg.network_profile == NetworkProfile::TailscaleStrict
-        && scan_cfg.tailscale_target_ip.is_none()
-    {
-        scan_cfg.tailscale_target_ip = extract_tailscale_ip_from_storage(&scan_cfg.storage);
-    }
+    apply_wizard_storage_override(
+        &mut scan_cfg,
+        WizardStorageOverrideInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            local_path: req.local_path,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            subdir: req.subdir,
+        },
+    );
 
     // Anti-exfiltration guard (#92): never send stored vault/env SMB or S3 credentials to an unsaved target!
-    let same_smb = scan_cfg
-        .storage
-        .smb_unc
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-    let same_s3 = scan_cfg
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-        && scan_cfg
-            .storage
-            .s3_bucket
-            .as_deref()
-            .map(str::trim)
-            .zip(saved_cfg.storage.s3_bucket.as_deref().map(str::trim))
-            .is_some_and(|(a, b)| a == b);
+    let (same_smb, same_s3) = wizard_storage_matches_saved(&scan_cfg, &saved_cfg);
 
     let pw_once = req
         .smb_password_once
@@ -12592,11 +12860,31 @@ async fn wizard_reconstruct_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(SecretString::new);
+    let s3_ak_once = clean_opt(req.s3_access_key_once).map(SecretString::new);
+    let s3_sk_once = clean_opt(req.s3_secret_key_once).map(SecretString::new);
+    let s3_keys_once = match (s3_ak_once.as_ref(), s3_sk_once.as_ref()) {
+        (Some(ak), Some(sk)) => Some((ak, sk)),
+        (Some(_), None) | (None, Some(_)) => {
+            return Json(WizardReconstructResponse {
+                ok: false,
+                summary: "Provide both one-time S3 Access Key and Secret Key together before scanning an unsaved S3 endpoint.".to_string(),
+                reconstructed_count: 0,
+                databases: Vec::new(),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+        (None, None) => None,
+    };
 
-    if scan_cfg.storage.local_path.is_none() && scan_cfg.storage.s3_endpoint.is_some() && !same_s3 {
+    if scan_cfg.storage.local_path.is_none()
+        && scan_cfg.storage.s3_endpoint.is_some()
+        && !same_s3
+        && s3_keys_once.is_none()
+    {
         return Json(WizardReconstructResponse {
             ok: false,
-            summary: "S3 target differs from saved configuration — save storage settings first before scanning with stored S3 keys (#92).".to_string(),
+            summary: "S3 target differs from saved configuration — enter one-time S3 Access & Secret Keys or save storage settings first before scanning with stored S3 keys (#92).".to_string(),
             reconstructed_count: 0,
             databases: Vec::new(),
             operation_id: op_id.to_string(),
@@ -12638,20 +12926,25 @@ async fn wizard_reconstruct_handler(
         pw_once.clone()
     };
 
-    let backend = match open_configured_storage(&scan_cfg, smb_pw.as_ref()).await {
-        Ok(b) => b,
-        Err(err) => {
-            let safe = redact_secret(&err.to_string(), smb_pw.as_ref());
-            return Json(WizardReconstructResponse {
-                ok: false,
-                summary: format!("Storage connection failed: {safe}"),
-                reconstructed_count: 0,
-                databases: Vec::new(),
-                operation_id: op_id.to_string(),
-            })
-            .into_response();
-        }
-    };
+    let backend =
+        match open_configured_storage_with_s3_override(&scan_cfg, smb_pw.as_ref(), s3_keys_once)
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                let safe1 = redact_secret(&err.to_string(), smb_pw.as_ref());
+                let safe2 = redact_secret(&safe1, s3_ak_once.as_ref());
+                let safe = redact_secret(&safe2, s3_sk_once.as_ref());
+                return Json(WizardReconstructResponse {
+                    ok: false,
+                    summary: format!("Storage connection failed: {safe}"),
+                    reconstructed_count: 0,
+                    databases: Vec::new(),
+                    operation_id: op_id.to_string(),
+                })
+                .into_response();
+            }
+        };
 
     let subdir = scan_cfg.storage.subdir.clone();
     let scan_res = reconstruct_all_timelines_with_diagnostics(backend.as_ref(), &subdir).await;
@@ -13565,10 +13858,10 @@ async fn wizard_apply_hotspare_handler(
         candidate.encrypt_archives = enc;
     }
 
-    let mode = match clean_opt(req.standby_mode).as_deref() {
-        Some("norecovery") => RestoreMirrorMode::NoRecovery,
-        _ => RestoreMirrorMode::Standby,
-    };
+    let mode = RestoreMirrorMode::parse_or_default(
+        clean_opt(req.standby_mode).as_deref(),
+        RestoreMirrorMode::Standby,
+    );
     let source_database = clean_opt(req.source_database).unwrap_or_else(|| "*".to_string());
     let target_database_name = clean_opt(req.target_database_name);
     if let Some(t_conn) = candidate
@@ -13701,6 +13994,15 @@ struct WizardDisasterPlanRequest {
     stop_at_utc: Option<String>,
     target_database: Option<String>,
     allow_overwrite: Option<bool>,
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    local_path: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -13709,6 +14011,137 @@ struct WizardDisasterPlanStep {
     finished_utc: String,
     archive_file_name: String,
     archive_size_bytes: u64,
+    codec_badge: String,
+}
+
+/// Formats a concise archive codec + optional LZLab parity sidecar badge for restore plans.
+fn format_manifest_codec_badge(manifest: Option<&db2worm_core::BackupManifest>) -> String {
+    let Some(m) = manifest else {
+        return "7z".to_string();
+    };
+    let base = match m.archive_codec {
+        Some(db2worm_core::ArchiveCodec::LzLabV1) => "LZLab (.lzl)",
+        Some(db2worm_core::ArchiveCodec::Zip) => "ZIP",
+        Some(db2worm_core::ArchiveCodec::None) => "Raw",
+        Some(db2worm_core::ArchiveCodec::SevenZip) => "7z",
+        None => {
+            let lower = m.archive_file_name.to_ascii_lowercase();
+            if lower.ends_with(".lzl") {
+                "LZLab (.lzl)"
+            } else if lower.ends_with(".zip") {
+                "ZIP"
+            } else if lower.ends_with(".7z") {
+                "7z"
+            } else {
+                "Raw"
+            }
+        }
+    };
+    match m.recovery_sidecar.as_ref() {
+        Some(sc) => {
+            let ext = match sc.format {
+                db2worm_core::RecoverySidecarFormat::Lzrf01 => ".lzf",
+                db2worm_core::RecoverySidecarFormat::Lzlr01 => ".lzr",
+            };
+            format!("{base} + {ext} K{}", sc.parity_k)
+        }
+        None => base.to_string(),
+    }
+}
+
+/// Shared single-source-of-truth builder for `db2worm-restore prepare` CLI commands rendered on
+/// both `/restore` and Setup Wizard 3 (Disaster Recovery), including storage flags and LZLab pins.
+#[allow(clippy::too_many_arguments)]
+fn build_restore_prepare_cli_command(
+    cfg: &DaemonConfig,
+    subdir: &str,
+    db_name: &str,
+    is_pg: bool,
+    source_id: Option<&str>,
+    target_db: &str,
+    allow_overwrite: bool,
+    stop_at_utc: Option<DateTime<Utc>>,
+    output_dir: &str,
+    chain_uses_lzlab: bool,
+) -> String {
+    // Literal POSIX single-quoting prevents `$VAR`, `$(...)`, backtick, and backslash expansion
+    // (matching `db2worm-restore/src/engine.rs` shell quoting and stripping any control chars).
+    let cli_quote = |raw: &str| {
+        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+        format!("'{}'", clean.replace('\'', "'\"'\"'"))
+    };
+    let storage_cli_flag = if let Some(ref p) = cfg.storage.local_path {
+        format!("--local-dir {}", cli_quote(&p.display().to_string()))
+    } else if let Some(ref ep) = cfg.storage.s3_endpoint {
+        let region = cfg
+            .storage
+            .s3_region
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or("us-east-1");
+        format!(
+            "--s3-endpoint {} --s3-region {} --s3-bucket {}",
+            cli_quote(ep),
+            cli_quote(region),
+            cli_quote(cfg.storage.s3_bucket.as_deref().unwrap_or_default())
+        )
+    } else {
+        format!(
+            "--smb-unc {} --smb-user {}",
+            cli_quote(cfg.storage.smb_unc.as_deref().unwrap_or_default()),
+            cli_quote(cfg.storage.smb_username.as_deref().unwrap_or_default())
+        )
+    };
+    let source_flag = match source_id {
+        Some("") => " --source-id ''".to_string(),
+        Some(s) => format!(" --source-id {}", cli_quote(s)),
+        None => String::new(),
+    };
+    let overwrite_flag = if allow_overwrite {
+        " --allow-overwrite"
+    } else {
+        ""
+    };
+    let stop_flag = stop_at_utc
+        .map(|ts| {
+            format!(
+                " --stop-at {}",
+                cli_quote(&ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+            )
+        })
+        .unwrap_or_default();
+    let engine_cli_flag = if is_pg {
+        " --engine postgres"
+    } else {
+        " --engine mssql"
+    };
+    let include_lzlab =
+        chain_uses_lzlab || cfg.lzlab.enabled_beta || cfg.lzlab.binary_path.is_some();
+    let mut lzlab_flags = String::new();
+    if include_lzlab {
+        if let Some(ref bin) = cfg.lzlab.binary_path {
+            let s = bin.display().to_string();
+            if !s.trim().is_empty() {
+                lzlab_flags.push_str(&format!(" --lzlab-bin {}", cli_quote(&s)));
+            }
+        }
+        if let Some(sha) = cfg
+            .lzlab
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lzlab_flags.push_str(&format!(" --lzlab-sha256 {}", cli_quote(sha)));
+        }
+    }
+    format!(
+        "db2worm-restore {storage_cli_flag} --subdir {} prepare --database {}{engine_cli_flag}{source_flag} --target-db {}{overwrite_flag}{stop_flag}{lzlab_flags} --output-dir {}",
+        cli_quote(subdir),
+        cli_quote(db_name),
+        cli_quote(target_db),
+        cli_quote(output_dir),
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -13735,6 +14168,22 @@ async fn wizard_disaster_plan_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
+    let mut plan_cfg = cfg.clone();
+    apply_wizard_storage_override(
+        &mut plan_cfg,
+        WizardStorageOverrideInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            local_path: req.local_path,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            subdir: None,
+        },
+    );
     let db_name = req.database.trim().to_string();
     if db_name.is_empty() {
         return Json(WizardDisasterPlanResponse {
@@ -13979,62 +14428,20 @@ async fn wizard_disaster_plan_handler(
         clean_opt(req.target_database).unwrap_or_else(|| format!("{db_name}_Recovered"));
     let allow_overwrite = req.allow_overwrite.unwrap_or(false);
 
-    // Literal POSIX single-quoting prevents `$VAR`, `$(...)`, backtick, and backslash expansion
-    // (matching `db2worm-restore/src/engine.rs` shell quoting and stripping any control chars).
-    let cli_quote = |raw: &str| {
-        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
-        format!("'{}'", clean.replace('\'', "'\"'\"'"))
-    };
-    let storage_cli_flag = if let Some(ref p) = cfg.storage.local_path {
-        format!("--local-dir {}", cli_quote(&p.display().to_string()))
-    } else if let Some(ref ep) = cfg.storage.s3_endpoint {
-        let region = cfg
-            .storage
-            .s3_region
-            .as_deref()
-            .filter(|r| !r.trim().is_empty())
-            .unwrap_or("us-east-1");
-        format!(
-            "--s3-endpoint {} --s3-region {} --s3-bucket {}",
-            cli_quote(ep),
-            cli_quote(region),
-            cli_quote(cfg.storage.s3_bucket.as_deref().unwrap_or_default())
-        )
-    } else {
-        format!(
-            "--smb-unc {} --smb-user {}",
-            cli_quote(cfg.storage.smb_unc.as_deref().unwrap_or_default()),
-            cli_quote(cfg.storage.smb_username.as_deref().unwrap_or_default())
-        )
-    };
-    let source_flag = match raw_source_id_for_cli.as_deref() {
-        Some("") => " --source-id ''".to_string(),
-        Some(s) => format!(" --source-id {}", cli_quote(s)),
-        None => String::new(),
-    };
-    let overwrite_flag = if allow_overwrite {
-        " --allow-overwrite"
-    } else {
-        ""
-    };
-    let stop_flag = target_utc
-        .map(|ts| {
-            format!(
-                " --stop-at {}",
-                cli_quote(&ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
-            )
-        })
-        .unwrap_or_default();
-    let engine_cli_flag = if is_pg {
-        " --engine postgres"
-    } else {
-        " --engine mssql"
-    };
-    let cli_command = format!(
-        "db2worm-restore {storage_cli_flag} --subdir {} prepare --database {}{engine_cli_flag}{source_flag} --target-db {}{overwrite_flag}{stop_flag} --output-dir ./restore-kit",
-        cli_quote(&plan_subdir),
-        cli_quote(&db_name),
-        cli_quote(&target_db),
+    let chain_uses_lzlab = manifests.iter().any(|m| {
+        m.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1) || m.recovery_sidecar.is_some()
+    });
+    let cli_command = build_restore_prepare_cli_command(
+        &plan_cfg,
+        &plan_subdir,
+        &db_name,
+        is_pg,
+        raw_source_id_for_cli.as_deref(),
+        &target_db,
+        allow_overwrite,
+        target_utc,
+        "./restore-kit",
+        chain_uses_lzlab,
     );
 
     let is_system_target = matches!(
@@ -14086,6 +14493,7 @@ async fn wizard_disaster_plan_handler(
                     finished_utc: m.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
                     archive_file_name: m.archive_file_name.clone(),
                     archive_size_bytes: m.archive_size_bytes,
+                    codec_badge: format_manifest_codec_badge(Some(m)),
                 }];
                 Json(WizardDisasterPlanResponse {
                     ok: true,
@@ -14148,6 +14556,7 @@ async fn wizard_disaster_plan_handler(
                             .to_string(),
                         archive_file_name: arch,
                         archive_size_bytes: size,
+                        codec_badge: format_manifest_codec_badge(matched),
                     });
                     // Match `stage_and_decrypt_chain_with_options`'s per-step folder layout so
                     // repeated `<db>_LOG.trn` native filenames never overwrite each other (#6).
@@ -14283,7 +14692,19 @@ struct WizardDisasterExecuteRequest {
     allow_overwrite: Option<bool>,
     confirm_overwrite: Option<bool>,
     run_checkdb: Option<bool>,
+    relocate_data_dir: Option<String>,
+    storage_type: Option<String>,
+    network_profile: Option<String>,
+    tailscale_target_ip: Option<String>,
+    smb_unc: Option<String>,
+    smb_username: Option<String>,
+    local_path: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
     smb_password_once: Option<String>,
+    s3_access_key_once: Option<String>,
+    s3_secret_key_once: Option<String>,
     archive_password_once: Option<String>,
 }
 
@@ -14398,6 +14819,123 @@ async fn wizard_disaster_execute_handler(
             .into_response();
         }
     };
+
+    let has_storage_override = req.storage_type.is_some()
+        || req.network_profile.is_some()
+        || req.tailscale_target_ip.is_some()
+        || req.smb_unc.is_some()
+        || req.smb_username.is_some()
+        || req.local_path.is_some()
+        || req.s3_endpoint.is_some()
+        || req.s3_region.is_some()
+        || req.s3_bucket.is_some();
+
+    let mut exec_cfg = cfg.clone();
+    apply_wizard_storage_override(
+        &mut exec_cfg,
+        WizardStorageOverrideInput {
+            storage_type: req.storage_type,
+            network_profile: req.network_profile,
+            tailscale_target_ip: req.tailscale_target_ip,
+            smb_unc: req.smb_unc,
+            smb_username: req.smb_username,
+            local_path: req.local_path,
+            s3_endpoint: req.s3_endpoint,
+            s3_region: req.s3_region,
+            s3_bucket: req.s3_bucket,
+            subdir: Some(subdir.clone()),
+        },
+    );
+
+    if exec_cfg.storage.local_path.is_none()
+        && exec_cfg.storage.s3_endpoint.is_none()
+        && exec_cfg.storage.smb_unc.is_none()
+    {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: "Select a WORM storage target (SMB UNC, S3 endpoint/bucket, or local path) in Step 1 before executing live disaster restore.".to_string(),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    if let Err(err) = exec_cfg.validate_smb_transport_policy() {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: format!("Storage transport security policy blocked disaster restore: {err}"),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    let smb_once = clean_opt(req.smb_password_once).map(SecretString::new);
+    let s3_ak_once = clean_opt(req.s3_access_key_once).map(SecretString::new);
+    let s3_sk_once = clean_opt(req.s3_secret_key_once).map(SecretString::new);
+    let s3_keys_once = match (s3_ak_once, s3_sk_once) {
+        (Some(ak), Some(sk)) => Some((ak, sk)),
+        (Some(_), None) | (None, Some(_)) => {
+            return Json(WizardDisasterExecuteResponse {
+                ok: false,
+                summary: "Provide both one-time S3 Access Key and Secret Key together before starting live disaster restore against an S3 endpoint.".to_string(),
+                job_id: None,
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+        (None, None) => None,
+    };
+    let arch_once = clean_opt(req.archive_password_once).map(SecretString::new);
+
+    // Anti-exfiltration guard (#92): never send stored vault/env SMB or S3 credentials to an unsaved target!
+    let (same_smb, same_s3) = wizard_storage_matches_saved(&exec_cfg, &cfg);
+    if exec_cfg.storage.local_path.is_none()
+        && exec_cfg.storage.s3_endpoint.is_some()
+        && !same_s3
+        && s3_keys_once.is_none()
+    {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: "S3 target differs from saved configuration — enter one-time S3 Access & Secret Keys or save storage settings first before starting live disaster restore (#92).".to_string(),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    if exec_cfg.storage.local_path.is_none()
+        && exec_cfg.storage.s3_endpoint.is_none()
+        && exec_cfg.storage.smb_unc.is_some()
+        && !same_smb
+        && smb_once.is_none()
+    {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: "SMB target differs from saved configuration — enter a one-time SMB password or save storage settings first before starting live disaster restore (#92).".to_string(),
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    let storage_override = if has_storage_override || s3_keys_once.is_some() {
+        let allow_stored_storage_secrets = if exec_cfg.storage.local_path.is_some() {
+            false
+        } else if exec_cfg.storage.s3_endpoint.is_some() {
+            same_s3 && s3_keys_once.is_none()
+        } else {
+            same_smb
+        };
+        Some(crate::DisasterStorageOverride {
+            network_profile: exec_cfg.network_profile,
+            tailscale_target_ip: exec_cfg.tailscale_target_ip,
+            storage: exec_cfg.storage,
+            allow_stored_storage_secrets,
+            s3_keys_override: s3_keys_once,
+        })
+    } else {
+        None
+    };
+
     let dr_req = DisasterRestoreRequest {
         source_database: source_db.clone(),
         // Preserve `Some("")` for explicit legacy untagged timelines vs `None` (requires unique source).
@@ -14407,17 +14945,16 @@ async fn wizard_disaster_execute_handler(
         stop_at_utc,
         allow_overwrite,
         run_checkdb: req.run_checkdb.unwrap_or(true),
-        relocate_data_dir: None,
+        relocate_data_dir: clean_opt(req.relocate_data_dir).map(PathBuf::from),
     };
-    let smb_once = clean_opt(req.smb_password_once).map(SecretString::new);
-    let arch_once = clean_opt(req.archive_password_once).map(SecretString::new);
 
-    let job_id = state.coordinator.spawn_disaster_restore(
+    let job_id = state.coordinator.spawn_disaster_restore_with_storage(
         Arc::clone(&state),
         conn_id,
         dr_req,
         smb_once,
         arch_once,
+        storage_override,
     );
     Json(WizardDisasterExecuteResponse {
         ok: true,
@@ -16430,5 +16967,366 @@ mod tests {
             "unauthenticated loopback mode must not show Sign Out button"
         );
         open_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn login_blocks_cross_origin_before_rate_limit_and_cli_helper_includes_lzlab_pins() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(dir.path().join("nas"));
+        cfg.storage.smb_unc = None;
+        cfg.lzlab.enabled_beta = true;
+        cfg.lzlab.binary_path = Some(PathBuf::from("/opt/lzlab/lzlab"));
+        cfg.lzlab.expected_sha256 = Some("a".repeat(64));
+
+        // 1. Shared CLI builder includes storage flags, engine, subdir, and LZLab pin flags.
+        let cmd = build_restore_prepare_cli_command(
+            &cfg,
+            "DB2WORM",
+            "ERP",
+            false,
+            Some("mssql:srv:1433::ERP"),
+            "ERP_Recovered",
+            true,
+            None,
+            "./restore-kit",
+            true,
+        );
+        assert!(cmd.contains("db2worm-restore --local-dir"));
+        assert!(cmd.contains("--engine mssql"));
+        assert!(cmd.contains("--lzlab-bin '/opt/lzlab/lzlab'"));
+        assert!(cmd.contains(&format!("--lzlab-sha256 '{}'", "a".repeat(64))));
+        assert!(cmd.contains("--allow-overwrite"));
+
+        // Codec badge formatting for 7z + .lzf and LZLab + .lzr
+        let mut manifest = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: db2worm_core::BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "ERP".to_string(),
+            backup_kind: db2worm_core::BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: Utc::now(),
+            created_at_epoch: Utc::now().timestamp(),
+            archive_file_name: "ERP_FULL.7z".to_string(),
+            archive_size_bytes: 1024,
+            archive_sha256: "b".repeat(64),
+            original_file_name: "ERP.bak".to_string(),
+            original_size_bytes: 2048,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 1,
+            server_free_bytes: 10_000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: Some(db2worm_core::ArchiveCodec::SevenZip),
+            original_sha256: None,
+            recovery_sidecar: Some(db2worm_core::RecoverySidecarMetadata {
+                file_name: "ERP_FULL.7z.lzf".to_string(),
+                size_bytes: 256,
+                sha256: "c".repeat(64),
+                format: db2worm_core::RecoverySidecarFormat::Lzrf01,
+                parity_k: 32,
+                tool_version: "0.7.2".to_string(),
+                tool_sha256: None,
+                status: db2worm_core::RecoveryProtectionStatus::Verified,
+            }),
+            lzlab_variant: None,
+        };
+        assert_eq!(
+            format_manifest_codec_badge(Some(&manifest)),
+            "7z + .lzf K32"
+        );
+        manifest.archive_codec = Some(db2worm_core::ArchiveCodec::LzLabV1);
+        manifest.recovery_sidecar.as_mut().unwrap().format =
+            db2worm_core::RecoverySidecarFormat::Lzlr01;
+        manifest.recovery_sidecar.as_mut().unwrap().parity_k = 16;
+        assert_eq!(
+            format_manifest_codec_badge(Some(&manifest)),
+            "LZLab (.lzl) + .lzr K16"
+        );
+
+        // 2. Cross-origin POST /login returns 403 BEFORE incrementing brute-force rate limit!
+        let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new_with_token(
+            cfg,
+            cat,
+            cfg_path,
+            Some("super-secret-admin-token-12345".to_string()),
+        ));
+        let router = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for _ in 0..12 {
+            let resp = client
+                .post(format!("{base}/login"))
+                .header(header::ORIGIN, "https://evil.example")
+                .header("sec-fetch-site", "cross-site")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body("token=wrong&next=%2F")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "cross-site POST /login must be blocked with 403"
+            );
+        }
+        // Legitimate same-origin login must NOT be rate-limited despite 12 cross-site attempts!
+        let ok_login = client
+            .post(format!("{base}/login"))
+            .header(header::ORIGIN, &base)
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("token=super-secret-admin-token-12345&next=%2F")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_login.status(),
+            StatusCode::SEE_OTHER,
+            "legitimate login must succeed without lockout from cross-origin attempts"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wizard_disaster_plan_and_execute_carry_selected_storage_with_92_guard() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::TailscaleStrict,
+            tailscale_target_ip: Some("100.64.0.10".to_string()),
+            ..Default::default()
+        };
+        cfg.storage.smb_unc = Some(r"\\100.64.0.10\saved_share".to_string());
+        cfg.storage.smb_username = Some("saved_ro".to_string());
+        cfg.storage.local_path = None;
+        cfg.storage.subdir = "DB2WORM".to_string();
+        cfg.connections.push(DbmsConnectionConfig {
+            id: "local-sql".to_string(),
+            name: "Local SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let now = Utc::now();
+        let manifest = db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: db2worm_core::BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "DrAppDb".to_string(),
+            backup_kind: db2worm_core::BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "DrAppDb_FULL.7z".to_string(),
+            archive_size_bytes: 1024,
+            archive_sha256: "b".repeat(64),
+            original_file_name: "DrAppDb.dump".to_string(),
+            original_size_bytes: 2048,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 1,
+            server_free_bytes: 100_000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            source_id: Some("postgres:127.0.0.1:5432:-:DrAppDb".to_string()),
+            pg_globals_status: None,
+            archive_codec: Some(db2worm_core::ArchiveCodec::SevenZip),
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+        };
+        cat.record_backup(
+            &cfg.storage.target_id,
+            "DB2WORM/DrAppDb/FULL/DrAppDb_FULL.7z",
+            &manifest,
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState::new(cfg, cat, cfg_path));
+        let csrf = state.csrf_token.clone();
+        let router = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. /api/wizard/disaster/plan reflects Wizard 3's overridden S3 storage in cli_command!
+        let plan_resp: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/plan"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "database": "DrAppDb",
+                "engine": "postgresql",
+                "source_id": "postgres:127.0.0.1:5432:-:DrAppDb",
+                "source_worm_subdir": "DB2WORM",
+                "target_database": "DrAppDb_Recovered",
+                "storage_type": "s3",
+                "s3_endpoint": "https://dr-minio.example.internal:9000",
+                "s3_region": "eu-central-1",
+                "s3_bucket": "dr-worm-bucket"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan_resp["ok"], true, "plan response: {plan_resp}");
+        let cli_cmd = plan_resp["cli_command"].as_str().unwrap_or("");
+        assert!(
+            cli_cmd.contains("--s3-endpoint 'https://dr-minio.example.internal:9000'")
+                && cli_cmd.contains("--s3-region 'eu-central-1'")
+                && cli_cmd.contains("--s3-bucket 'dr-worm-bucket'"),
+            "CLI command must use Wizard 3 selected S3 storage, got: {cli_cmd}"
+        );
+        assert!(
+            !cli_cmd.contains("saved_share"),
+            "CLI command must not leak old saved SMB share: {cli_cmd}"
+        );
+
+        // 2. /api/wizard/disaster/execute rejects unsaved SMB target without one-time password (#92).
+        let smb_blocked: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": "local-sql",
+                "source_database": "DrAppDb",
+                "target_database": "DrAppDb_Recovered",
+                "storage_type": "smb",
+                "network_profile": "offline_lan",
+                "smb_unc": r"\\10.99.0.5\other_share",
+                "smb_username": "dr_ro"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(smb_blocked["ok"], false);
+        assert!(
+            smb_blocked["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("#92"),
+            "expected #92 SMB guard rejection, got: {smb_blocked}"
+        );
+
+        // 3. /api/wizard/disaster/execute rejects unsaved S3 target without one-time keys (#92).
+        let s3_blocked: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": "local-sql",
+                "source_database": "DrAppDb",
+                "target_database": "DrAppDb_Recovered",
+                "storage_type": "s3",
+                "network_profile": "offline_lan",
+                "s3_endpoint": "https://dr-minio.example.internal:9000",
+                "s3_bucket": "dr-worm-bucket"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s3_blocked["ok"], false);
+        assert!(
+            s3_blocked["summary"].as_str().unwrap_or("").contains("#92"),
+            "expected #92 S3 guard rejection, got: {s3_blocked}"
+        );
+
+        // 4. /api/wizard/disaster/execute rejects half-supplied S3 one-time credentials.
+        let s3_half: serde_json::Value = client
+            .post(format!("{base}/api/wizard/disaster/execute"))
+            .header(header::ORIGIN, &base)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "target_connection_id": "local-sql",
+                "source_database": "DrAppDb",
+                "target_database": "DrAppDb_Recovered",
+                "storage_type": "s3",
+                "network_profile": "offline_lan",
+                "s3_endpoint": "https://dr-minio.example.internal:9000",
+                "s3_bucket": "dr-worm-bucket",
+                "s3_access_key_once": "ONLY_ACCESS_KEY"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s3_half["ok"], false);
+        assert!(
+            s3_half["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Access Key and Secret Key"),
+            "expected paired S3 credentials error, got: {s3_half}"
+        );
+
+        handle.abort();
     }
 }

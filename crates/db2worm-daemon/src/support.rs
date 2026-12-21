@@ -103,6 +103,8 @@ pub struct SupportRedactor {
     jobs: HashMap<String, String>,
     tasks: HashMap<String, String>,
     dirs: HashMap<String, String>,
+    instances: HashMap<String, String>,
+    sources: HashMap<String, String>,
     /// `(needle_lower, replacement, require_word_boundary)` sorted longest-first before sweep.
     known_entities: Vec<(String, String, bool)>,
     known_seen: HashMap<String, String>,
@@ -417,6 +419,158 @@ impl SupportRedactor {
         let (alias, _) = Self::alloc_alias(&mut self.dirs, "DIR", trimmed, true);
         self.register_known(trimmed, &alias);
         alias
+    }
+
+    /// Pseudonymizes a catalog `source_id` (`<engine>:<host>:<port>:<instance>:<db>` or opaque
+    /// fallback) so remote hostnames, IPs, instances, and database names never leak into support
+    /// bundles even on Hotspare/Recovery servers where the source server is not in local config.
+    pub fn alias_source_id(&mut self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Some((eng, rest)) = trimmed.split_once(':')
+            && matches!(
+                eng.to_ascii_lowercase().as_str(),
+                "mssql" | "postgres" | "postgresql"
+            )
+        {
+            let host_and_tail = if let Some(bracketed) = rest.strip_prefix('[') {
+                bracketed.split_once("]:")
+            } else {
+                rest.split_once(':')
+            };
+            if let Some((host, after_host)) = host_and_tail
+                && let Some((port, after_port)) = after_host.split_once(':')
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && let Some((inst, db)) = after_port.split_once(':')
+            {
+                let eng_norm = eng.to_ascii_lowercase();
+                let host_alias = self.alias_host(host);
+                let inst_trimmed = inst.trim();
+                let inst_alias = if inst_trimmed.is_empty() || inst_trimmed == "-" {
+                    "-".to_string()
+                } else {
+                    let (a, _) = Self::alloc_alias(&mut self.instances, "INST", inst_trimmed, true);
+                    self.register_known(inst_trimmed, &a);
+                    a
+                };
+                let db_alias = self.alias_db(db);
+                let aliased = format!("{eng_norm}:{host_alias}:{port}:{inst_alias}:{db_alias}");
+                self.register_known(trimmed, &aliased);
+                return aliased;
+            }
+        }
+        let (alias, _) = Self::alloc_alias(&mut self.sources, "SOURCE", trimmed, true);
+        self.register_known(trimmed, &alias);
+        alias
+    }
+
+    /// Converts an unstructured `db2worm-watch` problem line into a zero-leak diagnostic summary
+    /// using strict allowlist categorization and structured DB/`source_id` pseudonymization so
+    /// watcher-only databases, hostnames, instances, and archive filenames never leak on hosts
+    /// whose local config/catalog does not list them.
+    pub fn summarize_watcher_problem(&mut self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("Database '")
+            && let Some((label, reason)) = rest.split_once("': ")
+        {
+            let lower_label = label.to_ascii_lowercase();
+            let sid_split = lower_label
+                .find(" (mssql:")
+                .or_else(|| lower_label.find(" (postgres:"))
+                .or_else(|| lower_label.find(" (postgresql:"));
+            let target = if let Some(idx) = sid_split
+                && let Some(sid_part) = label[idx + 2..].strip_suffix(')')
+            {
+                let db_alias = self.alias_db(&label[..idx]);
+                let sid_alias = self.alias_source_id(sid_part);
+                format!("{db_alias} ({sid_alias})")
+            } else if label.split_once(':').is_some_and(|(eng, _)| {
+                matches!(
+                    eng.to_ascii_lowercase().as_str(),
+                    "mssql" | "postgres" | "postgresql"
+                )
+            }) {
+                self.alias_source_id(label)
+            } else {
+                self.alias_db(label)
+            };
+            let cat = if reason.contains("no backup manifests found") {
+                "no backup manifests found on NAS"
+            } else if reason.contains("latest FULL backup is too old") {
+                "latest FULL backup is too old"
+            } else if reason.contains("no FULL backup found") {
+                "no FULL backup found on NAS"
+            } else if reason.contains("latest DIFF backup is too old") {
+                "latest DIFF backup is too old"
+            } else if reason.contains("no DIFF backup found") {
+                "no DIFF backup found on NAS"
+            } else if reason.contains("latest LOG backup is too old") {
+                "latest LOG backup is too old"
+            } else if reason.contains("no LOG backup found") {
+                "no LOG backup found on NAS"
+            } else if reason.contains("recoverable chain stops") && reason.contains("FULL") {
+                "recoverable chain exceeds max FULL age"
+            } else if reason.contains("recoverable chain stops") {
+                "recoverable chain exceeds max LOG age"
+            } else if reason.contains("broken restore chain") {
+                "broken restore chain"
+            } else {
+                "freshness or chain issue (details omitted for privacy)"
+            };
+            return format!("Database '{target}': {cat}");
+        }
+        if trimmed.starts_with("Stuck partial upload") {
+            return "Stuck partial upload (.part) found on NAS".to_string();
+        }
+        if trimmed.starts_with("Orphaned archive") {
+            return "Orphaned archive without manifest found on NAS".to_string();
+        }
+        if trimmed.starts_with("No backup manifests found") {
+            return "No backup manifests found under backup root".to_string();
+        }
+        if trimmed.starts_with("Degraded parity protection") {
+            return if trimmed.contains("NOT WORM-locked") {
+                "Degraded parity protection: recovery sidecar not WORM-locked".to_string()
+            } else if trimmed.contains("size mismatch") {
+                "Degraded parity protection: recovery sidecar size mismatch".to_string()
+            } else if trimmed.contains("SHA-256 mismatch") {
+                "Degraded parity protection: recovery sidecar SHA-256 mismatch".to_string()
+            } else if trimmed.contains("missing on NAS") {
+                "Degraded parity protection: recovery sidecar missing on NAS".to_string()
+            } else {
+                "Degraded parity protection: recovery sidecar unreadable".to_string()
+            };
+        }
+        if trimmed.contains("NOT WORM-locked") {
+            return "Backup archive not WORM-locked after grace period".to_string();
+        }
+        if trimmed.starts_with("Missing backup archive") {
+            return "Missing backup archive for manifest".to_string();
+        }
+        if trimmed.starts_with("Manifest ")
+            || trimmed.starts_with("Invalid UTF-8 manifest")
+            || trimmed.starts_with("Invalid manifest")
+        {
+            return "Invalid or oversized backup manifest on NAS".to_string();
+        }
+        if trimmed.starts_with("Backup server") && trimmed.contains("free space") {
+            return "Backup server free space critically low".to_string();
+        }
+        if trimmed.starts_with("NAS backup quota") {
+            return "NAS backup quota nearly full".to_string();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("sha-256")
+            || lower.contains("checksum")
+            || lower.contains("size mismatch")
+            || lower.contains("corrupt")
+        {
+            return "Backup archive integrity or checksum error on NAS".to_string();
+        }
+        "Unclassified watcher problem (details omitted to prevent identifier leakage)".to_string()
     }
 
     pub fn redact_bind_addr(&mut self, raw: &str) -> String {
@@ -1505,6 +1659,8 @@ pub struct RedactedStatusSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct RedactedStatusDbRow {
     pub database_alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub engine: String,
     pub backup_count: usize,
     pub latest_full_utc: Option<DateTime<Utc>>,
@@ -1512,6 +1668,21 @@ pub struct RedactedStatusDbRow {
     pub latest_log_utc: Option<DateTime<Utc>>,
     pub recoverable_until_utc: Option<DateTime<Utc>>,
     pub worm_level: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedactedWatcherStatus {
+    pub checked_at_utc: DateTime<Utc>,
+    pub manifests_total: usize,
+    pub manifests_verified_now: usize,
+    pub worm_readonly_archives: usize,
+    pub worm_immutable_archives: usize,
+    pub orphaned_archives: usize,
+    pub degraded_sidecars: usize,
+    pub total_used_bytes: u64,
+    pub healthy: bool,
+    pub alert_decision: String,
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1625,6 +1796,12 @@ pub struct RedactedBenchmarkEntry {
     pub recommended_label: String,
     pub chosen_label: Option<String>,
     pub profiles_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_simd_path: Option<String>,
+    #[serde(default)]
+    pub lzlab_profiles_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1682,9 +1859,13 @@ pub struct SupportBundle {
     pub redaction_summary: RedactionSummary,
     pub system: SupportSystemInfo,
     pub config: RedactedConfigSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_validation_error: Option<String>,
     pub secret_inventory: Vec<SecretInventoryEntry>,
     pub doctor: Option<DoctorReport>,
     pub status: Option<RedactedStatusSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher_status: Option<RedactedWatcherStatus>,
     pub live_jobs: Vec<RedactedLiveJob>,
     pub backups_window: SupportBackupsSummary,
     pub restore_tests: Vec<RedactedRestoreTestEntry>,
@@ -2113,6 +2294,9 @@ pub async fn generate_support_bundle(
         if let Ok(summaries) = store.database_summaries() {
             for s in &summaries {
                 let _ = redactor.alias_db(&s.database_name);
+                if let Some(ref sid) = s.source_id {
+                    let _ = redactor.alias_source_id(sid);
+                }
             }
         }
         if let Ok(rts) = store.list_restore_tests(DEFAULT_MAX_RESTORE_TESTS) {
@@ -2278,6 +2462,10 @@ pub async fn generate_support_bundle(
                 .into_iter()
                 .map(|row| RedactedStatusDbRow {
                     database_alias: redactor.alias_db(&row.database_name),
+                    source_id: row
+                        .source_id
+                        .as_deref()
+                        .map(|s| redactor.alias_source_id(s)),
                     engine: row.engine,
                     backup_count: row.backup_count,
                     latest_full_utc: row.latest_full_utc,
@@ -2449,34 +2637,38 @@ pub async fn generate_support_bundle(
         .collect();
 
     let compression_benchmarks: Vec<RedactedBenchmarkEntry> =
-        CompressionBenchmarkStore::load(&cfg.data_dir)
+        CompressionBenchmarkStore::load_newest_first(&cfg.data_dir)
             .unwrap_or_default()
             .into_iter()
-            .rev()
             .take(DEFAULT_MAX_BENCHMARKS)
-            .map(|b| RedactedBenchmarkEntry {
-                recorded_at_utc: b.created_at_utc,
-                seven_zip_version: b.seven_zip_version,
-                sample_mib: b.sample_size_bytes / (1024 * 1024),
-                projected_db_gb: b.projected_db_gb,
-                threads: b.threads,
-                encrypted: b.encrypted,
-                recommended_label: crate::benchmark::format_profile_label(
-                    b.recommendation.format,
-                    b.recommendation.level,
-                ),
-                chosen_label: b
-                    .chosen
-                    .map(|c| crate::benchmark::format_profile_label(c.format, c.level)),
-                profiles_count: b.results.len(),
+            .map(|b| {
+                let lzlab_profiles_count = b.results.iter().filter(|r| r.is_beta).count();
+                RedactedBenchmarkEntry {
+                    recorded_at_utc: b.created_at_utc,
+                    seven_zip_version: b.seven_zip_version,
+                    sample_mib: b.sample_size_bytes / (1024 * 1024),
+                    projected_db_gb: b.projected_db_gb,
+                    threads: b.threads,
+                    encrypted: b.encrypted,
+                    recommended_label: crate::benchmark::format_profile_label(
+                        b.recommendation.format,
+                        b.recommendation.level,
+                    ),
+                    chosen_label: b
+                        .chosen
+                        .map(|c| crate::benchmark::format_profile_label(c.format, c.level)),
+                    profiles_count: b.results.len(),
+                    lzlab_version: b.lzlab_version,
+                    lzlab_simd_path: b.lzlab_simd_path,
+                    lzlab_profiles_count,
+                }
             })
             .collect();
 
     let upload_benchmarks: Vec<RedactedUploadBenchmarkEntry> =
-        UploadBenchmarkStore::load(&cfg.data_dir)
+        UploadBenchmarkStore::load_newest_first(&cfg.data_dir)
             .unwrap_or_default()
             .into_iter()
-            .rev()
             .take(DEFAULT_MAX_BENCHMARKS)
             .map(|b| RedactedUploadBenchmarkEntry {
                 operation_id: b.operation_id.to_string(),
@@ -2509,8 +2701,16 @@ pub async fn generate_support_bundle(
             .collect();
 
     // 8. Persistent service logs + live in-memory ring buffer tail (every line redacted)
-    let (log_sources, raw_log_lines, logs_truncated) =
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let (mut log_sources, mut raw_log_lines, logs_truncated) =
         read_service_log_tail(config_path, opts.max_log_bytes, opts.max_log_lines);
+    #[cfg(target_os = "linux")]
+    if raw_log_lines.is_empty()
+        && let Some(jlines) = read_linux_journald_tail(opts.max_log_lines.min(200)).await
+    {
+        log_sources.push("systemd_journald".to_string());
+        raw_log_lines = jlines;
+    }
     let redacted_log_lines: Vec<String> = raw_log_lines
         .iter()
         .map(|l| redactor.redact_text(l))
@@ -2521,6 +2721,29 @@ pub async fn generate_support_bundle(
         truncated: logs_truncated,
         lines: redacted_log_lines,
     };
+
+    let config_validation_error = cfg
+        .validate()
+        .err()
+        .map(|e| redactor.redact_text(&e.to_string()));
+    let watcher_status =
+        crate::status::load_watcher_status_snapshot(cfg).map(|ws| RedactedWatcherStatus {
+            checked_at_utc: ws.checked_at_utc,
+            manifests_total: ws.manifests_total,
+            manifests_verified_now: ws.manifests_verified_now,
+            worm_readonly_archives: ws.worm_readonly_archives,
+            worm_immutable_archives: ws.worm_immutable_archives,
+            orphaned_archives: ws.orphaned_archives,
+            degraded_sidecars: ws.degraded_sidecars,
+            total_used_bytes: ws.total_used_bytes,
+            healthy: ws.healthy,
+            alert_decision: ws.alert_decision,
+            problems: ws
+                .problems
+                .iter()
+                .map(|p| redactor.summarize_watcher_problem(p))
+                .collect(),
+        });
 
     // Keep deterministic audit/status redaction summary populated after all sweeps ran!
     let redaction_summary = redactor.summary();
@@ -2533,9 +2756,11 @@ pub async fn generate_support_bundle(
         redaction_summary,
         system,
         config,
+        config_validation_error,
         secret_inventory,
         doctor,
         status,
+        watcher_status,
         live_jobs: live_jobs_redacted,
         backups_window,
         restore_tests,
@@ -2553,6 +2778,46 @@ pub async fn generate_support_bundle(
 #[must_use]
 pub fn default_support_bundle_filename(now: DateTime<Utc>) -> String {
     format!("db2worm-support-{}.json", now.format("%Y%m%d-%H%M%S"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_journald_lines(stdout: &[u8], max_lines: usize) -> Option<Vec<String>> {
+    let lines: Vec<String> = String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .take(max_lines)
+        .map(str::to_string)
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+#[cfg(target_os = "linux")]
+async fn read_linux_journald_tail(max_lines: usize) -> Option<Vec<String>> {
+    if max_lines == 0 {
+        return None;
+    }
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new("journalctl")
+            .args([
+                "-u",
+                "db2worm.service",
+                "-u",
+                "db2wormd.service",
+                "--no-pager",
+                "-n",
+                &max_lines.to_string(),
+            ])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_journald_lines(&out.stdout, max_lines)
 }
 
 /// Validates and writes a support bundle JSON to `output_path` atomically with restricted permissions.
@@ -3429,5 +3694,249 @@ mod tests {
                 "bundle leaked sensitive S3/standby/doctor/Unicode value '{forbidden}'"
             );
         }
+
+        // Verify parse_journald_lines, watcher_status redaction, and config_validation_error capture
+        assert_eq!(parse_journald_lines(b"\n", 10), None);
+        assert_eq!(
+            parse_journald_lines(b"line1\n\nline2\nline3\n", 2),
+            Some(vec!["line1".to_string(), "line2".to_string()])
+        );
+        let dir2 = tempdir().unwrap();
+        let data2 = dir2.path().join("data");
+        std::fs::create_dir_all(&data2).unwrap();
+        let mut invalid_cfg = DaemonConfig {
+            data_dir: data2.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        invalid_cfg.storage.local_path = Some(dir2.path().join("nas"));
+        invalid_cfg.storage.smb_unc = None;
+        invalid_cfg.schedule.full_hour_utc = 99;
+        std::fs::write(
+            data2.join(crate::status::WATCHER_STATUS_FILENAME),
+            serde_json::json!({
+                "checked_at_utc": Utc::now(),
+                "manifests_total": 5,
+                "manifests_verified_now": 1,
+                "worm_readonly_archives": 5,
+                "worm_immutable_archives": 5,
+                "orphaned_archives": 0,
+                "degraded_sidecars": 1,
+                "total_used_bytes": 2048,
+                "problems": ["Missing parity on 100.64.55.88 for CorpSecretDb"],
+                "healthy": false,
+                "alert_decision": "send_new_alert"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let inv_bundle = generate_support_bundle(
+            &invalid_cfg,
+            &dir2.path().join("db2worm.toml"),
+            None,
+            &SupportBundleOptions {
+                include_doctor: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            inv_bundle.config_validation_error.is_some(),
+            "invalid config must populate config_validation_error in support bundle"
+        );
+        let ws = inv_bundle
+            .watcher_status
+            .expect("watcher_status must be captured in support bundle");
+        assert!(!ws.healthy);
+        assert_eq!(ws.degraded_sidecars, 1);
+        assert!(
+            !ws.problems[0].contains("100.64.55.88") && !ws.problems[0].contains("CorpSecretDb"),
+            "watcher problem Tailscale IP and unknown DB must not leak: {}",
+            ws.problems[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn support_bundle_pseudonymizes_remote_catalog_source_id_components() {
+        let mut r = SupportRedactor::new();
+        assert_eq!(r.alias_source_id("   "), "");
+        let structured = r.alias_source_id("mssql:customer-sql-prod:1433:FinanceInstance:ERP");
+        assert_eq!(structured, "mssql:HOST_1:1433:INST_1:DB_1");
+        let ipv6_sid = r.alias_source_id("postgres:[2001:db8::5]:5432:-:BillingDb");
+        assert_eq!(ipv6_sid, "postgres:IPV6_1:5432:-:DB_2");
+        let opaque_sid = r.alias_source_id("custom-legacy-cluster/erp");
+        assert_eq!(opaque_sid, "SOURCE_1");
+
+        // Verify allowlist watcher problem sanitizer covers every audit category without leaking identifiers
+        let watcher_cases = [
+            "Database 'UnknownCustDb (mssql:cust-db01:1433:PayrollInst:UnknownCustDb)': no backup manifests found on NAS",
+            "Database 'UnknownCustDb (mssql:cust-db01:1433:PayrollInst:UnknownCustDb)': latest FULL backup is too old (last: 2026-12-01T00:00:00Z, max 24h)",
+            "Database 'UnknownCustDb': no FULL backup found on NAS",
+            "Database 'postgres:pg-cust:5432:-:PgSecretDb': latest DIFF backup is too old (last: 2026-12-01T00:00:00Z, max 60 min)",
+            "Database 'UnknownCustDb': no DIFF backup found on NAS",
+            "Database 'UnknownCustDb': latest LOG backup is too old (last: 2026-12-01T00:00:00Z, max 30 min)",
+            "Database 'UnknownCustDb': no LOG backup found on NAS",
+            "Database 'UnknownCustDb': recoverable chain stops at 2026-12-01T00:00:00Z, exceeding max FULL age (24h)",
+            "Database 'UnknownCustDb': recoverable chain stops at 2026-12-01T00:00:00Z, exceeding max LOG age (30 min)",
+            "Database 'UnknownCustDb': broken restore chain: missing LSN for SecretFile.7z",
+            "Database 'UnknownCustDb': unexpected custom failure mentioning SecretHost",
+            "Stuck partial upload found on NAS (> 24h old): UnknownCustDb_FULL.7z.part",
+            "Orphaned archive without manifest (> 30 min old): UnknownCustDb/UnknownCustDb_FULL.7z",
+            "No backup manifests found under backup root (empty mount or wrong subdirectory)",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' is NOT WORM-locked after 15 min grace period",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' size mismatch (expected 10 B, got 5 B)",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' SHA-256 mismatch",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' is missing on NAS",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': failed to read recovery sidecar 'UnknownCustDb_FULL.7z.lzf': permission denied",
+            "Archive 'UnknownCustDb_FULL.7z' is NOT WORM-locked after 15 min grace period",
+            "Missing backup archive for manifest 'UnknownCustDb/m.json': UnknownCustDb_FULL.7z",
+            "Invalid manifest 'UnknownCustDb/m.json': syntax error",
+            "Backup server (mssql:cust-db01:1433:PayrollInst) free space critically low: 1 GB free (min 50 GB)",
+            "NAS backup quota nearly full: 95% used (950 GB of 1000 GB)",
+            "Failed to read 'UnknownCustDb_FULL.7z' for checksum verification: IO error",
+            "Completely unrecognized watcher alert mentioning SecretHost and UnknownCustDb",
+        ];
+        for raw in watcher_cases {
+            let clean = r.summarize_watcher_problem(raw);
+            for marker in [
+                "UnknownCustDb",
+                "cust-db01",
+                "PayrollInst",
+                "pg-cust",
+                "PgSecretDb",
+                "SecretFile",
+                "SecretHost",
+            ] {
+                assert!(
+                    !clean.contains(marker),
+                    "watcher problem leaked unexpected identifier: raw='{raw}' -> clean='{clean}'"
+                );
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let now = Utc::now();
+        let remote_manifest = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "RemoteErpDb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now - chrono::Duration::hours(1),
+            created_at_epoch: (now - chrono::Duration::hours(1)).timestamp(),
+            archive_file_name: "RemoteErpDb_FULL.7z".to_string(),
+            archive_size_bytes: 512,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "RemoteErpDb.bak".to_string(),
+            original_size_bytes: 2048,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 1,
+            server_free_bytes: 100_000,
+            worm_level_at_upload: WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            pg_globals_status: None,
+            source_id: Some("mssql:customer-sql-prod:1433:FinanceInstance:RemoteErpDb".to_string()),
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+        };
+        cat.record_backup(
+            "primary-nas",
+            "DB2WORM/RemoteErpDb_FULL.7z",
+            &remote_manifest,
+        )
+        .unwrap();
+        cat.record_audit_event(&AuditEvent::success(
+            OperationId::new(),
+            "standby.sync",
+            "Synced RemoteErpDb from customer-sql-prod (FinanceInstance)",
+        ))
+        .unwrap();
+        drop(cat);
+        // Also seed a watcher_status.json referencing a watcher-only customer DB absent from config & catalog!
+        std::fs::write(
+            data_dir.join(crate::status::WATCHER_STATUS_FILENAME),
+            serde_json::json!({
+                "checked_at_utc": now,
+                "manifests_total": 3,
+                "manifests_verified_now": 1,
+                "worm_readonly_archives": 3,
+                "worm_immutable_archives": 3,
+                "orphaned_archives": 0,
+                "degraded_sidecars": 0,
+                "total_used_bytes": 4096,
+                "problems": [
+                    "Database 'WatcherOnlyERP (mssql:watcher-only-host:1433:WatcherOnlyInst:WatcherOnlyERP)': latest FULL backup is too old (last: 2026-12-01T00:00:00Z, max 24h)"
+                ],
+                "healthy": false,
+                "alert_decision": "send_new_alert"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut bundle = generate_support_bundle(
+            &cfg,
+            &dir.path().join("db2worm.toml"),
+            None,
+            &SupportBundleOptions {
+                include_doctor: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let json = bundle
+            .to_bounded_pretty_json(MAX_SUPPORT_BUNDLE_JSON_BYTES)
+            .unwrap();
+        for forbidden in [
+            "customer-sql-prod",
+            "FinanceInstance",
+            "RemoteErpDb",
+            "WatcherOnlyERP",
+            "watcher-only-host",
+            "WatcherOnlyInst",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "support bundle leaked remote/watcher identifier '{forbidden}': {json}"
+            );
+        }
+        let st = bundle.status.as_ref().expect("status present");
+        assert_eq!(st.databases.len(), 1);
+        let row = &st.databases[0];
+        let sid = row.source_id.as_deref().expect("aliased source_id present");
+        assert!(
+            sid.starts_with("mssql:HOST_")
+                && sid.contains(":1433:INST_")
+                && sid.ends_with(&format!(":{}", row.database_alias)),
+            "unexpected pseudonymized source_id '{sid}' (db alias '{}')",
+            row.database_alias
+        );
+        let ws = bundle
+            .watcher_status
+            .as_ref()
+            .expect("watcher status present");
+        assert!(
+            ws.problems[0].starts_with("Database 'DB_")
+                && ws.problems[0].contains("(mssql:HOST_")
+                && ws.problems[0].contains(":1433:INST_")
+                && ws.problems[0].ends_with("': latest FULL backup is too old"),
+            "unexpected sanitized watcher problem: {}",
+            ws.problems[0]
+        );
     }
 }

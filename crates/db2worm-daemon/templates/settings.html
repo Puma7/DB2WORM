@@ -21,11 +21,12 @@
   </div>
 </div>
 
-<div class="section-nav" aria-label="Settings Sections">
+<nav class="section-nav" aria-label="{% if is_de %}Einstellungs-Abschnitte{% else %}Settings Sections{% endif %}">
   <a href="#section-server">{% if is_de %}Server, Health &amp; SMTP{% else %}Server, Health &amp; SMTP{% endif %}</a>
   <a href="#section-connections">{% if is_de %}DBMS-Verbindungen{% else %}DBMS Connections{% endif %}</a>
   <a href="#section-storage">1. {% if is_de %}Speicher &amp; WORM{% else %}Storage &amp; WORM{% endif %}</a>
   <a href="#section-schedule">2. {% if is_de %}Zeitplan &amp; Aufbewahrung{% else %}Schedule &amp; Retention{% endif %}</a>
+  <a href="#section-lzlab-beta">LZLab Beta</a>
   <a href="#section-alerts">3. {% if is_de %}Alarme &amp; Oberfläche{% else %}Alerts &amp; UI{% endif %}</a>
   <a href="#section-worm-test">4. {% if is_de %}WORM-Schnelltest{% else %}WORM Quick Test{% endif %}</a>
   <a href="#section-databases">5. {% if is_de %}Datenbanken{% else %}Databases{% endif %}</a>
@@ -34,7 +35,7 @@
   <a href="#section-updates">8. {% if is_de %}Software-Updates{% else %}Software Updates{% endif %}</a>
   <a href="#section-support">9. {% if is_de %}Support-Paket{% else %}Support Bundle{% endif %}</a>
   <a href="#section-service">10. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
-</div>
+</nav>
 
 <!-- SERVER IDENTITY, HEALTH CHECKS & SMTP EMAIL -->
 <div class="card" id="section-server">
@@ -239,7 +240,7 @@
           <td>
             <div class="small">{{ c.auth }}</div>
             <div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
-              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}{% if is_de %}✓ Bereit{% else %}✓ Ready{% endif %}{% else %}{% if is_de %}Env fehlt{% else %}Env missing{% endif %}{% endif %}</span>
+              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}{% if is_de %}✓ Bereit{% else %}✓ Ready{% endif %}{% else %}{% if is_de %}Passwort fehlt{% else %}Secret missing{% endif %}{% endif %}</span>
               {% if c.encrypt_connection %}<span class="badge badge-info">TLS</span>{% endif %}
               {% if c.trust_server_certificate %}<span class="badge badge-warn">TrustCert</span>{% endif %}
             </div>
@@ -458,14 +459,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </span>
     </div>
 
-    <div class="type-tabs" role="tablist" aria-label="Storage Backend">
-      <button type="button" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-storage-tab="smb" onclick="selectStorageType('smb')" data-tip="{% if is_de %}Synology WriteOnce, UniFi ENAS, TrueNAS oder generische SMB3-Freigabe{% else %}Synology WriteOnce, UniFi ENAS, TrueNAS, or generic SMB3 share{% endif %}">
+    <div class="type-tabs" role="tablist" aria-label="{% if is_de %}Speicher-Backend{% else %}Storage Backend{% endif %}">
+      <button type="button" id="tab-storage-smb" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-storage-tab="smb" onclick="selectStorageType('smb')" data-tip="{% if is_de %}Synology WriteOnce, UniFi ENAS, TrueNAS oder generische SMB3-Freigabe{% else %}Synology WriteOnce, UniFi ENAS, TrueNAS, or generic SMB3 share{% endif %}">
         SMB / NAS Share
       </button>
-      <button type="button" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-storage-tab="s3" onclick="selectStorageType('s3')" data-tip="{% if is_de %}S3-kompatibler Objektspeicher mit Object Lock (Compliance/Governance){% else %}S3-compatible object storage with Object Lock (Compliance/Governance){% endif %}">
+      <button type="button" id="tab-storage-s3" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-storage-tab="s3" onclick="selectStorageType('s3')" data-tip="{% if is_de %}S3-kompatibler Objektspeicher mit Object Lock (Compliance/Governance){% else %}S3-compatible object storage with Object Lock (Compliance/Governance){% endif %}">
         S3 Object Lock
       </button>
-      <button type="button" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-storage-tab="local" onclick="selectStorageType('local')" data-tip="{% if is_de %}Lokales Verzeichnis, eingehängtes Netzlaufwerk oder Offline-USB-Festplatte{% else %}Local directory, mounted network share, or offline USB disk{% endif %}">
+      <button type="button" id="tab-storage-local" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-storage-tab="local" onclick="selectStorageType('local')" data-tip="{% if is_de %}Lokales Verzeichnis, eingehängtes Netzlaufwerk oder Offline-USB-Festplatte{% else %}Local directory, mounted network share, or offline USB disk{% endif %}">
         {% if is_de %}Lokal / Gemountet{% else %}Local / Mounted{% endif %}
       </button>
     </div>
@@ -517,7 +518,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     </div>
 
     <!-- SMB Fields -->
-    <div id="panel-storage-smb" class="sub-panel {% if active_storage_type != "smb" %}hidden{% endif %}">
+    <div id="panel-storage-smb" role="tabpanel" aria-labelledby="tab-storage-smb" class="sub-panel {% if active_storage_type != "smb" %}hidden{% endif %}">
       <div class="sub-panel-title">
         <span>{% if is_de %}SMB3 / NAS-Zugangsdaten{% else %}SMB3 / NAS Credentials{% endif %}</span>
         <span id="badge-secret-smb" class="badge {% if smb_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
@@ -596,7 +597,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     </div>
 
     <!-- S3 Fields -->
-    <div id="panel-storage-s3" class="sub-panel {% if active_storage_type != "s3" %}hidden{% endif %}">
+    <div id="panel-storage-s3" role="tabpanel" aria-labelledby="tab-storage-s3" class="sub-panel {% if active_storage_type != "s3" %}hidden{% endif %}">
       <div class="sub-panel-title">
         <span>S3 Object Lock</span>
         <span id="badge-secret-s3" class="badge {% if s3_keys_env_set %}badge-ok{% else %}badge-warn{% endif %}">
@@ -630,12 +631,24 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <input id="s3_bucket" type="text" name="s3_bucket" value="{{ cfg_s3_bucket }}" placeholder="db2worm-immutable" />
         </div>
       </div>
+      <div class="field" style="margin-top:10px;">
+        <label class="field-label" for="s3_object_lock_mode">
+          {% if is_de %}S3 Object Lock Modus{% else %}S3 Object Lock Mode{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Compliance' schützt Objekte gegen jede vorzeitige Löschung (auch durch Root/Admins — Ransomware-sicher). 'Governance' erlaubt berechtigten Admins das vorzeitige Aufheben für Tests. 'Auto' setzt Compliance, sobald WORM-Sperrdauer > 0 Tage ist.{% else %}'Compliance' prevents premature deletion even by root/admins (ransomware-proof). 'Governance' allows privileged admins to shorten retention during trials. 'Auto' applies Compliance whenever WORM Lock Days > 0.{% endif %}">?</span>
+        </label>
+        <select id="s3_object_lock_mode" name="s3_object_lock_mode">
+          <option value=""{% if cfg_s3_object_lock_mode.is_empty() %} selected{% endif %}>{% if is_de %}Auto (Compliance bei WORM-Sperre &gt; 0 Tage){% else %}Auto (Compliance when WORM lock &gt; 0 days){% endif %}</option>
+          <option value="compliance"{% if cfg_s3_object_lock_mode == "compliance" %} selected{% endif %}>Compliance ({% if is_de %}Empfohlen — strikt unveränderlich{% else %}Recommended — strictly immutable{% endif %})</option>
+          <option value="governance"{% if cfg_s3_object_lock_mode == "governance" %} selected{% endif %}>Governance ({% if is_de %}Test / Admin-Override erlaubt{% else %}Trial / Admin bypass allowed{% endif %})</option>
+        </select>
+      </div>
       <div class="vault-inline-box">
         <div class="field-grid-2">
           <div class="field">
             <label class="field-label" for="vault_s3_ak">{{ s3_ak_env }} (<span id="label-s3-ak-src">{{ s3_ak_source }}</span>)</label>
             <div class="pw-input-row">
               <input id="vault_s3_ak" type="password" autocomplete="new-password" placeholder="Access Key ID…" />
+              <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_s3_ak" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
               <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="{{ s3_ak_env }}" data-input-id="vault_s3_ak" data-result-id="s3-vault-result" data-badge-id="badge-secret-s3">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
             </div>
           </div>
@@ -643,6 +656,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <label class="field-label" for="vault_s3_sk">{{ s3_sk_env }} (<span id="label-s3-sk-src">{{ s3_sk_source }}</span>)</label>
             <div class="pw-input-row">
               <input id="vault_s3_sk" type="password" autocomplete="new-password" placeholder="Secret Access Key…" />
+              <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_s3_sk" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
               <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="{{ s3_sk_env }}" data-input-id="vault_s3_sk" data-result-id="s3-vault-result" data-badge-id="badge-secret-s3">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
             </div>
           </div>
@@ -652,7 +666,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     </div>
 
     <!-- Local Fields -->
-    <div id="panel-storage-local" class="sub-panel {% if active_storage_type != "local" %}hidden{% endif %}">
+    <div id="panel-storage-local" role="tabpanel" aria-labelledby="tab-storage-local" class="sub-panel {% if active_storage_type != "local" %}hidden{% endif %}">
       <div class="sub-panel-title">
         <span>{% if is_de %}Lokaler / Eingehängter Speicherpfad{% else %}Local / Mounted Storage Path{% endif %}</span>
       </div>
@@ -1010,6 +1024,24 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             </label>
             <input id="lzlab_expected_sha256" type="text" name="lzlab_expected_sha256" value="{{ cfg_lzlab_expected_sha256 }}" maxlength="64" placeholder="{% if is_de %}Optional, 64 Hex-Zeichen (per Self-Test ermittelbar){% else %}Optional, 64 hex chars (discoverable via Self-Test){% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" />
           </div>
+          <div class="field">
+            <label class="field-label" for="lzlab_max_memory_mib">
+              {% if is_de %}RAM-Obergrenze <code>--max-memory</code> (MiB, optional){% else %}RAM Ceiling <code>--max-memory</code> (MiB, optional){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Begrenzt den maximalen Arbeitsspeicher pro LZLab-Aufruf (positive Ganzzahl in MiB, z. B. 512) zum Schutz von Datenbank-Servern mit knappem RAM. Leer = LZLab-Standard.{% else %}Caps maximum RAM per LZLab run (positive integer MiB, e.g. 512) to protect RAM-tight database hosts. Blank = LZLab default.{% endif %}">?</span>
+            </label>
+            <input id="lzlab_max_memory_mib" type="number" name="lzlab_max_memory_mib" min="1" step="1" value="{{ cfg_lzlab_max_memory_mib }}" placeholder="{% if is_de %}Leer = Standard (z. B. 512){% else %}Blank = default (e.g. 512){% endif %}" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="lzlab_audit_threads">
+              {% if is_de %}Audit-Threads <code>--audit-threads</code> (optional){% else %}Audit Threads <code>--audit-threads</code> (optional){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl paralleler Threads für LZLab-Prüfungen (1 = besonders CPU-schonend, 2 = schneller). Leer = LZLab-Standard.{% else %}Parallel threads used during LZLab audit verification passes (1 = low CPU impact, 2 = faster). Blank = LZLab default.{% endif %}">?</span>
+            </label>
+            <select id="lzlab_audit_threads" name="lzlab_audit_threads">
+              <option value=""{% if cfg_lzlab_audit_threads.is_empty() %} selected{% endif %}>{% if is_de %}Standard (LZLab-Vorgabe){% else %}Default (LZLab default){% endif %}</option>
+              <option value="1"{% if cfg_lzlab_audit_threads == "1" %} selected{% endif %}>1 Thread ({% if is_de %}CPU-schonend{% else %}Low CPU{% endif %})</option>
+              <option value="2"{% if cfg_lzlab_audit_threads == "2" %} selected{% endif %}>2 Threads ({% if is_de %}Schnellere Prüfung{% else %}Faster audit{% endif %})</option>
+            </select>
+          </div>
         </div>
         <div class="btn-row" style="margin-top:10px;">
           <button type="button" class="btn-secondary btn-sm" id="btn-test-lzlab" onclick="testLzLabBinary()">
@@ -1207,7 +1239,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
                 {% if db.enabled %}{% if is_de %}Aktiv{% else %}Enabled{% endif %}{% else %}{% if is_de %}Pausiert{% else %}Disabled{% endif %}{% endif %}
               </span>
               <span class="badge {% if db.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">
-                {% if db.secret_ready %}{% if is_de %}✓ Secret bereit{% else %}✓ Secret ready{% endif %}{% else %}{% if is_de %}Env-Variable fehlt{% else %}Env var missing{% endif %}{% endif %}
+                {% if db.secret_ready %}{% if is_de %}✓ Passwort bereit{% else %}✓ Secret ready{% endif %}{% else %}{% if is_de %}Passwort fehlt{% else %}Secret missing{% endif %}{% endif %}
               </span>
             </div>
           </td>
@@ -1769,15 +1801,24 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 <div id="section-service">
   <details class="card-details">
     <summary>{% if is_de %}10. Aktive Konfiguration (db2worm.toml, ohne Passwörter){% else %}10. Active Configuration (db2worm.toml, sanitized, no passwords){% endif %}</summary>
-    <pre>{{ config_toml }}</pre>
+    <div style="display:flex; justify-content:flex-end; margin:8px 0 6px;">
+      <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="pre-config-toml">{% if is_de %}Kopieren{% else %}Copy{% endif %}</button>
+    </div>
+    <pre id="pre-config-toml">{{ config_toml }}</pre>
   </details>
   <details class="card-details">
     <summary>{% if is_de %}Linux systemd-Dienst (Einrichtung){% else %}Linux systemd Unit{% endif %}</summary>
-    <pre>{{ systemd_unit }}</pre>
+    <div style="display:flex; justify-content:flex-end; margin:8px 0 6px;">
+      <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="pre-systemd-unit">{% if is_de %}Kopieren{% else %}Copy{% endif %}</button>
+    </div>
+    <pre id="pre-systemd-unit">{{ systemd_unit }}</pre>
   </details>
   <details class="card-details">
     <summary>{% if is_de %}Windows-Dienst (Einrichtung){% else %}Windows Service Setup{% endif %}</summary>
-    <pre>{{ windows_cmds }}</pre>
+    <div style="display:flex; justify-content:flex-end; margin:8px 0 6px;">
+      <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="pre-windows-cmds">{% if is_de %}Kopieren{% else %}Copy{% endif %}</button>
+    </div>
+    <pre id="pre-windows-cmds">{{ windows_cmds }}</pre>
   </details>
 </div>
 
@@ -1792,16 +1833,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   let S3_SK_SRC = "{{ s3_sk_source }}";
   let SMB_SRC = "{{ smb_secret_source }}";
 
-  async function parseJsonResponse(resp) {
-    const text = await resp.text();
-    if (!resp.ok) {
-      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
-    }
-    try {
-      return JSON.parse(text);
-    } catch (_) {
-      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
-    }
+  function parseJsonResponse(resp) {
+    return window.db2wormParseJsonResponse(resp);
   }
 
   async function testSmtpDelivery() {
@@ -2060,7 +2093,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       }
     }
   }
-  syncSmbTransportEncryptionGuard();
+  document.addEventListener('DOMContentLoaded', function () {
+    syncSmbTransportEncryptionGuard();
+  });
 
   async function testStorageConnection() {
     const btn = document.getElementById('btn-test-storage');
@@ -2081,6 +2116,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         s3_endpoint: document.getElementById('s3_endpoint').value,
         s3_region: document.getElementById('s3_region').value,
         s3_bucket: document.getElementById('s3_bucket').value,
+        s3_access_key_once: document.getElementById('vault_s3_ak')?.value || '',
+        s3_secret_key_once: document.getElementById('vault_s3_sk')?.value || '',
         subdir: document.getElementById('subdir').value
       };
       const resp = await fetch('/api/storage/test', {
@@ -2557,19 +2594,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
-  /* Accessible password visibility toggle (no inline onclick) */
+  /* Vault save/delete click delegation (.js-toggle-pw and .js-copy-pre are handled globally in app.js) */
   document.addEventListener('click', function (ev) {
-    const toggleBtn = ev.target.closest('.js-toggle-pw');
-    if (toggleBtn) {
-      const input = document.getElementById(toggleBtn.getAttribute('data-target') || '');
-      if (!input) return;
-      const showing = input.type === 'text';
-      input.type = showing ? 'password' : 'text';
-      toggleBtn.setAttribute('aria-pressed', showing ? 'false' : 'true');
-      toggleBtn.textContent = showing ? (IS_DE ? 'Anzeigen' : 'Show') : (IS_DE ? 'Verbergen' : 'Hide');
-      return;
-    }
-
     const saveBtn = ev.target.closest('.js-save-vault-secret');
     if (saveBtn) {
       const key = saveBtn.getAttribute('data-secret-key') || '';
@@ -2608,24 +2634,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   });
 
-  // Copy least-privilege SQL templates cleanly (works over HTTP via app.js fallback)
-  document.addEventListener('click', function (ev) {
-    const copyBtn = ev.target.closest('.js-copy-pre');
-    if (!copyBtn) return;
-    const pre = document.getElementById(copyBtn.getAttribute('data-copy-target') || '');
-    if (!pre) return;
-    if (typeof window.db2wormCopyText === 'function') {
-      window.db2wormCopyText(pre.textContent || '', copyBtn);
-    }
-  });
-
   // Auto-sync Tailscale Target IP (100.64.0.0/10) from SMB UNC or S3 Endpoint so users never type it twice.
   let lastAutoTailscaleIp = '';
   function isTailscaleIpv4(host) {
-    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec((host || '').trim());
-    if (!m) return false;
-    const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]), d = Number(m[4]);
-    return a === 100 && b >= 64 && b <= 127 && c <= 255 && d <= 255;
+    return typeof window.db2wormIsTailscaleIpv4 === 'function' ? window.db2wormIsTailscaleIpv4(host) : false;
   }
   function extractTailscaleIpFromInputs() {
     const active = document.getElementById('storage_type_input')?.value || 'smb';
@@ -2724,14 +2736,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   function generateStrongArchivePassword() {
-    // 64 unambiguous characters (256 % 64 === 0 => zero modulo bias)
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#%^*_-';
-    const bytes = new Uint8Array(32);
-    window.crypto.getRandomValues(bytes);
-    let pw = '';
-    for (let i = 0; i < bytes.length; i++) {
-      pw += alphabet[bytes[i] & 63];
-    }
+    const pw = window.db2wormGeneratePassword(32);
     const inp = document.getElementById('vault_7z_pw');
     if (inp) {
       inp.value = pw;
@@ -2976,6 +2981,24 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   async function deleteVaultSecret(btn, key, resultId, badgeId) {
+    const isArchiveKey = String(key || '').toUpperCase() === 'DB2WORM_7Z_PASSWORD';
+    const confirmMsg = isArchiveKey
+      ? (IS_DE
+        ? 'ACHTUNG: Schlüssel "' + key + '" aus dem Tresor entfernen? Ohne externe Kopie dieses Passworts sind verschlüsselte WORM-Archive nicht mehr entschlüsselbar!'
+        : 'WARNING: Remove "' + key + '" from the Vault? Without an off-server copy of this passphrase, encrypted WORM archives cannot be decrypted!')
+      : (IS_DE
+        ? 'Schlüssel "' + key + '" wirklich aus dem lokalen verschlüsselten Tresor entfernen?'
+        : 'Remove secret "' + key + '" from the local encrypted Vault?');
+    if (typeof window.db2wormConfirm === 'function') {
+      const ok = await window.db2wormConfirm({
+        title: IS_DE ? 'Tresor-Eintrag entfernen?' : 'Remove Vault Secret?',
+        message: confirmMsg,
+        confirmLabel: IS_DE ? 'Endgültig entfernen' : 'Remove Permanently',
+        cancelLabel: IS_DE ? 'Abbrechen' : 'Cancel',
+        danger: true
+      });
+      if (!ok) return;
+    }
     btn.disabled = true;
     showInlineResult(resultId, null, IS_DE ? 'Entferne aus Tresor…' : 'Removing from vault…', []);
     try {

@@ -320,8 +320,9 @@ db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --outp
 # See docker/README.md and docker/docker-compose.test.yml
 ```
 
-- **Automated CI Quality Matrix (`.github/workflows/ci.yml`):** Smart path/crate change detection, cross-platform builds & tests (`ubuntu-latest` + `windows-latest`), **`>= 95 %` line coverage gate** (`cargo-llvm-cov`), and **8 parallel `cargo-mutants` suites** across all critical logic crates with **0 surviving mutants**. **CodeQL** security analysis runs via GitHub default setup.
-- **Automated Releases (`.github/workflows/release.yml`):** Pushing `v1.0.0-rc.x` publishes a GitHub **Pre-release**; pushing `v1.0.0` publishes **Latest** with Windows MSI + Portable ZIP, Linux TAR.GZ (all bundling build-time SHA-256 verified 7-Zip `26.06`), `SHA256SUMS.txt`, and a detached Ed25519 signature (`SHA256SUMS.txt.sig`) verified fail-closed by the updater.
+- **Automated CI Quality Matrix (`.github/workflows/ci.yml`):** Smart path/crate change detection, cross-platform builds & tests (`ubuntu-latest` + `windows-latest`), standalone per-crate `cargo check --locked`, **`>= 95 %` line coverage gate** (`cargo-llvm-cov`), and **parallel sharded `cargo-mutants` suites** across all critical logic crates with **0 surviving mutants**. **CodeQL** security analysis runs via GitHub default setup.
+- **Automated Releases (`.github/workflows/prepare-release.yml` -> `.github/workflows/release.yml`):** Trigger `prepare-release.yml` (`bump=rc|patch|minor|major`), merge the generated version-bump PR after CI passes, and `release.yml` runs automatically (building Windows MSI + Portable ZIP, Linux TAR.GZ with build-time SHA-256 verified 7-Zip `26.06`, 4 live Docker/native integration gates, `SHA256SUMS.txt`, and a detached Ed25519 signature `SHA256SUMS.txt.sig` verified fail-closed by the updater).
+- **Optional `db2worm-watch` Visibility (`watcher_status_path`):** If you run the optional `db2worm-watch` auditor and write its `watcher_status.json` into `<data_dir>/watcher_status.json` (or configure `watcher_status_path = "/path/to/watcher_status.json"` in `db2worm.toml`), `db2wormd` automatically surfaces a compact Watcher status badge on the Web Dashboard, `db2wormd status`, and sanitized `support-bundle` exports (staying completely hidden when not used).
 
 ---
 

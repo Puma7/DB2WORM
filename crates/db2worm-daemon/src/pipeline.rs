@@ -619,6 +619,17 @@ pub async fn open_configured_storage(
     cfg: &DaemonConfig,
     smb_password: Option<&SecretString>,
 ) -> Result<Box<dyn StorageBackend>, PipelineError> {
+    open_configured_storage_with_s3_override(cfg, smb_password, None).await
+}
+
+/// Same as [`open_configured_storage`], with optional in-memory one-time S3 credentials
+/// `(access_key, secret_key)` so Web UI / Wizard connectivity tests can probe unsaved S3
+/// endpoints without exposing stored daemon Vault/env credentials (#92).
+pub async fn open_configured_storage_with_s3_override(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+    s3_keys_override: Option<(&SecretString, &SecretString)>,
+) -> Result<Box<dyn StorageBackend>, PipelineError> {
     if let Some(local) = &cfg.storage.local_path {
         return Ok(Box::new(LocalStorageBackend::new(local)?));
     }
@@ -661,18 +672,24 @@ pub async fn open_configured_storage(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("DB2WORM_S3_SECRET_KEY");
-        let access_key = crate::secrets::resolve_secret(&cfg.data_dir, ak_env)
-            .map(|s| s.expose().to_string())
-            .ok_or_else(|| {
-                PipelineError::InvalidStorageConfig(format!(
-                    "S3 access key '{ak_env}' is missing (set env var or save in Settings -> Secret Vault)."
-                ))
-            })?;
-        let secret_key = crate::secrets::resolve_secret(&cfg.data_dir, sk_env).ok_or_else(|| {
-            PipelineError::InvalidStorageConfig(format!(
-                "S3 secret key '{sk_env}' is missing (set env var or save in Settings -> Secret Vault)."
-            ))
-        })?;
+        let (access_key, secret_key) = if let Some((ak, sk)) = s3_keys_override {
+            (ak.expose().to_string(), sk.clone())
+        } else {
+            let access_key = crate::secrets::resolve_secret(&cfg.data_dir, ak_env)
+                .map(|s| s.expose().to_string())
+                .ok_or_else(|| {
+                    PipelineError::InvalidStorageConfig(format!(
+                        "S3 access key '{ak_env}' is missing (set env var or save in Settings -> Secret Vault)."
+                    ))
+                })?;
+            let secret_key =
+                crate::secrets::resolve_secret(&cfg.data_dir, sk_env).ok_or_else(|| {
+                    PipelineError::InvalidStorageConfig(format!(
+                        "S3 secret key '{sk_env}' is missing (set env var or save in Settings -> Secret Vault)."
+                    ))
+                })?;
+            (access_key, secret_key)
+        };
         let lock_mode = cfg
             .storage
             .s3_object_lock_mode
@@ -3974,6 +3991,14 @@ impl UploadBenchmarkStore {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         Self::load_unlocked(data_dir)
+    }
+
+    /// Loads upload benchmark history newest-first (reversing chronological disk order to match
+    /// `CompressionBenchmarkStore::load_newest_first`).
+    pub fn load_newest_first(data_dir: &Path) -> Result<Vec<UploadAbBenchmarkReport>, String> {
+        let mut records = Self::load(data_dir)?;
+        records.reverse();
+        Ok(records)
     }
 
     #[must_use]
@@ -8042,6 +8067,9 @@ mod tests {
             UploadBenchmarkStore::load(&data_dir).unwrap().len(),
             MAX_UPLOAD_BENCHMARK_HISTORY
         );
+        let newest_first = UploadBenchmarkStore::load_newest_first(&data_dir).unwrap();
+        assert_eq!(newest_first.len(), MAX_UPLOAD_BENCHMARK_HISTORY);
+        assert_eq!(newest_first[0].operation_id, report.operation_id);
 
         // Corrupt existing upload_benchmarks.json must NOT be silently wiped by append()!
         let hist_path = UploadBenchmarkStore::file_path(&data_dir);

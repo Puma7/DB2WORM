@@ -412,6 +412,22 @@ impl LabSandbox {
                     now,
                     false,
                 )?;
+                let eazy_full_guid = format!(
+                    "11111111-1111-1111-1111-{:012}",
+                    db_guid_suffix("eazybusiness", 1)
+                );
+                let eazy_fork_id = format!(
+                    "AAAAAAAA-AAAA-AAAA-AAAA-{:012}",
+                    db_guid_suffix("eazybusiness", 2)
+                );
+                let erp_full_guid = format!(
+                    "11111111-1111-1111-1111-{:012}",
+                    db_guid_suffix("ERP_Finance", 1)
+                );
+                let erp_fork_id = format!(
+                    "AAAAAAAA-AAAA-AAAA-AAAA-{:012}",
+                    db_guid_suffix("ERP_Finance", 2)
+                );
                 let mut sb = StandbyStateStore::default();
                 sb.entries.insert(
                     "nightly-hotspare::eazybusiness".to_string(),
@@ -421,10 +437,8 @@ impl LabSandbox {
                         source_database: "eazybusiness".to_string(),
                         target_database: "eazybusiness".to_string(),
                         engine: DatabaseEngine::MsSql,
-                        applied_full_guid: Some("11111111-1111-1111-1111-111111111111".to_string()),
-                        applied_recovery_fork_id: Some(
-                            "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".to_string(),
-                        ),
+                        applied_full_guid: Some(eazy_full_guid.clone()),
+                        applied_recovery_fork_id: Some(eazy_fork_id),
                         applied_last_lsn: Some("20000000004000001".to_string()),
                         applied_backup_id: Some(BackupId::new().to_string()),
                         covered_until_utc: Some(now - Duration::minutes(4)),
@@ -435,13 +449,11 @@ impl LabSandbox {
                             "CHECKDB found 0 allocation errors and 0 consistency errors in eazybusiness_DB2WORM_Check."
                                 .to_string(),
                         ),
-                        verified_full_guid: Some("11111111-1111-1111-1111-111111111111".to_string()),
+                        verified_full_guid: Some(eazy_full_guid.clone()),
                         last_applied_steps: 4,
                         last_error: None,
                         promoted_at_utc: None,
-                        last_attempted_checkdb_full_guid: Some(
-                            "11111111-1111-1111-1111-111111111111".to_string(),
-                        ),
+                        last_attempted_checkdb_full_guid: Some(eazy_full_guid),
                         last_attempted_checkdb_utc: Some(now - Duration::hours(2)),
                         applied_restore_mode: Some(RestoreMirrorMode::Standby),
                         applied_logical_files: Vec::new(),
@@ -455,10 +467,8 @@ impl LabSandbox {
                         source_database: "ERP_Finance".to_string(),
                         target_database: "ERP_Finance".to_string(),
                         engine: DatabaseEngine::MsSql,
-                        applied_full_guid: Some("22222222-2222-2222-2222-222222222222".to_string()),
-                        applied_recovery_fork_id: Some(
-                            "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB".to_string(),
-                        ),
+                        applied_full_guid: Some(erp_full_guid.clone()),
+                        applied_recovery_fork_id: Some(erp_fork_id),
                         applied_last_lsn: Some("20000000004000001".to_string()),
                         applied_backup_id: Some(BackupId::new().to_string()),
                         covered_until_utc: Some(now - Duration::minutes(12)),
@@ -476,9 +486,7 @@ impl LabSandbox {
                                 .to_string(),
                         ),
                         promoted_at_utc: None,
-                        last_attempted_checkdb_full_guid: Some(
-                            "22222222-2222-2222-2222-222222222222".to_string(),
-                        ),
+                        last_attempted_checkdb_full_guid: Some(erp_full_guid),
                         last_attempted_checkdb_utc: Some(now - Duration::minutes(9)),
                         applied_restore_mode: Some(RestoreMirrorMode::Standby),
                         applied_logical_files: Vec::new(),
@@ -1388,7 +1396,12 @@ impl LabSandbox {
                 )
             });
         let is_pg = engine == DatabaseEngine::PostgreSql;
-        let full_guid = (!is_pg).then(|| "11111111-1111-1111-1111-111111111111".to_string());
+        let full_guid = (!is_pg).then(|| {
+            format!(
+                "11111111-1111-1111-1111-{:012}",
+                db_guid_suffix(&db_name, 1)
+            )
+        });
         let mut store = StandbyStateStore::load(&self.data_dir);
         let key = format!("{task_id}::{db_name}");
         store.entries.insert(
@@ -1400,8 +1413,12 @@ impl LabSandbox {
                 target_database: target_db,
                 engine,
                 applied_full_guid: full_guid.clone(),
-                applied_recovery_fork_id: (!is_pg)
-                    .then(|| "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA".to_string()),
+                applied_recovery_fork_id: (!is_pg).then(|| {
+                    format!(
+                        "AAAAAAAA-AAAA-AAAA-AAAA-{:012}",
+                        db_guid_suffix(&db_name, 2)
+                    )
+                }),
                 applied_last_lsn: (!is_pg).then(|| "20000000004000001".to_string()),
                 applied_backup_id: Some(BackupId::new().to_string()),
                 covered_until_utc: Some(now - Duration::minutes(1)),

@@ -461,13 +461,19 @@ fn quote_systemd_fs_path(path: &Path) -> String {
 /// Generates a hardened Linux `systemd` service unit file for `db2wormd` (#23, #62, #125).
 /// Places both `data_dir` and the configuration directory inside `ReadWritePaths`, runs as the
 /// dedicated non-root `db2worm` account, sets `WorkingDirectory`, loads optional secrets via
-/// `EnvironmentFile=-/etc/db2worm/db2worm.env`, and allows graceful drain (`TimeoutStopSec=120`).
+/// `EnvironmentFile=-<config_dir>/db2worm.env`, and allows graceful drain (`TimeoutStopSec=120`).
 #[must_use]
 pub fn render_systemd_unit(binary_path: &Path, config_path: &Path, data_dir: &Path) -> String {
     let cfg_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("/etc/db2worm"));
+    let cfg_dir_raw = cfg_dir.to_string_lossy();
+    let env_file_raw = if cfg_dir_raw.ends_with('/') {
+        format!("{cfg_dir_raw}db2worm.env")
+    } else {
+        format!("{cfg_dir_raw}/db2worm.env")
+    };
     format!(
         r#"[Unit]
 Description=DB2WORM Immutable Database Backup Daemon
@@ -479,7 +485,7 @@ Type=simple
 User=db2worm
 Group=db2worm
 WorkingDirectory={work_dir}
-EnvironmentFile=-/etc/db2worm/db2worm.env
+EnvironmentFile=-{env_file}
 ExecStart={bin} serve --config {cfg}
 Restart=on-failure
 RestartSec=15
@@ -494,6 +500,7 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 "#,
         work_dir = escape_systemd_working_dir(data_dir),
+        env_file = escape_systemd_working_dir(Path::new(&env_file_raw)),
         bin = quote_systemd_path(binary_path),
         cfg = quote_systemd_path(config_path),
         data = quote_systemd_fs_path(data_dir),
@@ -913,6 +920,10 @@ mod tests {
         assert!(
             unit.contains("ExecStart=\"/opt/db2worm 100%%/$$bin/db2wormd\" serve --config \"/etc/db2worm %%cfg/$$prod/db2worm.toml\""),
             "ExecStart must escape % -> %% and $ -> $$ (#75):\n{unit}"
+        );
+        assert!(
+            unit.contains("EnvironmentFile=-/etc/db2worm %%cfg/$prod/db2worm.env\n"),
+            "EnvironmentFile must track config directory and escape % -> %%:\n{unit}"
         );
         assert!(
             unit.contains("ReadWritePaths=\"/var/lib/db2worm data/%%state/$home\" \"/etc/db2worm %%cfg/$prod\"\n"),
