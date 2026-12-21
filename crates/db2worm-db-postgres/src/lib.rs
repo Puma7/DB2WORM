@@ -358,6 +358,7 @@ mod tests {
             resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &broken, Some(utc(3, 0)))
                 .unwrap();
         assert_eq!(best_gap_target.plan.covered_until_utc, utc(2, 1));
+        assert!(best_gap_target.plan.target_utc.is_none());
         assert!(
             best_gap_target
                 .limitation
@@ -400,24 +401,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(older_wins_coverage.plan.base_backup.backup_id, "b1");
-        assert_eq!(older_wins_coverage.plan.covered_until_utc, utc(2, 45));
+        assert_eq!(older_wins_coverage.plan.covered_until_utc, utc(2, 30));
 
-        // Best-reachable intact chain with target == covered_until has NO limitation, while
-        // target > covered_until reports "exceeds latest covered".
+        // Best-reachable intact chain with target == covered_until keeps `target_utc` and has NO
+        // limitation, while target > covered_until clears `target_utc` and reports "exceeds latest covered".
         let best_exact =
-            resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &wals, Some(utc(2, 45)))
+            resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &wals, Some(utc(2, 30)))
                 .unwrap();
-        assert_eq!(best_exact.plan.covered_until_utc, utc(2, 45));
+        assert_eq!(best_exact.plan.covered_until_utc, utc(2, 30));
+        assert_eq!(best_exact.plan.target_utc, Some(utc(2, 30)));
         assert!(best_exact.limitation.is_none());
         let best_past =
             resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &wals, Some(utc(4, 0)))
                 .unwrap();
+        assert!(best_past.plan.target_utc.is_none());
         assert!(
             best_past
                 .limitation
                 .as_deref()
                 .is_some_and(|l| l.contains("exceeds latest covered"))
         );
+
+        // An OLDER retained incomplete base backup must NOT trigger a false fallback warning when
+        // the NEWEST base backup (`b1`) is completely intact!
+        let broken_older_base = PgBaseBackupInfo {
+            backup_id: "b-older-broken".to_string(),
+            path: "base-older".to_string(),
+            timeline_id: 1,
+            start_wal: "000000010000000000000001".to_string(),
+            stop_wal: "000000010000000000000002".to_string(),
+            finished_at_utc: utc(1, 0),
+            verified: true,
+        };
+        let intact_with_old_broken =
+            resolve_pg_best_reachable_chain(&[broken_older_base, base.clone()], &wals, None)
+                .unwrap();
+        assert_eq!(intact_with_old_broken.plan.base_backup.backup_id, "b1");
+        assert!(intact_with_old_broken.limitation.is_none());
+
+        // Same-timestamp broken base must also NOT emit a "newer base incomplete" warning (`>`).
+        let broken_same_ts_base = PgBaseBackupInfo {
+            backup_id: "b-same-ts-broken".to_string(),
+            path: "base-same-ts".to_string(),
+            timeline_id: 1,
+            start_wal: "000000010000000000000009".to_string(),
+            stop_wal: "00000001000000000000000A".to_string(),
+            finished_at_utc: utc(2, 0),
+            verified: true,
+        };
+        let intact_with_same_ts_broken =
+            resolve_pg_best_reachable_chain(&[broken_same_ts_base, base.clone()], &wals, None)
+                .unwrap();
+        assert_eq!(intact_with_same_ts_broken.plan.base_backup.backup_id, "b1");
+        assert!(intact_with_same_ts_broken.limitation.is_none());
 
         // Newer incomplete base backup (missing mandatory WAL) falls back to older intact base
         // backup and emits a limitation warning.

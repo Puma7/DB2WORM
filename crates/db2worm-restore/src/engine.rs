@@ -4132,20 +4132,20 @@ mod tests {
         );
         std::fs::remove_file(full_dir.join(logical_newer.manifest_file_name())).unwrap();
 
-        // Post-base WAL gap: mandatory WAL1 + WAL2 present, WAL3 missing, WAL4 detached ->
+        // Post-base WAL gap: mandatory WAL 02 + WAL 03 present, WAL 04 missing, WAL 05 detached ->
         // strict plan rejects with WalGapDetected, while best-reachable strategy recovers through
-        // WAL2 (t2) with an explicit limitation!
-        let mut m_wal4_detached = m_wal2.clone();
-        m_wal4_detached.backup_id = BackupId::new();
-        m_wal4_detached.archive_file_name = "wal4.7z".to_string();
-        m_wal4_detached.original_file_name = "000000010000000000000004".to_string();
-        m_wal4_detached.created_at_utc = t3;
-        m_wal4_detached.created_at_epoch = t3.timestamp();
-        m_wal4_detached.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+        // WAL 03 (t2) with an explicit limitation!
+        let mut m_wal5_detached = m_wal2.clone();
+        m_wal5_detached.backup_id = BackupId::new();
+        m_wal5_detached.archive_file_name = "wal5.7z".to_string();
+        m_wal5_detached.original_file_name = "000000010000000000000005".to_string();
+        m_wal5_detached.created_at_utc = t3;
+        m_wal5_detached.created_at_epoch = t3.timestamp();
+        m_wal5_detached.pg_pitr = Some(db2worm_core::PgPitrMetadata {
             timeline_id: 1,
             start_wal: None,
             stop_wal: None,
-            wal_segment_name: Some("000000010000000000000004".to_string()),
+            wal_segment_name: Some("000000010000000000000005".to_string()),
             auxiliary_file_name: None,
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: Some(t3),
@@ -4155,7 +4155,7 @@ mod tests {
             m_base.clone(),
             m_wal1.clone(),
             m_wal2.clone(),
-            m_wal4_detached,
+            m_wal5_detached,
         ];
         assert!(build_postgres_pitr_plan_from_manifests(&post_gap_set, None).is_err());
         let best_post_gap =

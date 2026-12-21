@@ -1832,7 +1832,7 @@ fn best_pg_physical_pitr_summary(
     let mut chain_worm = worm_by_archive
         .get(best.plan.base_backup.path.as_str())
         .copied()
-        .unwrap_or(WormProtectionLevel::None);
+        .unwrap_or(WormProtectionLevel::Standard);
     for seg in &best.plan.wal_segments {
         if let Some(&lvl) = worm_by_archive.get(seg.path.as_str()) {
             chain_worm = weakest_worm_level(chain_worm, lvl);

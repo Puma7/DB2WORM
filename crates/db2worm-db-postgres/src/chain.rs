@@ -386,9 +386,9 @@ pub fn resolve_pg_best_reachable_chain_with_segsize(
         list.sort_by_key(|(coords, _)| *coords);
     }
 
-    let empty_map: HashMap<(u32, u32, u32), &PgWalSegmentInfo> = HashMap::new();
+    let empty_map: HashMap<WalCoords, &PgWalSegmentInfo> = HashMap::new();
     let mut best: Option<(PgRestorePlan, Option<(String, String)>)> = None;
-    let mut first_base_err: Option<PgError> = None;
+    let mut first_base_err: Option<(DateTime<Utc>, PgError)> = None;
 
     for base in eligible_bases {
         let wal_map = wal_by_coords_by_tl
@@ -423,19 +423,22 @@ pub fn resolve_pg_best_reachable_chain_with_segsize(
             }
             Err(err) => {
                 if first_base_err.is_none() {
-                    first_base_err = Some(err);
+                    first_base_err = Some((base.finished_at_utc, err));
                 }
             }
         }
     }
 
-    let Some((plan, post_gap)) = best else {
-        return Err(first_base_err.unwrap_or(PgError::NoBaseBackupFound));
+    let Some((mut plan, post_gap)) = best else {
+        return Err(first_base_err.map_or(PgError::NoBaseBackupFound, |(_, err)| err));
     };
 
     let limitation = if let Some(req) = target_utc
         && plan.covered_until_utc < req
     {
+        // Clear unreachable `target_utc` so generated `postgresql.auto.conf` promotes cleanly at
+        // the end of the staged WAL prefix instead of failing recovery waiting for absent WAL.
+        plan.target_utc = None;
         match post_gap {
             Some((expected, detached)) => Some(format!(
                 "WAL gap detected on timeline {} (expected {expected}, next available {detached}); best reachable PITR point is {} (before requested {})",
@@ -455,7 +458,9 @@ pub fn resolve_pg_best_reachable_chain_with_segsize(
             plan.base_backup.timeline_id,
             plan.covered_until_utc.to_rfc3339()
         ))
-    } else if let Some(newer_err) = first_base_err {
+    } else if let Some((err_ts, newer_err)) = first_base_err
+        && err_ts > plan.base_backup.finished_at_utc
+    {
         Some(format!(
             "Newer PostgreSQL base backup is incomplete ({newer_err}); falling back to intact base backup '{}' covering up to {}",
             plan.base_backup.backup_id,
