@@ -51,8 +51,24 @@ struct CachedRemoteDigest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct VerifiedRemoteCache {
+    /// Canonical remote target identity (`s3|<endpoint>|<region>|<bucket>`) so reusing a state
+    /// directory against a different bucket or endpoint invalidates cached digests immediately.
+    #[serde(default)]
+    target_scope: String,
     #[serde(default)]
     entries: HashMap<String, CachedRemoteDigest>,
+}
+
+fn s3_cache_target_scope(s3: &WatchS3Config) -> String {
+    format!(
+        "s3|{}|{}|{}",
+        s3.endpoint
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase(),
+        s3.region.trim().to_ascii_lowercase(),
+        s3.bucket.trim()
+    )
 }
 
 fn eval_lock_status(
@@ -111,6 +127,29 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Races an async storage operation against the cooperative shutdown flag so SIGTERM/SIGINT
+/// promptly aborts even multi-GB streaming S3 scrubs instead of waiting for transfer completion.
+async fn await_cancellable<T, F>(cancel: Option<&AtomicBool>, fut: F) -> Result<T, WatchError>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(flag) = cancel else {
+        return Ok(fut.await);
+    };
+    if flag.load(Ordering::Relaxed) {
+        return Err(WatchError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        res = fut => Ok(res),
+        () = async {
+            while !flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        } => Err(WatchError::Cancelled),
+    }
+}
+
 async fn collect_remote_files(
     backend: &dyn StorageBackend,
     root_prefix: &str,
@@ -126,7 +165,7 @@ async fn collect_remote_files(
         if depth > MAX_SCAN_DEPTH {
             continue;
         }
-        let entries = backend.list_dir(&dir).await?;
+        let entries = await_cancellable(cancel, backend.list_dir(&dir)).await??;
         for entry in entries {
             if entry.is_dir {
                 if is_internal_storage_dir(&entry.name)
@@ -181,9 +220,11 @@ pub async fn run_s3_audit_planned_with_cancel(
         multipart_part_size_bytes: DEFAULT_S3_MULTIPART_PART_BYTES,
         ca_cert_path: s3.ca_cert_path.clone(),
     })?;
+    let target_scope = s3_cache_target_scope(s3);
     run_remote_audit_planned_with_cancel(
         cfg,
         &backend,
+        &target_scope,
         &s3.subdir,
         s3.skip_sha256_scrub,
         now_utc,
@@ -208,6 +249,7 @@ pub async fn run_s3_audit(
 pub async fn run_remote_audit_planned_with_cancel(
     cfg: &WatchConfig,
     backend: &dyn StorageBackend,
+    target_scope: &str,
     subdir: &str,
     skip_sha256_scrub: bool,
     now_utc: DateTime<Utc>,
@@ -218,10 +260,26 @@ pub async fn run_remote_audit_planned_with_cancel(
     std::fs::create_dir_all(&cfg.state_dir)?;
 
     let cache_path = cfg.state_dir.join("verified_cache_s3.json");
+    let mut cache_dirty = false;
     let mut cache: VerifiedRemoteCache = if cache_path.is_file() {
-        serde_json::from_str(&std::fs::read_to_string(&cache_path)?).unwrap_or_default()
+        let loaded: VerifiedRemoteCache =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path)?).unwrap_or_default();
+        if !target_scope.is_empty() && loaded.target_scope == target_scope {
+            loaded
+        } else {
+            // Invalidate all cached archive & sidecar digests when the target endpoint/region/bucket
+            // changes (or when loading an un-scoped cache) so a different bucket is always scrubbed.
+            cache_dirty = true;
+            VerifiedRemoteCache {
+                target_scope: target_scope.to_string(),
+                entries: HashMap::new(),
+            }
+        }
     } else {
-        VerifiedRemoteCache::default()
+        VerifiedRemoteCache {
+            target_scope: target_scope.to_string(),
+            entries: HashMap::new(),
+        }
     };
 
     let mut active_checks = build_active_checks(cfg);
@@ -243,7 +301,6 @@ pub async fn run_remote_audit_planned_with_cancel(
     let mut discovered_archives: Vec<(String, DateTime<Utc>)> = Vec::new();
     let mut by_db: BTreeMap<String, AuditedBucket> = BTreeMap::new();
     let mut latest_server_free_by_server: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
-    let mut cache_dirty = false;
 
     let scrub_ttl_secs = cfg.verify_scrub_ttl_hours.saturating_mul(3600);
     let now_epoch = now_utc.timestamp();
@@ -290,23 +347,29 @@ pub async fn run_remote_audit_planned_with_cancel(
             continue;
         }
 
-        let raw_bytes = match backend
-            .read_bytes_capped(rel_key, MAX_MANIFEST_BYTES as usize)
-            .await
+        let raw_bytes = match await_cancellable(
+            cancel,
+            backend.read_bytes_capped(rel_key, MAX_MANIFEST_BYTES as usize),
+        )
+        .await
         {
-            Ok(b) => b,
-            Err(StorageError::NotFound(_)) => {
+            Ok(Ok(b)) => b,
+            Ok(Err(StorageError::NotFound(_))) => {
                 counters.manifests_total = counters.manifests_total.saturating_sub(1);
                 seen_manifest_keys.remove(rel_key);
                 continue;
             }
-            Err(StorageError::RemoteManifestInvalid { detail, .. }) => {
+            Ok(Err(StorageError::RemoteManifestInvalid { detail, .. })) => {
                 problems.push(format!("Manifest '{rel_key}' rejected: {detail}"));
                 continue;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
                 return Err(WatchError::Storage(err));
+            }
+            Err(err) => {
+                persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
+                return Err(err);
             }
         };
         let raw_json = match String::from_utf8(raw_bytes) {
@@ -345,12 +408,8 @@ pub async fn run_remote_audit_planned_with_cancel(
         );
 
         if cfg.require_worm_locked {
-            if is_cancelled(cancel) {
-                persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
-                return Err(WatchError::Cancelled);
-            }
-            match backend.verify_artifact_lock_status(rel_key).await {
-                Ok(status) => {
+            match await_cancellable(cancel, backend.verify_artifact_lock_status(rel_key)).await {
+                Ok(Ok(status)) => {
                     let (locked, _, detail) = eval_lock_status(status, now_utc);
                     if !locked && past_grace {
                         problems.push(format!(
@@ -359,15 +418,19 @@ pub async fn run_remote_audit_planned_with_cancel(
                         ));
                     }
                 }
-                Err(StorageError::NotFound(_)) => {
+                Ok(Err(StorageError::NotFound(_))) => {
                     problems.push(format!(
                         "Manifest '{rel_key}' disappeared during S3 Object Lock check"
                     ));
                     continue;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
                     return Err(WatchError::Storage(err));
+                }
+                Err(err) => {
+                    persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
+                    return Err(err);
                 }
             }
         }
@@ -385,12 +448,9 @@ pub async fn run_remote_audit_planned_with_cancel(
 
         // Live S3 Object Lock verification on the archive object (never stale-cached).
         if cfg.require_worm_locked {
-            if is_cancelled(cancel) {
-                persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
-                return Err(WatchError::Cancelled);
-            }
-            match backend.verify_artifact_lock_status(&archive_rel).await {
-                Ok(status) => {
+            match await_cancellable(cancel, backend.verify_artifact_lock_status(&archive_rel)).await
+            {
+                Ok(Ok(status)) => {
                     let (locked, actual_until, detail) = eval_lock_status(status, now_utc);
                     if locked {
                         counters.worm_immutable_archives += 1;
@@ -413,7 +473,7 @@ pub async fn run_remote_audit_planned_with_cancel(
                         ));
                     }
                 }
-                Err(StorageError::NotFound(_)) => {
+                Ok(Err(StorageError::NotFound(_))) => {
                     problems.push(format!(
                         "Missing backup archive on S3 for manifest '{rel_key}': {}",
                         manifest.archive_file_name
@@ -423,24 +483,35 @@ pub async fn run_remote_audit_planned_with_cancel(
                     }
                     continue;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
                     return Err(WatchError::Storage(err));
+                }
+                Err(err) => {
+                    persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
+                    return Err(err);
                 }
             }
         }
 
         let arch_mod_ms = arch_entry.modified_at_utc.map(|t| t.timestamp_millis());
-        let cached_entry = cache.entries.get(rel_key).filter(|c| {
-            c.archive_file_name == manifest.archive_file_name
-                && c.size_bytes == arch_entry.size_bytes
-                && c.modified_epoch_ms == arch_mod_ms
-        });
-        let still_fresh = cached_entry.is_some_and(|c| {
-            scrub_ttl_secs > 0
-                && now_epoch >= c.verified_at_epoch
-                && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
-        });
+        // Extract owned cached digest BEFORE any mutable cache invalidation below so borrows stay disjoint.
+        let cached_digest = if arch_entry.size_bytes == manifest.archive_size_bytes {
+            cache
+                .entries
+                .get(rel_key)
+                .filter(|c| {
+                    c.archive_file_name == manifest.archive_file_name
+                        && c.size_bytes == arch_entry.size_bytes
+                        && c.modified_epoch_ms == arch_mod_ms
+                        && scrub_ttl_secs > 0
+                        && now_epoch >= c.verified_at_epoch
+                        && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
+                })
+                .map(|c| c.computed_sha256.clone())
+        } else {
+            None
+        };
 
         let mut archive_corrupt_reason: Option<String> = None;
         if arch_entry.size_bytes != manifest.archive_size_bytes {
@@ -453,23 +524,13 @@ pub async fn run_remote_audit_planned_with_cancel(
             }
         }
 
-        let cached_digest = if still_fresh && arch_entry.size_bytes == manifest.archive_size_bytes {
-            cached_entry.map(|c| c.computed_sha256.clone())
-        } else {
-            None
-        };
-
         let actual_sha = if archive_corrupt_reason.is_some() || skip_sha256_scrub {
             None
         } else if let Some(sha) = cached_digest {
             Some(sha)
         } else {
-            if is_cancelled(cancel) {
-                persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
-                return Err(WatchError::Cancelled);
-            }
-            match backend.compute_remote_sha256(&archive_rel).await {
-                Ok((sha, streamed_len)) => {
+            match await_cancellable(cancel, backend.compute_remote_sha256(&archive_rel)).await {
+                Ok(Ok((sha, streamed_len))) => {
                     if streamed_len != manifest.archive_size_bytes {
                         archive_corrupt_reason = Some(format!(
                             "Archive size mismatch during S3 scrub for '{}' (expected {} B, got {} B)",
@@ -492,19 +553,23 @@ pub async fn run_remote_audit_planned_with_cancel(
                         Some(sha)
                     }
                 }
-                Err(StorageError::NotFound(_)) => {
+                Ok(Err(StorageError::NotFound(_))) => {
                     problems.push(format!(
                         "Missing backup archive on S3 for manifest '{rel_key}': {}",
                         manifest.archive_file_name
                     ));
                     continue;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     problems.push(format!(
                         "Failed to read '{}' from S3 for checksum verification: {err}",
                         manifest.archive_file_name
                     ));
                     continue;
+                }
+                Err(err) => {
+                    persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
+                    return Err(err);
                 }
             }
         };
@@ -528,12 +593,13 @@ pub async fn run_remote_audit_planned_with_cancel(
             match file_index.get(sidecar_rel.as_str()).copied() {
                 Some(sc_entry) => {
                     if cfg.require_worm_locked {
-                        if is_cancelled(cancel) {
-                            persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
-                            return Err(WatchError::Cancelled);
-                        }
-                        match backend.verify_artifact_lock_status(&sidecar_rel).await {
-                            Ok(status) => {
+                        match await_cancellable(
+                            cancel,
+                            backend.verify_artifact_lock_status(&sidecar_rel),
+                        )
+                        .await
+                        {
+                            Ok(Ok(status)) => {
                                 let (locked, _, detail) = eval_lock_status(status, now_utc);
                                 if !locked && past_grace {
                                     counters.degraded_sidecars += 1;
@@ -545,16 +611,20 @@ pub async fn run_remote_audit_planned_with_cancel(
                                     ));
                                 }
                             }
-                            Err(StorageError::NotFound(_)) => {
+                            Ok(Err(StorageError::NotFound(_))) => {
                                 counters.degraded_sidecars += 1;
                                 problems.push(format!(
                                     "Degraded parity protection for '{}': recovery sidecar '{}' disappeared on S3",
                                     manifest.archive_file_name, sc.file_name
                                 ));
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
                                 return Err(WatchError::Storage(err));
+                            }
+                            Err(err) => {
+                                persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
+                                return Err(err);
                             }
                         }
                     }
@@ -573,25 +643,28 @@ pub async fn run_remote_audit_planned_with_cancel(
                         }
                     } else if !skip_sha256_scrub {
                         let sc_mod_ms = sc_entry.modified_at_utc.map(|t| t.timestamp_millis());
-                        let sc_cached = cache.entries.get(&sidecar_cache_key).filter(|c| {
-                            c.archive_file_name == sc.file_name
-                                && c.size_bytes == sc_entry.size_bytes
-                                && c.modified_epoch_ms == sc_mod_ms
-                        });
-                        let sc_fresh = sc_cached.is_some_and(|c| {
-                            scrub_ttl_secs > 0
-                                && now_epoch >= c.verified_at_epoch
-                                && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
-                        });
-                        let sc_sha_opt = if sc_fresh && let Some(c) = sc_cached {
-                            Some(c.computed_sha256.clone())
+                        let sc_cached_digest = cache
+                            .entries
+                            .get(&sidecar_cache_key)
+                            .filter(|c| {
+                                c.archive_file_name == sc.file_name
+                                    && c.size_bytes == sc_entry.size_bytes
+                                    && c.modified_epoch_ms == sc_mod_ms
+                                    && scrub_ttl_secs > 0
+                                    && now_epoch >= c.verified_at_epoch
+                                    && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
+                            })
+                            .map(|c| c.computed_sha256.clone());
+                        let sc_sha_opt = if let Some(sha) = sc_cached_digest {
+                            Some(sha)
                         } else {
-                            if is_cancelled(cancel) {
-                                persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
-                                return Err(WatchError::Cancelled);
-                            }
-                            match backend.compute_remote_sha256(&sidecar_rel).await {
-                                Ok((sha, _)) => {
+                            match await_cancellable(
+                                cancel,
+                                backend.compute_remote_sha256(&sidecar_rel),
+                            )
+                            .await
+                            {
+                                Ok(Ok((sha, _))) => {
                                     cache.entries.insert(
                                         sidecar_cache_key,
                                         CachedRemoteDigest {
@@ -605,13 +678,17 @@ pub async fn run_remote_audit_planned_with_cancel(
                                     cache_dirty = true;
                                     Some(sha)
                                 }
-                                Err(err) => {
+                                Ok(Err(err)) => {
                                     counters.degraded_sidecars += 1;
                                     problems.push(format!(
                                         "Degraded parity protection for '{}': failed to read recovery sidecar '{}' from S3: {err}",
                                         manifest.archive_file_name, sc.file_name
                                     ));
                                     None
+                                }
+                                Err(err) => {
+                                    persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
+                                    return Err(err);
                                 }
                             }
                         };
@@ -741,10 +818,13 @@ mod tests {
         fail_lock_err: bool,
     }
 
+    const TEST_SCOPE: &str = "s3|https://s3.example.test|us-east-1|worm-a";
+
     #[derive(Default)]
     struct MockS3Backend {
         objects: Mutex<BTreeMap<String, MockObj>>,
         sha_calls: Mutex<usize>,
+        sha_delay_ms: Mutex<u64>,
     }
 
     impl MockS3Backend {
@@ -847,6 +927,10 @@ mod tests {
             rel_path: &str,
         ) -> Result<(String, u64), StorageError> {
             *self.sha_calls.lock().unwrap() += 1;
+            let delay_ms = *self.sha_delay_ms.lock().unwrap();
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
             let data = self.read_bytes(rel_path).await?;
             Ok((sha256_hex(&data), data.len() as u64))
         }
@@ -1008,10 +1092,11 @@ mod tests {
         };
 
         // First audit streams SHA-256 of archive + sidecar.
-        let planned =
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap();
+        let planned = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap();
         assert!(
             planned.report.healthy,
             "problems: {:?}",
@@ -1028,6 +1113,7 @@ mod tests {
         let planned2 = run_remote_audit_planned_with_cancel(
             &cfg,
             &backend,
+            TEST_SCOPE,
             "DB2WORM",
             false,
             now + Duration::minutes(5),
@@ -1046,6 +1132,7 @@ mod tests {
         let planned3 = run_remote_audit_planned_with_cancel(
             &cfg_zero_ttl,
             &backend,
+            TEST_SCOPE,
             "DB2WORM",
             true,
             now + Duration::minutes(10),
@@ -1118,10 +1205,12 @@ mod tests {
             ..WatchConfig::default()
         };
 
-        let rep = run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", true, now, None)
-            .await
-            .unwrap()
-            .report;
+        let rep = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", true, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(!rep.healthy);
         assert_eq!(rep.worm_immutable_archives, 0);
         assert_eq!(rep.degraded_sidecars, 1);
@@ -1158,10 +1247,12 @@ mod tests {
             now - Duration::hours(1),
             compliance_lock(now + Duration::days(30)),
         );
-        let rep2 = run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", true, now, None)
-            .await
-            .unwrap()
-            .report;
+        let rep2 = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", true, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(!rep2.healthy);
         assert_eq!(rep2.worm_immutable_archives, 1);
         assert!(
@@ -1289,10 +1380,12 @@ mod tests {
             verify_scrub_ttl_hours: 0,
             ..WatchConfig::default()
         };
-        let rep = run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None)
-            .await
-            .unwrap()
-            .report;
+        let rep = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(!rep.healthy);
         assert_eq!(rep.orphaned_archives, 1);
         assert_eq!(rep.degraded_sidecars, 2);
@@ -1346,11 +1439,12 @@ mod tests {
 
         // Sidecar size mismatch & read error branches.
         backend.put("DB2WORM/db_ok/FULL/ok.7z.lzf", b"short".to_vec(), now, None);
-        let rep_sz =
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap()
-                .report;
+        let rep_sz = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(
             rep_sz
                 .problems
@@ -1375,6 +1469,7 @@ mod tests {
             run_remote_audit_planned_with_cancel(
                 &cfg,
                 &backend,
+                TEST_SCOPE,
                 "DB2WORM",
                 false,
                 now,
@@ -1385,10 +1480,11 @@ mod tests {
         ));
 
         // Empty bucket fails closed unless allow_empty_inventory = true.
-        let empty_rep = run_remote_audit_planned_with_cancel(&cfg, &backend, "", false, now, None)
-            .await
-            .unwrap()
-            .report;
+        let empty_rep =
+            run_remote_audit_planned_with_cancel(&cfg, &backend, TEST_SCOPE, "", false, now, None)
+                .await
+                .unwrap()
+                .report;
         assert!(!empty_rep.healthy);
         assert!(
             empty_rep
@@ -1413,11 +1509,12 @@ mod tests {
             .get_mut("DB2WORM/db_err/FULL/e.7z")
             .unwrap()
             .fail_read_err = true;
-        let err_rep =
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap()
-                .report;
+        let err_rep = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(!err_rep.healthy);
         assert!(
             err_rep
@@ -1501,11 +1598,12 @@ mod tests {
             verify_scrub_ttl_hours: 24,
             ..WatchConfig::default()
         };
-        let rep1 =
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap()
-                .report;
+        let rep1 = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(
             rep1.problems
                 .iter()
@@ -1525,11 +1623,12 @@ mod tests {
                 .unwrap()
                 .fail_read_not_found = true;
         }
-        let rep_nf_m =
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap()
-                .report;
+        let rep_nf_m = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert_eq!(rep_nf_m.manifests_total, 0);
 
         // 2. Fatal read error on manifest propagates WatchError::Storage.
@@ -1540,7 +1639,10 @@ mod tests {
             obj.fail_read_err = true;
         }
         assert!(matches!(
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None).await,
+            run_remote_audit_planned_with_cancel(
+                &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None
+            )
+            .await,
             Err(WatchError::Storage(_))
         ));
 
@@ -1551,11 +1653,12 @@ mod tests {
             obj.fail_read_err = false;
             obj.fail_lock_not_found = true;
         }
-        let rep_ml_nf =
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap()
-                .report;
+        let rep_ml_nf = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(
             rep_ml_nf
                 .problems
@@ -1569,7 +1672,10 @@ mod tests {
             obj.fail_lock_err = true;
         }
         assert!(matches!(
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None).await,
+            run_remote_audit_planned_with_cancel(
+                &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None
+            )
+            .await,
             Err(WatchError::Storage(_))
         ));
 
@@ -1583,11 +1689,12 @@ mod tests {
                 .unwrap()
                 .fail_lock_not_found = true;
         }
-        let rep_al_nf =
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap()
-                .report;
+        let rep_al_nf = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(
             rep_al_nf
                 .problems
@@ -1601,7 +1708,10 @@ mod tests {
             a.fail_lock_err = true;
         }
         assert!(matches!(
-            run_remote_audit_planned_with_cancel(&cfg, &backend, "DB2WORM", false, now, None).await,
+            run_remote_audit_planned_with_cancel(
+                &cfg, &backend, TEST_SCOPE, "DB2WORM", false, now, None
+            )
+            .await,
             Err(WatchError::Storage(_))
         ));
 
@@ -1614,11 +1724,12 @@ mod tests {
         }
         let mut cfg_fresh = cfg.clone();
         cfg_fresh.verify_scrub_ttl_hours = 0;
-        let rep_ar_nf =
-            run_remote_audit_planned_with_cancel(&cfg_fresh, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap()
-                .report;
+        let rep_ar_nf = run_remote_audit_planned_with_cancel(
+            &cfg_fresh, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(
             rep_ar_nf
                 .problems
@@ -1635,11 +1746,12 @@ mod tests {
             sc_obj.fail_lock_not_found = true;
             sc_obj.fail_read_err = true;
         }
-        let rep_sc =
-            run_remote_audit_planned_with_cancel(&cfg_fresh, &backend, "DB2WORM", false, now, None)
-                .await
-                .unwrap()
-                .report;
+        let rep_sc = run_remote_audit_planned_with_cancel(
+            &cfg_fresh, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
         assert!(
             rep_sc
                 .problems
@@ -1659,10 +1771,161 @@ mod tests {
             sc_obj.fail_lock_err = true;
         }
         assert!(matches!(
-            run_remote_audit_planned_with_cancel(&cfg_fresh, &backend, "DB2WORM", false, now, None)
-                .await,
+            run_remote_audit_planned_with_cancel(
+                &cfg_fresh, &backend, TEST_SCOPE, "DB2WORM", false, now, None
+            )
+            .await,
             Err(WatchError::Storage(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn s3_audit_invalidates_scrub_cache_when_target_bucket_or_endpoint_changes() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now();
+        let ts = now - Duration::minutes(10);
+
+        let good_arch = b"intact-archive-bytes-012345".to_vec();
+        let good_sc = b"intact-sidecar-bytes-012345".to_vec();
+        let sc = RecoverySidecarInfo {
+            file_name: "db.7z.lzf".to_string(),
+            size_bytes: good_sc.len() as u64,
+            sha256: sha256_hex(&good_sc),
+            parity_k: 2,
+            format: "lzf".to_string(),
+        };
+        let manifest = make_manifest("db", "db.7z", &good_arch, ts, None, Some(sc));
+        let manifest_bytes = manifest.to_json().unwrap().into_bytes();
+
+        let bucket_a = MockS3Backend::default();
+        bucket_a.put("DB2WORM/db/FULL/db.7z", good_arch.clone(), ts, None);
+        bucket_a.put("DB2WORM/db/FULL/db.7z.lzf", good_sc.clone(), ts, None);
+        bucket_a.put(
+            "DB2WORM/db/FULL/db.7z.manifest.json",
+            manifest_bytes.clone(),
+            ts,
+            None,
+        );
+
+        let cfg = WatchConfig {
+            state_dir: dir.path().to_path_buf(),
+            verify_scrub_ttl_hours: 168,
+            ..WatchConfig::default()
+        };
+
+        // Warm cache on bucket A.
+        let r1 = run_remote_audit_planned_with_cancel(
+            &cfg,
+            &bucket_a,
+            "s3|https://s3.example.test|us-east-1|bucket-a",
+            "DB2WORM",
+            false,
+            now,
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert!(r1.healthy);
+        assert_eq!(bucket_a.sha_call_count(), 2);
+
+        // Replacement bucket B has same-size, same-timestamp CORRUPT archive + sidecar!
+        let bucket_b = MockS3Backend::default();
+        bucket_b.put(
+            "DB2WORM/db/FULL/db.7z",
+            b"CORR!T-archive-bytes-012345".to_vec(),
+            ts,
+            None,
+        );
+        bucket_b.put(
+            "DB2WORM/db/FULL/db.7z.lzf",
+            b"CORR!T-sidecar-bytes-012345".to_vec(),
+            ts,
+            None,
+        );
+        bucket_b.put(
+            "DB2WORM/db/FULL/db.7z.manifest.json",
+            manifest_bytes,
+            ts,
+            None,
+        );
+
+        let r2 = run_remote_audit_planned_with_cancel(
+            &cfg,
+            &bucket_b,
+            "s3|https://s3.example.test|us-east-1|bucket-b",
+            "DB2WORM",
+            false,
+            now + Duration::minutes(1),
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert!(
+            !r2.healthy,
+            "switched bucket MUST NOT reuse stale digest cache"
+        );
+        assert_eq!(bucket_b.sha_call_count(), 2);
+        assert!(
+            r2.problems
+                .iter()
+                .any(|p| p.contains("SHA-256 checksum MISMATCH on S3 for 'db.7z'"))
+        );
+        assert!(
+            r2.problems
+                .iter()
+                .any(|p| p.contains("recovery sidecar 'db.7z.lzf' SHA-256 mismatch"))
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_audit_interrupts_in_progress_scrub_on_shutdown_cancel() {
+        use std::sync::Arc;
+
+        let dir = tempdir().unwrap();
+        let now = Utc::now();
+        let backend = MockS3Backend::default();
+        *backend.sha_delay_ms.lock().unwrap() = 5_000;
+
+        let arch = b"large-archive-payload".to_vec();
+        let m = make_manifest("slowdb", "slow.7z", &arch, now, None, None);
+        backend.put("DB2WORM/slowdb/FULL/slow.7z", arch, now, None);
+        backend.put(
+            "DB2WORM/slowdb/FULL/slow.7z.manifest.json",
+            m.to_json().unwrap().into_bytes(),
+            now,
+            None,
+        );
+
+        let cfg = WatchConfig {
+            state_dir: dir.path().to_path_buf(),
+            ..WatchConfig::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = std::time::Instant::now();
+        let res = run_remote_audit_planned_with_cancel(
+            &cfg,
+            &backend,
+            TEST_SCOPE,
+            "DB2WORM",
+            false,
+            now,
+            Some(&cancel),
+        )
+        .await;
+        assert!(matches!(res, Err(WatchError::Cancelled)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "in-flight S3 scrub must abort promptly upon shutdown signal, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
