@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
 
-const MAX_SCAN_DEPTH: usize = 16;
-const SKIPPED_NAS_DIRS: &[&str] = &["#snapshot", "@eaDir", "#recycle"];
+pub(crate) const MAX_SCAN_DEPTH: usize = 16;
+pub(crate) const SKIPPED_NAS_DIRS: &[&str] = &["#snapshot", "@eaDir", "#recycle"];
 /// Maximum `.manifest.json` size (4 MiB) to guard against OOM on corrupt/rogue files (#105).
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum WatchError {
@@ -36,6 +36,9 @@ pub enum WatchError {
 
     #[error("Notification error: {0}")]
     Notify(#[from] db2worm_notify::NotifyError),
+
+    #[error("Storage backend error: {0}")]
+    Storage(#[from] db2worm_storage::StorageError),
 
     #[error("Watcher audit cancelled by shutdown signal")]
     Cancelled,
@@ -153,15 +156,26 @@ pub struct PlannedWatchAudit {
 }
 
 #[derive(Debug, Clone)]
-struct AuditedBucket {
-    display_name: String,
-    database_name: String,
-    engine: DatabaseEngine,
-    source_id: Option<String>,
-    manifests: Vec<BackupManifest>,
+pub(crate) struct AuditedBucket {
+    pub(crate) display_name: String,
+    pub(crate) database_name: String,
+    pub(crate) engine: DatabaseEngine,
+    pub(crate) source_id: Option<String>,
+    pub(crate) manifests: Vec<BackupManifest>,
 }
 
-fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String) {
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AuditCounters {
+    pub(crate) manifests_total: usize,
+    pub(crate) manifests_verified_now: usize,
+    pub(crate) worm_readonly_archives: usize,
+    pub(crate) worm_immutable_archives: usize,
+    pub(crate) orphaned_archives: usize,
+    pub(crate) degraded_sidecars: usize,
+    pub(crate) total_used_bytes: u64,
+}
+
+pub(crate) fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String) {
     // Scope buckets by engine and respect engine case rules so MS SQL mixed-case merges while
     // PostgreSQL `AppDB` vs `appdb` stay strictly distinct (#65, #123).
     let engine_tag = match manifest.engine {
@@ -192,7 +206,7 @@ fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String) {
     }
 }
 
-fn manifest_server_key(manifest: &BackupManifest) -> String {
+pub(crate) fn manifest_server_key(manifest: &BackupManifest) -> String {
     if let Some(sid) = manifest
         .source_id
         .as_deref()
@@ -293,7 +307,7 @@ fn metadata_ctime_ns(meta: &std::fs::Metadata) -> i128 {
     }
 }
 
-fn is_backup_archive_filename(name: &str) -> bool {
+pub(crate) fn is_backup_archive_filename(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
@@ -303,6 +317,36 @@ fn is_backup_archive_filename(name: &str) -> bool {
                 "7z" | "zip" | "bak" | "trn" | "dump" | "lzl" | "lzf" | "lzr"
             )
         })
+}
+
+pub(crate) fn build_active_checks(cfg: &WatchConfig) -> Vec<String> {
+    let mut active_checks = vec![
+        format!("full_max_age={}h", cfg.max_full_age_hours),
+        format!("orphan_grace={}m", cfg.orphan_archive_grace_minutes),
+    ];
+    if cfg.check_diffs {
+        active_checks.push(format!(
+            "diff_max_age={}m_day/{}m_night",
+            cfg.max_diff_age_minutes_day, cfg.max_diff_age_minutes_night
+        ));
+    }
+    if cfg.check_logs {
+        active_checks.push(format!("log_max_age={}m", cfg.max_log_age_minutes));
+    }
+    if cfg.require_worm_locked {
+        active_checks.push(format!(
+            "require_worm_locked(grace={}m)",
+            cfg.worm_lock_grace_minutes
+        ));
+    }
+    if cfg.quota_bytes > 0 {
+        active_checks.push(format!(
+            "quota={}GB({}%)",
+            cfg.quota_bytes / db2worm_core::GIB,
+            cfg.max_usage_percent
+        ));
+    }
+    active_checks
 }
 
 /// Independent NAS-side audit that returns the report plus pending `AlertState` without committing
@@ -336,32 +380,7 @@ pub fn run_nas_audit_planned_with_cancel(
         VerifiedCache::default()
     };
 
-    let mut active_checks = vec![
-        format!("full_max_age={}h", cfg.max_full_age_hours),
-        format!("orphan_grace={}m", cfg.orphan_archive_grace_minutes),
-    ];
-    if cfg.check_diffs {
-        active_checks.push(format!(
-            "diff_max_age={}m_day/{}m_night",
-            cfg.max_diff_age_minutes_day, cfg.max_diff_age_minutes_night
-        ));
-    }
-    if cfg.check_logs {
-        active_checks.push(format!("log_max_age={}m", cfg.max_log_age_minutes));
-    }
-    if cfg.require_worm_locked {
-        active_checks.push(format!(
-            "require_worm_locked(grace={}m)",
-            cfg.worm_lock_grace_minutes
-        ));
-    }
-    if cfg.quota_bytes > 0 {
-        active_checks.push(format!(
-            "quota={}GB({}%)",
-            cfg.quota_bytes / db2worm_core::GIB,
-            cfg.max_usage_percent
-        ));
-    }
+    let active_checks = build_active_checks(cfg);
 
     let mut problems = Vec::new();
     let mut manifests_total = 0usize;
@@ -861,12 +880,44 @@ pub fn run_nas_audit_planned_with_cancel(
         write_file_atomic(&cache_path, &serde_json::to_string(&cache)?)?;
     }
 
+    evaluate_inventory_and_plan(
+        cfg,
+        op_id,
+        now_utc,
+        "NAS",
+        "No backup manifests found under backup root (empty mount or wrong subdirectory)",
+        AuditCounters {
+            manifests_total,
+            manifests_verified_now,
+            worm_readonly_archives,
+            worm_immutable_archives,
+            orphaned_archives,
+            degraded_sidecars,
+            total_used_bytes,
+        },
+        active_checks,
+        problems,
+        &by_db,
+        &latest_server_free_by_server,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_inventory_and_plan(
+    cfg: &WatchConfig,
+    op_id: OperationId,
+    now_utc: DateTime<Utc>,
+    target_label: &str,
+    empty_inventory_msg: &str,
+    counters: AuditCounters,
+    active_checks: Vec<String>,
+    mut problems: Vec<String>,
+    by_db: &BTreeMap<String, AuditedBucket>,
+    latest_server_free_by_server: &BTreeMap<String, (DateTime<Utc>, u64)>,
+) -> Result<PlannedWatchAudit, WatchError> {
     // Empty inventory MUST NOT report healthy unless explicitly opted in (#10)!
-    if manifests_total == 0 && !cfg.allow_empty_inventory {
-        problems.push(
-            "No backup manifests found under backup root (empty mount or wrong subdirectory)"
-                .to_string(),
-        );
+    if counters.manifests_total == 0 && !cfg.allow_empty_inventory {
+        problems.push(empty_inventory_msg.to_string());
     }
 
     // Build audited DB targets: required specs (case-insensitive, #103) or all discovered buckets (#10, #103).
@@ -916,7 +967,9 @@ pub fn run_nas_audit_planned_with_cancel(
 
     for (db, bucket_opt, exp) in &audit_targets {
         let Some(bucket) = bucket_opt else {
-            problems.push(format!("Database '{db}': no backup manifests found on NAS"));
+            problems.push(format!(
+                "Database '{db}': no backup manifests found on {target_label}"
+            ));
             continue;
         };
         let db_manifests = &bucket.manifests;
@@ -938,7 +991,9 @@ pub fn run_nas_audit_planned_with_cancel(
                 ts.to_rfc3339(),
                 cfg.max_full_age_hours
             )),
-            None => problems.push(format!("Database '{db}': no FULL backup found on NAS")),
+            None => problems.push(format!(
+                "Database '{db}': no FULL backup found on {target_label}"
+            )),
         }
 
         // DIFF freshness check with active daytime/night window (#71) — MS SQL by default (or explicit override).
@@ -965,7 +1020,9 @@ pub fn run_nas_audit_planned_with_cancel(
                     ts.to_rfc3339(),
                     max_diff_mins
                 )),
-                None => problems.push(format!("Database '{db}': no DIFF backup found on NAS")),
+                None => problems.push(format!(
+                    "Database '{db}': no DIFF backup found on {target_label}"
+                )),
             }
         }
 
@@ -986,7 +1043,9 @@ pub fn run_nas_audit_planned_with_cancel(
                     ts.to_rfc3339(),
                     cfg.max_log_age_minutes
                 )),
-                None => problems.push(format!("Database '{db}': no LOG backup found on NAS")),
+                None => problems.push(format!(
+                    "Database '{db}': no LOG backup found on {target_label}"
+                )),
             }
         }
 
@@ -1022,7 +1081,7 @@ pub fn run_nas_audit_planned_with_cancel(
         }
     }
 
-    for (server_key, &(_, free_bytes)) in &latest_server_free_by_server {
+    for (server_key, &(_, free_bytes)) in latest_server_free_by_server {
         if free_bytes < cfg.min_server_free_bytes {
             let label = if server_key == "default" {
                 String::new()
@@ -1037,15 +1096,16 @@ pub fn run_nas_audit_planned_with_cancel(
         }
     }
 
-    if let Some(pct) = total_used_bytes
+    if let Some(pct) = counters
+        .total_used_bytes
         .saturating_mul(100)
         .checked_div(cfg.quota_bytes)
         && pct >= u64::from(cfg.max_usage_percent)
     {
         problems.push(format!(
-            "NAS backup quota nearly full: {}% used ({} GB of {} GB)",
+            "{target_label} backup quota nearly full: {}% used ({} GB of {} GB)",
             pct,
-            total_used_bytes / db2worm_core::GIB,
+            counters.total_used_bytes / db2worm_core::GIB,
             cfg.quota_bytes / db2worm_core::GIB
         ));
     }
@@ -1068,18 +1128,20 @@ pub fn run_nas_audit_planned_with_cancel(
     if healthy {
         info!(
             operation_id = %op_id,
-            manifests_total,
-            manifests_verified_now,
-            worm_readonly_archives,
-            worm_immutable_archives,
-            "NAS watcher audit healthy"
+            target = %target_label,
+            manifests_total = counters.manifests_total,
+            manifests_verified_now = counters.manifests_verified_now,
+            worm_readonly_archives = counters.worm_readonly_archives,
+            worm_immutable_archives = counters.worm_immutable_archives,
+            "Watcher audit healthy"
         );
     } else {
         warn!(
             operation_id = %op_id,
+            target = %target_label,
             problem_count = problems.len(),
             decision = %decision_label,
-            "NAS watcher audit detected issues"
+            "Watcher audit detected issues"
         );
     }
 
@@ -1087,13 +1149,13 @@ pub fn run_nas_audit_planned_with_cancel(
         report: WatchAuditReport {
             operation_id: op_id,
             checked_at_utc: now_utc,
-            manifests_total,
-            manifests_verified_now,
-            worm_readonly_archives,
-            worm_immutable_archives,
-            orphaned_archives,
-            degraded_sidecars,
-            total_used_bytes,
+            manifests_total: counters.manifests_total,
+            manifests_verified_now: counters.manifests_verified_now,
+            worm_readonly_archives: counters.worm_readonly_archives,
+            worm_immutable_archives: counters.worm_immutable_archives,
+            orphaned_archives: counters.orphaned_archives,
+            degraded_sidecars: counters.degraded_sidecars,
+            total_used_bytes: counters.total_used_bytes,
             active_checks,
             problems,
             healthy,

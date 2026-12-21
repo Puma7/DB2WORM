@@ -898,11 +898,13 @@ dependencies = [
 name = "db2worm-watch"
 version = "1.0.0-rc.22"
 dependencies = [
+ "async-trait",
  "chrono",
  "clap",
  "db2worm-core",
  "db2worm-db-mssql",
  "db2worm-notify",
+ "db2worm-storage",
  "serde",
  "serde_json",
  "tempfile",
