@@ -2087,6 +2087,8 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
     let saved_html = save_resp.text().await.unwrap();
     assert!(saved_html.contains("s3_ca_cert_path"));
     assert!(saved_html.contains("custom-s3-ca.crt"));
+    assert!(saved_html.contains("href=\"#section-config-history\""));
+    assert!(saved_html.contains("id=\"active-archive-key-fp-wrap\""));
     assert_eq!(
         state.config_snapshot().storage.s3_ca_cert_path.as_deref(),
         Some(ca_file.as_path())
@@ -2098,7 +2100,20 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
         "saving modified settings must auto-capture a db2worm.toml snapshot"
     );
 
-    // 2. `/setup` renders `s3_ca_cert_path` inputs and Recovery-Key-Check verifier modal!
+    // 1b. `/restore?lang=en` must not leak German placeholder wording.
+    let restore_en = client
+        .get(format!("{base}/restore?lang=en"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(restore_en.contains("placeholder=\"eazybusiness or *\""));
+    assert!(!restore_en.contains("placeholder=\"eazybusiness oder *\""));
+
+    // 2. `/setup` renders `s3_ca_cert_path` inputs, help tooltips, and Recovery-Key-Check verifier modal!
     let setup_html = client
         .get(format!("{base}/setup?lang=en"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -2111,6 +2126,7 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
     assert!(setup_html.contains("w1_s3_ca_cert_path"));
     assert!(setup_html.contains("w2_s3_ca_cert_path"));
     assert!(setup_html.contains("w3_s3_ca_cert_path"));
+    assert!(setup_html.contains("id=\"w1-active-key-fp-wrap\""));
     assert!(setup_html.contains("custom-s3-ca.crt"));
     assert!(setup_html.contains("wiz-verify-key-dialog"));
 
@@ -2144,9 +2160,59 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
             .contains("differs from saved configuration")
     );
 
-    // 4. Interactive in-memory Recovery-Key-Check Verifier (`/api/secrets/verify-fingerprint`)
+    // 4. Interactive in-memory Recovery-Key-Check Verifier (`/api/secrets/save` returns live fingerprint + `/api/secrets/verify-fingerprint`)
     let secret_pw = "SuperSecret-ArchiveKey!2026#XYZ";
-    crate::secrets::save_secret(&data_dir, "DB2WORM_7Z_PASSWORD", secret_pw).unwrap();
+    let save_secret_resp: serde_json::Value = client
+        .post(format!("{base}/api/secrets/save"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "key": "DB2WORM_7Z_PASSWORD",
+            "value": secret_pw
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(save_secret_resp["ok"], serde_json::Value::Bool(true));
+    let expected_fp = compute_key_check_fingerprint(&SecretString::new(secret_pw.to_string()));
+    assert_eq!(
+        save_secret_resp["fingerprint"].as_str(),
+        Some(expected_fp.as_str()),
+        "saving DB2WORM_7Z_PASSWORD must return its 12-hex key-check fingerprint for live UI refresh"
+    );
+    assert!(
+        !serde_json::to_string(&save_secret_resp)
+            .unwrap()
+            .contains(secret_pw)
+    );
+
+    // 4b. German config rollback error is localized cleanly.
+    let bad_rb_de: serde_json::Value = client
+        .post(format!("{base}/api/config/rollback"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::COOKIE, "db2worm_lang=de")
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "id": "does-not-exist-snap"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_rb_de["ok"], serde_json::Value::Bool(false));
+    assert!(
+        bad_rb_de["summary"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Rollback abgelehnt:")
+    );
 
     let mismatch_resp: serde_json::Value = client
         .post(format!("{base}/api/secrets/verify-fingerprint"))

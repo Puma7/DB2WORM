@@ -45,6 +45,7 @@ pub struct LabStateSnapshot {
     pub active_backups: usize,
     pub admin_auth_enabled: bool,
     pub admin_token_hint: Option<String>,
+    pub archive_password_hint: Option<String>,
     pub scenarios: Vec<ScenarioMeta>,
     pub sink_events: Vec<CapturedSinkEvent>,
 }
@@ -207,6 +208,7 @@ impl LabController {
             active_backups,
             admin_auth_enabled: sb.admin_token.is_some(),
             admin_token_hint: sb.admin_token.clone(),
+            archive_password_hint: sb.archive_password_hint.clone(),
             scenarios: ScenarioId::ALL.iter().map(|s| s.meta()).collect(),
             sink_events,
         }
@@ -815,8 +817,10 @@ fn render_lab_panel_html(
         }
     }
 
-    let auth_banner = if let Some(tok) = &snap.admin_token_hint {
-        format!(
+    let mut hint_banners = String::new();
+    if let Some(tok) = &snap.admin_token_hint {
+        let _ = write!(
+            hint_banners,
             "<div class=\"banner\"><strong>{}</strong> <code>{}</code></div>",
             if is_de {
                 "Demo Admin-Token (nur Labor):"
@@ -824,10 +828,25 @@ fn render_lab_panel_html(
                 "Demo Admin Token (lab only):"
             },
             html_escape(tok)
-        )
-    } else {
-        String::new()
-    };
+        );
+    }
+    if let Some(pw) = &snap.archive_password_hint {
+        let _ = write!(
+            hint_banners,
+            "<div class=\"banner\"><strong>{}</strong> <code>{}</code> <span class=\"muted\">({})</span></div>",
+            if is_de {
+                "Demo Archiv-Passwort DB2WORM_7Z_PASSWORD (nur Labor):"
+            } else {
+                "Demo Archive Password DB2WORM_7Z_PASSWORD (lab only):"
+            },
+            html_escape(pw),
+            if is_de {
+                "für Key-Verifier in Einstellungen / Assistent 1"
+            } else {
+                "for Recovery-Key Verifier in Settings / Wizard 1"
+            }
+        );
+    }
 
     format!(
         r#"<!doctype html>
@@ -878,7 +897,7 @@ input,select{{padding:6px 10px;border-radius:6px;border:1px solid var(--border);
   </div>
 </header>
 <main>
-  {auth_banner}
+  {hint_banners}
   <section class="card">
     <div class="row">
       <strong>{quick_title}</strong>
