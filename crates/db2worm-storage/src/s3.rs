@@ -30,7 +30,9 @@ use crate::backend::{
 };
 use crate::error::StorageError;
 use crate::progress::ProgressThrottle;
-use crate::retry::{DEFAULT_OUTAGE_TOLERANCE_SECS, OutageBudget, OutageRetryPolicy};
+#[cfg(test)]
+use crate::retry::DEFAULT_OUTAGE_TOLERANCE_SECS;
+use crate::retry::{OutageBudget, OutageRetryPolicy};
 
 type HmacSha256 = Hmac<Sha256>;
 

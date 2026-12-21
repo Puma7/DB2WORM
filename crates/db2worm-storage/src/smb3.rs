@@ -777,7 +777,7 @@ impl StorageBackend for Smb3StorageBackend {
         let mut budget = self.outage_budget();
         let mut remote_created = false;
         let mut create_ambiguous = false;
-        let mut need_reconnect = false;
+        let mut first_attempt = true;
         let mut stale_reconnect_used = false;
         let mut resumes_used: u32 = 0;
         let mut force_baseline_mtu = false;
@@ -786,12 +786,12 @@ impl StorageBackend for Smb3StorageBackend {
         let mut active_gen = self.active_client_with_gen().await.1;
 
         loop {
-            let client = if !need_reconnect {
+            let client = if first_attempt {
+                first_attempt = false;
                 let (c, g) = self.active_client_with_gen().await;
                 active_gen = g;
                 c
             } else {
-                need_reconnect = false;
                 let wait = if !stale_reconnect_used && !remote_created {
                     stale_reconnect_used = true;
                     Some(Duration::ZERO)
@@ -833,7 +833,6 @@ impl StorageBackend for Smb3StorageBackend {
                                 error = %err,
                                 "SMB3 reconnect failed during outage; continuing retry loop"
                             );
-                            need_reconnect = true;
                             continue;
                         }
                         return Err(err);
@@ -896,7 +895,6 @@ impl StorageBackend for Smb3StorageBackend {
                                         < budget.max_outage()))
                         {
                             create_ambiguous = true;
-                            need_reconnect = true;
                             continue;
                         }
                         return Err(err);
@@ -946,7 +944,6 @@ impl StorageBackend for Smb3StorageBackend {
                             && !budget.max_outage().is_zero()
                             && budget.elapsed_in_stall(Instant::now()) < budget.max_outage()
                         {
-                            need_reconnect = true;
                             continue;
                         }
                         return Err(mapped);
@@ -984,7 +981,6 @@ impl StorageBackend for Smb3StorageBackend {
                             && !budget.max_outage().is_zero()
                             && budget.elapsed_in_stall(Instant::now()) < budget.max_outage()
                         {
-                            need_reconnect = true;
                             continue;
                         }
                         return Err(mapped);
@@ -1011,7 +1007,6 @@ impl StorageBackend for Smb3StorageBackend {
                         && !budget.max_outage().is_zero()
                         && budget.elapsed_in_stall(Instant::now()) < budget.max_outage()
                     {
-                        need_reconnect = true;
                         continue;
                     }
                     return Err(err);
@@ -1321,11 +1316,9 @@ impl StorageBackend for Smb3StorageBackend {
                 } else {
                     Duration::from_secs(5)
                 };
-                let _ = join_all(
-                    aux_clients
-                        .into_iter()
-                        .map(|c| tokio::time::timeout(client_timeout, c.close())),
-                )
+                let _ = join_all(aux_clients.into_iter().map(|c| async move {
+                    let _ = tokio::time::timeout(client_timeout, c.close()).await;
+                }))
                 .await;
             }
 
@@ -1386,7 +1379,6 @@ impl StorageBackend for Smb3StorageBackend {
                             error = %err,
                             "Transient SMB3 upload failure; scheduling reconnect and .part resume"
                         );
-                        need_reconnect = true;
                         continue;
                     }
                     self.last_chunk_bytes
@@ -1627,17 +1619,17 @@ impl StorageBackend for Smb3StorageBackend {
             let mut throttle: Option<ProgressThrottle> = None;
             let mut on_progress_slot = on_progress;
             let mut budget = self.outage_budget();
-            let mut need_reconnect = false;
+            let mut first_attempt = true;
             let mut stale_reconnect_used = false;
             let mut active_gen = self.active_client_with_gen().await.1;
 
             loop {
-                let client = if !need_reconnect {
+                let client = if first_attempt {
+                    first_attempt = false;
                     let (c, g) = self.active_client_with_gen().await;
                     active_gen = g;
                     c
                 } else {
-                    need_reconnect = false;
                     let wait = if !stale_reconnect_used && written_offset == 0 {
                         stale_reconnect_used = true;
                         Some(Duration::ZERO)
@@ -1672,7 +1664,6 @@ impl StorageBackend for Smb3StorageBackend {
                                 && !budget.max_outage().is_zero()
                                 && budget.elapsed_in_stall(Instant::now()) < budget.max_outage()
                             {
-                                need_reconnect = true;
                                 continue;
                             }
                             return Err(err);
@@ -1690,7 +1681,6 @@ impl StorageBackend for Smb3StorageBackend {
                                     && budget.elapsed_in_stall(Instant::now())
                                         < budget.max_outage()))
                         {
-                            need_reconnect = true;
                             continue;
                         }
                         return Err(mapped);
@@ -1781,7 +1771,6 @@ impl StorageBackend for Smb3StorageBackend {
                                 error = %err,
                                 "Transient SMB3 download failure; scheduling reconnect and offset resume"
                             );
-                            need_reconnect = true;
                             continue;
                         }
                         return Err(err);
@@ -1822,17 +1811,17 @@ impl StorageBackend for Smb3StorageBackend {
         let mut throttle: Option<ProgressThrottle> = None;
         let mut on_progress_slot = on_progress;
         let mut budget = self.outage_budget();
-        let mut need_reconnect = false;
+        let mut first_attempt = true;
         let mut stale_reconnect_used = false;
         let mut active_gen = self.active_client_with_gen().await.1;
 
         loop {
-            let client = if !need_reconnect {
+            let client = if first_attempt {
+                first_attempt = false;
                 let (c, g) = self.active_client_with_gen().await;
                 active_gen = g;
                 c
             } else {
-                need_reconnect = false;
                 let wait = if !stale_reconnect_used && hashed_bytes == 0 {
                     stale_reconnect_used = true;
                     Some(Duration::ZERO)
@@ -1867,7 +1856,6 @@ impl StorageBackend for Smb3StorageBackend {
                             && !budget.max_outage().is_zero()
                             && budget.elapsed_in_stall(Instant::now()) < budget.max_outage()
                         {
-                            need_reconnect = true;
                             continue;
                         }
                         return Err(err);
@@ -1884,7 +1872,6 @@ impl StorageBackend for Smb3StorageBackend {
                             || (!budget.max_outage().is_zero()
                                 && budget.elapsed_in_stall(Instant::now()) < budget.max_outage()))
                     {
-                        need_reconnect = true;
                         continue;
                     }
                     return Err(mapped);
@@ -1957,7 +1944,6 @@ impl StorageBackend for Smb3StorageBackend {
                             error = %err,
                             "Transient SMB3 remote SHA-256 read failure; scheduling reconnect and offset resume"
                         );
-                        need_reconnect = true;
                         continue;
                     }
                     return Err(err);
