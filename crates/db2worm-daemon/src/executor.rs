@@ -4328,9 +4328,8 @@ mod tests {
                 }
             },
         )
-        .await
-        .unwrap();
-        assert_eq!(ok, 42);
+        .await;
+        assert!(matches!(ok, Ok(42)));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
         // 2. Permanent error fails immediately without sleeping or retrying
@@ -4351,9 +4350,8 @@ mod tests {
                 }
             },
         )
-        .await
-        .unwrap_err();
-        assert!(matches!(perm_err, PipelineError::PreflightBlocked(_)));
+        .await;
+        assert!(matches!(perm_err, Err(PipelineError::PreflightBlocked(_))));
         assert_eq!(perm_calls.load(Ordering::SeqCst), 1);
 
         // 3. Disabled policy (`upload_outage_tolerance_secs = 0`) never retries transient errors
@@ -4387,8 +4385,7 @@ mod tests {
                 }
             },
         )
-        .await
-        .unwrap_err();
-        assert!(matches!(cancel_err, PipelineError::Cancelled));
+        .await;
+        assert!(matches!(cancel_err, Err(PipelineError::Cancelled)));
     }
 }
