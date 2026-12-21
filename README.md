@@ -330,5 +330,5 @@ db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --outp
 ## License & Contributions
 
 - **Source-Available (Free for Private & Testing Use):** Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) (`Copyright (c) 2026 Puma7`) — free for personal use, non-commercial testing, education, research, and qualifying non-profits.
-- **Commercial License (€5/month per company):** Commercial / business use requires a paid commercial license (€5/month per company) — see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
+- **Commercial License (€9/month per company):** Commercial / business use requires a paid commercial license (€9/month per company) — see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
 - **Contributions:** External contributions are accepted **exclusively via GitHub Issues** (bug reports, feature requests, and design proposals) — see [CONTRIBUTING.md](CONTRIBUTING.md).

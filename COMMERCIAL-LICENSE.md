@@ -9,7 +9,7 @@
 
 | Item | Draft Terms |
 |---|---|
-| **License Fee** | **€5 / month per company (legal entity)** |
+| **License Fee** | **€9 / month per company (legal entity)** |
 | **Scope** | Internal backup & disaster-recovery operation of DB2WORM within one legal entity (unlimited databases & servers within that company) |
 | **Evaluation / Testing** | Free for noncommercial testing; **30-day free commercial evaluation** for companies prior to production use |
 | **Corporate Groups / Managed Service Providers (MSPs)** | Separate license required per distinct legal entity / customer company (MSP multi-tenant licensing on request) |
@@ -33,7 +33,7 @@ To inquire about a commercial license, please open a GitHub Issue or contact the
 
 | Punkt | Entwurf |
 |---|---|
-| **Lizenzgebühr** | **5 € / Monat pro Firma (Rechtsträger)** |
+| **Lizenzgebühr** | **9 € / Monat pro Firma (Rechtsträger)** |
 | **Umfang** | Interner Backup- und Wiederherstellungsbetrieb innerhalb einer Firma (beliebig viele Datenbanken & Server dieses Rechtsträgers) |
 | **Evaluierung / Test** | Privat & nicht-kommerziell dauerhaft frei; **30 Tage kostenlose Evaluierung** für Unternehmen vor dem Produktivbetrieb |
 | **Konzerne / IT-Systemhäuser (MSP)** | Je eigenständigem Rechtsträger / Kundenunternehmen eine eigene Lizenz (MSP-Vereinbarung auf Anfrage) |
