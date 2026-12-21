@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Offline Disaster Recovery Sheet (`db2wormd recovery-sheet`, `/export/recovery-sheet.{md,html}`):** Generates a standalone printable HTML5 or Markdown bare-metal recovery sheet containing storage/network coordinates, 12-hex domain-separated SHA-256 key-check fingerprints (zero plaintext passwords/tokens), copy-ready `db2worm-restore prepare` commands (including LZLab pin flags when configured), redacted alert summaries, and an EN/DE bare-metal DR checklist, accessible via CLI and Web UI (`/restore` & `/history`).
+- **Optional Read-Only Prometheus / OpenMetrics Endpoint (`GET /metrics`):** Exposes zero-dependency OpenMetrics gauges (`db2worm_up`, storage quota/usage/WORM estimate, active backups, pending uploads, running/queued jobs, per-database latest backup timestamps & RPO lag, last restore test, warm-standby CHECKDB/coverage, and optional `db2worm-watch` metrics) behind the existing loopback / `DB2WORM_ADMIN_TOKEN` guard.
+- **Visual Backup Chains & WORM Lock Expiry Overview (`/restore`, `status::build_database_chain_overview`):** Displays FULL-anchored backup generations with DIFF/LOG counts, codec summary, storage share bar, MS SQL LSN continuity gap indicator, and WORM immutability lock expiry countdown (`🔒 Locked (Xd)` / `Unlocked`) in an accessible WCAG AA table.
+
+### Changed
+- **Modularized Daemon Web Layer (`crates/db2worm-daemon/src/web/`):** Split the 17k-line `web.rs` monolith into focused submodules (`mod`, `auth`, `benchmarks`, `dashboard`, `jobs`, `restore`, `settings`, `wizards`, `tests`) and unified `build_restore_prepare_cli_command` into `recovery_sheet.rs` as a Single Source of Truth.
+
 ## [1.0.0-rc.21] - 2026-12-21
 
 ### Added

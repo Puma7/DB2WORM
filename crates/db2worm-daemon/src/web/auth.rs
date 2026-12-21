@@ -496,7 +496,8 @@ pub(super) async fn security_and_auth_middleware(
                 .is_some_and(|a| a.contains("text/html"))
                 && !p.starts_with("/api/")
                 && !p.starts_with("/export/")
-                && !p.starts_with("/jobs/");
+                && !p.starts_with("/jobs/")
+                && p != "/metrics";
             if wants_html && req.method() == axum::http::Method::GET {
                 let cfg_snap = state.config_arc();
                 let (locale, theme) = resolve_ui_prefs(&cfg_snap, req.headers(), None);

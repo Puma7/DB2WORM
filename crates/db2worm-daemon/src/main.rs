@@ -6,13 +6,14 @@ use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, CompressionBenchmarkRequest, CompressionPriority, DEFAULT_PROJECTED_DB_GB,
     DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, JobExecutionOptions,
-    MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, ScheduledAction, SecretSource,
-    ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
+    MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat, ScheduledAction,
+    SecretSource, ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
     UPLOAD_AB_BENCHMARK_DEFAULT_MIB, anchor_relative_data_dir, build_daemon_runtime,
     clear_admin_token_in_vault, collect_daemon_status, default_benchmark_profiles,
     execute_named_backup_job_with_override, execute_scheduled_action_with_job_options,
-    execute_standby_mirror_task, generate_secure_admin_token, generate_support_bundle,
-    parse_smb_transport_encryption_strict, render_benchmark_text, render_status_text,
+    execute_standby_mirror_task, generate_recovery_sheet, generate_secure_admin_token,
+    generate_support_bundle, parse_smb_transport_encryption_strict, render_benchmark_text,
+    render_recovery_sheet_html, render_recovery_sheet_markdown, render_status_text,
     render_systemd_unit, render_upload_benchmark_text, render_windows_service_commands,
     resolve_admin_token, resolve_secret, run_compression_benchmark, run_daemon_server, run_doctor,
     run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
@@ -193,6 +194,19 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Generates an offline Disaster Recovery Sheet (printable HTML or Markdown) with zero plaintext secrets.
+    RecoverySheet {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        /// Output format: `markdown` (default) or `html` (standalone printable document).
+        #[arg(long, default_value = "markdown")]
+        format: String,
+        /// Optional file path to write the sheet (prints to stdout if omitted).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -259,6 +273,12 @@ fn main() -> ExitCode {
             force,
         } => run_init_config(output, data_dir, force, op_id),
         Commands::Status { config, lang, json } => run_status_cmd(config, &lang, json),
+        Commands::RecoverySheet {
+            config,
+            lang,
+            format,
+            output,
+        } => run_recovery_sheet_cmd(config, &lang, &format, output),
         Commands::Auth { action } => run_auth_cmd(action),
         Commands::PrintSystemd {
             binary,
@@ -433,6 +453,84 @@ fn run_status_cmd(
     Ok(())
 }
 
+fn run_recovery_sheet_cmd(
+    cfg_path: PathBuf,
+    lang: &str,
+    format_raw: &str,
+    output: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = DaemonConfig::load(&cfg_path)?;
+    anchor_relative_data_dir(&mut cfg, &cfg_path);
+    let locale = Locale::parse_or_default(lang);
+    let fmt = RecoverySheetFormat::parse_or_default(format_raw);
+    let db_path = cfg.data_dir.join("catalog.db");
+    let catalog = if db_path.try_exists()? {
+        Some(db2worm_catalog::CatalogStore::open(&db_path)?)
+    } else {
+        None
+    };
+    let doc = generate_recovery_sheet(
+        &cfg,
+        &cfg_path,
+        catalog.as_ref(),
+        chrono::Utc::now(),
+        locale,
+    );
+    if let Some(ref err) = doc.catalog_error {
+        return Err(format!("Refusing to export incomplete recovery sheet: {err}").into());
+    }
+    let rendered = match fmt {
+        RecoverySheetFormat::Markdown => render_recovery_sheet_markdown(&doc, locale),
+        RecoverySheetFormat::Html => render_recovery_sheet_html(&doc, locale),
+    };
+    if let Some(out_path) = output {
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            out_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("recovery-sheet"),
+            OperationId::new()
+        );
+        let tmp_path = parent.join(tmp_name);
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            if let Err(err) = file
+                .write_all(rendered.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+        }
+        if let Err(err) = db2worm_core::atomic_replace_file(&tmp_path, &out_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        println!(
+            "Wrote offline disaster recovery sheet ({}, {} bytes) to {}",
+            fmt.as_str(),
+            rendered.len(),
+            out_path.display()
+        );
+    } else {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(rendered.as_bytes())?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
 fn run_auth_cmd(action: AuthCommands) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         AuthCommands::Set {
@@ -542,6 +640,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
         Commands::InitConfig { .. }
         | Commands::RunService { .. }
         | Commands::Status { .. }
+        | Commands::RecoverySheet { .. }
         | Commands::Auth { .. }
         | Commands::PrintSystemd { .. }
         | Commands::PrintWindowsService { .. } => {

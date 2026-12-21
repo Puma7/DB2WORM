@@ -1844,3 +1844,154 @@ async fn wizard_disaster_plan_and_execute_carry_selected_storage_with_92_guard()
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn metrics_recovery_sheet_and_restore_chains_enforce_auth_and_redact_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    save_secret(&data_dir, "DB2WORM_SMB_PASSWORD", "VaultSmbTopSecret!99").unwrap();
+    save_secret(&data_dir, "DB2WORM_7Z_PASSWORD", "Vault7zTopSecret!88").unwrap();
+
+    let mut cfg = DaemonConfig {
+        data_dir,
+        ..Default::default()
+    };
+    cfg.server.server_name = "DR-<Prod>&01".to_string();
+    cfg.storage.smb_unc = Some(r"\\100.64.0.10\worm".to_string());
+    cfg.storage.smb_username = Some("db2worm".to_string());
+    cfg.storage.worm_lock_days = 30;
+    let cfg_path = dir.path().join("db2worm.toml");
+    cfg.save(&cfg_path).unwrap();
+
+    let catalog = CatalogStore::open_in_memory().unwrap();
+    let now = Utc::now();
+    let manifest = db2worm_core::BackupManifest {
+        schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+        backup_id: db2worm_core::BackupId::new(),
+        engine: DatabaseEngine::MsSql,
+        database_name: "erp_live".to_string(),
+        backup_kind: BackupKind::Full,
+        is_copy_only: false,
+        created_at_utc: now - chrono::Duration::hours(2),
+        created_at_epoch: (now - chrono::Duration::hours(2)).timestamp(),
+        archive_file_name: "erp_live.7z".to_string(),
+        archive_size_bytes: GIB,
+        archive_sha256: "d".repeat(64),
+        original_file_name: "erp_live.bak".to_string(),
+        original_size_bytes: 2 * GIB,
+        encrypted: true,
+        header_encrypted: true,
+        compression_level: 3,
+        server_free_bytes: 100 * GIB,
+        worm_level_at_upload: WormProtectionLevel::Verified,
+        mssql_lsn: None,
+        tool_version: "1.0.0-rc.22".to_string(),
+        source_id: Some("mssql:sql01:1433:-:erp_live".to_string()),
+        pg_globals_status: None,
+        archive_codec: None,
+        original_sha256: None,
+        recovery_sidecar: None,
+        lzlab_variant: None,
+    };
+    catalog
+        .record_backup("nas", "DB2WORM/erp_live/FULL/erp_live.7z", &manifest)
+        .unwrap();
+
+    let token = "metrics-admin-token-0123456789abcdef";
+    let state = Arc::new(AppState::new_with_token(
+        cfg,
+        catalog,
+        cfg_path,
+        Some(token.to_string()),
+    ));
+    let router = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. /metrics rejects unauthenticated requests with plain 401 (even if Accept: text/html).
+    let unauth_metrics = client
+        .get(format!("{base}/metrics"))
+        .header(header::ACCEPT, "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_metrics.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. /metrics succeeds with Bearer token and returns valid Prometheus metrics.
+    let auth_metrics = client
+        .get(format!("{base}/metrics"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_metrics.status(), StatusCode::OK);
+    assert!(
+        auth_metrics
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/plain"))
+    );
+    let metrics_body = auth_metrics.text().await.unwrap();
+    assert!(metrics_body.contains("db2worm_up 1"));
+    assert!(metrics_body.contains("db2worm_backups_active_total 1"));
+    assert!(metrics_body.contains("database=\"erp_live\""));
+    assert!(!metrics_body.contains("VaultSmbTopSecret!99"));
+    assert!(!metrics_body.contains("Vault7zTopSecret!88"));
+
+    // 3. /export/recovery-sheet.md & .html require auth, redact secrets, include fingerprints & escape HTML.
+    let unauth_sheet = client
+        .get(format!("{base}/export/recovery-sheet.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_sheet.status(), StatusCode::UNAUTHORIZED);
+
+    let md_resp = client
+        .get(format!("{base}/export/recovery-sheet.md?lang=de"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(md_resp.status(), StatusCode::OK);
+    let md_body = md_resp.text().await.unwrap();
+    assert!(md_body.contains("Offline Disaster-Recovery-Notfallblatt"));
+    assert!(md_body.contains("db2worm-restore"));
+    assert!(md_body.contains("DB2WORM_7Z_PASSWORD"));
+    assert!(!md_body.contains("VaultSmbTopSecret!99"));
+    assert!(!md_body.contains("Vault7zTopSecret!88"));
+
+    let html_resp = client
+        .get(format!("{base}/export/recovery-sheet.html?lang=en"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let html_body = html_resp.text().await.unwrap();
+    assert!(html_body.contains("Offline Disaster Recovery Sheet"));
+    assert!(html_body.contains("DR-&lt;Prod&gt;&amp;01"));
+    assert!(!html_body.contains("VaultSmbTopSecret!99"));
+    assert!(!html_body.contains("Vault7zTopSecret!88"));
+
+    // 4. /restore renders the Backup Chains & WORM Lock Expiry overview card.
+    let restore_resp = client
+        .get(format!("{base}/restore?db=erp_live&lang=en"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), StatusCode::OK);
+    let restore_html = restore_resp.text().await.unwrap();
+    assert!(restore_html.contains("section-chains"));
+    assert!(restore_html.contains("WORM Lock Expiry"));
+    assert!(restore_html.contains("/export/recovery-sheet.html"));
+
+    handle.abort();
+}

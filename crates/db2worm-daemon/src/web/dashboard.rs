@@ -1058,3 +1058,165 @@ pub(super) async fn export_support_bundle_handler(
     }
     resp
 }
+
+pub(super) async fn export_recovery_sheet_md_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> Response {
+    export_recovery_sheet_inner(state, headers, params, RecoverySheetFormat::Markdown).await
+}
+
+pub(super) async fn export_recovery_sheet_html_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> Response {
+    export_recovery_sheet_inner(state, headers, params, RecoverySheetFormat::Html).await
+}
+
+async fn export_recovery_sheet_inner(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    params: UiParams,
+    format: RecoverySheetFormat,
+) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_arc();
+    let (locale, _) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let now = Utc::now();
+    let st = Arc::clone(&state);
+    let rendered_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let doc = generate_recovery_sheet(&cfg, &st.config_path, Some(&cat), now, locale);
+        if let Some(err) = doc.catalog_error {
+            return Err(format!(
+                "Refusing to export incomplete recovery sheet: {err}"
+            ));
+        }
+        let body = match format {
+            RecoverySheetFormat::Markdown => render_recovery_sheet_markdown(&doc, locale),
+            RecoverySheetFormat::Html => render_recovery_sheet_html(&doc, locale),
+        };
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "diagnostics.recovery_sheet_exported",
+            format!(
+                "Exported offline disaster recovery sheet (format={}, lang={}, databases={}, bytes={})",
+                format.as_str(),
+                locale.code(),
+                doc.databases.len(),
+                body.len()
+            ),
+        ));
+        Ok(body)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+
+    let body = match rendered_res {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::error!(
+                operation_id = %op_id,
+                error = %err,
+                "Offline disaster recovery sheet export failed"
+            );
+            let actionable = ActionableError::new(
+                op_id,
+                "E_RECOVERY_SHEET",
+                format!("Failed generating offline disaster recovery sheet: {err}"),
+                "Retry the export, inspect daemon logs with this operation_id, or run `db2wormd recovery-sheet --config <path>` via CLI.",
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, actionable.to_string()).into_response();
+        }
+    };
+    let filename = default_recovery_sheet_filename(now, format);
+    let content_type = match format {
+        RecoverySheetFormat::Markdown => "text/markdown; charset=utf-8",
+        RecoverySheetFormat::Html => "text/html; charset=utf-8",
+    };
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    }
+    resp
+}
+
+pub(super) async fn metrics_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_arc();
+    let live = state.coordinator.list_jobs_snapshot(1);
+    let now = Utc::now();
+    let st = Arc::clone(&state);
+    let rendered = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let mut report = {
+            let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            collect_daemon_status_from_store(&cfg, Some(&cat), now, Locale::En, |k| {
+                std::env::var(k).ok()
+            })
+            .map_err(|e| e.to_string())?
+        };
+        let standby = if report.standby_state_error.is_some() {
+            None
+        } else {
+            match StandbyStateStore::load_checked(&cfg.data_dir) {
+                Ok(store) => Some(store),
+                Err(err) => {
+                    report.standby_state_error = Some(err.to_string());
+                    None
+                }
+            }
+        };
+        Ok(render_prometheus_metrics(
+            &report,
+            standby.as_ref(),
+            live.running_count,
+            live.queued_count,
+            now,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+
+    match rendered {
+        Ok(body) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(
+                operation_id = %op_id,
+                error = %err,
+                "Prometheus /metrics collection failed"
+            );
+            let actionable = ActionableError::new(
+                op_id,
+                "E_METRICS",
+                format!("Failed rendering Prometheus metrics: {err}"),
+                "Inspect daemon logs with this operation_id and run `db2wormd doctor` to verify catalog and config health.",
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, actionable.to_string()).into_response()
+        }
+    }
+}

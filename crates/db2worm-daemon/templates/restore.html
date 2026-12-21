@@ -8,11 +8,15 @@
         {% if is_de %}Wähle eine vorhandene Datenbank und einen echten Sicherungspunkt aus der Liste oder direkt auf dem Zeitstrahl.{% else %}Choose a backed-up database and select a real available recovery point from the list or clickable timeline.{% endif %}
       </div>
     </div>
-    {% if has_backups %}
-    <span class="badge badge-ok">
-      {% if is_de %}Verfügbar: {{ earliest_utc }} → {{ latest_utc }}{% else %}Available: {{ earliest_utc }} → {{ latest_utc }}{% endif %}
-    </span>
-    {% endif %}
+    <div class="toolbar-right">
+      {% if has_backups %}
+      <span class="badge badge-ok">
+        {% if is_de %}Verfügbar: {{ earliest_utc }} → {{ latest_utc }}{% else %}Available: {{ earliest_utc }} → {{ latest_utc }}{% endif %}
+      </span>
+      {% endif %}
+      <a class="btn btn-secondary btn-sm" href="/export/recovery-sheet.html?lang={{ lang }}" data-tip="{% if is_de %}Druckbares Offline-Notfallblatt (ohne Klartext-Passwörter, mit Key-Check-Fingerprints &amp; Restore-Befehlen){% else %}Download printable offline Disaster Recovery Sheet (zero plaintext passwords, key-check fingerprints &amp; restore commands){% endif %}">{% if is_de %}Notfallblatt (HTML){% else %}DR Sheet (HTML){% endif %}</a>
+      <a class="btn btn-secondary btn-sm" href="/export/recovery-sheet.md?lang={{ lang }}" data-tip="{% if is_de %}Offline-Notfallblatt als Markdown-Datei herunterladen{% else %}Download offline Disaster Recovery Sheet as Markdown{% endif %}">{% if is_de %}Notfallblatt (MD){% else %}DR Sheet (MD){% endif %}</a>
+    </div>
   </div>
 
   {% if available_databases.is_empty() %}
@@ -167,6 +171,66 @@
   </div>
   {% endif %}
 </div>
+
+{% if !chain_generations.is_empty() %}
+<div class="card" id="section-chains">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Backup-Ketten &amp; WORM-Sperrfrist-Übersicht{% else %}Backup Chains &amp; WORM Lock Expiry Overview{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Zeigt jede FULL-Generation mit zugehörigen DIFF/LOG-Dateien, Speicheranteil, LSN-Lückenprüfung und geschätzter WORM-Sperrfrist laut aktueller Richtlinie ({{ worm_lock_days }} Tage; tatsächliche NAS/S3-Objektsperren wurden beim Upload gesetzt).{% else %}Shows every FULL generation with its DIFF/LOG chain, storage share, LSN continuity status, and estimated WORM lock window under the current policy ({{ worm_lock_days }} days; actual NAS/S3 object locks were assigned at upload time).{% endif %}
+      </div>
+    </div>
+    <span class="badge badge-info">{{ chain_generations.len() }} {% if is_de %}Ketten{% else %}chains{% endif %}</span>
+  </div>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="{% if is_de %}Backup-Ketten und WORM-Sperrfristen{% else %}Backup chains and WORM lock expiry{% endif %}">
+    <table>
+      <caption class="sr-only">{% if is_de %}Übersicht der FULL-Backup-Generationen mit DIFF/LOG-Anzahl, Speicheranteil, geschätzter WORM-Sperrfrist und Kettenstatus{% else %}Overview of FULL backup generations with DIFF/LOG counts, storage share, estimated WORM lock expiry, and chain integrity{% endif %}</caption>
+      <thead>
+        <tr>
+          <th scope="col">{% if is_de %}FULL-Anker (UTC){% else %}FULL Anchor (UTC){% endif %}</th>
+          <th scope="col">{% if is_de %}Kette{% else %}Chain{% endif %}</th>
+          <th scope="col">{% if is_de %}Abgedeckt bis{% else %}Covered Until{% endif %}</th>
+          <th scope="col">{% if is_de %}Größe &amp; Anteil{% else %}Size &amp; Share{% endif %}</th>
+          <th scope="col">{% if is_de %}WORM-Sperre (Richtlinie){% else %}Est. WORM Lock (Policy){% endif %}</th>
+          <th scope="col">Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for g in chain_generations %}
+        <tr>
+          <td class="cell-nowrap">
+            <strong>{{ g.full_created_utc }}</strong>
+            {% if !g.source_id.is_empty() %}<div class="small muted"><code>{{ g.source_id }}</code></div>{% endif %}
+            {% if g.is_copy_only %}<div><span class="badge badge-info">COPY_ONLY</span></div>{% endif %}
+          </td>
+          <td class="cell-nowrap">
+            <span class="badge badge-info">1 FULL</span>
+            {% if g.diff_count > 0 %}<span class="badge badge-warn">{{ g.diff_count }} DIFF</span>{% endif %}
+            {% if g.log_count > 0 %}<span class="badge badge-ok">{{ g.log_count }} LOG</span>{% endif %}
+            <div class="small muted" style="margin-top:4px;">{{ g.codec_summary }}</div>
+          </td>
+          <td class="cell-nowrap">{{ g.covered_until_utc }}</td>
+          <td class="cell-nowrap">
+            <div class="chain-share-wrap">
+              <span><strong>{{ g.size_label }}</strong> <span class="small muted">({{ g.storage_share_pct }}%)</span></span>
+              <div class="chain-share-bar" aria-hidden="true"><div class="chain-share-fill" style="width:{{ g.storage_share_pct }}%;"></div></div>
+            </div>
+          </td>
+          <td class="cell-nowrap">
+            <div>{{ g.worm_lock_expires_utc }}</div>
+            <span class="badge {{ g.worm_lock_badge_class }}">{{ g.worm_lock_label }}</span>
+          </td>
+          <td class="cell-nowrap">
+            <span class="badge {{ g.status_badge_class }}">{{ g.status_label }}</span>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
 
 <!-- AUTOMATED RESTORE / WARM-STANDBY MIRROR TASKS -->
 <div class="card" id="section-standby">

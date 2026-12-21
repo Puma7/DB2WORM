@@ -69,11 +69,16 @@ use crate::jobs::{
     estimate_daemon_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
     parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
+use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
     check_network_gate, open_configured_storage, open_configured_storage_with_s3_override,
     parse_smb_transport_encryption_strict, run_storage_ab_upload_benchmark_with_options,
     upload_worm_test_file,
+};
+use crate::recovery_sheet::{
+    RecoverySheetFormat, build_restore_prepare_cli_command, default_recovery_sheet_filename,
+    generate_recovery_sheet, render_recovery_sheet_html, render_recovery_sheet_markdown,
 };
 use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
@@ -87,7 +92,10 @@ use crate::standby::{
     StandbyStateStore, build_standby_restore_plan, collect_host_health_snapshot,
     configured_scripts_dir, validate_script_path_in_root,
 };
-use crate::status::{compute_next_runs, load_watcher_status_snapshot};
+use crate::status::{
+    build_database_chain_overview, collect_daemon_status_from_store, compute_next_runs,
+    format_bytes_human, load_watcher_status_snapshot,
+};
 use crate::updater::{apply_verified_update, check_for_updates, detect_platform_install_mode};
 use crate::{CancelJobOutcome, JobCoordinator};
 
@@ -1484,6 +1492,23 @@ struct JobOptionView {
     name: String,
 }
 
+struct ChainGenerationView {
+    full_created_utc: String,
+    source_id: String,
+    is_copy_only: bool,
+    diff_count: usize,
+    log_count: usize,
+    covered_until_utc: String,
+    size_label: String,
+    storage_share_pct: u8,
+    worm_lock_expires_utc: String,
+    worm_lock_badge_class: &'static str,
+    worm_lock_label: String,
+    status_badge_class: &'static str,
+    status_label: String,
+    codec_summary: String,
+}
+
 #[derive(Template)]
 #[template(path = "restore.html")]
 struct RestoreTemplate {
@@ -1520,6 +1545,8 @@ struct RestoreTemplate {
     latest_utc: String,
     is_postgres: bool,
     has_backups: bool,
+    worm_lock_days: u32,
+    chain_generations: Vec<ChainGenerationView>,
     restore_tasks: Vec<RestoreTaskView>,
     connections: Vec<DbmsConnectionView>,
     jobs: Vec<JobOptionView>,
@@ -1842,6 +1869,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/diagnostics/support-bundle",
             get(export_support_bundle_handler),
         )
+        .route(
+            "/export/recovery-sheet.md",
+            get(export_recovery_sheet_md_handler),
+        )
+        .route(
+            "/export/recovery-sheet.html",
+            get(export_recovery_sheet_html_handler),
+        )
+        .route("/metrics", get(metrics_handler))
         .route("/health", get(health_handler))
         .layer(DefaultBodyLimit::max(MAX_WEB_BODY_BYTES))
         .layer(middleware::from_fn_with_state(

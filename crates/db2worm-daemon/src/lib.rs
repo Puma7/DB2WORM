@@ -4,8 +4,10 @@ pub mod discovery;
 pub mod doctor;
 pub mod executor;
 pub mod jobs;
+pub mod metrics;
 pub mod pipeline;
 pub mod producers;
+pub mod recovery_sheet;
 pub mod scheduler;
 pub mod secrets;
 pub mod service;
@@ -84,6 +86,7 @@ pub use jobs::{
     render_backup_filename, slugify_id, validate_db_password_env_name,
     validate_multi_server_config, validate_multi_server_config_with_lzlab,
 };
+pub use metrics::{PROMETHEUS_CONTENT_TYPE, escape_prometheus_label, render_prometheus_metrics};
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY,
     PendingUploadRecord, PipelineError, PipelineExecutionOptions, ProducedBackup,
@@ -103,6 +106,12 @@ pub use pipeline::{
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,
     build_producer_with_options,
+};
+pub use recovery_sheet::{
+    KeyCheckEntry, RecoverySheetDatabase, RecoverySheetDocument, RecoverySheetFormat,
+    build_restore_prepare_cli_command, compute_key_check_fingerprint,
+    default_recovery_sheet_filename, generate_recovery_sheet, generate_recovery_sheet_with_env,
+    render_recovery_sheet_html, render_recovery_sheet_markdown,
 };
 pub use scheduler::{
     CutoverError, CutoverPhase, CutoverPreconditions, CutoverStateMachine,
@@ -141,9 +150,10 @@ pub use standby::{
     validate_mssql_restore_volume_space, validate_script_path_in_root,
 };
 pub use status::{
-    DaemonStatusReport, StatusCompressionBenchmarkSummary, StatusDbRow, StatusNextRun,
-    StatusSmbStreaming, StatusUploadBenchmarkSummary, WatcherStatusSnapshot, collect_daemon_status,
-    compute_next_runs, load_watcher_status_snapshot, render_status_text,
+    ChainGenerationSummary, DaemonStatusReport, StatusCompressionBenchmarkSummary, StatusDbRow,
+    StatusNextRun, StatusSmbStreaming, StatusUploadBenchmarkSummary, WatcherStatusSnapshot,
+    build_database_chain_overview, collect_daemon_status, collect_daemon_status_from_store,
+    compute_next_runs, format_bytes_human, load_watcher_status_snapshot, render_status_text,
 };
 pub use support::{
     DEFAULT_SUPPORT_WINDOW_DAYS, MAX_SUPPORT_BUNDLE_JSON_BYTES, MAX_SUPPORT_WINDOW_DAYS,
