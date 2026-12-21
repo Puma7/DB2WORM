@@ -11,7 +11,8 @@ use db2worm_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
-use crate::config::{DaemonConfig, OperatingMode, is_loopback_bind};
+use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopback_bind};
+use crate::config_history::list_config_snapshots;
 use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space, next_job_action_after};
 use crate::pipeline::{UploadBenchmarkStore, list_pending_uploads};
 use crate::scheduler::{ScheduledAction, next_due_action_after};
@@ -451,6 +452,10 @@ pub struct StatusDbRow {
     pub latest_diff_utc: Option<DateTime<Utc>>,
     pub latest_log_utc: Option<DateTime<Utc>>,
     pub recoverable_until_utc: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worm_lock_until_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub pg_physical_pitr: bool,
     pub worm_level: String,
 }
 
@@ -568,6 +573,12 @@ pub struct DaemonStatusReport {
     pub standby_state_error: Option<String>,
     pub latest_upload_benchmark: Option<StatusUploadBenchmarkSummary>,
     pub latest_compression_benchmark: Option<StatusCompressionBenchmarkSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_ca_cert_path: Option<String>,
+    #[serde(default)]
+    pub pg_physical_pitr_jobs: usize,
+    #[serde(default)]
+    pub config_history_snapshots: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher_status: Option<WatcherStatusSnapshot>,
     pub next_runs: Vec<StatusNextRun>,
@@ -761,6 +772,31 @@ where
     });
 
     let next_runs = compute_next_runs(cfg, now_utc);
+    let s3_ca_cert_path = cfg
+        .storage
+        .s3_ca_cert_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.trim().is_empty());
+    let pg_physical_pitr_jobs = cfg
+        .jobs
+        .iter()
+        .filter(|j| {
+            j.enabled && j.options.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal
+        })
+        .count()
+        + cfg
+            .databases
+            .iter()
+            .filter(|d| {
+                d.enabled
+                    && d.engine == DatabaseEngine::PostgreSql
+                    && d.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal
+            })
+            .count();
+    let config_history_snapshots = list_config_snapshots(&cfg.data_dir)
+        .map(|snaps| snaps.len())
+        .unwrap_or(0);
 
     Ok(DaemonStatusReport {
         generated_at_utc: now_utc,
@@ -801,6 +837,9 @@ where
         standby_state_error,
         latest_upload_benchmark,
         latest_compression_benchmark,
+        s3_ca_cert_path,
+        pg_physical_pitr_jobs,
+        config_history_snapshots,
         watcher_status: load_watcher_status_snapshot(cfg),
         next_runs,
     })
@@ -822,6 +861,8 @@ fn summary_to_status_row(s: DatabaseSummary, locale: Locale) -> StatusDbRow {
         latest_diff_utc: s.latest_diff_utc,
         latest_log_utc: s.latest_log_utc,
         recoverable_until_utc: s.recoverable_until_utc,
+        worm_lock_until_utc: s.worm_lock_until_utc,
+        pg_physical_pitr: s.pg_physical_pitr,
         worm_level: s.worm_level.label(locale).to_string(),
     }
 }
@@ -977,6 +1018,35 @@ pub fn render_status_text(
             if is_de { "aktiviert" } else { "enabled" }
         );
     }
+    if let Some(ref ca) = report.s3_ca_cert_path {
+        let _ = writeln!(out, "{:<18} {}", "S3 CA Cert:", ca);
+    }
+    if report.pg_physical_pitr_jobs > 0 {
+        let _ = writeln!(
+            out,
+            "{:<18} {} {}",
+            "PG Physical PITR:",
+            report.pg_physical_pitr_jobs,
+            if is_de {
+                "aktive(r) Cluster-Job(s)"
+            } else {
+                "active cluster job(s)"
+            }
+        );
+    }
+    if report.config_history_snapshots > 0 {
+        let _ = writeln!(
+            out,
+            "{:<18} {} {}",
+            if is_de {
+                "Konfig-Verlauf:"
+            } else {
+                "Config History:"
+            },
+            report.config_history_snapshots,
+            if is_de { "Snapshots" } else { "snapshots" }
+        );
+    }
     if let Some(ref ub) = report.latest_upload_benchmark {
         let _ = writeln!(
             out,
@@ -1077,14 +1147,32 @@ pub fn render_status_text(
                 Some(sid) => format!("{} ({sid})", db.database_name),
                 None => db.database_name.clone(),
             };
+            let engine_col = if db.pg_physical_pitr {
+                format!("{} (PITR)", db.engine)
+            } else {
+                db.engine.clone()
+            };
+            let worm_col = match db.worm_lock_until_utc {
+                Some(until) => format!(
+                    "{} ({} {})",
+                    db.worm_level,
+                    if is_de {
+                        "gesperrt bis"
+                    } else {
+                        "locked until"
+                    },
+                    until.format("%Y-%m-%d")
+                ),
+                None => db.worm_level.clone(),
+            };
             let _ = writeln!(
                 out,
                 "{:<22} {:<10} {:<18} {:<18} {}",
                 display_name,
-                db.engine,
+                engine_col,
                 fmt_opt_ts(db.latest_full_utc),
                 fmt_opt_ts(db.recoverable_until_utc),
-                db.worm_level
+                worm_col
             );
         }
     }
@@ -2277,5 +2365,133 @@ mod tests {
             build_database_chain_overview(&[pg_full_b, pg_wal5_early_commit], 30, now);
         assert_eq!(post_stop_attr.len(), 1);
         assert_eq!(post_stop_attr[0].log_count, 1);
+    }
+
+    #[test]
+    fn status_surfaces_s3_ca_pg_pitr_config_history_and_worm_lock_until() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig::for_config_path(&cfg_path, Some(data_dir.clone()));
+        cfg.storage.smb_unc = None;
+        cfg.storage.s3_endpoint = Some("https://s3.internal:9000".to_string());
+        cfg.storage.s3_bucket = Some("worm".to_string());
+        cfg.storage.s3_ca_cert_path = Some(std::path::PathBuf::from("/etc/db2worm/s3-ca.pem"));
+        cfg.databases.push(DatabaseTargetConfig {
+            name: "pg_cluster".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            username: Some("db2worm_backup".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            pg_backup_mode: PostgreSqlBackupMode::PhysicalBaseAndWal,
+            sql_compress: false,
+            enabled: true,
+        });
+        let raw_toml = toml::to_string_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &raw_toml).unwrap();
+        crate::config_history::capture_config_snapshot_if_changed(
+            &data_dir, &cfg_path, "# next", "test",
+        )
+        .unwrap();
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 21, 10, 0, 0).unwrap();
+        let lock_until = now + chrono::Duration::days(30);
+        let store = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let mut base = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "pg_cluster".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now - chrono::Duration::hours(1),
+            created_at_epoch: (now - chrono::Duration::hours(1)).timestamp(),
+            archive_file_name: "pg_base.7z".to_string(),
+            archive_size_bytes: 2 * GIB,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "base.tar".to_string(),
+            original_size_bytes: 4 * GIB,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 1,
+            server_free_bytes: 50 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.24".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+            worm_lock_until_utc: Some(lock_until),
+            pg_pitr: Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000002".to_string()),
+                stop_wal: Some("000000010000000000000002".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4 * GIB),
+            }),
+        };
+        store
+            .record_backup("s3", "DB2WORM/pg_cluster/FULL/pg_base.7z", &base)
+            .unwrap();
+        base.backup_id = BackupId::new();
+        base.backup_kind = BackupKind::Log;
+        base.archive_file_name = "000000010000000000000002.wal".to_string();
+        base.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000000000002".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: Some(now - chrono::Duration::minutes(5)),
+            total_uncompressed_bytes: None,
+        });
+        store
+            .record_backup(
+                "s3",
+                "DB2WORM/pg_cluster/LOG/000000010000000000000002.wal",
+                &base,
+            )
+            .unwrap();
+        drop(store);
+
+        let report = collect_daemon_status_with_env(&cfg, now, Locale::En, |_| None).unwrap();
+        assert_eq!(
+            report.s3_ca_cert_path.as_deref(),
+            Some("/etc/db2worm/s3-ca.pem")
+        );
+        assert_eq!(report.pg_physical_pitr_jobs, 1);
+        assert_eq!(report.config_history_snapshots, 1);
+        assert_eq!(report.databases.len(), 1);
+        assert!(report.databases[0].pg_physical_pitr);
+        assert_eq!(report.databases[0].worm_lock_until_utc, Some(lock_until));
+
+        let text_en = render_status_text(&report, &cfg_path, Locale::En);
+        assert!(text_en.contains("S3 CA Cert:"));
+        assert!(text_en.contains("/etc/db2worm/s3-ca.pem"));
+        assert!(text_en.contains("PG Physical PITR:"));
+        assert!(text_en.contains("Config History:"));
+        assert!(text_en.contains("PostgreSql (PITR)"));
+        assert!(text_en.contains("locked until 2027-01-20"));
+
+        let text_de = render_status_text(&report, &cfg_path, Locale::De);
+        assert!(text_de.contains("Konfig-Verlauf:"));
+        assert!(text_de.contains("gesperrt bis 2027-01-20"));
     }
 }
