@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.25] - 2026-12-21
+
 ### Added
 - **Beginner-Proof Tailscale Direct-UDP Guard, Active Hole-Punching & Firewall Assistant (`db2worm-tailscale`, `db2worm-daemon`):**
   - Added automatic active UDP hole-punching (`tailscale ping --until-direct=true --c=3 --timeout=2s`) inside `run_preflight` whenever an online peer is `Idle` or on a `DERP` relay, upgrading to Direct P2P before transferring a single backup byte.
