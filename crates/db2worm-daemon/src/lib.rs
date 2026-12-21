@@ -141,8 +141,8 @@ pub use standby::{
 };
 pub use status::{
     DaemonStatusReport, StatusCompressionBenchmarkSummary, StatusDbRow, StatusNextRun,
-    StatusSmbStreaming, StatusUploadBenchmarkSummary, collect_daemon_status, compute_next_runs,
-    render_status_text,
+    StatusSmbStreaming, StatusUploadBenchmarkSummary, WatcherStatusSnapshot, collect_daemon_status,
+    compute_next_runs, load_watcher_status_snapshot, render_status_text,
 };
 pub use support::{
     DEFAULT_SUPPORT_WINDOW_DAYS, MAX_SUPPORT_BUNDLE_JSON_BYTES, MAX_SUPPORT_WINDOW_DAYS,
@@ -1271,7 +1271,7 @@ impl JobCoordinator {
                 }
                 _ => format!("{label} ({action:?}) cancellation requested by operator"),
             };
-            let _ = cat.record_audit_event(&AuditEvent::failure(
+            let _ = cat.record_audit_event(&AuditEvent::warning(
                 op_id,
                 "job.cancelled",
                 "CANCELLED",

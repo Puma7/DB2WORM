@@ -759,7 +759,7 @@
         {% if is_de %}LZLab 0.7.2 Beta-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean){% else %}Include LZLab 0.7.2 Beta profiles (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean){% endif %}
         <span class="badge badge-warn" style="margin-left:4px;">BETA</span>
         {% if !lzlab_enabled_beta %}
-        <span class="small muted">({% if is_de %}unter Einstellungen aktivierbar{% else %}enable under Settings{% endif %})</span>
+        <span class="small muted">(<a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">{% if is_de %}unter Einstellungen aktivierbar{% else %}enable under Settings{% endif %}</a>)</span>
         {% endif %}
       </span>
     </label>
@@ -863,16 +863,8 @@
   let JOB_CHECKLIST_LOADED = false;
   let JOB_DISCOVERED_NAMES = new Set();
 
-  async function parseJsonResponse(resp) {
-    const text = await resp.text();
-    if (!resp.ok) {
-      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
-    }
-    try {
-      return JSON.parse(text);
-    } catch (_) {
-      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
-    }
+  function parseJsonResponse(resp) {
+    return window.db2wormParseJsonResponse(resp);
   }
 
   function syncJobChecklistToCsv() {
@@ -1391,6 +1383,12 @@
           btn.disabled = false;
           return;
         }
+        if (jd.state === 'cancelled' || jd.state === 'aborted') {
+          status.className = 'inline-result show warn';
+          status.textContent = JOB_IS_DE ? 'Benchmark wurde abgebrochen.' : 'Benchmark was cancelled.';
+          btn.disabled = false;
+          return;
+        }
         if (jd.state === 'failed' || jd.state === 'panicked') {
           const errText = jd.summary && jd.summary.failed_dbs && jd.summary.failed_dbs[0] ? jd.summary.failed_dbs[0][1] : jd.state;
           status.className = 'inline-result show err';
@@ -1525,87 +1523,26 @@
 
   // --- LIVE JOB MONITOR & SAFE CANCELLATION ---
   const JOB_LANG = "{{ lang }}";
-  const JOB_THEME = "{{ theme }}";
+  function currentJobTheme() {
+    return typeof window.db2wormActiveTheme === 'function'
+      ? window.db2wormActiveTheme()
+      : (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
+  }
   let LIVE_JOBS_CACHE = [];
   let LIVE_JOBS_SERVER_NOW_MS = Date.now();
   let LIVE_JOBS_TIMER = null;
   let PENDING_CANCEL_JOB = null;
 
   function formatBytesHuman(bytes) {
-    const n = Number(bytes);
-    if (!Number.isFinite(n) || n < 0) return '—';
-    if (n < 1024) return n + ' B';
-    const units = ['KiB', 'MiB', 'GiB', 'TiB'];
-    let v = n / 1024;
-    let idx = 0;
-    while (v >= 1024 && idx < units.length - 1) {
-      v /= 1024;
-      idx++;
-    }
-    return v.toFixed(v >= 100 ? 1 : 2) + ' ' + units[idx];
+    return typeof window.db2wormFormatBytes === 'function' ? window.db2wormFormatBytes(bytes) : String(bytes);
   }
 
   function formatDurationSecs(totalSecs) {
-    const s = Math.max(0, Math.floor(Number(totalSecs) || 0));
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const rem = s % 60;
-    if (h > 0) return h + 'h ' + m + 'm ' + rem + 's';
-    if (m > 0) return m + 'm ' + rem + 's';
-    return rem + 's';
+    return typeof window.db2wormFormatDuration === 'function' ? window.db2wormFormatDuration(totalSecs) : (totalSecs + 's');
   }
 
   function formatPhaseLabel(phase) {
-    const mapDe = {
-      queued: 'In Warteschlange',
-      preflight: 'Vorprüfung & Verbindung',
-      discovering: 'Datenbanken ermitteln',
-      sql_backup: 'SQL-Backup läuft',
-      compressing: 'Kompression (7-Zip / LZLab)',
-      protecting: 'LZLab Paritätsschutz (.lzf / .lzr)',
-      repairing: 'LZLab Paritäts-Reparatur',
-      verifying: 'Archivprüfung (7z t / LZLab audit / SHA-256)',
-      uploading: 'WORM-Upload',
-      verifying_remote: 'WORM-Prüfsumme verifizieren (SHA-256)',
-      cleanup: 'Staging aufräumen',
-      reconstructing: 'WORM-Kette prüfen',
-      downloading: 'Download vom WORM-Speicher',
-      extracting: '7-Zip Entpacken & Entschlüsseln',
-      restoring_db: 'Datenbank-Restore läuft (Point of No Return)',
-      checkdb: 'Integritätsprüfung (DBCC CHECKDB)',
-      restore_test: 'Restore-Test / Disaster Recovery',
-      standby: 'Hotspare-Sync / CHECKDB',
-      benchmark: 'Kompressions-Benchmark',
-      completed: 'Abgeschlossen',
-      failed: 'Fehlgeschlagen',
-      cancelled: 'Abgebrochen'
-    };
-    const mapEn = {
-      queued: 'Queued',
-      preflight: 'Preflight & Storage Connect',
-      discovering: 'Discovering Databases',
-      sql_backup: 'Database Backup',
-      compressing: 'Compressing (7-Zip / LZLab)',
-      protecting: 'LZLab Parity Protection (.lzf / .lzr)',
-      repairing: 'LZLab Parity Repair',
-      verifying: 'Verifying (7z t / LZLab audit / SHA-256)',
-      uploading: 'WORM Upload',
-      verifying_remote: 'Verifying Remote SHA-256',
-      cleanup: 'Cleaning Staging',
-      reconstructing: 'Scanning WORM Chain',
-      downloading: 'Downloading from WORM Storage',
-      extracting: '7-Zip Extracting & Decrypting',
-      restoring_db: 'Restoring Database (Point of No Return)',
-      checkdb: 'Integrity Check (DBCC CHECKDB)',
-      restore_test: 'Restore Test / Disaster Recovery',
-      standby: 'Hotspare Sync / CHECKDB',
-      benchmark: 'Compression Benchmark',
-      completed: 'Completed',
-      failed: 'Failed',
-      cancelled: 'Cancelled'
-    };
-    const key = String(phase || '').toLowerCase();
-    return (JOB_IS_DE ? mapDe[key] : mapEn[key]) || (phase || '—');
+    return typeof window.db2wormFormatPhase === 'function' ? window.db2wormFormatPhase(phase) : (phase || '—');
   }
 
   function formatProtectedReasonLabel(reason) {
@@ -1979,7 +1916,7 @@
       }
       const histLink = document.createElement('a');
       histLink.className = 'btn btn-secondary btn-sm';
-      histLink.href = '/history?q=' + encodeURIComponent(j.operation_id || '') + '&lang=' + encodeURIComponent(JOB_LANG) + '&theme=' + encodeURIComponent(JOB_THEME);
+      histLink.href = '/history?q=' + encodeURIComponent(j.operation_id || '') + '&lang=' + encodeURIComponent(JOB_LANG) + '&theme=' + encodeURIComponent(currentJobTheme());
       histLink.textContent = JOB_IS_DE ? 'Verlauf' : 'History';
       btnGroup.appendChild(histLink);
       tdAct.appendChild(btnGroup);

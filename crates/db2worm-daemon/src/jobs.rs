@@ -491,6 +491,25 @@ pub enum RestoreMirrorMode {
     Standby,
 }
 
+impl RestoreMirrorMode {
+    /// Parses both canonical snake_case (`no_recovery`, `standby`, `recovery`) and legacy compact
+    /// slugs (`norecovery`) case-insensitively, falling back to `default` when omitted or unknown.
+    #[must_use]
+    pub fn parse_or_default(raw: Option<&str>, default: Self) -> Self {
+        match raw
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "no_recovery" | "norecovery" => Self::NoRecovery,
+            "standby" => Self::Standby,
+            "recovery" => Self::Recovery,
+            _ => default,
+        }
+    }
+}
+
 /// Automated Restore / Warm-Standby Mirror task that restores fresh backups from WORM storage
 /// onto a secondary database or mirror DBMS server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4696,6 +4715,34 @@ mod tests {
             proj_nocat.estimate.log_locked_bytes >= 24 * 2 * expected_lzf_floor,
             "expected per-DB parity floor on fallback LOGs, got {}",
             proj_nocat.estimate.log_locked_bytes
+        );
+    }
+
+    #[test]
+    fn restore_mirror_mode_parses_both_canonical_and_compact_slugs() {
+        assert_eq!(
+            RestoreMirrorMode::parse_or_default(Some("no_recovery"), RestoreMirrorMode::Recovery),
+            RestoreMirrorMode::NoRecovery
+        );
+        assert_eq!(
+            RestoreMirrorMode::parse_or_default(Some("NORecovery"), RestoreMirrorMode::Standby),
+            RestoreMirrorMode::NoRecovery
+        );
+        assert_eq!(
+            RestoreMirrorMode::parse_or_default(Some(" standby "), RestoreMirrorMode::Recovery),
+            RestoreMirrorMode::Standby
+        );
+        assert_eq!(
+            RestoreMirrorMode::parse_or_default(Some("recovery"), RestoreMirrorMode::Standby),
+            RestoreMirrorMode::Recovery
+        );
+        assert_eq!(
+            RestoreMirrorMode::parse_or_default(None, RestoreMirrorMode::Standby),
+            RestoreMirrorMode::Standby
+        );
+        assert_eq!(
+            RestoreMirrorMode::parse_or_default(Some("unknown"), RestoreMirrorMode::Recovery),
+            RestoreMirrorMode::Recovery
         );
     }
 }

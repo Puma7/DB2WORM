@@ -108,6 +108,23 @@ impl AuditEvent {
     }
 
     #[must_use]
+    pub fn warning(
+        operation_id: OperationId,
+        action: impl Into<String>,
+        error_code: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            timestamp_utc: Utc::now(),
+            operation_id,
+            action: action.into(),
+            outcome: AuditOutcome::Warning,
+            error_code: Some(error_code.into()),
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
     pub fn failure(
         operation_id: OperationId,
         action: impl Into<String>,
@@ -122,5 +139,21 @@ impl AuditEvent {
             error_code: Some(error_code.into()),
             detail: detail.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_event_warning_constructor_sets_warning_outcome() {
+        let op = OperationId::new();
+        let ev = AuditEvent::warning(op, "job.cancelled", "CANCELLED", "operator cancelled");
+        assert_eq!(ev.operation_id, op);
+        assert_eq!(ev.action, "job.cancelled");
+        assert_eq!(ev.outcome, AuditOutcome::Warning);
+        assert_eq!(ev.error_code.as_deref(), Some("CANCELLED"));
+        assert_eq!(ev.detail, "operator cancelled");
     }
 }

@@ -630,6 +630,12 @@ impl CompressionBenchmarkStore {
         Ok(records)
     }
 
+    /// Explicit newest-first loader matching `UploadBenchmarkStore::load_newest_first` so callers
+    /// never accidentally double-reverse compression history (`append_record` already prepends at index 0).
+    pub fn load_newest_first(data_dir: &Path) -> Result<Vec<CompressionBenchmarkRecord>, String> {
+        Self::load(data_dir)
+    }
+
     /// Atomically writes `records` (truncated to `MAX_BENCHMARK_HISTORY_ENTRIES`).
     pub fn save(data_dir: &Path, records: &[CompressionBenchmarkRecord]) -> Result<(), String> {
         fs::create_dir_all(data_dir).map_err(|e| format!("create benchmark data_dir: {e}"))?;
@@ -1795,5 +1801,19 @@ mod tests {
             assert!(render_benchmark_text(&mixed, Locale::En).contains("7z L1 +.lzf K32 [Beta]"));
             assert!(render_benchmark_text(&mixed, Locale::De).contains("7z L1 +.lzf K32 [Beta]"));
         }
+
+        // Verify `load_newest_first` preserves newest-first ordering across appended records.
+        let mut older = rec.clone();
+        older.id = OperationId::new();
+        older.seven_zip_version = "older-entry".to_string();
+        let mut newer = rec;
+        newer.id = OperationId::new();
+        newer.seven_zip_version = "newer-entry".to_string();
+        CompressionBenchmarkStore::append_record(tmp.path(), older).unwrap();
+        CompressionBenchmarkStore::append_record(tmp.path(), newer).unwrap();
+        let loaded = CompressionBenchmarkStore::load_newest_first(tmp.path()).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].seven_zip_version, "newer-entry");
+        assert_eq!(loaded[1].seven_zip_version, "older-entry");
     }
 }

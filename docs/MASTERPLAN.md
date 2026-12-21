@@ -104,7 +104,7 @@ flowchart TB
 * **Themes:** Light mode (default) + Dark mode.
 * **Simplicity First:** Only the settings that actually matter (database connection, schedule, NAS target & WORM probe, 7-Zip encryption key, retention, alerts).
 * **History & Audit Views:** Searchable, outcome-filterable, and column-sortable audit history with CSV export of the active filtered/sorted view (`/export/events.csv`) alongside backup inventory CSV, restore-test JSON, and redacted TOML config exports.
-* **Core Dashboard:** "Recoverable up to HH:MM", database status matrix, last verified restore test + measured duration, WORM protection level, warm-standby / `CHECKDB` health, and storage capacity forecast.
+* **Core Dashboard:** "Recoverable up to HH:MM", database status matrix, last verified restore test + measured duration, WORM protection level, warm-standby / `CHECKDB` health, optional `db2worm-watch` status strip (when `watcher_status.json` is present), and storage capacity forecast.
 * **Point-in-Time Restore Wizard:** Choose DB + timestamp (`STOPAT`) -> automatic chain & integrity verification -> safe default "Restore as new test DB", script export, or double-confirmed production restore.
 
 ---

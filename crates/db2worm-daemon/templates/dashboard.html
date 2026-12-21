@@ -208,6 +208,24 @@
 </div>
 {% endif %}
 
+{% if watcher_present %}
+<div class="alert {% if watcher_healthy %}alert-ok{% else %}alert-err{% endif %}" style="margin-bottom:16px;">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+    <div>
+      <strong>{% if is_de %}Optionaler NAS-Wächter (<code>db2worm-watch</code>):{% else %}Optional NAS Watcher (<code>db2worm-watch</code>):{% endif %}</strong>
+      <span class="badge {% if watcher_healthy %}badge-ok{% else %}badge-err{% endif %}" style="margin-left:6px;">
+        {% if watcher_healthy %}OK{% else %}{% if is_de %}ALARM ({{ watcher_problems_count }}){% else %}ALERT ({{ watcher_problems_count }}){% endif %}{% endif %}
+      </span>
+      {% if watcher_degraded_sidecars > 0 %}
+      <span class="badge badge-warn" style="margin-left:4px;">{{ watcher_degraded_sidecars }} {% if is_de %}Sidecar-Warn.{% else %}degraded sidecar(s){% endif %}</span>
+      {% endif %}
+      <div class="small" style="margin-top:4px;">{{ watcher_summary_detail }}</div>
+    </div>
+    <span class="small muted mono">{{ watcher_checked_at }} · {{ watcher_manifests_total }} {% if is_de %}Manifeste{% else %}manifests{% endif %}</span>
+  </div>
+</div>
+{% endif %}
+
 <!-- DBMS CONNECTIONS ON THIS SERVER -->
 <div class="card">
   <div class="card-header">
@@ -246,7 +264,7 @@
           <td>
             <div class="small">{{ c.auth }}</div>
             <div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
-              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}✓ Auth OK{% else %}{% if is_de %}Env fehlt{% else %}Env missing{% endif %}{% endif %}</span>
+              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}✓ Auth OK{% else %}{% if is_de %}Passwort fehlt{% else %}Secret missing{% endif %}{% endif %}</span>
               {% if c.encrypt_connection %}<span class="badge badge-info">TLS</span>{% endif %}
               {% if c.trust_server_certificate %}<span class="badge badge-warn">TrustCert</span>{% endif %}
             </div>
@@ -405,18 +423,6 @@
 </div>
 
 <script>
-  async function parseJsonResponse(resp) {
-    const text = await resp.text();
-    if (!resp.ok) {
-      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
-    }
-    try {
-      return JSON.parse(text);
-    } catch (_) {
-      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
-    }
-  }
-
   async function testOverviewConn(btn) {
     const connId = btn.dataset.connId || '';
     const label = btn.dataset.connName || connId;
@@ -430,7 +436,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': '{{ csrf_token }}' },
         body: JSON.stringify({ csrf_token: '{{ csrf_token }}', connection_id: connId })
       });
-      const data = await parseJsonResponse(resp);
+      const data = await window.db2wormParseJsonResponse(resp);
       box.className = 'inline-result show ' + (data.ok ? 'ok' : 'err');
       box.textContent = label + ': ' + data.summary + (data.details && data.details.length ? ' — ' + data.details.join(' | ') : '');
     } catch (e) {
@@ -567,7 +573,8 @@
         more.className = 'small muted';
         more.style.marginTop = '4px';
         const link = document.createElement('a');
-        link.href = '/backup-jobs?lang={{ lang }}&theme={{ theme }}#live-activity';
+        const curTheme = typeof window.db2wormActiveTheme === 'function' ? window.db2wormActiveTheme() : '{{ theme }}';
+        link.href = '/backup-jobs?lang={{ lang }}&theme=' + encodeURIComponent(curTheme) + '#live-activity';
         link.textContent = DASH_IS_DE
           ? ('+' + (active.length - 3) + ' weitere aktive Jobs im Live-Monitor anzeigen →')
           : ('+' + (active.length - 3) + ' more active jobs in Live Monitor →');

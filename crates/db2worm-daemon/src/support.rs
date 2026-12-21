@@ -1505,6 +1505,8 @@ pub struct RedactedStatusSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct RedactedStatusDbRow {
     pub database_alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub engine: String,
     pub backup_count: usize,
     pub latest_full_utc: Option<DateTime<Utc>>,
@@ -1512,6 +1514,21 @@ pub struct RedactedStatusDbRow {
     pub latest_log_utc: Option<DateTime<Utc>>,
     pub recoverable_until_utc: Option<DateTime<Utc>>,
     pub worm_level: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedactedWatcherStatus {
+    pub checked_at_utc: DateTime<Utc>,
+    pub manifests_total: usize,
+    pub manifests_verified_now: usize,
+    pub worm_readonly_archives: usize,
+    pub worm_immutable_archives: usize,
+    pub orphaned_archives: usize,
+    pub degraded_sidecars: usize,
+    pub total_used_bytes: u64,
+    pub healthy: bool,
+    pub alert_decision: String,
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1625,6 +1642,12 @@ pub struct RedactedBenchmarkEntry {
     pub recommended_label: String,
     pub chosen_label: Option<String>,
     pub profiles_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lzlab_simd_path: Option<String>,
+    #[serde(default)]
+    pub lzlab_profiles_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1682,9 +1705,13 @@ pub struct SupportBundle {
     pub redaction_summary: RedactionSummary,
     pub system: SupportSystemInfo,
     pub config: RedactedConfigSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_validation_error: Option<String>,
     pub secret_inventory: Vec<SecretInventoryEntry>,
     pub doctor: Option<DoctorReport>,
     pub status: Option<RedactedStatusSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher_status: Option<RedactedWatcherStatus>,
     pub live_jobs: Vec<RedactedLiveJob>,
     pub backups_window: SupportBackupsSummary,
     pub restore_tests: Vec<RedactedRestoreTestEntry>,
@@ -2278,6 +2305,7 @@ pub async fn generate_support_bundle(
                 .into_iter()
                 .map(|row| RedactedStatusDbRow {
                     database_alias: redactor.alias_db(&row.database_name),
+                    source_id: row.source_id.as_deref().map(|s| redactor.redact_text(s)),
                     engine: row.engine,
                     backup_count: row.backup_count,
                     latest_full_utc: row.latest_full_utc,
@@ -2449,34 +2477,38 @@ pub async fn generate_support_bundle(
         .collect();
 
     let compression_benchmarks: Vec<RedactedBenchmarkEntry> =
-        CompressionBenchmarkStore::load(&cfg.data_dir)
+        CompressionBenchmarkStore::load_newest_first(&cfg.data_dir)
             .unwrap_or_default()
             .into_iter()
-            .rev()
             .take(DEFAULT_MAX_BENCHMARKS)
-            .map(|b| RedactedBenchmarkEntry {
-                recorded_at_utc: b.created_at_utc,
-                seven_zip_version: b.seven_zip_version,
-                sample_mib: b.sample_size_bytes / (1024 * 1024),
-                projected_db_gb: b.projected_db_gb,
-                threads: b.threads,
-                encrypted: b.encrypted,
-                recommended_label: crate::benchmark::format_profile_label(
-                    b.recommendation.format,
-                    b.recommendation.level,
-                ),
-                chosen_label: b
-                    .chosen
-                    .map(|c| crate::benchmark::format_profile_label(c.format, c.level)),
-                profiles_count: b.results.len(),
+            .map(|b| {
+                let lzlab_profiles_count = b.results.iter().filter(|r| r.is_beta).count();
+                RedactedBenchmarkEntry {
+                    recorded_at_utc: b.created_at_utc,
+                    seven_zip_version: b.seven_zip_version,
+                    sample_mib: b.sample_size_bytes / (1024 * 1024),
+                    projected_db_gb: b.projected_db_gb,
+                    threads: b.threads,
+                    encrypted: b.encrypted,
+                    recommended_label: crate::benchmark::format_profile_label(
+                        b.recommendation.format,
+                        b.recommendation.level,
+                    ),
+                    chosen_label: b
+                        .chosen
+                        .map(|c| crate::benchmark::format_profile_label(c.format, c.level)),
+                    profiles_count: b.results.len(),
+                    lzlab_version: b.lzlab_version,
+                    lzlab_simd_path: b.lzlab_simd_path,
+                    lzlab_profiles_count,
+                }
             })
             .collect();
 
     let upload_benchmarks: Vec<RedactedUploadBenchmarkEntry> =
-        UploadBenchmarkStore::load(&cfg.data_dir)
+        UploadBenchmarkStore::load_newest_first(&cfg.data_dir)
             .unwrap_or_default()
             .into_iter()
-            .rev()
             .take(DEFAULT_MAX_BENCHMARKS)
             .map(|b| RedactedUploadBenchmarkEntry {
                 operation_id: b.operation_id.to_string(),
@@ -2509,8 +2541,15 @@ pub async fn generate_support_bundle(
             .collect();
 
     // 8. Persistent service logs + live in-memory ring buffer tail (every line redacted)
-    let (log_sources, raw_log_lines, logs_truncated) =
+    let (mut log_sources, mut raw_log_lines, logs_truncated) =
         read_service_log_tail(config_path, opts.max_log_bytes, opts.max_log_lines);
+    #[cfg(target_os = "linux")]
+    if raw_log_lines.is_empty()
+        && let Some(jlines) = read_linux_journald_tail(opts.max_log_lines.min(200)).await
+    {
+        log_sources.push("systemd_journald".to_string());
+        raw_log_lines = jlines;
+    }
     let redacted_log_lines: Vec<String> = raw_log_lines
         .iter()
         .map(|l| redactor.redact_text(l))
@@ -2521,6 +2560,29 @@ pub async fn generate_support_bundle(
         truncated: logs_truncated,
         lines: redacted_log_lines,
     };
+
+    let config_validation_error = cfg
+        .validate()
+        .err()
+        .map(|e| redactor.redact_text(&e.to_string()));
+    let watcher_status =
+        crate::status::load_watcher_status_snapshot(cfg).map(|ws| RedactedWatcherStatus {
+            checked_at_utc: ws.checked_at_utc,
+            manifests_total: ws.manifests_total,
+            manifests_verified_now: ws.manifests_verified_now,
+            worm_readonly_archives: ws.worm_readonly_archives,
+            worm_immutable_archives: ws.worm_immutable_archives,
+            orphaned_archives: ws.orphaned_archives,
+            degraded_sidecars: ws.degraded_sidecars,
+            total_used_bytes: ws.total_used_bytes,
+            healthy: ws.healthy,
+            alert_decision: ws.alert_decision,
+            problems: ws
+                .problems
+                .iter()
+                .map(|p| redactor.redact_text(p))
+                .collect(),
+        });
 
     // Keep deterministic audit/status redaction summary populated after all sweeps ran!
     let redaction_summary = redactor.summary();
@@ -2533,9 +2595,11 @@ pub async fn generate_support_bundle(
         redaction_summary,
         system,
         config,
+        config_validation_error,
         secret_inventory,
         doctor,
         status,
+        watcher_status,
         live_jobs: live_jobs_redacted,
         backups_window,
         restore_tests,
@@ -2553,6 +2617,38 @@ pub async fn generate_support_bundle(
 #[must_use]
 pub fn default_support_bundle_filename(now: DateTime<Utc>) -> String {
     format!("db2worm-support-{}.json", now.format("%Y%m%d-%H%M%S"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_journald_lines(stdout: &[u8], max_lines: usize) -> Option<Vec<String>> {
+    let lines: Vec<String> = String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .take(max_lines)
+        .map(str::to_string)
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+#[cfg(target_os = "linux")]
+async fn read_linux_journald_tail(max_lines: usize) -> Option<Vec<String>> {
+    if max_lines == 0 {
+        return None;
+    }
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new("journalctl")
+            .args(["-u", "db2wormd", "--no-pager", "-n", &max_lines.to_string()])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_journald_lines(&out.stdout, max_lines)
 }
 
 /// Validates and writes a support bundle JSON to `output_path` atomically with restricted permissions.
@@ -3429,5 +3525,66 @@ mod tests {
                 "bundle leaked sensitive S3/standby/doctor/Unicode value '{forbidden}'"
             );
         }
+
+        // Verify parse_journald_lines, watcher_status redaction, and config_validation_error capture
+        assert_eq!(parse_journald_lines(b"\n", 10), None);
+        assert_eq!(
+            parse_journald_lines(b"line1\n\nline2\nline3\n", 2),
+            Some(vec!["line1".to_string(), "line2".to_string()])
+        );
+        let dir2 = tempdir().unwrap();
+        let data2 = dir2.path().join("data");
+        std::fs::create_dir_all(&data2).unwrap();
+        let mut invalid_cfg = DaemonConfig {
+            data_dir: data2.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        invalid_cfg.storage.local_path = Some(dir2.path().join("nas"));
+        invalid_cfg.storage.smb_unc = None;
+        invalid_cfg.schedule.full_hour_utc = 99;
+        std::fs::write(
+            data2.join(crate::status::WATCHER_STATUS_FILENAME),
+            serde_json::json!({
+                "checked_at_utc": Utc::now(),
+                "manifests_total": 5,
+                "manifests_verified_now": 1,
+                "worm_readonly_archives": 5,
+                "worm_immutable_archives": 5,
+                "orphaned_archives": 0,
+                "degraded_sidecars": 1,
+                "total_used_bytes": 2048,
+                "problems": ["Missing parity on 100.64.55.88 for CorpSecretDb"],
+                "healthy": false,
+                "alert_decision": "send_new_alert"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let inv_bundle = generate_support_bundle(
+            &invalid_cfg,
+            &dir2.path().join("db2worm.toml"),
+            None,
+            &SupportBundleOptions {
+                include_doctor: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            inv_bundle.config_validation_error.is_some(),
+            "invalid config must populate config_validation_error in support bundle"
+        );
+        let ws = inv_bundle
+            .watcher_status
+            .expect("watcher_status must be captured in support bundle");
+        assert!(!ws.healthy);
+        assert_eq!(ws.degraded_sidecars, 1);
+        assert!(
+            !ws.problems[0].contains("100.64.55.88"),
+            "watcher problem Tailscale IP must be redacted: {}",
+            ws.problems[0]
+        );
     }
 }
