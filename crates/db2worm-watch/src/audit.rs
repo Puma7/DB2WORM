@@ -979,11 +979,6 @@ pub(crate) fn evaluate_inventory_and_plan(
         } else {
             by_db
                 .values()
-                .filter(|b| {
-                    !cfg.retired_databases
-                        .iter()
-                        .any(|name| bucket_matches(b, name.trim()))
-                })
                 .map(|bucket| {
                     let exp = DbExpectation {
                         name: bucket.display_name.clone(),
@@ -996,6 +991,15 @@ pub(crate) fn evaluate_inventory_and_plan(
                 .collect()
         };
 
+    // An explicit requirement wins over the list of retired databases.
+    let is_retired = |bucket: &AuditedBucket| {
+        cfg.required_databases.is_empty()
+            && cfg
+                .retired_databases
+                .iter()
+                .any(|name| bucket_matches(bucket, name.trim()))
+    };
+
     for (db, bucket_opt, exp) in &audit_targets {
         let Some(bucket) = bucket_opt else {
             problems.push(format!(
@@ -1004,6 +1008,9 @@ pub(crate) fn evaluate_inventory_and_plan(
             continue;
         };
         let db_manifests = &bucket.manifests;
+        // A retired database gets no new backups, but the existing ones must stay restorable. So
+        // only the age limits are skipped below, never the chain checks.
+        let retired = is_retired(bucket);
 
         let engine = exp
             .engine_override
@@ -1016,7 +1023,7 @@ pub(crate) fn evaluate_inventory_and_plan(
             .map(|m| m.created_at_utc)
             .max();
         match latest_full {
-            Some(ts) if now_utc - ts <= Duration::hours(cfg.max_full_age_hours) => {}
+            Some(ts) if retired || now_utc - ts <= Duration::hours(cfg.max_full_age_hours) => {}
             Some(ts) => problems.push(format!(
                 "Database '{db}': latest FULL backup is too old (last: {}, max {}h)",
                 ts.to_rfc3339(),
@@ -1028,9 +1035,10 @@ pub(crate) fn evaluate_inventory_and_plan(
         }
 
         // DIFF freshness check with active daytime/night window (#71) — MS SQL by default (or explicit override).
-        let should_check_diff = exp
-            .expect_diff
-            .unwrap_or(cfg.check_diffs && engine == DatabaseEngine::MsSql);
+        let should_check_diff = !retired
+            && exp
+                .expect_diff
+                .unwrap_or(cfg.check_diffs && engine == DatabaseEngine::MsSql);
         if should_check_diff {
             let max_diff_mins = diff_max_age_minutes_in_window(
                 now_utc.hour(),
@@ -1083,9 +1091,10 @@ pub(crate) fn evaluate_inventory_and_plan(
             && latest_physical_pg_ts.is_some_and(|phys_ts| {
                 latest_logical_pg_full.is_none_or(|log_ts| phys_ts >= log_ts)
             });
-        let should_check_log = exp
-            .expect_log
-            .unwrap_or(cfg.check_logs && (engine == DatabaseEngine::MsSql || active_pg_pitr));
+        let should_check_log = !retired
+            && exp
+                .expect_log
+                .unwrap_or(cfg.check_logs && (engine == DatabaseEngine::MsSql || active_pg_pitr));
         if should_check_log {
             let latest_log = db_manifests
                 .iter()
@@ -1119,7 +1128,10 @@ pub(crate) fn evaluate_inventory_and_plan(
         if !headers.is_empty() {
             match resolve_restore_chain(&headers, None) {
                 Ok(plan) => {
-                    if now_utc - plan.covered_until_utc > Duration::hours(cfg.max_full_age_hours) {
+                    if !retired
+                        && now_utc - plan.covered_until_utc
+                            > Duration::hours(cfg.max_full_age_hours)
+                    {
                         problems.push(format!(
                             "Database '{db}': recoverable chain stops at {}, exceeding max FULL age ({}h)",
                             plan.covered_until_utc.to_rfc3339(),
@@ -1147,8 +1159,9 @@ pub(crate) fn evaluate_inventory_and_plan(
         if active_pg_pitr && let Some(pitr_res) = validate_pg_pitr_bucket(db_manifests) {
             match pitr_res {
                 Ok(plan) => {
-                    if now_utc - plan.archive_current_until_utc()
-                        > Duration::hours(cfg.max_full_age_hours)
+                    if !retired
+                        && now_utc - plan.archive_current_until_utc()
+                            > Duration::hours(cfg.max_full_age_hours)
                     {
                         problems.push(format!(
                             "Database '{db}': PostgreSQL PITR chain stops at {}, exceeding max FULL age ({}h). Next step: Trigger a fresh PostgreSQL pg_basebackup FULL and verify archive_command uploads to {target_label} (operation_id={op_id})",

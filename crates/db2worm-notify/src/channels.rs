@@ -516,6 +516,10 @@ impl Notifier {
         report.errors.extend(wh_errs);
         report.errors.extend(smtp_errs);
         report.errors.extend(tg_errs);
+        // Logged here, because callers treat the message as reported once one channel worked.
+        for err in &report.errors {
+            warn!(operation_id = %msg.operation_id, error = %err, "Notification channel failed");
+        }
         report
     }
 

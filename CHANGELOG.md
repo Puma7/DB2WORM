@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
-- **Retired Databases in the Watcher (`db2worm-watch`, #140):** `--retired-dbs` / `DB2WORM_RETIRED_DBS` names decommissioned databases whose locked backups remain on the target. Their archives are still verified, but missing new backups no longer raise an alert.
+- **Retired Databases in the Watcher (`db2worm-watch`, #140):** `--retired-dbs` / `DB2WORM_RETIRED_DBS` names decommissioned databases whose locked backups remain on the target. Their archives and restore chains are still verified, but missing new backups no longer raise an alert.
 
 ### Fixed
 - **No Repeated or Swallowed Watcher Alerts (`db2worm-notify`, `db2worm-watch`, #140):** Operation IDs and WAL segment names no longer turn an unchanged problem into a new alert on every run, and a problem that moves from `'shop_2024'` to `'shop_2025'` is now reported as a new one.

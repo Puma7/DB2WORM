@@ -64,7 +64,7 @@ struct Cli {
     /// Required databases: `"db"` or `"db:mssql:full+diff+log"` / `"db:postgres:full"`.
     #[arg(long, env = "DB2WORM_REQUIRED_DBS", value_delimiter = ',')]
     required_dbs: Vec<String>,
-    /// Decommissioned databases whose locked backups remain on the target: `"db"` or its source ID. Their archives are still verified, but no new backups are expected.
+    /// Decommissioned databases whose locked backups remain on the target: `"db"` or its source ID. Their archives and restore chains are still verified, but no new backups are expected.
     #[arg(long, env = "DB2WORM_RETIRED_DBS", value_delimiter = ',')]
     retired_dbs: Vec<String>,
     #[arg(long, env = "DB2WORM_MAX_FULL_AGE_HOURS", default_value_t = 26)]
@@ -1545,6 +1545,24 @@ mod tests {
             "expected broken restore chain on unanchored active fork-2, got: {:?}",
             rep.problems
         );
+        // Retiring a database lifts the age limits, not the check that its backups are restorable.
+        let retired = run_nas_audit(
+            &WatchConfig {
+                retired_databases: vec!["forkdb".to_string()],
+                ..cfg.clone()
+            },
+            now + chrono::Duration::days(30),
+        )
+        .unwrap();
+        assert!(
+            retired
+                .problems
+                .iter()
+                .any(|p| p.contains("broken restore chain")),
+            "{:?}",
+            retired.problems
+        );
+        assert!(!retired.problems.iter().any(|p| p.contains("too old")));
 
         // Stale plan.covered_until_utc even when raw manifest created_at_utc is fresh (#56).
         let stale_nas = tmp.path().join("stale_nas");
