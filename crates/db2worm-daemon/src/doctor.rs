@@ -197,7 +197,7 @@ pub async fn run_doctor_with_options(
             checks.push(DoctorCheck {
                 name: "secret_vault".to_string(),
                 status: CheckStatus::Fail,
-                detail: format!("Encrypted Secret Vault is corrupt or unreadable: {err}"),
+                detail: crate::secrets::format_vault_access_hint(&cfg.data_dir, &err),
             });
             SecretVault::default()
         }
@@ -575,7 +575,12 @@ pub async fn run_doctor_with_options(
         }
     }
 
-    // 3. Network Pre-Flight Gate (TailscaleStrict or OfflineLan) — surfaces warnings (#70)
+    // 3. Network Pre-Flight Gate (TailscaleStrict or OfflineLan) — surfaces warnings & Direct-UDP status (#70)
+    let direct_guard_tag = if cfg.tailscale_require_direct {
+        ", require_direct=on"
+    } else {
+        ""
+    };
     let network_gate_ok = match check_network_gate(cfg).await {
         Ok(report) if report.warnings.is_empty() => {
             let link_suffix = report
@@ -586,7 +591,10 @@ pub async fn run_doctor_with_options(
             checks.push(DoctorCheck {
                 name: "network_gate".to_string(),
                 status: CheckStatus::Ok,
-                detail: format!("Passed ({:?}{link_suffix})", cfg.network_profile),
+                detail: format!(
+                    "Passed ({:?}{direct_guard_tag}{link_suffix})",
+                    cfg.network_profile
+                ),
             });
             true
         }
@@ -596,11 +604,20 @@ pub async fn run_doctor_with_options(
                 .as_ref()
                 .map(|m| format!(", {}", m.summary_label()))
                 .unwrap_or_default();
+            let derp_action = if report
+                .target_link_mode
+                .as_ref()
+                .is_some_and(db2worm_tailscale::TailscaleLinkMode::is_relayed)
+            {
+                " — Action: Open UDP 41641 on server/hoster firewall (e.g. Hetzner Robot) or NAS router, then run Settings -> Diagnose Tailscale Direct Link."
+            } else {
+                ""
+            };
             checks.push(DoctorCheck {
                 name: "network_gate".to_string(),
                 status: CheckStatus::Warn,
                 detail: format!(
-                    "Passed with warnings ({:?}{link_suffix}): {}",
+                    "Passed with warnings ({:?}{direct_guard_tag}{link_suffix}): {}{derp_action}",
                     cfg.network_profile,
                     report.warnings.join("; ")
                 ),

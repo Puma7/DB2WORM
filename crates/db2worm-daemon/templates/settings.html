@@ -518,6 +518,53 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
 
+    <!-- Tailscale Direct-UDP Guard & Beginner Firewall Assistant -->
+    <div id="tailscale-direct-panel" class="sub-panel {% if cfg_network_profile == "offline_lan" %}hidden{% endif %}" style="margin-top:12px;">
+      <div class="sub-panel-title">
+        <span>{% if is_de %}Tailscale Direktverbindung &amp; DERP-Schutz{% else %}Tailscale Direct UDP Link &amp; DERP Guard{% endif %}</span>
+        <span id="badge-tailscale-link" class="badge {% if tailscale_observed_relayed %}badge-err{% else if tailscale_observed_direct %}badge-ok{% else %}badge-info{% endif %}">
+          {% if !tailscale_observed_label.is_empty() %}
+            {% if tailscale_observed_relayed %}⚠ {% else if tailscale_observed_direct %}✓ {% endif %}{{ tailscale_observed_label }}
+          {% else %}
+            {% if is_de %}Noch nicht geprüft{% else %}Not diagnosed yet{% endif %}
+          {% endif %}
+        </span>
+      </div>
+      {% if tailscale_observed_relayed %}
+      <div class="alert alert-err" style="margin-bottom:10px;">
+        <div class="small">
+          <strong>{% if is_de %}DERP-Ersatzserver aktiv:{% else %}DERP Relay Active:{% endif %}</strong>
+          {% if is_de %}
+            Zuletzt beobachteter Pfad: <code>{{ tailscale_observed_label }}</code>. Uploads sind über DERP typischerweise auf ~1–5 MB/s gedrosselt (10–30× langsamer!). Klicke unten auf <strong>Direktverbindung &amp; Firewall diagnostizieren</strong> für die passende Schritt-für-Schritt-Anleitung.
+          {% else %}
+            Last observed path: <code>{{ tailscale_observed_label }}</code>. Uploads over DERP are typically throttled to ~1–5 MB/s (10–30× slower!). Click <strong>Diagnose Direct Link &amp; Firewall</strong> below for tailored fix steps.
+          {% endif %}
+        </div>
+      </div>
+      {% endif %}
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+        <div style="flex:1 1 320px;">
+          <input type="hidden" name="tailscale_require_direct_present" value="1" />
+          <label class="check-row" style="margin:0;">
+            <input id="tailscale_require_direct" type="checkbox" name="tailscale_require_direct" value="true"{% if cfg_tailscale_require_direct %} checked{% endif %} />
+            <span>
+              <strong>{% if is_de %}Direkte Tailscale-UDP-Verbindung erzwingen (DERP-Ersatzserver blockieren){% else %}Require Direct Tailscale UDP Link (Block DERP Relays){% endif %}</strong>
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}DB2WORM stößt vor jedem Backup automatisch aktives UDP Hole-Punching (tailscale ping --until-direct) an. Ist diese Option aktiv, werden Backups sofort mit klarer Warnung blockiert, falls trotzdem nur ein gedrosselter DERP-Ersatzserver verfügbar ist — so laufen große Backups niemals unbemerkt stundenlang im Schneckentempo.{% else %}DB2WORM automatically triggers active UDP hole-punching (tailscale ping --until-direct) before transfers. When enabled, backups fail fast with a clear alert if only a throttled DERP relay is available — preventing multi-hour slow uploads.{% endif %}">?</span>
+            </span>
+          </label>
+          <div class="field-hint" style="margin-top:4px;">
+            {% if is_de %}Aktives UDP Hole-Punching läuft automatisch vor jeder Übertragung. Empfohlen, sobald der Diagnosetest unten grün (<code>Direct</code>) zeigt.{% else %}Active UDP hole-punching runs automatically before every transfer. Recommended once the diagnostic below reports green (<code>Direct</code>).{% endif %}
+          </div>
+        </div>
+        <div>
+          <button type="button" id="tailscaleDiagnoseBtn" class="btn-secondary btn-sm" onclick="runTailscaleDiagnose()">
+            {% if is_de %}Direktverbindung &amp; Firewall diagnostizieren{% else %}Diagnose Direct Link &amp; Firewall{% endif %}
+          </button>
+        </div>
+      </div>
+      <div id="tailscale-diagnose-result" class="inline-result" role="status" aria-live="polite"></div>
+    </div>
+
     <!-- SMB Fields -->
     <div id="panel-storage-smb" role="tabpanel" aria-labelledby="tab-storage-smb" class="sub-panel {% if active_storage_type != "smb" %}hidden{% endif %}">
       <div class="sub-panel-title">
@@ -753,6 +800,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
       </div>
       <div id="storage-benchmark-result" class="inline-result" role="status" aria-live="polite"></div>
+      <div id="storage-benchmark-apply-wrap" style="margin-top:8px;"></div>
       <details id="upload-benchmark-history-details" style="margin-top:10px;">
         <summary class="small muted" style="cursor:pointer; font-weight:600;">
           {% if is_de %}Upload-Benchmark-Historie (<span id="upload-bench-history-count">0</span> Läufe){% else %}Upload Benchmark History (<span id="upload-bench-history-count">0</span> runs){% endif %}
@@ -1241,6 +1289,18 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="card-subtitle">{{ hint_test_upload }}</div>
     </div>
   </div>
+  {% if worm_probe_unconfirmed %}
+  <div class="alert alert-info" id="settings-worm-probe-notice" style="margin-bottom:12px;">
+    <div class="small">
+      <strong>{% if is_de %}Hinweis (<code>worm=Standard</code>):{% else %}Notice (<code>worm=Standard</code>):{% endif %}</strong>
+      {% if is_de %}
+        Dein NAS-Profil unterstützt Datei-WORM, aber die einmalige <strong>WORM-Probe</strong> hat die aktive Sperre noch nicht bestätigt. Klicke unten auf <strong>{{ btn_worm_probe }}</strong>, damit zukünftige Backups als WORM-verifiziert geführt werden.
+      {% else %}
+        Your selected NAS profile supports file-level WORM, but the one-time <strong>WORM Probe</strong> has not confirmed active immutability yet. Click <strong>{{ btn_worm_probe }}</strong> below so future backups report verified WORM protection.
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
   <form method="post" action="/actions/test-upload">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
     <div class="field-grid-2">
@@ -2244,10 +2304,290 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         benchEncEl.value = '';
       }
     }
+    const tsPanel = document.getElementById('tailscale-direct-panel');
+    const tsReqDirect = document.getElementById('tailscale_require_direct');
+    const isOfflineLan = Boolean(netEl && netEl.value === 'offline_lan');
+    if (tsPanel) {
+      tsPanel.classList.toggle('hidden', isOfflineLan);
+    }
+    if (tsReqDirect) {
+      tsReqDirect.disabled = isOfflineLan;
+      if (isOfflineLan) tsReqDirect.checked = false;
+    }
   }
   document.addEventListener('DOMContentLoaded', function () {
     syncSmbTransportEncryptionGuard();
   });
+
+  function renderTailscaleDiagnosticsBox(diag, opId) {
+    const box = document.getElementById('tailscale-diagnose-result');
+    const badge = document.getElementById('badge-tailscale-link');
+    if (!box) return;
+    const isOk = diag.status === 'direct' || diag.status === 'offline_lan';
+    box.className = 'inline-result show ' + (isOk ? 'ok' : (diag.status === 'idle' ? 'info' : 'err'));
+    box.textContent = '';
+
+    if (badge && diag.link_mode_label) {
+      badge.className = 'badge ' + (diag.is_relayed ? 'badge-err' : (diag.is_direct ? 'badge-ok' : 'badge-info'));
+      badge.textContent = (diag.is_relayed ? '⚠ ' : (diag.is_direct ? '✓ ' : '')) + diag.link_mode_label;
+    }
+
+    const head = document.createElement('strong');
+    head.textContent = diag.headline || diag.link_mode_label;
+    box.appendChild(head);
+
+    if (diag.summary) {
+      const p = document.createElement('div');
+      p.className = 'small';
+      p.style.marginTop = '4px';
+      p.textContent = diag.summary;
+      box.appendChild(p);
+    }
+
+    const meta = [];
+    if (diag.link_mode_label) meta.push((IS_DE ? 'Pfad: ' : 'Path: ') + diag.link_mode_label);
+    if (diag.ping_latency_ms !== null && diag.ping_latency_ms !== undefined) {
+      meta.push((IS_DE ? 'Latenz: ' : 'Latency: ') + diag.ping_latency_ms + ' ms');
+    }
+    if (diag.self_addrs && diag.self_addrs.length) {
+      meta.push((IS_DE ? 'Eigene Endpunkte: ' : 'Self Endpoints: ') + diag.self_addrs.join(', '));
+    }
+    if (diag.netcheck) {
+      const nc = diag.netcheck;
+      if (nc.udp !== null && nc.udp !== undefined) meta.push('UDP=' + nc.udp);
+      if (nc.ipv4) meta.push('IPv4=' + nc.ipv4);
+      if (nc.mapping_varies_by_dest_ip !== null && nc.mapping_varies_by_dest_ip !== undefined) {
+        meta.push((IS_DE ? 'Symmetrisches NAT=' : 'Symmetric NAT=') + nc.mapping_varies_by_dest_ip);
+      }
+      if (nc.nearest_derp) {
+        meta.push(
+          (IS_DE ? 'Nächster DERP: ' : 'Nearest DERP: ') + nc.nearest_derp +
+          (nc.nearest_derp_latency_ms ? ' (' + nc.nearest_derp_latency_ms + ' ms)' : '')
+        );
+      }
+    }
+    if (opId) meta.push('op=' + opId);
+    if (meta.length) {
+      const metaEl = document.createElement('div');
+      metaEl.className = 'small mono muted';
+      metaEl.style.marginTop = '6px';
+      metaEl.textContent = meta.join(' · ');
+      box.appendChild(metaEl);
+    }
+
+    if (diag.detected_causes && diag.detected_causes.length) {
+      const ul = document.createElement('ul');
+      ul.style.margin = '8px 0 0 18px';
+      ul.style.padding = '0';
+      diag.detected_causes.forEach(function (c) {
+        const li = document.createElement('li');
+        li.className = 'small';
+        li.textContent = c;
+        ul.appendChild(li);
+      });
+      box.appendChild(ul);
+    }
+
+    if (diag.fix_steps && diag.fix_steps.length) {
+      const stepsWrap = document.createElement('div');
+      stepsWrap.style.marginTop = '10px';
+      stepsWrap.style.display = 'grid';
+      stepsWrap.style.gap = '8px';
+      diag.fix_steps.forEach(function (step) {
+        const card = document.createElement('div');
+        card.className = 'sub-panel';
+        card.style.margin = '0';
+        const title = document.createElement('div');
+        title.className = 'small';
+        title.style.fontWeight = '700';
+        title.textContent = step.title;
+        card.appendChild(title);
+        const det = document.createElement('div');
+        det.className = 'small';
+        det.style.marginTop = '3px';
+        det.textContent = step.detail;
+        card.appendChild(det);
+        if (step.command) {
+          const row = document.createElement('div');
+          row.style.display = 'flex';
+          row.style.gap = '8px';
+          row.style.alignItems = 'center';
+          row.style.flexWrap = 'wrap';
+          row.style.marginTop = '6px';
+          const code = document.createElement('code');
+          code.className = 'small mono';
+          code.style.wordBreak = 'break-all';
+          code.textContent = step.command;
+          row.appendChild(code);
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'btn-secondary btn-sm';
+          copyBtn.textContent = IS_DE ? 'Kopieren' : 'Copy';
+          copyBtn.addEventListener('click', function () {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(step.command).then(function () {
+                copyBtn.textContent = IS_DE ? '✓ Kopiert' : '✓ Copied';
+                setTimeout(function () {
+                  copyBtn.textContent = IS_DE ? 'Kopieren' : 'Copy';
+                }, 1800);
+              }).catch(function () {});
+            }
+          });
+          row.appendChild(copyBtn);
+          card.appendChild(row);
+        }
+        stepsWrap.appendChild(card);
+      });
+      box.appendChild(stepsWrap);
+    }
+  }
+
+  async function runTailscaleDiagnose() {
+    const btn = document.getElementById('tailscaleDiagnoseBtn');
+    if (btn) btn.disabled = true;
+    showInlineResult(
+      'tailscale-diagnose-result',
+      null,
+      IS_DE
+        ? 'Prüfe Tailscale-Status, aktives UDP Hole-Punching (tailscale ping) & netcheck…'
+        : 'Checking Tailscale status, active UDP hole-punching (tailscale ping) & netcheck…',
+      []
+    );
+    try {
+      const resp = await fetch('/api/network/tailscale-diagnose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          target_ip: (document.getElementById('tailscale_target_ip')?.value || '').trim() || null,
+          network_profile: document.getElementById('network_profile')?.value || null,
+          require_direct_link: Boolean(document.getElementById('tailscale_require_direct')?.checked),
+          lang: IS_DE ? 'de' : 'en'
+        })
+      });
+      const data = await parseJsonResponse(resp);
+      if (!data.ok || !data.diagnostics) {
+        const errLines = [];
+        if (data.next_step) errLines.push(data.next_step);
+        if (data.operation_id) errLines.push('op=' + data.operation_id);
+        showInlineResult(
+          'tailscale-diagnose-result',
+          false,
+          data.error || (IS_DE ? 'Tailscale-Diagnose fehlgeschlagen' : 'Tailscale diagnostics failed'),
+          errLines
+        );
+        return;
+      }
+      renderTailscaleDiagnosticsBox(data.diagnostics, data.operation_id);
+    } catch (e) {
+      showInlineResult(
+        'tailscale-diagnose-result',
+        false,
+        (IS_DE ? 'Tailscale-Diagnose fehlgeschlagen: ' : 'Tailscale diagnostics failed: ') + e,
+        []
+      );
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function applyUploadBenchmarkRecommendation(payload, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch('/api/storage/benchmark-upload/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify(Object.assign({ csrf_token: CSRF_TOKEN, lang: IS_DE ? 'de' : 'en' }, payload))
+      });
+      const data = await parseJsonResponse(resp);
+      if (!data.ok) {
+        const errLines = [];
+        if (data.next_step) errLines.push(data.next_step);
+        if (data.operation_id) errLines.push('op=' + data.operation_id);
+        showInlineResult(
+          'storage-benchmark-result',
+          false,
+          data.error || (IS_DE ? 'Übernehmen fehlgeschlagen' : 'Failed to apply settings'),
+          errLines
+        );
+        return;
+      }
+      const streamsEl = document.getElementById('smb_parallel_streams');
+      const mtuEl = document.getElementById('smb_adaptive_large_mtu');
+      const encEl = document.getElementById('smb_transport_encryption');
+      if (streamsEl && data.smb_parallel_streams) streamsEl.value = String(data.smb_parallel_streams);
+      if (mtuEl && typeof data.smb_adaptive_large_mtu === 'boolean') mtuEl.checked = data.smb_adaptive_large_mtu;
+      if (encEl && data.smb_transport_encryption) encEl.value = data.smb_transport_encryption;
+      syncSmbTransportEncryptionGuard();
+      const wrap = document.getElementById('storage-benchmark-apply-wrap');
+      if (wrap) {
+        wrap.textContent = '';
+        const okNote = document.createElement('div');
+        okNote.className = 'alert alert-ok small';
+        okNote.style.margin = '0';
+        okNote.textContent = '✓ ' + (data.summary || (IS_DE ? 'Gespeichert.' : 'Saved.'));
+        wrap.appendChild(okNote);
+      }
+    } catch (e) {
+      showInlineResult('storage-benchmark-result', false, String(e), []);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderUploadBenchmarkApplyAction(report, testedAdaptive, testedEncOverride) {
+    const wrap = document.getElementById('storage-benchmark-apply-wrap');
+    if (!wrap) return;
+    wrap.textContent = '';
+    if (!report || report.backend_kind !== 'smb3' || !report.diagnosis) return;
+    const code = report.diagnosis.code;
+    if (code === 'derp_relay') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-sm';
+      btn.textContent = IS_DE
+        ? 'Direktverbindung & Firewall jetzt diagnostizieren →'
+        : 'Diagnose Direct Link & Firewall Now →';
+      btn.addEventListener('click', function () {
+        const panel = document.getElementById('tailscale-direct-panel');
+        if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        runTailscaleDiagnose();
+      });
+      wrap.appendChild(btn);
+      return;
+    }
+    let applyPayload = null;
+    let label = '';
+    if (code === 'profile_b_regression') {
+      applyPayload = { smb_parallel_streams: 1, smb_adaptive_large_mtu: false };
+      label = IS_DE
+        ? '1-Klick übernehmen: 1 SMB3-Stream (64 KiB, schneller auf diesem NAS)'
+        : 'Apply Recommended: 1 SMB3 Stream (64 KiB, faster on this NAS)';
+    } else if (code === 'smb_encryption_over_tailscale') {
+      applyPayload = { smb_transport_encryption: 'auto_in_tailscale' };
+      label = IS_DE
+        ? "1-Klick übernehmen: SMB3-Verschlüsselung auf 'Auto im Tailscale-Tunnel'"
+        : "Apply Recommended: Set SMB3 Encryption to 'Auto inside Tailscale'";
+    } else if (code === 'large_mtu_multistream_gain' && report.profile_b && report.profile_b.active_streams >= 1) {
+      applyPayload = {
+        smb_parallel_streams: report.profile_b.active_streams,
+        smb_adaptive_large_mtu: Boolean(testedAdaptive),
+        smb_transport_encryption: testedEncOverride || null
+      };
+      label = IS_DE
+        ? '1-Klick übernehmen: Profil B (' + report.profile_b.active_streams + ' Stream(s)' + (testedAdaptive ? ', Large-MTU' : '') + ') speichern'
+        : 'Apply Recommended: Save Profile B (' + report.profile_b.active_streams + ' stream(s)' + (testedAdaptive ? ', Large-MTU' : '') + ')';
+    }
+    if (!applyPayload) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn-success btn-sm';
+    btn.textContent = label;
+    btn.addEventListener('click', function () {
+      applyUploadBenchmarkRecommendation(applyPayload, btn);
+    });
+    wrap.appendChild(btn);
+  }
 
   async function testStorageConnection() {
     const btn = document.getElementById('btn-test-storage');
@@ -2259,6 +2599,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         storage_type: document.getElementById('storage_type_input').value,
         network_profile: document.getElementById('network_profile').value,
         tailscale_target_ip: document.getElementById('tailscale_target_ip').value,
+        tailscale_require_direct: Boolean(document.getElementById('tailscale_require_direct')?.checked),
         vendor_profile: document.getElementById('vendor_profile').value,
         smb_unc: document.getElementById('smb_unc').value,
         smb_username: document.getElementById('smb_username').value,
@@ -2410,6 +2751,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     const btn = document.getElementById('btn-ab-benchmark');
     if (!btn) return;
     btn.disabled = true;
+    const applyWrap = document.getElementById('storage-benchmark-apply-wrap');
+    if (applyWrap) applyWrap.textContent = '';
     const mib = parseInt(document.getElementById('ab_benchmark_mib')?.value || '16', 10) || 16;
     const streams = parseInt(document.getElementById('smb_parallel_streams')?.value || '2', 10) || 2;
     const adaptive = !!document.getElementById('smb_adaptive_large_mtu')?.checked;
@@ -2500,6 +2843,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       lines.push('op=' + r.operation_id);
       showInlineResult('storage-benchmark-result', true, data.summary, lines);
+      renderUploadBenchmarkApplyAction(r, adaptive, encOverride);
       await refreshUploadBenchmarkHistory();
       const histDetails = document.getElementById('upload-benchmark-history-details');
       if (histDetails) histDetails.open = true;

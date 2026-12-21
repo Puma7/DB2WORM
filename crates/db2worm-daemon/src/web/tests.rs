@@ -2580,3 +2580,258 @@ fn resolve_absolute_config_path_display_resolves_relative_and_strips_win_verbati
     assert!(canon.ends_with("db2worm.toml"));
     assert!(!canon.starts_with(r"\\?\"));
 }
+
+#[tokio::test]
+async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let cfg_path = dir.path().join("db2worm.toml");
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::TailscaleStrict,
+        tailscale_target_ip: Some("100.65.162.80".to_string()),
+        ..Default::default()
+    };
+    cfg.storage.vendor_profile = NasVendorProfile::SynologyWriteOnce;
+    cfg.storage.smb_unc = Some(r"\\100.65.162.80\sqlbackup".to_string());
+    cfg.storage.smb_username = Some("sqlbackup".to_string());
+    cfg.storage.smb_parallel_streams = 4;
+    cfg.storage.smb_adaptive_large_mtu = true;
+    cfg.storage.smb_transport_encryption = SmbTransportEncryption::Required;
+    cfg.save(&cfg_path).unwrap();
+
+    // Persist an observed DERP relay snapshot so Dashboard and Settings render the DERP warning banners!
+    crate::pipeline::save_observed_tailscale_link_state(
+        &data_dir,
+        &crate::pipeline::ObservedTailscaleLinkState {
+            checked_at_utc: Utc::now(),
+            target_ip: "100.65.162.80".to_string(),
+            target_peer_hostname: Some("DiskstationSKL".to_string()),
+            link_mode_label: "DERP Relay (fra)".to_string(),
+            is_direct: false,
+            is_relayed: true,
+            derp_region: Some("fra".to_string()),
+            direct_endpoint: None,
+            require_direct_link: false,
+        },
+    );
+
+    let token = "direct-guard-test-token-123456";
+    let state = Arc::new(AppState::new_with_token(
+        cfg,
+        CatalogStore::open(&data_dir.join("catalog.db")).unwrap(),
+        cfg_path.clone(),
+        Some(token.to_string()),
+    ));
+    let csrf = state.csrf_token.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(Arc::clone(&state));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{addr}");
+
+    // 1. Dashboard renders BOTH the DERP Relay warning banner AND proactive WORM Probe notice!
+    let dash_de = client
+        .get(format!("{base}/?lang=de"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dash_de.contains("id=\"dashboard-derp-warning-banner\""));
+    assert!(dash_de.contains("DERP Relay (fra)"));
+    assert!(dash_de.contains("id=\"dashboard-worm-probe-banner\""));
+    assert!(dash_de.contains("Synology WriteOnce"));
+
+    // 2. Settings renders Direct-UDP guard panel, observed DERP badge, and WORM Probe notice!
+    let settings_en = client
+        .get(format!("{base}/settings?lang=en"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(settings_en.contains("id=\"tailscale-direct-panel\""));
+    assert!(settings_en.contains("id=\"tailscale_require_direct\""));
+    assert!(settings_en.contains("DERP Relay (fra)"));
+    assert!(settings_en.contains("id=\"settings-worm-probe-notice\""));
+
+    // 3. `/api/network/tailscale-diagnose` enforces CSRF and handles OfflineLan cleanly.
+    let diag_no_csrf = client
+        .post(format!("{base}/api/network/tailscale-diagnose"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({ "network_profile": "offline_lan" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diag_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let diag_off: serde_json::Value = client
+        .post(format!("{base}/api/network/tailscale-diagnose"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "network_profile": "offline_lan",
+            "lang": "de"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diag_off["ok"], serde_json::Value::Bool(true));
+    assert_eq!(
+        diag_off["diagnostics"]["status"].as_str(),
+        Some("offline_lan")
+    );
+
+    // 4. `/api/storage/benchmark-upload/apply` validates inputs (with correlated operation_id + next_step),
+    // saves atomically & snapshots config!
+    let apply_bad = client
+        .post(format!("{base}/api/storage/benchmark-upload/apply"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "smb_parallel_streams": 99
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(apply_bad.status(), StatusCode::BAD_REQUEST);
+    let apply_bad_json: serde_json::Value = apply_bad.json().await.unwrap();
+    assert_eq!(apply_bad_json["ok"], serde_json::Value::Bool(false));
+    assert!(
+        apply_bad_json["operation_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "error response must include correlated operation_id"
+    );
+    assert!(
+        apply_bad_json["next_step"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "error response must include actionable next_step"
+    );
+
+    let apply_ok: serde_json::Value = client
+        .post(format!("{base}/api/storage/benchmark-upload/apply"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "smb_parallel_streams": 1,
+            "smb_adaptive_large_mtu": false,
+            "smb_transport_encryption": "auto_in_tailscale",
+            "lang": "de"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(apply_ok["ok"], serde_json::Value::Bool(true));
+    assert_eq!(apply_ok["smb_parallel_streams"].as_u64(), Some(1));
+    assert_eq!(apply_ok["smb_adaptive_large_mtu"].as_bool(), Some(false));
+    assert_eq!(
+        apply_ok["smb_transport_encryption"].as_str(),
+        Some("auto_in_tailscale")
+    );
+    let saved = DaemonConfig::load(&cfg_path).unwrap();
+    assert_eq!(saved.storage.smb_parallel_streams, 1);
+    assert!(!saved.storage.smb_adaptive_large_mtu);
+    assert_eq!(
+        saved.storage.smb_transport_encryption,
+        SmbTransportEncryption::AutoInTailscale
+    );
+
+    // 5. Saving `tailscale_require_direct = true` via `/settings/save` persists to TOML!
+    let save_resp = client
+        .post(format!("{base}/settings/save"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("locale", "de"),
+            ("theme", "light"),
+            ("mode", "test"),
+            ("quota_gb", "4096"),
+            ("retention_days", "35"),
+            ("worm_lock_days", "30"),
+            ("full_hour_utc", "1"),
+            ("full_minute_utc", "5"),
+            ("log_interval_minutes", "10"),
+            ("network_profile", "tailscale_strict"),
+            ("tailscale_target_ip", "100.65.162.80"),
+            ("tailscale_require_direct_present", "1"),
+            ("tailscale_require_direct", "true"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let save_html = save_resp.text().await.unwrap();
+    assert!(
+        save_html.contains("Einstellungen gespeichert")
+            || save_html.contains("Settings saved successfully"),
+        "expected settings save confirmation, got snippet: {}",
+        save_html.chars().take(300).collect::<String>()
+    );
+    assert!(
+        DaemonConfig::load(&cfg_path)
+            .unwrap()
+            .tailscale_require_direct
+    );
+
+    // 6. Confirming WORM probe & restoring Direct Tailscale link clears BOTH banners from Dashboard!
+    crate::executor::save_observed_worm_level(
+        &data_dir,
+        &saved.storage.target_id,
+        WormProtectionLevel::Verified,
+    );
+    crate::pipeline::save_observed_tailscale_link_state(
+        &data_dir,
+        &crate::pipeline::ObservedTailscaleLinkState {
+            checked_at_utc: Utc::now(),
+            target_ip: "100.65.162.80".to_string(),
+            target_peer_hostname: Some("DiskstationSKL".to_string()),
+            link_mode_label: "Direct (94.134.156.254:41641)".to_string(),
+            is_direct: true,
+            is_relayed: false,
+            derp_region: None,
+            direct_endpoint: Some("94.134.156.254:41641".to_string()),
+            require_direct_link: true,
+        },
+    );
+    let dash_after = client
+        .get(format!("{base}/?lang=en"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!dash_after.contains("id=\"dashboard-worm-probe-banner\""));
+    assert!(!dash_after.contains("id=\"dashboard-derp-warning-banner\""));
+
+    handle.abort();
+}

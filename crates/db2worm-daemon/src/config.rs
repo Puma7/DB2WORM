@@ -318,6 +318,10 @@ pub struct DaemonConfig {
     pub recovery_key_confirmed: bool,
     pub network_profile: NetworkProfile,
     pub tailscale_target_ip: Option<String>,
+    /// Opt-in direct-link guard: block backups/uploads if Tailscale cannot establish a direct
+    /// peer-to-peer UDP link after active hole-punching and would fall back to a throttled DERP relay.
+    #[serde(default)]
+    pub tailscale_require_direct: bool,
     pub storage: StorageTargetConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub databases: Vec<DatabaseTargetConfig>,
@@ -537,6 +541,7 @@ impl Default for DaemonConfig {
             recovery_key_confirmed: false,
             network_profile: NetworkProfile::TailscaleStrict,
             tailscale_target_ip: Some("100.64.0.10".to_string()),
+            tailscale_require_direct: false,
             storage: StorageTargetConfig::default(),
             databases: Vec::new(),
             schedule: ScheduleConfig::default(),
@@ -777,6 +782,12 @@ impl DaemonConfig {
                         .to_string(),
                 ));
             }
+        }
+        if self.tailscale_require_direct && self.network_profile == NetworkProfile::OfflineLan {
+            return Err(ConfigError::Validation(
+                "tailscale_require_direct = true cannot be combined with network_profile = offline_lan (switch network_profile to 'tailscale_strict' or disable tailscale_require_direct)."
+                    .to_string(),
+            ));
         }
         self.validate_smb_transport_policy()
             .map_err(ConfigError::Validation)?;
@@ -1946,5 +1957,44 @@ trust_server_certificate = true\n"
         cfg.databases[0].engine = DatabaseEngine::PostgreSql;
         cfg.databases[0].username = Some("postgres".to_string());
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn tailscale_require_direct_defaults_false_and_rejects_offline_lan() {
+        let cfg_default = DaemonConfig::default();
+        assert!(!cfg_default.tailscale_require_direct);
+        assert!(cfg_default.validate().is_ok());
+
+        // Legacy TOML omitting `tailscale_require_direct` deserializes cleanly as `false`.
+        let toml_without_field = cfg_default
+            .to_pretty_toml()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("tailscale_require_direct"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed_legacy: DaemonConfig = toml::from_str(&toml_without_field).unwrap();
+        assert!(!parsed_legacy.tailscale_require_direct);
+
+        // Strict Tailscale profile permits `tailscale_require_direct = true` and round-trips it.
+        let strict_cfg = DaemonConfig {
+            network_profile: NetworkProfile::TailscaleStrict,
+            tailscale_require_direct: true,
+            ..Default::default()
+        };
+        assert!(strict_cfg.validate().is_ok());
+        let roundtrip: DaemonConfig =
+            toml::from_str(&strict_cfg.to_pretty_toml().unwrap()).unwrap();
+        assert!(roundtrip.tailscale_require_direct);
+
+        // OfflineLan + `tailscale_require_direct = true` fails validation deterministically.
+        let bad_cfg = DaemonConfig {
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_require_direct: true,
+            ..Default::default()
+        };
+        let err = bad_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("tailscale_require_direct"));
+        assert!(err.contains("offline_lan"));
     }
 }

@@ -73,6 +73,9 @@ pub struct PipelineExecutionOptions {
     pub lzlab: Option<LzLabArchiver>,
     /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
     pub override_stuck_part_breaker: bool,
+    /// Optional observed network data-plane path label (e.g. `Direct (94.134.156.254:41641)` or
+    /// `DERP Relay (fra)`) recorded into `backup.complete` audit logs for instant diagnostics.
+    pub network_path_label: Option<String>,
 }
 
 impl Default for PipelineExecutionOptions {
@@ -94,6 +97,7 @@ impl Default for PipelineExecutionOptions {
             recovery_parity_k: None,
             lzlab: None,
             override_stuck_part_breaker: false,
+            network_path_label: None,
         }
     }
 }
@@ -200,7 +204,7 @@ pub async fn execute_backup_pipeline_with_options(
                     .map_err(PipelineError::Producer)?
                     .ok_or_else(|| {
                         PipelineError::Producer(
-                        "LZLab Beta is requested, but no external `lzlab` 0.7.2–0.7.4 CLI is configured"
+                        "LZLab Beta is requested, but no external `lzlab` 0.7.2–0.7.5 CLI is configured"
                             .to_string(),
                     )
                     })?,
@@ -1200,16 +1204,31 @@ pub async fn execute_backup_pipeline_with_options(
         }
         p.clear_transfer_progress();
     }
-    let upload_elapsed = upload_started.elapsed();
-    let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
-    let upload_throughput = format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
+    let total_transfer_elapsed = upload_started.elapsed();
+    let pure_upload_elapsed = if uploaded.upload_elapsed_ms > 0 {
+        std::time::Duration::from_millis(uploaded.upload_elapsed_ms)
+    } else {
+        total_transfer_elapsed
+    };
+    let verify_elapsed = std::time::Duration::from_millis(uploaded.verify_elapsed_ms);
+    let upload_elapsed_ms = pure_upload_elapsed.as_millis() as u64;
+    let verify_elapsed_ms = uploaded.verify_elapsed_ms;
+    let upload_throughput =
+        format_transfer_throughput(manifest.archive_size_bytes, pure_upload_elapsed);
+    let verify_throughput = (cfg.storage.remote_verify_mode == RemoteVerifyMode::FullSha256
+        && verify_elapsed_ms > 0)
+        .then(|| format_transfer_throughput(manifest.archive_size_bytes, verify_elapsed));
     info!(
         operation_id = %op_id,
         db = %manifest.database_name,
         archive = %uploaded.archive_rel_path,
         size_bytes = manifest.archive_size_bytes,
+        total_elapsed_ms = total_transfer_elapsed.as_millis() as u64,
         upload_elapsed_ms,
+        verify_elapsed_ms,
         throughput = %upload_throughput,
+        verify_throughput = verify_throughput.as_deref().unwrap_or("-"),
+        network_path = opts.network_path_label.as_deref().unwrap_or("-"),
         remote_verify_mode = cfg.storage.remote_verify_mode.as_str(),
         transport_protocol = telemetry.as_ref().map(|t| t.protocol.as_str()).unwrap_or("generic"),
         smb_dialect = telemetry.as_ref().and_then(|t| t.dialect.as_deref()).unwrap_or("-"),
@@ -1362,6 +1381,21 @@ pub async fn execute_backup_pipeline_with_options(
             let _ =
                 cat.update_worm_level(manifest.backup_id, &cfg.storage.target_id, verified_worm);
         }
+        let verify_detail = if let Some(ref v_rate) = verify_throughput {
+            format!(
+                "{} in {:.1}s ({v_rate})",
+                cfg.storage.remote_verify_mode.as_str(),
+                verify_elapsed.as_secs_f64()
+            )
+        } else {
+            cfg.storage.remote_verify_mode.as_str().to_string()
+        };
+        let path_suffix = opts
+            .network_path_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| format!(", path={p}"))
+            .unwrap_or_default();
         let transport_suffix = transport_badge
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -1371,14 +1405,16 @@ pub async fn execute_backup_pipeline_with_options(
             op_id,
             "backup.complete",
             format!(
-                "{} {} uploaded ({} B in {:.1}s, {}, verify={}, worm={:?}{})",
+                "{} {} uploaded ({} B, upload={:.1}s ({}), verify={}, total={:.1}s, worm={:?}{}{})",
                 manifest.database_name,
                 manifest.backup_kind.as_str(),
                 manifest.archive_size_bytes,
-                upload_elapsed.as_secs_f64(),
+                pure_upload_elapsed.as_secs_f64(),
                 upload_throughput,
-                cfg.storage.remote_verify_mode.as_str(),
+                verify_detail,
+                total_transfer_elapsed.as_secs_f64(),
                 verified_worm,
+                path_suffix,
                 transport_suffix
             ),
         ))?;

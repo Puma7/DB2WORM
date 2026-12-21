@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use db2worm_core::{
@@ -125,6 +125,12 @@ pub struct UploadOutcome {
     pub verified_worm_status: Option<ArtifactWormStatus>,
     /// Final per-object `worm_lock_until_utc` persisted inside the published `.manifest.json`.
     pub published_worm_lock_until_utc: Option<DateTime<Utc>>,
+    /// Elapsed milliseconds spent transferring archive (+ optional sidecar) bytes and committing
+    /// them onto remote storage, excluding post-upload SHA-256 readback verification.
+    pub upload_elapsed_ms: u64,
+    /// Elapsed milliseconds spent verifying remote archive/sidecar SHA-256 and published manifest
+    /// readability after transfer (makes slow WAN readback immediately visible separately from upload).
+    pub verify_elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +274,7 @@ pub async fn upload_backup_atomic_with_progress(
     // local `pending_uploads` journal: only enabled when `options.allow_idempotent_retry` is set,
     // preserving fail-closed duplicate rejection (#50) for normal uploads.
     if options.allow_idempotent_retry && backend.file_size(&manifest_rel).await?.is_some() {
+        let verify_started = Instant::now();
         let remote_manifest = read_remote_manifest_checked(backend, &manifest_rel)
             .await
             .map_err(|_| StorageError::AlreadyExists(manifest_rel.clone()))?;
@@ -292,6 +299,7 @@ pub async fn upload_backup_atomic_with_progress(
             .await
             .ok()
             .flatten();
+        let verify_elapsed_ms = verify_started.elapsed().as_millis() as u64;
         info!(
             archive = %archive_rel,
             sidecar = recovery_sidecar_rel_path.as_deref().unwrap_or("none"),
@@ -308,12 +316,16 @@ pub async fn upload_backup_atomic_with_progress(
             stuck_part_warning,
             verified_worm_status,
             published_worm_lock_until_utc: remote_manifest.worm_lock_until_utc,
+            upload_elapsed_ms: 0,
+            verify_elapsed_ms,
         });
     }
 
     let allow_pair_reuse = options.allow_idempotent_retry;
+    let mut upload_elapsed = Duration::ZERO;
+    let mut verify_elapsed = Duration::ZERO;
 
-    let archive_sha_verified = upload_single_object_atomic(
+    let archive_upload = upload_single_object_atomic(
         backend,
         &target_dir,
         local_archive_path,
@@ -326,11 +338,14 @@ pub async fn upload_backup_atomic_with_progress(
         on_progress.clone(),
     )
     .await?;
+    let archive_sha_verified = archive_upload.sha_verified;
+    upload_elapsed = upload_elapsed.saturating_add(archive_upload.upload_elapsed);
+    verify_elapsed = verify_elapsed.saturating_add(archive_upload.verify_elapsed);
 
     let mut sidecar_sha_verified = false;
     let mut recovery_sidecar_rel_path = None;
     if let Some((sc, local_sc, sidecar_rel)) = sidecar_plan {
-        sidecar_sha_verified = upload_single_object_atomic(
+        let sidecar_upload = upload_single_object_atomic(
             backend,
             &target_dir,
             local_sc,
@@ -343,6 +358,9 @@ pub async fn upload_backup_atomic_with_progress(
             on_progress.clone(),
         )
         .await?;
+        sidecar_sha_verified = sidecar_upload.sha_verified;
+        upload_elapsed = upload_elapsed.saturating_add(sidecar_upload.upload_elapsed);
+        verify_elapsed = verify_elapsed.saturating_add(sidecar_upload.verify_elapsed);
         recovery_sidecar_rel_path = Some(sidecar_rel);
     }
 
@@ -399,6 +417,7 @@ pub async fn upload_backup_atomic_with_progress(
 
     // End-to-end remote content verification BEFORE returning Ok (protects local staging cleanup, #37).
     if options.verify_remote_content {
+        let post_verify_started = Instant::now();
         verify_published_backup(
             backend,
             &archive_rel,
@@ -411,13 +430,19 @@ pub async fn upload_backup_atomic_with_progress(
             on_progress,
         )
         .await?;
+        verify_elapsed = verify_elapsed.saturating_add(post_verify_started.elapsed());
     }
+
+    let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
+    let verify_elapsed_ms = verify_elapsed.as_millis() as u64;
 
     info!(
         archive = %archive_rel,
         sidecar = recovery_sidecar_rel_path.as_deref().unwrap_or("none"),
         manifest = %manifest_rel,
         size = published_manifest.archive_size_bytes,
+        upload_elapsed_ms,
+        verify_elapsed_ms,
         "Atomic WORM-safe backup upload completed"
     );
 
@@ -431,6 +456,8 @@ pub async fn upload_backup_atomic_with_progress(
         stuck_part_warning,
         verified_worm_status,
         published_worm_lock_until_utc: published_manifest.worm_lock_until_utc,
+        upload_elapsed_ms,
+        verify_elapsed_ms,
     })
 }
 
@@ -499,6 +526,12 @@ async fn verify_existing_remote_object(
     Ok(())
 }
 
+struct SingleObjectUploadTiming {
+    sha_verified: bool,
+    upload_elapsed: Duration,
+    verify_elapsed: Duration,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_single_object_atomic(
     backend: &dyn StorageBackend,
@@ -511,18 +544,24 @@ async fn upload_single_object_atomic(
     options: &UploadOptions,
     allow_idempotent_worm_reuse: bool,
     on_progress: Option<TransferProgressCallback>,
-) -> Result<bool, StorageError> {
+) -> Result<SingleObjectUploadTiming, StorageError> {
     if allow_idempotent_worm_reuse && backend.file_size(remote_rel).await?.is_some() {
+        let verify_started = Instant::now();
         verify_existing_remote_object(backend, remote_rel, expected_size, expected_sha256).await?;
         info!(
             path = %remote_rel,
             size = expected_size,
             "Reusing previously committed immutable WORM artifact on pair retry"
         );
-        return Ok(true);
+        return Ok(SingleObjectUploadTiming {
+            sha_verified: true,
+            upload_elapsed: Duration::ZERO,
+            verify_elapsed: verify_started.elapsed(),
+        });
     }
 
     if backend.supports_atomic_direct_put() {
+        let write_started = Instant::now();
         backend
             .write_file_from_local_with_progress(
                 local_path,
@@ -531,6 +570,8 @@ async fn upload_single_object_atomic(
                 on_progress,
             )
             .await?;
+        let upload_elapsed = write_started.elapsed();
+        let verify_started = Instant::now();
         let remote_size = backend.file_size(remote_rel).await?.unwrap_or(0);
         if remote_size != expected_size {
             return Err(StorageError::RemoteSizeMismatch {
@@ -539,13 +580,18 @@ async fn upload_single_object_atomic(
                 actual: remote_size,
             });
         }
-        return Ok(false);
+        return Ok(SingleObjectUploadTiming {
+            sha_verified: false,
+            upload_elapsed,
+            verify_elapsed: verify_started.elapsed(),
+        });
     }
 
     let part_name = build_attempt_part_file_name(file_name);
     let part_rel = join_rel(target_dir, &part_name);
     let _part_guard = ActivePartGuard::register(part_rel.clone());
 
+    let write_started = Instant::now();
     if let Err(err) = backend
         .write_file_from_local_with_progress(local_path, &part_rel, None, on_progress.clone())
         .await
@@ -570,6 +616,7 @@ async fn upload_single_object_atomic(
         let _ = backend.delete_file(&part_rel).await;
         return Err(err);
     }
+    let upload_elapsed = write_started.elapsed();
 
     // Verify remote SHA-256 BEFORE publishing `.manifest.json` so a bitflip or NAS write
     // corruption never commits a corrupt backup with a visible manifest on WORM storage (#61).
@@ -577,12 +624,17 @@ async fn upload_single_object_atomic(
         && options.verify_remote_archive_sha256
         && !backend.supports_server_side_sha256()
     {
+        let verify_started = Instant::now();
         match backend
             .compute_remote_sha256_with_progress(remote_rel, on_progress)
             .await
         {
             Ok((actual_sha, _)) if actual_sha.eq_ignore_ascii_case(expected_sha256) => {
-                return Ok(true);
+                return Ok(SingleObjectUploadTiming {
+                    sha_verified: true,
+                    upload_elapsed,
+                    verify_elapsed: verify_started.elapsed(),
+                });
             }
             Ok((actual_sha, _)) => {
                 let _ = backend.delete_file(remote_rel).await;
@@ -601,7 +653,11 @@ async fn upload_single_object_atomic(
             }
         }
     }
-    Ok(false)
+    Ok(SingleObjectUploadTiming {
+        sha_verified: false,
+        upload_elapsed,
+        verify_elapsed: Duration::ZERO,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2424,5 +2480,155 @@ mod protocol_tests {
         .await
         .unwrap();
         assert!(plain_retry.recovery_sidecar_rel_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn upload_outcome_separates_upload_and_remote_verify_durations() {
+        struct DelayedTimingBackend {
+            inner: LocalStorageBackend,
+            write_delay: Duration,
+            verify_delay: Duration,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for DelayedTimingBackend {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(
+                &self,
+                rel_dir: &str,
+            ) -> Result<Vec<crate::backend::RemoteEntry>, StorageError> {
+                self.inner.list_dir(rel_dir).await
+            }
+            async fn write_file_from_local(
+                &self,
+                local_path: &Path,
+                rel_dest: &str,
+            ) -> Result<u64, StorageError> {
+                tokio::time::sleep(self.write_delay).await;
+                self.inner.write_file_from_local(local_path, rel_dest).await
+            }
+            async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+                self.inner.write_bytes(rel_dest, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(rel_path).await
+            }
+            async fn compute_remote_sha256(
+                &self,
+                rel_path: &str,
+            ) -> Result<(String, u64), StorageError> {
+                tokio::time::sleep(self.verify_delay).await;
+                self.inner.compute_remote_sha256(rel_path).await
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(rel_path).await
+            }
+            async fn rename_no_replace(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(from_rel, to_rel).await
+            }
+            async fn overwrite_existing(
+                &self,
+                rel_path: &str,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(rel_path, data).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(rel_path).await
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("timing.7z");
+        std::fs::write(&archive, b"archive-timing-payload").unwrap();
+        let (sha, size) = db2worm_core::sha256_file(&archive).unwrap();
+
+        let now = Utc::now();
+        let manifest = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "timing.7z".to_string(),
+            archive_size_bytes: size,
+            archive_sha256: sha,
+            original_file_name: "timing.bak".to_string(),
+            original_size_bytes: size,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.25".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+            worm_lock_until_utc: None,
+            pg_pitr: None,
+        };
+
+        let backend_full = DelayedTimingBackend {
+            inner: LocalStorageBackend::new(dir.path().join("nas_full")).unwrap(),
+            write_delay: Duration::from_millis(20),
+            verify_delay: Duration::from_millis(25),
+        };
+        let out_full = upload_backup_atomic_with_options(
+            &backend_full,
+            "DB2WORM",
+            &archive,
+            &manifest,
+            &UploadOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out_full.upload_elapsed_ms >= 10,
+            "expected upload_elapsed_ms >= 10, got {}",
+            out_full.upload_elapsed_ms
+        );
+        assert!(
+            out_full.verify_elapsed_ms >= 15,
+            "expected verify_elapsed_ms >= 15, got {}",
+            out_full.verify_elapsed_ms
+        );
+
+        let backend_fast = DelayedTimingBackend {
+            inner: LocalStorageBackend::new(dir.path().join("nas_fast")).unwrap(),
+            write_delay: Duration::from_millis(20),
+            verify_delay: Duration::from_millis(25),
+        };
+        let fast_opts = UploadOptions {
+            verify_remote_archive_sha256: false,
+            ..UploadOptions::default()
+        };
+        let out_fast = upload_backup_atomic_with_options(
+            &backend_fast,
+            "DB2WORM",
+            &archive,
+            &manifest,
+            &fast_opts,
+        )
+        .await
+        .unwrap();
+        assert!(out_fast.upload_elapsed_ms >= 10);
+        assert!(
+            out_fast.verify_elapsed_ms < 20,
+            "size-only verification must not pay SHA-256 readback delay, got {}ms",
+            out_fast.verify_elapsed_ms
+        );
     }
 }

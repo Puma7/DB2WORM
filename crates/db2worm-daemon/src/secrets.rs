@@ -543,6 +543,51 @@ pub fn resolve_secret(data_dir: &Path, key: &str) -> Option<SecretString> {
     resolve_secret_with(data_dir, key, |k| std::env::var(k).ok())
 }
 
+/// Like [`resolve_secret`], but propagates encrypted vault I/O / permission / crypto errors
+/// instead of silently collapsing them to `None` (so CLI callers never mistake `os error 5` /
+/// `EACCES` on `secrets.enc.json` for a missing password).
+pub fn resolve_secret_checked(
+    data_dir: &Path,
+    key: &str,
+) -> Result<Option<SecretString>, VaultError> {
+    resolve_secret_checked_with(data_dir, key, |k| std::env::var(k).ok())
+}
+
+/// Formats an OS-aware, beginner-friendly remediation hint when reading the Secret Vault fails
+/// (especially Windows `os error 5` / Access Denied when running CLI without elevation, or Unix
+/// `EACCES` when running outside the `db2worm` service account).
+#[must_use]
+pub fn format_vault_access_hint(data_dir: &Path, err: &VaultError) -> String {
+    format_vault_access_hint_for_platform(data_dir, err, cfg!(windows))
+}
+
+#[must_use]
+pub(crate) fn format_vault_access_hint_for_platform(
+    data_dir: &Path,
+    err: &VaultError,
+    is_windows: bool,
+) -> String {
+    let vault_path = vault_file_path(data_dir);
+    if let VaultError::Io(io_err) = err
+        && io_err.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        if is_windows {
+            return format!(
+                "Encrypted Secret Vault at '{}' could not be read due to Windows NTFS permissions ({io_err}). Re-run this command in an elevated Administrator PowerShell, or trigger the check inside the Web UI (which runs under the DB2WORM Windows Service account).",
+                vault_path.display()
+            );
+        }
+        return format!(
+            "Encrypted Secret Vault at '{}' could not be read due to file permissions ({io_err}). Re-run this command as the DB2WORM service user (e.g. `sudo -u db2worm ...`), or trigger the check inside the Web UI.",
+            vault_path.display()
+        );
+    }
+    format!(
+        "Encrypted Secret Vault at '{}' could not be read: {err}. Verify `.vault.key` and `secrets.enc.json` integrity with `db2wormd doctor`.",
+        vault_path.display()
+    )
+}
+
 /// Reports where a secret is currently sourced from without ever returning its value.
 #[must_use]
 pub fn secret_source(data_dir: &Path, key: &str) -> SecretSource {
@@ -553,19 +598,31 @@ fn is_admin_token_key(key: &str) -> bool {
     key.trim().eq_ignore_ascii_case(ADMIN_TOKEN_VAULT_KEY)
 }
 
-fn resolve_secret_with<F>(data_dir: &Path, key: &str, env_lookup: F) -> Option<SecretString>
+fn resolve_secret_checked_with<F>(
+    data_dir: &Path,
+    key: &str,
+    env_lookup: F,
+) -> Result<Option<SecretString>, VaultError>
 where
     F: Fn(&str) -> Option<String>,
 {
     let trimmed = key.trim();
     if trimmed.is_empty() || is_admin_token_key(trimmed) {
-        return None;
+        return Ok(None);
     }
     if let Some(raw) = lookup_env_case_fallback(trimmed, &env_lookup) {
-        return Some(SecretString::new(raw));
+        return Ok(Some(SecretString::new(raw)));
     }
-    match SecretVault::load(data_dir) {
-        Ok(v) => v.get(trimmed),
+    let vault = SecretVault::load(data_dir)?;
+    Ok(vault.get(trimmed))
+}
+
+fn resolve_secret_with<F>(data_dir: &Path, key: &str, env_lookup: F) -> Option<SecretString>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match resolve_secret_checked_with(data_dir, key, env_lookup) {
+        Ok(val) => val,
         Err(err) => {
             tracing::warn!(
                 data_dir = %data_dir.display(),
@@ -1224,5 +1281,34 @@ mod tests {
             let _g = TempFileGuard::new(orphan.clone());
         }
         assert!(!orphan.exists());
+
+        // resolve_secret_checked propagates vault errors instead of pretending secret is missing,
+        // and format_vault_access_hint emits clear Windows/Linux permission remediation hints.
+        assert!(resolve_secret_checked_with(data_dir, "DB2WORM_SMB_PASSWORD", |_| None).is_err());
+        assert_eq!(
+            resolve_secret_checked_with(data_dir, "DB2WORM_SMB_PASSWORD", |_| Some(
+                "env-secret".to_string()
+            ))
+            .expect("env wins over corrupt vault")
+            .as_ref()
+            .map(SecretString::expose),
+            Some("env-secret")
+        );
+        assert!(
+            resolve_secret_checked_with(data_dir, ADMIN_TOKEN_VAULT_KEY, |_| None)
+                .expect("admin key isolated")
+                .is_none()
+        );
+        let perm_err = VaultError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Access is denied (os error 5)",
+        ));
+        let win_hint = format_vault_access_hint_for_platform(data_dir, &perm_err, true);
+        assert!(win_hint.contains("Administrator PowerShell"));
+        assert!(win_hint.contains("NTFS"));
+        let unix_hint = format_vault_access_hint_for_platform(data_dir, &perm_err, false);
+        assert!(unix_hint.contains("sudo -u db2worm"));
+        let crypto_hint = format_vault_access_hint(data_dir, &VaultError::Crypto);
+        assert!(crypto_hint.contains("db2wormd doctor"));
     }
 }

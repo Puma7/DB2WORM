@@ -681,9 +681,12 @@ pub use self::restore_test::{
     execute_automated_restore_test_with_verifier,
 };
 pub use self::storage::{
-    check_network_gate, effective_smb_require_encryption, extract_remote_storage_host,
-    format_transfer_throughput, format_transport_telemetry_badge, open_configured_storage,
-    open_configured_storage_interactive, open_configured_storage_with_s3_override,
+    ObservedTailscaleLinkState, TAILSCALE_LINK_STATE_FILE, check_network_gate,
+    diagnose_configured_tailscale, effective_smb_require_encryption, extract_remote_storage_host,
+    format_transfer_throughput, format_transport_telemetry_badge,
+    load_observed_tailscale_link_state, load_observed_tailscale_link_state_for_config,
+    open_configured_storage, open_configured_storage_interactive,
+    open_configured_storage_with_s3_override, save_observed_tailscale_link_state,
 };
 
 #[cfg(test)]

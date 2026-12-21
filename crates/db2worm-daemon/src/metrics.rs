@@ -525,6 +525,8 @@ mod tests {
             bind_policy_ok: true,
             bind_policy_error: None,
             network_profile: "tailscale_strict".to_string(),
+            tailscale_require_direct: false,
+            tailscale_link: None,
             admin_auth_source: "vault".to_string(),
             storage_target: "smb:\\\\nas\\worm".to_string(),
             storage_used_bytes: 250 * GIB,

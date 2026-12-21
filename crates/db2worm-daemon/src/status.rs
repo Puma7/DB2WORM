@@ -14,7 +14,10 @@ use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
 use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopback_bind};
 use crate::config_history::list_config_snapshots;
 use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space, next_job_action_after};
-use crate::pipeline::{UploadBenchmarkStore, list_pending_uploads};
+use crate::pipeline::{
+    ObservedTailscaleLinkState, UploadBenchmarkStore, list_pending_uploads,
+    load_observed_tailscale_link_state_for_config,
+};
 use crate::scheduler::{ScheduledAction, next_due_action_after};
 use crate::secrets::{SecretSource, resolve_admin_token_with};
 use crate::standby::StandbyStateStore;
@@ -553,6 +556,10 @@ pub struct DaemonStatusReport {
     pub bind_policy_ok: bool,
     pub bind_policy_error: Option<String>,
     pub network_profile: String,
+    #[serde(default)]
+    pub tailscale_require_direct: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_link: Option<ObservedTailscaleLinkState>,
     pub admin_auth_source: String,
     pub storage_target: String,
     pub storage_used_bytes: u64,
@@ -817,6 +824,8 @@ where
             NetworkProfile::OfflineLan => "offline_lan",
         }
         .to_string(),
+        tailscale_require_direct: cfg.tailscale_require_direct,
+        tailscale_link: load_observed_tailscale_link_state_for_config(cfg),
         admin_auth_source,
         storage_target,
         storage_used_bytes,
@@ -998,6 +1007,31 @@ pub fn render_status_text(
             },
             fmt_bytes(report.worm_locked_estimate_bytes)
         );
+    }
+    if report.network_profile == "tailscale_strict" {
+        let guard_str = if report.tailscale_require_direct {
+            if is_de {
+                "Direct-Pflicht: AN"
+            } else {
+                "require_direct: ON"
+            }
+        } else if is_de {
+            "Direct-Pflicht: aus"
+        } else {
+            "require_direct: off"
+        };
+        let link_str = match &report.tailscale_link {
+            Some(ts) if ts.is_relayed => format!("[DERP RELAY!] {}", ts.link_mode_label),
+            Some(ts) => ts.link_mode_label.clone(),
+            None => {
+                if is_de {
+                    "noch nicht geprüft".to_string()
+                } else {
+                    "not probed yet".to_string()
+                }
+            }
+        };
+        let _ = writeln!(out, "{:<18} {} ({})", "Tailscale:", link_str, guard_str);
     }
     if let Some(ref smb) = report.smb_streaming {
         let _ = writeln!(

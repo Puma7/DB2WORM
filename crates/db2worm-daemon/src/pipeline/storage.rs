@@ -84,15 +84,27 @@ async fn open_configured_storage_inner(
         let (access_key, secret_key) = if let Some((ak, sk)) = s3_keys_override {
             (ak.expose().to_string(), sk.clone())
         } else {
-            let access_key = crate::secrets::resolve_secret(&cfg.data_dir, ak_env)
+            let access_key = crate::secrets::resolve_secret_checked(&cfg.data_dir, ak_env)
+                .map_err(|err| {
+                    PipelineError::InvalidStorageConfig(crate::secrets::format_vault_access_hint(
+                        &cfg.data_dir,
+                        &err,
+                    ))
+                })?
                 .map(|s| s.expose().to_string())
                 .ok_or_else(|| {
                     PipelineError::InvalidStorageConfig(format!(
                         "S3 access key '{ak_env}' is missing (set env var or save in Settings -> Secret Vault)."
                     ))
                 })?;
-            let secret_key =
-                crate::secrets::resolve_secret(&cfg.data_dir, sk_env).ok_or_else(|| {
+            let secret_key = crate::secrets::resolve_secret_checked(&cfg.data_dir, sk_env)
+                .map_err(|err| {
+                    PipelineError::InvalidStorageConfig(crate::secrets::format_vault_access_hint(
+                        &cfg.data_dir,
+                        &err,
+                    ))
+                })?
+                .ok_or_else(|| {
                     PipelineError::InvalidStorageConfig(format!(
                         "S3 secret key '{sk_env}' is missing (set env var or save in Settings -> Secret Vault)."
                     ))
@@ -247,26 +259,158 @@ pub fn extract_remote_storage_host(cfg: &DaemonConfig) -> Option<String> {
     None
 }
 
-/// Checks network pre-flight (TailscaleStrict or OfflineLan) BEFORE opening any storage connection,
-/// verifies `tailscale_target_ip` matches the remote storage host when both are IPs, and returns the
-/// full `PreflightReport` so callers surface key-expiry & unattended-mode warnings (#70).
-pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, PipelineError> {
+/// Filename persisting the latest observed Tailscale data-plane link state inside `<data_dir>/`.
+pub const TAILSCALE_LINK_STATE_FILE: &str = "tailscale_link_state.json";
+const MAX_TAILSCALE_LINK_STATE_BYTES: u64 = 64 * 1024;
+static TAILSCALE_LINK_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Lightweight persisted snapshot of the most recent Tailscale link observation (`Direct` vs
+/// `DERP Relay`), read by Dashboard banners, `db2wormd status`, and Support Bundles without
+/// invoking subprocesses on every page render.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedTailscaleLinkState {
+    pub checked_at_utc: DateTime<Utc>,
+    pub target_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_peer_hostname: Option<String>,
+    pub link_mode_label: String,
+    pub is_direct: bool,
+    pub is_relayed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derp_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_endpoint: Option<String>,
+    #[serde(default)]
+    pub require_direct_link: bool,
+}
+
+impl ObservedTailscaleLinkState {
+    #[must_use]
+    pub fn from_preflight(report: &PreflightReport, require_direct_link: bool) -> Self {
+        let link_mode_label = report
+            .target_link_mode
+            .as_ref()
+            .map_or_else(|| "Unknown".to_string(), |m| m.summary_label());
+        let is_direct = report
+            .target_link_mode
+            .as_ref()
+            .is_some_and(db2worm_tailscale::TailscaleLinkMode::is_direct);
+        let is_relayed = report
+            .target_link_mode
+            .as_ref()
+            .is_some_and(db2worm_tailscale::TailscaleLinkMode::is_relayed);
+        let (derp_region, direct_endpoint) = match &report.target_link_mode {
+            Some(db2worm_tailscale::TailscaleLinkMode::DerpRelay { region }) => {
+                (Some(region.clone()), None)
+            }
+            Some(db2worm_tailscale::TailscaleLinkMode::Direct { endpoint }) => {
+                (None, Some(endpoint.clone()))
+            }
+            Some(db2worm_tailscale::TailscaleLinkMode::Idle { relay }) => (relay.clone(), None),
+            _ => (None, None),
+        };
+        Self {
+            checked_at_utc: Utc::now(),
+            target_ip: report.target_ip.to_string(),
+            target_peer_hostname: report.target_peer_hostname.clone(),
+            link_mode_label,
+            is_direct,
+            is_relayed,
+            derp_region,
+            direct_endpoint,
+            require_direct_link,
+        }
+    }
+
+    #[must_use]
+    pub fn from_diagnostics(diag: &db2worm_tailscale::TailscaleDirectDiagnostics) -> Self {
+        Self {
+            checked_at_utc: Utc::now(),
+            target_ip: diag.target_ip.clone(),
+            target_peer_hostname: diag.target_peer_hostname.clone(),
+            link_mode_label: diag.link_mode_label.clone(),
+            is_direct: diag.is_direct,
+            is_relayed: diag.is_relayed,
+            derp_region: diag.derp_region.clone(),
+            direct_endpoint: diag.direct_endpoint.clone(),
+            require_direct_link: diag.require_direct_link,
+        }
+    }
+}
+
+/// Loads `<data_dir>/tailscale_link_state.json` if present, bounded, and valid JSON.
+#[must_use]
+pub fn load_observed_tailscale_link_state(data_dir: &Path) -> Option<ObservedTailscaleLinkState> {
+    let path = data_dir.join(TAILSCALE_LINK_STATE_FILE);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_TAILSCALE_LINK_STATE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<ObservedTailscaleLinkState>(&raw).ok()
+}
+
+/// Loads the persisted Tailscale link snapshot ONLY when it belongs to `cfg`'s currently
+/// configured backup target IP (preventing stale snapshots or unsaved diagnostic targets from
+/// misleading Dashboard, Settings, `status`, or Support Bundles).
+#[must_use]
+pub fn load_observed_tailscale_link_state_for_config(
+    cfg: &DaemonConfig,
+) -> Option<ObservedTailscaleLinkState> {
+    if cfg.network_profile != NetworkProfile::TailscaleStrict {
+        return None;
+    }
+    let state = load_observed_tailscale_link_state(&cfg.data_dir)?;
+    let expected_ip = resolve_tailscale_gate_target_ip(cfg, None).ok()?;
+    let observed_ip = state.target_ip.trim().parse::<IpAddr>().ok()?;
+    (observed_ip == expected_ip).then_some(state)
+}
+
+/// Persists `<data_dir>/tailscale_link_state.json` atomically via temp file + rename.
+pub fn save_observed_tailscale_link_state(data_dir: &Path, state: &ObservedTailscaleLinkState) {
+    let _guard = TAILSCALE_LINK_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join(TAILSCALE_LINK_STATE_FILE);
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let tmp = data_dir.join(format!(
+            ".{TAILSCALE_LINK_STATE_FILE}.{}.tmp",
+            OperationId::new()
+        ));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = atomic_replace_file(&tmp, &path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn resolve_tailscale_gate_target_ip(
+    cfg: &DaemonConfig,
+    target_ip_override: Option<&str>,
+) -> Result<IpAddr, PipelineError> {
     let storage_host = extract_remote_storage_host(cfg);
     let storage_ip = storage_host
         .as_deref()
         .and_then(|h| h.parse::<IpAddr>().ok());
-
-    let target_ip: IpAddr = match cfg
-        .tailscale_target_ip
-        .as_deref()
+    let raw_target = target_ip_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
+        .or_else(|| {
+            cfg.tailscale_target_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    match raw_target {
         Some(raw) => {
             let ip: IpAddr = raw.parse().map_err(|e| {
                 PipelineError::PreflightBlocked(format!("invalid tailscale_target_ip '{raw}': {e}"))
             })?;
-            if cfg.network_profile == NetworkProfile::TailscaleStrict
+            if target_ip_override.is_none()
+                && cfg.network_profile == NetworkProfile::TailscaleStrict
                 && let Some(s_ip) = storage_ip
                 && s_ip != ip
             {
@@ -274,24 +418,31 @@ pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, P
                     "tailscale_target_ip ({ip}) does not match configured remote storage host IP ({s_ip}). Update tailscale_target_ip in Settings to '{s_ip}', or switch network_profile to 'offline_lan' if not using Tailscale."
                 )));
             }
-            ip
+            Ok(ip)
         }
         None if cfg.network_profile == NetworkProfile::OfflineLan => {
-            storage_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            Ok(storage_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)))
         }
         None => match storage_ip {
-            Some(derived) => derived,
-            None => {
-                return Err(PipelineError::PreflightBlocked(
-                    "tailscale_target_ip is required when network_profile = tailscale_strict (or switch network_profile to 'offline_lan' in Settings if not using Tailscale)"
-                        .to_string(),
-                ));
-            }
+            Some(derived) => Ok(derived),
+            None => Err(PipelineError::PreflightBlocked(
+                "tailscale_target_ip is required when network_profile = tailscale_strict (or switch network_profile to 'offline_lan' in Settings if not using Tailscale)"
+                    .to_string(),
+            )),
         },
-    };
+    }
+}
+
+/// Checks network pre-flight (TailscaleStrict or OfflineLan) BEFORE opening any storage connection,
+/// verifies `tailscale_target_ip` matches the remote storage host when both are IPs, actively
+/// hole-punches idle/relayed Tailscale peers to Direct UDP, enforces `tailscale_require_direct`,
+/// persists the observed link state, and returns the full `PreflightReport` (#70).
+pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, PipelineError> {
+    let target_ip = resolve_tailscale_gate_target_ip(cfg, None)?;
 
     let ts_cfg = TailscaleConfig {
         profile: cfg.network_profile,
+        require_direct_link: cfg.tailscale_require_direct,
         ..Default::default()
     };
     let report = match run_preflight(&ts_cfg, target_ip).await {
@@ -302,14 +453,62 @@ pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, P
             )));
         }
     };
+    save_observed_tailscale_link_state(
+        &cfg.data_dir,
+        &ObservedTailscaleLinkState::from_preflight(&report, cfg.tailscale_require_direct),
+    );
     for w in &report.warnings {
         warn!(target_ip = %target_ip, warning = %w, "Tailscale pre-flight warning");
     }
     if !report.passed {
         return Err(PipelineError::PreflightBlocked(format!(
-            "{} (Hint: switch Network Profile to 'Air-Gapped Offline LAN' if not using Tailscale, or verify Tailscale Target IP in Settings.)",
+            "{} (Hint: switch Network Profile to 'Air-Gapped Offline LAN' if not using Tailscale, or verify Tailscale Target IP / UDP 41641 direct link in Settings.)",
             report.errors.join("; ")
         )));
     }
     Ok(report)
+}
+
+/// Runs an interactive Tailscale Direct-UDP diagnostic (`status --json` + active `ping` + `netcheck`),
+/// persists the observed link snapshot ONLY when the probed profile & target IP match `cfg`'s saved
+/// backup destination (so diagnosing an alternate/unsaved peer never pollutes Dashboard/status), and
+/// returns beginner-friendly firewall remediation steps in `locale`.
+pub async fn diagnose_configured_tailscale(
+    cfg: &DaemonConfig,
+    target_ip_override: Option<&str>,
+    network_profile_override: Option<NetworkProfile>,
+    require_direct_override: Option<bool>,
+    locale: Locale,
+) -> Result<db2worm_tailscale::TailscaleDirectDiagnostics, PipelineError> {
+    let mut probe_cfg = cfg.clone();
+    if let Some(profile) = network_profile_override {
+        probe_cfg.network_profile = profile;
+    }
+    if let Some(req_direct) = require_direct_override {
+        probe_cfg.tailscale_require_direct = req_direct;
+    }
+    let target_ip = resolve_tailscale_gate_target_ip(&probe_cfg, target_ip_override)?;
+    let ts_cfg = TailscaleConfig {
+        profile: probe_cfg.network_profile,
+        require_direct_link: probe_cfg.tailscale_require_direct,
+        ..Default::default()
+    };
+    let diag =
+        db2worm_tailscale::run_tailscale_diagnostics(&ts_cfg, target_ip, locale == Locale::De)
+            .await
+            .map_err(|err| {
+                PipelineError::PreflightBlocked(format!(
+                    "{err}. Hint: verify Tailscale is installed and running on this host."
+                ))
+            })?;
+    let matches_configured_target = probe_cfg.network_profile == cfg.network_profile
+        && cfg.network_profile == NetworkProfile::TailscaleStrict
+        && resolve_tailscale_gate_target_ip(cfg, None).ok() == Some(target_ip);
+    if diag.status != "offline_lan" && matches_configured_target {
+        save_observed_tailscale_link_state(
+            &cfg.data_dir,
+            &ObservedTailscaleLinkState::from_diagnostics(&diag),
+        );
+    }
+    Ok(diag)
 }
