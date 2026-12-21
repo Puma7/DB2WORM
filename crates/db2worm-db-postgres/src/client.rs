@@ -110,11 +110,21 @@ impl PgConfig {
 
     #[must_use]
     pub fn resolve_tool(&self, tool: &str) -> PathBuf {
+        self.resolve_tool_for_major(tool, None)
+    }
+
+    /// Resolves a PostgreSQL CLI binary, preferring an installed exact major-version match
+    /// (`preferred_major`, e.g. `/usr/lib/postgresql/17/bin/pg_verifybackup` for a PG 17 server)
+    /// when `pg_bin_dir` is unset so cross-major `pg_control` struct changes (e.g. PG 18 client
+    /// verifying a PG 17 cluster) never cause false CRC failures.
+    #[must_use]
+    pub fn resolve_tool_for_major(&self, tool: &str, preferred_major: Option<u32>) -> PathBuf {
         let path_var = std::env::var_os("PATH");
         #[cfg(unix)]
         {
             self.resolve_tool_with_fallback(
                 tool,
+                preferred_major,
                 path_var.as_deref(),
                 &[Path::new("/usr/lib/postgresql")],
                 &[Path::new("/usr")],
@@ -122,7 +132,7 @@ impl PgConfig {
         }
         #[cfg(not(unix))]
         {
-            self.resolve_tool_with_fallback(tool, path_var.as_deref(), &[], &[])
+            self.resolve_tool_with_fallback(tool, preferred_major, path_var.as_deref(), &[], &[])
         }
     }
 
@@ -130,6 +140,7 @@ impl PgConfig {
     fn resolve_tool_with_fallback(
         &self,
         tool: &str,
+        preferred_major: Option<u32>,
         path_var: Option<&std::ffi::OsStr>,
         debian_roots: &[&Path],
         rhel_roots: &[&Path],
@@ -142,8 +153,15 @@ impl PgConfig {
         if let Some(dir) = &self.pg_bin_dir {
             return dir.join(exe);
         }
+        if let Some(target_major) = preferred_major
+            && let Some(exact) =
+                find_versioned_pg_tool_in_roots(&exe, Some(target_major), debian_roots, rhel_roots)
+        {
+            return exact;
+        }
         if !find_executable_in_path_list(&exe, path_var)
-            && let Some(found) = find_versioned_pg_tool_in_roots(&exe, debian_roots, rhel_roots)
+            && let Some(found) =
+                find_versioned_pg_tool_in_roots(&exe, None, debian_roots, rhel_roots)
         {
             return found;
         }
@@ -156,15 +174,21 @@ fn find_executable_in_path_list(exe: &str, path_var: Option<&std::ffi::OsStr>) -
 }
 
 /// Scans Debian/Ubuntu (`/usr/lib/postgresql/<ver>/bin/<exe>`) and RHEL/PGDG
-/// (`/usr/pgsql-<ver>/bin/<exe>`) versioned directories and returns the highest major-version
-/// binary match when `<exe>` (e.g. `pg_verifybackup`, `pg_waldump`) is not symlinked into `PATH`.
+/// (`/usr/pgsql-<ver>/bin/<exe>`) versioned directories. When `exact_major` is `Some(v)`, returns
+/// ONLY a matching major version `v`; otherwise returns the highest installed major-version match.
 fn find_versioned_pg_tool_in_roots(
     exe: &str,
+    exact_major: Option<u32>,
     debian_roots: &[&Path],
     rhel_roots: &[&Path],
 ) -> Option<PathBuf> {
     let mut best: Option<(u32, PathBuf)> = None;
     let mut consider = |ver: u32, cand: PathBuf| {
+        if let Some(req) = exact_major
+            && ver != req
+        {
+            return;
+        }
         if cand.is_file() && best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
             best = Some((ver, cand));
         }
@@ -362,24 +386,34 @@ pub async fn dump_globals_with_fallback(
 }
 
 /// Runs `pg_basebackup` with SHA-256 manifest and immediately verifies via offline `pg_verifybackup`.
-/// Passes `--no-parse-wal` (required for PG 18 tar archives) and gracefully validates `backup_manifest`
-/// JSON when PG 13-17 `pg_verifybackup` reports tar format unsupported (#122).
+/// Prefers client binaries matching the server's major version (avoiding PG 18 `pg_verifybackup`
+/// `pg_control` struct mismatch against PG 13-17 clusters), passes `--format=t --no-parse-wal` on
+/// PG 18+, and gracefully validates `backup_manifest` when PG 13-17 reports tar format unsupported (#122).
 pub async fn run_basebackup_and_verify(cfg: &PgConfig, output_dir: &Path) -> Result<(), PgError> {
     cfg.validate()?;
+    let server_major = query_postgres_server_major_version(cfg).await.ok();
+    let basebackup_bin = cfg.resolve_tool_for_major("pg_basebackup", server_major);
     let args = build_pg_basebackup_args(cfg, output_dir);
-    run_pg_command(cfg, "pg_basebackup", &args, true).await?;
+    run_pg_command_bin(cfg, &basebackup_bin, "pg_basebackup", &args, true).await?;
 
     let manifest_path = output_dir.join("backup_manifest");
     validate_pg_backup_manifest_head_tail(&manifest_path).await?;
 
-    // Always run `pg_verifybackup` so PostgreSQL 13-17 still validates the full JSON manifest and
-    // internal SHA-256 checksum natively, while streaming stderr line-by-line in O(1) RAM (#71).
-    let pg_major = check_pg_tool_version(cfg, "pg_verifybackup")
+    // Always run `pg_verifybackup` (preferring the server-matched major version) so PostgreSQL
+    // 13-17 validates the full JSON manifest & checksum natively and PG 18 verifies tar members
+    // end-to-end while streaming stderr line-by-line in O(1) RAM (#71).
+    let verify_bin = cfg.resolve_tool_for_major("pg_verifybackup", server_major);
+    let pg_major = check_pg_binary_version(&verify_bin, "pg_verifybackup")
         .await
         .ok()
         .and_then(|v| parse_pg_major_version(&v));
-    run_pg_verifybackup_tar_compat(cfg, output_dir, pg_major).await?;
-    info!(output = %output_dir.display(), "PostgreSQL base backup created and verified");
+    run_pg_verifybackup_tar_compat(cfg, &verify_bin, output_dir, pg_major).await?;
+    info!(
+        output = %output_dir.display(),
+        server_major = ?server_major,
+        verify_major = ?pg_major,
+        "PostgreSQL base backup created and verified"
+    );
     Ok(())
 }
 
@@ -541,12 +575,60 @@ async fn run_pg_command_capture(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Parses PostgreSQL's `SHOW server_version_num;` output (e.g. `170002` -> `17`).
+#[must_use]
+pub fn parse_pg_server_major_version(stdout: &str) -> Option<u32> {
+    let raw = stdout
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })?
+        .parse::<u32>()
+        .ok()?;
+    let major = raw / 10_000;
+    (major > 0).then_some(major)
+}
+
+/// Queries the connected PostgreSQL server's major version (`SHOW server_version_num;`).
+pub async fn query_postgres_server_major_version(cfg: &PgConfig) -> Result<u32, PgError> {
+    cfg.validate()?;
+    let args = vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        "postgres".to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "--tuples-only".to_string(),
+        "--no-align".to_string(),
+        "--command".to_string(),
+        "SHOW server_version_num;".to_string(),
+    ];
+    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    parse_pg_server_major_version(&stdout).ok_or_else(|| {
+        PgError::InvalidConfig(format!(
+            "unexpected PostgreSQL server_version_num output '{}'",
+            stdout.trim()
+        ))
+    })
+}
+
 /// Checks that a PostgreSQL client binary (e.g. `pg_dump`, `pg_restore`) is installed and returns its version line (#64).
 pub async fn check_pg_tool_version(cfg: &PgConfig, tool: &str) -> Result<String, PgError> {
     let bin = cfg.resolve_tool(tool);
+    check_pg_binary_version(&bin, tool).await
+}
+
+async fn check_pg_binary_version(bin: &Path, tool: &str) -> Result<String, PgError> {
     let output = tokio::time::timeout(
         Duration::from_secs(10),
-        Command::new(&bin)
+        Command::new(bin)
             .arg("--version")
             .env("LC_ALL", "C")
             .env("LC_MESSAGES", "C")
@@ -727,13 +809,13 @@ pub fn build_pg_verifybackup_args(output_dir: &Path, pg_major: Option<u32>) -> V
 /// clusters with 100k+ files (#71).
 async fn run_pg_verifybackup_tar_compat(
     cfg: &PgConfig,
+    bin: &Path,
     output_dir: &Path,
     pg_major: Option<u32>,
 ) -> Result<(), PgError> {
     use tokio::io::AsyncReadExt as _;
 
-    let bin = cfg.resolve_tool("pg_verifybackup");
-    let mut cmd = Command::new(&bin);
+    let mut cmd = Command::new(bin);
     cmd.args(build_pg_verifybackup_args(output_dir, pg_major))
         .env("PGSSLMODE", &cfg.ssl_mode)
         .env("LC_ALL", "C")
@@ -1624,10 +1706,20 @@ async fn run_pg_command(
     args: &[String],
     include_password: bool,
 ) -> Result<(), PgError> {
+    let bin = cfg.resolve_tool(tool);
+    run_pg_command_bin(cfg, &bin, tool, args, include_password).await
+}
+
+async fn run_pg_command_bin(
+    cfg: &PgConfig,
+    bin: &Path,
+    tool: &str,
+    args: &[String],
+    include_password: bool,
+) -> Result<(), PgError> {
     use tokio::io::AsyncReadExt as _;
 
-    let bin = cfg.resolve_tool(tool);
-    let mut cmd = Command::new(&bin);
+    let mut cmd = Command::new(bin);
     cmd.args(args)
         .env("PGSSLMODE", &cfg.ssl_mode)
         .env("LC_ALL", "C")
@@ -1899,6 +1991,10 @@ mod client_tests {
         assert_eq!(parse_pg_cluster_size_bytes(""), None);
         assert_eq!(parse_pg_cluster_size_bytes("-5"), None);
         assert_eq!(parse_pg_cluster_size_bytes("abc"), None);
+        assert_eq!(parse_pg_server_major_version("170002\n"), Some(17));
+        assert_eq!(parse_pg_server_major_version(" 180007 "), Some(18));
+        assert_eq!(parse_pg_server_major_version("9999"), None);
+        assert_eq!(parse_pg_server_major_version(""), None);
 
         // Versioned PostgreSQL tool discovery fallback (Debian/Ubuntu & RHEL PGDG)
         let dir = tempfile::tempdir().unwrap();
@@ -1923,29 +2019,71 @@ mod client_tests {
         // When not in PATH, selects highest numeric version across Debian & RHEL roots (18 > 17 > 16)
         let resolved_deb = pg_cfg.resolve_tool_with_fallback(
             "pg_verifybackup",
+            None,
             Some(path_bin.as_os_str()),
             &[deb_root.as_path()],
             &[rhel_root.as_path()],
         );
         assert_eq!(resolved_deb, deb_root.join("18").join("bin").join(exe));
 
+        // Preferred exact server major version wins over higher installed versions & PATH!
+        let resolved_exact_16 = pg_cfg.resolve_tool_with_fallback(
+            "pg_verifybackup",
+            Some(16),
+            Some(path_bin.as_os_str()),
+            &[deb_root.as_path()],
+            &[rhel_root.as_path()],
+        );
+        assert_eq!(resolved_exact_16, deb_root.join("16").join("bin").join(exe));
+
+        let resolved_exact_17_rhel = pg_cfg.resolve_tool_with_fallback(
+            "pg_verifybackup",
+            Some(17),
+            Some(path_bin.as_os_str()),
+            &[deb_root.as_path()],
+            &[rhel_root.as_path()],
+        );
+        assert_eq!(
+            resolved_exact_17_rhel,
+            rhel_root.join("pgsql-17").join("bin").join(exe)
+        );
+
         // When Debian root lacks the tool, falls back to RHEL `/usr/pgsql-<ver>/bin/<exe>`
-        let resolved_rhel =
-            pg_cfg.resolve_tool_with_fallback("pg_verifybackup", None, &[], &[rhel_root.as_path()]);
+        let resolved_rhel = pg_cfg.resolve_tool_with_fallback(
+            "pg_verifybackup",
+            None,
+            None,
+            &[],
+            &[rhel_root.as_path()],
+        );
         assert_eq!(
             resolved_rhel,
             rhel_root.join("pgsql-17").join("bin").join(exe)
         );
 
-        // When present in PATH, PATH takes precedence (returns bare executable name)
+        // When present in PATH and no exact major version requested (or unavailable), PATH wins
         std::fs::write(path_bin.join(exe), b"").unwrap();
         let resolved_path = pg_cfg.resolve_tool_with_fallback(
             "pg_verifybackup",
+            Some(15),
             Some(path_bin.as_os_str()),
             &[deb_root.as_path()],
             &[rhel_root.as_path()],
         );
         assert_eq!(resolved_path, PathBuf::from(exe));
+
+        // Exact major match still wins over PATH so PG 18 on PATH never mis-verifies a PG 16 backup
+        let resolved_exact_over_path = pg_cfg.resolve_tool_with_fallback(
+            "pg_verifybackup",
+            Some(16),
+            Some(path_bin.as_os_str()),
+            &[deb_root.as_path()],
+            &[rhel_root.as_path()],
+        );
+        assert_eq!(
+            resolved_exact_over_path,
+            deb_root.join("16").join("bin").join(exe)
+        );
 
         // Explicit `pg_bin_dir` always takes highest precedence
         let mut explicit_cfg = pg_cfg.clone();
@@ -1953,6 +2091,7 @@ mod client_tests {
         assert_eq!(
             explicit_cfg.resolve_tool_with_fallback(
                 "pg_verifybackup",
+                Some(16),
                 Some(path_bin.as_os_str()),
                 &[deb_root.as_path()],
                 &[rhel_root.as_path()],

@@ -20,10 +20,10 @@ pub use client::{
     discover_postgres_databases, dump_database_and_verify, dump_globals,
     dump_globals_with_fallback, extract_pg_backup_manifest_wal_range_from_file,
     extract_pg_wal_last_commit_utc, parse_pg_cluster_size_bytes, parse_pg_hotspare_slot_state,
-    parse_pg_target_db_ownership, parse_psql_discover_output, plan_pg_hotspare_pre_swap,
-    query_postgres_cluster_size_bytes, query_postgres_db_ownership,
-    query_postgres_wal_segment_size, restore_database_and_verify, run_basebackup_and_verify,
-    validate_pg_database_name,
+    parse_pg_server_major_version, parse_pg_target_db_ownership, parse_psql_discover_output,
+    plan_pg_hotspare_pre_swap, query_postgres_cluster_size_bytes, query_postgres_db_ownership,
+    query_postgres_server_major_version, query_postgres_wal_segment_size,
+    restore_database_and_verify, run_basebackup_and_verify, validate_pg_database_name,
 };
 pub use error::PgError;
 

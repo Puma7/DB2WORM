@@ -3500,8 +3500,8 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
         };
-        let mk_wal_meta =
-            |tl: u32, wal: &str, commit: Option<DateTime<Utc>>| db2worm_core::PgPitrMetadata {
+        let mk_wal_meta = |tl: u32, wal: &str, commit: Option<chrono::DateTime<Utc>>| {
+            db2worm_core::PgPitrMetadata {
                 timeline_id: tl,
                 start_wal: None,
                 stop_wal: None,
@@ -3510,7 +3510,8 @@ mod tests {
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: commit,
                 total_uncompressed_bytes: None,
-            };
+            }
+        };
 
         let s4_ancient_base = mk_pg_min(
             BackupKind::Full,
