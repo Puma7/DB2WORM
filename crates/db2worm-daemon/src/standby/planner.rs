@@ -649,6 +649,7 @@ fn normalize_physical_file_path(path: &str) -> String {
 /// then execute the generated `restore-pitr.sh` / `restore-pitr.ps1` script inside the staged kit
 /// (which uses canonical absolute paths and preserves every discovered tablespace tar).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn render_pg_pitr_prepare_runbook(
     database_label: &str,
     prep_cmd: &str,

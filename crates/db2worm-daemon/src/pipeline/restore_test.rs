@@ -369,7 +369,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                     )?;
                     let files_restored = 1 + kit.wal_files_staged + kit.history_files_staged;
                     let duration_secs = started.elapsed().as_secs();
-                    return Ok(RestoreTestRecord {
+                    Ok(RestoreTestRecord {
                         operation_id: op_id,
                         database_name: timeline.database_name.clone(),
                         tested_at_utc: Utc::now(),
@@ -384,7 +384,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                             kit.history_files_staged,
                             kit.tablespace_tars.len(),
                         ),
-                    });
+                    })
                 }
                 PgRestoreStrategy::LogicalDump(manifest) => {
                     ensure_restore_test_local_disk_space(

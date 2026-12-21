@@ -2174,3 +2174,28 @@ fn parse_vendor_profile(raw: &str) -> NasVendorProfile {
         _ => NasVendorProfile::SynologyWriteOnce,
     }
 }
+
+/// Resolves a daemon configuration path to an absolute display string for external invocations
+/// such as PostgreSQL `archive_command` (which PostgreSQL executes from `PGDATA`, not the
+/// daemon's working directory). Strips Windows `\\?\` verbatim prefixes when canonicalized so
+/// rendered `postgresql.conf` snippets stay clean and copy-ready.
+pub(super) fn resolve_absolute_config_path_display(path: &std::path::Path) -> String {
+    let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
+        canon
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let s = resolved.display().to_string();
+    #[cfg(windows)]
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = stripped.strip_prefix("UNC\\") {
+            return format!(r"\\{unc}");
+        }
+        return stripped.to_string();
+    }
+    s
+}

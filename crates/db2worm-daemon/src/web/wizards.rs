@@ -402,7 +402,7 @@ pub(super) async fn setup_wizards_handler(
         db_secret_ready: vault_snap.source_for("DB2WORM_DB_PASSWORD").is_configured(),
         connections: build_connection_views_with_vault(&cfg_for_bg, &vault_snap),
         catalog_dbs_json,
-        pg_archive_config_path: state.config_path.display().to_string(),
+        pg_archive_config_path: resolve_absolute_config_path_display(&state.config_path),
     };
     render_template(tmpl)
 }

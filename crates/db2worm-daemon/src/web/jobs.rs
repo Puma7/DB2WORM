@@ -858,7 +858,7 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         worm_lock_warn,
         worm_lock_over_quota,
         worm_confirm_required: worm_lock_warn,
-        pg_archive_config_path: state.config_path.display().to_string(),
+        pg_archive_config_path: resolve_absolute_config_path_display(&state.config_path),
     })
 }
 
