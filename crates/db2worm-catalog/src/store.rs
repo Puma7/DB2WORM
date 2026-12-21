@@ -173,6 +173,15 @@ pub struct DatabaseSummary {
     pub backup_count: usize,
     pub total_archive_bytes: u64,
     pub worm_level: WormProtectionLevel,
+    /// Earliest exact per-object WORM lock expiry across every required member of the active
+    /// recovery chain (`None` if any member is a legacy manifest without `worm_lock_until_utc`
+    /// or if the chain lacks file-level WORM protection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worm_lock_until_utc: Option<DateTime<Utc>>,
+    /// `true` iff `engine == PostgreSql` and the active recovery chain is physical
+    /// `pg_basebackup` + WAL PITR (not superseded by a newer logical `pg_dump`).
+    #[serde(default)]
+    pub pg_physical_pitr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1183,6 +1192,8 @@ impl CatalogStore {
                             backup_count: 0,
                             total_archive_bytes: 0,
                             worm_level: verified_worm_level,
+                            worm_lock_until_utc: None,
+                            pg_physical_pitr: false,
                         },
                         Vec::new(),
                     )
@@ -1248,6 +1259,7 @@ impl CatalogStore {
                 created_at_utc: m.created_at_utc,
                 archive_file_name: m.archive_file_name,
                 verified_worm_level,
+                worm_lock_until_utc: m.worm_lock_until_utc,
                 mssql_header: header,
                 has_raw_mssql_lsn: has_raw_lsn,
                 pg_pitr: m.pg_pitr,
@@ -1256,11 +1268,13 @@ impl CatalogStore {
 
         let mut summaries = Vec::with_capacity(grouped.len());
         for (_, (mut summary, items)) in grouped {
-            let (rec_until, chain_worm) = compute_honest_recoverable_until(&summary, &items);
-            summary.recoverable_until_utc = rec_until;
-            if let Some(level) = chain_worm {
+            let honest = compute_honest_recoverable_until(&summary, &items);
+            summary.recoverable_until_utc = honest.recoverable_until_utc;
+            if let Some(level) = honest.chain_worm {
                 summary.worm_level = level;
             }
+            summary.worm_lock_until_utc = honest.worm_lock_until_utc;
+            summary.pg_physical_pitr = honest.pg_physical_pitr;
             summaries.push(summary);
         }
         Ok(summaries)
@@ -1647,6 +1661,7 @@ struct SummaryChainItem {
     created_at_utc: DateTime<Utc>,
     archive_file_name: String,
     verified_worm_level: WormProtectionLevel,
+    worm_lock_until_utc: Option<DateTime<Utc>>,
     mssql_header: Option<BackupHeaderInfo>,
     has_raw_mssql_lsn: bool,
     pg_pitr: Option<PgPitrMetadata>,
@@ -1769,15 +1784,49 @@ fn total_bytes_f64_to_u64(total: f64) -> u64 {
     }
 }
 
-/// Computes the best intact reachable PostgreSQL physical PITR `(covered_until_utc, weakest_worm)`
-/// via the shared `db2worm_db_postgres::resolve_pg_best_reachable_chain_with_segsize` Single Source
-/// of Truth so catalog summaries, WORM reconstruction, and `--latest-reachable` restores agree 100%.
+fn combine_chain_worm_lock(
+    a: Option<DateTime<Utc>>,
+    b: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        _ => None,
+    }
+}
+
+fn gate_worm_lock_by_level(
+    level: WormProtectionLevel,
+    until: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    if matches!(
+        level,
+        WormProtectionLevel::Configured | WormProtectionLevel::Verified
+    ) {
+        until
+    } else {
+        None
+    }
+}
+
+struct HonestChainSummary {
+    recoverable_until_utc: Option<DateTime<Utc>>,
+    chain_worm: Option<WormProtectionLevel>,
+    worm_lock_until_utc: Option<DateTime<Utc>>,
+    pg_physical_pitr: bool,
+}
+
+/// Computes the best intact reachable PostgreSQL physical PITR
+/// `(covered_until_utc, weakest_worm, chain_lock_until)` via the shared
+/// `db2worm_db_postgres::resolve_pg_best_reachable_chain_with_segsize` Single Source of Truth so
+/// catalog summaries, WORM reconstruction, and `--latest-reachable` restores agree 100%.
 fn best_pg_physical_pitr_summary(
     items: &[SummaryChainItem],
-) -> Option<(DateTime<Utc>, WormProtectionLevel)> {
+) -> Option<(DateTime<Utc>, WormProtectionLevel, Option<DateTime<Utc>>)> {
     let mut bases: Vec<PgBaseBackupInfo> = Vec::new();
     let mut wals: Vec<PgWalSegmentInfo> = Vec::new();
     let mut worm_by_archive: std::collections::HashMap<&str, WormProtectionLevel> =
+        std::collections::HashMap::new();
+    let mut lock_by_archive: std::collections::HashMap<&str, Option<DateTime<Utc>>> =
         std::collections::HashMap::new();
     let mut fallback_segsize: Option<(DateTime<Utc>, u64)> = None;
 
@@ -1788,6 +1837,12 @@ fn best_pg_physical_pitr_summary(
                 *existing = weakest_worm_level(*existing, item.verified_worm_level);
             })
             .or_insert(item.verified_worm_level);
+        lock_by_archive
+            .entry(item.archive_file_name.as_str())
+            .and_modify(|existing| {
+                *existing = combine_chain_worm_lock(*existing, item.worm_lock_until_utc);
+            })
+            .or_insert(item.worm_lock_until_utc);
         let Some(pitr) = item.pg_pitr.as_ref() else {
             continue;
         };
@@ -1833,49 +1888,92 @@ fn best_pg_physical_pitr_summary(
         .get(best.plan.base_backup.path.as_str())
         .copied()
         .unwrap_or(WormProtectionLevel::Standard);
+    let mut chain_lock = lock_by_archive
+        .get(best.plan.base_backup.path.as_str())
+        .copied()
+        .flatten();
     for seg in &best.plan.wal_segments {
         if let Some(&lvl) = worm_by_archive.get(seg.path.as_str()) {
             chain_worm = weakest_worm_level(chain_worm, lvl);
         }
+        let seg_lock = lock_by_archive.get(seg.path.as_str()).copied().flatten();
+        chain_lock = combine_chain_worm_lock(chain_lock, seg_lock);
     }
-    Some((best.plan.covered_until_utc, chain_worm))
+    Some((
+        best.plan.covered_until_utc,
+        chain_worm,
+        gate_worm_lock_by_level(chain_worm, chain_lock),
+    ))
 }
 
-/// Computes an honest `(recoverable_until_utc, chain_weakest_worm)` using real chain/FULL-anchor rules (#9, #29):
+/// Computes an honest chain summary using real chain/FULL-anchor rules (#9, #29):
 /// - MS SQL with LSN metadata: resolves the best reachable intact FULL[+DIFF+LOG] chain and reports the
-///   weakest WORM protection level among the members of that active recovery chain.
+///   weakest WORM protection level and earliest exact per-object lock deadline across its members.
 /// - MS SQL without LSN metadata (legacy): requires at least one FULL backup anchor.
 /// - PostgreSQL: compares the latest logical FULL dump against the best intact physical `pg_basebackup`
 ///   + contiguous WAL PITR chain (failing closed when mandatory `start_wal..=stop_wal` WALs are missing).
 fn compute_honest_recoverable_until(
     summary: &DatabaseSummary,
     items: &[SummaryChainItem],
-) -> (Option<DateTime<Utc>>, Option<WormProtectionLevel>) {
+) -> HonestChainSummary {
     match summary.engine {
         DatabaseEngine::PostgreSql => {
             let best_logical = items
                 .iter()
                 .filter(|item| item.backup_kind == BackupKind::Full && item.pg_pitr.is_none())
                 .max_by_key(|item| item.created_at_utc)
-                .map(|item| (item.created_at_utc, item.verified_worm_level));
+                .map(|item| {
+                    (
+                        item.created_at_utc,
+                        item.verified_worm_level,
+                        gate_worm_lock_by_level(item.verified_worm_level, item.worm_lock_until_utc),
+                    )
+                });
             let best_physical = best_pg_physical_pitr_summary(items);
             match (best_logical, best_physical) {
-                (Some((lt, lw)), Some((pt, pw))) => {
+                (Some((lt, lw, ll)), Some((pt, pw, pl))) => {
                     if pt >= lt {
-                        (Some(pt), Some(pw))
+                        HonestChainSummary {
+                            recoverable_until_utc: Some(pt),
+                            chain_worm: Some(pw),
+                            worm_lock_until_utc: pl,
+                            pg_physical_pitr: true,
+                        }
                     } else {
-                        (Some(lt), Some(lw))
+                        HonestChainSummary {
+                            recoverable_until_utc: Some(lt),
+                            chain_worm: Some(lw),
+                            worm_lock_until_utc: ll,
+                            pg_physical_pitr: false,
+                        }
                     }
                 }
-                (None, Some((pt, pw))) => (Some(pt), Some(pw)),
-                (Some((lt, lw)), None) => (Some(lt), Some(lw)),
-                (None, None) => (None, None),
+                (None, Some((pt, pw, pl))) => HonestChainSummary {
+                    recoverable_until_utc: Some(pt),
+                    chain_worm: Some(pw),
+                    worm_lock_until_utc: pl,
+                    pg_physical_pitr: true,
+                },
+                (Some((lt, lw, ll)), None) => HonestChainSummary {
+                    recoverable_until_utc: Some(lt),
+                    chain_worm: Some(lw),
+                    worm_lock_until_utc: ll,
+                    pg_physical_pitr: false,
+                },
+                (None, None) => HonestChainSummary {
+                    recoverable_until_utc: None,
+                    chain_worm: None,
+                    worm_lock_until_utc: None,
+                    pg_physical_pitr: false,
+                },
             }
         }
         DatabaseEngine::MsSql => {
             let mut headers = Vec::new();
             let mut has_any_lsn = false;
             let mut worm_by_archive: std::collections::HashMap<&str, WormProtectionLevel> =
+                std::collections::HashMap::new();
+            let mut lock_by_archive: std::collections::HashMap<&str, Option<DateTime<Utc>>> =
                 std::collections::HashMap::new();
             for item in items {
                 worm_by_archive
@@ -1884,6 +1982,12 @@ fn compute_honest_recoverable_until(
                         *existing = weakest_worm_level(*existing, item.verified_worm_level);
                     })
                     .or_insert(item.verified_worm_level);
+                lock_by_archive
+                    .entry(item.archive_file_name.as_str())
+                    .and_modify(|existing| {
+                        *existing = combine_chain_worm_lock(*existing, item.worm_lock_until_utc);
+                    })
+                    .or_insert(item.worm_lock_until_utc);
                 if let Some(hdr) = &item.mssql_header {
                     has_any_lsn = true;
                     headers.push(hdr.clone());
@@ -1902,9 +2006,27 @@ fn compute_honest_recoverable_until(
                             .iter()
                             .filter_map(|s| worm_by_archive.get(s.file_path.as_str()).copied())
                             .reduce(weakest_worm_level);
-                        (Some(best.plan.covered_until_utc), chain_worm)
+                        let raw_lock = best
+                            .plan
+                            .steps
+                            .iter()
+                            .map(|s| lock_by_archive.get(s.file_path.as_str()).copied().flatten())
+                            .reduce(combine_chain_worm_lock)
+                            .flatten();
+                        let effective_worm = chain_worm.unwrap_or(summary.worm_level);
+                        HonestChainSummary {
+                            recoverable_until_utc: Some(best.plan.covered_until_utc),
+                            chain_worm,
+                            worm_lock_until_utc: gate_worm_lock_by_level(effective_worm, raw_lock),
+                            pg_physical_pitr: false,
+                        }
                     }
-                    Err(_) => (None, None),
+                    Err(_) => HonestChainSummary {
+                        recoverable_until_utc: None,
+                        chain_worm: None,
+                        worm_lock_until_utc: None,
+                        pg_physical_pitr: false,
+                    },
                 }
             } else {
                 // Without LSN headers, never claim a LOG-only database is recoverable!
@@ -1913,7 +2035,22 @@ fn compute_honest_recoverable_until(
                         .latest_uploaded_utc
                         .map_or(full_ts, |up| up.max(full_ts))
                 });
-                (rec, None)
+                let lock = if rec.is_some() {
+                    let raw = items
+                        .iter()
+                        .map(|i| i.worm_lock_until_utc)
+                        .reduce(combine_chain_worm_lock)
+                        .flatten();
+                    gate_worm_lock_by_level(summary.worm_level, raw)
+                } else {
+                    None
+                };
+                HonestChainSummary {
+                    recoverable_until_utc: rec,
+                    chain_worm: None,
+                    worm_lock_until_utc: lock,
+                    pg_physical_pitr: false,
+                }
             }
         }
     }

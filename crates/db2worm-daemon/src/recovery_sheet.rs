@@ -13,7 +13,7 @@ use db2worm_storage::NasVendorProfile;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::config::{DaemonConfig, OperatingMode};
+use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode};
 use crate::jobs::DatabaseSelectionMode;
 use crate::secrets::{SecretSource, SecretVault};
 
@@ -186,6 +186,10 @@ pub struct RecoverySheetDatabase {
     pub backup_count: usize,
     pub latest_full_utc: Option<DateTime<Utc>>,
     pub recoverable_until_utc: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worm_lock_until_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub pg_physical_pitr: bool,
     pub worm_level: String,
     pub prepare_command: String,
 }
@@ -204,12 +208,16 @@ pub struct RecoverySheetDocument {
     pub storage_backend_kind: String,
     pub storage_endpoint_summary: String,
     pub storage_subdir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_ca_cert_path: Option<String>,
     pub vendor_profile: String,
     pub retention_days: u32,
     pub worm_lock_days: u32,
     pub quota_gb: u64,
     pub encrypt_archives: bool,
     pub recovery_key_confirmed: bool,
+    #[serde(default)]
+    pub has_pg_physical_pitr: bool,
     pub lzlab_enabled: bool,
     pub lzlab_binary_path: Option<String>,
     pub lzlab_expected_sha256: Option<String>,
@@ -485,6 +493,8 @@ where
                             backup_count: s.backup_count,
                             latest_full_utc: s.latest_full_utc,
                             recoverable_until_utc: s.recoverable_until_utc,
+                            worm_lock_until_utc: s.worm_lock_until_utc,
+                            pg_physical_pitr: s.pg_physical_pitr,
                             worm_level: s.worm_level.label(locale).to_string(),
                             prepare_command,
                         },
@@ -525,6 +535,9 @@ where
                     backup_count: 0,
                     latest_full_utc: None,
                     recoverable_until_utc: None,
+                    worm_lock_until_utc: None,
+                    pg_physical_pitr: db.engine == DatabaseEngine::PostgreSql
+                        && db.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal,
                     worm_level: if is_de {
                         "Konfiguriert (noch kein Backup)"
                     } else {
@@ -571,6 +584,10 @@ where
                             backup_count: 0,
                             latest_full_utc: None,
                             recoverable_until_utc: None,
+                            worm_lock_until_utc: None,
+                            pg_physical_pitr: engine == DatabaseEngine::PostgreSql
+                                && job.options.pg_backup_mode
+                                    == PostgreSqlBackupMode::PhysicalBaseAndWal,
                             worm_level: if is_de {
                                 "Im Job geplant"
                             } else {
@@ -584,6 +601,23 @@ where
             }
         }
     }
+
+    let databases: Vec<RecoverySheetDatabase> = db_entries.into_values().collect();
+    let has_pg_physical_pitr = databases.iter().any(|d| d.pg_physical_pitr)
+        || cfg.jobs.iter().any(|j| {
+            j.enabled && j.options.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal
+        })
+        || cfg.databases.iter().any(|d| {
+            d.enabled
+                && d.engine == DatabaseEngine::PostgreSql
+                && d.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal
+        });
+    let s3_ca_cert_path = cfg
+        .storage
+        .s3_ca_cert_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.trim().is_empty());
 
     RecoverySheetDocument {
         generated_at_utc: now_utc,
@@ -611,12 +645,14 @@ where
         storage_backend_kind,
         storage_endpoint_summary,
         storage_subdir: cfg.storage.subdir.clone(),
+        s3_ca_cert_path,
         vendor_profile: vendor_profile_label(cfg.storage.vendor_profile).to_string(),
         retention_days: cfg.storage.retention_days,
         worm_lock_days: cfg.storage.worm_lock_days,
         quota_gb: cfg.storage.quota_gb,
         encrypt_archives: cfg.encrypt_archives,
         recovery_key_confirmed: cfg.recovery_key_confirmed,
+        has_pg_physical_pitr,
         lzlab_enabled: cfg.lzlab.enabled_beta,
         lzlab_binary_path: cfg
             .lzlab
@@ -626,7 +662,7 @@ where
         lzlab_expected_sha256: cfg.lzlab.expected_sha256.clone(),
         alert_channels_summary,
         key_checks,
-        databases: db_entries.into_values().collect(),
+        databases,
         catalog_error,
     }
 }
@@ -755,6 +791,18 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
         doc.storage_endpoint_summary
     );
     let _ = writeln!(out, "| WORM Subdir | `{}` |", doc.storage_subdir);
+    if let Some(ref ca) = doc.s3_ca_cert_path {
+        let _ = writeln!(
+            out,
+            "| {} | `{}` |",
+            if is_de {
+                "S3 CA-Zertifikat (PEM)"
+            } else {
+                "S3 Custom CA Bundle (PEM)"
+            },
+            ca
+        );
+    }
     let _ = writeln!(
         out,
         "| {} | {} |",
@@ -869,26 +917,37 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
     } else {
         let _ = writeln!(
             out,
-            "| {} | Engine | Backups | {} | {} | WORM |",
+            "| {} | Engine | Backups | {} | {} | WORM | {} |",
             if is_de { "Datenbank" } else { "Database" },
             if is_de { "Letztes FULL" } else { "Latest FULL" },
             if is_de {
                 "Wiederherstellbar bis"
             } else {
                 "Recoverable Until"
+            },
+            if is_de {
+                "WORM-Sperre bis"
+            } else {
+                "WORM Lock Until"
             }
         );
-        let _ = writeln!(out, "| --- | --- | ---: | --- | --- | --- |");
+        let _ = writeln!(out, "| --- | --- | ---: | --- | --- | --- | --- |");
         for db in &doc.databases {
+            let engine_label = if db.pg_physical_pitr {
+                format!("{:?} (Physical PITR)", db.engine)
+            } else {
+                format!("{:?}", db.engine)
+            };
             let _ = writeln!(
                 out,
-                "| `{}` | `{:?}` | {} | {} | {} | {} |",
+                "| `{}` | `{}` | {} | {} | {} | {} | {} |",
                 db.database_name,
-                db.engine,
+                engine_label,
                 db.backup_count,
                 fmt_opt_ts(db.latest_full_utc),
                 fmt_opt_ts(db.recoverable_until_utc),
-                db.worm_level
+                db.worm_level,
+                fmt_opt_ts(db.worm_lock_until_utc)
             );
         }
         let _ = writeln!(out);
@@ -932,6 +991,18 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
             out,
             "5. **Nachkontrolle:** Nach erfolgreichem Go-Live neuen `db2wormd` einrichten, Katalog per `Reconstruct` neu aufbauen und WORM-Probe ausführen."
         );
+        if let Some(ref ca) = doc.s3_ca_cert_path {
+            let _ = writeln!(
+                out,
+                "6. **Eigenes S3-CA-Zertifikat (PEM):** Kopiere das PEM-Zertifikatsbündel (`{ca}`) auf das neue Zielsystem und übergebe `--s3-ca-cert <pfad>` (oder `DB2WORM_S3_CA_CERT`) an `db2worm-restore`."
+            );
+        }
+        if doc.has_pg_physical_pitr {
+            let _ = writeln!(
+                out,
+                "- **PostgreSQL Physisches PITR (`pg_basebackup` + WAL):** `db2worm-restore ... prepare --engine postgres --database <cluster> [--stop-at <UTC>] --output-dir ./restore-kit` erstellt `basebackup/`, `wal_archive/`, `recovery.signal`, `postgresql.auto.conf.pitr` sowie `restore-pitr.sh` / `restore-pitr.ps1` (inkl. kanonischer absoluter Pfade und aller `<oid>.tar`-Tablespaces). Stoppe PostgreSQL, führe das erzeugte `restore-pitr`-Skript gegen ein leeres `PGDATA` aus und richte nach dem Go-Live `archive_command` (`db2wormd archive-wal`) wieder ein."
+            );
+        }
     } else {
         let _ = writeln!(
             out,
@@ -953,6 +1024,18 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
             out,
             "5. **Post-recovery hardening:** Re-deploy `db2wormd`, rebuild the local catalog via NAS reconstruct, and run a WORM probe."
         );
+        if let Some(ref ca) = doc.s3_ca_cert_path {
+            let _ = writeln!(
+                out,
+                "6. **Custom S3 CA Bundle (PEM):** Copy your private/corporate PEM CA bundle (`{ca}`) onto the replacement host and pass `--s3-ca-cert <path>` (or `DB2WORM_S3_CA_CERT`) to `db2worm-restore`."
+            );
+        }
+        if doc.has_pg_physical_pitr {
+            let _ = writeln!(
+                out,
+                "- **PostgreSQL Physical PITR (`pg_basebackup` + WAL):** `db2worm-restore ... prepare --engine postgres --database <cluster> [--stop-at <UTC>] --output-dir ./restore-kit` stages `basebackup/`, `wal_archive/`, `recovery.signal`, `postgresql.auto.conf.pitr`, and `restore-pitr.sh` / `restore-pitr.ps1` (with canonical absolute paths and all discovered `<oid>.tar` tablespaces). Stop PostgreSQL, execute the generated `restore-pitr` script into an empty `PGDATA`, and re-enable `archive_command` (`db2wormd archive-wal`) after cutover."
+            );
+        }
     }
     let _ = writeln!(out);
 
@@ -1136,10 +1219,10 @@ li {{ margin-bottom: 6px; }}
 <tr><th scope="row">{}</th><td><code>{}</code>{}</td></tr>
 <tr><th scope="row">{}</th><td><code>{}</code> — <code>{}</code></td></tr>
 <tr><th scope="row">WORM Subdir</th><td><code>{}</code></td></tr>
-<tr><th scope="row">{}</th><td>{}</td></tr>
+{}<tr><th scope="row">{}</th><td>{}</td></tr>
 <tr><th scope="row">Retention / WORM Lock / Quota</th><td><code>{}d</code> / <code>{}d</code> / <code>{} GiB</code></td></tr>
 <tr><th scope="row">{}</th><td><code>{}</code> (Recovery Key Confirmed: <code>{}</code>)</td></tr>
-<tr><th scope="row">{}</th><td><code>{}</code></td></tr>
+{}<tr><th scope="row">{}</th><td><code>{}</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -1186,6 +1269,19 @@ li {{ margin-bottom: 6px; }}
         html_escape(&doc.storage_backend_kind),
         html_escape(&doc.storage_endpoint_summary),
         html_escape(&doc.storage_subdir),
+        doc.s3_ca_cert_path
+            .as_deref()
+            .map_or_else(String::new, |ca| {
+                format!(
+                    "<tr><th scope=\"row\">{}</th><td><code>{}</code></td></tr>\n",
+                    if is_de {
+                        "S3 CA-Zertifikat (PEM)"
+                    } else {
+                        "S3 Custom CA Bundle (PEM)"
+                    },
+                    html_escape(ca)
+                )
+            }),
         if is_de {
             "WORM-Profil"
         } else {
@@ -1202,6 +1298,16 @@ li {{ margin-bottom: 6px; }}
         },
         doc.encrypt_archives,
         doc.recovery_key_confirmed,
+        if doc.lzlab_enabled || doc.lzlab_binary_path.is_some() {
+            format!(
+                "<tr><th scope=\"row\">LZLab Beta</th><td>enabled=<code>{}</code>, bin=<code>{}</code>, sha256=<code>{}</code></td></tr>\n",
+                doc.lzlab_enabled,
+                html_escape(doc.lzlab_binary_path.as_deref().unwrap_or("-")),
+                html_escape(doc.lzlab_expected_sha256.as_deref().unwrap_or("-")),
+            )
+        } else {
+            String::new()
+        },
         if is_de {
             "Konfigurationspfad"
         } else {
@@ -1278,7 +1384,7 @@ li {{ margin-bottom: 6px; }}
             out,
             r#"<div class="table-wrap" tabindex="0" role="region" aria-label="{}"><table>
 <caption>{}</caption>
-<thead><tr><th scope="col">{}</th><th scope="col">Engine</th><th scope="col">Backups</th><th scope="col">{}</th><th scope="col">{}</th><th scope="col">WORM</th></tr></thead>
+<thead><tr><th scope="col">{}</th><th scope="col">Engine</th><th scope="col">Backups</th><th scope="col">{}</th><th scope="col">{}</th><th scope="col">WORM</th><th scope="col">{}</th></tr></thead>
 <tbody>"#,
             if is_de {
                 "Datenbank-Übersicht"
@@ -1297,17 +1403,28 @@ li {{ margin-bottom: 6px; }}
             } else {
                 "Recoverable Until"
             },
+            if is_de {
+                "WORM-Sperre bis"
+            } else {
+                "WORM Lock Until"
+            },
         );
         for db in &doc.databases {
+            let engine_label = if db.pg_physical_pitr {
+                format!("{:?} (Physical PITR)", db.engine)
+            } else {
+                format!("{:?}", db.engine)
+            };
             let _ = writeln!(
                 out,
-                "<tr><td><code>{}</code></td><td><code>{:?}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 html_escape(&db.database_name),
-                db.engine,
+                html_escape(&engine_label),
                 db.backup_count,
                 html_escape(&fmt_opt_ts(db.latest_full_utc)),
                 html_escape(&fmt_opt_ts(db.recoverable_until_utc)),
                 html_escape(&db.worm_level),
+                html_escape(&fmt_opt_ts(db.worm_lock_until_utc)),
             );
         }
         let _ = writeln!(out, "</tbody></table></div>");
@@ -1352,7 +1469,41 @@ li {{ margin-bottom: 6px; }}
     for step in steps {
         let _ = writeln!(out, "<li>{step}</li>");
     }
-    let _ = writeln!(out, "</ol></section>");
+    if let Some(ref ca) = doc.s3_ca_cert_path {
+        let _ = writeln!(
+            out,
+            "<li>{} <code>{}</code> {}</li>",
+            if is_de {
+                "Eigenes S3-CA-Zertifikat (PEM):"
+            } else {
+                "Custom S3 CA Bundle (PEM):"
+            },
+            html_escape(ca),
+            if is_de {
+                "auf das Zielsystem kopieren und per <code>--s3-ca-cert</code> (oder <code>DB2WORM_S3_CA_CERT</code>) an <code>db2worm-restore</code> übergeben."
+            } else {
+                "— copy onto the replacement host and pass via <code>--s3-ca-cert</code> (or <code>DB2WORM_S3_CA_CERT</code>) to <code>db2worm-restore</code>."
+            }
+        );
+    }
+    let _ = writeln!(out, "</ol>");
+    if doc.has_pg_physical_pitr {
+        let _ = writeln!(
+            out,
+            "<div class=\"notice\" role=\"note\"><strong>{}</strong> {}</div>",
+            if is_de {
+                "PostgreSQL Physisches PITR (pg_basebackup + WAL):"
+            } else {
+                "PostgreSQL Physical PITR (pg_basebackup + WAL):"
+            },
+            if is_de {
+                "Führe <code>db2worm-restore ... prepare --engine postgres --database &lt;cluster&gt; [--stop-at &lt;UTC&gt;] --output-dir ./restore-kit</code> aus, prüfe das erzeugte <code>restore-pitr.sh</code> / <code>restore-pitr.ps1</code> (inkl. <code>basebackup/</code>, <code>wal_archive/</code>, kanonischer Pfade und aller <code>&lt;oid&gt;.tar</code>-Tablespaces), führe es gegen ein leeres Offline-<code>PGDATA</code> aus und aktiviere nach dem Go-Live <code>archive_command</code> (<code>db2wormd archive-wal</code>) wieder."
+            } else {
+                "Run <code>db2worm-restore ... prepare --engine postgres --database &lt;cluster&gt; [--stop-at &lt;UTC&gt;] --output-dir ./restore-kit</code>, inspect and execute the generated <code>restore-pitr.sh</code> / <code>restore-pitr.ps1</code> (containing <code>basebackup/</code>, <code>wal_archive/</code>, canonical absolute paths, and all <code>&lt;oid&gt;.tar</code> tablespaces) into an empty offline <code>PGDATA</code>, and re-enable <code>archive_command</code> (<code>db2wormd archive-wal</code>) after cutover."
+            }
+        );
+    }
+    let _ = writeln!(out, "</section>");
 
     if !doc.alert_channels_summary.is_empty() {
         let _ = write!(
@@ -1657,6 +1808,7 @@ mod tests {
             assert!(rendered.contains(&expected_fp));
             assert!(rendered.contains(&expected_lower_fp));
             assert!(rendered.contains(&expected_job_fp));
+            assert!(rendered.contains("LZLab Beta"));
             assert!(rendered.contains("--lzlab-bin"));
             assert!(rendered.contains("--lzlab-sha256"));
             assert!(rendered.contains("db2worm-restore"));
@@ -1776,5 +1928,53 @@ mod tests {
         assert!(
             render_recovery_sheet_html(&degraded, Locale::De).contains("KATALOG UNVOLLSTÄNDIG")
         );
+
+        // S3 custom CA cert + PostgreSQL physical PITR + per-DB exact worm_lock_until_utc rendering
+        let mut pitr_s3_cfg = s3_cfg.clone();
+        pitr_s3_cfg.storage.s3_ca_cert_path = Some(PathBuf::from("/etc/db2worm/certs/corp-ca.pem"));
+        pitr_s3_cfg.databases.push(DatabaseTargetConfig {
+            name: "pg_cluster".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            username: Some("db2worm_backup".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            pg_backup_mode: PostgreSqlBackupMode::PhysicalBaseAndWal,
+            sql_compress: false,
+            enabled: true,
+        });
+        let mut pitr_doc = generate_recovery_sheet_with_env(
+            &pitr_s3_cfg,
+            Path::new("/etc/db2worm/db2worm.toml"),
+            None,
+            now,
+            Locale::En,
+            |_| None,
+        );
+        assert_eq!(
+            pitr_doc.s3_ca_cert_path.as_deref(),
+            Some("/etc/db2worm/certs/corp-ca.pem")
+        );
+        assert!(pitr_doc.has_pg_physical_pitr);
+        pitr_doc.databases[0].worm_lock_until_utc = Some(now + chrono::Duration::days(30));
+        for rendered in [
+            render_recovery_sheet_markdown(&pitr_doc, Locale::En),
+            render_recovery_sheet_markdown(&pitr_doc, Locale::De),
+            render_recovery_sheet_html(&pitr_doc, Locale::En),
+            render_recovery_sheet_html(&pitr_doc, Locale::De),
+        ] {
+            assert!(rendered.contains("/etc/db2worm/certs/corp-ca.pem"));
+            assert!(rendered.contains("restore-pitr.sh"));
+            assert!(rendered.contains("archive-wal"));
+            assert!(rendered.contains("PostgreSql (Physical PITR)"));
+            assert!(rendered.contains("2027-01-20 09:00 UTC"));
+        }
     }
 }

@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::benchmark::CompressionBenchmarkStore;
 use crate::config::DaemonConfig;
+use crate::config_history::list_config_snapshots;
 use crate::doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 use crate::jobs::DatabaseSelectionMode;
 use crate::pipeline::{UploadBenchmarkStore, list_pending_uploads};
@@ -498,19 +499,25 @@ impl SupportRedactor {
                 self.alias_db(label)
             };
             let cat = if reason.contains("no backup manifests found") {
-                "no backup manifests found on NAS"
+                "no backup manifests found on WORM storage"
             } else if reason.contains("latest FULL backup is too old") {
                 "latest FULL backup is too old"
             } else if reason.contains("no FULL backup found") {
-                "no FULL backup found on NAS"
+                "no FULL backup found on WORM storage"
             } else if reason.contains("latest DIFF backup is too old") {
                 "latest DIFF backup is too old"
             } else if reason.contains("no DIFF backup found") {
-                "no DIFF backup found on NAS"
+                "no DIFF backup found on WORM storage"
             } else if reason.contains("latest LOG backup is too old") {
                 "latest LOG backup is too old"
             } else if reason.contains("no LOG backup found") {
-                "no LOG backup found on NAS"
+                "no LOG backup found on WORM storage"
+            } else if reason.contains("PostgreSQL PITR chain stops") && reason.contains("FULL") {
+                "PostgreSQL PITR chain exceeds max FULL age"
+            } else if reason.contains("PostgreSQL PITR commit coverage stops") {
+                "PostgreSQL PITR commit coverage exceeds max LOG age"
+            } else if reason.contains("broken PostgreSQL PITR WAL chain") {
+                "broken PostgreSQL PITR WAL chain"
             } else if reason.contains("recoverable chain stops") && reason.contains("FULL") {
                 "recoverable chain exceeds max FULL age"
             } else if reason.contains("recoverable chain stops") {
@@ -523,26 +530,53 @@ impl SupportRedactor {
             return format!("Database '{target}': {cat}");
         }
         if trimmed.starts_with("Stuck partial upload") {
-            return "Stuck partial upload (.part) found on NAS".to_string();
+            return "Stuck partial upload (.part) found on WORM storage".to_string();
         }
         if trimmed.starts_with("Orphaned archive") {
-            return "Orphaned archive without manifest found on NAS".to_string();
+            return "Orphaned archive without manifest found on WORM storage".to_string();
         }
         if trimmed.starts_with("No backup manifests found") {
             return "No backup manifests found under backup root".to_string();
         }
         if trimmed.starts_with("Degraded parity protection") {
-            return if trimmed.contains("NOT WORM-locked") {
+            return if trimmed.contains("NOT S3 Object Lock COMPLIANCE-protected") {
+                "Degraded parity protection: recovery sidecar not S3 Object Lock COMPLIANCE-protected"
+                    .to_string()
+            } else if trimmed.contains("S3 Object Lock retain-until") {
+                "Degraded parity protection: recovery sidecar S3 Object Lock retain-until shortened"
+                    .to_string()
+            } else if trimmed.contains("NOT WORM-locked") {
                 "Degraded parity protection: recovery sidecar not WORM-locked".to_string()
             } else if trimmed.contains("size mismatch") {
                 "Degraded parity protection: recovery sidecar size mismatch".to_string()
             } else if trimmed.contains("SHA-256 mismatch") {
                 "Degraded parity protection: recovery sidecar SHA-256 mismatch".to_string()
+            } else if trimmed.contains("missing on S3") || trimmed.contains("disappeared on S3") {
+                "Degraded parity protection: recovery sidecar missing on S3".to_string()
             } else if trimmed.contains("missing on NAS") {
                 "Degraded parity protection: recovery sidecar missing on NAS".to_string()
             } else {
                 "Degraded parity protection: recovery sidecar unreadable".to_string()
             };
+        }
+        if trimmed.contains("NOT S3 Object Lock COMPLIANCE-protected") {
+            return if trimmed.starts_with("Manifest ") {
+                "Backup manifest not S3 Object Lock COMPLIANCE-protected after grace period"
+                    .to_string()
+            } else {
+                "Backup archive not S3 Object Lock COMPLIANCE-protected after grace period"
+                    .to_string()
+            };
+        }
+        if trimmed.contains("S3 Object Lock retain-until") {
+            return if trimmed.starts_with("Manifest ") {
+                "Backup manifest S3 Object Lock retain-until earlier than expected".to_string()
+            } else {
+                "Backup archive S3 Object Lock retain-until earlier than expected".to_string()
+            };
+        }
+        if trimmed.contains("disappeared during S3 Object Lock check") {
+            return "Backup manifest disappeared during S3 Object Lock check".to_string();
         }
         if trimmed.contains("NOT WORM-locked") {
             return "Backup archive not WORM-locked after grace period".to_string();
@@ -554,10 +588,13 @@ impl SupportRedactor {
             || trimmed.starts_with("Invalid UTF-8 manifest")
             || trimmed.starts_with("Invalid manifest")
         {
-            return "Invalid or oversized backup manifest on NAS".to_string();
+            return "Invalid or oversized backup manifest on WORM storage".to_string();
         }
         if trimmed.starts_with("Backup server") && trimmed.contains("free space") {
             return "Backup server free space critically low".to_string();
+        }
+        if trimmed.starts_with("S3 backup quota") {
+            return "S3 backup quota nearly full".to_string();
         }
         if trimmed.starts_with("NAS backup quota") {
             return "NAS backup quota nearly full".to_string();
@@ -568,7 +605,7 @@ impl SupportRedactor {
             || lower.contains("size mismatch")
             || lower.contains("corrupt")
         {
-            return "Backup archive integrity or checksum error on NAS".to_string();
+            return "Backup archive integrity or checksum error on WORM storage".to_string();
         }
         "Unclassified watcher problem (details omitted to prevent identifier leakage)".to_string()
     }
@@ -664,6 +701,9 @@ impl SupportRedactor {
         }
         if let Some(ref bucket) = cfg.storage.s3_bucket {
             let _ = self.alias_bucket(bucket);
+        }
+        if let Some(ref ca) = cfg.storage.s3_ca_cert_path {
+            let _ = self.alias_dir(&ca.display().to_string());
         }
         if let Some(ref local) = cfg.storage.local_path {
             let _ = self.alias_dir(&local.display().to_string());
@@ -1517,6 +1557,7 @@ pub struct RedactedStorageSummary {
     pub s3_region: Option<String>,
     pub s3_bucket_alias: Option<String>,
     pub s3_object_lock_mode: Option<String>,
+    pub s3_ca_cert_configured: bool,
     pub subdir_alias: String,
     pub quota_gb: u64,
     pub retention_days: u32,
@@ -1559,6 +1600,7 @@ pub struct RedactedJobSummary {
     pub lzlab_zstd_level: u8,
     pub recovery_parity_k: Option<u8>,
     pub sql_compression: String,
+    pub pg_backup_mode: String,
     pub verify_after_backup: bool,
     pub checksum: bool,
     pub copy_only: bool,
@@ -1667,6 +1709,10 @@ pub struct RedactedStatusDbRow {
     pub latest_diff_utc: Option<DateTime<Utc>>,
     pub latest_log_utc: Option<DateTime<Utc>>,
     pub recoverable_until_utc: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worm_lock_until_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub pg_physical_pitr: bool,
     pub worm_level: String,
 }
 
@@ -1725,6 +1771,10 @@ pub struct SupportBackupEntry {
     pub encrypted: bool,
     pub compression_level: u8,
     pub worm_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worm_lock_until_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub is_pg_pitr: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1861,6 +1911,10 @@ pub struct SupportBundle {
     pub config: RedactedConfigSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_validation_error: Option<String>,
+    #[serde(default)]
+    pub config_history_snapshots_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_history_latest_utc: Option<DateTime<Utc>>,
     pub secret_inventory: Vec<SecretInventoryEntry>,
     pub doctor: Option<DoctorReport>,
     pub status: Option<RedactedStatusSummary>,
@@ -2039,6 +2093,11 @@ fn build_redacted_config(
             .as_deref()
             .map(|b| redactor.alias_bucket(b)),
         s3_object_lock_mode: cfg.storage.s3_object_lock_mode.map(|m| format!("{m:?}")),
+        s3_ca_cert_configured: cfg
+            .storage
+            .s3_ca_cert_path
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty()),
         subdir_alias: if cfg.storage.subdir.trim().eq_ignore_ascii_case("DB2WORM") {
             "DB2WORM".to_string()
         } else {
@@ -2100,6 +2159,7 @@ fn build_redacted_config(
             lzlab_zstd_level: j.compression.lzlab_zstd_level,
             recovery_parity_k: j.compression.recovery_parity_k,
             sql_compression: format!("{:?}", j.options.sql_compression),
+            pg_backup_mode: j.options.pg_backup_mode.as_str().to_string(),
             verify_after_backup: j.options.verify_after_backup,
             checksum: j.options.checksum,
             copy_only: j.options.copy_only,
@@ -2472,6 +2532,8 @@ pub async fn generate_support_bundle(
                     latest_diff_utc: row.latest_diff_utc,
                     latest_log_utc: row.latest_log_utc,
                     recoverable_until_utc: row.recoverable_until_utc,
+                    worm_lock_until_utc: row.worm_lock_until_utc,
+                    pg_physical_pitr: row.pg_physical_pitr,
                     worm_level: row.worm_level,
                 })
                 .collect(),
@@ -2539,6 +2601,8 @@ pub async fn generate_support_bundle(
                         encrypted: m.encrypted,
                         compression_level: m.compression_level,
                         worm_level: format!("{:?}", row.verified_worm_level),
+                        worm_lock_until_utc: m.worm_lock_until_utc,
+                        is_pg_pitr: m.pg_pitr.is_some(),
                     }
                 })
                 .collect();
@@ -2726,6 +2790,9 @@ pub async fn generate_support_bundle(
         .validate()
         .err()
         .map(|e| redactor.redact_text(&e.to_string()));
+    let config_history_snaps = list_config_snapshots(&cfg.data_dir).unwrap_or_default();
+    let config_history_snapshots_count = config_history_snaps.len();
+    let config_history_latest_utc = config_history_snaps.first().map(|s| s.created_at_utc);
     let watcher_status =
         crate::status::load_watcher_status_snapshot(cfg).map(|ws| RedactedWatcherStatus {
             checked_at_utc: ws.checked_at_utc,
@@ -2757,6 +2824,8 @@ pub async fn generate_support_bundle(
         system,
         config,
         config_validation_error,
+        config_history_snapshots_count,
+        config_history_latest_utc,
         secret_inventory,
         doctor,
         status,
@@ -3800,6 +3869,18 @@ mod tests {
             "Invalid manifest 'UnknownCustDb/m.json': syntax error",
             "Backup server (mssql:cust-db01:1433:PayrollInst) free space critically low: 1 GB free (min 50 GB)",
             "NAS backup quota nearly full: 95% used (950 GB of 1000 GB)",
+            "S3 backup quota nearly full: 96% used (960 GB of 1000 GB)",
+            "Database 'UnknownCustDb': PostgreSQL PITR chain stops at 2026-12-01T00:00:00Z, exceeding max FULL age (24h). Next step: Trigger a fresh backup",
+            "Database 'UnknownCustDb': PostgreSQL PITR commit coverage stops at 2026-12-01T00:00:00Z, exceeding max LOG age (30 min). Next step: Verify archive_command",
+            "Database 'UnknownCustDb': broken PostgreSQL PITR WAL chain: missing segment 000000010000000000000004 (SecretFile)",
+            "Manifest 'UnknownCustDb/m.manifest.json' is NOT S3 Object Lock COMPLIANCE-protected (level=Standard) after 15 min grace period",
+            "Archive 'UnknownCustDb_FULL.7z' is NOT S3 Object Lock COMPLIANCE-protected (level=Standard) after 15 min grace period",
+            "Manifest 'UnknownCustDb/m.manifest.json' S3 Object Lock retain-until (2026-12-20T00:00:00Z) is earlier than manifest expectation (2027-01-20T00:00:00Z)",
+            "Archive 'UnknownCustDb_FULL.7z' S3 Object Lock retain-until (2026-12-20T00:00:00Z) is earlier than manifest expectation (2027-01-20T00:00:00Z)",
+            "Manifest 'UnknownCustDb/m.manifest.json' disappeared during S3 Object Lock check",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' is NOT S3 Object Lock COMPLIANCE-protected (level=Standard) after 15 min grace period",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' S3 Object Lock retain-until (2026-12-20T00:00:00Z) is earlier than manifest expectation (2027-01-20T00:00:00Z)",
+            "Degraded parity protection for 'UnknownCustDb_FULL.7z': recovery sidecar 'UnknownCustDb_FULL.7z.lzf' disappeared on S3",
             "Failed to read 'UnknownCustDb_FULL.7z' for checksum verification: IO error",
             "Completely unrecognized watcher alert mentioning SecretHost and UnknownCustDb",
         ];
@@ -3820,6 +3901,41 @@ mod tests {
                 );
             }
         }
+        // Assert S3 lock & PG PITR cases are classified specifically (never misclassified as invalid manifest or unclassified).
+        assert_eq!(
+            r.summarize_watcher_problem(
+                "Manifest 'SecretDb/m.manifest.json' is NOT S3 Object Lock COMPLIANCE-protected (level=Standard) after 15 min grace period"
+            ),
+            "Backup manifest not S3 Object Lock COMPLIANCE-protected after grace period"
+        );
+        assert_eq!(
+            r.summarize_watcher_problem(
+                "Archive 'SecretDb_FULL.7z' S3 Object Lock retain-until (2026-12-20T00:00:00Z) is earlier than manifest expectation (2027-01-20T00:00:00Z)"
+            ),
+            "Backup archive S3 Object Lock retain-until earlier than expected"
+        );
+        assert_eq!(
+            r.summarize_watcher_problem("S3 backup quota nearly full: 96% used"),
+            "S3 backup quota nearly full"
+        );
+        assert!(
+            r.summarize_watcher_problem(
+                "Database 'PgCluster': broken PostgreSQL PITR WAL chain: missing segment 0004"
+            )
+            .ends_with("': broken PostgreSQL PITR WAL chain")
+        );
+
+        let mut cfg_ca = DaemonConfig::default();
+        cfg_ca.storage.s3_ca_cert_path = Some(PathBuf::from("/etc/corp-secret-pki/s3-root.pem"));
+        let mut r_ca = SupportRedactor::new();
+        r_ca.seed_from_config(&cfg_ca);
+        let redacted_ca_log = r_ca.redact_text(
+            "TLS failed loading custom CA /etc/corp-secret-pki/s3-root.pem for S3 endpoint",
+        );
+        assert!(!redacted_ca_log.contains("corp-secret-pki"));
+        assert!(!redacted_ca_log.contains("s3-root.pem"));
+        let cfg_sum = build_redacted_config(&cfg_ca, &mut r_ca);
+        assert!(cfg_sum.storage.s3_ca_cert_configured);
 
         let dir = tempdir().unwrap();
         let data_dir = dir.path().join("data");

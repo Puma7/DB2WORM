@@ -134,6 +134,8 @@ pub(super) async fn dashboard_handler(
                     backup_count: 0,
                     total_archive_bytes: 0,
                     worm_level: WormProtectionLevel::Standard,
+                    worm_lock_until_utc: None,
+                    pg_physical_pitr: false,
                 },
             );
         }
@@ -176,6 +178,8 @@ pub(super) async fn dashboard_handler(
                         backup_count: 0,
                         total_archive_bytes: 0,
                         worm_level: WormProtectionLevel::Standard,
+                        worm_lock_until_utc: None,
+                        pg_physical_pitr: false,
                     },
                 );
             }

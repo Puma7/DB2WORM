@@ -3867,12 +3867,144 @@ mod tests {
             .unwrap();
         assert_eq!(ok_sum.recoverable_until_utc, Some(commit_03));
         assert_eq!(ok_sum.worm_level, WormProtectionLevel::Standard);
+        assert!(ok_sum.pg_physical_pitr);
+        // Standard-level chain must never advertise an exact WORM lock expiry.
+        assert_eq!(ok_sum.worm_lock_until_utc, None);
 
         let broken_sum = sums
             .iter()
             .find(|s| s.database_name == "pg_pitr_broken")
             .unwrap();
         assert_eq!(broken_sum.recoverable_until_utc, None);
+        assert!(!broken_sum.pg_physical_pitr);
+
+        // 3. Verified physical PG chain with exact `worm_lock_until_utc` takes conservative min across base + WALs,
+        //    and switching to a newer logical dump flips `pg_physical_pitr` back to false.
+        let lock_early = now + Duration::days(20);
+        let lock_late = now + Duration::days(30);
+        let mut locked_base = mk_pg(
+            "pg_locked",
+            BackupKind::Full,
+            90,
+            "locked_base.7z",
+            WormProtectionLevel::Verified,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000002".to_string()),
+                stop_wal: Some("000000010000000000000002".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4096),
+            }),
+        );
+        locked_base.worm_lock_until_utc = Some(lock_late);
+        let mut locked_wal = mk_pg(
+            "pg_locked",
+            BackupKind::Log,
+            80,
+            "locked_wal02.wal",
+            WormProtectionLevel::Verified,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000002".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: Some(now - Duration::minutes(80)),
+                total_uncompressed_bytes: None,
+            }),
+        );
+        locked_wal.worm_lock_until_utc = Some(lock_early);
+        store
+            .record_backup("s3-1", "pg_locked/FULL/locked_base.7z", &locked_base)
+            .unwrap();
+        store
+            .record_backup("s3-1", "pg_locked/LOG/locked_wal02.wal", &locked_wal)
+            .unwrap();
+        let sums2 = store.database_summaries().unwrap();
+        let locked_sum = sums2
+            .iter()
+            .find(|s| s.database_name == "pg_locked")
+            .unwrap();
+        assert!(locked_sum.pg_physical_pitr);
+        assert_eq!(locked_sum.worm_lock_until_utc, Some(lock_early));
+
+        // Newer logical pg_dump supersedes physical PITR cleanly.
+        let mut newer_logical = mk_pg(
+            "pg_locked",
+            BackupKind::Full,
+            5,
+            "logical_dump.7z",
+            WormProtectionLevel::Configured,
+            None,
+        );
+        newer_logical.worm_lock_until_utc = Some(lock_late);
+        store
+            .record_backup("s3-1", "pg_locked/FULL/logical_dump.7z", &newer_logical)
+            .unwrap();
+        let sums3 = store.database_summaries().unwrap();
+        let superseded = sums3
+            .iter()
+            .find(|s| s.database_name == "pg_locked")
+            .unwrap();
+        assert!(!superseded.pg_physical_pitr);
+        assert_eq!(superseded.worm_lock_until_utc, Some(lock_late));
+
+        // 4. Legacy MS SQL without LSN headers + mixed exact/legacy `worm_lock_until_utc`:
+        let mut ms_exact = mk_manifest_at(
+            "ms_lock_ok",
+            BackupKind::Full,
+            now - Duration::hours(2),
+            1024,
+            false,
+        );
+        ms_exact.worm_level_at_upload = WormProtectionLevel::Verified;
+        ms_exact.worm_lock_until_utc = Some(lock_early);
+        store
+            .record_backup("nas", "ms_lock_ok/FULL/f.7z", &ms_exact)
+            .unwrap();
+        let mut ms_mixed_full = mk_manifest_at(
+            "ms_lock_mixed",
+            BackupKind::Full,
+            now - Duration::hours(2),
+            1024,
+            false,
+        );
+        ms_mixed_full.worm_level_at_upload = WormProtectionLevel::Verified;
+        ms_mixed_full.worm_lock_until_utc = Some(lock_late);
+        let mut ms_mixed_log = mk_manifest_at(
+            "ms_lock_mixed",
+            BackupKind::Log,
+            now - Duration::hours(1),
+            512,
+            false,
+        );
+        ms_mixed_log.worm_level_at_upload = WormProtectionLevel::Verified;
+        ms_mixed_log.worm_lock_until_utc = None;
+        store
+            .record_backup("nas", "ms_lock_mixed/FULL/f.7z", &ms_mixed_full)
+            .unwrap();
+        store
+            .record_backup("nas", "ms_lock_mixed/LOG/l.7z", &ms_mixed_log)
+            .unwrap();
+        let sums4 = store.database_summaries().unwrap();
+        let s_exact = sums4
+            .iter()
+            .find(|s| s.database_name == "ms_lock_ok")
+            .unwrap();
+        assert_eq!(s_exact.worm_lock_until_utc, Some(lock_early));
+        assert!(!s_exact.pg_physical_pitr);
+        let s_mixed = sums4
+            .iter()
+            .find(|s| s.database_name == "ms_lock_mixed")
+            .unwrap();
+        assert_eq!(
+            s_mixed.worm_lock_until_utc, None,
+            "mixing exact and legacy None lock manifests must fail closed to None"
+        );
     }
 
     trait TempHelper {

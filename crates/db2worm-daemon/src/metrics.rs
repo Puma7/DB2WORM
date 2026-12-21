@@ -273,6 +273,35 @@ pub fn render_prometheus_metrics(
                 }
             }
         }
+
+        if report
+            .databases
+            .iter()
+            .any(|d| d.worm_lock_until_utc.is_some())
+        {
+            let _ = writeln!(
+                out,
+                "# HELP db2worm_database_worm_lock_until_timestamp_seconds Earliest exact per-object WORM lock expiry Unix timestamp across the active recovery chain per database."
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE db2worm_database_worm_lock_until_timestamp_seconds gauge"
+            );
+            for db in &report.databases {
+                if let Some(lock_until) = db.worm_lock_until_utc {
+                    let labels = db_labels(
+                        &db.database_name,
+                        &db.engine,
+                        db.source_id.as_deref().unwrap_or(""),
+                    );
+                    let _ = writeln!(
+                        out,
+                        "db2worm_database_worm_lock_until_timestamp_seconds{{{labels}}} {}",
+                        lock_until.timestamp()
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref rt) = report.last_restore_test {
@@ -386,10 +415,17 @@ pub fn render_prometheus_metrics(
     if let Some(ref ws) = report.watcher_status {
         let _ = writeln!(
             out,
-            "# HELP db2worm_watcher_healthy 1 if the optional db2worm-watch NAS auditor reported healthy."
+            "# HELP db2worm_watcher_healthy 1 if the optional db2worm-watch NAS / S3 auditor reported healthy."
         );
         let _ = writeln!(out, "# TYPE db2worm_watcher_healthy gauge");
         let _ = writeln!(out, "db2worm_watcher_healthy {}", u8::from(ws.healthy));
+
+        let _ = writeln!(
+            out,
+            "# HELP db2worm_watcher_problems_total Active audit problems reported by db2worm-watch."
+        );
+        let _ = writeln!(out, "# TYPE db2worm_watcher_problems_total gauge");
+        let _ = writeln!(out, "db2worm_watcher_problems_total {}", ws.problems.len());
 
         let _ = writeln!(
             out,
@@ -400,6 +436,17 @@ pub fn render_prometheus_metrics(
             out,
             "db2worm_watcher_manifests_total {}",
             ws.manifests_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP db2worm_watcher_worm_immutable_archives Archives actively verified as immutable/WORM-locked by db2worm-watch."
+        );
+        let _ = writeln!(out, "# TYPE db2worm_watcher_worm_immutable_archives gauge");
+        let _ = writeln!(
+            out,
+            "db2worm_watcher_worm_immutable_archives {}",
+            ws.worm_immutable_archives
         );
 
         let _ = writeln!(
@@ -500,6 +547,8 @@ mod tests {
                 latest_diff_utc: Some(now - chrono::Duration::hours(2)),
                 latest_log_utc: Some(now - chrono::Duration::minutes(5)),
                 recoverable_until_utc: Some(now - chrono::Duration::minutes(5)),
+                worm_lock_until_utc: Some(now + chrono::Duration::days(30)),
+                pg_physical_pitr: false,
                 worm_level: "Verified".to_string(),
             }],
             last_restore_test: Some(RestoreTestRecord {
@@ -518,6 +567,9 @@ mod tests {
             standby_state_error: None,
             latest_upload_benchmark: None,
             latest_compression_benchmark: None,
+            s3_ca_cert_path: None,
+            pg_physical_pitr_jobs: 0,
+            config_history_snapshots: 2,
             watcher_status: Some(WatcherStatusSnapshot {
                 checked_at_utc: now - chrono::Duration::minutes(10),
                 manifests_total: 14,
@@ -527,9 +579,9 @@ mod tests {
                 orphaned_archives: 1,
                 degraded_sidecars: 0,
                 total_used_bytes: 250 * GIB,
-                problems: vec![],
-                healthy: true,
-                alert_decision: "none".to_string(),
+                problems: vec!["Orphaned archive".to_string()],
+                healthy: false,
+                alert_decision: "send_new_alert".to_string(),
             }),
             next_runs: vec![],
         };
@@ -564,10 +616,16 @@ mod tests {
         assert!(text.contains("tier=\"log\""));
         assert!(text.contains("db2worm_database_rpo_lag_seconds{"));
         assert!(text.contains("} 300\n"));
+        let expected_lock_ts = (now + chrono::Duration::days(30)).timestamp();
+        assert!(text.contains("db2worm_database_worm_lock_until_timestamp_seconds{"));
+        assert!(text.contains(&format!("}} {expected_lock_ts}\n")));
         assert!(text.contains("db2worm_last_restore_test_passed{database=\"erp\\\"prod\"} 1"));
         assert!(text.contains("db2worm_standby_checkdb_passed{task=\"t1\""));
         assert!(text.contains("db2worm_standby_covered_until_timestamp_seconds{task=\"t1\""));
-        assert!(text.contains("db2worm_watcher_healthy 1"));
+        assert!(text.contains("NAS / S3 auditor"));
+        assert!(text.contains("db2worm_watcher_healthy 0"));
+        assert!(text.contains("db2worm_watcher_problems_total 1"));
+        assert!(text.contains("db2worm_watcher_worm_immutable_archives 14"));
         assert!(text.contains("db2worm_watcher_orphaned_archives 1"));
 
         // Zero-quota, corrupt standby_state.json & empty optional sections branch
