@@ -1,0 +1,1497 @@
+use super::*;
+
+/// Optional RAII guard that removes a staging directory on error ONLY while armed and no
+/// irreplaceable regular `LOG` commit hook has fired. Sharing `committed` via `Arc<AtomicBool>`
+/// ensures even a panic or async cancellation after `BACKUP LOG` never deletes the `.trn` (#13, #20).
+pub(super) struct ConditionalStagingGuard {
+    dir: PathBuf,
+    armed: bool,
+    committed: Arc<AtomicBool>,
+}
+
+impl ConditionalStagingGuard {
+    pub(super) fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            armed: true,
+            committed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(super) fn committed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.committed)
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConditionalStagingGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && !self.committed.load(Ordering::Acquire)
+            && std::fs::remove_dir_all(&self.dir).is_err()
+        {
+            // On Windows, a freshly-killed 7-Zip or aborted SQL Server session may hold a
+            // brief file handle for a few hundred ms; retry briefly so FULL staging cleans up.
+            #[cfg(windows)]
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if std::fs::remove_dir_all(&self.dir).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Per-job pipeline overrides threaded from `BackupJobConfig` (#89).
+#[derive(Debug, Clone)]
+pub struct PipelineExecutionOptions {
+    pub operation_id: Option<OperationId>,
+    pub staging_root_override: Option<PathBuf>,
+    pub archive_format: ArchiveFormat,
+    pub filename_template: Option<String>,
+    pub job_id_slug: Option<String>,
+    pub host_label: Option<String>,
+    pub subfolder_per_database: bool,
+    pub local_backup_copy_dir: Option<PathBuf>,
+    /// Skip redundant per-DB `check_network_gate` / `replay_pending_uploads` when already verified by caller batch.
+    pub preflight_already_verified: bool,
+    /// Optional live coordinator handle for phase/PID/staging progress and cooperative cancellation.
+    pub progress: Option<crate::JobProgressHandle>,
+    /// LZLab 0.7.2 compression profile (`compact`/`lean`/`ratio`) when `archive_format = LzLab` (Beta).
+    pub lzlab_profile: LzLabProfile,
+    /// LZLab 0.7.2 codec preset (`zstd`/`zstd_fast1`/`lz4`) when `archive_format = LzLab` (Beta).
+    pub lzlab_codec: LzLabCodec,
+    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab` (Beta).
+    pub lzlab_zstd_level: u8,
+    /// Optional LZLab parity group size `K` (`8`/`16`/`32`/`64`) generating `.lzf` or `.lzr` sidecar (Beta).
+    pub recovery_parity_k: Option<u8>,
+    /// Optional pre-resolved external LZLab 0.7.2 (CLI 3) binary adapter.
+    pub lzlab: Option<LzLabArchiver>,
+    /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
+    pub override_stuck_part_breaker: bool,
+}
+
+impl Default for PipelineExecutionOptions {
+    fn default() -> Self {
+        Self {
+            operation_id: None,
+            staging_root_override: None,
+            archive_format: ArchiveFormat::SevenZip,
+            filename_template: None,
+            job_id_slug: None,
+            host_label: None,
+            subfolder_per_database: true,
+            local_backup_copy_dir: None,
+            preflight_already_verified: false,
+            progress: None,
+            lzlab_profile: LzLabProfile::Compact,
+            lzlab_codec: LzLabCodec::Zstd,
+            lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
+            recovery_parity_k: None,
+            lzlab: None,
+            override_stuck_part_breaker: false,
+        }
+    }
+}
+
+/// Runs the complete end-to-end DB2WORM backup pipeline:
+/// Network Gate -> Dynamic DiskGuard -> DB Backup -> Hash-Verified 7-Zip/ZIP (or Raw) ->
+/// Atomic WORM Upload -> Optional Local Mirror Copy -> Dual-Check Staging Cleanup -> SQLite Catalog -> Retention.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_backup_pipeline(
+    cfg: &DaemonConfig,
+    producer: &dyn BackupProducer,
+    archiver: &SevenZipArchiver,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    backup_kind: BackupKind,
+    copy_only: bool,
+    estimated_db_bytes: u64,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: &DiskGuardConfig,
+) -> Result<BackupJobOutcome, PipelineError> {
+    execute_backup_pipeline_with_options(
+        cfg,
+        producer,
+        Some(archiver),
+        backend,
+        catalog,
+        database_name,
+        backup_kind,
+        copy_only,
+        estimated_db_bytes,
+        archive_password,
+        observed_worm_level,
+        disk_guard,
+        &PipelineExecutionOptions::default(),
+    )
+    .await
+}
+
+/// Full-featured pipeline entrypoint supporting per-job staging, archive format (`7z` / `zip` / `none`),
+/// filename templates, secondary local backup copies, and batch preflight deduplication (#89).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_backup_pipeline_with_options(
+    cfg: &DaemonConfig,
+    producer: &dyn BackupProducer,
+    archiver: Option<&SevenZipArchiver>,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    backup_kind: BackupKind,
+    copy_only: bool,
+    estimated_db_bytes: u64,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: &DiskGuardConfig,
+    opts: &PipelineExecutionOptions,
+) -> Result<BackupJobOutcome, PipelineError> {
+    let op_id = opts.operation_id.unwrap_or_default();
+    if opts
+        .progress
+        .as_ref()
+        .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return Err(PipelineError::Cancelled);
+    }
+
+    // 1. Network Pre-Flight Gate (TailscaleStrict or OfflineLan)
+    if !opts.preflight_already_verified {
+        let report = check_network_gate(cfg).await?;
+        if let (Some(p), Some(mode)) = (&opts.progress, &report.target_link_mode) {
+            p.set_network_path(Some(mode.summary_label()), mode.is_relayed());
+        }
+    }
+
+    // 1b. Fail-closed encryption & LZLab Beta gates BEFORE touching database or staging disk (#58, #89)
+    if cfg.encrypt_archives {
+        if matches!(
+            opts.archive_format,
+            ArchiveFormat::None | ArchiveFormat::LzLab
+        ) {
+            return Err(PipelineError::UnencryptedArchiveRejected);
+        }
+        if archive_password.is_none_or(|p| p.expose().trim().is_empty()) {
+            return Err(PipelineError::MissingArchivePassword);
+        }
+    }
+    validate_lzlab_job_settings_with_codec(
+        opts.archive_format == ArchiveFormat::LzLab,
+        cfg.encrypt_archives,
+        opts.lzlab_profile,
+        opts.lzlab_codec,
+        opts.lzlab_zstd_level,
+        opts.recovery_parity_k,
+        cfg.lzlab.enabled_beta,
+    )
+    .map_err(PipelineError::Producer)?;
+    let active_lzlab: Option<LzLabArchiver> =
+        if opts.archive_format == ArchiveFormat::LzLab || opts.recovery_parity_k.is_some() {
+            let lz = match opts.lzlab.clone() {
+                Some(lz) => lz,
+                None => resolve_lzlab_archiver(cfg, None, true)
+                    .map_err(PipelineError::Producer)?
+                    .ok_or_else(|| {
+                        PipelineError::Producer(
+                        "LZLab Beta is requested, but no external `lzlab` 0.7.2 CLI is configured"
+                            .to_string(),
+                    )
+                    })?,
+            };
+            ensure_lzlab_self_tested(&cfg.data_dir, &lz)
+                .await
+                .map_err(PipelineError::Producer)?;
+            Some(lz)
+        } else {
+            None
+        };
+
+    // 1c. Before taking a new non-copy-only backup (LOG, DIFF, or FULL), replay any previously
+    // interrupted committed LOG or regular MS SQL FULL base for this DB so LSN and differential
+    // chains remain intact (#20, #115)!
+    if !opts.preflight_already_verified && !copy_only {
+        replay_pending_uploads_with_options(
+            cfg,
+            archiver,
+            backend,
+            catalog,
+            Some(database_name),
+            None,
+            archive_password,
+            observed_worm_level,
+            Some(disk_guard),
+            opts.progress.as_ref(),
+            opts.override_stuck_part_breaker,
+        )
+        .await?;
+    }
+
+    // 2. Dynamic DiskGuard check on an isolated per-DB staging directory (never shared across DBs in a batch, #89, #114)
+    let backup_id = BackupId::new();
+    let staging_base = opts
+        .staging_root_override
+        .clone()
+        .unwrap_or_else(|| cfg.data_dir.join("staging"));
+    let staging_dir = staging_base.join(format!(
+        "{op_id}_{}_{backup_id}",
+        sanitize_identifier(database_name)
+    ));
+    std::fs::create_dir_all(&staging_dir)?;
+    let mut staging_guard = ConditionalStagingGuard::new(staging_dir.clone());
+    // Write deterministic tier marker BEFORE producing files so startup cleanup can safely
+    // remove orphaned FULL/DIFF/COPY_ONLY directories while always preserving irreplaceable LOGs.
+    let marker_payload = StagingMarker {
+        backup_kind,
+        copy_only,
+        operation_id: op_id,
+        created_at_utc: Utc::now(),
+        engine: None,
+    };
+    if let Ok(json) = serde_json::to_string(&marker_payload) {
+        let _ = std::fs::write(staging_dir.join(STAGING_MARKER_FILE), json);
+    }
+
+    struct ProgressScopeGuard(Option<crate::JobProgressHandle>);
+    impl Drop for ProgressScopeGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                p.set_active_pid(None);
+                p.set_staging_dir(None);
+                p.clear_transfer_progress();
+                p.set_protected_phase(None);
+            }
+        }
+    }
+    let _progress_guard = ProgressScopeGuard(opts.progress.clone());
+    if let Some(ref p) = opts.progress {
+        p.set_staging_dir(Some(staging_dir.clone()));
+    }
+
+    let required = required_staging_bytes(estimated_db_bytes, backup_kind, disk_guard);
+    let disk = match check_available_space(&staging_dir, required) {
+        Ok(d) => d,
+        Err(db2worm_core::CoreError::InsufficientDiskSpace {
+            mount,
+            available_bytes,
+            required_bytes,
+        }) => {
+            return Err(PipelineError::InsufficientStagingDisk {
+                mount,
+                available: available_bytes,
+                required: required_bytes,
+            });
+        }
+        Err(err) => {
+            return Err(PipelineError::Core(err));
+        }
+    };
+
+    // 3. Native Database Backup (if native BACKUP fails before commit, `staging_guard` cleans up
+    //    partial `.bak`/`.trn`; once a non-copy-only `BACKUP LOG` commits, `committed_flag` disarms
+    //    cleanup immediately — even on subsequent VERIFYONLY/metadata errors, cancellation, or panic, #13).
+    let committed_flag = staging_guard.committed_flag();
+    let committed_log_path: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let on_irreplaceable_log_committed = |native_path: PathBuf| {
+        committed_flag.store(true, Ordering::Release);
+        if let Ok(mut slot) = committed_log_path.lock() {
+            *slot = Some(native_path);
+        }
+    };
+    let requested_irreplaceable_log = backup_kind == BackupKind::Log && !copy_only;
+    if let Some(ref p) = opts.progress {
+        if p.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
+        if requested_irreplaceable_log {
+            p.set_irreplaceable_log_active(true);
+        }
+        p.set_phase(
+            "sql_backup",
+            Some(format!("{database_name} ({})", backup_kind.as_str())),
+        );
+    }
+    let produce_fut = producer.produce_backup_with_commit_hook(
+        database_name,
+        backup_kind,
+        copy_only,
+        &staging_dir,
+        &on_irreplaceable_log_committed,
+    );
+    let produce_result = if let Some(ref p) = opts.progress
+        && !requested_irreplaceable_log
+    {
+        tokio::select! {
+            biased;
+            () = p.wait_cancelled_while_unprotected() => Err(PipelineError::Cancelled),
+            res = produce_fut => res,
+        }
+    } else {
+        produce_fut.await
+    };
+    let produced = match produce_result {
+        Ok(p) => p,
+        Err(err) => {
+            if committed_flag.load(Ordering::Acquire) {
+                staging_guard.disarm();
+                let preserved_path = committed_log_path.lock().ok().and_then(|s| s.clone());
+                let is_full_base = preserved_path
+                    .as_deref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bak"))
+                    || (backup_kind == BackupKind::Full && !copy_only);
+                let note_path = preserved_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| staging_dir.display().to_string());
+                let (marker_name, audit_action, audit_code, note_body) = if is_full_base {
+                    (
+                        "ATTENTION_REQUIRED_FULL_BASE_COMMITTED.txt",
+                        "backup.full_base_preserved_after_post_backup_failure",
+                        "FULL_BASE_PRESERVED",
+                        format!(
+                            "DB2WORM preserved this staging directory because a regular BACKUP DATABASE (FULL) completed before a later step failed.\n\
+                             Database: {database_name}\n\
+                             Native file: {note_path}\n\
+                             Operation ID: {op_id}\n\
+                             Backup ID: {backup_id}\n\
+                             Error: {err}\n\
+                             Action required: inspect or archive this .bak before deleting; SQL Server already updated the differential base for subsequent DIFF backups.\n"
+                        ),
+                    )
+                } else {
+                    (
+                        "ATTENTION_REQUIRED_LOG_COMMITTED.txt",
+                        "backup.log_preserved_after_post_backup_failure",
+                        "LOG_PRESERVED",
+                        format!(
+                            "DB2WORM preserved this staging directory because BACKUP LOG completed (or timed out after dispatch) before a later step failed.\n\
+                             Database: {database_name}\n\
+                             Native file: {note_path}\n\
+                             Operation ID: {op_id}\n\
+                             Backup ID: {backup_id}\n\
+                             Error: {err}\n\
+                             Action required: inspect the .trn file before deleting; removing it creates an LSN gap.\n"
+                        ),
+                    )
+                };
+                let marker = staging_dir.join(marker_name);
+                let _ = std::fs::write(&marker, note_body);
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        audit_action,
+                        audit_code,
+                        format!(
+                            "Preserved staging dir '{}' for database '{database_name}' after post-commit backup failure: {err}",
+                            staging_dir.display()
+                        ),
+                    ));
+                }
+                warn!(
+                    operation_id = %op_id,
+                    db = database_name,
+                    staging_dir = %staging_dir.display(),
+                    native_file = %note_path,
+                    is_full_base,
+                    error = %err,
+                    "Disarmed staging cleanup because SQL Server already committed an anchor backup; operator attention required (#13)"
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    let now = Utc::now();
+    update_staging_marker_engine(&staging_dir, produced.engine);
+    let is_irreplaceable_log = produced.backup_kind == BackupKind::Log && !produced.is_copy_only;
+    // Regular (non-copy-only) MS SQL FULL backups advance SQL Server's differential base upon commit;
+    // protect them from mid-compression/verification cancellation until published so subsequent DIFFs stay valid.
+    let is_committed_regular_mssql_full = produced.engine == DatabaseEngine::MsSql
+        && produced.backup_kind == BackupKind::Full
+        && !produced.is_copy_only;
+    let is_protected_commit = is_irreplaceable_log || is_committed_regular_mssql_full;
+    if is_irreplaceable_log && let Some(ref p) = opts.progress {
+        p.set_protected_phase(Some(crate::ProtectedCancelPhase::ActiveLog));
+    } else if is_committed_regular_mssql_full && let Some(ref p) = opts.progress {
+        p.set_protected_phase(Some(crate::ProtectedCancelPhase::CommittedRegularFull));
+    } else if !is_protected_commit
+        && opts
+            .progress
+            .as_ref()
+            .is_some_and(crate::JobProgressHandle::is_cancelled)
+    {
+        return Err(PipelineError::Cancelled);
+    }
+    let mut pending_rec = if is_protected_commit {
+        // CRITICAL (#20): SQL Server has already truncated/marked this regular LOG range reusable,
+        // OR a regular MS SQL FULL has already updated the differential base for subsequent DIFFs.
+        // Disarm auto-cleanup and journal durably BEFORE compression disk guards / 7-Zip / upload
+        // so low-disk aborts or NAS outages NEVER delete the committed `.trn`/`.bak` — once space
+        // or storage recovers, pending replay publishes it automatically!
+        staging_guard.disarm();
+        let rec = PendingUploadRecord {
+            backup_id,
+            database_name: produced.database_name.clone(),
+            engine: produced.engine,
+            backup_kind: produced.backup_kind,
+            is_copy_only: produced.is_copy_only,
+            staging_dir: staging_dir.clone(),
+            local_native_path: produced.local_file_path.clone(),
+            original_file_name: produced.original_file_name.clone(),
+            original_size_bytes: produced.original_size_bytes,
+            sidecar_files: produced.sidecar_files.clone(),
+            mssql_lsn: produced.mssql_lsn.clone(),
+            source_id: produced.source_id.clone(),
+            pg_globals_status: produced.pg_globals_status.clone(),
+            archive_format: opts.archive_format,
+            subfolder_per_database: opts.subfolder_per_database,
+            local_archive_path: None,
+            local_recovery_sidecar_path: None,
+            lzlab_profile: opts.lzlab_profile,
+            lzlab_codec: opts.lzlab_codec,
+            lzlab_zstd_level: opts.lzlab_zstd_level,
+            recovery_parity_k: opts.recovery_parity_k,
+            manifest: None,
+            server_free_bytes: disk.available_bytes,
+            created_at_utc: now,
+        };
+        save_pending_record(&cfg.data_dir, &rec)?;
+        Some(rec)
+    } else {
+        None
+    };
+
+    // 4. Hash-verified 7-Zip/ZIP compression (or raw unarchived native file when ArchiveFormat::None, #89)
+    let base_stem = if let Some(ref tmpl) = opts.filename_template {
+        let rendered = render_backup_filename(
+            tmpl,
+            &produced.database_name,
+            produced.backup_kind,
+            opts.host_label
+                .as_deref()
+                .unwrap_or(&cfg.server.server_name),
+            opts.job_id_slug.as_deref().unwrap_or("job"),
+            now,
+        );
+        format!("{rendered}_{backup_id}")
+    } else {
+        format!(
+            "{}_{}_{}_{backup_id}",
+            sanitize_identifier(&produced.database_name),
+            produced.backup_kind.as_str(),
+            now.format("%Y%m%dT%H%M%SZ"),
+        )
+    };
+    let mut v2_archive_codec: Option<ArchiveCodec> = None;
+    let mut v2_original_sha256: Option<String> = None;
+    let mut v2_recovery_sidecar: Option<RecoverySidecarMetadata> = None;
+    let mut local_sidecar_path: Option<PathBuf> = None;
+
+    let (
+        archive_file_name,
+        local_archive_path,
+        packed_size,
+        packed_sha256,
+        packed_encrypted,
+        packed_header_encrypted,
+        packed_level,
+    ) = match opts.archive_format {
+        ArchiveFormat::None => {
+            if cfg.encrypt_archives {
+                return Err(PipelineError::UnencryptedArchiveRejected);
+            }
+            let native_ext = Path::new(&produced.original_file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("bak");
+            let fname = format!("{base_stem}.{native_ext}");
+            let native_path = produced.local_file_path.clone();
+            if let Some(ref p) = opts.progress {
+                p.set_phase("verifying", Some(fname.clone()));
+            }
+            let hash_path = native_path.clone();
+            let cancel_for_hash = (!is_protected_commit)
+                .then(|| {
+                    opts.progress
+                        .as_ref()
+                        .map(|p| p.cancel_handle().cancel_flag())
+                })
+                .flatten();
+            let (sha, size) = match tokio::task::spawn_blocking(move || {
+                sha256_file_with_cancel(&hash_path, cancel_for_hash.as_deref())
+            })
+            .await
+            .map_err(|e| PipelineError::Producer(format!("Hash task join failed: {e}")))??
+            {
+                Some(pair) => pair,
+                None => return Err(PipelineError::Cancelled),
+            };
+            (fname, native_path, size, sha, false, false, 0u8)
+        }
+        ArchiveFormat::LzLab => {
+            if cfg.encrypt_archives {
+                return Err(PipelineError::UnencryptedArchiveRejected);
+            }
+            let lz = active_lzlab.as_ref().ok_or_else(|| {
+                PipelineError::Producer(
+                    "LZLab CLI is required for LZLab (.lzl) archive format".to_string(),
+                )
+            })?;
+            let eff_k = opts.recovery_parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
+            // Enforce conservative `.lzl` + 2×`.lzr` staging space ceiling (and query `lzlab plan`
+            // preflight for exact RAM/disk ceilings) BEFORE spawning `lzlab pack-verified`.
+            let (a_max, r_max) =
+                estimate_lzlab_lzl_and_lzr_upper_bounds(produced.original_size_bytes, eff_k)
+                    .map_err(PipelineError::Producer)?;
+            let plan = lz
+                .plan_pack(
+                    opts.lzlab_profile,
+                    opts.lzlab_codec,
+                    opts.lzlab_zstd_level,
+                    produced.original_size_bytes,
+                    eff_k,
+                )
+                .await
+                .map_err(PipelineError::LzLab)?;
+            let planned_extra = a_max
+                .saturating_add(r_max.saturating_mul(2))
+                .max(plan.extra_disk_bytes);
+            info!(
+                op_id = %op_id,
+                db = %produced.database_name,
+                codec = %plan.codec,
+                estimated_mib = plan.estimated_mib,
+                extra_disk_bytes = plan.extra_disk_bytes,
+                workers = plan.workers,
+                "LZLab 0.7.2 preflight plan verified"
+            );
+            let lz_required = planned_extra
+                .saturating_add(reserve_for_backup_kind(disk_guard, produced.backup_kind));
+            if let Err(err) = check_available_space(&staging_dir, lz_required) {
+                return match err {
+                    db2worm_core::CoreError::InsufficientDiskSpace {
+                        mount,
+                        available_bytes,
+                        required_bytes,
+                    } => Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: required_bytes,
+                    }),
+                    other => Err(PipelineError::Core(other)),
+                };
+            }
+            let lzl_fname = format!("{base_stem}.lzl");
+            let lzr_fname = format!("{base_stem}.lzr");
+            let lzl_path = staging_dir.join(&lzl_fname);
+            let lzr_path = staging_dir.join(&lzr_fname);
+            let on_pid_cb = |pid: Option<u32>| {
+                if let Some(ref p) = opts.progress {
+                    p.set_active_pid(pid);
+                }
+            };
+            let on_phase_cb = |phase: &str| {
+                if let Some(ref p) = opts.progress {
+                    p.set_phase(
+                        phase,
+                        Some(format!(
+                            "{} (LZLab {} {}, K={eff_k})",
+                            produced.database_name,
+                            opts.lzlab_profile.as_str(),
+                            opts.lzlab_codec.cli_token(opts.lzlab_zstd_level),
+                        )),
+                    );
+                }
+            };
+            let emergency_floor = disk_guard.emergency_floor_bytes();
+            let hooks = ArchiveProgressHooks {
+                cancel_flag: (!is_protected_commit)
+                    .then(|| {
+                        opts.progress
+                            .as_ref()
+                            .map(|p| p.cancel_handle().cancel_flag())
+                    })
+                    .flatten(),
+                cancel_notify: (!is_protected_commit)
+                    .then(|| {
+                        opts.progress
+                            .as_ref()
+                            .map(|p| p.cancel_handle().cancel_notify())
+                    })
+                    .flatten(),
+                on_pid: opts
+                    .progress
+                    .as_ref()
+                    .map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
+                on_phase: opts
+                    .progress
+                    .as_ref()
+                    .map(|_| &on_phase_cb as &(dyn Fn(&str) + Send + Sync)),
+                disk_floor: (emergency_floor > 0)
+                    .then_some((staging_dir.as_path(), emergency_floor)),
+            };
+            let packed = match lz
+                .pack_verified_with_codec(
+                    &produced.local_file_path,
+                    &lzl_path,
+                    &lzr_path,
+                    opts.lzlab_profile,
+                    opts.lzlab_codec,
+                    opts.lzlab_zstd_level,
+                    eff_k,
+                    &hooks,
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(LzLabError::Cancelled) => return Err(PipelineError::Cancelled),
+                Err(LzLabError::DiskFloorBreached {
+                    mount,
+                    available_bytes,
+                    floor_bytes,
+                }) => {
+                    return Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: floor_bytes,
+                    });
+                }
+                Err(err) => return Err(PipelineError::LzLab(err)),
+            };
+            v2_archive_codec = Some(ArchiveCodec::LzLabV1);
+            v2_original_sha256 = Some(packed.original_sha256);
+            v2_recovery_sidecar = Some(RecoverySidecarMetadata {
+                file_name: lzr_fname,
+                size_bytes: packed.sidecar_size_bytes,
+                sha256: packed.sidecar_sha256,
+                format: RecoverySidecarFormat::Lzlr01,
+                parity_k: packed.parity_k,
+                tool_version: packed.tool_version,
+                tool_sha256: Some(packed.tool_sha256),
+                status: RecoveryProtectionStatus::Verified,
+            });
+            local_sidecar_path = Some(packed.sidecar_path);
+            (
+                lzl_fname,
+                packed.archive_path,
+                packed.archive_size_bytes,
+                packed.archive_sha256,
+                false,
+                false,
+                opts.lzlab_zstd_level,
+            )
+        }
+        ArchiveFormat::SevenZip | ArchiveFormat::Zip => {
+            let arch = archiver.ok_or_else(|| {
+                PipelineError::Producer(
+                    "7-Zip archiver is required for 7z/zip archive format".to_string(),
+                )
+            })?;
+            // Layer 2 DiskGuard: verify remaining free disk space against the *actual* native
+            // `.bak`/`.dump` size BEFORE 7-Zip starts writing the sibling archive.
+            let mut native_total_bytes = produced.original_size_bytes;
+            for sc in &produced.sidecar_files {
+                if let Ok(m) = std::fs::metadata(sc) {
+                    native_total_bytes = native_total_bytes.saturating_add(m.len());
+                }
+            }
+            let comp_required = required_compression_staging_bytes(
+                native_total_bytes,
+                produced.backup_kind,
+                arch.config().compression_level,
+                disk_guard,
+            );
+            if let Err(err) = check_available_space(&staging_dir, comp_required) {
+                return match err {
+                    db2worm_core::CoreError::InsufficientDiskSpace {
+                        mount,
+                        available_bytes,
+                        required_bytes,
+                    } => Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: required_bytes,
+                    }),
+                    other => Err(PipelineError::Core(other)),
+                };
+            }
+            let ext = match opts.archive_format {
+                ArchiveFormat::Zip => "zip",
+                ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => "7z",
+            };
+            let fname = format!("{base_stem}.{ext}");
+            let out_path = staging_dir.join(&fname);
+            let on_pid_cb = |pid: Option<u32>| {
+                if let Some(ref p) = opts.progress {
+                    p.set_active_pid(pid);
+                }
+            };
+            let on_phase_cb = |phase: &str| {
+                if let Some(ref p) = opts.progress {
+                    p.set_phase(
+                        phase,
+                        Some(format!(
+                            "{} (L{}, {}T)",
+                            produced.database_name,
+                            arch.config().compression_level,
+                            arch.config().max_threads.unwrap_or(2)
+                        )),
+                    );
+                }
+            };
+            let emergency_floor = disk_guard.emergency_floor_bytes();
+            let hooks = ArchiveProgressHooks {
+                cancel_flag: (!is_protected_commit)
+                    .then(|| {
+                        opts.progress
+                            .as_ref()
+                            .map(|p| p.cancel_handle().cancel_flag())
+                    })
+                    .flatten(),
+                cancel_notify: (!is_protected_commit)
+                    .then(|| {
+                        opts.progress
+                            .as_ref()
+                            .map(|p| p.cancel_handle().cancel_notify())
+                    })
+                    .flatten(),
+                on_pid: opts
+                    .progress
+                    .as_ref()
+                    .map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
+                on_phase: opts
+                    .progress
+                    .as_ref()
+                    .map(|_| &on_phase_cb as &(dyn Fn(&str) + Send + Sync)),
+                disk_floor: (emergency_floor > 0)
+                    .then_some((staging_dir.as_path(), emergency_floor)),
+            };
+            let packed = match arch
+                .compress_files_with_hooks(
+                    &produced.local_file_path,
+                    &produced.sidecar_files,
+                    &out_path,
+                    archive_password,
+                    &hooks,
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(ArchiverError::Cancelled) => return Err(PipelineError::Cancelled),
+                Err(ArchiverError::DiskFloorBreached {
+                    mount,
+                    available_bytes,
+                    floor_bytes,
+                }) => {
+                    return Err(PipelineError::InsufficientStagingDisk {
+                        mount,
+                        available: available_bytes,
+                        required: floor_bytes,
+                    });
+                }
+                Err(err) => return Err(PipelineError::Archiver(err)),
+            };
+            if cfg.encrypt_archives && !packed.encrypted {
+                return Err(PipelineError::UnencryptedArchiveRejected);
+            }
+            (
+                fname,
+                packed.archive_path,
+                packed.archive_size_bytes,
+                packed.archive_sha256,
+                packed.encrypted,
+                packed.header_encrypted,
+                packed.compression_level,
+            )
+        }
+    };
+
+    // Path 1 (LZLab 0.7.2 Beta): Attach detached `.lzf` (`LZRF01`) parity protection to an existing
+    // sealed `.7z`/`.zip`/raw backup without touching encryption or modifying the archive bytes.
+    if opts.archive_format != ArchiveFormat::LzLab
+        && let Some(parity_k) = opts.recovery_parity_k
+    {
+        let lz = active_lzlab.as_ref().ok_or_else(|| {
+            PipelineError::Producer(
+                "LZLab CLI is required for .lzf detached parity protection".to_string(),
+            )
+        })?;
+        let est_lzf =
+            estimate_lzlab_lzf_bytes(packed_size, parity_k).map_err(PipelineError::Producer)?;
+        let lzf_required =
+            est_lzf.saturating_add(reserve_for_backup_kind(disk_guard, produced.backup_kind));
+        if let Err(err) = check_available_space(&staging_dir, lzf_required) {
+            return match err {
+                db2worm_core::CoreError::InsufficientDiskSpace {
+                    mount,
+                    available_bytes,
+                    required_bytes,
+                } => Err(PipelineError::InsufficientStagingDisk {
+                    mount,
+                    available: available_bytes,
+                    required: required_bytes,
+                }),
+                other => Err(PipelineError::Core(other)),
+            };
+        }
+        let lzf_fname = format!("{archive_file_name}.lzf");
+        let lzf_path = staging_dir.join(&lzf_fname);
+        let on_pid_cb = |pid: Option<u32>| {
+            if let Some(ref p) = opts.progress {
+                p.set_active_pid(pid);
+            }
+        };
+        let on_phase_cb = |phase: &str| {
+            if let Some(ref p) = opts.progress {
+                p.set_phase(
+                    phase,
+                    Some(format!("{} (.lzf K={parity_k})", produced.database_name)),
+                );
+            }
+        };
+        let emergency_floor = disk_guard.emergency_floor_bytes();
+        let lzf_hooks = ArchiveProgressHooks {
+            cancel_flag: (!is_protected_commit)
+                .then(|| {
+                    opts.progress
+                        .as_ref()
+                        .map(|p| p.cancel_handle().cancel_flag())
+                })
+                .flatten(),
+            cancel_notify: (!is_protected_commit)
+                .then(|| {
+                    opts.progress
+                        .as_ref()
+                        .map(|p| p.cancel_handle().cancel_notify())
+                })
+                .flatten(),
+            on_pid: opts
+                .progress
+                .as_ref()
+                .map(|_| &on_pid_cb as &(dyn Fn(Option<u32>) + Send + Sync)),
+            on_phase: opts
+                .progress
+                .as_ref()
+                .map(|_| &on_phase_cb as &(dyn Fn(&str) + Send + Sync)),
+            disk_floor: (emergency_floor > 0).then_some((staging_dir.as_path(), emergency_floor)),
+        };
+        let sc = match lz
+            .protect_file(
+                &local_archive_path,
+                &lzf_path,
+                parity_k,
+                &packed_sha256,
+                &lzf_hooks,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(LzLabError::Cancelled) => return Err(PipelineError::Cancelled),
+            Err(LzLabError::DiskFloorBreached {
+                mount,
+                available_bytes,
+                floor_bytes,
+            }) => {
+                return Err(PipelineError::InsufficientStagingDisk {
+                    mount,
+                    available: available_bytes,
+                    required: floor_bytes,
+                });
+            }
+            Err(err) => return Err(PipelineError::LzLab(err)),
+        };
+        v2_archive_codec = Some(match opts.archive_format {
+            ArchiveFormat::SevenZip => ArchiveCodec::SevenZip,
+            ArchiveFormat::Zip => ArchiveCodec::Zip,
+            ArchiveFormat::None => ArchiveCodec::None,
+            ArchiveFormat::LzLab => ArchiveCodec::LzLabV1,
+        });
+        if opts.archive_format == ArchiveFormat::None {
+            v2_original_sha256 = Some(packed_sha256.clone());
+        }
+        v2_recovery_sidecar = Some(RecoverySidecarMetadata {
+            file_name: lzf_fname,
+            size_bytes: sc.sidecar_size_bytes,
+            sha256: sc.sidecar_sha256,
+            format: RecoverySidecarFormat::Lzrf01,
+            parity_k: sc.parity_k,
+            tool_version: sc.tool_version,
+            tool_sha256: Some(sc.tool_sha256),
+            status: RecoveryProtectionStatus::Verified,
+        });
+        local_sidecar_path = Some(sc.sidecar_path);
+    }
+
+    // Honest PostgreSQL globals status for `ArchiveFormat::None` / `ArchiveFormat::LzLab`: single-file
+    // uploads do not bundle sibling `globals.sql`, so never claim `Included` when sidecar wasn't uploaded (#115).
+    let effective_pg_globals = match opts.archive_format {
+        ArchiveFormat::None | ArchiveFormat::LzLab
+            if produced.engine == DatabaseEngine::PostgreSql =>
+        {
+            match produced.pg_globals_status {
+                Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords) => {
+                    Some(PgGlobalsStatus::Skipped)
+                }
+                other => other,
+            }
+        }
+        _ => produced.pg_globals_status,
+    };
+
+    let honest_worm = cfg.storage.vendor_profile.clamp_level(observed_worm_level);
+    let schema_version = if v2_archive_codec.is_some() || v2_recovery_sidecar.is_some() {
+        MANIFEST_SCHEMA_VERSION_V2
+    } else {
+        MANIFEST_SCHEMA_VERSION
+    };
+    let mut manifest = BackupManifest {
+        schema_version,
+        backup_id,
+        engine: produced.engine,
+        database_name: produced.database_name.clone(),
+        backup_kind: produced.backup_kind,
+        is_copy_only: produced.is_copy_only,
+        created_at_utc: now,
+        created_at_epoch: now.timestamp(),
+        archive_file_name,
+        archive_size_bytes: packed_size,
+        archive_sha256: packed_sha256,
+        original_file_name: produced.original_file_name,
+        original_size_bytes: produced.original_size_bytes,
+        encrypted: packed_encrypted,
+        header_encrypted: packed_header_encrypted,
+        compression_level: packed_level,
+        server_free_bytes: disk.available_bytes,
+        worm_level_at_upload: honest_worm,
+        mssql_lsn: produced.mssql_lsn,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: produced.source_id,
+        pg_globals_status: effective_pg_globals,
+        archive_codec: v2_archive_codec,
+        original_sha256: v2_original_sha256,
+        recovery_sidecar: v2_recovery_sidecar,
+        lzlab_variant: (v2_archive_codec == Some(ArchiveCodec::LzLabV1)).then_some(
+            LzLabArchiveVariant {
+                profile: opts.lzlab_profile,
+                codec: opts.lzlab_codec,
+            },
+        ),
+        worm_lock_until_utc: initial_worm_lock_until(
+            honest_worm,
+            cfg.storage.worm_lock_days,
+            Utc::now(),
+        ),
+    };
+
+    // Persist the verified archive (+ optional parity sidecar) BEFORE updating `pending_uploads` or
+    // deleting the raw native backup so power loss during WORM upload can never leave a journal
+    // pointing to an unsynced/missing file while the native backup was already removed.
+    let archive_durable = sync_verified_archive_durable(
+        opts.archive_format,
+        &local_archive_path,
+        local_sidecar_path.as_deref(),
+        &produced.local_file_path,
+        op_id,
+        &manifest.database_name,
+    )
+    .await;
+
+    if archive_durable {
+        if let Some(ref mut rec) = pending_rec {
+            rec.local_archive_path = Some(local_archive_path.clone());
+            rec.local_recovery_sidecar_path = local_sidecar_path.clone();
+            rec.manifest = Some(manifest.clone());
+            save_pending_record(&cfg.data_dir, rec)?;
+        }
+        cleanup_native_after_verified_archive(
+            opts.archive_format,
+            &local_archive_path,
+            &produced.local_file_path,
+            &produced.sidecar_files,
+            op_id,
+            &manifest.database_name,
+        );
+    }
+
+    // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> optional sidecar -> .manifest.json)
+    // Atomically cross into ProtectedCancelPhase::Uploading so cancel requests never race into the
+    // upload window and strand a WORM-locked `.part` file.
+    if let Some(ref p) = opts.progress {
+        if !is_protected_commit
+            && !p.try_enter_protected_phase(crate::ProtectedCancelPhase::Uploading)
+        {
+            return Err(PipelineError::Cancelled);
+        }
+        p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
+        if let Some(ref pre_tel) = backend.transport_telemetry().await {
+            p.set_transport_detail(Some(format_transport_telemetry_badge(pre_tel)));
+        }
+    }
+    let upload_opts = UploadOptions {
+        subfolder_per_database: opts.subfolder_per_database,
+        verify_remote_archive_sha256: cfg.storage.remote_verify_mode
+            == RemoteVerifyMode::FullSha256,
+        local_recovery_sidecar_path: local_sidecar_path.clone(),
+        override_stuck_part_breaker: opts.override_stuck_part_breaker,
+        ..Default::default()
+    };
+    let upload_started = Instant::now();
+    let progress_cb =
+        make_transfer_progress_callback(opts.progress.as_ref(), manifest.archive_file_name.clone());
+    let uploaded = upload_backup_atomic_with_progress(
+        backend,
+        &cfg.storage.subdir,
+        &local_archive_path,
+        &manifest,
+        &upload_opts,
+        progress_cb,
+    )
+    .await?;
+    // Propagate server-verified per-object WORM lock status (e.g. S3 Object Lock HEAD
+    // `retain-until-date`) immediately so both the optional secondary local copy and the
+    // SQLite catalog match the published remote `.manifest.json`.
+    let lock_status = match uploaded.verified_worm_status {
+        Some(status) => Some(status),
+        None => backend
+            .verify_artifact_lock_status(&uploaded.archive_rel_path)
+            .await
+            .ok()
+            .flatten(),
+    };
+    let verified_worm = match lock_status {
+        Some(status) => cfg.storage.vendor_profile.clamp_level(status.level),
+        None => honest_worm,
+    };
+    manifest.worm_lock_until_utc = uploaded.published_worm_lock_until_utc;
+    if !matches!(
+        verified_worm,
+        WormProtectionLevel::Configured | WormProtectionLevel::Verified
+    ) {
+        manifest.worm_lock_until_utc = None;
+    } else if manifest.worm_lock_until_utc.is_none() {
+        manifest.worm_lock_until_utc = lock_status.and_then(|s| s.retain_until_utc);
+    }
+    let telemetry = backend.transport_telemetry().await;
+    let transport_badge = telemetry.as_ref().map(format_transport_telemetry_badge);
+    if let Some(ref p) = opts.progress {
+        if let Some(ref badge) = transport_badge {
+            p.set_transport_detail(Some(badge.clone()));
+        }
+        p.clear_transfer_progress();
+    }
+    let upload_elapsed = upload_started.elapsed();
+    let upload_elapsed_ms = upload_elapsed.as_millis() as u64;
+    let upload_throughput = format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
+    info!(
+        operation_id = %op_id,
+        db = %manifest.database_name,
+        archive = %uploaded.archive_rel_path,
+        size_bytes = manifest.archive_size_bytes,
+        upload_elapsed_ms,
+        throughput = %upload_throughput,
+        remote_verify_mode = cfg.storage.remote_verify_mode.as_str(),
+        transport_protocol = telemetry.as_ref().map(|t| t.protocol.as_str()).unwrap_or("generic"),
+        smb_dialect = telemetry.as_ref().and_then(|t| t.dialect.as_deref()).unwrap_or("-"),
+        smb_cipher = telemetry.as_ref().and_then(|t| t.encryption_cipher.as_deref()).unwrap_or("-"),
+        effective_chunk_bytes = telemetry.as_ref().map(|t| t.effective_chunk_bytes).unwrap_or(0),
+        active_streams = telemetry.as_ref().map(|t| t.active_streams).unwrap_or(0),
+        resumes_used = telemetry.as_ref().map(|t| t.resumes_used).unwrap_or(0),
+        "Backup archive upload throughput recorded"
+    );
+
+    // 5b. Optional secondary local backup folder copy: atomic `.part` -> rename on a blocking thread,
+    // strictly best-effort so a full/unmounted USB drive NEVER aborts post-WORM cataloging/cleanup (#89, #115).
+    if let Some(ref local_copy_root) = opts.local_backup_copy_dir {
+        let dest_dir = if opts.subfolder_per_database {
+            local_copy_root
+                .join(sanitize_identifier(&manifest.database_name))
+                .join(manifest.backup_kind.as_str())
+        } else {
+            local_copy_root.join(manifest.backup_kind.as_str())
+        };
+        let src_arch = local_archive_path.clone();
+        let src_sidecar = local_sidecar_path.clone();
+        let dest_sidecar = manifest
+            .recovery_sidecar
+            .as_ref()
+            .map(|sc| dest_dir.join(&sc.file_name));
+        let dest_arch = dest_dir.join(&manifest.archive_file_name);
+        let dest_manifest = dest_dir.join(manifest.manifest_file_name());
+        let manifest_json = manifest.to_pretty_json()?;
+        let copy_op_id = op_id;
+        let copy_res = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+            use std::io::Write;
+            std::fs::create_dir_all(&dest_dir)?;
+            let arch_part = dest_dir.join(format!(
+                ".{}.{copy_op_id}.part",
+                dest_arch
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archive")
+            ));
+            if let Err(err) = std::fs::copy(&src_arch, &arch_part) {
+                let _ = std::fs::remove_file(&arch_part);
+                return Err(err);
+            }
+            if let Err(err) = db2worm_core::atomic_replace_file(&arch_part, &dest_arch) {
+                let _ = std::fs::remove_file(&arch_part);
+                return Err(err);
+            }
+            if let (Some(sc_src), Some(sc_dest)) = (src_sidecar, dest_sidecar) {
+                let sc_part = dest_dir.join(format!(
+                    ".{}.{copy_op_id}.part",
+                    sc_dest
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("sidecar")
+                ));
+                if let Err(err) = std::fs::copy(&sc_src, &sc_part) {
+                    let _ = std::fs::remove_file(&sc_part);
+                    return Err(err);
+                }
+                if let Err(err) = db2worm_core::atomic_replace_file(&sc_part, &sc_dest) {
+                    let _ = std::fs::remove_file(&sc_part);
+                    return Err(err);
+                }
+            }
+            let mf_part = dest_dir.join(format!(
+                ".{}.{copy_op_id}.part",
+                dest_manifest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("manifest.json")
+            ));
+            {
+                let mut f = std::fs::File::create(&mf_part)?;
+                f.write_all(manifest_json.as_bytes())?;
+                f.sync_all()?;
+            }
+            if let Err(err) = db2worm_core::atomic_replace_file(&mf_part, &dest_manifest) {
+                let _ = std::fs::remove_file(&mf_part);
+                return Err(err);
+            }
+            Ok(dest_arch)
+        })
+        .await;
+        match copy_res {
+            Ok(Ok(dest_archive)) => {
+                info!(
+                    operation_id = %op_id,
+                    dest = %dest_archive.display(),
+                    "Copied verified backup & manifest atomically to secondary local backup folder (#89, #115)"
+                );
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    operation_id = %op_id,
+                    error = %err,
+                    "Best-effort secondary local backup copy failed (primary WORM backup is intact)"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    operation_id = %op_id,
+                    error = %err,
+                    "Best-effort secondary local backup copy task join failed"
+                );
+            }
+        }
+    }
+
+    // 6. Dual-Check local staging cleanup (confirm remote archive & manifest size before delete!)
+    if let Some(ref p) = opts.progress {
+        p.set_phase("cleanup", Some(manifest.database_name.clone()));
+    }
+    let remote_archive_size = backend.file_size(&uploaded.archive_rel_path).await?;
+    let remote_manifest_size = backend.file_size(&uploaded.manifest_rel_path).await?;
+    let remote_sidecar_ok = match (
+        uploaded.recovery_sidecar_rel_path.as_deref(),
+        manifest.recovery_sidecar.as_ref(),
+    ) {
+        (Some(sc_rel), Some(sc)) => backend.file_size(sc_rel).await? == Some(sc.size_bytes),
+        (None, None) => true,
+        _ => false,
+    };
+    if remote_archive_size != Some(manifest.archive_size_bytes)
+        || remote_manifest_size.unwrap_or(0) == 0
+        || !remote_sidecar_ok
+    {
+        return Err(PipelineError::RemoteVerificationFailed(
+            uploaded.archive_rel_path,
+        ));
+    }
+    staging_guard.disarm();
+    // Remove pending journal BEFORE staging directory so a crash between calls cannot wedge the LOG chain (#24).
+    if pending_rec.is_some() {
+        let _ = std::fs::remove_file(pending_record_path(&cfg.data_dir, backup_id));
+    }
+    let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
+
+    // 7. Record backup & audit event in reconstructible SQLite catalog (never hold Mutex across `.await`)
+    let (existing, all_manifests, pending_rows) = {
+        let cat = catalog
+            .lock()
+            .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
+        cat.record_backup(
+            &cfg.storage.target_id,
+            &uploaded.archive_rel_path,
+            &manifest,
+        )?;
+        if verified_worm != honest_worm {
+            let _ =
+                cat.update_worm_level(manifest.backup_id, &cfg.storage.target_id, verified_worm);
+        }
+        let transport_suffix = transport_badge
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|b| format!(", transport={b}"))
+            .unwrap_or_default();
+        cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "backup.complete",
+            format!(
+                "{} {} uploaded ({} B in {:.1}s, {}, verify={}, worm={:?}{})",
+                manifest.database_name,
+                manifest.backup_kind.as_str(),
+                manifest.archive_size_bytes,
+                upload_elapsed.as_secs_f64(),
+                upload_throughput,
+                cfg.storage.remote_verify_mode.as_str(),
+                verified_worm,
+                transport_suffix
+            ),
+        ))?;
+        // Read ALL active/pending_delete rows for this DB+target and scope strictly by `(engine, source_id)` (#30, #121)!
+        let matches_source = |m: &BackupManifest| -> bool {
+            if m.engine != manifest.engine {
+                return false;
+            }
+            match (
+                m.source_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                manifest
+                    .source_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                (Some(a), Some(b)) => {
+                    db2worm_core::source_id_key(manifest.engine, a)
+                        == db2worm_core::source_id_key(manifest.engine, b)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        let rows: Vec<_> = cat
+            .list_backups_for_retention(&manifest.database_name, &cfg.storage.target_id)?
+            .into_iter()
+            .filter(|r| r.manifest.engine == manifest.engine && matches_source(&r.manifest))
+            .collect();
+        let pending: Vec<_> = cat
+            .list_pending_deletes(&manifest.database_name, &cfg.storage.target_id)?
+            .into_iter()
+            .filter(|r| r.manifest.engine == manifest.engine && matches_source(&r.manifest))
+            .collect();
+        let manifests: Vec<BackupManifest> = rows.iter().map(|r| r.manifest.clone()).collect();
+        (rows, manifests, pending)
+    };
+
+    // 7b. Run optional post-backup SQL hook ONLY after WORM upload, cleanup, and cataloging succeeded
+    // so a hook error can NEVER delete an already-truncated regular `.trn` (#114)!
+    producer
+        .run_after_backup_hook(&manifest.database_name)
+        .await?;
+
+    // 8. Dependency- & WORM-aware retention sweep with lifecycle reconciliation (#8, #30, #67).
+    // Skip full catalog retention + remote `_worm_probes` listing on frequent `Log` backups unless
+    // there are already `pending_delete` rows to reconcile (FULL/DIFF runs always sweep).
+    let mut retention_deleted = 0usize;
+    let mut retention_aborted_no_fresh_full = false;
+    let should_run_retention = backup_kind != BackupKind::Log || !pending_rows.is_empty();
+    if should_run_retention {
+        let policy = RetentionPolicy {
+            retention_days: cfg.storage.retention_days,
+            worm_lock_days: cfg.storage.worm_lock_days,
+            require_fresh_full_hours: 48,
+        };
+        let ret_plan = plan_retention(&all_manifests, &policy, Utc::now());
+        retention_aborted_no_fresh_full = ret_plan.aborted_no_fresh_full;
+        if ret_plan.aborted_no_fresh_full {
+            warn!(
+                operation_id = %op_id,
+                db = %manifest.database_name,
+                "Retention cleanup skipped for regular backups: no fresh regular FULL within 48h (#67)"
+            );
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "retention.skipped",
+                    format!(
+                        "{}: retention deferred for regular chain (no fresh regular FULL within 48h)",
+                        manifest.database_name
+                    ),
+                ));
+            }
+        }
+
+        // Reconcile previously partial `pending_delete` rows + newly eligible `ret_plan.deletable` rows.
+        // When `aborted_no_fresh_full` is set, only finish removing manifests whose archive is ALREADY gone;
+        // restore any still-present archive back to `LIFECYCLE_ACTIVE` so no intact anchor is deleted (#98).
+        let mut to_purge: Vec<db2worm_catalog::CatalogBackupRow> = Vec::new();
+        let mut purge_ids: std::collections::HashSet<BackupId> = std::collections::HashSet::new();
+        for row in pending_rows {
+            if ret_plan.aborted_no_fresh_full {
+                match backend.file_size(&row.rel_path).await {
+                    Ok(None) => {
+                        purge_ids.insert(row.manifest.backup_id);
+                        to_purge.push(row);
+                    }
+                    Ok(Some(_)) => {
+                        warn!(
+                            path = %row.rel_path,
+                            "Retention aborted (no fresh FULL); restoring still-present pending_delete row to active (#98)"
+                        );
+                        if let Ok(cat) = catalog.lock() {
+                            let _ = cat.mark_backup_lifecycle(
+                                row.manifest.backup_id,
+                                &row.target_id,
+                                LIFECYCLE_ACTIVE,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(path = %row.rel_path, error = %err, "Unable to inspect pending_delete row while retention aborted");
+                    }
+                }
+            } else {
+                purge_ids.insert(row.manifest.backup_id);
+                to_purge.push(row);
+            }
+        }
+        let existing_by_id: std::collections::HashMap<BackupId, usize> = existing
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.manifest.backup_id, i))
+            .collect();
+        for candidate in &ret_plan.deletable {
+            if let Some(&idx) = existing_by_id.get(&candidate.backup_id)
+                && purge_ids.insert(candidate.backup_id)
+            {
+                to_purge.push(existing[idx].clone());
+            }
+        }
+
+        for row in &to_purge {
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.mark_backup_lifecycle(
+                    row.manifest.backup_id,
+                    &row.target_id,
+                    LIFECYCLE_PENDING_DELETE,
+                );
+            }
+            let archive_gone = match backend.delete_all_versions(&row.rel_path).await {
+                Ok(_) | Err(StorageError::NotFound(_)) => true,
+                Err(StorageError::AccessDenied { .. }) => {
+                    // Active WORM compliance lock on NAS — expected, restore to active until lock expires.
+                    warn!(path = %row.rel_path, "Skipping WORM-locked file during retention");
+                    if let Ok(cat) = catalog.lock() {
+                        let _ = cat.mark_backup_lifecycle(
+                            row.manifest.backup_id,
+                            &row.target_id,
+                            LIFECYCLE_ACTIVE,
+                        );
+                    }
+                    false
+                }
+                Err(err) => {
+                    // Any non-NotFound delete failure means the archive may still exist on storage:
+                    // restore `LIFECYCLE_ACTIVE` so catalogs/restores and fresh-full guards remain honest (#98).
+                    warn!(path = %row.rel_path, error = %err, "Retention archive delete failed; restoring lifecycle to active (#98)");
+                    if let Ok(cat) = catalog.lock() {
+                        let _ = cat.mark_backup_lifecycle(
+                            row.manifest.backup_id,
+                            &row.target_id,
+                            LIFECYCLE_ACTIVE,
+                        );
+                    }
+                    false
+                }
+            };
+
+            if archive_gone {
+                let sidecar_gone = if let Some(sc) = row.manifest.recovery_sidecar.as_ref() {
+                    let parent = row.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                    let sidecar_rel = join_rel(parent, &sc.file_name);
+                    match backend.delete_all_versions(&sidecar_rel).await {
+                        Ok(_) | Err(StorageError::NotFound(_)) => true,
+                        Err(StorageError::AccessDenied { .. }) => {
+                            warn!(path = %sidecar_rel, "Recovery sidecar still WORM-locked during retention; keeping pending_delete");
+                            false
+                        }
+                        Err(err) => {
+                            warn!(path = %sidecar_rel, error = %err, "Retention recovery sidecar delete deferred; keeping pending_delete");
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                let manifest_rel =
+                    format!("{}{}", row.rel_path, db2worm_core::MANIFEST_FILE_SUFFIX);
+                let manifest_gone = match backend.delete_all_versions(&manifest_rel).await {
+                    Ok(_) | Err(StorageError::NotFound(_)) => true,
+                    Err(StorageError::AccessDenied { .. }) => {
+                        warn!(path = %manifest_rel, "Manifest still WORM-locked during retention; keeping pending_delete");
+                        false
+                    }
+                    Err(err) => {
+                        warn!(path = %manifest_rel, error = %err, "Retention manifest delete deferred; keeping pending_delete");
+                        false
+                    }
+                };
+                if sidecar_gone && manifest_gone {
+                    if let Ok(cat) = catalog.lock() {
+                        let _ = cat.mark_backup_lifecycle(
+                            row.manifest.backup_id,
+                            &row.target_id,
+                            LIFECYCLE_DELETED,
+                        );
+                    }
+                    retention_deleted += 1;
+                }
+            }
+        }
+
+        // Best-effort cleanup of expired probe/test files in `<subdir>/_worm_probes/` once past WORM & retention windows.
+        let _ = cleanup_expired_worm_probes(backend, cfg, Utc::now()).await;
+    }
+
+    info!(
+        operation_id = %op_id,
+        db = %manifest.database_name,
+        kind = manifest.backup_kind.as_str(),
+        archive = %uploaded.archive_rel_path,
+        retention_deleted,
+        "DB2WORM backup pipeline completed"
+    );
+
+    Ok(BackupJobOutcome {
+        operation_id: op_id,
+        manifest,
+        remote_archive_path: uploaded.archive_rel_path,
+        remote_manifest_path: uploaded.manifest_rel_path,
+        staging_cleaned,
+        retention_deleted,
+        retention_aborted_no_fresh_full,
+    })
+}

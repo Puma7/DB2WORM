@@ -191,6 +191,11 @@ pub fn parse_s3_endpoint(
     endpoint: &str,
     allow_insecure_http: bool,
 ) -> Result<ParsedEndpoint, StorageError> {
+    if endpoint.chars().any(char::is_control) {
+        return Err(StorageError::InvalidPath(format!(
+            "S3 endpoint '{endpoint}' must not contain control characters"
+        )));
+    }
     let url = Url::parse(endpoint.trim())
         .map_err(|e| StorageError::InvalidPath(format!("invalid S3 endpoint '{endpoint}': {e}")))?;
     match url.scheme() {
@@ -220,18 +225,13 @@ pub fn parse_s3_endpoint(
         None => host.to_string(),
     };
     let origin = format!("{}://{host_header}", url.scheme());
-    // `Url::path()` is already percent-encoded; avoid double-encoding `%20` -> `%2520` (#120).
+    // `Url::path()` is already percent-encoded and dot-normalized; avoid double-encoding `%20` -> `%2520` (#120).
     let raw_path = url.path().trim_end_matches('/');
-    let base_path = if raw_path.is_empty() || raw_path == "/" {
+    let base_path = if raw_path.is_empty() {
         String::new()
     } else {
         let mut rebuilt = String::new();
         for seg in raw_path.split('/').filter(|s| !s.is_empty()) {
-            if seg == "." || seg == ".." || seg.chars().any(char::is_control) {
-                return Err(StorageError::InvalidPath(format!(
-                    "S3 endpoint '{endpoint}' contains invalid base path segment '{seg}'"
-                )));
-            }
             rebuilt.push('/');
             rebuilt.push_str(seg);
         }
@@ -3148,5 +3148,61 @@ M2TZpbrIIBaQrhurZGM=
             ca_cert_path: Some(valid),
         });
         assert!(backend.is_ok(), "valid PEM CA bundle should build client");
+    }
+
+    #[test]
+    fn mutation_hardening_covers_endpoint_lock_part_boundaries_and_xml_escape() {
+        // 1. Endpoint control-char rejection before WHATWG URL stripping & root-path handling.
+        assert!(matches!(
+            parse_s3_endpoint("https://s3.example.com/a\nb", false),
+            Err(StorageError::InvalidPath(_))
+        ));
+        let root_ep = parse_s3_endpoint("https://s3.example.com/", false).expect("root ep");
+        assert!(root_ep.base_path.is_empty());
+
+        // 2. `object_lock_headers` MUST NOT emit lock headers when `retention_days == 0`.
+        let zero_ret_backend = S3ObjectLockBackend::new(S3Config {
+            endpoint: "https://s3.example.com".to_string(),
+            region: "us-east-1".to_string(),
+            bucket: "worm".to_string(),
+            prefix: String::new(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: Some(S3ObjectLockMode::Compliance),
+            retention_days: 0,
+            allow_insecure_http: false,
+            multipart_part_size_bytes: 0,
+            ca_cert_path: None,
+        })
+        .expect("backend");
+        assert!(
+            zero_ret_backend
+                .object_lock_headers("DB2WORM/db/FULL/a.7z", Utc::now())
+                .is_empty()
+        );
+
+        // 3. Exact 5 TiB object limit and 5 GiB part-size limit boundaries.
+        assert!(
+            compute_effective_part_size(MAX_S3_OBJECT_BYTES, DEFAULT_S3_MULTIPART_PART_BYTES)
+                .is_ok()
+        );
+        assert!(
+            compute_effective_part_size(MAX_S3_OBJECT_BYTES + 1, DEFAULT_S3_MULTIPART_PART_BYTES)
+                .is_err()
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                compute_effective_part_size(1024, MAX_S3_PART_BYTES as usize).expect("exact 5 GiB"),
+                MAX_S3_PART_BYTES as usize
+            );
+            assert!(compute_effective_part_size(1024, (MAX_S3_PART_BYTES + 1) as usize).is_err());
+            assert!(
+                compute_effective_part_size(1024, (MAX_S3_PART_BYTES + 1024) as usize).is_err()
+            );
+        }
+
+        // 4. `xml_escape_text` escapes all XML special characters accurately.
+        assert_eq!(xml_escape_text(r#"a&b<c>d"e"#), "a&amp;b&lt;c&gt;d&quot;e");
     }
 }

@@ -767,4 +767,155 @@ mod tests {
             "intact-server"
         );
     }
+
+    #[test]
+    fn config_history_redaction_bounds_diff_and_emergency_rescue_branches() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        // 1. `redact_config_for_display` clears SMTP/Telegram secrets and redacts S3/DMS/job/Telegram URLs.
+        let mut rich = sample_cfg(&data_dir, "rich-server", 30);
+        rich.storage.s3_endpoint = Some("https://user:s3pass@s3.example.test/bucket?tok=9".into());
+        rich.notify.dead_man_switch_url =
+            Some("https://hc.example.test/ping/SECRET-DMS-TOKEN".into());
+        rich.notify.smtp = Some(db2worm_notify::SmtpConfig {
+            host: "smtp.example.test".into(),
+            port: 587,
+            username: "alerts".into(),
+            password: Some(db2worm_core::SecretString::new("SMTP_SECRET_PW")),
+            from: "alerts@example.test".into(),
+            to: vec!["ops@example.test".into()],
+            tls_mode: db2worm_notify::SmtpTlsMode::Auto,
+        });
+        rich.notify.telegram = Some(db2worm_notify::TelegramConfig {
+            chat_id: "-100123456".into(),
+            bot_token_env: "DB2WORM_TELEGRAM_BOT_TOKEN".into(),
+            bot_token: Some(db2worm_core::SecretString::new("TG_BOT_SECRET")),
+            api_base_url: Some("https://tg.example.test/bot/SECRET_TG_PATH".into()),
+        });
+        let mut job = crate::jobs::BackupJobConfig::default();
+        job.notifications.dead_man_switch_url =
+            Some("https://dms.example.test/job/SECRET-JOB-TOKEN".into());
+        rich.jobs.push(job);
+
+        let rendered = redact_config_for_display(&rich);
+        for leaked in [
+            "s3pass",
+            "SECRET-DMS-TOKEN",
+            "SMTP_SECRET_PW",
+            "TG_BOT_SECRET",
+            "SECRET_TG_PATH",
+            "SECRET-JOB-TOKEN",
+        ] {
+            assert!(
+                !rendered.contains(leaked),
+                "redacted config must never expose {leaked}"
+            );
+        }
+
+        // 2. `sanitize_reason_slug` handles symbols-only and >28-char reasons cleanly.
+        assert_eq!(sanitize_reason_slug("   ---!!!   "), "save");
+        let long_slug =
+            sanitize_reason_slug("A very long operator change description beyond limit");
+        assert!(long_slug.len() <= 28 && !long_slug.ends_with('-'));
+
+        // 3. `capture_config_snapshot`: empty file -> Ok(None), non-UTF8 -> TomlParse,
+        //    corrupt TOML -> TomlParse, oversized file -> TooLarge.
+        std::fs::write(&cfg_path, "").unwrap();
+        assert!(
+            capture_config_snapshot(&data_dir, &cfg_path, "empty")
+                .unwrap()
+                .is_none()
+        );
+
+        std::fs::write(&cfg_path, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(matches!(
+            capture_config_snapshot(&data_dir, &cfg_path, "non-utf8"),
+            Err(ConfigHistoryError::TomlParse(_))
+        ));
+
+        std::fs::write(&cfg_path, "bind_addr = [unterminated").unwrap();
+        assert!(matches!(
+            capture_config_snapshot(&data_dir, &cfg_path, "corrupt"),
+            Err(ConfigHistoryError::TomlParse(_))
+        ));
+
+        std::fs::write(&cfg_path, vec![b' '; MAX_CONFIG_SNAPSHOT_BYTES + 1]).unwrap();
+        assert!(matches!(
+            capture_config_snapshot(&data_dir, &cfg_path, "too-big"),
+            Err(ConfigHistoryError::TooLarge)
+        ));
+
+        // 4. `list_config_snapshots` ignores subdirs, dotfiles, non-.toml files, invalid IDs,
+        //    and oversized files; `load_config_snapshot` handles non-UTF8 and custom stems.
+        let valid_cfg = sample_cfg(&data_dir, "rescue-source", 30);
+        valid_cfg.save(&cfg_path).unwrap();
+        let snap = capture_config_snapshot(&data_dir, &cfg_path, "baseline")
+            .unwrap()
+            .expect("baseline snapshot");
+
+        let hist_dir = config_history_dir(&data_dir);
+        std::fs::create_dir_all(hist_dir.join("nested_subdir")).unwrap();
+        std::fs::write(hist_dir.join(".hidden.toml"), "ignored").unwrap();
+        std::fs::write(hist_dir.join("readme.txt"), "ignored").unwrap();
+        std::fs::write(hist_dir.join("bad id.toml"), "ignored").unwrap();
+        std::fs::write(
+            hist_dir.join("20261221T000000Z_nonce_huge.toml"),
+            vec![b' '; MAX_CONFIG_SNAPSHOT_BYTES + 1],
+        )
+        .unwrap();
+        let listed = list_config_snapshots(&data_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, snap.id);
+
+        std::fs::write(hist_dir.join("nonutf8_snap.toml"), [0xff, 0xfe]).unwrap();
+        assert!(matches!(
+            load_config_snapshot(&data_dir, "nonutf8_snap"),
+            Err(ConfigHistoryError::TomlParse(_))
+        ));
+
+        let custom_stem = "custom-manual-backup";
+        std::fs::write(
+            hist_dir.join(format!("{custom_stem}.toml")),
+            valid_cfg.to_pretty_toml().unwrap(),
+        )
+        .unwrap();
+        let (custom_meta, _, custom_parsed) = load_config_snapshot(&data_dir, custom_stem).unwrap();
+        assert_eq!(custom_meta.id, custom_stem);
+        assert_eq!(custom_meta.reason, "snapshot");
+        assert_eq!(custom_parsed.server.server_name, "rescue-source");
+
+        // 5. `diff_toml_texts`: trailing removals/additions + linear fallback above MAX_LCS_DIFF_LINES.
+        let tail_diff = diff_toml_texts("a\nb\nc", "a\nd\ne\nf");
+        assert!(tail_diff.iter().any(|l| l.kind == ConfigDiffKind::Context));
+        assert!(tail_diff.iter().any(|l| l.kind == ConfigDiffKind::Removed));
+        assert!(tail_diff.iter().any(|l| l.kind == ConfigDiffKind::Added));
+
+        let rem_tail = diff_toml_texts("x\ny\nz", "x");
+        assert_eq!(
+            rem_tail
+                .iter()
+                .filter(|l| l.kind == ConfigDiffKind::Removed)
+                .count(),
+            2
+        );
+
+        let big_a = "line_a\n".repeat(MAX_LCS_DIFF_LINES + 1);
+        let big_b = "line_b\n".repeat(3);
+        let big_diff = diff_toml_texts(&big_a, &big_b);
+        assert_eq!(big_diff.len(), MAX_LCS_DIFF_LINES + 1 + 3);
+        assert_eq!(big_diff[0].kind, ConfigDiffKind::Removed);
+        assert_eq!(big_diff.last().unwrap().kind, ConfigDiffKind::Added);
+
+        // 6. Emergency rollback succeeds even when live `db2worm.toml` is syntactically broken
+        //    (`pre_rollback_snapshot_saved == false`), and identical-config rollback is a safe no-op save.
+        std::fs::write(&cfg_path, "broken = [toml").unwrap();
+        let rescued = rollback_config_to_snapshot(&data_dir, &cfg_path, Some(&snap.id)).unwrap();
+        assert!(!rescued.pre_rollback_snapshot_saved);
+        assert_eq!(rescued.restored_config.server.server_name, "rescue-source");
+
+        let identical = rollback_config_to_snapshot(&data_dir, &cfg_path, Some(&snap.id)).unwrap();
+        assert!(!identical.pre_rollback_snapshot_saved);
+    }
 }
