@@ -3964,18 +3964,16 @@ mod tests {
         assert!(select_postgres_restore_strategy(&[m_base.clone(), m_wal2.clone()], None).is_err());
 
         // Timeline-history manifest selection deduplicates newer-wins regardless of input order and ignores non-history items
-        let hist_fwd = select_pg_timeline_history_manifests(&[
+        let hist_fwd_input = [
             fake_mssql.clone(),
             m_base.clone(),
             m_bkp_hist.clone(),
             m_hist_old.clone(),
             m_hist_new.clone(),
-        ]);
-        let hist_rev = select_pg_timeline_history_manifests(&[
-            m_hist_new.clone(),
-            m_hist_old.clone(),
-            m_bkp_hist.clone(),
-        ]);
+        ];
+        let hist_rev_input = [m_hist_new.clone(), m_hist_old.clone(), m_bkp_hist.clone()];
+        let hist_fwd = select_pg_timeline_history_manifests(&hist_fwd_input);
+        let hist_rev = select_pg_timeline_history_manifests(&hist_rev_input);
         assert_eq!(hist_fwd.len(), 1);
         assert_eq!(hist_fwd[0].0, "0000000A.history");
         assert_eq!(hist_fwd[0].1.archive_file_name, "h_new.history");

@@ -1784,6 +1784,10 @@ pub async fn archive_postgres_wal_segment_with_backend(
         .await
         .map_err(|e| PipelineError::Producer(format!("WAL hash task join failed: {e}")))??;
 
+    // Resolve the matching PostgreSQL job/source identity BEFORE idempotency/collision lookups so
+    // migrating a cluster label to a new host never collides with or reuses an older host's WALs.
+    let wal_ctx = resolve_pg_wal_job_context(cfg, db_name)?;
+
     // Idempotency & collision check: never silently skip on colliding WAL bytes (e.g. re-initialized
     // cluster reusing a segment name) and always verify remote WORM presence before returning Ok.
     let existing_matches = {
@@ -1796,6 +1800,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
                 row.target_id == cfg.storage.target_id
                     && row.manifest.engine == DatabaseEngine::PostgreSql
                     && row.manifest.backup_kind == BackupKind::Log
+                    && row.manifest.source_id.as_deref() == wal_ctx.source_id.as_deref()
                     && row.manifest.pg_pitr.as_ref().is_some_and(|p| {
                         p.wal_segment_name
                             .as_deref()
@@ -1909,7 +1914,6 @@ pub async fn archive_postgres_wal_segment_with_backend(
         ),
     };
 
-    let wal_ctx = resolve_pg_wal_job_context(cfg, db_name)?;
     if wal_ctx.encrypt
         && matches!(
             wal_ctx.archive_format,

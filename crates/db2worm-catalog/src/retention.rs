@@ -73,9 +73,7 @@ fn protect_pg_pitr_dependencies(
 ) {
     let mut physical_fulls: Vec<(&BackupManifest, u32, String, String)> = Vec::new();
     for m in db_manifests {
-        if m.engine == DatabaseEngine::PostgreSql
-            && m.backup_kind == BackupKind::Full
-            && !m.is_copy_only
+        if m.backup_kind == BackupKind::Full
             && let Some(pitr) = &m.pg_pitr
             && let (Some(start_wal), Some(stop_wal)) =
                 (pitr.start_wal.as_deref(), pitr.stop_wal.as_deref())
@@ -259,7 +257,7 @@ pub fn plan_retention(
                 || is_protected_by_worm(m, worm_cutoff, now_utc);
             if is_retained {
                 retained_ids.insert(m.backup_id);
-            } else if !m.is_copy_only {
+            } else if !m.is_copy_only || m.pg_pitr.is_some() {
                 has_expired_regular = true;
                 if m.backup_kind == BackupKind::Log {
                     expired_regular_logs.push(idx);

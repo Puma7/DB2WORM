@@ -510,43 +510,75 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                             &stage_hooks,
                         )
                         .await?;
-                        let sh_script = generate_postgres_pitr_restore_script(
+                        let sh_res = generate_postgres_pitr_restore_script(
                             &kit.base_tar_path,
                             &kit.wal_archive_dir,
                             plan.base_backup.timeline_id,
                             plan.target_utc,
                             &kit.tablespace_tars,
                             false,
-                        )?;
-                        let ps_script = generate_postgres_pitr_restore_script(
+                        );
+                        let ps_res = generate_postgres_pitr_restore_script(
                             &kit.base_tar_path,
                             &kit.wal_archive_dir,
                             plan.base_backup.timeline_id,
                             plan.target_utc,
                             &kit.tablespace_tars,
                             true,
-                        )?;
+                        );
                         let sh_path = output_dir.join("restore-pitr.sh");
                         let ps_path = output_dir.join("restore-pitr.ps1");
-                        std::fs::write(&sh_path, &sh_script)?;
-                        std::fs::write(&ps_path, &ps_script)?;
+                        let mut written_scripts: Vec<String> = Vec::new();
+                        if cfg!(windows) {
+                            let ps_script = ps_res?;
+                            std::fs::write(&ps_path, &ps_script)?;
+                            written_scripts.push(ps_path.display().to_string());
+                            match sh_res {
+                                Ok(sh_script) => {
+                                    std::fs::write(&sh_path, &sh_script)?;
+                                    written_scripts.push(sh_path.display().to_string());
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        operation_id = %op_id,
+                                        error = %err,
+                                        "Skipped alternate POSIX restore-pitr.sh due to path compatibility constraints"
+                                    );
+                                }
+                            }
+                        } else {
+                            let sh_script = sh_res?;
+                            std::fs::write(&sh_path, &sh_script)?;
+                            written_scripts.push(sh_path.display().to_string());
+                            match ps_res {
+                                Ok(ps_script) => {
+                                    std::fs::write(&ps_path, &ps_script)?;
+                                    written_scripts.push(ps_path.display().to_string());
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        operation_id = %op_id,
+                                        error = %err,
+                                        "Skipped alternate Windows restore-pitr.ps1 because canonical Unix path contains cmd.exe metacharacters"
+                                    );
+                                }
+                            }
+                        }
                         info!(
                             operation_id = %op_id,
                             wal_files = kit.wal_files_staged,
                             history_files = kit.history_files_staged,
                             tablespaces = kit.tablespace_tars.len(),
-                            sh = %sh_path.display(),
-                            ps1 = %ps_path.display(),
+                            scripts = %written_scripts.join(", "),
                             "PostgreSQL physical PITR restore kit prepared"
                         );
                         println!(
-                            "PostgreSQL physical PITR kit prepared ({} WAL segment(s), {} history file(s), {} tablespace(s)): {}, {}, and {}",
+                            "PostgreSQL physical PITR kit prepared ({} WAL segment(s), {} history file(s), {} tablespace(s)): {} and {}",
                             kit.wal_files_staged,
                             kit.history_files_staged,
                             kit.tablespace_tars.len(),
                             kit.recovery_signal_path,
-                            sh_path.display(),
-                            ps_path.display()
+                            written_scripts.join(", ")
                         );
                     }
                     PgRestoreStrategy::LogicalDump(manifest) => {

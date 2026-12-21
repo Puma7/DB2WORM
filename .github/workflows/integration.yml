@@ -263,6 +263,11 @@ jobs:
           echo "PostgreSQL 17 Hotspare atomic staging-DB swap + mid-swap crash recovery + amcheck PASSED"
 
           # Live PostgreSQL 17 Physical pg_basebackup + db2wormd archive-wal + db2worm-restore PITR kit
+          # Enable replication authentication in container pg_hba.conf so pg_basebackup can connect over TCP
+          HBA_FILE="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SHOW hba_file;")"
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "COPY (SELECT 'host replication postgres all scram-sha-256') TO PROGRAM 'cat >> ${HBA_FILE}';" \
+            -c "SELECT pg_reload_conf();"
           ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-pitr --action full
           BASE_7Z="$(find "${WORKDIR}/nas/DB2WORM/pg_cluster/FULL" -name '*.7z' | head -n 1)"
           test -n "${BASE_7Z}"

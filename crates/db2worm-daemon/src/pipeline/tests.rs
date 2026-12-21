@@ -3128,7 +3128,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         1
     );
 
-    // 3b. Colliding WAL filename with DIFFERENT bytes (re-initialized cluster) MUST fail closed!
+    // 3b. Colliding WAL filename with DIFFERENT bytes on the SAME source_id MUST fail closed!
     let colliding_wal = wal_dir.join("colliding_wal");
     std::fs::write(&colliding_wal, b"COMPLETELY-DIFFERENT-WAL-BYTES-0123456789").unwrap();
     assert!(
@@ -3148,14 +3148,37 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         .is_err()
     );
 
+    // 3b2. Migrated cluster on a DIFFERENT host reusing the same cluster label + WAL filename
+    // MUST NOT collide with or skip due to the old host's WAL row!
+    let mut migrated_cfg = cfg.clone();
+    migrated_cfg.databases[0].host = "10.0.0.99".to_string();
+    let migrated_out = archive_postgres_wal_segment_with_backend(
+        &migrated_cfg,
+        &backend,
+        None,
+        &catalog,
+        &colliding_wal,
+        wal_name,
+        "pg_cluster",
+        None,
+        WormProtectionLevel::Configured,
+        OperationId::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!migrated_out.already_archived);
+    assert_ne!(migrated_out.backup_id, first.backup_id);
+
     // 3c. Stale local catalog row whose remote artifact was removed MUST re-archive cleanly (never false Ok).
     let remote_rel = catalog
         .lock()
         .unwrap()
         .list_all_active_for_database("pg_cluster")
-        .unwrap()[0]
-        .rel_path
-        .clone();
+        .unwrap()
+        .into_iter()
+        .find(|r| r.manifest.backup_id == first.backup_id.unwrap())
+        .unwrap()
+        .rel_path;
     std::fs::remove_file(nas_dir.join(&remote_rel)).unwrap();
     let repaired = archive_postgres_wal_segment_with_backend(
         &cfg,

@@ -3427,6 +3427,44 @@ mod tests {
         assert!(!del2.contains(&wal03_bridge.backup_id));
         assert!(!del2.contains(&wal04_bridge.backup_id));
         assert_eq!(plan2.protected_by_chain, 3);
+
+        // Scenario 3: Copy-only physical PostgreSQL basebackup (Test mode / `copy_only = true`)
+        // is STILL protected when a retained WAL segment depends on it, even if NO regular expired
+        // backups exist!
+        let mut expired_copy_only_base = expired_anchor_base.clone();
+        expired_copy_only_base.backup_id = BackupId::new();
+        expired_copy_only_base.is_copy_only = true;
+        let mut fresh_copy_only_base = mk_pg(
+            BackupKind::Full,
+            2,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000010".to_string()),
+                stop_wal: Some("000000010000000000000010".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4096),
+            },
+        );
+        fresh_copy_only_base.is_copy_only = true;
+        let plan3 = plan_retention(
+            &[
+                expired_copy_only_base.clone(),
+                wal05_retained.clone(),
+                fresh_copy_only_base.clone(),
+            ],
+            &policy,
+            now,
+        );
+        assert!(
+            !plan3
+                .deletable
+                .iter()
+                .any(|m| m.backup_id == expired_copy_only_base.backup_id)
+        );
+        assert_eq!(plan3.protected_by_chain, 1);
     }
 
     trait TempHelper {
