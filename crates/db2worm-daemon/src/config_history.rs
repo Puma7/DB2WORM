@@ -783,7 +783,7 @@ mod tests {
             host: "smtp.example.test".into(),
             port: 587,
             username: "alerts".into(),
-            password: Some(db2worm_core::SecretString::new("SMTP_SECRET_PW".into())),
+            password: Some(db2worm_core::SecretString::new("SMTP_SECRET_PW")),
             from: "alerts@example.test".into(),
             to: vec!["ops@example.test".into()],
             tls_mode: db2worm_notify::SmtpTlsMode::Auto,
@@ -791,7 +791,7 @@ mod tests {
         rich.notify.telegram = Some(db2worm_notify::TelegramConfig {
             chat_id: "-100123456".into(),
             bot_token_env: "DB2WORM_TELEGRAM_BOT_TOKEN".into(),
-            bot_token: Some(db2worm_core::SecretString::new("TG_BOT_SECRET".into())),
+            bot_token: Some(db2worm_core::SecretString::new("TG_BOT_SECRET")),
             api_base_url: Some("https://tg.example.test/bot/SECRET_TG_PATH".into()),
         });
         let mut job = crate::jobs::BackupJobConfig::default();
