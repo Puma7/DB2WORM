@@ -54,6 +54,18 @@ pub trait StandbyTargetExecutor: Send + Sync {
     ) -> Result<PgTargetDbOwnership, String> {
         Ok(PgTargetDbOwnership::Foreign)
     }
+    /// Whether `db_name` exists, was created by DB2WORM, and was written to since the last sync.
+    async fn query_postgres_hotspare(&self, _db_name: &str) -> Result<PgHotspareStatus, String> {
+        Ok(PgHotspareStatus::Foreign)
+    }
+    /// Marks a freshly synced mirror as created by DB2WORM.
+    async fn mark_postgres_hotspare(&self, _db_name: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Removes the mark of a promoted mirror, so no later task takes it for its own.
+    async fn release_postgres_hotspare(&self, _db_name: &str) -> Result<(), String> {
+        Ok(())
+    }
     async fn restore_and_verify_postgres(
         &self,
         target_db: &str,
@@ -921,13 +933,6 @@ async fn execute_single_mssql_standby_db_with_progress(
         }
     };
 
-    let full_step = &plan.steps[0];
-    let latest_step = plan.steps.last().unwrap_or(full_step);
-    let latest_backup_id = manifests
-        .iter()
-        .find(|m| m.archive_file_name == latest_step.file_path)
-        .map(|m| m.backup_id.to_string());
-
     let db_state = match executor.query_mssql_db_state(target_db).await {
         Ok(s) => s,
         Err(err) => {
@@ -949,6 +954,31 @@ async fn execute_single_mssql_standby_db_with_progress(
             };
         }
     };
+
+    // CHECKDB always verifies the newest chain, the mirror itself may keep following its own FULL.
+    let newest_plan = plan;
+    let followed = prev_state
+        .as_ref()
+        .filter(|_| task.restore_mode != RestoreMirrorMode::Recovery)
+        .and_then(|prev| follow_seeded_chain(manifests, &newest_plan, prev, now_utc))
+        .filter(|p| {
+            !matches!(
+                plan_incremental_standby_sync(
+                    p,
+                    prev_state.as_ref(),
+                    db_state.clone(),
+                    task.restore_mode,
+                ),
+                StandbySyncDecision::FullReseed { .. }
+            )
+        });
+    let plan = followed.as_ref().unwrap_or(&newest_plan);
+    let full_step = &plan.steps[0];
+    let latest_step = plan.steps.last().unwrap_or(full_step);
+    let latest_backup_id = manifests
+        .iter()
+        .find(|m| m.archive_file_name == latest_step.file_path)
+        .map(|m| m.backup_id.to_string());
 
     if let Some(ref prev) = prev_state
         && opt_eq_ignore_ascii_case(
@@ -987,7 +1017,7 @@ async fn execute_single_mssql_standby_db_with_progress(
     }
 
     let decision = plan_incremental_standby_sync(
-        &plan,
+        plan,
         prev_state.as_ref(),
         db_state.clone(),
         task.restore_mode,
@@ -1260,7 +1290,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                     &task.source_worm_subdir,
                     manifests,
                     Some(manifest_dirs),
-                    &plan,
+                    plan,
                     archiver,
                     archive_password,
                     &sync_dir,
@@ -1506,6 +1536,9 @@ async fn execute_single_mssql_standby_db_with_progress(
         cur_state.covered_until_utc = Some(plan.covered_until_utc);
         cur_state.applied_restore_mode = Some(task.restore_mode);
     }
+    let covered_until_utc = plan.covered_until_utc;
+    let plan = &newest_plan;
+    let full_step = &plan.steps[0];
     cur_state.last_sync_utc = Some(now_utc);
     cur_state.last_applied_steps = applied_steps;
     if has_active_checkdb_failure(&cur_state, &full_step.backup_set_guid) {
@@ -1550,7 +1583,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                     &task.source_worm_subdir,
                     manifests,
                     Some(manifest_dirs),
-                    &plan,
+                    plan,
                     archiver,
                     archive_password,
                     &verify_dir,
@@ -1769,7 +1802,7 @@ async fn execute_single_mssql_standby_db_with_progress(
         target_database: target_db.to_string(),
         sync_action,
         applied_steps,
-        covered_until_utc: Some(plan.covered_until_utc.to_rfc3339()),
+        covered_until_utc: Some(covered_until_utc.to_rfc3339()),
         checkdb_ran,
         checkdb_passed,
         checkdb_summary,
@@ -2042,6 +2075,52 @@ async fn execute_single_postgres_standby_db_with_progress(
         };
     }
 
+    if !up_to_date {
+        let synced_before = !target_changed
+            && prev_state
+                .as_ref()
+                .is_some_and(|p| p.applied_backup_id.is_some());
+        let refusal = match executor.query_postgres_hotspare(target_db).await {
+            Ok(PgHotspareStatus::NotFound | PgHotspareStatus::Managed { written: false }) => None,
+            // Mirrors created before the mark existed.
+            Ok(PgHotspareStatus::Foreign) if synced_before => None,
+            Ok(PgHotspareStatus::Foreign) => Some((
+                "refused_foreign",
+                format!(
+                    "Database '{target_db}' already exists on the target server and was not created by DB2WORM; refusing to overwrite it. Next step: choose another target database name, or drop or rename the existing database."
+                ),
+            )),
+            Ok(PgHotspareStatus::Managed { written: true }) => Some((
+                "refused_promoted",
+                format!(
+                    "Hotspare database '{target_db}' was changed since the last sync, so an application may be using it; refusing to overwrite it. Next step: after a failover, press Promote for this task. If the changes are not needed, drop the database and the next sync rebuilds it."
+                ),
+            )),
+            Err(err) => Some((
+                "error",
+                format!("Failed querying state of target DB '{target_db}': {err}"),
+            )),
+        };
+        if let Some((action, msg)) = refusal {
+            warn!(operation_id = %op_id, task_id = %task.id, db = target_db, reason = %msg, "Refused PostgreSQL hotspare sync");
+            cur_state.last_sync_utc = Some(now_utc);
+            cur_state.last_error = Some(msg.clone());
+            state_store.upsert(cur_state);
+            save_standby_state_logged(state_store, data_dir);
+            return StandbyDbRunResult {
+                source_database: source_db.to_string(),
+                target_database: target_db.to_string(),
+                sync_action: action.to_string(),
+                applied_steps: 0,
+                covered_until_utc: None,
+                checkdb_ran: false,
+                checkdb_passed: None,
+                checkdb_summary: None,
+                error: Some(msg),
+            };
+        }
+    }
+
     let dump_stage_res = stage_and_decrypt_postgres_dump_with_hooks(
         backend,
         &task.source_worm_subdir,
@@ -2142,6 +2221,9 @@ async fn execute_single_postgres_standby_db_with_progress(
             Ok(detail) => {
                 let duration_secs = sync_started.elapsed().as_secs();
                 applied_steps = 1;
+                if let Err(err) = executor.mark_postgres_hotspare(target_db).await {
+                    warn!(operation_id = %op_id, db = target_db, error = %err, "Could not mark the hotspare database; writes to it stay undetected until the next sync");
+                }
                 cur_state.applied_backup_id = Some(latest_id.clone());
                 cur_state.covered_until_utc = Some(manifest.created_at_utc);
                 // Live pg_restore + relation verification already validated this dump; avoid redundant double-restore (#113)!
@@ -2329,7 +2411,8 @@ pub(super) fn record_standby_restore_test(
 }
 
 /// Emergency Disaster-Recovery Failover: promotes MS SQL warm-standby database(s) from
-/// `RESTORING` / `STANDBY` to read-write `ONLINE` (`RESTORE DATABASE [db] WITH RECOVERY`)
+/// `RESTORING` / `STANDBY` to read-write `ONLINE` (`RESTORE DATABASE [db] WITH RECOVERY`;
+/// PostgreSQL mirrors are online already)
 /// and persists a hard `promoted_at_utc` failover fence in `standby_state.json` so subsequent
 /// scheduler polls can NEVER overwrite the promoted production database (#113).
 pub async fn promote_standby_task_with_executor(
@@ -2346,15 +2429,6 @@ pub async fn promote_standby_task_with_executor(
         promoted_dbs: Vec::new(),
         failed_dbs: Vec::new(),
     };
-
-    if target_conn.engine != DatabaseEngine::MsSql {
-        summary.failed_dbs.push((
-            task.id.clone(),
-            "Emergency Promote (WITH RECOVERY) applies only to MS SQL warm-standby databases; PostgreSQL mirrors are already online."
-                .to_string(),
-        ));
-        return summary;
-    }
 
     let mut state_store = match StandbyStateStore::load_checked(data_dir) {
         Ok(store) => store,
@@ -2409,7 +2483,21 @@ pub async fn promote_standby_task_with_executor(
     let promoted_now = Utc::now();
     for db in targets {
         let mut mark_promoted = false;
-        match executor.query_mssql_db_state(&db).await {
+        // PostgreSQL mirrors are already online. Promotion sets the fence that stops further syncs.
+        let db_state = if target_conn.engine == DatabaseEngine::PostgreSql {
+            executor
+                .query_postgres_hotspare(&db)
+                .await
+                .map(|status| match status {
+                    PgHotspareStatus::NotFound => TargetDbState::NotFound,
+                    PgHotspareStatus::Managed { .. } | PgHotspareStatus::Foreign => {
+                        TargetDbState::Online
+                    }
+                })
+        } else {
+            executor.query_mssql_db_state(&db).await
+        };
+        match db_state {
             Ok(TargetDbState::Online) => {
                 summary.promoted_dbs.push(db.clone());
                 mark_promoted = true;
@@ -2417,7 +2505,7 @@ pub async fn promote_standby_task_with_executor(
             Ok(TargetDbState::NotFound) => {
                 summary.failed_dbs.push((
                     db.clone(),
-                    format!("Cannot promote '{db}': database does not exist on target SQL Server"),
+                    format!("Cannot promote '{db}': database does not exist on the target server"),
                 ));
             }
             Ok(state) => {
@@ -2452,7 +2540,9 @@ pub async fn promote_standby_task_with_executor(
             let prefix = format!("{}::", task.id.trim().to_ascii_lowercase());
             let mut matched_any = false;
             for (k, entry) in &mut state_store.entries {
-                if k.starts_with(&prefix) && entry.target_database.eq_ignore_ascii_case(&db) {
+                if k.starts_with(&prefix)
+                    && db2worm_core::db_names_match(target_conn.engine, &entry.target_database, &db)
+                {
                     entry.promoted_at_utc = Some(promoted_now);
                     entry.last_error = None;
                     matched_any = true;
@@ -2460,8 +2550,7 @@ pub async fn promote_standby_task_with_executor(
                 }
             }
             if !matched_any {
-                let mut fenced =
-                    StandbyDbState::empty(&task.id, &db, &db, &db, DatabaseEngine::MsSql);
+                let mut fenced = StandbyDbState::empty(&task.id, &db, &db, &db, target_conn.engine);
                 fenced.promoted_at_utc = Some(promoted_now);
                 state_store.upsert(fenced);
                 state_dirty = true;
@@ -2471,6 +2560,13 @@ pub async fn promote_standby_task_with_executor(
 
     if state_dirty {
         save_standby_state_logged(&state_store, data_dir);
+    }
+    if target_conn.engine == DatabaseEngine::PostgreSql {
+        for db in &summary.promoted_dbs {
+            if let Err(err) = executor.release_postgres_hotspare(db).await {
+                warn!(operation_id = %op_id, db = %db, error = %err, "Could not remove the hotspare mark from the promoted database");
+            }
+        }
     }
 
     summary

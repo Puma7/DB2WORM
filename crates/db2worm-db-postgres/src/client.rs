@@ -1338,6 +1338,124 @@ pub async fn query_postgres_db_ownership(
     Ok(parse_pg_target_db_ownership(&stdout))
 }
 
+/// Prefix of the comment on a hotspare that DB2WORM keeps in sync. The number behind it is the
+/// row-change counter right after the last sync.
+pub const PG_HOTSPARE_LIVE_COMMENT_PREFIX: &str = "DB2WORM_MANAGED_HOTSPARE writes=";
+
+/// State of a hotspare target database before the next sync replaces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgHotspareStatus {
+    NotFound,
+    /// Created by DB2WORM. `written` means rows changed since the last sync.
+    Managed {
+        written: bool,
+    },
+    Foreign,
+}
+
+/// Returns the row-change counter from the comment of a DB2WORM hotspare.
+#[must_use]
+pub fn parse_pg_hotspare_write_mark(comment: &str) -> Option<u64> {
+    comment
+        .trim()
+        .strip_prefix(PG_HOTSPARE_LIVE_COMMENT_PREFIX)?
+        .parse()
+        .ok()
+}
+
+/// Counts row changes in the user tables of `target_db`. Vacuum and analyze do not change it.
+async fn query_pg_user_writes(cfg: &PgConfig, target_db: &str) -> Result<u64, PgError> {
+    cfg.validate()?;
+    validate_pg_database_name(target_db)?;
+    let args = vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        target_db.to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "-t".to_string(),
+        "-A".to_string(),
+        "-c".to_string(),
+        "SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint FROM pg_stat_user_tables;"
+            .to_string(),
+    ];
+    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    stdout.trim().parse().map_err(|_| {
+        PgError::InvalidConfig(format!(
+            "Unexpected write counter '{}' for database '{target_db}'",
+            stdout.trim()
+        ))
+    })
+}
+
+/// Queries whether `target_db` exists, was created by DB2WORM and was written to since the last sync.
+pub async fn query_postgres_hotspare(
+    cfg: &PgConfig,
+    target_db: &str,
+) -> Result<PgHotspareStatus, PgError> {
+    let comment = query_postgres_db_comment_raw(cfg, target_db).await?;
+    if let Some(synced) = parse_pg_hotspare_write_mark(&comment) {
+        // A crash of the target server resets the counter, so only a higher value proves writes.
+        let written = query_pg_user_writes(cfg, target_db).await? > synced;
+        return Ok(PgHotspareStatus::Managed { written });
+    }
+    Ok(match parse_pg_hotspare_slot_state(&comment) {
+        PgHotspareSlotState::NotFound => PgHotspareStatus::NotFound,
+        PgHotspareSlotState::ManagedStage | PgHotspareSlotState::ManagedSwapOld => {
+            PgHotspareStatus::Managed { written: false }
+        }
+        PgHotspareSlotState::OtherExisting => PgHotspareStatus::Foreign,
+    })
+}
+
+/// Marks a freshly synced hotspare together with its current row-change counter.
+pub async fn mark_postgres_hotspare(cfg: &PgConfig, target_db: &str) -> Result<(), PgError> {
+    // The sessions of pg_restore report their statistics with a short delay.
+    let mut writes = query_pg_user_writes(cfg, target_db).await?;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = query_pg_user_writes(cfg, target_db).await?;
+        if now == writes {
+            break;
+        }
+        writes = now;
+    }
+    set_pg_database_comment(
+        cfg,
+        target_db,
+        Some(&format!("{PG_HOTSPARE_LIVE_COMMENT_PREFIX}{writes}")),
+    )
+    .await
+}
+
+/// Removes the hotspare mark of a promoted database. Other comments stay untouched.
+pub async fn release_postgres_hotspare(cfg: &PgConfig, target_db: &str) -> Result<(), PgError> {
+    let comment = query_postgres_db_comment_raw(cfg, target_db).await?;
+    if parse_pg_hotspare_write_mark(&comment).is_none() {
+        return Ok(());
+    }
+    set_pg_database_comment(cfg, target_db, None).await
+}
+
+async fn set_pg_database_comment(
+    cfg: &PgConfig,
+    target_db: &str,
+    comment: Option<&str>,
+) -> Result<(), PgError> {
+    let ident = target_db.replace('"', "\"\"");
+    let value = comment.map_or_else(
+        || "NULL".to_string(),
+        |c| format!("'{}'", c.replace('\'', "''")),
+    );
+    run_psql_admin_sql(cfg, &format!("COMMENT ON DATABASE \"{ident}\" IS {value};")).await
+}
+
 async fn query_postgres_hotspare_slot_state(
     cfg: &PgConfig,
     target_db: &str,
@@ -1665,8 +1783,11 @@ pub async fn restore_database_and_verify(
     // BEFORE renaming `target -> old` so `old_db` atomically inherits the recovery marker the
     // instant the rename commits (zero unmarked race window if the daemon crashes mid-swap).
     terminate_pg_database_sessions(cfg, &stage_db).await;
-    let current_target_state = query_postgres_hotspare_slot_state(cfg, target_db).await?;
-    if current_target_state != PgHotspareSlotState::NotFound {
+    let current_comment = query_postgres_db_comment_raw(cfg, target_db).await?;
+    // Keeps the hotspare mark when the swap fails and the previous database stays live.
+    let kept_mark =
+        parse_pg_hotspare_write_mark(&current_comment).map(|_| current_comment.trim().to_string());
+    if parse_pg_hotspare_slot_state(&current_comment) != PgHotspareSlotState::NotFound {
         if !overwrite_existing {
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(PgError::InvalidConfig(format!(
@@ -1691,11 +1812,7 @@ pub async fn restore_database_and_verify(
         )
         .await
         {
-            let _ = run_psql_admin_sql(
-                cfg,
-                &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
-            )
-            .await;
+            let _ = set_pg_database_comment(cfg, target_db, kept_mark.as_deref()).await;
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(err);
         }
@@ -1711,11 +1828,7 @@ pub async fn restore_database_and_verify(
                 &format!("ALTER DATABASE {quoted_old} RENAME TO {quoted_target};"),
             )
             .await;
-            let _ = run_psql_admin_sql(
-                cfg,
-                &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
-            )
-            .await;
+            let _ = set_pg_database_comment(cfg, target_db, kept_mark.as_deref()).await;
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(err);
         }

@@ -925,8 +925,8 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                 RestoreMirrorMode::Standby => "standby",
             }
             .to_string();
-            let can_promote = is_mssql
-                && matches!(
+            let can_promote = !is_mssql
+                || matches!(
                     t.restore_mode,
                     RestoreMirrorMode::NoRecovery | RestoreMirrorMode::Standby
                 );
@@ -1039,10 +1039,35 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                 last_checkdb_badge_class,
                 last_checkdb_label,
                 last_error,
-                can_promote,
+                can_promote: can_promote && conn.is_some(),
+                is_mssql,
             }
         })
         .collect()
+}
+
+/// Mode for a form without `restore_mode`: the saved one, else a mirror that follows single LOGs.
+/// `Recovery` on MS SQL restores the complete chain for every LOG, so nobody should get it by accident.
+fn default_restore_mode(
+    cfg: &DaemonConfig,
+    task_id: &str,
+    connection_id: &str,
+) -> RestoreMirrorMode {
+    if let Some(task) = cfg
+        .restore_tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(task_id))
+    {
+        return task.restore_mode;
+    }
+    let is_postgres = cfg.connections.iter().any(|c| {
+        c.id.eq_ignore_ascii_case(connection_id) && c.engine == DatabaseEngine::PostgreSql
+    });
+    if is_postgres {
+        RestoreMirrorMode::Recovery
+    } else {
+        RestoreMirrorMode::Standby
+    }
 }
 
 pub(super) async fn save_restore_task_handler(
@@ -1135,6 +1160,7 @@ pub(super) async fn save_restore_task_handler(
             }
         },
     };
+    let target_connection_id = get_s("target_connection_id").unwrap_or_default();
     let task = RestoreMirrorTaskConfig {
         id: id.clone(),
         name: name.clone(),
@@ -1144,12 +1170,12 @@ pub(super) async fn save_restore_task_handler(
         source_worm_subdir: extract_urlencoded_field(&body, "source_worm_subdir")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| current.storage.subdir.clone()),
-        target_connection_id: get_s("target_connection_id").unwrap_or_default(),
         target_database_name: get_s("target_database_name"),
         restore_mode: RestoreMirrorMode::parse_or_default(
             get_s("restore_mode").as_deref(),
-            RestoreMirrorMode::Recovery,
+            default_restore_mode(&current, &id, &target_connection_id),
         ),
+        target_connection_id,
         relocate_data_dir: get_s("relocate_data_dir").map(PathBuf::from),
         overwrite_existing: get_b("overwrite_existing"),
         run_after_backup: get_b("run_after_backup"),
@@ -1495,11 +1521,11 @@ pub(super) async fn promote_restore_task_handler(
     }
 
     // Dispatch Emergency Failover promote onto JobCoordinator so tab close never interrupts
-    // WITH RECOVERY, execution_lock prevents races with sync polls, and task.enabled is
-    // automatically disabled upon successful promotion (#113, #126).
+    // WITH RECOVERY. It must not wait for running backups: `STANDBY_LOCK` alone prevents races with
+    // sync polls. task.enabled is automatically disabled upon successful promotion (#113, #126).
     let task_id_bg = id.clone();
     let target_db_bg = target_db.clone();
-    let promo_op_id = state.coordinator.spawn_serialized_task(
+    let promo_op_id = state.coordinator.spawn_urgent_task(
         Arc::clone(&state),
         ScheduledAction::RestoreTest,
         format!("promote:{}", id.trim().to_ascii_lowercase()),
@@ -1584,11 +1610,11 @@ pub(super) async fn promote_restore_task_handler(
 
     let msg = match ui_locale {
         Locale::De => format!(
-            "Notfall-Failover (WITH RECOVERY) für '{}' im Hintergrund gestartet (op={promo_op_id}). Status unter /jobs/{promo_op_id} oder Verlauf.",
+            "Notfall-Failover für '{}' im Hintergrund gestartet (op={promo_op_id}). Nur eine laufende Hotspare-Synchronisation hält ihn auf; sie lässt sich unter Backup-Jobs abbrechen. Status unter /jobs/{promo_op_id} oder Verlauf.",
             id
         ),
         Locale::En => format!(
-            "Emergency Failover (WITH RECOVERY) for '{}' started in background (op={promo_op_id}). Track progress at /jobs/{promo_op_id} or History.",
+            "Emergency Failover for '{}' started in background (op={promo_op_id}). Only a running hotspare sync can delay it; cancel that sync under Backup Jobs if needed. Track progress at /jobs/{promo_op_id} or History.",
             id
         ),
     };

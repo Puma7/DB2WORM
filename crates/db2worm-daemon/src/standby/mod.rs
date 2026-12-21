@@ -18,7 +18,7 @@ use db2worm_db_mssql::{
     RestorePlan, TargetDbState, build_mssql_restore_step_sql_with_checksum,
     build_relocate_dest_path, quote_ident, quote_literal,
 };
-use db2worm_db_postgres::PgTargetDbOwnership;
+use db2worm_db_postgres::{PgHotspareStatus, PgTargetDbOwnership};
 use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy, RestoreError,
     RestorePhaseCallback, RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
@@ -44,6 +44,10 @@ const MAX_SCRIPT_OUTPUT_BYTES: u64 = 64 * 1024;
 
 /// Cooldown in hours before retrying a failed isolated `DBCC CHECKDB` / PG check on the same FULL backup (#113).
 const FAILED_CHECKDB_COOLDOWN_HOURS: i64 = 6;
+
+/// Serialises standby syncs with failover promotion: both change the target database and
+/// `standby_state.json`. Promotion takes only this lock, so a long backup never delays it.
+pub(crate) static STANDBY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Deterministic 32-bit FNV-1a hash for bounded disambiguation suffixes.
 fn fnv1a_32(input: &str) -> u32 {
@@ -250,5 +254,6 @@ use self::executor::{
     resolve_mssql_relocate_dirs, step_recovery_for_mode,
 };
 use self::planner::{
-    check_mssql_target_volume_space, has_active_checkdb_failure, opt_eq_ignore_ascii_case,
+    check_mssql_target_volume_space, follow_seeded_chain, has_active_checkdb_failure,
+    opt_eq_ignore_ascii_case,
 };

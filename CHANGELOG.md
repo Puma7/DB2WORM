@@ -9,6 +9,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Retired Databases in the Watcher (`db2worm-watch`, #140):** `--retired-dbs` / `DB2WORM_RETIRED_DBS` names decommissioned databases whose locked backups remain on the target. Their archives and restore chains are still verified, but missing new backups no longer raise an alert.
 
 ### Fixed
+- **PostgreSQL Hotspares Are Never Overwritten After a Failover (`db2worm-daemon`, `db2worm-db-postgres`, #140):** Emergency Failover now works for PostgreSQL and stops further syncs. Even without it, a sync refuses to replace a mirror whose rows changed since the last sync, or a database that DB2WORM did not create.
+- **MS SQL Hotspares in Unexpected States Are Left Alone (`db2worm-daemon`, #140):** RECOVERING, SUSPECT or OFFLINE databases may be promoted ones after a reboot, so they are no longer re-seeded automatically.
+- **A New FULL No Longer Rebuilds the MS SQL Hotspare (`db2worm-daemon`, #140):** The mirror keeps following the LOG chain, so a failover target exists at all times. It is rebuilt only when the chain has a gap or no LOG follows the new FULL for 24 hours.
+- **Failover Does Not Wait for Backups (`db2worm-daemon`, #140):** Emergency Failover starts at once while other jobs run. Only a running hotspare sync delays it.
+- **Nightly CHECKDB Is Caught Up (`db2worm-daemon`, #140):** A check that could not start in its hour because another job was running is caught up within four hours.
+- **Safer Defaults and Hints (`db2worm-daemon`, #140):** Saving a hotspare task without a restore mode keeps the current mode instead of switching to full restores for every LOG. A cutover that fails at the first LOG says what the previous backup tool needs.
 - **No Repeated or Swallowed Watcher Alerts (`db2worm-notify`, `db2worm-watch`, #140):** Operation IDs and WAL segment names no longer turn an unchanged problem into a new alert on every run, and a problem that moves from `'shop_2024'` to `'shop_2025'` is now reported as a new one.
 - **One Broken Channel No Longer Causes an Alert Storm (`db2worm-notify`, `db2worm-daemon`, `db2worm-watch`, #140):** An incident counts as reported once at least one channel delivered it. Errors of the other channels are logged.
 - **Dead-Man's-Switch Recovers After Job Changes (`db2worm-daemon`, #140):** Open incidents of deleted, renamed or disabled jobs and hotspare tasks are closed, so they no longer block the ping forever.

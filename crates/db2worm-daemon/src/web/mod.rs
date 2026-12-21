@@ -1309,6 +1309,7 @@ struct RestoreTaskView {
     last_checkdb_label: String,
     last_error: String,
     can_promote: bool,
+    is_mssql: bool,
 }
 
 struct UiChrome {

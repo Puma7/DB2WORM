@@ -15,9 +15,10 @@ use db2worm_db_mssql::{
 };
 use db2worm_db_postgres::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, DEFAULT_POSTGRES_PORT, PgConfig, PgDatabaseInfo,
-    PgTargetDbOwnership, dump_database_and_verify, dump_globals_with_fallback,
-    extract_pg_backup_manifest_wal_range_from_file, query_postgres_cluster_size_bytes,
-    query_postgres_db_ownership, query_postgres_system_identifier, query_postgres_wal_segment_size,
+    PgHotspareStatus, PgTargetDbOwnership, dump_database_and_verify, dump_globals_with_fallback,
+    extract_pg_backup_manifest_wal_range_from_file, mark_postgres_hotspare,
+    query_postgres_cluster_size_bytes, query_postgres_db_ownership, query_postgres_hotspare,
+    query_postgres_system_identifier, query_postgres_wal_segment_size, release_postgres_hotspare,
     restore_database_and_verify, run_basebackup_and_verify,
 };
 use tracing::{info, warn};
@@ -1336,6 +1337,24 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
     ) -> Result<PgTargetDbOwnership, String> {
         let pg_cfg = self.build_pg_config()?;
         query_postgres_db_ownership(&pg_cfg, db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn query_postgres_hotspare(&self, db_name: &str) -> Result<PgHotspareStatus, String> {
+        query_postgres_hotspare(&self.build_pg_config()?, db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn mark_postgres_hotspare(&self, db_name: &str) -> Result<(), String> {
+        mark_postgres_hotspare(&self.build_pg_config()?, db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn release_postgres_hotspare(&self, db_name: &str) -> Result<(), String> {
+        release_postgres_hotspare(&self.build_pg_config()?, db_name)
             .await
             .map_err(|e| e.to_string())
     }

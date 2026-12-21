@@ -14,21 +14,22 @@ pub use chain::{
     resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
 };
 pub use client::{
-    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER,
-    PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo, PgDumpDatabaseDefinition,
-    PgHotsparePreSwapPlan, PgHotspareSlotState, PgOwnership, PgTargetDbOwnership, PgWalCommitScan,
-    build_pg_basebackup_args, build_pg_dump_args, build_pg_dumpall_globals_args,
-    build_pg_dumpall_globals_no_passwords_args, build_pg_restore_live_args,
-    build_pg_restore_verify_args, build_pg_verifybackup_args, build_psql_cluster_size_args,
-    build_psql_discover_args, check_pg_tool_version, discover_postgres_databases,
-    dump_database_and_verify, dump_globals, dump_globals_with_fallback,
-    extract_pg_backup_manifest_wal_range_from_file, extract_pg_wal_last_commit_utc,
-    is_pg_role_error, parse_pg_cluster_size_bytes, parse_pg_dump_database_definition,
-    parse_pg_hotspare_slot_state, parse_pg_server_major_version, parse_pg_target_db_ownership,
+    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_LIVE_COMMENT_PREFIX,
+    PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER, PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo,
+    PgDumpDatabaseDefinition, PgHotsparePreSwapPlan, PgHotspareSlotState, PgHotspareStatus,
+    PgOwnership, PgTargetDbOwnership, PgWalCommitScan, build_pg_basebackup_args,
+    build_pg_dump_args, build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
+    build_pg_restore_live_args, build_pg_restore_verify_args, build_pg_verifybackup_args,
+    build_psql_cluster_size_args, build_psql_discover_args, check_pg_tool_version,
+    discover_postgres_databases, dump_database_and_verify, dump_globals,
+    dump_globals_with_fallback, extract_pg_backup_manifest_wal_range_from_file,
+    extract_pg_wal_last_commit_utc, is_pg_role_error, mark_postgres_hotspare,
+    parse_pg_cluster_size_bytes, parse_pg_dump_database_definition, parse_pg_hotspare_slot_state,
+    parse_pg_hotspare_write_mark, parse_pg_server_major_version, parse_pg_target_db_ownership,
     parse_psql_discover_output, plan_pg_hotspare_pre_swap, query_postgres_cluster_size_bytes,
-    query_postgres_db_ownership, query_postgres_server_major_version,
-    query_postgres_system_identifier, query_postgres_wal_segment_size, restore_database_and_verify,
-    run_basebackup_and_verify, validate_pg_database_name,
+    query_postgres_db_ownership, query_postgres_hotspare, query_postgres_server_major_version,
+    query_postgres_system_identifier, query_postgres_wal_segment_size, release_postgres_hotspare,
+    restore_database_and_verify, run_basebackup_and_verify, validate_pg_database_name,
 };
 pub use error::PgError;
 pub use system_id::{read_control_file_system_identifier, read_wal_system_identifier};
@@ -1185,6 +1186,15 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
             finished_at_utc: utc(2, 0),
             verified: true,
             system_identifier: id,
+        }
+    }
+
+    #[test]
+    fn hotspare_write_mark_is_parsed_strictly() {
+        let mark = format!("{PG_HOTSPARE_LIVE_COMMENT_PREFIX}42\n");
+        assert_eq!(parse_pg_hotspare_write_mark(&mark), Some(42));
+        for other in ["", "FOREIGN", "DB2WORM_MANAGED_HOTSPARE_OLD", "42"] {
+            assert_eq!(parse_pg_hotspare_write_mark(other), None);
         }
     }
 
