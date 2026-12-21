@@ -4927,9 +4927,6 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             p.set_phase(phase, detail);
         }
     };
-    let restore_lzlab = crate::config::resolve_verified_lzlab_for_restore(cfg)
-        .await
-        .map_err(PipelineError::Producer)?;
     let on_warn_cb = |msg: &str| {
         warn!(operation_id = %op_id, db = database_name, "{msg}");
         if let Ok(cat) = catalog.lock() {
@@ -4946,25 +4943,28 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             handle.update_transfer_progress(ev.direction, ev.bytes_done, ev.total_bytes);
         }) as TransferProgressCallback
     });
-    let stage_hooks = RestoreStageHooks {
-        cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
-        cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
-        on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
-        on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
-        lzlab: restore_lzlab.as_ref(),
-        on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
-        transfer_progress: dl_progress_cb,
-        disk_floor_bytes: cfg
-            .server
-            .min_free_disk_gb
-            .saturating_mul(db2worm_core::GIB),
-    };
 
     let run_res: Result<RestoreTestRecord, PipelineError> = async {
         check_network_gate(cfg).await?;
         if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
             return Err(PipelineError::Cancelled);
         }
+        let restore_lzlab = crate::config::resolve_verified_lzlab_for_restore(cfg)
+            .await
+            .map_err(PipelineError::Producer)?;
+        let stage_hooks = RestoreStageHooks {
+            cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
+            cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
+            on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
+            on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
+            lzlab: restore_lzlab.as_ref(),
+            on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
+            transfer_progress: dl_progress_cb,
+            disk_floor_bytes: cfg
+                .server
+                .min_free_disk_gb
+                .saturating_mul(db2worm_core::GIB),
+        };
         let owned_timelines: Vec<ReconstructedDbTimeline>;
         let timelines: &[ReconstructedDbTimeline] = match pre_scanned_timelines {
             Some(pre) => pre,
@@ -8066,5 +8066,53 @@ mod tests {
         )
         .await;
         assert!(matches!(rej, Err(PipelineError::InvalidStorageConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn restore_test_persists_failed_record_when_lzlab_init_fails() {
+        let dir = tempdir().unwrap();
+        let nas_dir = dir.path().join("nas");
+        std::fs::create_dir_all(&nas_dir).unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(nas_dir.clone());
+        cfg.storage.smb_unc = None;
+        cfg.lzlab.binary_path = Some(dir.path().join("missing-lzlab-binary"));
+
+        let backend = LocalStorageBackend::new_simulated_worm(&nas_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+
+        let err = execute_automated_restore_test_with_timelines_and_progress(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            "ProductionDB",
+            None,
+            None,
+            None,
+            Some(&[]),
+            None,
+        )
+        .await
+        .expect_err("explicit missing LZLab binary must fail restore test");
+        assert!(
+            matches!(err, PipelineError::Producer(_)),
+            "expected producer error for LZLab init failure, got: {err:?}"
+        );
+
+        let tests = catalog.lock().unwrap().list_restore_tests(5).unwrap();
+        assert_eq!(
+            tests.len(),
+            1,
+            "LZLab initialization failure must persist a failed RestoreTestRecord"
+        );
+        assert!(!tests[0].passed);
+        assert_eq!(tests[0].database_name, "ProductionDB");
+        assert!(tests[0].summary.contains("Restore test failed:"));
     }
 }
