@@ -265,9 +265,13 @@ async fn sync_verified_archive_durable(
     }
 }
 
-/// Computes the initial per-object WORM lock expiry timestamp frozen at upload time for
-/// policy-backed WORM targets (e.g. Synology WriteOnce / QNAP SnapLock) where the storage
-/// backend does not expose a per-object retain-until API.
+/// Computes the initial per-object WORM lock expiry timestamp frozen at the moment the
+/// remote object is first uploaded to policy-backed WORM targets (e.g. Synology WriteOnce /
+/// QNAP SnapLock) where the storage backend does not expose a per-object retain-until API.
+///
+/// Using the actual remote upload timestamp (`uploaded_at_utc`) rather than native backup
+/// creation time ensures slow compressions or delayed pending-upload replays never record
+/// prematurely expired lock deadlines on newly uploaded WORM objects.
 ///
 /// For native Object Lock backends (S3), `upload_backup_atomic_with_progress` subsequently
 /// overrides this with the true server-assigned `x-amz-object-lock-retain-until-date` header
@@ -275,7 +279,7 @@ async fn sync_verified_archive_durable(
 pub(crate) fn initial_worm_lock_until(
     honest_worm: WormProtectionLevel,
     worm_lock_days: u32,
-    created_at_utc: chrono::DateTime<chrono::Utc>,
+    uploaded_at_utc: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     if worm_lock_days == 0
         || !matches!(
@@ -285,7 +289,7 @@ pub(crate) fn initial_worm_lock_until(
     {
         return None;
     }
-    Some(created_at_utc + chrono::Duration::days(i64::from(worm_lock_days)))
+    Some(uploaded_at_utc + chrono::Duration::days(i64::from(worm_lock_days)))
 }
 
 /// Removes the raw native backup file (`.bak`/`.trn`/`.dump`) and optional sidecars immediately
@@ -2115,11 +2119,9 @@ pub async fn replay_pending_uploads_with_options(
                             codec: rec.lzlab_codec,
                         },
                     ),
-                    worm_lock_until_utc: initial_worm_lock_until(
-                        honest_worm,
-                        cfg.storage.worm_lock_days,
-                        rec.created_at_utc,
-                    ),
+                    // Frozen right when the remote object is actually uploaded (below), not from
+                    // the potentially days-old `rec.created_at_utc`.
+                    worm_lock_until_utc: None,
                 };
                 let archive_durable = sync_verified_archive_durable(
                     rec.archive_format,
@@ -2166,9 +2168,9 @@ pub async fn replay_pending_uploads_with_options(
         let archive_rel = db2worm_storage::join_rel(&target_dir, &manifest.archive_file_name);
         let manifest_rel = db2worm_storage::join_rel(&target_dir, &manifest.manifest_file_name());
 
-        let mut replay_throughput: Option<String> = None;
-        let mut replay_verified_worm_status: Option<db2worm_storage::ArtifactWormStatus> = None;
-        if manifest.recovery_sidecar.is_none()
+        let (replay_throughput, replay_verified_worm_status) = if manifest
+            .recovery_sidecar
+            .is_none()
             && backend.file_size(&archive_rel).await? == Some(manifest.archive_size_bytes)
         {
             let (remote_sha, _) = backend.compute_remote_sha256(&archive_rel).await?;
@@ -2181,13 +2183,13 @@ pub async fn replay_pending_uploads_with_options(
                     },
                 ));
             }
-            replay_verified_worm_status = backend
+            let verified_status = backend
                 .verify_artifact_lock_status(&archive_rel)
                 .await
                 .ok()
                 .flatten();
             if backend.file_size(&manifest_rel).await?.unwrap_or(0) == 0 {
-                if let Some(lock_status) = replay_verified_worm_status {
+                if let Some(lock_status) = verified_status {
                     let eff_level = cfg.storage.vendor_profile.clamp_level(lock_status.level);
                     manifest.worm_lock_until_utc = if matches!(
                         eff_level,
@@ -2251,7 +2253,24 @@ pub async fn replay_pending_uploads_with_options(
             {
                 manifest.worm_lock_until_utc = remote_m.worm_lock_until_utc;
             }
+            (None, verified_status)
         } else {
+            // Freeze policy-backed WORM lock expiry at actual remote upload time when the archive
+            // is being uploaded for the first time (never from a potentially days-old `created_at_utc`).
+            // If the remote archive already landed during an earlier interrupted attempt, keep the
+            // earlier recorded deadline (or let S3 HEAD override it inside `upload_backup_atomic`).
+            let archive_already_on_remote = backend.file_size(&archive_rel).await?.is_some();
+            if !archive_already_on_remote {
+                let effective_upload_worm = cfg
+                    .storage
+                    .vendor_profile
+                    .clamp_level(manifest.worm_level_at_upload);
+                manifest.worm_lock_until_utc = initial_worm_lock_until(
+                    effective_upload_worm,
+                    cfg.storage.worm_lock_days,
+                    Utc::now(),
+                );
+            }
             let upload_opts = UploadOptions {
                 subfolder_per_database: rec.subfolder_per_database,
                 verify_remote_archive_sha256: cfg.storage.remote_verify_mode
@@ -2289,7 +2308,6 @@ pub async fn replay_pending_uploads_with_options(
             }
             let uploaded = upload_res?;
             manifest.worm_lock_until_utc = uploaded.published_worm_lock_until_utc;
-            replay_verified_worm_status = uploaded.verified_worm_status;
             let upload_elapsed = upload_started.elapsed();
             let throughput =
                 format_transfer_throughput(manifest.archive_size_bytes, upload_elapsed);
@@ -2303,8 +2321,8 @@ pub async fn replay_pending_uploads_with_options(
                 remote_verify_mode = cfg.storage.remote_verify_mode.as_str(),
                 "Pending backup archive upload completed"
             );
-            replay_throughput = Some(throughput);
-        }
+            (Some(throughput), uploaded.verified_worm_status)
+        };
 
         // 3) Dual-check remote presence before deleting staging & pending journal record!
         if backend.file_size(&archive_rel).await? != Some(manifest.archive_size_bytes)
@@ -3350,7 +3368,11 @@ pub async fn execute_backup_pipeline_with_options(
                 codec: opts.lzlab_codec,
             },
         ),
-        worm_lock_until_utc: initial_worm_lock_until(honest_worm, cfg.storage.worm_lock_days, now),
+        worm_lock_until_utc: initial_worm_lock_until(
+            honest_worm,
+            cfg.storage.worm_lock_days,
+            Utc::now(),
+        ),
     };
 
     // Persist the verified archive (+ optional parity sidecar) BEFORE updating `pending_uploads` or
@@ -8294,6 +8316,93 @@ mod tests {
         assert_eq!(
             initial_worm_lock_until(WormProtectionLevel::Configured, 0, created),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_upload_replay_freezes_worm_lock_at_actual_upload_time() {
+        let dir = tempdir().unwrap();
+        let nas_dir = dir.path().join("nas");
+        std::fs::create_dir_all(&nas_dir).unwrap();
+        let staging_dir = dir.path().join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let raw_bak = staging_dir.join("old_full.bak");
+        std::fs::write(&raw_bak, b"raw-db-backup-bytes").unwrap();
+
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(nas_dir.clone());
+        cfg.storage.smb_unc = None;
+        cfg.storage.vendor_profile = db2worm_storage::NasVendorProfile::SynologyWriteOnce;
+        cfg.storage.worm_lock_days = 7;
+
+        let ten_days_ago = Utc::now() - chrono::Duration::days(10);
+        let rec = PendingUploadRecord {
+            backup_id: BackupId::new(),
+            database_name: "ReplayDB".to_string(),
+            engine: DatabaseEngine::MsSql,
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            staging_dir: staging_dir.clone(),
+            local_native_path: raw_bak.clone(),
+            original_file_name: "old_full.bak".to_string(),
+            original_size_bytes: 19,
+            sidecar_files: Vec::new(),
+            mssql_lsn: None,
+            source_id: None,
+            pg_globals_status: None,
+            archive_format: ArchiveFormat::None,
+            subfolder_per_database: true,
+            local_archive_path: None,
+            local_recovery_sidecar_path: None,
+            lzlab_profile: db2worm_core::LzLabProfile::Compact,
+            lzlab_codec: db2worm_core::LzLabCodec::Zstd,
+            lzlab_zstd_level: 2,
+            recovery_parity_k: None,
+            manifest: None,
+            server_free_bytes: 1_000_000,
+            created_at_utc: ten_days_ago,
+        };
+        save_pending_record(&cfg.data_dir, &rec).unwrap();
+
+        let backend = LocalStorageBackend::new_simulated_worm(&nas_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        let before_upload = Utc::now();
+        let replayed = replay_pending_uploads(
+            &cfg,
+            None,
+            &backend,
+            &catalog,
+            None,
+            None,
+            WormProtectionLevel::Configured,
+        )
+        .await
+        .unwrap();
+        let after_upload = Utc::now();
+        assert_eq!(replayed, 1);
+
+        let rows = catalog
+            .lock()
+            .unwrap()
+            .list_all_active_for_database("ReplayDB")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let lock_until = rows[0]
+            .manifest
+            .worm_lock_until_utc
+            .expect("replayed WORM upload must record lock expiry");
+        // Must start at actual remote upload time (~now + 7d), NOT created_at_utc + 7d (already expired 3d ago)!
+        assert!(
+            lock_until >= before_upload + chrono::Duration::days(7) - chrono::Duration::seconds(2)
+                && lock_until
+                    <= after_upload + chrono::Duration::days(7) + chrono::Duration::seconds(2),
+            "expected lock_until near now+7d, got {lock_until}"
         );
     }
 }

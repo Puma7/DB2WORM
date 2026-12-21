@@ -2097,10 +2097,14 @@ mod tests {
         // Uploading to an unlocked (Standard) S3 bucket MUST clear any pre-filled `worm_lock_until_utc`!
         let mut unlocked_manifest = sample_manifest(&archive, "eazybusiness_FULL_unlocked.7z");
         unlocked_manifest.worm_lock_until_utc = Some(Utc::now() + chrono::Duration::days(30));
-        let unlocked_out =
-            upload_backup_atomic(&unlocked_backend, "DB2WORM", &archive, &unlocked_manifest)
-                .await
-                .unwrap();
+        let unlocked_out = upload_backup_atomic(
+            &unlocked_backend,
+            "DB2WORM_UNLOCKED",
+            &archive,
+            &unlocked_manifest,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             unlocked_out.verified_worm_status.map(|s| s.level),
             Some(WormProtectionLevel::Standard)
@@ -2237,7 +2241,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rebuilt.len(), 1);
-        assert_eq!(rebuilt[0], manifest);
+        let mut expected_rebuilt = manifest.clone();
+        expected_rebuilt.worm_lock_until_utc = Some(expected_retain);
+        assert_eq!(rebuilt[0], expected_rebuilt);
 
         server.abort();
     }

@@ -252,14 +252,14 @@ pub(super) fn render_restore_page(
                                 "badge-warn",
                                 if g.worm_lock_is_estimated {
                                     if locale == Locale::De {
-                                        "⚠ Ca. teilweise (FULL abgelaufen)".to_string()
+                                        "⚠ Ca. teilweise (Teil abgelaufen)".to_string()
                                     } else {
-                                        "⚠ Est. partial (FULL expired)".to_string()
+                                        "⚠ Est. partial (member expired)".to_string()
                                     }
                                 } else if locale == Locale::De {
-                                    "⚠ Teilweise (FULL abgelaufen)".to_string()
+                                    "⚠ Teilweise (Teil abgelaufen)".to_string()
                                 } else {
-                                    "⚠ Partial (FULL expired)".to_string()
+                                    "⚠ Partial (member expired)".to_string()
                                 },
                             )
                         }

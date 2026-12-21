@@ -240,11 +240,12 @@ pub fn build_database_chain_overview(
         let storage_share_pct = (u128::from(total_archive_bytes) * 100)
             .checked_div(grand_total_bytes)
             .map_or(0, |pct| pct.min(100) as u8);
-        // Whole-chain WORM protection depends on the earliest required member (the FULL anchor):
-        // S3 Object Lock and NAS WriteOnce set per-object retention independently, so uploading a
-        // newer LOG does NOT extend the FULL anchor's lock. Prefer exact per-object
-        // `manifest.worm_lock_until_utc` recorded at upload / S3 HEAD, falling back to the current
-        // `worm_lock_days` policy (flagged as estimated) only for legacy manifests.
+        // Whole-chain WORM protection depends on EVERY required member in the chain:
+        // S3 Object Lock and NAS WriteOnce set per-object retention independently, so lowering
+        // `worm_lock_days` between a FULL and a subsequent DIFF/LOG can leave a newer member
+        // expiring BEFORE the FULL anchor. Take the earliest member expiry as the whole-chain
+        // deadline, and the latest member expiry to detect partial protection regardless of
+        // whether the expired member is the FULL or a DIFF/LOG.
         let lock_duration = chrono::Duration::days(i64::from(worm_lock_days));
         let member_lock_expiry = |m: &BackupManifest| -> (DateTime<Utc>, bool) {
             match m.worm_lock_until_utc {
@@ -252,23 +253,30 @@ pub fn build_database_chain_overview(
                 None => (m.created_at_utc + lock_duration, true),
             }
         };
-        let (worm_lock_expires_utc, worm_lock_is_estimated) = member_lock_expiry(full);
+        let worm_lock_expires_utc = group
+            .iter()
+            .map(|r| member_lock_expiry(&r.manifest).0)
+            .min()
+            .unwrap_or_else(|| member_lock_expiry(full).0);
+        let worm_lock_is_estimated = group
+            .iter()
+            .any(|r| r.manifest.worm_lock_until_utc.is_none());
         let latest_member_lock_expires_utc = group
             .iter()
             .map(|r| member_lock_expiry(&r.manifest).0)
             .max()
             .unwrap_or(worm_lock_expires_utc);
-        let full_remaining_secs = (worm_lock_expires_utc - now_utc).num_seconds();
+        let earliest_remaining_secs = (worm_lock_expires_utc - now_utc).num_seconds();
         let latest_remaining_secs = (latest_member_lock_expires_utc - now_utc).num_seconds();
         let has_file_worm = matches!(
             weakest_worm,
             WormProtectionLevel::Configured | WormProtectionLevel::Verified
         );
-        let is_worm_locked = has_file_worm && full_remaining_secs > 0;
+        let is_worm_locked = has_file_worm && earliest_remaining_secs > 0;
         let is_partially_worm_locked =
             has_file_worm && !is_worm_locked && latest_remaining_secs > 0;
         let worm_locked_remaining_days = if is_worm_locked {
-            (full_remaining_secs + 86_399) / 86_400
+            (earliest_remaining_secs + 86_399) / 86_400
         } else {
             0
         };
@@ -1910,5 +1918,59 @@ mod tests {
         assert!(!exact_ok[0].worm_lock_is_estimated);
         assert!(exact_ok[0].is_worm_locked);
         assert_eq!(exact_ok[0].worm_locked_remaining_days, 10);
+
+        // Shortened retention between FULL (+20d) and required LOG (-1d expired):
+        // whole-chain lock MUST NOT stay green just because the FULL is still locked!
+        let mut long_full = mk_row(
+            BackupKind::Full,
+            now - chrono::Duration::days(10),
+            400,
+            false,
+            None,
+            None,
+            true,
+        );
+        long_full.manifest.worm_lock_until_utc = Some(now + chrono::Duration::days(20));
+        let mut expired_log = mk_row(
+            BackupKind::Log,
+            now - chrono::Duration::days(8),
+            100,
+            false,
+            None,
+            None,
+            true,
+        );
+        expired_log.manifest.worm_lock_until_utc = Some(now - chrono::Duration::days(1));
+        let log_expired_chain =
+            build_database_chain_overview(&[long_full.clone(), expired_log], 30, now);
+        assert!(!log_expired_chain[0].worm_lock_is_estimated);
+        assert!(!log_expired_chain[0].is_worm_locked);
+        assert!(log_expired_chain[0].is_partially_worm_locked);
+        assert_eq!(
+            log_expired_chain[0].worm_lock_expires_utc,
+            now - chrono::Duration::days(1)
+        );
+
+        // FULL (+20d) + LOG (+7d): whole chain is locked only until the earliest member (+7d).
+        let mut shorter_log = mk_row(
+            BackupKind::Log,
+            now - chrono::Duration::days(1),
+            100,
+            false,
+            None,
+            None,
+            true,
+        );
+        shorter_log.manifest.worm_lock_until_utc = Some(now + chrono::Duration::days(7));
+        let earliest_member_chain =
+            build_database_chain_overview(&[long_full, shorter_log], 30, now);
+        assert!(!earliest_member_chain[0].worm_lock_is_estimated);
+        assert!(earliest_member_chain[0].is_worm_locked);
+        assert!(!earliest_member_chain[0].is_partially_worm_locked);
+        assert_eq!(earliest_member_chain[0].worm_locked_remaining_days, 7);
+        assert_eq!(
+            earliest_member_chain[0].worm_lock_expires_utc,
+            now + chrono::Duration::days(7)
+        );
     }
 }
