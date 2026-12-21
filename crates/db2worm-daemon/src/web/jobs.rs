@@ -228,7 +228,6 @@ pub(super) async fn worm_estimate_api_handler(
         } else {
             DatabaseEngine::MsSql
         };
-        let conn_id = "wizard-primary-db".to_string();
         let port = req
             .port
             .as_deref()
@@ -251,6 +250,21 @@ pub(super) async fn worm_estimate_api_handler(
         } else {
             None
         };
+        // Preview against the saved connection for the same endpoint so only its own wizard job is
+        // replaced and jobs of other servers stay in the storage projection.
+        let conn_id = candidate
+            .connections
+            .iter()
+            .find(|c| {
+                c.engine == engine
+                    && c.host.eq_ignore_ascii_case(&host)
+                    && c.port == port
+                    && c.instance_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case(instance_name.as_deref().unwrap_or(""))
+            })
+            .map_or_else(|| "wizard-preview-connection".to_string(), |c| c.id.clone());
         let wiz_conn = DbmsConnectionConfig {
             id: conn_id.clone(),
             name: "Wizard Preview".to_string(),
@@ -277,8 +291,9 @@ pub(super) async fn worm_estimate_api_handler(
             engine,
             req.schedule_preset.as_deref().unwrap_or("standard"),
         );
+        let wiz_job_id = wizard_backup_job_id(&candidate, &conn_id);
         let wiz_job = BackupJobConfig {
-            id: "wizard-backup-job".to_string(),
+            id: wiz_job_id.clone(),
             name: "Wizard Preview".to_string(),
             enabled: true,
             connection_id: conn_id,
@@ -290,7 +305,7 @@ pub(super) async fn worm_estimate_api_handler(
         };
         candidate
             .jobs
-            .retain(|j| !j.id.eq_ignore_ascii_case("wizard-backup-job"));
+            .retain(|j| !j.id.eq_ignore_ascii_case(&wiz_job_id));
         candidate.jobs.push(wiz_job);
     } else {
         let edit_id = req
@@ -947,19 +962,30 @@ pub(super) async fn save_backup_job_handler(
     let id = editing_id.unwrap_or_else(|| slugify_id(&name));
     let connection_id = get_s("connection_id").unwrap_or_default();
 
+    // PostgreSQL names are case-sensitive (`App` and `app` are different databases).
+    let case_sensitive_names = state.config_arc().connections.iter().any(|c| {
+        c.id.eq_ignore_ascii_case(&connection_id) && c.engine == DatabaseEngine::PostgreSql
+    });
+    let dedup_key = |name: &str| {
+        if case_sensitive_names {
+            name.to_string()
+        } else {
+            name.to_ascii_lowercase()
+        }
+    };
     // Collect selected databases from BOTH checkboxes (`selected_db`) and comma/newline text box (`selected_databases_csv`)
     let mut selected_set = BTreeSet::new();
     let mut selected_databases = Vec::new();
     for db in extract_all_urlencoded_fields(&body, "selected_db") {
         let trimmed = db.trim().to_string();
-        if !trimmed.is_empty() && selected_set.insert(trimmed.to_ascii_lowercase()) {
+        if !trimmed.is_empty() && selected_set.insert(dedup_key(&trimmed)) {
             selected_databases.push(trimmed);
         }
     }
     if let Some(csv) = get_s("selected_databases_csv") {
         for part in csv.split([',', '\n', ';']) {
             let trimmed = part.trim().to_string();
-            if !trimmed.is_empty() && selected_set.insert(trimmed.to_ascii_lowercase()) {
+            if !trimmed.is_empty() && selected_set.insert(dedup_key(&trimmed)) {
                 selected_databases.push(trimmed);
             }
         }

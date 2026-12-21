@@ -330,9 +330,9 @@ pub struct JobScheduleConfig {
     pub log_enabled: bool,
     pub log_interval_minutes: u32,
     pub log_offset_minute: u32,
-    /// ISO weekdays (1 = Mon .. 7 = Sun).
+    /// ISO weekdays (1 = Mon .. 7 = Sun) on which FULL backups run. DIFF/LOG run every day.
     pub run_weekdays: Vec<u32>,
-    /// Optional specific days of the month (1..=31). Empty means every day.
+    /// Optional days of the month (1..=31) for FULL backups. Empty means every day.
     pub days_of_month: Vec<u32>,
     /// Optional earliest UTC timestamp before scheduled runs begin.
     pub first_full_start_utc: Option<DateTime<Utc>>,
@@ -628,6 +628,25 @@ pub fn render_backup_filename(
     sanitize_identifier(&rendered)
 }
 
+/// Calendar selectors (`run_weekdays`, `days_of_month`) choose the days of FULL backups only.
+/// DIFF and LOG backups keep running every day: pausing them would silently stretch the recovery
+/// point to the next selected day and let the transaction log grow without bound (#140).
+fn full_calendar_day_allowed(
+    sched: &JobScheduleConfig,
+    target: ScheduledAction,
+    weekday: u32,
+    day_of_month: u32,
+) -> bool {
+    if !matches!(
+        target,
+        ScheduledAction::FullCopyOnly | ScheduledAction::FullRegular
+    ) {
+        return true;
+    }
+    (sched.run_weekdays.is_empty() || sched.run_weekdays.contains(&weekday))
+        && (sched.days_of_month.is_empty() || sched.days_of_month.contains(&day_of_month))
+}
+
 /// Evaluates whether a single `target` action is due at `now_utc` without allocating a `Vec` (#104).
 fn job_action_matches_at(
     sched: &JobScheduleConfig,
@@ -651,10 +670,7 @@ fn job_action_matches_at(
             && minute == sched.restore_test_minute_utc;
     }
 
-    let day = now_utc.day();
-    let weekday_allowed = sched.run_weekdays.is_empty() || sched.run_weekdays.contains(&weekday);
-    let dom_allowed = sched.days_of_month.is_empty() || sched.days_of_month.contains(&day);
-    if !weekday_allowed || !dom_allowed {
+    if !full_calendar_day_allowed(sched, target, weekday, now_utc.day()) {
         return false;
     }
 
@@ -888,10 +904,7 @@ pub fn next_job_action_after(
             }
             continue;
         }
-        let weekday_allowed =
-            sched.run_weekdays.is_empty() || sched.run_weekdays.contains(&weekday);
-        let dom_allowed = sched.days_of_month.is_empty() || sched.days_of_month.contains(&ts.day());
-        if !weekday_allowed || !dom_allowed {
+        if !full_calendar_day_allowed(sched, target, weekday, ts.day()) {
             // Jump straight to 00:00 UTC of the next day.
             cur_min += 1440 - minute_of_day;
             continue;
@@ -2794,11 +2807,36 @@ mod tests {
                 .contains(&ScheduledAction::Diff)
         );
 
-        // Thu Dec 17 -> excluded by both weekday & day-of-month
-        assert!(
-            due_job_actions_at(&sched, OperatingMode::Production, utc(2026, 12, 17, 1, 5))
-                .is_empty()
+        // Thu Dec 17 -> FULL excluded by weekday & day-of-month, but LOG/DIFF keep running so the
+        // recovery point never stretches to the next FULL day (#140).
+        assert_eq!(
+            due_job_actions_at(&sched, OperatingMode::Production, utc(2026, 12, 17, 1, 5)),
+            vec![ScheduledAction::Log]
         );
+        assert_eq!(
+            due_job_actions_at(&sched, OperatingMode::Production, utc(2026, 12, 17, 2, 15)),
+            vec![ScheduledAction::Diff, ScheduledAction::Log]
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Production,
+                ScheduledAction::Log,
+                utc(2026, 12, 17, 1, 5),
+            ),
+            Some(utc(2026, 12, 17, 1, 15))
+        );
+        // Weekday and day-of-month selectors each exclude a FULL on their own.
+        let mut only_dom = sched.clone();
+        only_dom.run_weekdays.clear();
+        let mut only_weekday = sched.clone();
+        only_weekday.days_of_month.clear();
+        for partial in [&only_dom, &only_weekday] {
+            assert!(
+                !due_job_actions_at(partial, OperatingMode::Production, utc(2026, 12, 17, 1, 5))
+                    .contains(&ScheduledAction::FullRegular)
+            );
+        }
 
         // Test mode produces FullCopyOnly and never DIFF/LOG
         let due_test = due_job_actions_at(&sched, OperatingMode::Test, utc(2026, 12, 16, 1, 5));

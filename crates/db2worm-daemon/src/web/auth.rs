@@ -451,11 +451,69 @@ pub(super) async fn logout_handler(
     resp
 }
 
+/// Returns `true` when a request authority (`Host` header or HTTP/2 `:authority`) cannot have been
+/// produced by DNS rebinding: IP literals and `localhost` never go through attacker-controlled DNS.
+pub(super) fn is_rebinding_safe_authority(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        // Bracketed IPv6 literal with optional port: `[::1]:8742`.
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    } else {
+        trimmed.split_once(':').map_or(trimmed, |(h, _)| h)
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// Blocks DNS-rebinding access to an unauthenticated Web UI.
+///
+/// Without an admin token the loopback bind is the only access barrier, but a malicious website can
+/// re-point its own DNS name to `127.0.0.1` and then counts as same-origin in the browser. Such
+/// requests always carry the foreign name in `Host`, so only rebinding-safe authorities are served.
+/// With an admin token configured, the token/session cookie (never sent to foreign names) protects
+/// every route, so reverse proxies and Tailnet names keep working.
+pub(super) fn verify_request_authority(
+    state: &AppState,
+    req: &Request,
+) -> Result<(), (StatusCode, String)> {
+    if state.admin_token.is_some() {
+        return Ok(());
+    }
+    let mut authorities: Vec<&str> = Vec::new();
+    for raw in req.headers().get_all(header::HOST) {
+        // Undecodable bytes map to an empty (rejected) authority.
+        authorities.push(raw.to_str().unwrap_or(""));
+    }
+    if let Some(authority) = req.uri().authority() {
+        authorities.push(authority.as_str());
+    }
+    if authorities.iter().all(|a| is_rebinding_safe_authority(a)) {
+        return Ok(());
+    }
+    let op_id = OperationId::new();
+    tracing::warn!(operation_id = %op_id, "Rejected Web UI request with untrusted Host header");
+    Err((
+        StatusCode::MISDIRECTED_REQUEST,
+        format!(
+            "Rejected request: without an admin token the DB2WORM Web UI only answers to 'localhost' or an IP address. Next step: open http://localhost with the configured port, or set an admin token with `db2wormd auth set --generate` and restart DB2WORM to use a host name (op={op_id})."
+        ),
+    ))
+}
+
 pub(super) async fn security_and_auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
+    if let Err(err) = verify_request_authority(&state, &req) {
+        return err.into_response();
+    }
     let query_lang = if req.method() == axum::http::Method::GET {
         req.uri()
             .query()

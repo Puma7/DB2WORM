@@ -1,0 +1,51 @@
+[
+  {
+    "operation_id": "01MAD61JN1ZM8JM299Z87HZZTP",
+    "created_at_utc": "2026-12-21T20:52:44.336577558Z",
+    "backend_kind": "local",
+    "payload_mib": 1,
+    "payload_bytes": 1048576,
+    "negotiated": null,
+    "tailscale_link_mode": "Offline LAN",
+    "smb_encryption_enforced": null,
+    "profile_a": {
+      "label": "Pass A (local)",
+      "adaptive_large_mtu": false,
+      "requested_streams": 1,
+      "effective_chunk_bytes": 0,
+      "active_streams": 1,
+      "resumes_used": 0,
+      "bytes_uploaded": 1048576,
+      "elapsed_ms": 3,
+      "mb_per_sec": 332.2,
+      "mbit_per_sec": 2657.5,
+      "cleanup_ok": true,
+      "cleanup_warning": null
+    },
+    "profile_b": {
+      "label": "Pass B (local)",
+      "adaptive_large_mtu": false,
+      "requested_streams": 1,
+      "effective_chunk_bytes": 0,
+      "active_streams": 1,
+      "resumes_used": 0,
+      "bytes_uploaded": 1048576,
+      "elapsed_ms": 6,
+      "mb_per_sec": 154.5,
+      "mbit_per_sec": 1235.9,
+      "cleanup_ok": true,
+      "cleanup_warning": null
+    },
+    "speedup_factor": 0.47,
+    "preflight_warnings": [
+      "Offline-LAN profile active: Tailscale check skipped (enforce SMB3 transport encryption)."
+    ],
+    "diagnosis": {
+      "code": "nas_or_link_ceiling",
+      "summary_en": "Measured LOCAL upload throughput: Pass A 332.2 MB/s, Pass B 154.5 MB/s (1235.9 Mbit/s).",
+      "summary_de": "Gemessener LOCAL-Upload-Durchsatz: Lauf A 332.2 MB/s, Lauf B 154.5 MB/s (1235.9 Mbit/s).",
+      "recommendation_en": "Both passes reflect your direct backend/network ceiling (SMB3 stream/MTU tuning applies to SMB3 targets only).",
+      "recommendation_de": "Beide Läufe zeigen das reale Ziel-/Netzwerklimit (SMB3-Stream-/MTU-Optionen gelten nur für SMB3-Ziele)."
+    }
+  }
+]

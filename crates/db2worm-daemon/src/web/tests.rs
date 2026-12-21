@@ -2835,3 +2835,254 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
 
     handle.abort();
 }
+
+#[test]
+fn only_ip_literals_and_localhost_are_rebinding_safe_authorities() {
+    for ok in [
+        "localhost",
+        "LocalHost:8742",
+        "localhost.:8742",
+        "127.0.0.1",
+        "127.0.0.1:8742",
+        "100.64.0.7:8742",
+        "[::1]",
+        "[::1]:8742",
+        " localhost ",
+    ] {
+        assert!(is_rebinding_safe_authority(ok), "expected allowed: {ok}");
+    }
+    for bad in [
+        "",
+        "evil.example",
+        "evil.example:8742",
+        "localhost.evil.example",
+        "127.0.0.1.evil.example",
+        "xlocalhost",
+        "[::1",
+        "[::1]evil.example",
+        "[evil.example]",
+        "user@localhost",
+    ] {
+        assert!(!is_rebinding_safe_authority(bad), "expected blocked: {bad}");
+    }
+}
+
+#[tokio::test]
+async fn dns_rebinding_hosts_are_blocked_without_admin_token() {
+    let client = reqwest::Client::new();
+    let (base, _state, handle, _dir) = spawn_test_web(None).await;
+    for path in ["/", "/settings", "/health", "/login", "/assets/app.js"] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .header("host", "evil.example:8742")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST, "{path}");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("auth set --generate") && body.contains("op="));
+        assert!(!body.contains("evil.example"));
+    }
+    let ok = client
+        .get(format!("{base}/settings"))
+        .header("host", "localhost:8742")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    handle.abort();
+
+    // With an admin token, proxies and Tailnet names keep working behind the login.
+    let (base, _state, handle, _dir) = spawn_test_web(Some("host-guard-token-0123456789")).await;
+    let named = |auth: bool| {
+        let mut req = client
+            .get(format!("{base}/settings"))
+            .header("host", "backup.tailnet.ts.net");
+        if auth {
+            req = req.header("authorization", "Bearer host-guard-token-0123456789");
+        }
+        req.send()
+    };
+    assert_eq!(named(true).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        named(false).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn wizards_keep_one_entry_per_server_and_preserve_customizations() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let client = reqwest::Client::new();
+    let apply = |path: &'static str, host: &'static str| {
+        client
+            .post(format!("{base}/api/wizard/{path}/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": state.csrf_token,
+                "engine": "mssql",
+                "host": host,
+                "username": "backup",
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": "/tmp/db2worm-wizard-test",
+                "encrypt_archives": false,
+                "selection_mode": "all_non_system",
+                "confirm_worm_locked_space": true,
+                "source_database": "shop",
+            }))
+            .send()
+    };
+    for host in ["sql-a", "sql-b", "sql-c"] {
+        let body: serde_json::Value = apply("backup", host).await.unwrap().json().await.unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+    }
+    let cfg = state.config_snapshot();
+    let mut ids: Vec<_> = cfg
+        .jobs
+        .iter()
+        .map(|j| (j.id.clone(), j.connection_id.clone()))
+        .collect();
+    ids.sort();
+    assert_eq!(ids.len(), 3, "every server keeps its own job: {ids:?}");
+    assert_eq!(ids[0].0, "wizard-backup-job");
+    assert!(
+        ids.iter()
+            .all(|(id, _)| id.starts_with("wizard-backup-job"))
+    );
+    let names: std::collections::BTreeSet<_> = cfg.jobs.iter().map(|j| j.name.clone()).collect();
+    assert_eq!(names.len(), 3);
+
+    // Re-running for sql-b updates its own job and keeps customized options.
+    let mut custom = cfg.clone();
+    let b_conn = custom
+        .connections
+        .iter()
+        .find(|c| c.host == "sql-b")
+        .unwrap()
+        .id
+        .clone();
+    for job in custom.jobs.iter_mut().filter(|j| j.connection_id == b_conn) {
+        job.name = "Shop nightly".to_string();
+        job.compression.level = 7;
+        job.options.ignore_offline_databases = !job.options.ignore_offline_databases;
+    }
+    let before = custom
+        .jobs
+        .iter()
+        .find(|j| j.connection_id == b_conn)
+        .unwrap()
+        .clone();
+    state.replace_config(custom);
+    let body: serde_json::Value = apply("backup", "sql-b")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    let after = state.config_snapshot();
+    assert_eq!(after.jobs.len(), 3);
+    let job_b = after
+        .jobs
+        .iter()
+        .find(|j| j.connection_id == b_conn)
+        .unwrap();
+    assert_eq!(job_b.id, before.id);
+    assert_eq!(job_b.name, "Shop nightly");
+    assert_eq!(job_b.compression.level, 7);
+    assert_eq!(
+        job_b.options.ignore_offline_databases,
+        before.options.ignore_offline_databases
+    );
+
+    // The next server gets its own password key; saved servers expose theirs to the wizard form.
+    assert_eq!(next_free_db_password_key(&after), "DB2WORM_DB_PASSWORD_2");
+    let html = client
+        .get(format!("{base}/setup"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains(r#"data-next-db-pw-key="DB2WORM_DB_PASSWORD_2""#));
+    assert!(html.contains(r#"data-host="sql-b""#));
+
+    for host in ["spare-a", "spare-b", "spare-a"] {
+        let body: serde_json::Value = apply("hotspare", host).await.unwrap().json().await.unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+    }
+    let tasks = state.config_snapshot().restore_tasks;
+    assert_eq!(tasks.len(), 2);
+    assert_ne!(tasks[0].target_connection_id, tasks[1].target_connection_id);
+    handle.abort();
+}
+
+#[test]
+fn wizard_ids_never_collide_with_unrelated_entries() {
+    let mut cfg = DaemonConfig::default();
+    assert_eq!(wizard_backup_job_id(&cfg, "a"), "wizard-backup-job");
+    let job = |id: &str, conn: &str| BackupJobConfig {
+        id: id.to_string(),
+        connection_id: conn.to_string(),
+        ..Default::default()
+    };
+    // A hand-made job for the same connection is not a wizard job and stays untouched.
+    cfg.jobs = vec![
+        job("nightly", "a"),
+        job("wizard-backup-jobs", "a"),
+        job("Wizard-Backup-Job", "b"),
+        job("wizard-backup-job-a", "c"),
+    ];
+    assert_eq!(wizard_backup_job_id(&cfg, "a"), "wizard-backup-job-a-2");
+    assert_eq!(wizard_backup_job_id(&cfg, "B"), "Wizard-Backup-Job");
+    assert_eq!(wizard_backup_job_id(&cfg, "c"), "wizard-backup-job-a");
+}
+
+#[tokio::test]
+async fn postgres_names_stay_case_sensitive_and_connection_paths_can_be_cleared() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let client = reqwest::Client::new();
+    let post = |path: &'static str, body: String| {
+        client
+            .post(format!("{base}{path}"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+    };
+    let csrf = state.csrf_token.clone();
+    let conn = |extra: &str| {
+        format!(
+            "csrf_token={csrf}&editing_id=pg-main&name=PG&engine=postgresql&host=127.0.0.1&username=postgres{extra}"
+        )
+    };
+    post(
+        "/settings/connections/save",
+        conn("&ca_cert_path=%2Fetc%2Fssl%2Fpg.pem"),
+    )
+    .await
+    .unwrap();
+    let ca = || state.config_snapshot().connections[0].ca_cert_path.clone();
+    assert_eq!(ca(), Some(PathBuf::from("/etc/ssl/pg.pem")));
+    post("/settings/connections/save", conn("")).await.unwrap();
+    assert!(ca().is_some(), "a missing field keeps the saved path");
+    post("/settings/connections/save", conn("&ca_cert_path="))
+        .await
+        .unwrap();
+    assert_eq!(ca(), None, "a submitted empty field clears the path");
+
+    post(
+        "/backup-jobs/save",
+        format!(
+            "csrf_token={csrf}&name=PG+Job&enabled=true&connection_id=pg-main&selection_mode=selected&selected_databases_csv=App%2Capp%2Capp&confirm_worm_locked_space=true"
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state.config_snapshot().jobs[0].selected_databases,
+        vec!["App".to_string(), "app".to_string()]
+    );
+    handle.abort();
+}

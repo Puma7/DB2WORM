@@ -344,15 +344,15 @@
         </div>
         <div class="field">
           <label class="field-label" for="days_of_month_csv">
-            {% if is_de %}Nur an Monatstagen (optional){% else %}Certain Days of Month Only (optional){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer = jeden Tag. Sonst z. B. '1, 15' für nur am 1. und 15. des Monats.{% else %}Leave blank for every day, or enter comma-separated days 1..31 (e.g. '1, 15').{% endif %}">?</span>
+            {% if is_de %}FULL nur an Monatstagen (optional){% else %}FULL on Certain Days of Month Only (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer = jeden Tag. Sonst z. B. '1, 15' für FULL-Backups nur am 1. und 15. des Monats. DIFF- und LOG-Backups laufen weiterhin täglich.{% else %}Leave blank for every day, or enter comma-separated days 1..31 (e.g. '1, 15'). Applies to FULL backups only; DIFF and LOG backups keep running every day.{% endif %}">?</span>
           </label>
           <input id="days_of_month_csv" type="text" name="days_of_month_csv" value="{{ editing.days_of_month_csv }}" placeholder="1, 15" />
         </div>
       </div>
 
       <div style="margin-top:12px;">
-        <div class="field-label">{% if is_de %}Ausführen an Wochentagen (Run on Monday–Sunday){% else %}Run on Weekdays (Monday–Sunday){% endif %}</div>
+        <div class="field-label">{% if is_de %}FULL-Backup an Wochentagen (DIFF und LOG laufen täglich){% else %}FULL Backup on Weekdays (DIFF and LOG run every day){% endif %}</div>
         <div class="weekday-bar">
           <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="1"{% if editing.wd_1 %} checked{% endif %} /> {% if is_de %}Mo{% else %}Mon{% endif %}</label>
           <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="2"{% if editing.wd_2 %} checked{% endif %} /> {% if is_de %}Di{% else %}Tue{% endif %}</label>

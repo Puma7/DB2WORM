@@ -823,6 +823,7 @@ fn run_config_cmd(action: ConfigCommands) -> Result<(), Box<dyn std::error::Erro
                         "config_path": config.display().to_string(),
                         "rolled_back_to": meta,
                         "pre_rollback_snapshot_saved": outcome.pre_rollback_snapshot_saved,
+                        "mode_preserved": outcome.mode_preserved,
                     }))?
                 );
             } else {
@@ -833,6 +834,11 @@ fn run_config_cmd(action: ConfigCommands) -> Result<(), Box<dyn std::error::Erro
                     meta.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC"),
                     meta.reason
                 );
+                if let Some(mode) = outcome.mode_preserved {
+                    println!(
+                        "The snapshot used a different operating mode; the current mode ({mode:?}) was kept. Change the mode only via the guided cutover or Settings."
+                    );
+                }
                 if outcome.pre_rollback_snapshot_saved {
                     println!(
                         "Previous config was saved as a 'pre-rollback' snapshot. Restart db2wormd if running."
