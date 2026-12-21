@@ -26,11 +26,13 @@ use db2worm_core::{
     sha256_file_with_cancel, validate_lzlab_job_settings_with_codec,
 };
 use db2worm_restore::{
-    MsSqlRestoreScriptOptions, ReconstructedDbTimeline, RestoreError, RestorePhaseCallback,
-    RestorePidCallback, RestoreStageHooks, RestoreWarningCallback, build_mssql_plan_from_manifests,
-    generate_mssql_restore_script_with_options, generate_postgres_restore_script,
-    select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
-    stage_and_decrypt_postgres_dump_with_hooks,
+    MsSqlRestoreScriptOptions, PgRestoreStrategy, ReconstructedDbTimeline, RestoreError,
+    RestorePhaseCallback, RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
+    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
+    generate_postgres_pitr_restore_script, generate_postgres_restore_script,
+    select_pg_timeline_history_manifests, select_postgres_restore_strategy,
+    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
+    stage_and_decrypt_postgres_pitr_chain_with_hooks,
 };
 use db2worm_storage::{
     LocalStorageBackend, S3Config, S3ObjectLockBackend, S3ObjectLockMode, SMB_MAX_PARALLEL_STREAMS,

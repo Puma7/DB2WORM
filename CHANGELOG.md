@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **PostgreSQL Physical PITR UI, Daemon Parity & Fail-Fast Validation (`db2worm-daemon`, `db2worm-db-postgres`):**
+  - Exposed the PostgreSQL Backup Mode selector (`Logical pg_dump` vs `Physical PITR — pg_basebackup + WAL`) with live, copy-ready `postgresql.conf` (`wal_level`, `archive_mode`, `archive_command`) snippets in Backup Jobs (`/backup-jobs`) and Setup Wizard 1 (`/setup`).
+  - Wired `select_postgres_restore_strategy` across `/restore` (including exact-second `STOPAT` / PITR timestamp entry and WAL commit boundaries while hiding `.backup`/`.history` auxiliary files), Wizard 3 Disaster Recovery planning, Warm-Standby preview/execution (with clear actionable guidance for cluster-level PGDATA recovery), and automated `RestoreTest` (staging and verifying `base.tar`, WALs, `recovery.signal`, and `postgresql.auto.conf.pitr`).
+  - Enhanced `db2wormd archive-wal` to auto-discover physical PostgreSQL clusters from modern `[[jobs]]` (failing closed when multiple physical clusters exist without `--database`), thread `recovery_parity_k` and `subfolder_per_database` from the matching job, honor `DB2WORM_PG_BIN_DIR`, and automatically fall back across installed Debian/RHEL versioned `pg_waldump` binaries on cross-major WAL mismatches.
+  - Added fail-fast validation in `DaemonConfig::validate` and `validate_multi_server_config_with_lzlab` rejecting `pg_backup_mode = physical_base_and_wal` on MS SQL targets, `selection_mode = all_non_system` / multi-DB selections, or single-file `ArchiveFormat::None` / `LzLab` formats.
+
 ### Fixed
 - **S3 Object Lock Matured-Compliance Auditing (`db2worm-storage`, `db2worm-watch`):** Preserved `compliance_mode` in `ArtifactWormStatus` so `db2worm-watch --require-worm-locked` no longer triggers permanent Day-30 false alarms when an S3 `COMPLIANCE` lock legitimately matures (`manifest.worm_lock_until_utc <= now_utc` confirmed by live S3 `HeadObject` `retain-until` within 60s skew), while still flagging unlocked, shortened, or bypassed `GOVERNANCE` objects and counting only actively locked archives in `worm_immutable_archives`.
 - **Deduplicated Degraded Sidecars & Sidecar `NotFound` Handling (`db2worm-watch`):** Local NAS (`audit.rs`) and S3 (`s3_audit.rs`) audits now increment `degraded_sidecars` at most once per manifest and skip redundant remote SHA-256 reads when a sidecar already vanished during `HeadObject`.

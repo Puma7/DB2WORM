@@ -1924,8 +1924,30 @@ async fn execute_single_postgres_standby_db_with_progress(
         };
     }
 
-    let manifest = match select_latest_postgres_manifest(manifests, None) {
-        Ok(m) => m,
+    let manifest = match select_postgres_restore_strategy(manifests, None) {
+        Ok(PgRestoreStrategy::LogicalDump(m)) => m,
+        Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
+            let msg = format!(
+                "PostgreSQL target '{source_db}' uses cluster-level physical pg_basebackup + WAL PITR (covered until {}, {} WAL segment(s)) and cannot be mirrored via per-database pg_restore. Next step: Use `db2worm-restore ... prepare --database {source_db}` to stage a full PGDATA PITR recovery kit, or configure a logical pg_dump job for Warm-Standby database mirroring.",
+                plan.covered_until_utc.to_rfc3339(),
+                plan.wal_segments.len()
+            );
+            cur_state.last_sync_utc = Some(now_utc);
+            cur_state.last_error = Some(msg.clone());
+            state_store.upsert(cur_state);
+            save_standby_state_logged(state_store, data_dir);
+            return StandbyDbRunResult {
+                source_database: source_db.to_string(),
+                target_database: target_db.to_string(),
+                sync_action: "error".to_string(),
+                applied_steps: 0,
+                covered_until_utc: Some(plan.covered_until_utc),
+                checkdb_ran: false,
+                checkdb_passed: None,
+                checkdb_summary: None,
+                error: Some(msg),
+            };
+        }
         Err(err) => {
             let msg = format!("No PostgreSQL backup found for '{source_db}': {err}");
             cur_state.last_sync_utc = Some(now_utc);

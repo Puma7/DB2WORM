@@ -176,34 +176,56 @@ pub fn build_standby_restore_plan(
                 })?;
                 (plan.steps.len(), plan.covered_until_utc, script)
             }
-            DatabaseEngine::PostgreSql => {
-                let manifest = select_latest_postgres_manifest(&filtered, None).map_err(|e| {
-                    format!("Failed to select PostgreSQL backup for '{source_db}': {e}")
-                })?;
-                let safe_db = sanitize_identifier(&manifest.database_name);
-                let globals_name = format!("{safe_db}_globals.sql");
-                let has_globals = matches!(
-                    manifest.pg_globals_status,
-                    Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords)
-                );
-                let mut script = generate_postgres_restore_script_with_options(
-                    &target_db,
-                    task.overwrite_existing,
-                    true,
-                    &manifest.original_file_name,
-                    has_globals.then_some(globals_name.as_str()),
-                )
-                .map_err(|e| {
-                    format!("Failed to render PostgreSQL standby script for '{source_db}': {e}")
-                })?;
-                if task.restore_mode != RestoreMirrorMode::Recovery {
-                    script = format!(
-                        "# NOTE: PostgreSQL logical pg_dump restores always finish online (RECOVERY); {:?} applies to SQL Server log shipping.\n{script}",
-                        task.restore_mode
+            DatabaseEngine::PostgreSql => match select_postgres_restore_strategy(&filtered, None)
+                .map_err(|e| format!("Failed to select PostgreSQL backup for '{source_db}': {e}"))?
+            {
+                PgRestoreStrategy::PhysicalPitr(plan) => {
+                    let rendered = generate_postgres_pitr_restore_script(
+                        "./restore-kit/basebackup/base.tar",
+                        "./restore-kit/wal_archive",
+                        plan.base_backup.timeline_id,
+                        plan.target_utc,
+                        &[],
+                        cfg!(windows),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Failed to render PostgreSQL physical PITR standby script for '{source_db}': {e}"
+                        )
+                    })?;
+                    let script = format!(
+                        "# NOTE: '{source_db}' uses cluster-level PostgreSQL physical PITR (pg_basebackup + {} WAL segment(s), covered until {}).\n# Stage the offline PGDATA recovery kit via `db2worm-restore ... prepare --database {source_db} --output-dir ./restore-kit`.\n{rendered}",
+                        plan.wal_segments.len(),
+                        plan.covered_until_utc.to_rfc3339()
                     );
+                    (1 + plan.wal_segments.len(), plan.covered_until_utc, script)
                 }
-                (1, manifest.created_at_utc, script)
-            }
+                PgRestoreStrategy::LogicalDump(manifest) => {
+                    let safe_db = sanitize_identifier(&manifest.database_name);
+                    let globals_name = format!("{safe_db}_globals.sql");
+                    let has_globals = matches!(
+                        manifest.pg_globals_status,
+                        Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords)
+                    );
+                    let mut script = generate_postgres_restore_script_with_options(
+                        &target_db,
+                        task.overwrite_existing,
+                        true,
+                        &manifest.original_file_name,
+                        has_globals.then_some(globals_name.as_str()),
+                    )
+                    .map_err(|e| {
+                        format!("Failed to render PostgreSQL standby script for '{source_db}': {e}")
+                    })?;
+                    if task.restore_mode != RestoreMirrorMode::Recovery {
+                        script = format!(
+                            "# NOTE: PostgreSQL logical pg_dump restores always finish online (RECOVERY); {:?} applies to SQL Server log shipping.\n{script}",
+                            task.restore_mode
+                        );
+                    }
+                    (1, manifest.created_at_utc, script)
+                }
+            },
         };
 
         source_dbs.push(source_db);

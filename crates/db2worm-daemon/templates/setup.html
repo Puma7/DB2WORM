@@ -9,6 +9,7 @@
      data-tg-env="{{ telegram_token_env }}"
      data-s3-ak-env="{{ s3_access_key_env }}"
      data-s3-sk-env="{{ s3_secret_key_env }}"
+     data-config-path="{{ pg_archive_config_path }}"
      data-catalog="{{ catalog_dbs_json }}"></div>
 
 <!-- ==================== VIEW 1: 3-WIZARD HUB ==================== -->
@@ -416,6 +417,31 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div id="w1-discovered-list" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px,1fr)); gap:8px; margin-bottom:10px;"></div>
           <label class="field-label" for="w1_selected_csv">{% if is_de %}Datenbanknamen (kommagetrennt oder oben per Checkbox){% else %}Database Names (comma-separated or checked above){% endif %}</label>
           <input id="w1_selected_csv" type="text" placeholder="eazybusiness, Mandant_2" autocorrect="off" autocapitalize="none" spellcheck="false" />
+        </div>
+
+        <div id="w1-pg-mode-wrap" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <div class="field-grid-2">
+            <div class="field">
+              <label class="field-label" for="w1_pg_backup_mode">
+                {% if is_de %}PostgreSQL Backup-Modus{% else %}PostgreSQL Backup Mode{% endif %}
+                <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Standard ist pg_dump pro Datenbank. Für sekundengenaue Point-in-Time Recovery (PITR) wähle Physical PITR (pg_basebackup + WAL) mit genau 1 Cluster-Label (z. B. pg_cluster).{% else %}Default is logical pg_dump per database. For second-accurate Point-in-Time Recovery (PITR), choose Physical PITR (pg_basebackup + WAL) with exactly 1 cluster label (e.g. pg_cluster).{% endif %}">?</span>
+              </label>
+              <select id="w1_pg_backup_mode">
+                <option value="logical_dump" selected>{% if is_de %}Logischer Dump — pg_dump (Standard){% else %}Logical Dump — pg_dump (Default){% endif %}</option>
+                <option value="physical_base_and_wal">{% if is_de %}Physisches PITR — pg_basebackup + WAL (Cluster, sekundengenau){% else %}Physical PITR — pg_basebackup + WAL (Cluster, second-accurate){% endif %}</option>
+              </select>
+            </div>
+            <div class="field hidden" id="w1-pg-archive-wrap">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <label class="field-label" for="w1-pg-archive-snippet" style="margin:0;">{% if is_de %}postgresql.conf — WAL-Archivierung{% else %}postgresql.conf — WAL Archiving{% endif %}</label>
+                <span style="display:inline-flex; align-items:center; gap:6px;">
+                  <button type="button" class="btn-secondary btn-sm" command="--copy" commandfor="w1-pg-archive-snippet" aria-label="{% if is_de %}postgresql.conf Snippet kopieren{% else %}Copy postgresql.conf snippet{% endif %}">{% if is_de %}Kopieren{% else %}Copy{% endif %}</button>
+                  <span class="small muted" role="status" aria-live="polite"></span>
+                </span>
+              </div>
+              <pre id="w1-pg-archive-snippet" tabindex="0" class="mono small" style="margin:6px 0 0 0; padding:8px 10px; border:1px solid var(--border); border-radius:6px; background:var(--surface); overflow-x:auto; white-space:pre;"></pre>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1672,8 +1698,86 @@ ELSE
     document.getElementById('w1_win_auth_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1_trust_wrap')?.classList.toggle('hidden', eng !== 'mssql');
     document.getElementById('w1_verify_wrap')?.classList.toggle('hidden', eng !== 'mssql');
+    document.getElementById('w1-pg-mode-wrap')?.classList.toggle('hidden', eng !== 'postgresql');
+    syncW1PgPitrUi();
     updateW1WormEstimate();
   }
+
+  function syncW1PgPitrUi() {
+    const isPg = (document.getElementById('w1_engine')?.value || '') === 'postgresql';
+    const mode = document.getElementById('w1_pg_backup_mode')?.value || 'logical_dump';
+    const isPhys = isPg && mode === 'physical_base_and_wal';
+    const wrap = document.getElementById('w1-pg-archive-wrap');
+    const pre = document.getElementById('w1-pg-archive-snippet');
+    if (wrap) wrap.classList.toggle('hidden', !isPhys);
+    if (pre && isPhys) {
+      const csv = (document.getElementById('w1_selected_csv')?.value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+      const dbLabel = (csv[0] || 'pg_cluster').replace(/['"\r\n]/g, '') || 'pg_cluster';
+      const cfgPath = (BOOT.dataset.configPath || '/etc/db2worm/db2worm.toml').replace(/\\/g, '/').replace(/['"\r\n]/g, '');
+      pre.textContent = [
+        'wal_level = replica',
+        'archive_mode = on',
+        "archive_command = 'db2wormd archive-wal --config \"" + cfgPath + "\" --wal-path \"%p\" --wal-file \"%f\" --database \"" + dbLabel + "\"'"
+      ].join('\n');
+    }
+  }
+  document.getElementById('w1_pg_backup_mode')?.addEventListener('change', function () {
+    if (this.value === 'physical_base_and_wal') {
+      const selRadio = document.querySelector('input[name="w1_sel_mode"][value="selected"]');
+      if (selRadio) { selRadio.checked = true; toggleW1SelMode(); }
+      const csvEl = document.getElementById('w1_selected_csv');
+      if (csvEl) {
+        const cur = csvEl.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+        if (cur.length !== 1) csvEl.value = cur[0] || 'pg_cluster';
+      }
+    }
+    syncW1PgPitrUi();
+  });
+  document.getElementById('w1_selected_csv')?.addEventListener('input', syncW1PgPitrUi);
+  (function wireWizCopyCommands() {
+    const timers = new WeakMap();
+    let lastMsg = '';
+    async function runCopy(btn, target) {
+      const text = target.matches('input, textarea') ? target.value : (target.innerText || target.textContent || '').trim();
+      if (!text) return;
+      let ok = false;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(text);
+          ok = true;
+        } else if (typeof window.db2wormCopyText === 'function') {
+          ok = await window.db2wormCopyText(text);
+        }
+      } catch (_) {
+        if (typeof window.db2wormCopyText === 'function') {
+          try { ok = await window.db2wormCopyText(text); } catch (__) { ok = false; }
+        }
+      }
+      const tip = btn.nextElementSibling;
+      clearTimeout(timers.get(btn));
+      let msg = ok ? (IS_DE ? 'Kopiert' : 'Copied') : (IS_DE ? 'Kopieren fehlgeschlagen' : 'Copy failed');
+      if (msg === lastMsg) msg += '\u00A0';
+      lastMsg = msg;
+      if (tip) {
+        tip.textContent = '';
+        requestAnimationFrame(function () { tip.textContent = msg; });
+      }
+      timers.set(btn, setTimeout(function () { if (tip) tip.textContent = ''; }, 2000));
+    }
+    if ('CommandEvent' in window) {
+      document.addEventListener('command', function (ev) {
+        if (ev.command === '--copy' && ev.source && ev.target) runCopy(ev.source, ev.target);
+      }, true);
+    } else {
+      document.addEventListener('click', function (ev) {
+        if (ev.defaultPrevented) return;
+        const btn = ev.target && ev.target.closest ? ev.target.closest('button[command="--copy"]') : null;
+        if (!btn) return;
+        const target = document.getElementById(btn.getAttribute('commandfor') || '');
+        if (target) runCopy(btn, target);
+      });
+    }
+  })();
 
   function autoUncheckWinAuth(prefix) {
     const uId = prefix === 'w3_qc' ? 'w3_qc_user' : (prefix + '_db_user');
@@ -2129,6 +2233,7 @@ ELSE
           trust_server_certificate: !!document.getElementById('w1_trust_cert')?.checked,
           selection_mode: selMode,
           selected_databases: dbs,
+          pg_backup_mode: document.getElementById('w1_engine')?.value === 'postgresql' ? (document.getElementById('w1_pg_backup_mode')?.value || 'logical_dump') : null,
           storage_type: document.getElementById('w1_storage_type')?.value || null,
           network_profile: document.getElementById('w1_net_profile')?.value || null,
           tailscale_target_ip: document.getElementById('w1_ts_ip')?.value || null,
@@ -2563,6 +2668,7 @@ ELSE
         trust_server_certificate: !!document.getElementById('w1_trust_cert')?.checked,
         selection_mode: selMode,
         selected_databases: dbs,
+        pg_backup_mode: document.getElementById('w1_engine')?.value === 'postgresql' ? (document.getElementById('w1_pg_backup_mode')?.value || 'logical_dump') : null,
         storage_type: document.getElementById('w1_storage_type').value,
         network_profile: document.getElementById('w1_net_profile').value,
         tailscale_target_ip: document.getElementById('w1_ts_ip').value,

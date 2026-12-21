@@ -1607,15 +1607,18 @@ impl BackupProducer for StaticPgWalProducer {
     }
 }
 
-/// Resolved PostgreSQL job context (`source_id`, `encrypt`, `password_env`, and `archive_format`)
-/// matching `db_name` so `db2wormd archive-wal` uses the exact same timeline identity and
-/// encryption settings/secret as the scheduled `pg_basebackup` job.
+/// Resolved PostgreSQL job context (`source_id`, `encrypt`, `password_env`, `archive_format`,
+/// `recovery_parity_k`, and `subfolder_per_database`) matching `db_name` so `db2wormd archive-wal`
+/// uses the exact same timeline identity, folder layout, parity, and encryption settings/secret as
+/// the scheduled `pg_basebackup` job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PgWalJobContext {
     pub source_id: Option<String>,
     pub encrypt: bool,
     pub password_env: String,
     pub archive_format: ArchiveFormat,
+    pub recovery_parity_k: Option<u8>,
+    pub subfolder_per_database: bool,
 }
 
 fn push_unique_wal_ctx(list: &mut Vec<PgWalJobContext>, item: PgWalJobContext) {
@@ -1626,8 +1629,8 @@ fn push_unique_wal_ctx(list: &mut Vec<PgWalJobContext>, item: PgWalJobContext) {
 
 /// Resolves the deterministic PostgreSQL job context matching `db_name` so `pg_basebackup` FULLs
 /// and archived WAL/history `LOG` items reconstruct into one unified timeline with matching
-/// encryption credentials. Fails closed when multiple distinct connections or conflicting archive
-/// configurations ambiguously match `db_name`.
+/// encryption credentials, folder layout, and optional LZLab parity sidecars. Fails closed when
+/// multiple distinct connections or conflicting archive configurations ambiguously match `db_name`.
 pub(super) fn resolve_pg_wal_job_context(
     cfg: &DaemonConfig,
     db_name: &str,
@@ -1647,6 +1650,8 @@ pub(super) fn resolve_pg_wal_job_context(
                     encrypt: cfg.encrypt_archives,
                     password_env: "DB2WORM_7Z_PASSWORD".to_string(),
                     archive_format: default_format,
+                    recovery_parity_k: None,
+                    subfolder_per_database: true,
                 },
             );
         }
@@ -1678,6 +1683,8 @@ pub(super) fn resolve_pg_wal_job_context(
                     pw_env.to_string()
                 },
                 archive_format: job.compression.format,
+                recovery_parity_k: job.compression.recovery_parity_k,
+                subfolder_per_database: job.options.subfolder_per_database,
             }
         };
         if is_physical && explicitly_selected {
@@ -1702,12 +1709,16 @@ pub(super) fn resolve_pg_wal_job_context(
             encrypt: cfg.encrypt_archives,
             password_env: "DB2WORM_7Z_PASSWORD".to_string(),
             archive_format: default_format,
+            recovery_parity_k: None,
+            subfolder_per_database: true,
         }),
         1 => Ok(chosen.into_iter().next().unwrap_or(PgWalJobContext {
             source_id: None,
             encrypt: cfg.encrypt_archives,
             password_env: "DB2WORM_7Z_PASSWORD".to_string(),
             archive_format: default_format,
+            recovery_parity_k: None,
+            subfolder_per_database: true,
         })),
         _ => {
             let summary = chosen
@@ -1879,11 +1890,16 @@ pub async fn archive_postgres_wal_segment_with_backend(
             } else {
                 db2worm_db_postgres::DEFAULT_PG_WAL_SEGSIZE_BYTES
             };
-            let commit_ts = db2worm_db_postgres::extract_pg_wal_last_commit_utc(
-                &db2worm_db_postgres::PgConfig::new("127.0.0.1", 5432, "postgres", None),
-                wal_path,
-            )
-            .await;
+            let mut pg_tool_cfg =
+                db2worm_db_postgres::PgConfig::new("127.0.0.1", 5432, "postgres", None);
+            if let Some(bin_dir) = std::env::var_os("DB2WORM_PG_BIN_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                pg_tool_cfg.pg_bin_dir = Some(bin_dir);
+            }
+            let commit_ts =
+                db2worm_db_postgres::extract_pg_wal_last_commit_utc(&pg_tool_cfg, wal_path).await;
             (
                 PgPitrMetadata {
                     timeline_id,
@@ -1941,10 +1957,28 @@ pub async fn archive_postgres_wal_segment_with_backend(
         ArchiveFormat::None
     };
     let disk_guard = DiskGuardConfig::with_min_free_gb(cfg.server.min_free_disk_gb, 200);
+    let lzlab_archiver = if wal_ctx.recovery_parity_k.is_some() && cfg.lzlab.enabled_beta {
+        match resolve_lzlab_archiver(cfg) {
+            Ok(Some(arch)) => {
+                ensure_lzlab_self_tested(&cfg.data_dir, &arch).await?;
+                Some(arch)
+            }
+            Ok(None) => {
+                return Err(PipelineError::Producer(
+                    "LZLab parity sidecar is configured on this PostgreSQL PITR job, but no `lzlab` binary is available for `archive-wal`".to_string(),
+                ));
+            }
+            Err(err) => return Err(PipelineError::Producer(err)),
+        }
+    } else {
+        None
+    };
     let pipe_opts = PipelineExecutionOptions {
         operation_id: Some(op_id),
         archive_format,
-        subfolder_per_database: true,
+        subfolder_per_database: wal_ctx.subfolder_per_database,
+        recovery_parity_k: wal_ctx.recovery_parity_k,
+        lzlab_archiver: lzlab_archiver.as_ref(),
         ..Default::default()
     };
 

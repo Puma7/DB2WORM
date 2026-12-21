@@ -1591,17 +1591,52 @@ pub async fn extract_pg_backup_manifest_wal_range_from_file(
     parse_pg_backup_manifest_wal_range(&tail_str, wal_segsize_bytes)
 }
 
-/// Best-effort extracts the latest verified transaction `COMMIT` UTC timestamp from a PostgreSQL
-/// WAL segment using `pg_waldump -r Transaction` streamed line-by-line in O(1) RAM.
-/// Returns `None` cleanly if `pg_waldump` is unavailable or the segment contains no commit record.
-pub async fn extract_pg_wal_last_commit_utc(
-    cfg: &PgConfig,
-    wal_path: &Path,
-) -> Option<DateTime<Utc>> {
+/// Lists all installed Debian/Ubuntu (`/usr/lib/postgresql/<ver>/bin/<exe>`) and RHEL/PGDG
+/// (`/usr/pgsql-<ver>/bin/<exe>`) tool binaries sorted descending by PostgreSQL major version.
+#[cfg(unix)]
+fn list_versioned_pg_tools(exe: &str) -> Vec<PathBuf> {
+    let mut found: Vec<(u32, PathBuf)> = Vec::new();
+    for root in [Path::new("/usr/lib/postgresql")] {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if let Some(ver) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                {
+                    let cand = entry.path().join("bin").join(exe);
+                    if cand.is_file() {
+                        found.push((ver, cand));
+                    }
+                }
+            }
+        }
+    }
+    for root in [Path::new("/usr")] {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if let Some(ver) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("pgsql-"))
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    let cand = entry.path().join("bin").join(exe);
+                    if cand.is_file() {
+                        found.push((ver, cand));
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+async fn run_pg_waldump_once(bin: &Path, wal_path: &Path) -> (bool, Option<DateTime<Utc>>) {
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
-    let bin = cfg.resolve_tool("pg_waldump");
-    let mut cmd = Command::new(&bin);
+    let mut cmd = Command::new(bin);
     cmd.args([
         "-r".to_string(),
         "Transaction".to_string(),
@@ -1617,8 +1652,12 @@ pub async fn extract_pg_wal_last_commit_utc(
     .stderr(Stdio::null())
     .kill_on_drop(true);
 
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
+    let Ok(mut child) = cmd.spawn() else {
+        return (false, None);
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return (false, None);
+    };
     let scan_fut = async move {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -1635,13 +1674,41 @@ pub async fn extract_pg_wal_last_commit_utc(
             }
             line.clear();
         }
-        let _ = child.wait().await;
-        latest
+        let ok = child.wait().await.is_ok_and(|s| s.success());
+        (ok, latest)
     };
     tokio::time::timeout(Duration::from_secs(15), scan_fut)
         .await
-        .ok()
-        .flatten()
+        .unwrap_or((false, None))
+}
+
+/// Best-effort extracts the latest verified transaction `COMMIT` UTC timestamp from a PostgreSQL
+/// WAL segment using `pg_waldump -r Transaction` streamed line-by-line in O(1) RAM.
+/// When `cfg.pg_bin_dir` is unset and the default `pg_waldump` exits non-zero (e.g. XLP_MAGIC
+/// cross-major mismatch on a multi-version PostgreSQL host), probes installed versioned
+/// `pg_waldump` binaries cleanly until one succeeds.
+pub async fn extract_pg_wal_last_commit_utc(
+    cfg: &PgConfig,
+    wal_path: &Path,
+) -> Option<DateTime<Utc>> {
+    let primary = cfg.resolve_tool("pg_waldump");
+    let (ok, latest) = run_pg_waldump_once(&primary, wal_path).await;
+    if ok || latest.is_some() {
+        return latest;
+    }
+    #[cfg(unix)]
+    if cfg.pg_bin_dir.is_none() {
+        for cand in list_versioned_pg_tools("pg_waldump") {
+            if cand == primary {
+                continue;
+            }
+            let (cand_ok, cand_ts) = run_pg_waldump_once(&cand, wal_path).await;
+            if cand_ok || cand_ts.is_some() {
+                return cand_ts;
+            }
+        }
+    }
+    None
 }
 
 /// Validates PostgreSQL `backup_manifest` header & trailing checksum by reading only the first

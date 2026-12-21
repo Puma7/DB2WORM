@@ -78,6 +78,7 @@ pub(super) struct SetupTemplate {
     pub(super) db_secret_ready: bool,
     pub(super) connections: Vec<DbmsConnectionView>,
     pub(super) catalog_dbs_json: String,
+    pub(super) pg_archive_config_path: String,
 }
 
 pub(super) fn manifest_recoverable_boundary_utc(m: &db2worm_core::BackupManifest) -> DateTime<Utc> {
@@ -93,6 +94,12 @@ pub(super) fn manifest_recoverable_boundary_utc(m: &db2worm_core::BackupManifest
                 lsn.backup_finish_utc.unwrap_or(m.created_at_utc)
             }
         };
+    }
+    if m.engine == DatabaseEngine::PostgreSql
+        && m.backup_kind == BackupKind::Log
+        && let Some(commit_ts) = m.pg_pitr.as_ref().and_then(|p| p.last_commit_utc)
+    {
+        return commit_ts;
     }
     m.created_at_utc
 }
@@ -169,8 +176,25 @@ pub(super) fn collect_wizard_catalog_dbs(
     }
     let mut out = Vec::with_capacity(grouped.len());
     for (_key, mut group) in grouped {
-        group.sort_by_key(|r| manifest_recoverable_boundary_utc(&r.manifest));
-        let Some(last) = group.last() else {
+        let backup_count = group.len();
+        // Exclude PostgreSQL `.backup`/`.history` auxiliary archive manifests from clickable
+        // recovery points while keeping `backup_count` accurate.
+        let mut clickable: Vec<_> = group
+            .iter()
+            .filter(|r| {
+                !r.manifest
+                    .pg_pitr
+                    .as_ref()
+                    .is_some_and(|p| p.auxiliary_file_name.is_some())
+            })
+            .collect();
+        if clickable.is_empty() {
+            group.sort_by_key(|r| manifest_recoverable_boundary_utc(&r.manifest));
+            clickable = group.iter().collect();
+        } else {
+            clickable.sort_by_key(|r| manifest_recoverable_boundary_utc(&r.manifest));
+        }
+        let Some(last) = clickable.last() else {
             continue;
         };
         let name = last.manifest.database_name.clone();
@@ -182,9 +206,8 @@ pub(super) fn collect_wizard_catalog_dbs(
         let source_id = last.manifest.source_id.clone().unwrap_or_default();
         let latest_utc = manifest_recoverable_boundary_utc(&last.manifest)
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let backup_count = group.len();
-        let start = group.len().saturating_sub(24);
-        let points = group[start..]
+        let start = clickable.len().saturating_sub(24);
+        let points = clickable[start..]
             .iter()
             .map(|r| {
                 let ts = manifest_recoverable_boundary_utc(&r.manifest);
@@ -379,6 +402,7 @@ pub(super) async fn setup_wizards_handler(
         db_secret_ready: vault_snap.source_for("DB2WORM_DB_PASSWORD").is_configured(),
         connections: build_connection_views_with_vault(&cfg_for_bg, &vault_snap),
         catalog_dbs_json,
+        pg_archive_config_path: state.config_path.display().to_string(),
     };
     render_template(tmpl)
 }
@@ -403,6 +427,7 @@ pub(super) struct WizardDoctorRequest {
     pub(super) trust_server_certificate: Option<bool>,
     pub(super) selection_mode: Option<String>,
     pub(super) selected_databases: Option<Vec<String>>,
+    pub(super) pg_backup_mode: Option<String>,
     pub(super) storage_type: Option<String>,
     pub(super) network_profile: Option<String>,
     pub(super) tailscale_target_ip: Option<String>,
@@ -884,6 +909,13 @@ pub(super) async fn wizard_doctor_handler(
             scripts: CustomScriptsConfig::default(),
             options: JobOptionsConfig {
                 verify_after_backup: req.verify_after_backup.unwrap_or(false),
+                pg_backup_mode: if engine == DatabaseEngine::PostgreSql
+                    && clean_opt(req.pg_backup_mode).as_deref() == Some("physical_base_and_wal")
+                {
+                    crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal
+                } else {
+                    crate::config::PostgreSqlBackupMode::LogicalDump
+                },
                 ..JobOptionsConfig::default()
             },
         };
@@ -1321,6 +1353,7 @@ pub(super) struct WizardBackupApplyRequest {
     pub(super) trust_server_certificate: Option<bool>,
     pub(super) selection_mode: Option<String>,
     pub(super) selected_databases: Option<Vec<String>>,
+    pub(super) pg_backup_mode: Option<String>,
     pub(super) storage_type: Option<String>,
     pub(super) network_profile: Option<String>,
     pub(super) tailscale_target_ip: Option<String>,
@@ -1766,6 +1799,13 @@ pub(super) async fn wizard_apply_backup_handler(
         .into_response();
     }
 
+    let pg_backup_mode = if engine == DatabaseEngine::PostgreSql
+        && clean_opt(req.pg_backup_mode).as_deref() == Some("physical_base_and_wal")
+    {
+        crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal
+    } else {
+        crate::config::PostgreSqlBackupMode::LogicalDump
+    };
     let job_id = "wizard-backup-job".to_string();
     let new_job = BackupJobConfig {
         id: job_id.clone(),
@@ -1786,6 +1826,7 @@ pub(super) async fn wizard_apply_backup_handler(
         scripts: CustomScriptsConfig::default(),
         options: JobOptionsConfig {
             verify_after_backup: req.verify_after_backup.unwrap_or(false),
+            pg_backup_mode,
             ..JobOptionsConfig::default()
         },
     };
@@ -2624,8 +2665,96 @@ pub(super) async fn wizard_disaster_plan_handler(
             && !is_system_target;
 
     if is_pg {
-        match select_latest_postgres_manifest(&manifests, target_utc) {
-            Ok(m) => {
+        match select_postgres_restore_strategy(&manifests, target_utc) {
+            Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
+                let script = match generate_postgres_pitr_restore_script(
+                    "./restore-kit/basebackup/base.tar",
+                    "./restore-kit/wal_archive",
+                    plan.base_backup.timeline_id,
+                    plan.target_utc,
+                    &[],
+                    cfg!(windows),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Json(WizardDisasterPlanResponse {
+                            ok: false,
+                            engine: "postgresql".to_string(),
+                            covered_until_utc: plan
+                                .covered_until_utc
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            steps: Vec::new(),
+                            total_archive_bytes: 0,
+                            limitation: None,
+                            restore_script: String::new(),
+                            cli_command,
+                            error: Some(format!("PITR restore script generation failed: {e}")),
+                            operation_id: op_id.to_string(),
+                        })
+                        .into_response();
+                    }
+                };
+                let mut steps = Vec::with_capacity(1 + plan.wal_segments.len());
+                let mut total_archive_bytes = 0u64;
+                let base_m = manifests
+                    .iter()
+                    .find(|m| m.archive_file_name == plan.base_backup.path);
+                let base_bytes = base_m.map_or(0, |m| m.archive_size_bytes);
+                total_archive_bytes = total_archive_bytes.saturating_add(base_bytes);
+                steps.push(WizardDisasterPlanStep {
+                    kind: "FULL (pg_basebackup)".to_string(),
+                    finished_utc: plan
+                        .base_backup
+                        .finished_at_utc
+                        .format("%Y-%m-%d %H:%M:%S UTC")
+                        .to_string(),
+                    archive_file_name: plan.base_backup.path.clone(),
+                    archive_size_bytes: base_bytes,
+                    codec_badge: format_manifest_codec_badge(base_m),
+                });
+                for seg in &plan.wal_segments {
+                    let wm = manifests.iter().find(|m| m.archive_file_name == seg.path);
+                    let seg_bytes = wm.map_or(0, |m| m.archive_size_bytes);
+                    total_archive_bytes = total_archive_bytes.saturating_add(seg_bytes);
+                    let seg_ts = seg.last_commit_utc.unwrap_or(seg.archived_at_utc);
+                    steps.push(WizardDisasterPlanStep {
+                        kind: "WAL".to_string(),
+                        finished_utc: seg_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                        archive_file_name: seg.path.clone(),
+                        archive_size_bytes: seg_bytes,
+                        codec_badge: format_manifest_codec_badge(wm),
+                    });
+                }
+                for (_, hm) in select_pg_timeline_history_manifests(&manifests) {
+                    total_archive_bytes = total_archive_bytes.saturating_add(hm.archive_size_bytes);
+                    steps.push(WizardDisasterPlanStep {
+                        kind: "HISTORY".to_string(),
+                        finished_utc: hm
+                            .created_at_utc
+                            .format("%Y-%m-%d %H:%M:%S UTC")
+                            .to_string(),
+                        archive_file_name: hm.archive_file_name.clone(),
+                        archive_size_bytes: hm.archive_size_bytes,
+                        codec_badge: format_manifest_codec_badge(Some(hm)),
+                    });
+                }
+                Json(WizardDisasterPlanResponse {
+                    ok: true,
+                    engine: "postgresql".to_string(),
+                    covered_until_utc: plan
+                        .covered_until_utc
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                    steps,
+                    total_archive_bytes,
+                    limitation: None,
+                    restore_script: script,
+                    cli_command,
+                    error: None,
+                    operation_id: op_id.to_string(),
+                })
+                .into_response()
+            }
+            Ok(PgRestoreStrategy::LogicalDump(m)) => {
                 let safe_db = sanitize_identifier(&m.database_name);
                 let dump_rel = format!("./restore-kit/pg_{}/{}", m.backup_id, m.original_file_name);
                 let globals = format!("./restore-kit/pg_{}/{safe_db}_globals.sql", m.backup_id);

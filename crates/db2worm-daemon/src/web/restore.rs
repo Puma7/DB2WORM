@@ -130,6 +130,7 @@ pub(super) fn render_restore_page(
     let mut earliest_utc = String::new();
     let mut latest_utc = String::new();
     let mut is_postgres = false;
+    let mut has_pg_pitr = false;
     let mut has_backups = false;
     let mut chain_generations = Vec::new();
 
@@ -165,8 +166,27 @@ pub(super) fn render_restore_page(
                 .ok()
                 .map(|d| d.with_timezone(&Utc))
         };
-        let make_point = |r: &db2worm_catalog::CatalogBackupRow| -> RecoveryPointOption {
-            let ts = r.manifest.created_at_utc;
+        let make_point = |r: &db2worm_catalog::CatalogBackupRow| -> Option<RecoveryPointOption> {
+            // Skip PostgreSQL `.backup` / `.history` auxiliary archive files as clickable recovery
+            // points — they carry no transaction commit boundary.
+            if r.manifest
+                .pg_pitr
+                .as_ref()
+                .is_some_and(|p| p.auxiliary_file_name.is_some())
+            {
+                return None;
+            }
+            let ts = if r.manifest.engine == DatabaseEngine::PostgreSql
+                && r.manifest.backup_kind == BackupKind::Log
+            {
+                r.manifest
+                    .pg_pitr
+                    .as_ref()
+                    .and_then(|p| p.last_commit_utc)
+                    .unwrap_or(r.manifest.created_at_utc)
+            } else {
+                r.manifest.created_at_utc
+            };
             // Use `Z` UTC suffix (never `+00:00`) so URL query strings stay unambiguous (#97).
             let rfc = ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
             let kind = r.manifest.backup_kind.as_str().to_string();
@@ -183,7 +203,7 @@ pub(super) fn render_restore_page(
             };
             let is_selected = (!stop_at.trim().is_empty() && stop_at.trim() == rfc)
                 || parsed_stop_for_match.is_some_and(|p| p == ts);
-            RecoveryPointOption {
+            Some(RecoveryPointOption {
                 display_label: format!("[{kind}{copy_tag}] {} UTC", ts.format("%Y-%m-%d %H:%M:%S")),
                 short_time: ts.format("%m-%d %H:%M").to_string(),
                 selected: is_selected,
@@ -191,12 +211,13 @@ pub(super) fn render_restore_page(
                 timestamp_rfc3339: rfc,
                 kind,
                 kind_class,
-            }
+            })
         };
-        let total_pts = rows.len();
+        let all_points: Vec<RecoveryPointOption> = rows.iter().filter_map(make_point).collect();
+        let total_pts = all_points.len();
         let timeline_start = total_pts.saturating_sub(36);
-        timeline_points = rows[timeline_start..].iter().map(make_point).collect();
-        recovery_points = rows.iter().rev().take(200).map(make_point).collect();
+        timeline_points = all_points[timeline_start..].to_vec();
+        recovery_points = all_points.into_iter().rev().take(200).collect();
 
         let now_utc = Utc::now();
         chain_generations =
@@ -339,12 +360,94 @@ pub(super) fn render_restore_page(
         };
 
         let manifests: Vec<_> = rows.into_iter().map(|r| r.manifest).collect();
+        has_pg_pitr = is_postgres && has_postgres_pitr_manifests(&manifests);
         match parsed_stop {
             Err(err) => plan_error = err,
             Ok(target_utc) => {
                 if is_postgres {
-                    match select_latest_postgres_manifest(&manifests, target_utc) {
-                        Ok(manifest) => {
+                    match select_postgres_restore_strategy(&manifests, target_utc) {
+                        Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
+                            covered_until = plan.covered_until_utc.to_rfc3339();
+                            let base_matched = manifests
+                                .iter()
+                                .find(|m| m.archive_file_name == plan.base_backup.path);
+                            plan_steps.push(PlanStepView {
+                                kind: "FULL (pg_basebackup)".to_string(),
+                                finished_utc: plan
+                                    .base_backup
+                                    .finished_at_utc
+                                    .format("%Y-%m-%d %H:%M:%S")
+                                    .to_string(),
+                                archive: plan.base_backup.path.clone(),
+                                codec_badge: format_manifest_codec_badge(base_matched),
+                            });
+                            let mut uses_lzlab = base_matched.is_some_and(|m| {
+                                m.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1)
+                                    || m.recovery_sidecar.is_some()
+                            });
+                            for seg in &plan.wal_segments {
+                                let matched =
+                                    manifests.iter().find(|m| m.archive_file_name == seg.path);
+                                if matched.is_some_and(|m| {
+                                    m.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1)
+                                        || m.recovery_sidecar.is_some()
+                                }) {
+                                    uses_lzlab = true;
+                                }
+                                let seg_ts = seg.last_commit_utc.unwrap_or(seg.archived_at_utc);
+                                plan_steps.push(PlanStepView {
+                                    kind: "WAL".to_string(),
+                                    finished_utc: seg_ts.format("%Y-%m-%d %H:%M:%S").to_string(),
+                                    archive: seg.path.clone(),
+                                    codec_badge: format_manifest_codec_badge(matched),
+                                });
+                            }
+                            for (_, hm) in select_pg_timeline_history_manifests(&manifests) {
+                                if hm.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1)
+                                    || hm.recovery_sidecar.is_some()
+                                {
+                                    uses_lzlab = true;
+                                }
+                                plan_steps.push(PlanStepView {
+                                    kind: "HISTORY".to_string(),
+                                    finished_utc: hm
+                                        .created_at_utc
+                                        .format("%Y-%m-%d %H:%M:%S")
+                                        .to_string(),
+                                    archive: hm.archive_file_name.clone(),
+                                    codec_badge: format_manifest_codec_badge(Some(hm)),
+                                });
+                            }
+                            let db_for_cli = base_matched
+                                .map(|m| m.database_name.as_str())
+                                .unwrap_or(&selected_db);
+                            let test_db = format!("{db_for_cli}_RestoreTest");
+                            let prep_cmd = build_restore_prepare_cli_command(
+                                cfg,
+                                &cfg.storage.subdir,
+                                db_for_cli,
+                                true,
+                                base_matched.and_then(|m| m.source_id.as_deref()),
+                                &test_db,
+                                false,
+                                plan.target_utc,
+                                "./restore-kit",
+                                uses_lzlab,
+                            );
+                            let rendered = generate_postgres_pitr_restore_script(
+                                "./restore-kit/basebackup/base.tar",
+                                "./restore-kit/wal_archive",
+                                plan.base_backup.timeline_id,
+                                plan.target_utc,
+                                &[],
+                                cfg!(windows),
+                            )
+                            .unwrap_or_else(|e| format!("# error: {e}"));
+                            sql_preview = format!(
+                                "# Step 1: Extract & verify PostgreSQL physical PITR kit (pg_basebackup + WAL) from WORM storage:\n#   {prep_cmd}\n\n{rendered}"
+                            );
+                        }
+                        Ok(PgRestoreStrategy::LogicalDump(manifest)) => {
                             covered_until = manifest.created_at_utc.to_rfc3339();
                             plan_steps.push(PlanStepView {
                                 kind: manifest.backup_kind.as_str().to_string(),
@@ -567,6 +670,7 @@ pub(super) fn render_restore_page(
         earliest_utc,
         latest_utc,
         is_postgres,
+        has_pg_pitr,
         has_backups,
         worm_lock_days: cfg.storage.worm_lock_days,
         chain_generations,

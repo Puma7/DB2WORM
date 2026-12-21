@@ -816,15 +816,23 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
             }
         }
         DatabaseEngine::PostgreSql => {
-            let manifest = match select_latest_postgres_manifest(
+            let manifest = match select_postgres_restore_strategy(
                 &timeline.manifests,
                 req.stop_at_utc,
             ) {
-                Ok(m) => m,
+                Ok(PgRestoreStrategy::LogicalDump(m)) => m,
+                Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(format!(
+                        "PostgreSQL '{source_db}' uses cluster-level physical pg_basebackup + WAL PITR (covered until {}, {} WAL segment(s)) and cannot be replayed into a single running database via pg_restore. Next step: Run the generated `db2worm-restore ... prepare --database {source_db}` command from Wizard 3 or /restore to build a bare-metal PGDATA recovery kit.",
+                        plan.covered_until_utc.to_rfc3339(),
+                        plan.wal_segments.len()
+                    ));
+                }
                 Err(err) => {
                     let _ = std::fs::remove_dir_all(&work_dir);
                     return fail(format!(
-                        "No eligible PostgreSQL FULL dump found for '{source_db}' in WORM folder '{clean_subdir}': {err}"
+                        "No eligible PostgreSQL backup found for '{source_db}' in WORM folder '{clean_subdir}': {err}"
                     ));
                 }
             };

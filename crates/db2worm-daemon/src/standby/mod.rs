@@ -20,12 +20,13 @@ use db2worm_db_mssql::{
 };
 use db2worm_db_postgres::PgTargetDbOwnership;
 use db2worm_restore::{
-    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError, RestorePhaseCallback,
-    RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
+    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy, RestoreError,
+    RestorePhaseCallback, RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
     build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
-    generate_mssql_restore_script_with_options, generate_postgres_restore_script_with_options,
-    reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
-    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
+    generate_mssql_restore_script_with_options, generate_postgres_pitr_restore_script,
+    generate_postgres_restore_script_with_options, reconstruct_all_timelines_with_diagnostics,
+    select_postgres_restore_strategy, stage_and_decrypt_chain_with_hooks,
+    stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{StorageBackend, TransferProgressCallback, normalize_rel_path};
 use serde::{Deserialize, Serialize};
