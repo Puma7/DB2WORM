@@ -3678,11 +3678,22 @@ mod tests {
         assert!(restore_html.contains("Verify + CHECKDB"));
         assert!(restore_html.contains("Emergency Failover (Promote ONLINE)"));
 
-        // 4) Sync Now & Verify + CHECKDB enqueue background jobs cleanly
-        let run_html = client
+        // 4) Sync Now & Verify + CHECKDB enqueue background jobs cleanly via 303 PRG redirects
+        let run_resp = client
             .post(format!("{base}/restore/tasks/run"))
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        let run_loc = run_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("PRG Location header on /restore/tasks/run");
+        let run_html = client
+            .get(format!("{base}{run_loc}"))
             .send()
             .await
             .unwrap()
@@ -3691,10 +3702,21 @@ mod tests {
             .unwrap();
         assert!(run_html.contains("started in background"));
 
-        let verify_html = client
+        let verify_resp = client
             .post(format!("{base}/restore/tasks/verify"))
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verify_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        let verify_loc = verify_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("PRG Location header on /restore/tasks/verify");
+        let verify_html = client
+            .get(format!("{base}{verify_loc}"))
             .send()
             .await
             .unwrap()

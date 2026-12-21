@@ -1041,8 +1041,8 @@ mod tests {
             .latest_compression_benchmark
             .expect("latest compression benchmark must be populated");
         assert_eq!(latest_comp.created_at_utc, newer_ts);
-        assert!(
-            latest_comp.recommended_label.contains("7-Zip"),
+        assert_eq!(
+            latest_comp.recommended_label, "7z L3",
             "must select newest compression benchmark, got {}",
             latest_comp.recommended_label
         );
