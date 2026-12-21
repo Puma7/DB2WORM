@@ -42,6 +42,24 @@ pub enum RestoreError {
     #[error("Archive SHA-256 verification failed for '{0}'")]
     ChecksumMismatch(String),
 
+    #[error(
+        "Archive SHA-256 verification failed for '{archive}', but intact LZLab parity sidecar '{sidecar}' (K={parity_k}) is recorded in the manifest — configure external `lzlab` 0.7.2 (--lzlab-bin or Settings -> LZLab Beta) to attempt automatic repair"
+    )]
+    RepairableChecksumMismatch {
+        archive: String,
+        sidecar: String,
+        parity_k: u8,
+    },
+
+    #[error(
+        "Archive SHA-256 verification failed for '{archive}' and automatic LZLab parity repair via '{sidecar}' failed: {detail}"
+    )]
+    RepairFailed {
+        archive: String,
+        sidecar: String,
+        detail: String,
+    },
+
     #[error("Extracted native file '{file}' size mismatch: expected {expected} B, got {actual} B")]
     ExtractedSizeMismatch {
         file: String,
@@ -95,6 +113,8 @@ pub struct RestoreStageHooks<'a> {
     pub on_warning: Option<RestoreWarningCallback<'a>>,
     /// Optional byte-level storage transfer progress callback for archive/sidecar downloads.
     pub transfer_progress: Option<TransferProgressCallback>,
+    /// Minimum local free-space reserve (bytes) enforced before staging and during extraction/repair.
+    pub disk_floor_bytes: u64,
 }
 
 impl RestoreStageHooks<'_> {
@@ -347,20 +367,40 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                                 });
                                 continue;
                             }
-                            if existing_archives
+                            match existing_archives
                                 .get(parsed.archive_file_name.as_str())
                                 .copied()
-                                != Some(parsed.archive_size_bytes)
                             {
-                                diagnostics.push(ManifestDiagnostic {
-                                    rel_path: rel,
-                                    reason: format!(
-                                        "missing or size-mismatched sibling archive '{}'",
-                                        parsed.archive_file_name
-                                    ),
-                                    is_storage_error: false,
-                                });
-                                continue;
+                                Some(actual_size) if actual_size == parsed.archive_size_bytes => {}
+                                Some(actual_size)
+                                    if actual_size > 0
+                                        && parsed.recovery_sidecar.as_ref().is_some_and(|sc| {
+                                            existing_archives.get(sc.file_name.as_str()).copied()
+                                                == Some(sc.size_bytes)
+                                        }) =>
+                                {
+                                    diagnostics.push(ManifestDiagnostic {
+                                        rel_path: rel.clone(),
+                                        reason: format!(
+                                            "size-mismatched sibling archive '{}' (expected {} B, got {} B) retained because intact LZLab recovery sidecar is present for automatic parity repair",
+                                            parsed.archive_file_name,
+                                            parsed.archive_size_bytes,
+                                            actual_size
+                                        ),
+                                        is_storage_error: false,
+                                    });
+                                }
+                                _ => {
+                                    diagnostics.push(ManifestDiagnostic {
+                                        rel_path: rel,
+                                        reason: format!(
+                                            "missing or size-mismatched sibling archive '{}'",
+                                            parsed.archive_file_name
+                                        ),
+                                        is_storage_error: false,
+                                    });
+                                    continue;
+                                }
                             }
                             if !seen_backup_ids.insert(parsed.backup_id) {
                                 diagnostics.push(ManifestDiagnostic {
@@ -657,10 +697,11 @@ pub async fn stage_and_decrypt_chain_with_hooks(
         ordered_manifests.push(manifest);
     }
 
-    // Check disk space BEFORE downloading the first archive (#65).
+    // Check disk space BEFORE downloading the first archive (#65), preserving any caller floor.
     std::fs::create_dir_all(extract_dir)?;
     restrict_dir_permissions(extract_dir);
-    let required_bytes = estimate_required_extract_bytes(&ordered_manifests);
+    let required_bytes =
+        estimate_required_extract_bytes(&ordered_manifests).saturating_add(hooks.disk_floor_bytes);
     check_available_space(extract_dir, required_bytes)?;
 
     let mut cleanup_guard = RestoreCleanupGuard::default();
@@ -808,11 +849,19 @@ async fn verify_or_repair_downloaded_archive(
         return Ok(());
     }
 
-    let (Some(sc), Some(lzlab)) = (manifest.recovery_sidecar.as_ref(), hooks.lzlab) else {
+    let Some(sc) = manifest.recovery_sidecar.as_ref() else {
         let _ = std::fs::remove_file(local_archive);
         return Err(RestoreError::ChecksumMismatch(
             manifest.archive_file_name.clone(),
         ));
+    };
+    let Some(lzlab) = hooks.lzlab else {
+        let _ = std::fs::remove_file(local_archive);
+        return Err(RestoreError::RepairableChecksumMismatch {
+            archive: manifest.archive_file_name.clone(),
+            sidecar: sc.file_name.clone(),
+            parity_k: sc.parity_k,
+        });
     };
 
     warn!(
@@ -823,7 +872,10 @@ async fn verify_or_repair_downloaded_archive(
         "Archive SHA-256 mismatch detected; attempting automatic LZLab parity repair"
     );
     hooks.report_phase("repairing", Some(step_label.to_string()));
-    let needed_repair_bytes = sc.size_bytes.saturating_add(manifest.archive_size_bytes);
+    let needed_repair_bytes = sc
+        .size_bytes
+        .saturating_add(manifest.archive_size_bytes)
+        .saturating_add(hooks.disk_floor_bytes);
     check_available_space(archive_tmp, needed_repair_bytes)?;
 
     let sidecar_rel = join_rel(tier_dir, &sc.file_name);
@@ -850,9 +902,11 @@ async fn verify_or_repair_downloaded_archive(
             error = %err,
             "Failed to download recovery sidecar for damaged archive"
         );
-        return Err(RestoreError::ChecksumMismatch(
-            manifest.archive_file_name.clone(),
-        ));
+        return Err(RestoreError::RepairFailed {
+            archive: manifest.archive_file_name.clone(),
+            sidecar: sc.file_name.clone(),
+            detail: format!("failed to download recovery sidecar: {err}"),
+        });
     }
 
     let repaired_tmp = archive_tmp.join(format!(".repaired_{}", manifest.archive_file_name));
@@ -862,7 +916,7 @@ async fn verify_or_repair_downloaded_archive(
         cancel_notify: hooks.cancel_notify.clone(),
         on_pid: hooks.on_pid,
         on_phase: None,
-        disk_floor: None,
+        disk_floor: (hooks.disk_floor_bytes > 0).then_some((archive_tmp, hooks.disk_floor_bytes)),
     };
     let repair_res = match sc.format {
         RecoverySidecarFormat::Lzrf01 => {
@@ -917,9 +971,11 @@ async fn verify_or_repair_downloaded_archive(
                 error = %err,
                 "LZLab automatic repair could not recover damaged archive"
             );
-            Err(RestoreError::ChecksumMismatch(
-                manifest.archive_file_name.clone(),
-            ))
+            Err(RestoreError::RepairFailed {
+                archive: manifest.archive_file_name.clone(),
+                sidecar: sc.file_name.clone(),
+                detail: err.to_string(),
+            })
         }
     }
 }
@@ -959,7 +1015,7 @@ async fn extract_verified_archive_step(
             cancel_notify: hooks.cancel_notify.clone(),
             on_pid: hooks.on_pid,
             on_phase: None,
-            disk_floor: None,
+            disk_floor: (hooks.disk_floor_bytes > 0).then_some((step_dir, hooks.disk_floor_bytes)),
         };
         let unpack_res = lzlab
             .unpack_verified_for_codec(
@@ -993,7 +1049,7 @@ async fn extract_verified_archive_step(
             cancel_notify: hooks.cancel_notify.clone(),
             on_pid: hooks.on_pid,
             on_phase: None,
-            disk_floor: None,
+            disk_floor: (hooks.disk_floor_bytes > 0).then_some((step_dir, hooks.disk_floor_bytes)),
         };
         let extract_res = step_archiver
             .extract_archive_with_hooks(local_archive, step_dir, password, &arch_hooks)
@@ -1347,7 +1403,8 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
     }
     std::fs::create_dir_all(extract_dir)?;
     restrict_dir_permissions(extract_dir);
-    let required_bytes = estimate_required_extract_bytes(&[manifest]);
+    let required_bytes =
+        estimate_required_extract_bytes(&[manifest]).saturating_add(hooks.disk_floor_bytes);
     check_available_space(extract_dir, required_bytes)?;
 
     let mut cleanup_guard = RestoreCleanupGuard::default();
@@ -2711,7 +2768,7 @@ mod tests {
         assert_eq!(warnings.lock().unwrap().len(), 2);
 
         // 3. Failure & cancellation paths for LZLab repair and unpack
-        // 3a. Damaged `.bak` without configured LZLab fails with ChecksumMismatch.
+        // 3a. Damaged `.bak` without configured LZLab surfaces RepairableChecksumMismatch hint.
         let no_lz_damaged = stage_and_decrypt_chain_with_hooks(
             &backend,
             "DB2WORM",
@@ -2725,9 +2782,12 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(no_lz_damaged, RestoreError::ChecksumMismatch(_)));
+        assert!(matches!(
+            no_lz_damaged,
+            RestoreError::RepairableChecksumMismatch { .. }
+        ));
 
-        // 3b. Damaged `.bak` with corrupted `.lzf` sidecar fails cleanly with ChecksumMismatch.
+        // 3b. Damaged `.bak` with corrupted `.lzf` sidecar surfaces RepairFailed detail.
         std::fs::write(&intact_nas, b"corrupted-lzf-sidecar-bytes").unwrap();
         let bad_lzf_err = stage_and_decrypt_chain_with_hooks(
             &backend,
@@ -2745,9 +2805,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(bad_lzf_err, RestoreError::ChecksumMismatch(_)));
+        assert!(matches!(bad_lzf_err, RestoreError::RepairFailed { .. }));
 
-        // 3c. Damaged `.bak` with missing `.lzf` sidecar fails download cleanly with ChecksumMismatch.
+        // 3c. Damaged `.bak` with missing `.lzf` sidecar surfaces RepairFailed download detail.
         std::fs::remove_file(&intact_nas).unwrap();
         let missing_lzf_err = stage_and_decrypt_chain_with_hooks(
             &backend,
@@ -2765,7 +2825,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(missing_lzf_err, RestoreError::ChecksumMismatch(_)));
+        assert!(matches!(missing_lzf_err, RestoreError::RepairFailed { .. }));
 
         // 3d. `.lzl` manifest missing `original_sha256` fails validation cleanly.
         let no_orig_copy = dir.path().join("no_orig_shop.lzl");
@@ -2879,5 +2939,86 @@ mod tests {
             .await,
             Err(RestoreError::Cancelled)
         ));
+
+        // 4. Tail-truncated archive with intact `.lzf` sidecar is retained during timeline
+        //    reconstruction (with a non-fatal diagnostic) and auto-repaired on restore.
+        let trunc_dir = tempdir().unwrap();
+        let trunc_backend = LocalStorageBackend::new(trunc_dir.path()).unwrap();
+        let trunc_payload = b"TRUNCATED-ARCHIVE-PARITY-RECOVERY-TEST-PAYLOAD".repeat(32);
+        let trunc_orig = trunc_dir.path().join("src_trunc.bak");
+        std::fs::write(&trunc_orig, &trunc_payload).unwrap();
+        let (trunc_sha, trunc_len) = db2worm_core::sha256_file(&trunc_orig).unwrap();
+        let trunc_lzf = trunc_dir.path().join("src_trunc.bak.lzf");
+        let trunc_sc = lzlab
+            .protect_file(
+                &trunc_orig,
+                &trunc_lzf,
+                32,
+                &trunc_sha,
+                &ArchiveProgressHooks::default(),
+            )
+            .await
+            .unwrap();
+        let mut m_trunc = m_lzf.clone();
+        m_trunc.backup_id = BackupId::new();
+        m_trunc.archive_file_name = "trunc_full.bak".to_string();
+        m_trunc.original_file_name = "trunc_full.bak".to_string();
+        m_trunc.original_size_bytes = trunc_len;
+        m_trunc.archive_size_bytes = trunc_len;
+        m_trunc.archive_sha256 = trunc_sha;
+        m_trunc.recovery_sidecar = Some(db2worm_core::RecoverySidecarMetadata {
+            file_name: "trunc_full.bak.lzf".to_string(),
+            size_bytes: trunc_sc.sidecar_size_bytes,
+            sha256: trunc_sc.sidecar_sha256,
+            format: RecoverySidecarFormat::Lzrf01,
+            parity_k: 32,
+            tool_version: "0.7.2".to_string(),
+            tool_sha256: None,
+            status: db2worm_core::RecoveryProtectionStatus::Verified,
+        });
+        let tier = trunc_dir.path().join("DB2WORM").join("orders").join("FULL");
+        std::fs::create_dir_all(&tier).unwrap();
+        // Write a tail-truncated (shorter) archive beside the intact `.lzf` sidecar & manifest
+        std::fs::write(
+            tier.join(&m_trunc.archive_file_name),
+            &trunc_payload[..trunc_payload.len() / 2],
+        )
+        .unwrap();
+        std::fs::copy(&trunc_lzf, tier.join("trunc_full.bak.lzf")).unwrap();
+        std::fs::write(
+            tier.join(m_trunc.manifest_file_name()),
+            serde_json::to_string_pretty(&m_trunc).unwrap(),
+        )
+        .unwrap();
+
+        let rec_report = reconstruct_all_timelines_with_diagnostics(&trunc_backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(rec_report.timelines.len(), 1);
+        assert!(
+            rec_report
+                .diagnostics
+                .iter()
+                .any(|d| !d.is_storage_error && d.reason.contains("retained because intact LZLab"))
+        );
+        let trunc_plan =
+            build_mssql_plan_from_manifests(&rec_report.timelines[0].manifests, None).unwrap();
+        let repaired_trunc = stage_and_decrypt_chain_with_hooks(
+            &trunc_backend,
+            "DB2WORM",
+            &rec_report.timelines[0].manifests,
+            Some(&rec_report.timelines[0].manifest_dirs),
+            &trunc_plan,
+            None,
+            None,
+            &trunc_dir.path().join("repaired_trunc_out"),
+            &RestoreStageHooks {
+                lzlab: Some(&lzlab),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&repaired_trunc[0].1).unwrap(), trunc_payload);
     }
 }

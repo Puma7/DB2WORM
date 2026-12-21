@@ -2982,6 +2982,83 @@ mod tests {
         assert_eq!(recent_evs[1].detail, "new 3");
     }
 
+    #[tokio::test]
+    async fn schema_v5_sidecar_bytes_and_truncated_archive_retention() {
+        let dir = tempdir().unwrap();
+        let store = CatalogStore::open(&dir.path().join("cat_v5.db")).unwrap();
+        let now = Utc::now();
+
+        let mut m = mk_manifest_at("ShopDB", BackupKind::Full, now, 1000, false);
+        m.schema_version = db2worm_core::MANIFEST_SCHEMA_VERSION_V2;
+        m.recovery_sidecar = Some(db2worm_core::RecoverySidecarMetadata {
+            file_name: format!("{}.lzf", m.archive_file_name),
+            size_bytes: 250,
+            sha256: "b".repeat(64),
+            format: db2worm_core::RecoverySidecarFormat::Lzrf01,
+            parity_k: 32,
+            tool_version: "0.7.2".to_string(),
+            tool_sha256: None,
+            status: db2worm_core::RecoveryProtectionStatus::Verified,
+        });
+        store
+            .record_backup("nas-1", "ShopDB/FULL/shop.7z", &m)
+            .unwrap();
+
+        let (cnt, used) = store.active_storage_totals().unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(used, 1250);
+        let (_, _, stamp_bytes) = store.active_catalog_stamp().unwrap();
+        assert_eq!(stamp_bytes, 1250);
+        let samples = store
+            .list_forecast_samples_since((now - Duration::days(1)).timestamp())
+            .unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].1, 1250);
+        let agg = store
+            .summarize_backups_since((now - Duration::days(1)).timestamp())
+            .unwrap();
+        assert_eq!(agg.total_archive_bytes, 1250);
+        let summaries = store.database_summaries().unwrap();
+        assert_eq!(summaries[0].total_archive_bytes, 1250);
+        let fc = compute_storage_forecast(&[m.clone()], 1250, 10_000, 30, now);
+        assert!(fc.avg_daily_bytes >= 1250);
+
+        // Reconstruction retains a non-empty truncated archive when its paired LZLab sidecar is intact.
+        let worm = dir.path().join("worm");
+        let tier = worm.join("DB2WORM").join("ShopDB").join("FULL");
+        std::fs::create_dir_all(&tier).unwrap();
+        let truncated_bytes = b"truncated-but-non-empty";
+        let sidecar_bytes = vec![0x5Au8; 250];
+        std::fs::write(tier.join(&m.archive_file_name), truncated_bytes).unwrap();
+        std::fs::write(
+            tier.join(format!("{}.lzf", m.archive_file_name)),
+            &sidecar_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            tier.join(m.manifest_file_name()),
+            serde_json::to_string_pretty(&m).unwrap(),
+        )
+        .unwrap();
+
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm).unwrap();
+        let rebuilt = CatalogStore::open_in_memory().unwrap();
+        let count = rebuilt
+            .reconstruct_from_storage(&backend, "DB2WORM", "nas-1")
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Without the paired sidecar, a truncated archive MUST still be skipped.
+        std::fs::remove_file(tier.join(format!("{}.lzf", m.archive_file_name))).unwrap();
+        let rebuilt_no_sc = CatalogStore::open_in_memory().unwrap();
+        let count_no_sc = rebuilt_no_sc
+            .reconstruct_from_storage(&backend, "DB2WORM", "nas-1")
+            .await
+            .unwrap();
+        assert_eq!(count_no_sc, 0);
+    }
+
     trait TempHelper {
         fn path_join_sample(&self, name: &str) -> std::path::PathBuf;
     }

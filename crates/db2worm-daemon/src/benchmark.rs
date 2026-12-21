@@ -1156,7 +1156,10 @@ pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale
     out.push_str("---------+--------+-----------+-------------+-----------------+---------------+---------\n");
     for r in &record.results {
         let mut note = String::new();
-        if r.format == record.recommendation.format && r.level == record.recommendation.level {
+        if !r.is_beta
+            && r.format == record.recommendation.format
+            && r.level == record.recommendation.level
+        {
             note.push_str(if is_de { "EMPFOHLEN" } else { "RECOMMENDED" });
         }
         if r.exceeds_timeout_budget {

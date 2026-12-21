@@ -24,8 +24,8 @@ use db2worm_restore::{
     RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
     build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script_with_options,
-    reconstruct_all_timelines, select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
-    stage_and_decrypt_postgres_dump_with_hooks,
+    reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
+    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{StorageBackend, TransferProgressCallback, normalize_rel_path};
 use serde::{Deserialize, Serialize};
@@ -2522,6 +2522,7 @@ async fn execute_single_mssql_standby_db_with_progress(
         transfer_progress: make_transfer_progress_cb(progress),
         lzlab,
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
+        disk_floor_bytes: executor.volume_reserve_bytes(),
     };
     let mut cur_state = prev_state.clone().unwrap_or_else(|| {
         StandbyDbState::empty(
@@ -2550,6 +2551,7 @@ async fn execute_single_mssql_standby_db_with_progress(
             cur_state.last_sync_utc = Some(now_utc);
             cur_state.last_error = Some(msg.clone());
             state_store.upsert(cur_state);
+            save_standby_state_logged(state_store, data_dir);
             return StandbyDbRunResult {
                 source_database: source_db.to_string(),
                 target_database: target_db.to_string(),
@@ -2578,6 +2580,7 @@ async fn execute_single_mssql_standby_db_with_progress(
             cur_state.last_sync_utc = Some(now_utc);
             cur_state.last_error = Some(msg.clone());
             state_store.upsert(cur_state);
+            save_standby_state_logged(state_store, data_dir);
             return StandbyDbRunResult {
                 source_database: source_db.to_string(),
                 target_database: target_db.to_string(),
@@ -3531,6 +3534,7 @@ async fn execute_single_postgres_standby_db_with_progress(
         transfer_progress: make_transfer_progress_cb(progress),
         lzlab,
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
+        disk_floor_bytes: executor.volume_reserve_bytes(),
     };
     let mut cur_state = prev_state.clone().unwrap_or_else(|| {
         StandbyDbState::empty(
@@ -3572,6 +3576,7 @@ async fn execute_single_postgres_standby_db_with_progress(
             cur_state.last_sync_utc = Some(now_utc);
             cur_state.last_error = Some(msg.clone());
             state_store.upsert(cur_state);
+            save_standby_state_logged(state_store, data_dir);
             return StandbyDbRunResult {
                 source_database: source_db.to_string(),
                 target_database: target_db.to_string(),
@@ -3646,6 +3651,7 @@ async fn execute_single_postgres_standby_db_with_progress(
             cur_state.last_error = None;
         }
         state_store.upsert(cur_state);
+        save_standby_state_logged(state_store, data_dir);
         return StandbyDbRunResult {
             source_database: source_db.to_string(),
             target_database: target_db.to_string(),
@@ -3681,6 +3687,7 @@ async fn execute_single_postgres_standby_db_with_progress(
             cur_state.last_sync_utc = Some(now_utc);
             cur_state.last_error = Some(msg.clone());
             state_store.upsert(cur_state);
+            save_standby_state_logged(state_store, data_dir);
             return StandbyDbRunResult {
                 source_database: source_db.to_string(),
                 target_database: target_db.to_string(),
@@ -4102,6 +4109,8 @@ pub struct DisasterRestoreRequest {
     pub stop_at_utc: Option<DateTime<Utc>>,
     pub allow_overwrite: bool,
     pub run_checkdb: bool,
+    /// Optional target SQL Server directory override for `WITH MOVE` relocated `.mdf`/`.ldf` files.
+    pub relocate_data_dir: Option<PathBuf>,
 }
 
 /// Measured outcome of a guided one-time Disaster Recovery restore.
@@ -4298,6 +4307,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
         transfer_progress: make_transfer_progress_cb(progress),
         lzlab,
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
+        disk_floor_bytes: executor.volume_reserve_bytes(),
     };
 
     let source_db = req.source_database.trim();
@@ -4320,16 +4330,16 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
     if let Some(p) = progress {
         p.set_phase("reconstructing", Some(clean_subdir.clone()));
     }
-    let timelines = match if let Some(p) = progress {
+    let scan_report = match if let Some(p) = progress {
         tokio::select! {
             biased;
             () = p.wait_cancelled_while_unprotected() => return make_cancelled(),
-            res = reconstruct_all_timelines(backend, &clean_subdir) => res,
+            res = reconstruct_all_timelines_with_diagnostics(backend, &clean_subdir) => res,
         }
     } else {
-        reconstruct_all_timelines(backend, &clean_subdir).await
+        reconstruct_all_timelines_with_diagnostics(backend, &clean_subdir).await
     } {
-        Ok(t) => t,
+        Ok(r) => r,
         Err(err) => {
             return fail(format!(
                 "Failed to scan WORM storage '{clean_subdir}': {err}"
@@ -4339,6 +4349,13 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
     if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
         return make_cancelled();
     }
+    if let Some(storage_err) = scan_report.diagnostics.iter().find(|d| d.is_storage_error) {
+        return fail(format!(
+            "Transient/fatal WORM read error while scanning '{clean_subdir}': {} ({}); refusing disaster restore to prevent incomplete chain recovery",
+            storage_err.rel_path, storage_err.reason
+        ));
+    }
+    let timelines = scan_report.timelines;
     let matching_timelines: Vec<_> = timelines
         .into_iter()
         .filter(|t| {
@@ -4437,6 +4454,124 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 ));
             }
 
+            // Resolve SQL Server relocation dirs and run preliminary collision + target volume
+            // free-space checks from manifest `logical_files` BEFORE downloading 100+ GiB.
+            let (data_d, log_d) = if let Some(ref reloc) = req.relocate_data_dir {
+                let s = reloc.display().to_string();
+                if s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(
+                        "relocate_data_dir must not contain newlines or NUL bytes".to_string(),
+                    );
+                }
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    match executor.query_mssql_default_dirs().await {
+                        Ok(dirs) => dirs,
+                        Err(err) => {
+                            let _ = std::fs::remove_dir_all(&work_dir);
+                            return fail(format!(
+                                "Failed querying SQL Server default data/log paths: {err}"
+                            ));
+                        }
+                    }
+                } else {
+                    (trimmed.to_string(), trimmed.to_string())
+                }
+            } else {
+                match executor.query_mssql_default_dirs().await {
+                    Ok(dirs) => dirs,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(format!(
+                            "Failed querying SQL Server default data/log paths: {err}"
+                        ));
+                    }
+                }
+            };
+            // Only reject equality with the historical source physical path when `source_db` is
+            // ALSO present on this target SQL Server instance as a different DB (side-by-side
+            // restore). On a clean replacement server (where `source_db` is NotFound), matching
+            // the lost server's directory layout is valid and expected.
+            let check_source_collision = if target_db.eq_ignore_ascii_case(source_db) {
+                false
+            } else {
+                match executor.query_mssql_db_state(source_db).await {
+                    Ok(TargetDbState::NotFound) => false,
+                    Ok(_) => true,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return fail(format!(
+                            "Failed checking whether source DB '{source_db}' exists on target server: {err}"
+                        ));
+                    }
+                }
+            };
+            if !plan.steps[0].logical_files.is_empty() {
+                let mut pre_logical_files: Vec<MsSqlLogicalFile> = Vec::new();
+                let mut pre_idx_by_name: HashMap<String, usize> = HashMap::new();
+                for step in &plan.steps {
+                    for lf in &step.logical_files {
+                        let key = lf.logical_name.to_ascii_lowercase();
+                        if let Some(&idx) = pre_idx_by_name.get(&key) {
+                            if let Some(step_size) = lf.size_bytes {
+                                let prev = pre_logical_files[idx].size_bytes.unwrap_or(0);
+                                pre_logical_files[idx].size_bytes = Some(prev.max(step_size));
+                            }
+                        } else {
+                            let idx = pre_logical_files.len();
+                            pre_idx_by_name.insert(key, idx);
+                            pre_logical_files.push(lf.clone());
+                        }
+                    }
+                }
+                let mut saw_primary_pre = false;
+                let pre_dests: Vec<String> = pre_logical_files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, lf)| {
+                        build_relocate_dest_path(
+                            target_db,
+                            i,
+                            lf,
+                            &data_d,
+                            &log_d,
+                            &mut saw_primary_pre,
+                        )
+                    })
+                    .collect();
+                if let Err(err) = validate_mssql_disaster_relocated_moves(
+                    target_db,
+                    &pre_logical_files,
+                    &data_d,
+                    &log_d,
+                    check_source_collision,
+                ) {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(err);
+                }
+                if let Err(err) = check_mssql_target_volume_space(
+                    executor,
+                    &pre_logical_files,
+                    &pre_dests,
+                    &data_d,
+                    &log_d,
+                    if req.allow_overwrite {
+                        Some(target_db)
+                    } else {
+                        None
+                    },
+                )
+                .await
+                {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return fail(err);
+                }
+            }
+            if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+                return make_cancelled();
+            }
+
             let stage_res = stage_and_decrypt_chain_with_hooks(
                 backend,
                 &clean_subdir,
@@ -4466,15 +4601,6 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 return make_cancelled();
             }
 
-            let (data_d, log_d) = match executor.query_mssql_default_dirs().await {
-                Ok(dirs) => dirs,
-                Err(err) => {
-                    let _ = std::fs::remove_dir_all(&work_dir);
-                    return fail(format!(
-                        "Failed querying SQL Server default data/log paths: {err}"
-                    ));
-                }
-            };
             let first_server_path =
                 executor.translate_mssql_backup_path(Path::new(&files[0].1), &work_dir);
             let full_step = &plan.steps[0];
@@ -4511,24 +4637,6 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                         return fail(err);
                     }
                 };
-            // Only reject equality with the historical source physical path when `source_db` is
-            // ALSO present on this target SQL Server instance as a different DB (side-by-side
-            // restore). On a clean replacement server (where `source_db` is NotFound), matching
-            // the lost server's directory layout is valid and expected.
-            let check_source_collision = if target_db.eq_ignore_ascii_case(source_db) {
-                false
-            } else {
-                match executor.query_mssql_db_state(source_db).await {
-                    Ok(TargetDbState::NotFound) => false,
-                    Ok(_) => true,
-                    Err(err) => {
-                        let _ = std::fs::remove_dir_all(&work_dir);
-                        return fail(format!(
-                            "Failed checking whether source DB '{source_db}' exists on target server: {err}"
-                        ));
-                    }
-                }
-            };
             if let Err(err) = validate_mssql_disaster_relocated_moves(
                 target_db,
                 &all_logical_files,
@@ -7238,6 +7346,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7261,6 +7370,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7343,6 +7453,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7365,6 +7476,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7387,6 +7499,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7409,6 +7522,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7567,6 +7681,7 @@ mod tests {
                 stop_at_utc: Some(t_log_finish + chrono::Duration::hours(3)),
                 allow_overwrite: false,
                 run_checkdb: false,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7610,6 +7725,7 @@ mod tests {
                 stop_at_utc: Some(t_log2_start),
                 allow_overwrite: true,
                 run_checkdb: false,
+                relocate_data_dir: None,
             },
             &remote_mssql_conn,
             &backend,
@@ -7705,6 +7821,7 @@ mod tests {
                 stop_at_utc: Some(t_log_finish),
                 allow_overwrite: false,
                 run_checkdb: false,
+                relocate_data_dir: None,
             },
             &remote_mssql_conn,
             &backend,
@@ -7743,6 +7860,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7768,6 +7886,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7792,6 +7911,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -7827,6 +7947,7 @@ mod tests {
                 stop_at_utc: Some(pg_t1 - chrono::Duration::hours(2)),
                 allow_overwrite: true,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &pg_conn,
             &backend,
@@ -7854,6 +7975,7 @@ mod tests {
                 stop_at_utc: Some(pg_t1),
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &pg_conn,
             &backend,
@@ -7887,6 +8009,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &pg_conn,
             &backend,
@@ -7951,6 +8074,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &pg_conn,
             &backend,
@@ -7974,6 +8098,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &pg_conn,
             &backend,
@@ -8000,6 +8125,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &pg_conn,
             &backend,
@@ -8057,6 +8183,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -9521,6 +9648,7 @@ mod tests {
             stop_at_utc: None,
             allow_overwrite: false,
             run_checkdb: true,
+            relocate_data_dir: None,
         };
         let dr_out = execute_one_time_disaster_restore_with_executor_and_progress(
             &req,
@@ -9917,6 +10045,7 @@ mod tests {
             stop_at_utc: None,
             allow_overwrite: false,
             run_checkdb: true,
+            relocate_data_dir: None,
         };
         let out1 = execute_one_time_disaster_restore_with_executor_and_progress(
             &req_ms,
@@ -9981,6 +10110,7 @@ mod tests {
             stop_at_utc: None,
             allow_overwrite: false,
             run_checkdb: true,
+            relocate_data_dir: None,
         };
         let out3 = execute_one_time_disaster_restore_with_executor_and_progress(
             &req_pg,
@@ -10609,6 +10739,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: false,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -10664,6 +10795,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: true,
                 run_checkdb: false,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,
@@ -10697,6 +10829,7 @@ mod tests {
                 stop_at_utc: Some(t0 + chrono::Duration::minutes(2)),
                 allow_overwrite: false,
                 run_checkdb: false,
+                relocate_data_dir: None,
             },
             &mssql_conn,
             &backend,

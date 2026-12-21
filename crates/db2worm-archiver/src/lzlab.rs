@@ -249,6 +249,8 @@ pub struct LzLabCapabilities {
     #[serde(default)]
     pub audit_threads: u32,
     #[serde(default)]
+    pub max_audit_threads: Option<u32>,
+    #[serde(default)]
     pub plan: bool,
     #[serde(default)]
     pub assess: bool,
@@ -343,6 +345,14 @@ impl LzLabCapabilities {
         self.codecs
             .iter()
             .any(|c| c.eq_ignore_ascii_case("fast1") || c.eq_ignore_ascii_case("zstd-fast1"))
+    }
+
+    /// Returns the maximum supported `--audit-threads` value advertised by this binary
+    /// (`2` when `max_audit_threads` is omitted as in LZLab 0.7.2).
+    #[must_use]
+    pub fn effective_max_audit_threads(&self) -> u8 {
+        self.max_audit_threads
+            .map_or(2, |n| u8::try_from(n).unwrap_or(2).clamp(1, 16))
     }
 
     #[must_use]
@@ -2639,6 +2649,7 @@ mod tests {
             parity: String::new(),
             fallback: false,
             audit_threads: 1,
+            max_audit_threads: None,
             plan: true,
             assess: true,
             salvage_scan: true,

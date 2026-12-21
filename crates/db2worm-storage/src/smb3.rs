@@ -1077,13 +1077,11 @@ impl StorageBackend for Smb3StorageBackend {
     }
 
     async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
-        let client = self.active_client().await;
         let (win_rel, target) = self.unc_for(rel_dest)?;
         let args = make_create_new_write_only();
-        let resource = client
-            .create_file(&target, &args)
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
+        let resource = self
+            .open_with_stale_reconnect(&win_rel, &target, &args)
+            .await?;
         write_all_and_close(resource, &win_rel, data).await
     }
 
@@ -1414,50 +1412,140 @@ impl StorageBackend for Smb3StorageBackend {
                 .with_file_read_attributes(true)
                 .with_synchronize(true),
         );
-        let resource = self
-            .open_with_stale_reconnect(&win_rel, &target, &args)
-            .await?;
 
-        let file = match resource {
-            Resource::File(f) => Arc::new(f),
-            other => {
-                close_resource(other).await;
-                return Err(StorageError::InvalidPath(format!(
-                    "'{win_rel}' is not a file"
-                )));
-            }
-        };
+        let mut hasher = Sha256::new();
+        let mut hashed_bytes: u64 = 0;
+        let mut known_len: Option<u64> = None;
+        let mut throttle: Option<ProgressThrottle> = None;
+        let mut on_progress_slot = on_progress;
+        let mut active_gen = self.active_client_with_gen().await.1;
 
-        let negotiated = self.negotiated.read().await.clone();
-        let hash_res: Result<(String, u64), StorageError> = async {
-            let mut hasher = Sha256::new();
-            let known_len = file.get_len().await.ok();
-            let throttle = ProgressThrottle::new(
-                on_progress,
-                TransferDirection::VerifyRead,
-                known_len.unwrap_or(0),
-            );
-            let mut sink = Sha256ProgressSink {
-                hasher: &mut hasher,
-                throttle,
-                hashed_bytes: 0,
+        for attempt in 0..=SMB_UPLOAD_MAX_RETRIES {
+            let reconnected_client = if attempt > 0 {
+                let backoff_secs = SMB_UPLOAD_RETRY_BACKOFF_SECS
+                    .get(attempt - 1)
+                    .copied()
+                    .unwrap_or(10);
+                warn!(
+                    path = %win_rel,
+                    attempt,
+                    max_retries = SMB_UPLOAD_MAX_RETRIES,
+                    resume_offset = hashed_bytes,
+                    backoff_secs,
+                    "Reconnecting SMB3 session to resume interrupted remote SHA-256 verification"
+                );
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                match self.reconnect_primary_client_if_stale(active_gen).await {
+                    Ok((fresh_arc, fresh_gen)) => {
+                        active_gen = fresh_gen;
+                        Some(fresh_arc)
+                    }
+                    Err(err) => {
+                        if attempt < SMB_UPLOAD_MAX_RETRIES
+                            && is_retryable_smb_upload_error(&err, false)
+                        {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
             };
-            let total_bytes = stream_smb_file_adaptive_reads_from(
-                &file,
-                0,
-                known_len,
-                self.config.adaptive_large_mtu,
-                negotiated.as_ref(),
-                &win_rel,
-                &mut sink,
-            )
-            .await?;
-            sink.throttle.finish(total_bytes);
-            Ok((hex::encode(hasher.finalize()), total_bytes))
+
+            let resource = match if let Some(fresh_client) = reconnected_client {
+                fresh_client
+                    .create_file(&target, &args)
+                    .await
+                    .map_err(|err| map_smb_error(&win_rel, err))
+            } else {
+                self.open_with_stale_reconnect_gen(&win_rel, &target, &args)
+                    .await
+                    .map(|(res, opened_gen)| {
+                        active_gen = opened_gen;
+                        res
+                    })
+            } {
+                Ok(res) => res,
+                Err(err) => {
+                    if attempt < SMB_UPLOAD_MAX_RETRIES
+                        && is_retryable_smb_upload_error(&err, false)
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let file = match resource {
+                Resource::File(f) => Arc::new(f),
+                other => {
+                    close_resource(other).await;
+                    return Err(StorageError::InvalidPath(format!(
+                        "'{win_rel}' is not a file"
+                    )));
+                }
+            };
+
+            if known_len.is_none() {
+                known_len = file.get_len().await.ok();
+            }
+            if throttle.is_none() {
+                throttle = Some(ProgressThrottle::new(
+                    on_progress_slot.take(),
+                    TransferDirection::VerifyRead,
+                    known_len.unwrap_or(0),
+                ));
+            }
+            let negotiated = self.negotiated.read().await.clone();
+            let start_offset = hashed_bytes;
+            let attempt_res = {
+                let mut sink = Sha256ProgressSink {
+                    hasher: &mut hasher,
+                    hashed_bytes: &mut hashed_bytes,
+                    throttle: throttle.as_mut(),
+                };
+                stream_smb_file_adaptive_reads_from(
+                    &file,
+                    start_offset,
+                    known_len,
+                    self.config.adaptive_large_mtu,
+                    negotiated.as_ref(),
+                    &win_rel,
+                    &mut sink,
+                )
+                .await
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), file.close()).await;
+
+            match attempt_res {
+                Ok(total_bytes) => {
+                    if let Some(ref mut t) = throttle {
+                        t.finish(total_bytes);
+                    }
+                    return Ok((hex::encode(hasher.finalize()), total_bytes));
+                }
+                Err(err) => {
+                    if attempt < SMB_UPLOAD_MAX_RETRIES
+                        && is_retryable_smb_upload_error(&err, false)
+                    {
+                        warn!(
+                            path = %win_rel,
+                            attempt = attempt + 1,
+                            resume_offset = hashed_bytes,
+                            error = %err,
+                            "Transient SMB3 remote SHA-256 read failure; scheduling reconnect and offset resume"
+                        );
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
         }
-        .await;
-        let _ = file.close().await;
-        hash_res
+
+        Err(StorageError::Smb(format!(
+            "SMB3 remote SHA-256 verification exhausted retries for '{win_rel}'"
+        )))
     }
 
     async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
@@ -1494,7 +1582,6 @@ impl StorageBackend for Smb3StorageBackend {
     }
 
     async fn rename_no_replace(&self, from_rel: &str, to_rel: &str) -> Result<(), StorageError> {
-        let client = self.active_client().await;
         let (from_win, from_unc) = self.unc_for(from_rel)?;
         let (to_win, _) = self.unc_for(to_rel)?;
 
@@ -1504,10 +1591,9 @@ impl StorageBackend for Smb3StorageBackend {
                 .with_file_read_attributes(true)
                 .with_synchronize(true),
         );
-        let resource = client
-            .create_file(&from_unc, &args)
-            .await
-            .map_err(|err| map_smb_error(&from_win, err))?;
+        let resource = self
+            .open_with_stale_reconnect(&from_win, &from_unc, &args)
+            .await?;
 
         let file = match resource {
             Resource::File(f) => f,
@@ -1538,7 +1624,6 @@ impl StorageBackend for Smb3StorageBackend {
     }
 
     async fn overwrite_existing(&self, rel_path: &str, data: &[u8]) -> Result<(), StorageError> {
-        let client = self.active_client().await;
         let (win_rel, target) = self.unc_for(rel_path)?;
         // Use `CreateDisposition::Overwrite` (never `OverwriteIf`) so missing files fail with NotFound (#50).
         let args = FileCreateArgs::default()
@@ -1551,25 +1636,22 @@ impl StorageBackend for Smb3StorageBackend {
                     .with_file_write_attributes(true)
                     .with_synchronize(true),
             );
-        let resource = client
-            .create_file(&target, &args)
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
+        let resource = self
+            .open_with_stale_reconnect(&win_rel, &target, &args)
+            .await?;
         write_all_and_close(resource, &win_rel, data).await
     }
 
     async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
-        let client = self.active_client().await;
         let (win_rel, target) = self.unc_for(rel_path)?;
         let args = FileCreateArgs::make_open_existing(
             FileAccessMask::new()
                 .with_delete(true)
                 .with_synchronize(true),
         );
-        let resource = client
-            .create_file(&target, &args)
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
+        let resource = self
+            .open_with_stale_reconnect(&win_rel, &target, &args)
+            .await?;
 
         match resource {
             Resource::File(file) => {
@@ -2436,15 +2518,17 @@ impl OrderedChunkSink for Sha256Sink<'_> {
 
 struct Sha256ProgressSink<'a> {
     hasher: &'a mut Sha256,
-    throttle: ProgressThrottle,
-    hashed_bytes: u64,
+    hashed_bytes: &'a mut u64,
+    throttle: Option<&'a mut ProgressThrottle>,
 }
 
 impl OrderedChunkSink for Sha256ProgressSink<'_> {
     async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), StorageError> {
         self.hasher.update(chunk);
-        self.hashed_bytes = self.hashed_bytes.saturating_add(chunk.len() as u64);
-        self.throttle.on_bytes(self.hashed_bytes);
+        *self.hashed_bytes = self.hashed_bytes.saturating_add(chunk.len() as u64);
+        if let Some(ref mut t) = self.throttle {
+            t.on_bytes(*self.hashed_bytes);
+        }
         Ok(())
     }
 }

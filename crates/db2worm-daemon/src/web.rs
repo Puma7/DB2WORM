@@ -14407,6 +14407,7 @@ async fn wizard_disaster_execute_handler(
         stop_at_utc,
         allow_overwrite,
         run_checkdb: req.run_checkdb.unwrap_or(true),
+        relocate_data_dir: None,
     };
     let smb_once = clean_opt(req.smb_password_once).map(SecretString::new);
     let arch_once = clean_opt(req.archive_password_once).map(SecretString::new);
@@ -15273,6 +15274,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             None,
             None,
@@ -15319,6 +15321,7 @@ mod tests {
                 stop_at_utc: None,
                 allow_overwrite: false,
                 run_checkdb: true,
+                relocate_data_dir: None,
             },
             None,
             None,
