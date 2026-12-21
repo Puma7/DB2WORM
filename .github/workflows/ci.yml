@@ -202,7 +202,7 @@ jobs:
             fi
           fi
 
-          # Define all 8 critical mutation targets (4 slowest sharded via `cargo-mutants --shard k/N` for ~3.5x faster wall time).
+          # Define all 11 critical mutation suites across 17 CI shards (slowest crates sharded via `cargo-mutants --shard k/N` for ~3.5x faster wall time).
           # Each watch_regex covers BOTH the mutated production files AND every test file that exercises them so
           # weakened test assertions always trigger that crate's full mutation suite (AGENTS.md zero-surviving-mutants).
           read -r -d '' ALL_TARGETS <<'JSON' || true

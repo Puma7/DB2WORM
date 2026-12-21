@@ -1044,19 +1044,41 @@ pub(crate) fn evaluate_inventory_and_plan(
             }
         }
 
-        // LOG / WAL freshness check (#10): check MS SQL LOGs and PostgreSQL physical WAL-PITR
-        // timelines while never falsely demanding LOGs from PostgreSQL logical dump-only DBs!
-        let has_pg_pitr = engine == DatabaseEngine::PostgreSql
-            && db_manifests.iter().any(|m| m.pg_pitr.is_some());
+        // LOG / WAL freshness check (#10): check MS SQL LOGs and actively physical PostgreSQL
+        // WAL-PITR timelines, while never falsely demanding LOGs from logical dump-only DBs OR
+        // PostgreSQL DBs that have switched from physical PITR back to newer logical dumps!
+        let latest_logical_pg_full = db_manifests
+            .iter()
+            .filter(|m| {
+                m.engine == DatabaseEngine::PostgreSql
+                    && m.backup_kind == BackupKind::Full
+                    && m.pg_pitr.is_none()
+            })
+            .map(|m| m.created_at_utc)
+            .max();
+        let latest_physical_pg_ts = db_manifests
+            .iter()
+            .filter(|m| m.engine == DatabaseEngine::PostgreSql && m.pg_pitr.is_some())
+            .map(|m| {
+                m.pg_pitr
+                    .as_ref()
+                    .and_then(|p| p.last_commit_utc)
+                    .map_or(m.created_at_utc, |c| c.max(m.created_at_utc))
+            })
+            .max();
+        let active_pg_pitr = engine == DatabaseEngine::PostgreSql
+            && latest_physical_pg_ts.is_some_and(|phys_ts| {
+                latest_logical_pg_full.is_none_or(|log_ts| phys_ts >= log_ts)
+            });
         let should_check_log = exp
             .expect_log
-            .unwrap_or(cfg.check_logs && (engine == DatabaseEngine::MsSql || has_pg_pitr));
+            .unwrap_or(cfg.check_logs && (engine == DatabaseEngine::MsSql || active_pg_pitr));
         if should_check_log {
             let latest_log = db_manifests
                 .iter()
                 .filter(|m| {
                     m.backup_kind == BackupKind::Log
-                        && (!has_pg_pitr
+                        && (!active_pg_pitr
                             || m.pg_pitr
                                 .as_ref()
                                 .is_some_and(|p| p.wal_segment_name.is_some()))
@@ -1107,8 +1129,9 @@ pub(crate) fn evaluate_inventory_and_plan(
             }
         }
 
-        // Validate PostgreSQL physical PITR (`pg_basebackup` + contiguous WAL segments) on BOTH NAS and S3!
-        if let Some(pitr_res) = validate_pg_pitr_bucket(db_manifests) {
+        // Validate PostgreSQL physical PITR (`pg_basebackup` + contiguous WAL segments) on BOTH
+        // NAS and S3 when physical PITR is the active recovery strategy for this bucket!
+        if active_pg_pitr && let Some(pitr_res) = validate_pg_pitr_bucket(db_manifests) {
             match pitr_res {
                 Ok(plan) => {
                     if now_utc - plan.covered_until_utc > Duration::hours(cfg.max_full_age_hours) {

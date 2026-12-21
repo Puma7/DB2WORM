@@ -979,7 +979,7 @@ mod tests {
         );
 
         // Verify default `verify_artifact_lock_status` delegates to `verify_artifact_protection`
-        struct LevelOnlyBackend(LocalStorageBackend);
+        struct LevelOnlyBackend(LocalStorageBackend, WormProtectionLevel);
         #[async_trait::async_trait]
         impl StorageBackend for LevelOnlyBackend {
             async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
@@ -1017,10 +1017,13 @@ mod tests {
                 &self,
                 _rel_path: &str,
             ) -> Result<Option<WormProtectionLevel>, StorageError> {
-                Ok(Some(WormProtectionLevel::Configured))
+                Ok(Some(self.1))
             }
         }
-        let level_only = LevelOnlyBackend(LocalStorageBackend::new(nas_dir.path()).unwrap());
+        let level_only = LevelOnlyBackend(
+            LocalStorageBackend::new(nas_dir.path()).unwrap(),
+            WormProtectionLevel::Configured,
+        );
         assert_eq!(
             level_only
                 .verify_artifact_lock_status("DB2WORM/eazybusiness/FULL/any.7z")
@@ -1032,49 +1035,10 @@ mod tests {
                 compliance_mode: false,
             })
         );
-        struct VerifiedOnlyBackend(LocalStorageBackend);
-        #[async_trait::async_trait]
-        impl StorageBackend for VerifiedOnlyBackend {
-            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
-                self.0.ensure_dir(rel_dir).await
-            }
-            async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
-                self.0.list_dir(rel_dir).await
-            }
-            async fn write_file_from_local(
-                &self,
-                local_path: &std::path::Path,
-                rel_path: &str,
-            ) -> Result<u64, StorageError> {
-                self.0.write_file_from_local(local_path, rel_path).await
-            }
-            async fn write_bytes(&self, rel_path: &str, data: &[u8]) -> Result<(), StorageError> {
-                self.0.write_bytes(rel_path, data).await
-            }
-            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
-                self.0.read_bytes(rel_path).await
-            }
-            async fn download_to_local(
-                &self,
-                rel_path: &str,
-                local_path: &std::path::Path,
-            ) -> Result<u64, StorageError> {
-                self.0.download_to_local(rel_path, local_path).await
-            }
-            async fn rename_file(&self, from_rel: &str, to_rel: &str) -> Result<(), StorageError> {
-                self.0.rename_file(from_rel, to_rel).await
-            }
-            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
-                self.0.delete_file(rel_path).await
-            }
-            async fn verify_artifact_protection(
-                &self,
-                _rel_path: &str,
-            ) -> Result<Option<WormProtectionLevel>, StorageError> {
-                Ok(Some(WormProtectionLevel::Verified))
-            }
-        }
-        let verified_only = VerifiedOnlyBackend(LocalStorageBackend::new(nas_dir.path()).unwrap());
+        let verified_only = LevelOnlyBackend(
+            LocalStorageBackend::new(nas_dir.path()).unwrap(),
+            WormProtectionLevel::Verified,
+        );
         assert_eq!(
             verified_only
                 .verify_artifact_lock_status("DB2WORM/eazybusiness/FULL/any.7z")
@@ -1089,8 +1053,10 @@ mod tests {
         // Uploading to a backend that reports `Configured` without a server-side retain-until date
         // must preserve the manifest's pre-filled `worm_lock_until_utc` (kills protocol.rs mutants).
         let level_dir = tempdir().unwrap();
-        let level_upload_backend =
-            LevelOnlyBackend(LocalStorageBackend::new(level_dir.path()).unwrap());
+        let level_upload_backend = LevelOnlyBackend(
+            LocalStorageBackend::new(level_dir.path()).unwrap(),
+            WormProtectionLevel::Configured,
+        );
         let mut frozen_manifest = sample_manifest(&local_archive, "frozen_lock.7z");
         let frozen_until = chrono::DateTime::parse_from_rfc3339("2027-01-15T00:00:00Z")
             .unwrap()

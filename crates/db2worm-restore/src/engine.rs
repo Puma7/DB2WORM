@@ -3975,9 +3975,26 @@ mod tests {
         ));
         assert!(select_postgres_restore_strategy(&[m_base.clone(), m_wal2.clone()], None).is_err());
 
-        // Timeline-history manifest selection deduplicates newer-wins regardless of input order and ignores non-history items
+        // Timeline-history manifest selection deduplicates newer-wins regardless of input order and
+        // ignores non-history, non-PG, and non-LOG manifests (kills `|| -> &&` mutants).
+        let mut fake_mssql_hist = m_hist_new.clone();
+        fake_mssql_hist.engine = DatabaseEngine::MsSql;
+        fake_mssql_hist
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .auxiliary_file_name = Some("0000000B.history".to_string());
+        let mut fake_pg_full_hist = m_hist_new.clone();
+        fake_pg_full_hist.backup_kind = BackupKind::Full;
+        fake_pg_full_hist
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .auxiliary_file_name = Some("0000000C.history".to_string());
         let hist_fwd_input = [
             fake_mssql.clone(),
+            fake_mssql_hist,
+            fake_pg_full_hist,
             m_base.clone(),
             m_bkp_hist.clone(),
             m_hist_old.clone(),

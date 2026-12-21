@@ -1774,17 +1774,13 @@ fn total_bytes_f64_to_u64(total: f64) -> u64 {
 fn best_pg_physical_pitr_summary(
     items: &[SummaryChainItem],
 ) -> Option<(DateTime<Utc>, WormProtectionLevel)> {
-    let mut bases: Vec<(
-        &SummaryChainItem,
-        u32,
-        (u32, u32, u32),
-        (u32, u32, u32),
-        u64,
-    )> = Vec::new();
-    let mut wal_map: std::collections::HashMap<
-        (u32, u32, u32),
-        (Option<DateTime<Utc>>, WormProtectionLevel),
-    > = std::collections::HashMap::new();
+    type WalCoords = (u32, u32, u32);
+    type PgBaseEntry<'a> = (&'a SummaryChainItem, WalCoords, WalCoords, u64);
+    type PgWalEntry = (Option<DateTime<Utc>>, WormProtectionLevel);
+
+    let mut bases: Vec<PgBaseEntry<'_>> = Vec::new();
+    let mut wal_map: std::collections::HashMap<WalCoords, PgWalEntry> =
+        std::collections::HashMap::new();
     let mut fallback_segsize: Option<(DateTime<Utc>, u64)> = None;
 
     for item in items {
@@ -1805,7 +1801,7 @@ fn best_pg_physical_pitr_summary(
             && stop_c.0 == pitr.timeline_id
         {
             let segsize = pitr.wal_segsize_bytes.unwrap_or(0);
-            bases.push((item, pitr.timeline_id, start_c, stop_c, segsize));
+            bases.push((item, start_c, stop_c, segsize));
         } else if item.backup_kind == BackupKind::Log
             && let Some(wal_raw) = pitr.wal_segment_name.as_deref()
             && let Ok(coords) = parse_wal_filename(wal_raw)
@@ -1826,10 +1822,10 @@ fn best_pg_physical_pitr_summary(
         return None;
     }
     let default_segsize = fallback_segsize.map_or(DEFAULT_PG_WAL_SEGSIZE_BYTES, |(_, sz)| sz);
-    bases.sort_by(|a, b| b.0.created_at_utc.cmp(&a.0.created_at_utc));
+    bases.sort_by_key(|a| std::cmp::Reverse(a.0.created_at_utc));
 
     let mut best: Option<(DateTime<Utc>, WormProtectionLevel)> = None;
-    for (base_item, _tl, start_c, stop_c, base_segsize) in bases {
+    for (base_item, start_c, stop_c, base_segsize) in bases {
         let segsize = if base_segsize > 0 {
             base_segsize
         } else {

@@ -173,7 +173,10 @@ pub fn build_database_chain_overview(
         }
     }
 
-    // Pass 2: attach DIFF and LOG/WAL members to their rightful FULL anchor.
+    // Pass 2: attach DIFF and LOG/WAL members to their rightful FULL anchor (exclusive storage
+    // attribution), while also indexing shared PG physical WAL inventory per `(src_key, timeline)`
+    // so overlapping physical FULLs (`02..03` and `03..04`) validate cleanly without false gaps.
+    let mut shared_pg_wals_by_src_tl: HashMap<(String, u32), Vec<BackupManifest>> = HashMap::new();
     let mut current_regular_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
     let mut current_any_full_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
     for (pos, row) in sorted.iter().enumerate() {
@@ -203,6 +206,10 @@ pub fn build_database_chain_overview(
                     && let Some(pitr) = m.pg_pitr.as_ref()
                 {
                     if let Some(wal_raw) = pitr.wal_segment_name.as_deref() {
+                        shared_pg_wals_by_src_tl
+                            .entry((src_key.clone(), pitr.timeline_id))
+                            .or_default()
+                            .push(m.clone());
                         let wal_upper = wal_raw.to_ascii_uppercase();
                         let wal_ts = pitr
                             .last_commit_utc
@@ -306,9 +313,21 @@ pub fn build_database_chain_overview(
                 Ok(best) => (best.plan.covered_until_utc, best.limitation.is_some()),
                 Err(_) => (full.created_at_utc, true),
             }
-        } else if full.engine == DatabaseEngine::PostgreSql && full.pg_pitr.is_some() {
-            let owned: Vec<BackupManifest> = group.iter().map(|r| r.manifest.clone()).collect();
-            match db2worm_restore::build_postgres_pitr_plan_from_manifests(&owned, None) {
+        } else if full.engine == DatabaseEngine::PostgreSql
+            && let Some(pitr) = full.pg_pitr.as_ref()
+        {
+            let full_src_key = full
+                .source_id
+                .as_deref()
+                .map(|sid| source_id_key(full.engine, sid))
+                .unwrap_or_default();
+            let mut validation_set: Vec<BackupManifest> = vec![full.clone()];
+            if let Some(shared_wals) =
+                shared_pg_wals_by_src_tl.get(&(full_src_key, pitr.timeline_id))
+            {
+                validation_set.extend(shared_wals.iter().cloned());
+            }
+            match db2worm_restore::build_postgres_pitr_plan_from_manifests(&validation_set, None) {
                 Ok(plan) => (plan.covered_until_utc, false),
                 Err(_) => (full.created_at_utc, true),
             }
@@ -2135,8 +2154,54 @@ mod tests {
         assert_eq!(intact_pg[0].covered_until_utc, commit_ts);
 
         // Missing mandatory `wal2` -> flagged as `has_lsn_gap = true`!
-        let gapped_pg = build_database_chain_overview(&[pg_full, pg_wal3], 30, now);
+        let gapped_pg = build_database_chain_overview(&[pg_full.clone(), pg_wal3.clone()], 30, now);
         assert_eq!(gapped_pg.len(), 1);
         assert!(gapped_pg[0].has_lsn_gap);
+
+        // Overlapping physical FULL A (`02..03`) and FULL B (`03..04`): shared WAL `03` is
+        // counted once for storage accounting, yet BOTH generations validate intact!
+        let mut pg_full_a = pg_full.clone();
+        pg_full_a.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_full_a.manifest.pg_pitr.as_mut().unwrap().stop_wal =
+            Some("000000010000000000000003".to_string());
+        let mut pg_full_b = pg_full;
+        pg_full_b.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_full_b.manifest.created_at_utc = now - chrono::Duration::hours(1);
+        pg_full_b.manifest.pg_pitr.as_mut().unwrap().start_wal =
+            Some("000000010000000000000003".to_string());
+        pg_full_b.manifest.pg_pitr.as_mut().unwrap().stop_wal =
+            Some("000000010000000000000004".to_string());
+        let mut pg_wal2_ov = pg_wal3.clone();
+        pg_wal2_ov.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_wal2_ov.manifest.created_at_utc = now - chrono::Duration::hours(2);
+        pg_wal2_ov
+            .manifest
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .wal_segment_name = Some("000000010000000000000002".to_string());
+        pg_wal2_ov
+            .manifest
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .last_commit_utc = Some(now - chrono::Duration::hours(2));
+        let mut pg_wal4 = pg_wal3.clone();
+        pg_wal4.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_wal4.manifest.created_at_utc = now - chrono::Duration::minutes(5);
+        pg_wal4.manifest.pg_pitr.as_mut().unwrap().wal_segment_name =
+            Some("000000010000000000000004".to_string());
+        pg_wal4.manifest.pg_pitr.as_mut().unwrap().last_commit_utc =
+            Some(now - chrono::Duration::minutes(5));
+        let overlap_pg = build_database_chain_overview(
+            &[pg_full_a, pg_full_b, pg_wal2_ov, pg_wal3, pg_wal4],
+            30,
+            now,
+        );
+        assert_eq!(overlap_pg.len(), 2);
+        assert!(
+            !overlap_pg[0].has_lsn_gap && !overlap_pg[1].has_lsn_gap,
+            "overlapping physical FULLs sharing WAL 03 must both validate intact"
+        );
     }
 }

@@ -1837,20 +1837,41 @@ mod tests {
             sc_obj.fail_lock_not_found = true;
             sc_obj.fail_read_err = true;
         }
-        let rep_sc = run_remote_audit_planned_with_cancel(
+        let rep_sc_nf = run_remote_audit_planned_with_cancel(
             &cfg_fresh, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
         )
         .await
         .unwrap()
         .report;
+        assert_eq!(rep_sc_nf.degraded_sidecars, 1);
         assert!(
-            rep_sc
+            rep_sc_nf
                 .problems
                 .iter()
                 .any(|p| p.contains("recovery sidecar 'a.7z.lzf' disappeared on S3"))
         );
+        // Once HEAD reports NotFound, do NOT re-fetch or double-report a read failure for the same sidecar.
         assert!(
-            rep_sc
+            !rep_sc_nf
+                .problems
+                .iter()
+                .any(|p| p.contains("failed to read recovery sidecar 'a.7z.lzf' from S3"))
+        );
+        {
+            let mut g = backend.objects.lock().unwrap();
+            let sc_obj = g.get_mut("DB2WORM/db_a/FULL/a.7z.lzf").unwrap();
+            sc_obj.fail_lock_not_found = false;
+            sc_obj.fail_read_err = true;
+        }
+        let rep_sc_read = run_remote_audit_planned_with_cancel(
+            &cfg_fresh, &backend, TEST_SCOPE, "DB2WORM", false, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert_eq!(rep_sc_read.degraded_sidecars, 1);
+        assert!(
+            rep_sc_read
                 .problems
                 .iter()
                 .any(|p| p.contains("failed to read recovery sidecar 'a.7z.lzf' from S3"))
@@ -2645,5 +2666,79 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(plan_64m.wal_segments.len(), 2);
+
+        // 6. Switching a PostgreSQL target from physical PITR back to logical dumps: a newer
+        //    logical FULL supersedes older historical physical manifests so `--check-logs` does
+        //    not permanently demand WALs or flag stale physical coverage.
+        let mixed_backend = MockS3Backend::default();
+        let old_base_bytes = b"old-phys-base".to_vec();
+        let mut old_phys_base = make_manifest(
+            "pg_mixed",
+            "old_base.7z",
+            &old_base_bytes,
+            now - Duration::days(3),
+            Some(fresh_lock),
+            None,
+        );
+        old_phys_base.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: Some("000000010000000000000001".to_string()),
+            stop_wal: Some("000000010000000000000001".to_string()),
+            wal_segment_name: None,
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: Some(4096),
+        });
+        let new_logical_bytes = b"fresh-logical-dump".to_vec();
+        let new_logical_full = make_manifest(
+            "pg_mixed",
+            "fresh_logical.7z",
+            &new_logical_bytes,
+            now - Duration::hours(1),
+            Some(fresh_lock),
+            None,
+        );
+        mixed_backend.put(
+            "DB2WORM/pg_mixed/FULL/old_base.7z",
+            old_base_bytes,
+            now - Duration::days(3),
+            compliance_lock(fresh_lock),
+        );
+        mixed_backend.put(
+            "DB2WORM/pg_mixed/FULL/old_base.7z.manifest.json",
+            old_phys_base.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::days(3),
+            compliance_lock(fresh_lock),
+        );
+        mixed_backend.put(
+            "DB2WORM/pg_mixed/FULL/fresh_logical.7z",
+            new_logical_bytes,
+            now - Duration::hours(1),
+            compliance_lock(fresh_lock),
+        );
+        mixed_backend.put(
+            "DB2WORM/pg_mixed/FULL/fresh_logical.7z.manifest.json",
+            new_logical_full.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::hours(1),
+            compliance_lock(fresh_lock),
+        );
+        let rep_mixed = run_remote_audit_planned_with_cancel(
+            &pg_cfg,
+            &mixed_backend,
+            TEST_SCOPE,
+            "DB2WORM",
+            true,
+            now,
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert!(
+            rep_mixed.healthy,
+            "newer logical FULL must supersede older physical manifests without stale WAL alerts: {:?}",
+            rep_mixed.problems
+        );
     }
 }
