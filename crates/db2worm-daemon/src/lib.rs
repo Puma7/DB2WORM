@@ -108,10 +108,11 @@ pub use pipeline::{
     estimate_restore_test_local_work_bytes, execute_automated_restore_test,
     execute_automated_restore_test_with_timelines, execute_backup_pipeline,
     execute_backup_pipeline_with_options, format_transfer_throughput, list_pending_uploads,
-    load_observed_tailscale_link_state, open_configured_storage,
-    parse_smb_transport_encryption_strict, render_upload_benchmark_text, replay_pending_uploads,
-    run_storage_ab_upload_benchmark, run_storage_ab_upload_benchmark_with_options,
-    save_observed_tailscale_link_state, upload_worm_test_file, upload_worm_test_file_to_backend,
+    load_observed_tailscale_link_state, load_observed_tailscale_link_state_for_config,
+    open_configured_storage, parse_smb_transport_encryption_strict, render_upload_benchmark_text,
+    replay_pending_uploads, run_storage_ab_upload_benchmark,
+    run_storage_ab_upload_benchmark_with_options, save_observed_tailscale_link_state,
+    upload_worm_test_file, upload_worm_test_file_to_backend,
 };
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,

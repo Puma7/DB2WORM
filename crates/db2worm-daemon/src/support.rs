@@ -2261,7 +2261,7 @@ fn build_redacted_config(
     };
 
     let observed_tailscale_relayed =
-        crate::pipeline::load_observed_tailscale_link_state(&cfg.data_dir).map(|st| st.is_relayed);
+        crate::pipeline::load_observed_tailscale_link_state_for_config(cfg).map(|st| st.is_relayed);
 
     RedactedConfigSummary {
         bind_addr_redacted: redactor.redact_bind_addr(&cfg.bind_addr),

@@ -57,7 +57,7 @@ pub(super) async fn dashboard_handler(
         let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
         let connections = build_connection_views(&cfg_bg);
         let watcher_snap = load_watcher_status_snapshot(&cfg_bg);
-        let ts_link_state = load_observed_tailscale_link_state(&cfg_bg.data_dir);
+        let ts_link_state = load_observed_tailscale_link_state_for_config(&cfg_bg);
         let observed_worm_level =
             load_observed_worm_level(&cfg_bg.data_dir, &cfg_bg.storage.target_id);
         (
@@ -465,11 +465,11 @@ pub(super) async fn dashboard_handler(
         .unwrap_or_default();
     let worm_probe_unconfirmed = matches!(
         cfg.storage.vendor_profile,
-        NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UniFiEnasWorm
+        NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UbiquitiUniFiEnas
     ) && observed_worm_level == WormProtectionLevel::Standard;
     let worm_vendor_label = match cfg.storage.vendor_profile {
         NasVendorProfile::SynologyWriteOnce => "Synology WriteOnce",
-        NasVendorProfile::UniFiEnasWorm => "UniFi ENAS WORM",
+        NasVendorProfile::UbiquitiUniFiEnas => "UniFi ENAS WORM",
         _ => "",
     }
     .to_string();

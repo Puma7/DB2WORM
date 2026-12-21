@@ -78,10 +78,10 @@ use crate::jobs::{
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
-    check_network_gate, diagnose_configured_tailscale, load_observed_tailscale_link_state,
-    open_configured_storage, open_configured_storage_interactive,
-    parse_smb_transport_encryption_strict, run_storage_ab_upload_benchmark_with_options,
-    upload_worm_test_file,
+    check_network_gate, diagnose_configured_tailscale,
+    load_observed_tailscale_link_state_for_config, open_configured_storage,
+    open_configured_storage_interactive, parse_smb_transport_encryption_strict,
+    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
 };
 use crate::recovery_sheet::{
     RecoverySheetFormat, build_restore_prepare_cli_command, compute_key_check_fingerprint,

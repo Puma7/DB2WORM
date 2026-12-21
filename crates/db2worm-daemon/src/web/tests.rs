@@ -2618,11 +2618,11 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
     );
 
     let token = "direct-guard-test-token-123456";
-    let state = Arc::new(AppState::new_with_auth(
+    let state = Arc::new(AppState::new_with_token(
         cfg,
-        cfg_path.clone(),
         CatalogStore::open(&data_dir.join("catalog.db")).unwrap(),
-        Some(SecretString::new(token.to_string())),
+        cfg_path.clone(),
+        Some(token.to_string()),
     ));
     let csrf = state.csrf_token.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2702,7 +2702,8 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         Some("offline_lan")
     );
 
-    // 4. `/api/storage/benchmark-upload/apply` validates inputs, saves atomically & snapshots config!
+    // 4. `/api/storage/benchmark-upload/apply` validates inputs (with correlated operation_id + next_step),
+    // saves atomically & snapshots config!
     let apply_bad = client
         .post(format!("{base}/api/storage/benchmark-upload/apply"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -2715,6 +2716,20 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         .await
         .unwrap();
     assert_eq!(apply_bad.status(), StatusCode::BAD_REQUEST);
+    let apply_bad_json: serde_json::Value = apply_bad.json().await.unwrap();
+    assert_eq!(apply_bad_json["ok"], serde_json::Value::Bool(false));
+    assert!(
+        apply_bad_json["operation_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "error response must include correlated operation_id"
+    );
+    assert!(
+        apply_bad_json["next_step"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "error response must include actionable next_step"
+    );
 
     let apply_ok: serde_json::Value = client
         .post(format!("{base}/api/storage/benchmark-upload/apply"))

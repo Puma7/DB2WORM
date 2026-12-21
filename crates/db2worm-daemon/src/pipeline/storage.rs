@@ -350,6 +350,22 @@ pub fn load_observed_tailscale_link_state(data_dir: &Path) -> Option<ObservedTai
     serde_json::from_str::<ObservedTailscaleLinkState>(&raw).ok()
 }
 
+/// Loads the persisted Tailscale link snapshot ONLY when it belongs to `cfg`'s currently
+/// configured backup target IP (preventing stale snapshots or unsaved diagnostic targets from
+/// misleading Dashboard, Settings, `status`, or Support Bundles).
+#[must_use]
+pub fn load_observed_tailscale_link_state_for_config(
+    cfg: &DaemonConfig,
+) -> Option<ObservedTailscaleLinkState> {
+    if cfg.network_profile != NetworkProfile::TailscaleStrict {
+        return None;
+    }
+    let state = load_observed_tailscale_link_state(&cfg.data_dir)?;
+    let expected_ip = resolve_tailscale_gate_target_ip(cfg, None).ok()?;
+    let observed_ip = state.target_ip.trim().parse::<IpAddr>().ok()?;
+    (observed_ip == expected_ip).then_some(state)
+}
+
 /// Persists `<data_dir>/tailscale_link_state.json` atomically via temp file + rename.
 pub fn save_observed_tailscale_link_state(data_dir: &Path, state: &ObservedTailscaleLinkState) {
     let _guard = TAILSCALE_LINK_STATE_LOCK
@@ -454,17 +470,27 @@ pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, P
 }
 
 /// Runs an interactive Tailscale Direct-UDP diagnostic (`status --json` + active `ping` + `netcheck`),
-/// saves the observed link snapshot for Dashboard/status views, and returns beginner-friendly
-/// firewall remediation steps in `locale`.
+/// persists the observed link snapshot ONLY when the probed profile & target IP match `cfg`'s saved
+/// backup destination (so diagnosing an alternate/unsaved peer never pollutes Dashboard/status), and
+/// returns beginner-friendly firewall remediation steps in `locale`.
 pub async fn diagnose_configured_tailscale(
     cfg: &DaemonConfig,
     target_ip_override: Option<&str>,
+    network_profile_override: Option<NetworkProfile>,
+    require_direct_override: Option<bool>,
     locale: Locale,
 ) -> Result<db2worm_tailscale::TailscaleDirectDiagnostics, PipelineError> {
-    let target_ip = resolve_tailscale_gate_target_ip(cfg, target_ip_override)?;
+    let mut probe_cfg = cfg.clone();
+    if let Some(profile) = network_profile_override {
+        probe_cfg.network_profile = profile;
+    }
+    if let Some(req_direct) = require_direct_override {
+        probe_cfg.tailscale_require_direct = req_direct;
+    }
+    let target_ip = resolve_tailscale_gate_target_ip(&probe_cfg, target_ip_override)?;
     let ts_cfg = TailscaleConfig {
-        profile: cfg.network_profile,
-        require_direct_link: cfg.tailscale_require_direct,
+        profile: probe_cfg.network_profile,
+        require_direct_link: probe_cfg.tailscale_require_direct,
         ..Default::default()
     };
     let diag =
@@ -475,7 +501,10 @@ pub async fn diagnose_configured_tailscale(
                     "{err}. Hint: verify Tailscale is installed and running on this host."
                 ))
             })?;
-    if diag.status != "offline_lan" {
+    let matches_configured_target = probe_cfg.network_profile == cfg.network_profile
+        && cfg.network_profile == NetworkProfile::TailscaleStrict
+        && resolve_tailscale_gate_target_ip(cfg, None).ok() == Some(target_ip);
+    if diag.status != "offline_lan" && matches_configured_target {
         save_observed_tailscale_link_state(
             &cfg.data_dir,
             &ObservedTailscaleLinkState::from_diagnostics(&diag),

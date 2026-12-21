@@ -2232,20 +2232,24 @@ pub(super) async fn diagnose_tailscale_handler(
         .as_deref()
         .map(Locale::parse_or_default)
         .unwrap_or(cfg.locale);
-    let mut probe_cfg = cfg.clone();
-    if let Some(net) = req.network_profile.as_deref() {
-        probe_cfg.network_profile = if net.eq_ignore_ascii_case("offline_lan") {
+    let profile_override = req.network_profile.as_deref().map(|net| {
+        if net.eq_ignore_ascii_case("offline_lan") {
             NetworkProfile::OfflineLan
         } else {
             NetworkProfile::TailscaleStrict
-        };
-    }
-    if let Some(req_direct) = req.require_direct_link {
-        probe_cfg.tailscale_require_direct = req_direct;
-    }
+        }
+    });
 
     let op_id = OperationId::new();
-    match diagnose_configured_tailscale(&probe_cfg, req.target_ip.as_deref(), ui_locale).await {
+    match diagnose_configured_tailscale(
+        &cfg,
+        req.target_ip.as_deref(),
+        profile_override,
+        req.require_direct_link,
+        ui_locale,
+    )
+    .await
+    {
         Ok(diag) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -2267,6 +2271,11 @@ pub(super) async fn diagnose_tailscale_handler(
         }
         Err(err) => {
             let err_text = err.to_string();
+            let next_step = if ui_locale == Locale::De {
+                "Nächster Schritt: Prüfe, ob Tailscale installiert & gestartet ist und ob eine gültige Tailscale Ziel-IP (100.x.y.z) eingetragen wurde, oder wechsle das Netzwerkprofil auf ‚Air-Gapped Offline LAN‘."
+            } else {
+                "Next step: Verify Tailscale is installed and running with a valid Tailscale target IP (100.x.y.z), or switch Network Profile to 'Air-Gapped Offline LAN'."
+            };
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -2280,6 +2289,7 @@ pub(super) async fn diagnose_tailscale_handler(
                 "ok": false,
                 "operation_id": op_id.to_string(),
                 "error": err_text,
+                "next_step": next_step,
             }))
             .into_response()
         }
@@ -2296,8 +2306,8 @@ pub(super) struct ApplyUploadBenchmarkRequest {
 }
 
 /// Applies recommended SMB3 upload tuning settings from the A/B Upload Benchmark in one click
-/// with full policy validation, automatic config history snapshot, and atomic TOML persistence
-/// (`POST /api/storage/benchmark-upload/apply`).
+/// with full policy validation, serialized config locking, automatic config history snapshot,
+/// correlated error reporting, and atomic TOML persistence (`POST /api/storage/benchmark-upload/apply`).
 pub(super) async fn apply_upload_benchmark_recommendation_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2306,12 +2316,24 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
     let current = state.config_snapshot();
     let ui_locale = req
         .lang
         .as_deref()
         .map(Locale::parse_or_default)
         .unwrap_or(current.locale);
+    let validation_next_step = if ui_locale == Locale::De {
+        "Nächster Schritt: Prüfe SMB3-Streams (1–4), Netzwerkprofil (Tailscale Strict + 100.x.y.z für ‚Auto im Tailscale-Tunnel‘) und wiederhole den A/B-Benchmark."
+    } else {
+        "Next step: Check SMB3 streams (1–4) and Network Profile (Tailscale Strict + literal 100.x.y.z for 'Auto inside Tailscale'), then retry the A/B benchmark."
+    };
+    let save_next_step = if ui_locale == Locale::De {
+        "Nächster Schritt: Prüfe Schreibrechte und freien Speicherplatz für db2worm.toml (unter Windows Dienstkonto/Administrator, unter Linux db2worm-Benutzer) und prüfe den Verlauf mit der Operation-ID."
+    } else {
+        "Next step: Verify write permissions and free disk space for db2worm.toml (Windows service/Administrator account or Linux db2worm user) and inspect History with the operation ID."
+    };
 
     if req.smb_parallel_streams.is_none()
         && req.smb_adaptive_large_mtu.is_none()
@@ -2321,11 +2343,13 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "ok": false,
+                "operation_id": op_id.to_string(),
                 "error": if ui_locale == Locale::De {
                     "Keine Upload-Einstellung zum Übernehmen angegeben."
                 } else {
                     "No upload setting specified to apply."
                 },
+                "next_step": validation_next_step,
             })),
         )
             .into_response();
@@ -2338,10 +2362,12 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "ok": false,
+                    "operation_id": op_id.to_string(),
                     "error": format!(
                         "smb_parallel_streams must be 1..={} (got {streams})",
                         db2worm_storage::SMB_MAX_PARALLEL_STREAMS
                     ),
+                    "next_step": validation_next_step,
                 })),
             )
                 .into_response();
@@ -2359,7 +2385,9 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "ok": false,
+                        "operation_id": op_id.to_string(),
                         "error": err,
+                        "next_step": validation_next_step,
                     })),
                 )
                     .into_response();
@@ -2372,18 +2400,50 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "ok": false,
+                "operation_id": op_id.to_string(),
                 "error": err.to_string(),
+                "next_step": validation_next_step,
             })),
         )
             .into_response();
     }
 
-    let op_id = OperationId::new();
+    let next_toml = match candidate.to_pretty_toml() {
+        Ok(toml) => toml,
+        Err(err) => {
+            let err_msg = format!("Failed to serialize db2worm.toml: {err}");
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "storage.ab_benchmark.apply",
+                    "E_CONFIG_SERIALIZE",
+                    err_msg.clone(),
+                ));
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "operation_id": op_id.to_string(),
+                    "error": err_msg,
+                    "next_step": save_next_step,
+                })),
+            )
+                .into_response();
+        }
+    };
+
     let cfg_path = state.config_path.clone();
     let data_dir = candidate.data_dir.clone();
     let to_save = candidate.clone();
     let save_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let _ = capture_config_snapshot_if_changed(&data_dir, &cfg_path, "upload-benchmark-apply");
+        let _ = capture_config_snapshot_if_changed(
+            &data_dir,
+            &cfg_path,
+            &next_toml,
+            "upload-benchmark-apply",
+        );
         to_save.save(&cfg_path).map_err(|e| e.to_string())
     })
     .await;
@@ -2426,22 +2486,50 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
             }))
             .into_response()
         }
-        Ok(Err(err)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": format!("Failed to save db2worm.toml: {err}"),
-            })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": format!("Save task failed: {err}"),
-            })),
-        )
-            .into_response(),
+        Ok(Err(err)) => {
+            let err_msg = format!("Failed to save db2worm.toml: {err}");
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "storage.ab_benchmark.apply",
+                    "E_CONFIG_SAVE",
+                    err_msg.clone(),
+                ));
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "operation_id": op_id.to_string(),
+                    "error": err_msg,
+                    "next_step": save_next_step,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let err_msg = format!("Save task failed: {err}");
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "storage.ab_benchmark.apply",
+                    "E_CONFIG_SAVE",
+                    err_msg.clone(),
+                ));
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "operation_id": op_id.to_string(),
+                    "error": err_msg,
+                    "next_step": save_next_step,
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -5113,7 +5201,7 @@ pub(super) fn render_settings_page(
         }
     };
 
-    let ts_observed = load_observed_tailscale_link_state(&cfg.data_dir);
+    let ts_observed = load_observed_tailscale_link_state_for_config(cfg);
     let tailscale_observed_label = ts_observed
         .as_ref()
         .map(|s| s.link_mode_label.clone())
@@ -5123,7 +5211,7 @@ pub(super) fn render_settings_page(
     let observed_worm = load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
     let worm_probe_unconfirmed = matches!(
         cfg.storage.vendor_profile,
-        NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UniFiEnasWorm
+        NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UbiquitiUniFiEnas
     ) && observed_worm == WormProtectionLevel::Standard;
 
     render_template(SettingsTemplate {

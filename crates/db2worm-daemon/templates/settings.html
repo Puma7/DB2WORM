@@ -2467,11 +2467,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok || !data.diagnostics) {
+        const errLines = [];
+        if (data.next_step) errLines.push(data.next_step);
+        if (data.operation_id) errLines.push('op=' + data.operation_id);
         showInlineResult(
           'tailscale-diagnose-result',
           false,
           data.error || (IS_DE ? 'Tailscale-Diagnose fehlgeschlagen' : 'Tailscale diagnostics failed'),
-          data.operation_id ? ['op=' + data.operation_id] : []
+          errLines
         );
         return;
       }
@@ -2498,11 +2501,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
+        const errLines = [];
+        if (data.next_step) errLines.push(data.next_step);
+        if (data.operation_id) errLines.push('op=' + data.operation_id);
         showInlineResult(
           'storage-benchmark-result',
           false,
           data.error || (IS_DE ? 'Übernehmen fehlgeschlagen' : 'Failed to apply settings'),
-          []
+          errLines
         );
         return;
       }

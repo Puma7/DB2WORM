@@ -16,7 +16,7 @@ use crate::config_history::list_config_snapshots;
 use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space, next_job_action_after};
 use crate::pipeline::{
     ObservedTailscaleLinkState, UploadBenchmarkStore, list_pending_uploads,
-    load_observed_tailscale_link_state,
+    load_observed_tailscale_link_state_for_config,
 };
 use crate::scheduler::{ScheduledAction, next_due_action_after};
 use crate::secrets::{SecretSource, resolve_admin_token_with};
@@ -825,7 +825,7 @@ where
         }
         .to_string(),
         tailscale_require_direct: cfg.tailscale_require_direct,
-        tailscale_link: load_observed_tailscale_link_state(&cfg.data_dir),
+        tailscale_link: load_observed_tailscale_link_state_for_config(cfg),
         admin_auth_source,
         storage_target,
         storage_used_bytes,

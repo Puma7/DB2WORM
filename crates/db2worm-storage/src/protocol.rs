@@ -2549,30 +2549,36 @@ mod protocol_tests {
         std::fs::write(&archive, b"archive-timing-payload").unwrap();
         let (sha, size) = db2worm_core::sha256_file(&archive).unwrap();
 
+        let now = Utc::now();
         let manifest = BackupManifest {
             schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
             backup_id: BackupId::new(),
-            operation_id: db2worm_core::OperationId::new(),
-            database_name: "erp".to_string(),
-            source_id: None,
             engine: db2worm_core::DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
             backup_kind: BackupKind::Full,
             is_copy_only: false,
-            created_at_utc: Utc::now(),
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
             archive_file_name: "timing.7z".to_string(),
             archive_size_bytes: size,
             archive_sha256: sha,
+            original_file_name: "timing.bak".to_string(),
             original_size_bytes: size,
             encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Standard,
             mssql_lsn: None,
-            pg_globals_included: false,
+            tool_version: "1.0.0-rc.25".to_string(),
+            source_id: None,
             pg_globals_status: None,
-            pg_pitr: None,
-            worm_protection: WormProtectionLevel::Standard,
-            worm_lock_until_utc: None,
             archive_codec: None,
             original_sha256: None,
             recovery_sidecar: None,
+            lzlab_variant: None,
+            worm_lock_until_utc: None,
+            pg_pitr: None,
         };
 
         let backend_full = DelayedTimingBackend {

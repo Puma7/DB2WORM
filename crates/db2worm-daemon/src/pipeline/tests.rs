@@ -3521,6 +3521,25 @@ fn observed_tailscale_link_state_roundtrips_and_handles_missing_or_corrupt() {
     assert!(!loaded.is_relayed);
     assert!(loaded.require_direct_link);
 
+    // Config-scoped reader accepts matching target IP and ignores mismatched or OfflineLan configs.
+    let mut matching_cfg = DaemonConfig {
+        data_dir: dir.path().to_path_buf(),
+        network_profile: NetworkProfile::TailscaleStrict,
+        tailscale_target_ip: Some("100.65.162.80".to_string()),
+        ..Default::default()
+    };
+    matching_cfg.storage.smb_unc = Some(r"\\100.65.162.80\sqlbackup".to_string());
+    assert!(load_observed_tailscale_link_state_for_config(&matching_cfg).is_some());
+
+    let mut other_ip_cfg = matching_cfg.clone();
+    other_ip_cfg.tailscale_target_ip = Some("100.65.162.99".to_string());
+    other_ip_cfg.storage.smb_unc = Some(r"\\100.65.162.99\sqlbackup".to_string());
+    assert!(load_observed_tailscale_link_state_for_config(&other_ip_cfg).is_none());
+
+    let mut offline_cfg = matching_cfg;
+    offline_cfg.network_profile = NetworkProfile::OfflineLan;
+    assert!(load_observed_tailscale_link_state_for_config(&offline_cfg).is_none());
+
     std::fs::write(dir.path().join(TAILSCALE_LINK_STATE_FILE), b"{not-json").unwrap();
     assert!(load_observed_tailscale_link_state(dir.path()).is_none());
 }
