@@ -309,7 +309,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             match select_postgres_restore_strategy(&timeline.manifests, None)? {
                 PgRestoreStrategy::PhysicalPitr(plan) => {
                     let history_manifests =
-                        select_pg_timeline_history_manifests(&timeline.manifests);
+                        select_pg_timeline_history_manifests(&timeline.manifests, plan.base_backup.system_identifier);
                     let mut selected_manifests: Vec<&BackupManifest> = timeline
                         .manifests
                         .iter()

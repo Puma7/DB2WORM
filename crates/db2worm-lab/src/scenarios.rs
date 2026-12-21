@@ -2497,6 +2497,8 @@ fn seed_postgres_physical_pitr_chain(
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: None,
             total_uncompressed_bytes: Some(6 * GIB),
+            system_identifier: None,
+            wal_commits_inspected: false,
         }),
     };
     let base_manifest_path = full_dir.join(format!("{base_archive}{MANIFEST_FILE_SUFFIX}"));
@@ -2578,6 +2580,8 @@ fn seed_postgres_physical_pitr_chain(
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: Some(commit_ts),
                 total_uncompressed_bytes: None,
+                system_identifier: None,
+                wal_commits_inspected: false,
             }),
         };
         let wal_manifest_path = log_dir.join(format!("{wal_archive}{MANIFEST_FILE_SUFFIX}"));
@@ -2644,6 +2648,8 @@ fn seed_postgres_physical_pitr_chain(
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: None,
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: false,
         }),
     };
     let aux_manifest_path = log_dir.join(format!("{aux_archive}{MANIFEST_FILE_SUFFIX}"));

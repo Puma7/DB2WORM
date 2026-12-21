@@ -1434,6 +1434,24 @@ pub fn select_postgres_restore_strategy(
     }
 }
 
+/// Explains why a plan uses the logical dump `chosen` although physical PITR backups exist, so the
+/// operator does not mistake an older snapshot for the requested point in time.
+#[must_use]
+pub fn postgres_logical_fallback_warning(
+    manifests: &[BackupManifest],
+    target_utc: Option<DateTime<Utc>>,
+    chosen: &BackupManifest,
+) -> Option<String> {
+    if !has_postgres_pitr_manifests(manifests) {
+        return None;
+    }
+    let err = build_postgres_pitr_plan_from_manifests(manifests, target_utc).err()?;
+    Some(format!(
+        "PostgreSQL point-in-time recovery is not possible ({err}). This plan restores the logical dump from {} instead; later changes are not included. `db2worm-restore prepare --latest-reachable` shows the best reachable PITR point.",
+        chosen.created_at_utc.to_rfc3339()
+    ))
+}
+
 /// Best-reachable counterpart to [`select_postgres_restore_strategy`] shared by timeline
 /// reconstruction and `db2worm-restore prepare --latest-reachable`: preserves intact physical
 /// PITR prefixes before post-base WAL gaps and surfaces any gap/fallback as `Some(limitation)`.
@@ -1469,13 +1487,24 @@ pub fn select_postgres_best_reachable_strategy(
 
 /// Collects the latest archived PostgreSQL timeline-history manifests (`<8-hex>.history`) so
 /// `wal_archive/` includes timeline history files needed during multi-timeline PITR recovery.
+/// Clusters number their timelines independently, so files of another cluster than
+/// `base_system_identifier` are left out and files of the same cluster win over unlabelled ones.
 #[must_use]
 pub fn select_pg_timeline_history_manifests(
     manifests: &[BackupManifest],
+    base_system_identifier: Option<u64>,
 ) -> Vec<(String, &BackupManifest)> {
+    let identifier = |m: &BackupManifest| m.pg_pitr.as_ref().and_then(|p| p.system_identifier);
+    let rank = |m: &BackupManifest| (identifier(m) == base_system_identifier, m.created_at_utc);
     let mut by_name: BTreeMap<String, &BackupManifest> = BTreeMap::new();
     for m in manifests {
-        if m.engine != DatabaseEngine::PostgreSql || m.backup_kind != BackupKind::Log {
+        if m.engine != DatabaseEngine::PostgreSql
+            || m.backup_kind != BackupKind::Log
+            || !db2worm_db_postgres::pg_system_identifiers_compatible(
+                identifier(m),
+                base_system_identifier,
+            )
+        {
             continue;
         }
         if let Some(aux) = m
@@ -1486,7 +1515,7 @@ pub fn select_pg_timeline_history_manifests(
         {
             let canonical = format!("{}.history", stem.to_ascii_uppercase());
             match by_name.get(&canonical) {
-                Some(prev) if prev.created_at_utc >= m.created_at_utc => {}
+                Some(prev) if rank(prev) >= rank(m) => {}
                 _ => {
                     by_name.insert(canonical, m);
                 }
@@ -1587,7 +1616,8 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
             .ok_or_else(|| RestoreError::NoManifestsFound(seg.path.clone()))?;
         wal_pairs.push((seg.file_name.clone(), wm));
     }
-    let history_pairs = select_pg_timeline_history_manifests(manifests);
+    let history_pairs =
+        select_pg_timeline_history_manifests(manifests, plan.base_backup.system_identifier);
     let wal_files_staged = wal_pairs.len();
     let history_files_staged = history_pairs.len();
     let staged_archive_items: Vec<(String, &BackupManifest)> =
@@ -1868,6 +1898,12 @@ ln -sfn \"$TBLSPC_ROOT/{oid}\" \"$PGDATA_ABS/pg_tblspc/{oid}\"\n"
         script.push_str("cat >> \"$PGDATA/postgresql.auto.conf\" <<'DB2WORM_PITR_EOF'\n");
         script.push_str(&auto_conf);
         script.push_str("DB2WORM_PITR_EOF\n");
+        // Debian and Ubuntu keep the configuration in /etc/postgresql, outside the base backup.
+        script.push_str("if [ ! -f \"$PGDATA/postgresql.conf\" ]; then\n");
+        script.push_str("  echo \"NOTE: the base backup has no postgresql.conf (Debian/Ubuntu keep it in /etc/postgresql).\" >&2\n");
+        script.push_str("  echo \"Before starting, copy postgresql.conf, pg_hba.conf and pg_ident.conf from /etc/postgresql/<version>/<cluster>/ into $PGDATA,\" >&2\n");
+        script.push_str("  echo \"remove data_directory, hba_file, ident_file and external_pid_file from the copy, and call /usr/lib/postgresql/<version>/bin/pg_ctl.\" >&2\n");
+        script.push_str("fi\n");
         script.push_str("echo \"PITR PGDATA prepared at $PGDATA. Start PostgreSQL with: pg_ctl -D \\\"$PGDATA\\\" start\"\n");
         Ok(script)
     }
@@ -2042,7 +2078,8 @@ fn validate_pg_target_db(
         || target_db_name.starts_with('-')
         || !target_db_name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+        || target_db_name != target_db_name.trim()
     {
         return Err(RestoreError::InvalidTargetName(target_db_name.to_string()));
     }
@@ -2109,7 +2146,11 @@ pub fn generate_postgres_restore_script_with_options(
         script.push_str(&format!("dropdb --if-exists -- {q_db}\n"));
     }
     // Fail fast if target DB already exists or `createdb` fails (never `|| true`, #38).
-    script.push_str(&format!("createdb -- {q_db}\n"));
+    script.push_str(&format!("createdb --template template0 -- {q_db}\n"));
+    script.push_str(
+        "# Owners and GRANTs are skipped so the restore works without the original roles. To keep them,\n\
+         # create the roles first (globals.sql) and remove --no-owner --no-privileges below.\n",
+    );
     script.push_str(&format!(
         "pg_restore --exit-on-error --no-owner --no-privileges --dbname {q_db} -- {q_dump}\n"
     ));
@@ -2172,8 +2213,12 @@ pub fn generate_postgres_restore_powershell_script_with_options(
         ));
     }
     script.push_str(&format!(
-        "createdb.exe -- {q_db}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        "createdb.exe --template template0 -- {q_db}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
     ));
+    script.push_str(
+        "# Owners and GRANTs are skipped so the restore works without the original roles. To keep them,\n\
+         # create the roles first (globals.sql) and remove --no-owner --no-privileges below.\n",
+    );
     script.push_str(&format!(
         "pg_restore.exe --exit-on-error --no-owner --no-privileges --dbname {q_db} -- {q_dump}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
     ));
@@ -3839,6 +3884,8 @@ mod tests {
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(base_bytes.len() as u64 + 1024),
+                system_identifier: None,
+                wal_commits_inspected: true,
             }),
         );
         let m_wal1 = mk_pg_m(
@@ -3856,6 +3903,8 @@ mod tests {
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: Some(t1),
                 total_uncompressed_bytes: None,
+                system_identifier: None,
+                wal_commits_inspected: true,
             }),
         );
         let m_wal2 = mk_pg_m(
@@ -3873,6 +3922,8 @@ mod tests {
                 wal_segsize_bytes: Some(16 * 1024 * 1024),
                 last_commit_utc: Some(t2),
                 total_uncompressed_bytes: None,
+                system_identifier: None,
+                wal_commits_inspected: true,
             }),
         );
         let m_hist_old = mk_pg_m(
@@ -3890,6 +3941,8 @@ mod tests {
                 wal_segsize_bytes: None,
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
+                system_identifier: None,
+                wal_commits_inspected: true,
             }),
         );
         let m_hist_new = mk_pg_m(
@@ -3907,6 +3960,8 @@ mod tests {
                 wal_segsize_bytes: None,
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
+                system_identifier: None,
+                wal_commits_inspected: true,
             }),
         );
         let m_bkp_hist = mk_pg_m(
@@ -3924,6 +3979,8 @@ mod tests {
                 wal_segsize_bytes: None,
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
+                system_identifier: None,
+                wal_commits_inspected: true,
             }),
         );
 
@@ -4034,6 +4091,27 @@ mod tests {
             PgRestoreStrategy::LogicalDump(m) if m.archive_file_name == "logical_before.dump"
         ));
         assert!(select_postgres_restore_strategy(&[m_base.clone(), m_wal2.clone()], None).is_err());
+        // The fallback to an older dump is explained; a regular choice needs no warning.
+        let gapped = [logical_before.clone(), m_base.clone(), m_wal2.clone()];
+        assert!(
+            postgres_logical_fallback_warning(&gapped, None, &logical_before)
+                .is_some_and(|w| w.contains("point-in-time recovery is not possible"))
+        );
+        let intact = [
+            logical_newer.clone(),
+            m_base.clone(),
+            m_wal1.clone(),
+            m_wal2.clone(),
+        ];
+        assert!(postgres_logical_fallback_warning(&intact, None, &logical_newer).is_none());
+        assert!(
+            postgres_logical_fallback_warning(
+                std::slice::from_ref(&logical_before),
+                None,
+                &logical_before
+            )
+            .is_none()
+        );
 
         // Timeline-history manifest selection deduplicates newer-wins regardless of input order and
         // ignores non-history, non-PG, and non-LOG manifests (kills `|| -> &&` mutants).
@@ -4061,13 +4139,36 @@ mod tests {
             m_hist_new.clone(),
         ];
         let hist_rev_input = [m_hist_new.clone(), m_hist_old.clone(), m_bkp_hist.clone()];
-        let hist_fwd = select_pg_timeline_history_manifests(&hist_fwd_input);
-        let hist_rev = select_pg_timeline_history_manifests(&hist_rev_input);
+        let hist_fwd = select_pg_timeline_history_manifests(&hist_fwd_input, None);
+        let hist_rev = select_pg_timeline_history_manifests(&hist_rev_input, None);
         assert_eq!(hist_fwd.len(), 1);
         assert_eq!(hist_fwd[0].0, "0000000A.history");
         assert_eq!(hist_fwd[0].1.archive_file_name, "h_new.history");
         assert_eq!(hist_rev.len(), 1);
         assert_eq!(hist_rev[0].1.archive_file_name, "h_new.history");
+
+        let labelled = |m: &BackupManifest, name: &str, id: u64| {
+            let mut m = m.clone();
+            m.archive_file_name = name.to_string();
+            m.pg_pitr.as_mut().unwrap().system_identifier = Some(id);
+            m
+        };
+        let selected = |input: &[BackupManifest], id| {
+            select_pg_timeline_history_manifests(input, id)
+                .into_iter()
+                .map(|(_, m)| m.archive_file_name.clone())
+                .collect::<Vec<_>>()
+        };
+        let own = labelled(&m_hist_old, "own.history", 1);
+        let foreign = labelled(&m_hist_new, "foreign.history", 2);
+        for input in [
+            [own.clone(), m_hist_new.clone(), foreign.clone()],
+            [foreign.clone(), m_hist_new.clone(), own.clone()],
+        ] {
+            assert_eq!(selected(&input, Some(1)), ["own.history"]);
+            assert_eq!(selected(&input, Some(3)), ["h_new.history"]);
+        }
+        assert!(selected(std::slice::from_ref(&foreign), Some(1)).is_empty());
 
         // Custom 64 MiB segsize wraparound (`0x3F -> 0x00`) in `build_postgres_pitr_plan_from_manifests`
         let mut base_64m = m_base.clone();
@@ -4080,6 +4181,8 @@ mod tests {
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: None,
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: true,
         });
         let mut wal_3f = m_wal1.clone();
         wal_3f.pg_pitr = Some(db2worm_core::PgPitrMetadata {
@@ -4091,6 +4194,8 @@ mod tests {
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: Some(t1),
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: true,
         });
         let mut wal_00 = m_wal2.clone();
         wal_00.pg_pitr = Some(db2worm_core::PgPitrMetadata {
@@ -4102,6 +4207,8 @@ mod tests {
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: Some(t2),
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: true,
         });
         let plan_64m = build_postgres_pitr_plan_from_manifests(
             &[fake_mssql, logical_before.clone(), base_64m, wal_3f, wal_00],
@@ -4221,6 +4328,8 @@ mod tests {
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: Some(t3),
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: true,
         });
         let post_gap_set = [
             m_base.clone(),
@@ -4378,7 +4487,10 @@ mod tests {
             .replace('\\', "\\\\")
             .replace('\'', "''");
         assert!(auto_conf.contains(&expected_wal_in_conf));
-        assert!(auto_conf.contains("recovery_target_time = '2026-12-21 10:10:00+00'"));
+        // The target equals the last archived commit: PostgreSQL would never see a later commit and
+        // refuse to start, so the kit replays all staged WAL instead.
+        assert!(!auto_conf.contains("recovery_target_time ="));
+        assert!(auto_conf.contains("archive_mode = 'off'"));
         assert!(auto_conf.contains("recovery_target_action = 'promote'"));
 
         // Tablespace tarball discovery ignores base.tar, pg_wal.tar, non-numeric tars, and dirs

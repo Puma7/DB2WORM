@@ -402,7 +402,10 @@ pub(super) fn render_restore_page(
                                     codec_badge: format_manifest_codec_badge(matched),
                                 });
                             }
-                            for (_, hm) in select_pg_timeline_history_manifests(&manifests) {
+                            for (_, hm) in select_pg_timeline_history_manifests(
+                                &manifests,
+                                plan.base_backup.system_identifier,
+                            ) {
                                 if hm.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1)
                                     || hm.recovery_sidecar.is_some()
                                 {
@@ -495,8 +498,12 @@ pub(super) fn render_restore_page(
                                 has_globals.then_some(globals.as_str()),
                             )
                             .unwrap_or_else(|e| format!("# error: {e}"));
+                            let fallback_note =
+                                postgres_logical_fallback_warning(&manifests, target_utc, manifest)
+                                    .map(|w| format!("# WARNING: {w}\n\n"))
+                                    .unwrap_or_default();
                             sql_preview = format!(
-                                "# Step 1: Extract & verify native dump from WORM storage:\n#   {prep_cmd}\n\n{rendered}"
+                                "{fallback_note}# Step 1: Extract & verify native dump from WORM storage:\n#   {prep_cmd}\n\n{rendered}"
                             );
                         }
                         Err(err) => plan_error = err.to_string(),

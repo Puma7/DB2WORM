@@ -2810,7 +2810,10 @@ pub(super) async fn wizard_disaster_plan_handler(
                         codec_badge: format_manifest_codec_badge(wm),
                     });
                 }
-                for (_, hm) in select_pg_timeline_history_manifests(&manifests) {
+                for (_, hm) in select_pg_timeline_history_manifests(
+                    &manifests,
+                    plan.base_backup.system_identifier,
+                ) {
                     total_archive_bytes = total_archive_bytes.saturating_add(hm.archive_size_bytes);
                     steps.push(WizardDisasterPlanStep {
                         kind: "HISTORY".to_string(),
@@ -2891,7 +2894,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                         .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
                     steps,
                     total_archive_bytes: m.archive_size_bytes,
-                    limitation: None,
+                    limitation: postgres_logical_fallback_warning(&manifests, target_utc, m),
                     restore_script: script,
                     cli_command,
                     error: None,

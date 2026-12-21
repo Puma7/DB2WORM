@@ -5663,7 +5663,7 @@ mod tests {
         assert_eq!(pg_plan["ok"], true, "PG disaster plan failed: {pg_plan}");
         let pg_script = pg_plan["restore_script"].as_str().unwrap_or("");
         assert!(
-            pg_script.contains("createdb -- 'ShopPg_Recovered'"),
+            pg_script.contains("createdb --template template0 -- 'ShopPg_Recovered'"),
             "{pg_script}"
         );
         assert!(pg_script.contains("pg_restore"), "{pg_script}");

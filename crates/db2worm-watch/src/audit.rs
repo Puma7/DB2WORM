@@ -9,7 +9,8 @@ use db2worm_core::{
 };
 use db2worm_db_mssql::{BackupHeaderInfo, resolve_restore_chain};
 use db2worm_db_postgres::{
-    PgError, PgRestorePlan, extract_pg_pitr_chain_inputs, resolve_pg_pitr_chain_with_segsize,
+    PgError, PgRestorePlan, extract_pg_pitr_chain_inputs, find_unanchored_pg_wal,
+    resolve_pg_pitr_chain_with_segsize,
 };
 use db2worm_notify::{
     AlertDecision, AlertState, diff_max_age_minutes_in_window, plan_alert_transition,
@@ -1133,7 +1134,9 @@ pub(crate) fn evaluate_inventory_and_plan(
         if active_pg_pitr && let Some(pitr_res) = validate_pg_pitr_bucket(db_manifests) {
             match pitr_res {
                 Ok(plan) => {
-                    if now_utc - plan.covered_until_utc > Duration::hours(cfg.max_full_age_hours) {
+                    if now_utc - plan.archive_current_until_utc()
+                        > Duration::hours(cfg.max_full_age_hours)
+                    {
                         problems.push(format!(
                             "Database '{db}': PostgreSQL PITR chain stops at {}, exceeding max FULL age ({}h). Next step: Trigger a fresh PostgreSQL pg_basebackup FULL and verify archive_command uploads to {target_label} (operation_id={op_id})",
                             plan.covered_until_utc.to_rfc3339(),
@@ -1141,7 +1144,7 @@ pub(crate) fn evaluate_inventory_and_plan(
                         ));
                     } else if should_check_log
                         && plan.commit_coverage_verified
-                        && now_utc - plan.covered_until_utc
+                        && now_utc - plan.archive_current_until_utc()
                             > Duration::minutes(cfg.max_log_age_minutes)
                     {
                         problems.push(format!(
@@ -1156,6 +1159,13 @@ pub(crate) fn evaluate_inventory_and_plan(
                         "Database '{db}': broken PostgreSQL PITR WAL chain: {err}. Next step: Run a fresh PostgreSQL pg_basebackup FULL to re-anchor PITR and inspect `pg_stat_archiver` / {target_label} WAL uploads (operation_id={op_id})"
                     ));
                 }
+            }
+            let (bases, wals, _) = extract_pg_pitr_chain_inputs(db_manifests);
+            if let Some(wal) = find_unanchored_pg_wal(&bases, &wals) {
+                problems.push(format!(
+                    "Database '{db}': WAL segment {} belongs to a new timeline or a re-initialised cluster that has no base backup yet, so PITR does not cover it. Next step: Run a fresh PostgreSQL pg_basebackup FULL now (operation_id={op_id})",
+                    wal.file_name
+                ));
             }
         }
     }

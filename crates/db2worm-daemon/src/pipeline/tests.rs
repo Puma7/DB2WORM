@@ -3176,6 +3176,57 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         .is_err()
     );
 
+    // 3b1. A re-initialised cluster (new system_identifier) repeats segment names. Archiving must
+    // continue instead of blocking forever, while the same cluster still fails closed. The last
+    // `.partial` segment after a promotion must be accepted as well.
+    let wal_with_id = |id: u64, tail: &[u8]| {
+        let mut raw = vec![0u8; 40];
+        raw[2] = 2; // XLP_LONG_HEADER
+        raw[24..32].copy_from_slice(&id.to_le_bytes());
+        raw[32..36].copy_from_slice(&(16u32 << 20).to_le_bytes());
+        raw.extend_from_slice(tail);
+        raw
+    };
+    let repeated = "000000010000000000000099";
+    for (id, tail, name, accepted) in [
+        (1, b"a", repeated, true),
+        (1, b"b", repeated, false),
+        (2, b"b", repeated, true),
+        (2, b"c", "00000001000000000000009A.partial", true),
+    ] {
+        let path = wal_dir.join("reinit");
+        std::fs::write(&path, wal_with_id(id, tail)).unwrap();
+        let res = archive_postgres_wal_segment_with_backend(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            &path,
+            name,
+            "pg_reinit",
+            None,
+            WormProtectionLevel::Configured,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(res.is_ok(), accepted, "id {id}, {name}: {res:?}");
+    }
+    let ids: Vec<Option<u64>> = catalog
+        .lock()
+        .unwrap()
+        .list_all_active_for_database("pg_reinit")
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r.manifest
+                .pg_pitr
+                .as_ref()
+                .and_then(|p| p.system_identifier)
+        })
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids.iter().filter(|id| **id == Some(1)).count(), 1);
+
     // 3b2. Migrated cluster on a DIFFERENT host reusing the same cluster label + WAL filename
     // MUST NOT collide with or skip due to the old host's WAL row!
     let mut migrated_cfg = cfg.clone();
@@ -3472,6 +3523,8 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
                     wal_segsize_bytes: Some(16 * 1024 * 1024),
                     last_commit_utc: None,
                     total_uncompressed_bytes: Some(11),
+                    system_identifier: None,
+                    wal_commits_inspected: false,
                 }),
             })
         }

@@ -19,6 +19,9 @@ pub struct PgBaseBackupInfo {
     pub stop_wal: String,
     pub finished_at_utc: DateTime<Utc>,
     pub verified: bool,
+    /// Cluster `system_identifier`, unknown for backups taken before it was recorded.
+    #[serde(default)]
+    pub system_identifier: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +33,12 @@ pub struct PgWalSegmentInfo {
     /// Verified latest transaction commit timestamp recorded inside this WAL segment (#19).
     #[serde(default)]
     pub last_commit_utc: Option<DateTime<Utc>>,
+    /// Whether the segment was read completely, see `PgPitrMetadata::wal_commits_inspected`.
+    #[serde(default)]
+    pub wal_commits_inspected: bool,
+    /// Cluster `system_identifier` from the segment header, unknown for older archives.
+    #[serde(default)]
+    pub system_identifier: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,9 +46,29 @@ pub struct PgRestorePlan {
     pub base_backup: PgBaseBackupInfo,
     pub wal_segments: Vec<PgWalSegmentInfo>,
     pub covered_until_utc: DateTime<Utc>,
+    /// `recovery_target_time` to render. `None` means "replay every staged WAL segment": either no
+    /// target was requested, or no commit after the target is archived. PostgreSQL only stops at a
+    /// commit *later* than the target and refuses to start when it never sees one.
     pub target_utc: Option<DateTime<Utc>>,
     /// True only when commit timestamps confirm coverage beyond the base backup finish boundary (#19).
     pub commit_coverage_verified: bool,
+}
+
+impl PgRestorePlan {
+    /// Latest point in time for which the archive demonstrably kept up. Trailing segments that were
+    /// read completely and hold no commit prove that archiving works on an idle cluster, so their
+    /// arrival time counts. A trailing segment that contains commits counts only up to its last
+    /// commit, and one that could not be read counts for nothing, which keeps delayed archiving
+    /// visible (#19).
+    #[must_use]
+    pub fn archive_current_until_utc(&self) -> DateTime<Utc> {
+        self.wal_segments
+            .last()
+            .filter(|seg| seg.wal_commits_inspected && seg.last_commit_utc.is_none())
+            .map_or(self.covered_until_utc, |seg| {
+                self.covered_until_utc.max(seg.archived_at_utc)
+            })
+    }
 }
 
 /// Best reachable consistent PostgreSQL physical PITR recovery point (stopping honestly before
@@ -88,6 +117,7 @@ pub fn extract_pg_pitr_chain_inputs(
                         stop_wal: stop_wal.clone(),
                         finished_at_utc: m.created_at_utc,
                         verified: true,
+                        system_identifier: pitr.system_identifier,
                     });
                 }
             }
@@ -98,6 +128,8 @@ pub fn extract_pg_pitr_chain_inputs(
                         path: m.archive_file_name.clone(),
                         archived_at_utc: m.created_at_utc,
                         last_commit_utc: pitr.last_commit_utc,
+                        system_identifier: pitr.system_identifier,
+                        wal_commits_inspected: pitr.wal_commits_inspected,
                     });
                 }
             }
@@ -174,22 +206,88 @@ pub fn resolve_pg_pitr_chain(
     )
 }
 
+/// False only when both identifiers are known and differ, so archives written before the
+/// identifier was recorded stay usable.
+#[must_use]
+pub fn pg_system_identifiers_compatible(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Returns the newest WAL segment archived after the newest base backup that no base backup can
+/// replay, because the cluster switched its timeline (failover) or was re-initialised. Point-in-time
+/// recovery does not cover such WAL until a new `pg_basebackup` exists.
+#[must_use]
+pub fn find_unanchored_pg_wal<'a>(
+    base_backups: &[PgBaseBackupInfo],
+    wal_segments: &'a [PgWalSegmentInfo],
+) -> Option<&'a PgWalSegmentInfo> {
+    let newest_base = base_backups.iter().map(|b| b.finished_at_utc).max()?;
+    wal_segments
+        .iter()
+        .filter(|wal| wal.archived_at_utc > newest_base)
+        .filter(|wal| {
+            parse_wal_filename(&wal.file_name).is_ok_and(|(timeline, _, _)| {
+                !base_backups.iter().any(|b| {
+                    b.timeline_id == timeline
+                        && pg_system_identifiers_compatible(
+                            b.system_identifier,
+                            wal.system_identifier,
+                        )
+                })
+            })
+        })
+        .max_by_key(|wal| wal.archived_at_utc)
+}
+
+fn parse_sorted_wals(
+    wal_segments: &[PgWalSegmentInfo],
+) -> Result<Vec<(WalCoords, &PgWalSegmentInfo)>, PgError> {
+    let mut parsed = wal_segments
+        .iter()
+        .map(|wal| Ok((parse_wal_filename(&wal.file_name)?, wal)))
+        .collect::<Result<Vec<_>, PgError>>()?;
+    parsed.sort_by_key(|(coords, _)| *coords);
+    Ok(parsed)
+}
+
 /// Shared base+WAL walker used by both strict PITR resolution and best-reachable prefix selection.
 /// Returns `(plan, post_stop_gap)` where `post_stop_gap` is `Some((expected_wal, next_available_wal))`
 /// whenever a detached WAL exists beyond a gap after `stop_wal`.
 fn walk_pg_base_chain(
     base: &PgBaseBackupInfo,
-    wal_by_coords: &HashMap<WalCoords, &PgWalSegmentInfo>,
-    timeline_wals: &[(WalCoords, &PgWalSegmentInfo)],
-    total_wal_count: usize,
+    sorted_wals: &[(WalCoords, &PgWalSegmentInfo)],
     target_utc: Option<DateTime<Utc>>,
-    limit: DateTime<Utc>,
     wal_segsize_bytes: u64,
 ) -> Result<(PgRestorePlan, Option<(String, String)>), PgError> {
     let (start_tl, start_log, start_seg) = parse_wal_filename(&base.start_wal)?;
     let (stop_tl, stop_log, stop_seg) = parse_wal_filename(&base.stop_wal)?;
     if start_tl != base.timeline_id || stop_tl != base.timeline_id {
         return Err(PgError::InvalidWalFilename(base.start_wal.clone()));
+    }
+
+    let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
+    let total_wal_count = sorted_wals.len();
+    let timeline_wals: Vec<(WalCoords, &PgWalSegmentInfo)> = sorted_wals
+        .iter()
+        .filter(|(coords, wal)| {
+            coords.0 == base.timeline_id
+                && pg_system_identifiers_compatible(base.system_identifier, wal.system_identifier)
+        })
+        .copied()
+        .collect();
+    let mut wal_by_coords: HashMap<WalCoords, &PgWalSegmentInfo> = HashMap::new();
+    for (coords, wal) in &timeline_wals {
+        // A re-initialised cluster repeats segment names: prefer the exact cluster match, and
+        // among equal matches the last copy.
+        let slot = wal_by_coords.entry(*coords).or_insert(wal);
+        if wal.system_identifier == base.system_identifier
+            || slot.system_identifier != base.system_identifier
+        {
+            *slot = wal;
+        }
     }
 
     let mut chosen = Vec::new();
@@ -232,12 +330,18 @@ fn walk_pg_base_chain(
         });
     }
 
-    // 2) Walk contiguous WAL segments beyond stop_wal up to limit (or latest contiguous WAL).
+    // 2) Walk contiguous WAL beyond stop_wal until a commit *later* than the target is staged:
+    // PostgreSQL stops recovery only when it reads such a commit. If the archive ends (or has a gap)
+    // before one appears, fall back to the segments that reach the target and replay them fully.
     let mut post_gap: Option<(String, String)> = None;
+    let mut len_reaching_target: Option<usize> = None;
     let mut next_cur = next_wal_coords_with_segsize(cur.0, cur.1, cur.2, wal_segsize_bytes);
     for _ in 0..=total_wal_count {
-        if covered_until >= limit {
+        if covered_until > limit {
             break;
+        }
+        if covered_until == limit {
+            len_reaching_target.get_or_insert(chosen.len());
         }
         if let Some(seg) = wal_by_coords.get(&next_cur) {
             chosen.push((*seg).clone());
@@ -260,13 +364,25 @@ fn walk_pg_base_chain(
             break;
         }
     }
+    let mut recovery_target = target_utc;
+    if covered_until == limit
+        && let Some(len) = len_reaching_target
+    {
+        post_gap = None;
+        // Replaying everything is only exact when no unread segment can hide a later commit.
+        // Otherwise the target stays: PostgreSQL then refuses to start rather than replay too much.
+        if chosen[..len].iter().all(|seg| seg.wal_commits_inspected) {
+            chosen.truncate(len);
+            recovery_target = None;
+        }
+    }
 
     Ok((
         PgRestorePlan {
             base_backup: base.clone(),
             wal_segments: chosen,
             covered_until_utc: covered_until,
-            target_utc,
+            target_utc: recovery_target,
             commit_coverage_verified: any_commit_ts || target_utc == Some(base.finished_at_utc),
         },
         post_gap,
@@ -290,24 +406,10 @@ pub fn resolve_pg_pitr_chain_with_segsize(
         .max_by_key(|b| b.finished_at_utc)
         .ok_or(PgError::NoBaseBackupFound)?;
 
-    let mut wal_by_coords: HashMap<(u32, u32, u32), &PgWalSegmentInfo> = HashMap::new();
-    let mut timeline_wals: Vec<((u32, u32, u32), &PgWalSegmentInfo)> = Vec::new();
-    for wal in wal_segments {
-        let coords = parse_wal_filename(&wal.file_name)?;
-        if coords.0 == base.timeline_id {
-            wal_by_coords.insert(coords, wal);
-            timeline_wals.push((coords, wal));
-        }
-    }
-    timeline_wals.sort_by_key(|(coords, _)| *coords);
-
     let (plan, post_gap) = walk_pg_base_chain(
         base,
-        &wal_by_coords,
-        &timeline_wals,
-        wal_segments.len(),
+        &parse_sorted_wals(wal_segments)?,
         target_utc,
-        limit,
         wal_segsize_bytes,
     )?;
 
@@ -368,45 +470,12 @@ pub fn resolve_pg_best_reachable_chain_with_segsize(
     }
     eligible_bases.sort_by_key(|b| std::cmp::Reverse(b.finished_at_utc));
 
-    let mut wal_by_coords_by_tl: HashMap<u32, HashMap<WalCoords, &PgWalSegmentInfo>> =
-        HashMap::new();
-    let mut timeline_wals_by_tl: HashMap<u32, Vec<(WalCoords, &PgWalSegmentInfo)>> = HashMap::new();
-    for wal in wal_segments {
-        let coords = parse_wal_filename(&wal.file_name)?;
-        wal_by_coords_by_tl
-            .entry(coords.0)
-            .or_default()
-            .insert(coords, wal);
-        timeline_wals_by_tl
-            .entry(coords.0)
-            .or_default()
-            .push((coords, wal));
-    }
-    for list in timeline_wals_by_tl.values_mut() {
-        list.sort_by_key(|(coords, _)| *coords);
-    }
-
-    let empty_map: HashMap<WalCoords, &PgWalSegmentInfo> = HashMap::new();
+    let sorted_wals = parse_sorted_wals(wal_segments)?;
     let mut best: Option<(PgRestorePlan, Option<(String, String)>)> = None;
     let mut first_base_err: Option<(DateTime<Utc>, PgError)> = None;
 
     for base in eligible_bases {
-        let wal_map = wal_by_coords_by_tl
-            .get(&base.timeline_id)
-            .unwrap_or(&empty_map);
-        let tl_wals = timeline_wals_by_tl
-            .get(&base.timeline_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        match walk_pg_base_chain(
-            base,
-            wal_map,
-            tl_wals,
-            wal_segments.len(),
-            target_utc,
-            limit,
-            wal_segsize_bytes,
-        ) {
+        match walk_pg_base_chain(base, &sorted_wals, target_utc, wal_segsize_bytes) {
             Ok((plan, post_gap)) => {
                 let replace = match &best {
                     None => true,
@@ -464,6 +533,15 @@ pub fn resolve_pg_best_reachable_chain_with_segsize(
         Some(format!(
             "Newer PostgreSQL base backup is incomplete ({newer_err}); falling back to intact base backup '{}' covering up to {}",
             plan.base_backup.backup_id,
+            plan.covered_until_utc.to_rfc3339()
+        ))
+    } else if target_utc.is_none()
+        && let Some(wal) = find_unanchored_pg_wal(base_backups, wal_segments)
+    {
+        Some(format!(
+            "WAL segment {} archived at {} belongs to a new timeline or a re-initialised cluster without a base backup; best reachable PITR point is {}",
+            wal.file_name,
+            wal.archived_at_utc.to_rfc3339(),
             plan.covered_until_utc.to_rfc3339()
         ))
     } else {
@@ -699,9 +777,19 @@ pub fn render_pg_pitr_auto_conf(
     let pg_escaped_cmd = restore_cmd_shell.replace('\\', r"\\").replace('\'', "''");
     let mut conf = String::new();
     conf.push_str("# Generated by DB2WORM PostgreSQL physical PITR prepare\n");
+    // The base backup carries the production archive_command. Without this override the promoted
+    // copy would archive a new timeline into the production WAL archive and block it later.
+    conf.push_str(
+        "# WAL archiving stays off in the restored copy. Before you use it as the new production\n\
+         # cluster, give it its own DB2WORM source, set archive_mode = 'on' and restart PostgreSQL.\n\
+         archive_mode = 'off'\n",
+    );
     conf.push_str(&format!("restore_command = '{pg_escaped_cmd}'\n"));
     conf.push_str(&format!("recovery_target_timeline = '{timeline_id}'\n"));
     if let Some(ts) = stop_at_utc {
+        conf.push_str(
+            "# PostgreSQL refuses to start when the WAL ends before this time. If that happens, the target\n# is the last archived commit: remove the next two lines to replay all staged WAL.\n",
+        );
         conf.push_str(&format!(
             "recovery_target_time = '{}'\n",
             ts.format("%Y-%m-%d %H:%M:%S%.f+00")
@@ -726,6 +814,12 @@ pub enum PgArchiveFileKind {
         timeline_id: u32,
         canonical_name: String,
     },
+    /// Last, incomplete segment of the old timeline, archived once after a standby promotion
+    /// (`<24-hex-wal>.partial`). Kept for forensics, never replayed automatically.
+    PartialSegment {
+        timeline_id: u32,
+        canonical_name: String,
+    },
     /// Timeline-history file (`<8-hex-timeline>.history`).
     TimelineHistory {
         timeline_id: u32,
@@ -739,6 +833,7 @@ impl PgArchiveFileKind {
         match self {
             Self::WalSegment { timeline_id, .. }
             | Self::BackupHistory { timeline_id, .. }
+            | Self::PartialSegment { timeline_id, .. }
             | Self::TimelineHistory { timeline_id, .. } => *timeline_id,
         }
     }
@@ -748,14 +843,16 @@ impl PgArchiveFileKind {
         match self {
             Self::WalSegment { canonical_name, .. }
             | Self::BackupHistory { canonical_name, .. }
+            | Self::PartialSegment { canonical_name, .. }
             | Self::TimelineHistory { canonical_name, .. } => canonical_name,
         }
     }
 }
 
 /// Parses and validates any PostgreSQL `archive_command` `%f` filename:
-/// 24-hex WAL segment, `<24-hex>.<8-hex>.backup` backup-history file, or `<8-hex>.history`
-/// timeline-history file (rejecting traversal, timeline 0, `.partial`, or arbitrary filenames).
+/// 24-hex WAL segment, `<24-hex>.partial` last segment of an old timeline,
+/// `<24-hex>.<8-hex>.backup` backup-history file, or `<8-hex>.history` timeline-history file
+/// (rejecting traversal, timeline 0, or arbitrary filenames).
 pub fn parse_pg_archive_filename(name: &str) -> Result<PgArchiveFileKind, PgError> {
     let trimmed = name.trim();
     if let Ok((tl, log_id, seg_id)) = parse_wal_filename(trimmed) {
@@ -781,6 +878,15 @@ pub fn parse_pg_archive_filename(name: &str) -> Result<PgArchiveFileKind, PgErro
         return Ok(PgArchiveFileKind::TimelineHistory {
             timeline_id: tl,
             canonical_name: format!("{tl:08X}.history"),
+        });
+    }
+    if let Some(stem) = trimmed.strip_suffix(".partial")
+        && let Ok((tl, log_id, seg_id)) = parse_wal_filename(stem)
+        && tl > 0
+    {
+        return Ok(PgArchiveFileKind::PartialSegment {
+            timeline_id: tl,
+            canonical_name: format!("{}.partial", format_wal_filename(tl, log_id, seg_id)),
         });
     }
     if let Some(stem) = trimmed.strip_suffix(".backup")

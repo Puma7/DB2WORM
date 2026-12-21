@@ -2475,6 +2475,8 @@ mod tests {
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
+            system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut pg_wal3 = make_manifest(
             "pg_cluster",
@@ -2494,6 +2496,8 @@ mod tests {
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: Some(now - Duration::minutes(10)),
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: false,
         });
         pg_backend.put(
             "DB2WORM/pg_cluster/FULL/pg_base.7z",
@@ -2579,6 +2583,8 @@ mod tests {
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: Some(now - Duration::minutes(50)),
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: false,
         });
         pg_backend.put(
             "DB2WORM/pg_cluster/LOG/000000010000000000000002.wal",
@@ -2615,6 +2621,54 @@ mod tests {
             rep_ok.problems
         );
 
+        // Promotion: WAL on timeline 2 has no base backup, so PITR silently stops covering it.
+        let tl2_bytes = b"pg-wal-tl2-bytes".to_vec();
+        let mut pg_wal_tl2 = make_manifest(
+            "pg_cluster",
+            "000000020000000000000004.wal",
+            &tl2_bytes,
+            now - Duration::minutes(5),
+            Some(fresh_lock),
+            None,
+        );
+        pg_wal_tl2.backup_kind = BackupKind::Log;
+        let mut tl2_pitr = pg_wal2.pg_pitr.clone().unwrap();
+        tl2_pitr.timeline_id = 2;
+        tl2_pitr.wal_segment_name = Some("000000020000000000000004".to_string());
+        pg_wal_tl2.pg_pitr = Some(tl2_pitr);
+        let tl2_path = "DB2WORM/pg_cluster/LOG/000000020000000000000004.wal";
+        pg_backend.put(
+            tl2_path,
+            tl2_bytes,
+            now - Duration::minutes(5),
+            compliance_lock(fresh_lock),
+        );
+        pg_backend.put(
+            &format!("{tl2_path}.manifest.json"),
+            pg_wal_tl2.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::minutes(5),
+            compliance_lock(fresh_lock),
+        );
+        let rep_tl2 = run_remote_audit_planned_with_cancel(
+            &pg_cfg,
+            &pg_backend,
+            TEST_SCOPE,
+            "DB2WORM",
+            true,
+            now,
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert!(
+            rep_tl2.problems.iter().any(
+                |p| p.contains("000000020000000000000004") && p.contains("no base backup yet")
+            ),
+            "expected new-timeline alert, got {:?}",
+            rep_tl2.problems
+        );
+
         // 5. Direct unit assertions for `validate_pg_pitr_bucket` (empty/MS SQL/logical -> None,
         //    WAL-only -> Err, custom 64 MiB segsize wraparound `0x3F -> 0x00` -> Ok).
         let mut fake_mssql = pg_base.clone();
@@ -2639,6 +2693,8 @@ mod tests {
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
+            system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut wal_3f = pg_wal2.clone();
         wal_3f.created_at_utc = now - Duration::minutes(45);
@@ -2651,6 +2707,8 @@ mod tests {
             wal_segsize_bytes: Some(16 * 1024 * 1024), // older segsize must be superseded by newer base_64m
             last_commit_utc: Some(now - Duration::minutes(45)),
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: false,
         });
         let mut wal_00 = pg_wal3.clone();
         wal_00.created_at_utc = now - Duration::minutes(35);
@@ -2663,6 +2721,8 @@ mod tests {
             wal_segsize_bytes: None,
             last_commit_utc: Some(now - Duration::minutes(35)),
             total_uncompressed_bytes: None,
+            system_identifier: None,
+            wal_commits_inspected: false,
         });
         let plan_64m = crate::audit::validate_pg_pitr_bucket(&[wal_3f, base_64m, wal_00])
             .unwrap()
@@ -2691,6 +2751,8 @@ mod tests {
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096),
+            system_identifier: None,
+            wal_commits_inspected: false,
         });
         let new_logical_bytes = b"fresh-logical-dump".to_vec();
         let new_logical_full = make_manifest(
