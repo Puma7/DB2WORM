@@ -2798,7 +2798,7 @@ mod tests {
         };
         cfg.storage.local_path = None;
         cfg.storage.smb_unc = Some(r"\\100.64.0.10\sqlbackup".to_string());
-        cfg.storage.smb_user = Some("backup".to_string());
+        cfg.storage.smb_username = Some("backup".to_string());
         cfg.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
         let mut job = crate::jobs::BackupJobConfig {
             id: "j-unenc".to_string(),

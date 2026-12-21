@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use db2worm_archiver::{
     ArchiveFormatKind, ArchiveProgressHooks, ArchiverError, LzLabArchiver, LzLabError,
-    SevenZipArchiver,
+    SevenZipArchiver, SevenZipConfig,
 };
 use db2worm_catalog::{
     CatalogStore, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, RestoreTestRecord,

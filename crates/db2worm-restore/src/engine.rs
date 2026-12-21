@@ -2942,7 +2942,7 @@ mod tests {
 
         // 4. Tail-truncated archive with intact `.lzf` sidecar is retained during timeline
         //    reconstruction (with a non-fatal diagnostic) and auto-repaired on restore.
-        let trunc_dir = tempdir().unwrap();
+        let trunc_dir = tempfile::tempdir().unwrap();
         let trunc_backend = LocalStorageBackend::new(trunc_dir.path()).unwrap();
         let trunc_payload = b"TRUNCATED-ARCHIVE-PARITY-RECOVERY-TEST-PAYLOAD".repeat(32);
         let trunc_orig = trunc_dir.path().join("src_trunc.bak");
@@ -2987,7 +2987,7 @@ mod tests {
         std::fs::copy(&trunc_lzf, tier.join("trunc_full.bak.lzf")).unwrap();
         std::fs::write(
             tier.join(m_trunc.manifest_file_name()),
-            serde_json::to_string_pretty(&m_trunc).unwrap(),
+            m_trunc.to_pretty_json().unwrap(),
         )
         .unwrap();
 

@@ -1431,10 +1431,10 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 4);
-        // Reopening an already-v4 catalog hits the fast read-only schema check.
+        assert_eq!(store.schema_version().unwrap(), 5);
+        // Reopening an already-v5 catalog hits the fast read-only schema check.
         let store_reopen = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store_reopen.schema_version().unwrap(), 4);
+        assert_eq!(store_reopen.schema_version().unwrap(), 5);
         drop(store_reopen);
 
         let imported = store
@@ -1696,7 +1696,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 4);
+                    assert_eq!(store.schema_version().unwrap(), 5);
                 }));
             }
             for h in handles {

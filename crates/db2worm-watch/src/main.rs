@@ -380,8 +380,8 @@ async fn main() -> ExitCode {
         require_worm_locked: cli.require_worm_locked,
         worm_lock_grace_minutes: cli.worm_lock_grace_minutes.max(0),
         verify_scrub_ttl_hours: cli.scrub_ttl_hours.max(0),
-        diff_daytime_start_hour: cli.diff_daytime_start_hour.min(23),
-        diff_daytime_end_hour: cli.diff_daytime_end_hour.min(23),
+        diff_daytime_start_hour_utc: cli.diff_daytime_start_hour.min(23),
+        diff_daytime_end_hour_utc: cli.diff_daytime_end_hour.min(23),
         allow_empty_inventory: cli.allow_empty,
         reminder_hours: cli.reminder_hours,
     };
