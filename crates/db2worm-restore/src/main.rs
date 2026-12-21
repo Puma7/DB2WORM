@@ -835,23 +835,24 @@ async fn run_offline_assess(
     };
     info!(
         operation_id = %op_id,
-        status = %report.status,
-        repairable = report.repairable,
-        damaged_groups = report.damaged_groups,
-        unrecoverable_groups = report.unrecoverable_groups,
+        exit_class = %report.exit_class,
+        repairable = ?report.repairable,
+        archive_groups_bad = report.archive_groups_bad.len(),
+        sidecar_groups_bad = report.sidecar_groups_bad.len(),
         "Offline LZLab damage assessment completed"
     );
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", report.to_pretty_json()?);
     } else {
         println!(
-            "LZLab Assess Verdict: status={} | repairable={} | length_ok={} | hash_ok={} | damaged_groups={} | unrecoverable_groups={} | exit_code={}",
-            report.status,
+            "LZLab Assess Verdict: class={} | repairable={:?} | archive_length_ok={:?} | sidecar_length_ok={:?} | hash_ok={} | archive_groups_bad={} | sidecar_groups_bad={} | exit_code={:?}",
+            report.exit_class,
             report.repairable,
             report.archive_length_ok,
-            report.archive_hash_ok,
-            report.damaged_groups,
-            report.unrecoverable_groups,
+            report.sidecar_length_ok,
+            report.file_sha256_ok,
+            report.archive_groups_bad.len(),
+            report.sidecar_groups_bad.len(),
             report.exit_code
         );
     }
@@ -1991,7 +1992,7 @@ mod tests {
         let sibling_manifest_path = dir.path().join("db_damaged.7z.manifest.json");
         std::fs::write(
             &sibling_manifest_path,
-            serde_json::to_string_pretty(&assess_manifest).unwrap(),
+            assess_manifest.to_pretty_json().unwrap(),
         )
         .unwrap();
         run_offline_assess(

@@ -417,6 +417,13 @@ pub struct LzLabAssessReport {
     pub parity_read_errors_count: usize,
 }
 
+impl LzLabAssessReport {
+    pub fn to_pretty_json(&self) -> Result<String, LzLabError> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| LzLabError::VerificationFailed(format!("serialize assess report: {e}")))
+    }
+}
+
 /// Output of a verified `lzlab --capabilities` + `lzlab self-test` handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LzLabSelfTestReport {
