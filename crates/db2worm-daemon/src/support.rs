@@ -2701,6 +2701,7 @@ pub async fn generate_support_bundle(
             .collect();
 
     // 8. Persistent service logs + live in-memory ring buffer tail (every line redacted)
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let (mut log_sources, mut raw_log_lines, logs_truncated) =
         read_service_log_tail(config_path, opts.max_log_bytes, opts.max_log_lines);
     #[cfg(target_os = "linux")]
