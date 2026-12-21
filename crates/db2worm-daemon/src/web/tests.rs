@@ -1,0 +1,1846 @@
+use super::*;
+use db2worm_core::AuditOutcome;
+use tempfile::tempdir;
+
+async fn spawn_test_web(
+    admin_token: Option<&str>,
+) -> (
+    String,
+    Arc<AppState>,
+    tokio::task::JoinHandle<()>,
+    tempfile::TempDir,
+) {
+    let dir = tempdir().unwrap();
+    let cfg = DaemonConfig {
+        data_dir: dir.path().join("data"),
+        ..Default::default()
+    };
+    let cat = CatalogStore::open_in_memory().unwrap();
+    let state = Arc::new(AppState::new_with_token(
+        cfg,
+        cat,
+        dir.path().join("db2worm.toml"),
+        admin_token.map(ToString::to_string),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(Arc::clone(&state));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    (format!("http://{addr}"), state, handle, dir)
+}
+
+#[tokio::test]
+async fn history_filter_sort_and_filtered_csv_export_stay_in_sync_and_safe() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    {
+        let cat = state.catalog.lock().unwrap();
+        let now = Utc::now();
+        cat.record_audit_events_batch(&[
+            AuditEvent {
+                timestamp_utc: now - chrono::Duration::minutes(3),
+                operation_id: OperationId::new(),
+                action: "zeta.probe".to_string(),
+                outcome: AuditOutcome::Warning,
+                error_code: None,
+                detail: "Auto-lock window pending".to_string(),
+            },
+            AuditEvent {
+                timestamp_utc: now - chrono::Duration::minutes(2),
+                operation_id: OperationId::new(),
+                action: "alpha.backup".to_string(),
+                outcome: AuditOutcome::Failure,
+                error_code: Some("E_DISK".to_string()),
+                detail: "=HYPERLINK(\"http://evil.invalid\",\"click\")".to_string(),
+            },
+            AuditEvent {
+                timestamp_utc: now - chrono::Duration::minutes(1),
+                operation_id: OperationId::new(),
+                action: "beta.backup".to_string(),
+                outcome: AuditOutcome::Failure,
+                error_code: Some("E_DISK".to_string()),
+                detail: "Disk free space below threshold".to_string(),
+            },
+            AuditEvent {
+                timestamp_utc: now,
+                operation_id: OperationId::new(),
+                action: "gamma.backup".to_string(),
+                outcome: AuditOutcome::Success,
+                error_code: None,
+                detail: "Uploaded cleanly".to_string(),
+            },
+        ])
+        .unwrap();
+    }
+
+    let client = reqwest::Client::new();
+
+    // 1. Filtered + sorted HTML view renders matching export link & sorted rows
+    let html = client
+        .get(format!(
+            "{base}/history?q=E_DISK&outcome=failure&sort=action&dir=asc"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains(
+            "/export/events.csv?q=E_DISK&#38;outcome=failure&#38;sort=action&#38;dir=asc"
+        ) || html.contains(
+            "/export/events.csv?q=E_DISK&amp;outcome=failure&amp;sort=action&amp;dir=asc"
+        ),
+        "export button must carry exact active filter & sort params"
+    );
+    let pos_alpha = html.find("alpha.backup").unwrap();
+    let pos_beta = html.find("beta.backup").unwrap();
+    assert!(
+        pos_alpha < pos_beta,
+        "sort=action&dir=asc must place alpha before beta"
+    );
+    assert!(!html.contains("gamma.backup"));
+    assert!(!html.contains("zeta.probe"));
+
+    // 2. Unrecognized sort/outcome/dir params fall back cleanly without errors
+    let fallback_resp = client
+        .get(format!(
+            "{base}/history?outcome=bogus&sort=action;DROP+TABLE&dir=sideways&lang=de"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fallback_resp.status(), StatusCode::OK);
+    let fallback_html = fallback_resp.text().await.unwrap();
+    assert!(
+        fallback_html.contains("Verlauf &#38; Ereignisse")
+            || fallback_html.contains("Verlauf &amp; Ereignisse"),
+        "German history heading missing"
+    );
+    assert!(fallback_html.contains("gamma.backup"));
+
+    // 3. Filtered + sorted CSV export matches the exact active view & neutralizes formulas
+    let csv_resp = client
+        .get(format!(
+            "{base}/export/events.csv?q=E_DISK&outcome=failure&sort=action&dir=asc"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csv_resp.status(), StatusCode::OK);
+    let disp = csv_resp
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(disp.contains("db2worm-events.csv"));
+    let csv = csv_resp.text().await.unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "header + 2 matching failure rows expected, got:\n{csv}"
+    );
+    assert_eq!(
+        lines[0],
+        "timestamp_utc,operation_id,action,outcome,error_code,detail"
+    );
+    assert!(lines[1].contains(",alpha.backup,failure,E_DISK,"));
+    assert!(
+        lines[1].contains("\"'=HYPERLINK("),
+        "spreadsheet formula injection must be neutralized in events CSV: {}",
+        lines[1]
+    );
+    assert!(lines[2].contains(",beta.backup,failure,E_DISK,"));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn export_events_csv_enforces_admin_token_when_configured() {
+    let (base, _state, handle, _dir) = spawn_test_web(Some("super-secret-admin-token-123")).await;
+    let client = reqwest::Client::new();
+
+    let unauth = client
+        .get(format!("{base}/export/events.csv"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let authed = client
+        .get(format!("{base}/export/events.csv"))
+        .header(header::AUTHORIZATION, "Bearer super-secret-admin-token-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), StatusCode::OK);
+    let body = authed.text().await.unwrap();
+    assert!(body.starts_with("timestamp_utc,operation_id,action,outcome,error_code,detail\n"));
+
+    handle.abort();
+}
+
+#[test]
+fn export_events_error_includes_code_next_step_and_operation_id() {
+    let op_id = OperationId::new();
+    let rendered = format_export_events_error(op_id, "SQLite busy");
+    assert!(rendered.contains("[E_EXPORT_EVENTS]"));
+    assert!(rendered.contains("SQLite busy"));
+    assert!(rendered.contains("Next step:"));
+    assert!(rendered.contains("db2wormd doctor"));
+    assert!(rendered.contains(&format!("operation_id={op_id}")));
+}
+
+#[tokio::test]
+async fn live_jobs_api_cancel_no_overlap_and_compression_controls() {
+    let (base, state, handle, dir) = spawn_test_web(None).await;
+    let client = reqwest::Client::new();
+    let csrf = state.csrf_token.clone();
+
+    // 1. Inspect staging dir helper ignores marker file and reports live byte totals
+    let stg_dir = dir.path().join("staging_probe");
+    std::fs::create_dir_all(&stg_dir).unwrap();
+    std::fs::write(stg_dir.join(crate::STAGING_MARKER_FILE), b"{}").unwrap();
+    std::fs::write(stg_dir.join("eazy_FULL.bak"), vec![0u8; 2048]).unwrap();
+    std::fs::write(stg_dir.join(".db2worm_tmp_1.7z"), vec![1u8; 512]).unwrap();
+    let (bytes, count, last_mod) = crate::inspect_staging_dir_progress(&stg_dir).unwrap();
+    assert_eq!(bytes, 2560);
+    assert_eq!(count, 2);
+    assert!(last_mod.is_some());
+
+    // 2. Hold execution_lock so queued jobs & no-overlap coalescing can be tested deterministically
+    let lock_guard = state.coordinator.execution_lock().lock_owned().await;
+    let full_id_1 = state.coordinator.spawn_named_job(
+        Arc::clone(&state),
+        "erp-nightly".to_string(),
+        ScheduledAction::FullCopyOnly,
+    );
+    // No-overlap coalescing: duplicate FULL (even FullRegular) for same job returns SAME OperationId!
+    let full_id_dup = state.coordinator.spawn_named_job(
+        Arc::clone(&state),
+        "erp-nightly".to_string(),
+        ScheduledAction::FullRegular,
+    );
+    assert_eq!(full_id_1, full_id_dup);
+
+    // LOG for the same job MUST still queue independently behind FULL
+    let log_id = state.coordinator.spawn_named_job(
+        Arc::clone(&state),
+        "erp-nightly".to_string(),
+        ScheduledAction::Log,
+    );
+    assert_ne!(full_id_1, log_id);
+
+    // 3. GET /api/jobs exposes both queued jobs without leaking server filesystem paths
+    let list_resp = client.get(format!("{base}/api/jobs")).send().await.unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_text = list_resp.text().await.unwrap();
+    assert!(!list_text.contains("active_staging_dir"));
+    let list_json: serde_json::Value = serde_json::from_str(&list_text).unwrap();
+    assert_eq!(list_json["ok"], true);
+    assert_eq!(list_json["queued_count"], 2);
+    assert_eq!(list_json["jobs"].as_array().unwrap().len(), 2);
+
+    // 4. Cancel without CSRF fails closed (403); unknown id returns 404
+    let no_csrf = client
+        .post(format!("{base}/api/jobs/{full_id_1}/cancel"))
+        .header(header::ORIGIN, &base)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let missing_cancel = client
+        .post(format!(
+            "{base}/api/jobs/01NONEXISTENT00000000000000/cancel"
+        ))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_cancel.status(), StatusCode::NOT_FOUND);
+
+    // 5. Valid cancel of queued job succeeds immediately and records `job.cancelled` audit event
+    let cancel_ok = client
+        .post(format!("{base}/api/jobs/{full_id_1}/cancel"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_ok.status(), StatusCode::OK);
+    let cancel_json: serde_json::Value = cancel_ok.json().await.unwrap();
+    assert_eq!(cancel_json["ok"], true);
+    assert_eq!(cancel_json["state"], "cancelled");
+
+    // Re-cancelling an already finished/cancelled job returns 409 ALREADY_FINISHED with Next step & operation_id
+    let cancel_again = client
+        .post(format!("{base}/api/jobs/{full_id_1}/cancel"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_again.status(), StatusCode::CONFLICT);
+    let again_json: serde_json::Value = cancel_again.json().await.unwrap();
+    assert_eq!(again_json["code"], "ALREADY_FINISHED");
+    assert!(again_json["error"].as_str().unwrap().contains("Next step:"));
+    assert!(
+        again_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("operation_id=")
+    );
+
+    // Cancel remaining queued log_id before releasing execution_lock
+    let _ = client
+        .post(format!("{base}/api/jobs/{log_id}/cancel"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf }))
+        .send()
+        .await
+        .unwrap();
+
+    // 5b. Queued Disaster Restore & Standby Sync jobs are cancellable before Point of No Return!
+    let dr_id = state.coordinator.spawn_disaster_restore(
+        Arc::clone(&state),
+        "sql-main".to_string(),
+        crate::DisasterRestoreRequest {
+            source_worm_subdir: "DB2WORM".to_string(),
+            source_database: "eazybusiness".to_string(),
+            source_id: None,
+            target_database: "eazybusiness_Recovered".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: true,
+            relocate_data_dir: None,
+        },
+        None,
+        None,
+    );
+    let sb_id =
+        state
+            .coordinator
+            .spawn_standby_task(Arc::clone(&state), "rt-hotspare".to_string(), false);
+    let dr_cancel_resp = client
+        .post(format!("{base}/api/jobs/{dr_id}/cancel"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dr_cancel_resp.status(), StatusCode::OK);
+    let dr_cancel_json: serde_json::Value = dr_cancel_resp.json().await.unwrap();
+    assert_eq!(dr_cancel_json["state"], "cancelled");
+
+    let sb_cancel_resp = client
+        .post(format!("{base}/api/jobs/{sb_id}/cancel"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sb_cancel_resp.status(), StatusCode::OK);
+    let sb_cancel_json: serde_json::Value = sb_cancel_resp.json().await.unwrap();
+    assert_eq!(sb_cancel_json["state"], "cancelled");
+
+    // 5c. Once a restore crosses Point of No Return (`RestoreCommitting`), `/api/jobs` hides
+    //     `cancellable` with `protected_reason = "restore_committing"` and `/cancel` returns 409!
+    let ponr_id = state.coordinator.spawn_disaster_restore(
+        Arc::clone(&state),
+        "sql-main".to_string(),
+        crate::DisasterRestoreRequest {
+            source_worm_subdir: "DB2WORM".to_string(),
+            source_database: "eazybusiness".to_string(),
+            source_id: None,
+            target_database: "eazybusiness_PONR".to_string(),
+            stop_at_utc: None,
+            allow_overwrite: false,
+            run_checkdb: true,
+            relocate_data_dir: None,
+        },
+        None,
+        None,
+    );
+    assert!(
+        state
+            .coordinator
+            .enter_test_protected_phase(ponr_id, crate::ProtectedCancelPhase::RestoreCommitting)
+    );
+    let ponr_status: serde_json::Value = client
+        .get(format!("{base}/jobs/{ponr_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ponr_status["cancellable"], false);
+    assert_eq!(ponr_status["protected_reason"], "restore_committing");
+    let ponr_cancel = client
+        .post(format!("{base}/api/jobs/{ponr_id}/cancel"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ponr_cancel.status(), StatusCode::CONFLICT);
+    let ponr_json: serde_json::Value = ponr_cancel.json().await.unwrap();
+    assert_eq!(ponr_json["code"], "PROTECTED_RESTORE_COMMITTING");
+    assert!(
+        ponr_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("[E_CANCEL_POINT_OF_NO_RETURN]")
+    );
+    assert!(ponr_json["error"].as_str().unwrap().contains("Next step:"));
+    // Clear protected phase & cancel cleanly before releasing execution_lock
+    state.coordinator.clear_test_protected_phase(ponr_id);
+    let _ = client
+        .post(format!("{base}/api/jobs/{ponr_id}/cancel"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf }))
+        .send()
+        .await
+        .unwrap();
+    drop(lock_guard);
+
+    // 6. Save backup job with level=2 and threads=4, verify rendered HTML & persisted TOML
+    {
+        let mut cfg_guard = state.config.lock().unwrap();
+        let cfg_mut = Arc::make_mut(&mut *cfg_guard);
+        cfg_mut.connections.push(DbmsConnectionConfig {
+            id: "sql-main".to_string(),
+            name: "SQL Main".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("db2worm_backup".to_string()),
+            password_env: Some("DB2WORM_DB_PASSWORD".to_string()),
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+    }
+    let form = format!(
+        "csrf_token={csrf}&id=&editing_id=&name=Fast+136G+Job&enabled=true&connection_id=sql-main&selection_mode=selected&selected_databases_csv=eazybusiness&destination_label=WORM&full_interval_hours=24&full_hour_utc=1&full_minute_utc=5&diff_interval_hours=4&diff_start_hour_utc=5&diff_end_hour_utc=21&diff_minute_utc=5&log_interval_minutes=10&log_offset_minute=5&run_weekdays=1&restore_test_weekday=7&restore_test_hour_utc=6&restore_test_minute_utc=5&archive_format=seven_zip&compression_level=2&compression_threads=4&compression_priority=below_normal&filename_template=%7Bdb%7D_%7Bkind%7D_%7Btimestamp%7D&password_env=DB2WORM_7Z_PASSWORD&script_timeout_secs=300&sql_compression=compress&broken_chain_behavior=generate_error&one_db_at_a_time=true&subfolder_per_database=true&checksum=true&notify_on_failure=true"
+    );
+    let save_resp = client
+        .post(format!("{base}/backup-jobs/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let html = save_resp.text().await.unwrap();
+    assert!(
+        html.contains("7-Zip L2 (4T)"),
+        "job summary must show level and threads"
+    );
+    assert!(
+        html.contains("SQL COMPRESS"),
+        "job summary must badge SQL COMPRESS"
+    );
+    assert!(
+        html.contains("id=\"live-activity\""),
+        "live activity monitor card must render"
+    );
+    assert!(
+        html.contains("id=\"cancel-job-dialog\""),
+        "cancel confirmation dialog must render"
+    );
+    let saved_cfg = state.config_snapshot();
+    assert_eq!(saved_cfg.jobs.len(), 1);
+    assert_eq!(saved_cfg.jobs[0].compression.level, 2);
+    assert_eq!(saved_cfg.jobs[0].compression.threads, Some(4));
+
+    // Invalid compression_threads (99) is rejected cleanly
+    let bad_form = format!(
+        "csrf_token={csrf}&id=fast-136g-job&editing_id=fast-136g-job&name=Fast+136G+Job&enabled=true&connection_id=sql-main&selection_mode=selected&selected_databases_csv=eazybusiness&destination_label=WORM&full_interval_hours=24&full_hour_utc=1&full_minute_utc=5&diff_interval_hours=4&diff_start_hour_utc=5&diff_end_hour_utc=21&diff_minute_utc=5&log_interval_minutes=10&log_offset_minute=5&run_weekdays=1&restore_test_weekday=7&restore_test_hour_utc=6&restore_test_minute_utc=5&archive_format=seven_zip&compression_level=1&compression_threads=99&compression_priority=below_normal&filename_template=%7Bdb%7D_%7Bkind%7D_%7Btimestamp%7D&password_env=DB2WORM_7Z_PASSWORD&script_timeout_secs=300&sql_compression=do_not_compress&broken_chain_behavior=generate_error&one_db_at_a_time=true&subfolder_per_database=true&checksum=true&notify_on_failure=true"
+    );
+    let bad_resp = client
+        .post(format!("{base}/backup-jobs/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(bad_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::OK);
+    assert_eq!(state.config_snapshot().jobs[0].compression.threads, Some(4));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn export_support_bundle_endpoint_enforces_auth_and_redacts_secrets() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let cfg_path = dir.path().join("db2worm.toml");
+
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::OfflineLan,
+        ..Default::default()
+    };
+    cfg.server.server_name = "WEB-PROD-SQL01".to_string();
+    cfg.storage.local_path = Some(dir.path().join("worm"));
+    cfg.storage.smb_unc = None;
+    cfg.notify.webhook_urls = vec!["https://hooks.secret-corp.invalid/tok-999".to_string()];
+    cfg.save(&cfg_path).unwrap();
+
+    let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+    catalog
+        .record_audit_event(&AuditEvent::failure(
+            OperationId::new(),
+            "backup.failed",
+            "E_TEST",
+            "Failed host 10.99.88.77 on WEB-PROD-SQL01 password=TopSecretValue!",
+        ))
+        .unwrap();
+    let state = Arc::new(AppState::new_with_token(
+        cfg,
+        catalog,
+        cfg_path,
+        Some("AdminTokenForSupportBundleTest123!".to_string()),
+    ));
+    let router = build_router(Arc::clone(&state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1) Unauthenticated request MUST be rejected with 401
+    let unauth = client
+        .get(format!(
+            "{base}/api/diagnostics/support-bundle?days=7&include_doctor=false"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2) Authenticated request returns sanitized attachment JSON with Cache-Control: no-store
+    let ok = client
+        .get(format!(
+            "{base}/api/diagnostics/support-bundle?days=7&include_doctor=false"
+        ))
+        .header(
+            header::AUTHORIZATION,
+            "Bearer AdminTokenForSupportBundleTest123!",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        ok.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let disp = ok
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(disp.contains("attachment; filename=\"db2worm-support-"));
+    let body = ok.text().await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["window_days"], 7);
+    assert!(parsed["doctor"].is_null());
+    for forbidden in [
+        "WEB-PROD-SQL01",
+        "10.99.88.77",
+        "TopSecretValue!",
+        "hooks.secret-corp.invalid",
+        "AdminTokenForSupportBundleTest123!",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "HTTP support bundle leaked '{forbidden}'"
+        );
+    }
+
+    // 3) Settings and History HTML expose the Support Bundle download controls
+    let settings_html = client
+        .get(format!("{base}/settings"))
+        .header(
+            header::AUTHORIZATION,
+            "Bearer AdminTokenForSupportBundleTest123!",
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(settings_html.contains("id=\"section-support\""));
+    assert!(settings_html.contains("/api/diagnostics/support-bundle"));
+
+    let history_html = client
+        .get(format!("{base}/history"))
+        .header(
+            header::AUTHORIZATION,
+            "Bearer AdminTokenForSupportBundleTest123!",
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(history_html.contains("/api/diagnostics/support-bundle"));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn settings_ui_saves_and_validates_smb_encryption_remote_verify_and_test_upload_speed() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let worm_dir = dir.path().join("worm");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&worm_dir).unwrap();
+    let cfg_path = dir.path().join("db2worm.toml");
+
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::TailscaleStrict,
+        tailscale_target_ip: Some("100.64.10.20".to_string()),
+        ..Default::default()
+    };
+    cfg.storage.smb_unc = Some(r"\\100.64.10.20\sqlbackup".to_string());
+    cfg.storage.smb_username = Some("sqlbackup".to_string());
+    cfg.save(&cfg_path).unwrap();
+
+    let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+    let state = Arc::new(AppState::new(cfg, catalog, cfg_path));
+    let csrf = state.csrf_token.clone();
+    let router = build_router(Arc::clone(&state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let encode_form = |pairs: &[(&str, &str)]| -> String {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    percent_encode_query_value(k),
+                    percent_encode_query_value(v)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+
+    // 1. Valid save under `tailscale_strict` + literal Tailscale IP persists both new options!
+    let valid_form = encode_form(&[
+        ("csrf_token", csrf.as_str()),
+        ("locale", "en"),
+        ("theme", "light"),
+        ("mode", "test"),
+        ("quota_gb", "4096"),
+        ("retention_days", "35"),
+        ("worm_lock_days", "30"),
+        ("full_hour_utc", "1"),
+        ("full_minute_utc", "5"),
+        ("log_interval_minutes", "10"),
+        ("network_profile", "tailscale_strict"),
+        ("tailscale_target_ip", "100.64.10.20"),
+        ("storage_type", "smb"),
+        ("smb_unc", r"\\100.64.10.20\sqlbackup"),
+        ("smb_username", "sqlbackup"),
+        ("smb_transport_encryption", "auto_in_tailscale"),
+        ("smb_adaptive_large_mtu_present", "1"),
+        ("smb_parallel_streams", "4"),
+        ("remote_verify_mode", "size_and_manifest_only"),
+        ("subdir", "DB2WORM"),
+    ]);
+    let save_ok = client
+        .post(format!("{base}/settings/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(valid_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_ok.status(), StatusCode::OK);
+    let snap = state.config_snapshot();
+    assert_eq!(
+        snap.storage.smb_transport_encryption,
+        SmbTransportEncryption::AutoInTailscale
+    );
+    assert!(!snap.storage.smb_adaptive_large_mtu);
+    assert_eq!(snap.storage.smb_parallel_streams, 4);
+    assert_eq!(
+        snap.storage.remote_verify_mode,
+        RemoteVerifyMode::SizeAndManifestOnly
+    );
+
+    let html = client
+        .get(format!("{base}/settings"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("value=\"auto_in_tailscale\" selected"));
+    assert!(html.contains("value=\"size_and_manifest_only\" selected"));
+    assert!(html.contains("value=\"4\" selected"));
+    assert!(html.contains("btn-ab-benchmark"));
+
+    // 2. Submitting `auto_in_tailscale` under `offline_lan` MUST be rejected in BOTH
+    //    `/settings/save` AND `/api/storage/test`!
+    let invalid_form = encode_form(&[
+        ("csrf_token", csrf.as_str()),
+        ("locale", "en"),
+        ("theme", "light"),
+        ("mode", "test"),
+        ("quota_gb", "4096"),
+        ("retention_days", "35"),
+        ("worm_lock_days", "30"),
+        ("full_hour_utc", "1"),
+        ("full_minute_utc", "5"),
+        ("log_interval_minutes", "10"),
+        ("network_profile", "offline_lan"),
+        ("storage_type", "smb"),
+        ("smb_unc", r"\\100.64.10.20\sqlbackup"),
+        ("smb_username", "sqlbackup"),
+        ("smb_transport_encryption", "auto_in_tailscale"),
+        ("remote_verify_mode", "size_and_manifest_only"),
+        ("subdir", "DB2WORM"),
+    ]);
+    let save_rej = client
+        .post(format!("{base}/settings/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(invalid_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_rej.status(), StatusCode::OK);
+    let save_rej_body = save_rej.text().await.unwrap();
+    assert!(save_rej_body.contains("tailscale_strict"));
+    assert_eq!(
+        state.config_snapshot().network_profile,
+        NetworkProfile::TailscaleStrict
+    );
+
+    let test_rej: serde_json::Value = client
+        .post(format!("{base}/api/storage/test"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "storage_type": "smb",
+            "network_profile": "offline_lan",
+            "smb_unc": r"\\100.64.10.20\sqlbackup",
+            "smb_username": "sqlbackup",
+            "smb_transport_encryption": "auto_in_tailscale",
+            "subdir": "DB2WORM"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_rej["ok"], false);
+    assert!(
+        test_rej["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tailscale_strict")
+    );
+
+    // 3. Switch to local + offline_lan and verify `/actions/test-upload` surfaces MB/s (Mbit/s)!
+    let local_form = encode_form(&[
+        ("csrf_token", csrf.as_str()),
+        ("locale", "en"),
+        ("theme", "light"),
+        ("mode", "test"),
+        ("quota_gb", "4096"),
+        ("retention_days", "35"),
+        ("worm_lock_days", "30"),
+        ("full_hour_utc", "1"),
+        ("full_minute_utc", "5"),
+        ("log_interval_minutes", "10"),
+        ("network_profile", "offline_lan"),
+        ("storage_type", "local"),
+        ("local_path", worm_dir.to_str().unwrap()),
+        ("smb_transport_encryption", "required"),
+        ("remote_verify_mode", "full_sha256"),
+        ("subdir", "DB2WORM"),
+    ]);
+    client
+        .post(format!("{base}/settings/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(local_form)
+        .send()
+        .await
+        .unwrap();
+
+    let upload_body = client
+        .post(format!("{base}/actions/test-upload"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("note", "throughput-check"),
+        ]))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        upload_body.contains("MB/s") && upload_body.contains("Mbit/s"),
+        "test-upload banner must display upload throughput"
+    );
+
+    // 3b. Live A/B Upload Speed Benchmark endpoint enforces CSRF and cleans up `.part` files
+    let bench_no_csrf = client
+        .post(format!("{base}/api/storage/benchmark-upload"))
+        .header(header::ORIGIN, &base)
+        .json(&serde_json::json!({ "payload_mib": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bench_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let bench_ok: serde_json::Value = client
+        .post(format!("{base}/api/storage/benchmark-upload"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "payload_mib": 1,
+            "profile_b_adaptive_large_mtu": true,
+            "profile_b_parallel_streams": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bench_ok["ok"], true, "bench response: {bench_ok}");
+    assert_eq!(bench_ok["report"]["payload_mib"], 1);
+    assert_eq!(bench_ok["report"]["profile_a"]["cleanup_ok"], true);
+    assert_eq!(bench_ok["report"]["profile_b"]["cleanup_ok"], true);
+
+    // Failed benchmark MUST retain redacted cause, concrete recovery step, and operation_id.
+    let (err_summary, err_next) = format_storage_benchmark_error(
+        &PipelineError::Storage(db2worm_storage::StorageError::AccessDenied {
+            path: "_worm_probes/test.part".to_string(),
+            detail: "STATUS_ACCESS_DENIED".to_string(),
+        }),
+        "Access denied at _worm_probes/test.part",
+        Locale::En,
+    );
+    assert!(err_summary.contains("Access denied"));
+    assert!(err_next.contains("Next step:"));
+    let (_, tail_next) = format_storage_benchmark_error(
+        &PipelineError::Storage(db2worm_storage::StorageError::Smb(
+            "SMB3 resume tail verification mismatch at 0..65536".to_string(),
+        )),
+        "tail mismatch",
+        Locale::De,
+    );
+    assert!(tail_next.contains("Nächster Schritt:"));
+
+    // 4. Wizard fail-safe helper resets `AutoInTailscale` -> `Required` when switching to OfflineLan
+    let mut wiz_cfg = DaemonConfig {
+        network_profile: NetworkProfile::TailscaleStrict,
+        ..Default::default()
+    };
+    wiz_cfg.storage.smb_unc = Some(r"\\100.64.10.20\sqlbackup".to_string());
+    wiz_cfg.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
+    apply_wizard_storage_and_notify(
+        &mut wiz_cfg,
+        WizardStorageNotifyInput {
+            network_profile: Some("offline_lan".to_string()),
+            tailscale_target_ip: None,
+            vendor_profile: None,
+            storage_type: Some("smb".to_string()),
+            smb_unc: Some(r"\\192.168.1.10\sqlbackup".to_string()),
+            smb_username: Some("sqlbackup".to_string()),
+            s3_endpoint: None,
+            s3_region: None,
+            s3_bucket: None,
+            local_path: None,
+            subdir: Some("DB2WORM".to_string()),
+            telegram_chat_id: None,
+            webhook_urls: None,
+        },
+    );
+    assert_eq!(
+        wiz_cfg.storage.smb_transport_encryption,
+        SmbTransportEncryption::Required
+    );
+    assert!(wiz_cfg.validate().is_ok());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lzlab_beta_web_api_settings_jobs_and_estimate_roundtrip() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let worm_dir = dir.path().join("worm");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&worm_dir).unwrap();
+    let cfg_path = dir.path().join("db2worm.toml");
+
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::OfflineLan,
+        tailscale_target_ip: None,
+        encrypt_archives: false,
+        ..Default::default()
+    };
+    cfg.storage.local_path = Some(worm_dir);
+    cfg.storage.smb_unc = None;
+    cfg.storage.smb_username = None;
+    cfg.storage.quota_gb = 4096;
+    cfg.storage.worm_lock_days = 7;
+    cfg.storage.retention_days = 14;
+    cfg.connections.push(DbmsConnectionConfig {
+        id: "local-sql".to_string(),
+        name: "Local SQL".to_string(),
+        engine: DatabaseEngine::MsSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(1433),
+        instance_name: None,
+        windows_auth: true,
+        username: None,
+        password_env: None,
+        encrypt_connection: true,
+        trust_server_certificate: true,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    });
+    cfg.save(&cfg_path).unwrap();
+
+    let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+    let state = Arc::new(AppState::new(cfg, catalog, cfg_path));
+    let csrf = state.csrf_token.clone();
+    let router = build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let encode_form = |pairs: &[(&str, &str)]| -> String {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    percent_encode_query_value(k),
+                    percent_encode_query_value(v)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+
+    // 1. `/api/lzlab/test` blocks unrelated binaries before spawning
+    let bad_bin: serde_json::Value = client
+        .post(format!("{base}/api/lzlab/test"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "binary_path": "/bin/sh"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_bin["ok"], false);
+    assert!(bad_bin["error"].as_str().unwrap().contains("lzlab"));
+
+    // 2. `/api/lzlab/test` succeeds with mock LZLab 0.5.0 binary and writes selftest cache
+    let mock_bin = db2worm_archiver::mock_lzlab::build_mock_lzlab_binary();
+    let mock_bin_str = mock_bin.display().to_string();
+    let ok_test: serde_json::Value = client
+        .post(format!("{base}/api/lzlab/test"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "binary_path": mock_bin_str,
+            "expected_sha256": ""
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_test["ok"], true, "unexpected error: {ok_test}");
+    assert_eq!(ok_test["version"], "0.7.2");
+    assert_eq!(ok_test["cli"], 3);
+    assert_eq!(ok_test["supports_lz4"], true);
+    assert_eq!(ok_test["supports_fast1"], true);
+    assert_eq!(ok_test["encryption"], false);
+    let pin = ok_test["binary_sha256"].as_str().unwrap().to_string();
+    assert_eq!(pin.len(), 64);
+
+    // 3. `/settings/save` persists LZLab Beta opt-in, path, and SHA-256 pin
+    let save_settings = client
+        .post(format!("{base}/settings/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("locale", "en"),
+            ("theme", "light"),
+            ("mode", "test"),
+            ("quota_gb", "4096"),
+            ("retention_days", "14"),
+            ("worm_lock_days", "7"),
+            ("full_hour_utc", "1"),
+            ("full_minute_utc", "5"),
+            ("log_interval_minutes", "10"),
+            ("lzlab_enabled_beta_present", "1"),
+            ("lzlab_enabled_beta", "true"),
+            ("lzlab_binary_path", mock_bin_str.as_str()),
+            ("lzlab_expected_sha256", pin.as_str()),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_settings.status(), StatusCode::OK);
+    let snap = state.config_snapshot();
+    assert!(snap.lzlab.enabled_beta);
+    assert_eq!(snap.lzlab.expected_sha256.as_deref(), Some(pin.as_str()));
+
+    // 4. `/backup-jobs/save` accepts Path 1 (encrypted 7-Zip + .lzf K32), rejects encrypted `.lzl`,
+    //    and accepts Path 2 (unencrypted `.lzl` lean L2 + `.lzr` K32)
+    let path1_resp = client
+        .post(format!("{base}/backup-jobs/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("name", "Encrypted 7z Plus Parity"),
+            ("enabled", "true"),
+            ("connection_id", "local-sql"),
+            ("selection_mode", "selected"),
+            ("selected_databases_csv", "OrdersDB"),
+            ("archive_format", "seven_zip"),
+            ("compression_level", "1"),
+            ("recovery_parity_k", "32"),
+            ("encrypt", "true"),
+            ("password_env", "DB2WORM_7Z_PASSWORD"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(path1_resp.status(), StatusCode::OK);
+    let jobs = state.config_snapshot().jobs;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].compression.format, ArchiveFormat::SevenZip);
+    assert_eq!(jobs[0].compression.recovery_parity_k, Some(32));
+    assert!(jobs[0].compression.encrypt);
+
+    let blocked_lzl = client
+        .post(format!("{base}/backup-jobs/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("name", "Blocked Encrypted Lzl"),
+            ("enabled", "true"),
+            ("connection_id", "local-sql"),
+            ("selection_mode", "selected"),
+            ("selected_databases_csv", "OrdersDB"),
+            ("archive_format", "lz_lab"),
+            ("lzlab_profile", "lean"),
+            ("lzlab_zstd_level", "2"),
+            ("recovery_parity_k", "32"),
+            ("encrypt", "true"),
+        ]))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        blocked_lzl.contains("encryption") || blocked_lzl.contains("LZLab"),
+        "encrypted .lzl job must be rejected with clear error"
+    );
+    assert_eq!(state.config_snapshot().jobs.len(), 1);
+
+    let path2_resp = client
+        .post(format!("{base}/backup-jobs/save"))
+        .header(header::ORIGIN, &base)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_form(&[
+            ("csrf_token", csrf.as_str()),
+            ("name", "Beta Zstd Job"),
+            ("enabled", "true"),
+            ("connection_id", "local-sql"),
+            ("selection_mode", "selected"),
+            ("selected_databases_csv", "OrdersDB"),
+            ("archive_format", "lz_lab"),
+            ("lzlab_profile", "lean"),
+            ("lzlab_codec", "zstd_fast1"),
+            ("lzlab_zstd_level", "2"),
+            ("recovery_parity_k", "32"),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(path2_resp.status(), StatusCode::OK);
+    let jobs2 = state.config_snapshot().jobs;
+    assert_eq!(jobs2.len(), 2);
+    let lzl_job = jobs2
+        .iter()
+        .find(|j| j.compression.format == ArchiveFormat::LzLab)
+        .expect("LZLab job saved");
+    assert_eq!(lzl_job.compression.lzlab_profile, LzLabProfile::Lean);
+    assert_eq!(lzl_job.compression.lzlab_codec, LzLabCodec::ZstdFast1);
+    assert_eq!(lzl_job.compression.lzlab_zstd_level, 2);
+    assert_eq!(lzl_job.compression.recovery_parity_k, Some(32));
+    assert!(!lzl_job.compression.encrypt);
+
+    // 5. `/api/worm/estimate` reflects parity overhead when `recovery_parity_k` is set
+    let est_plain: serde_json::Value = client
+        .post(format!("{base}/api/worm/estimate"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "source": "job",
+            "enabled": true,
+            "connection_id": "local-sql",
+            "selection_mode": "selected",
+            "selected_databases": ["OrdersDB"],
+            "estimated_db_size_gb": 1000,
+            "archive_format": "seven_zip",
+            "compression_level": 1,
+            "recovery_parity_k": 0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let est_parity: serde_json::Value = client
+        .post(format!("{base}/api/worm/estimate"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "source": "job",
+            "enabled": true,
+            "connection_id": "local-sql",
+            "selection_mode": "selected",
+            "selected_databases": ["OrdersDB"],
+            "estimated_db_size_gb": 1000,
+            "archive_format": "seven_zip",
+            "compression_level": 1,
+            "recovery_parity_k": 8
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        est_parity["estimated_locked_gb"].as_u64().unwrap()
+            > est_plain["estimated_locked_gb"].as_u64().unwrap(),
+        "K=8 parity must increase WORM locked-space projection: plain={est_plain}, parity={est_parity}"
+    );
+
+    handle.abort();
+}
+
+#[test]
+fn sanitize_login_next_path_blocks_open_redirects_and_preserves_ui_routes() {
+    assert_eq!(sanitize_login_next_path(None), "/");
+    assert_eq!(sanitize_login_next_path(Some("")), "/");
+    assert_eq!(sanitize_login_next_path(Some("//evil.example/steal")), "/");
+    assert_eq!(sanitize_login_next_path(Some("https://evil.example/")), "/");
+    assert_eq!(sanitize_login_next_path(Some("/\\evil.example")), "/");
+    assert_eq!(
+        sanitize_login_next_path(Some("/restore\r\nX-Injected: 1")),
+        "/"
+    );
+    assert_eq!(sanitize_login_next_path(Some("/login?next=/")), "/");
+    assert_eq!(sanitize_login_next_path(Some("/logout")), "/");
+    assert_eq!(sanitize_login_next_path(Some("/api/jobs")), "/");
+    assert_eq!(sanitize_login_next_path(Some("/export/config.toml")), "/");
+    assert_eq!(sanitize_login_next_path(Some("/jobs/01ABC")), "/");
+    assert_eq!(
+        sanitize_login_next_path(Some("/restore?db=erp&lang=de")),
+        "/restore?db=erp&lang=de"
+    );
+    assert_eq!(
+        sanitize_login_next_path(Some("/backup-jobs?edit=nightly")),
+        "/backup-jobs?edit=nightly"
+    );
+}
+
+#[test]
+fn format_next_runs_summary_respects_hotspare_and_modern_jobs() {
+    let now = Utc::now();
+    let mut hotspare = DaemonConfig::default();
+    hotspare.server.role = ServerRole::Hotspare;
+    let hs_en = format_next_runs_summary(&hotspare, now, Locale::En);
+    let hs_de = format_next_runs_summary(&hotspare, now, Locale::De);
+    assert!(hs_en.contains("Hotspare") && hs_en.contains("paused"));
+    assert!(hs_de.contains("Hotspare") && hs_de.contains("pausiert"));
+
+    let mut modern = DaemonConfig::default();
+    modern.jobs.push(BackupJobConfig {
+        id: "nightly".to_string(),
+        name: "Nightly".to_string(),
+        enabled: true,
+        ..Default::default()
+    });
+    let modern_en = format_next_runs_summary(&modern, now, Locale::En);
+    assert!(
+        modern_en.contains("job:Nightly"),
+        "modern jobs summary should name scheduled jobs: {modern_en}"
+    );
+
+    let legacy = DaemonConfig::default();
+    let legacy_en = format_next_runs_summary(&legacy, now, Locale::En);
+    assert!(legacy_en.contains("FULL"), "legacy summary: {legacy_en}");
+}
+
+#[tokio::test]
+async fn prg_redirects_login_deeplink_signout_and_upload_benchmark_history_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let worm_dir = dir.path().join("worm");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&worm_dir).unwrap();
+    let cfg_path = dir.path().join("db2worm.toml");
+
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::OfflineLan,
+        ..Default::default()
+    };
+    cfg.storage.local_path = Some(worm_dir);
+    cfg.storage.smb_unc = None;
+    cfg.save(&cfg_path).unwrap();
+
+    let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+    let state = Arc::new(AppState::new_with_token(
+        cfg.clone(),
+        catalog,
+        cfg_path.clone(),
+        Some("super-secret-token".to_string()),
+    ));
+    let csrf = state.csrf_token.clone();
+    let router = build_router(Arc::clone(&state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://{addr}");
+    let no_redir = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Unauthenticated deep-link GET /settings?lang=en returns 401 with hidden `next`.
+    let unauth = no_redir
+        .get(format!("{base}/settings?lang=en"))
+        .header(header::ACCEPT, "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let unauth_html = unauth.text().await.unwrap();
+    assert!(
+        unauth_html.contains(r#"name="next" value="/settings?lang=en""#),
+        "login page must preserve deep-link next target: {unauth_html}"
+    );
+
+    // 2. Submitting POST /login redirects to the preserved deep-link and sets session cookie.
+    let login_resp = no_redir
+        .post(format!("{base}/login"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "token=super-secret-token&next={}",
+            percent_encode_query_value("/settings?lang=en")
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        login_resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/settings?lang=en")
+    );
+    let cookie_hdr = login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("session cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 3. Authenticated page renders Sign Out form (`action="/logout"`).
+    let settings_html = no_redir
+        .get(format!("{base}/settings?lang=en"))
+        .header(header::COOKIE, &cookie_hdr)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        settings_html.contains(r#"action="/logout""#),
+        "authenticated pages must render Sign Out button"
+    );
+
+    // 4. POST /actions/backup-now returns 303 See Other (PRG) with one-time flash_id.
+    let prg_resp = no_redir
+        .post(format!("{base}/actions/backup-now?lang=en"))
+        .header(header::ORIGIN, &base)
+        .header(header::COOKIE, &cookie_hdr)
+        .header("x-db2worm-csrf", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prg_resp.status(), StatusCode::SEE_OTHER);
+    let loc = prg_resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("Location header")
+        .to_string();
+    assert!(
+        loc.starts_with("/settings?") && loc.contains("flash_id="),
+        "unexpected PRG location: {loc}"
+    );
+    let first_get = no_redir
+        .get(format!("{base}{loc}"))
+        .header(header::COOKIE, &cookie_hdr)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        first_get.contains("/jobs/"),
+        "first GET after PRG must display flash message"
+    );
+    let second_get = no_redir
+        .get(format!("{base}{loc}"))
+        .header(header::COOKIE, &cookie_hdr)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !second_get.contains("Backup dispatched in background"),
+        "one-time flash must be consumed so reload does not replay"
+    );
+
+    // 5. Upload benchmark policy rejection + history endpoint (`GET /api/storage/benchmark-upload/history`).
+    let rej: serde_json::Value = no_redir
+        .post(format!("{base}/api/storage/benchmark-upload"))
+        .header(header::ORIGIN, &base)
+        .header(header::COOKIE, &cookie_hdr)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "payload_mib": 1,
+            "profile_b_smb_transport_encryption": "auto_in_tailscale"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rej["ok"], false, "OfflineLan must reject auto_in_tailscale");
+
+    let ok_bench: serde_json::Value = no_redir
+        .post(format!("{base}/api/storage/benchmark-upload"))
+        .header(header::ORIGIN, &base)
+        .header(header::COOKIE, &cookie_hdr)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "payload_mib": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_bench["ok"], true, "local benchmark should succeed");
+
+    let hist: serde_json::Value = no_redir
+        .get(format!("{base}/api/storage/benchmark-upload/history"))
+        .header(header::COOKIE, &cookie_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hist["ok"], true);
+    assert_eq!(hist["history"].as_array().map(Vec::len), Some(1));
+
+    handle.abort();
+
+    // 6. Unauthenticated loopback router hides Sign Out form.
+    let cat2 = CatalogStore::open(&data_dir.join("catalog2.db")).unwrap();
+    let open_state = Arc::new(AppState::new(cfg, cat2, cfg_path));
+    let open_router = build_router(open_state);
+    let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open_addr = open_listener.local_addr().unwrap();
+    let open_handle = tokio::spawn(async move {
+        let _ = axum::serve(open_listener, open_router).await;
+    });
+    let open_html = no_redir
+        .get(format!("http://{open_addr}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !open_html.contains(r#"action="/logout""#),
+        "unauthenticated loopback mode must not show Sign Out button"
+    );
+    open_handle.abort();
+}
+
+#[tokio::test]
+async fn login_blocks_cross_origin_before_rate_limit_and_cli_helper_includes_lzlab_pins() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let cfg_path = dir.path().join("db2worm.toml");
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::OfflineLan,
+        tailscale_target_ip: None,
+        ..Default::default()
+    };
+    cfg.storage.local_path = Some(dir.path().join("nas"));
+    cfg.storage.smb_unc = None;
+    cfg.lzlab.enabled_beta = true;
+    cfg.lzlab.binary_path = Some(PathBuf::from("/opt/lzlab/lzlab"));
+    cfg.lzlab.expected_sha256 = Some("a".repeat(64));
+
+    // 1. Shared CLI builder includes storage flags, engine, subdir, and LZLab pin flags.
+    let cmd = build_restore_prepare_cli_command(
+        &cfg,
+        "DB2WORM",
+        "ERP",
+        false,
+        Some("mssql:srv:1433::ERP"),
+        "ERP_Recovered",
+        true,
+        None,
+        "./restore-kit",
+        true,
+    );
+    assert!(cmd.contains("db2worm-restore --local-dir"));
+    assert!(cmd.contains("--engine mssql"));
+    assert!(cmd.contains("--lzlab-bin '/opt/lzlab/lzlab'"));
+    assert!(cmd.contains(&format!("--lzlab-sha256 '{}'", "a".repeat(64))));
+    assert!(cmd.contains("--allow-overwrite"));
+
+    // Codec badge formatting for 7z + .lzf and LZLab + .lzr
+    let mut manifest = db2worm_core::BackupManifest {
+        schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+        backup_id: db2worm_core::BackupId::new(),
+        engine: DatabaseEngine::MsSql,
+        database_name: "ERP".to_string(),
+        backup_kind: db2worm_core::BackupKind::Full,
+        is_copy_only: false,
+        created_at_utc: Utc::now(),
+        created_at_epoch: Utc::now().timestamp(),
+        archive_file_name: "ERP_FULL.7z".to_string(),
+        archive_size_bytes: 1024,
+        archive_sha256: "b".repeat(64),
+        original_file_name: "ERP.bak".to_string(),
+        original_size_bytes: 2048,
+        encrypted: true,
+        header_encrypted: true,
+        compression_level: 1,
+        server_free_bytes: 10_000,
+        worm_level_at_upload: db2worm_core::WormProtectionLevel::Verified,
+        mssql_lsn: None,
+        tool_version: "1.0.0".to_string(),
+        source_id: None,
+        pg_globals_status: None,
+        archive_codec: Some(db2worm_core::ArchiveCodec::SevenZip),
+        original_sha256: None,
+        recovery_sidecar: Some(db2worm_core::RecoverySidecarMetadata {
+            file_name: "ERP_FULL.7z.lzf".to_string(),
+            size_bytes: 256,
+            sha256: "c".repeat(64),
+            format: db2worm_core::RecoverySidecarFormat::Lzrf01,
+            parity_k: 32,
+            tool_version: "0.7.2".to_string(),
+            tool_sha256: None,
+            status: db2worm_core::RecoveryProtectionStatus::Verified,
+        }),
+        lzlab_variant: None,
+    };
+    assert_eq!(
+        format_manifest_codec_badge(Some(&manifest)),
+        "7z + .lzf K32"
+    );
+    manifest.archive_codec = Some(db2worm_core::ArchiveCodec::LzLabV1);
+    manifest.recovery_sidecar.as_mut().unwrap().format =
+        db2worm_core::RecoverySidecarFormat::Lzlr01;
+    manifest.recovery_sidecar.as_mut().unwrap().parity_k = 16;
+    assert_eq!(
+        format_manifest_codec_badge(Some(&manifest)),
+        "LZLab (.lzl) + .lzr K16"
+    );
+
+    // 2. Cross-origin POST /login returns 403 BEFORE incrementing brute-force rate limit!
+    let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+    let state = Arc::new(AppState::new_with_token(
+        cfg,
+        cat,
+        cfg_path,
+        Some("super-secret-admin-token-12345".to_string()),
+    ));
+    let router = build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for _ in 0..12 {
+        let resp = client
+            .post(format!("{base}/login"))
+            .header(header::ORIGIN, "https://evil.example")
+            .header("sec-fetch-site", "cross-site")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("token=wrong&next=%2F")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "cross-site POST /login must be blocked with 403"
+        );
+    }
+    // Legitimate same-origin login must NOT be rate-limited despite 12 cross-site attempts!
+    let ok_login = client
+        .post(format!("{base}/login"))
+        .header(header::ORIGIN, &base)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body("token=super-secret-admin-token-12345&next=%2F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_login.status(),
+        StatusCode::SEE_OTHER,
+        "legitimate login must succeed without lockout from cross-origin attempts"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn wizard_disaster_plan_and_execute_carry_selected_storage_with_92_guard() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let cfg_path = dir.path().join("db2worm.toml");
+
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::TailscaleStrict,
+        tailscale_target_ip: Some("100.64.0.10".to_string()),
+        ..Default::default()
+    };
+    cfg.storage.smb_unc = Some(r"\\100.64.0.10\saved_share".to_string());
+    cfg.storage.smb_username = Some("saved_ro".to_string());
+    cfg.storage.local_path = None;
+    cfg.storage.subdir = "DB2WORM".to_string();
+    cfg.connections.push(DbmsConnectionConfig {
+        id: "local-sql".to_string(),
+        name: "Local SQL".to_string(),
+        engine: DatabaseEngine::MsSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(1433),
+        instance_name: None,
+        windows_auth: true,
+        username: None,
+        password_env: None,
+        encrypt_connection: true,
+        trust_server_certificate: true,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    });
+    cfg.save(&cfg_path).unwrap();
+
+    let cat = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+    let now = Utc::now();
+    let manifest = db2worm_core::BackupManifest {
+        schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+        backup_id: db2worm_core::BackupId::new(),
+        engine: DatabaseEngine::PostgreSql,
+        database_name: "DrAppDb".to_string(),
+        backup_kind: db2worm_core::BackupKind::Full,
+        is_copy_only: false,
+        created_at_utc: now,
+        created_at_epoch: now.timestamp(),
+        archive_file_name: "DrAppDb_FULL.7z".to_string(),
+        archive_size_bytes: 1024,
+        archive_sha256: "b".repeat(64),
+        original_file_name: "DrAppDb.dump".to_string(),
+        original_size_bytes: 2048,
+        encrypted: false,
+        header_encrypted: false,
+        compression_level: 1,
+        server_free_bytes: 100_000,
+        worm_level_at_upload: db2worm_core::WormProtectionLevel::Verified,
+        mssql_lsn: None,
+        tool_version: "1.0.0".to_string(),
+        source_id: Some("postgres:127.0.0.1:5432:-:DrAppDb".to_string()),
+        pg_globals_status: None,
+        archive_codec: Some(db2worm_core::ArchiveCodec::SevenZip),
+        original_sha256: None,
+        recovery_sidecar: None,
+        lzlab_variant: None,
+    };
+    cat.record_backup(
+        &cfg.storage.target_id,
+        "DB2WORM/DrAppDb/FULL/DrAppDb_FULL.7z",
+        &manifest,
+    )
+    .unwrap();
+
+    let state = Arc::new(AppState::new(cfg, cat, cfg_path));
+    let csrf = state.csrf_token.clone();
+    let router = build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. /api/wizard/disaster/plan reflects Wizard 3's overridden S3 storage in cli_command!
+    let plan_resp: serde_json::Value = client
+        .post(format!("{base}/api/wizard/disaster/plan"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "database": "DrAppDb",
+            "engine": "postgresql",
+            "source_id": "postgres:127.0.0.1:5432:-:DrAppDb",
+            "source_worm_subdir": "DB2WORM",
+            "target_database": "DrAppDb_Recovered",
+            "storage_type": "s3",
+            "s3_endpoint": "https://dr-minio.example.internal:9000",
+            "s3_region": "eu-central-1",
+            "s3_bucket": "dr-worm-bucket"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plan_resp["ok"], true, "plan response: {plan_resp}");
+    let cli_cmd = plan_resp["cli_command"].as_str().unwrap_or("");
+    assert!(
+        cli_cmd.contains("--s3-endpoint 'https://dr-minio.example.internal:9000'")
+            && cli_cmd.contains("--s3-region 'eu-central-1'")
+            && cli_cmd.contains("--s3-bucket 'dr-worm-bucket'"),
+        "CLI command must use Wizard 3 selected S3 storage, got: {cli_cmd}"
+    );
+    assert!(
+        !cli_cmd.contains("saved_share"),
+        "CLI command must not leak old saved SMB share: {cli_cmd}"
+    );
+
+    // 2. /api/wizard/disaster/execute rejects unsaved SMB target without one-time password (#92).
+    let smb_blocked: serde_json::Value = client
+        .post(format!("{base}/api/wizard/disaster/execute"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "target_connection_id": "local-sql",
+            "source_database": "DrAppDb",
+            "target_database": "DrAppDb_Recovered",
+            "storage_type": "smb",
+            "network_profile": "offline_lan",
+            "smb_unc": r"\\10.99.0.5\other_share",
+            "smb_username": "dr_ro"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(smb_blocked["ok"], false);
+    assert!(
+        smb_blocked["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("#92"),
+        "expected #92 SMB guard rejection, got: {smb_blocked}"
+    );
+
+    // 3. /api/wizard/disaster/execute rejects unsaved S3 target without one-time keys (#92).
+    let s3_blocked: serde_json::Value = client
+        .post(format!("{base}/api/wizard/disaster/execute"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "target_connection_id": "local-sql",
+            "source_database": "DrAppDb",
+            "target_database": "DrAppDb_Recovered",
+            "storage_type": "s3",
+            "network_profile": "offline_lan",
+            "s3_endpoint": "https://dr-minio.example.internal:9000",
+            "s3_bucket": "dr-worm-bucket"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s3_blocked["ok"], false);
+    assert!(
+        s3_blocked["summary"].as_str().unwrap_or("").contains("#92"),
+        "expected #92 S3 guard rejection, got: {s3_blocked}"
+    );
+
+    // 4. /api/wizard/disaster/execute rejects half-supplied S3 one-time credentials.
+    let s3_half: serde_json::Value = client
+        .post(format!("{base}/api/wizard/disaster/execute"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "target_connection_id": "local-sql",
+            "source_database": "DrAppDb",
+            "target_database": "DrAppDb_Recovered",
+            "storage_type": "s3",
+            "network_profile": "offline_lan",
+            "s3_endpoint": "https://dr-minio.example.internal:9000",
+            "s3_bucket": "dr-worm-bucket",
+            "s3_access_key_once": "ONLY_ACCESS_KEY"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s3_half["ok"], false);
+    assert!(
+        s3_half["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Access Key and Secret Key"),
+        "expected paired S3 credentials error, got: {s3_half}"
+    );
+
+    handle.abort();
+}

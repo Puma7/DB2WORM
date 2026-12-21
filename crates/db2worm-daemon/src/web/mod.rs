@@ -1,0 +1,2062 @@
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use askama::Template;
+use axum::extract::{DefaultBodyLimit, Form, Path as AxumPath, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use db2worm_catalog::{
+    AuditEventQuery, AuditSortField, CatalogStore, DatabaseSummary, FORECAST_WINDOW_DAYS,
+    SortDirection, WORM_LOCK_WARN_FREE_QUOTA_PERCENT, audit_outcome_as_str,
+    compute_storage_forecast_from_samples, parse_audit_outcome_filter,
+};
+use db2worm_core::{
+    ActionableError, AuditEvent, BackupKind, DatabaseEngine, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
+    LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, Locale, LzLabCodec, LzLabProfile, NetworkProfile,
+    OperationId, PgGlobalsStatus, SecretString, WormProtectionLevel, is_valid_lzlab_parity_k,
+    is_valid_sha256_hex, sanitize_identifier,
+};
+use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
+use db2worm_db_postgres::{
+    DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version, discover_postgres_databases,
+};
+use db2worm_notify::{
+    DEFAULT_TELEGRAM_BOT_TOKEN_ENV, NotificationMessage, Notifier, NotifyConfig, SmtpConfig,
+    SmtpTlsMode, TelegramConfig, redact_url_for_log, validate_telegram_chat_id,
+};
+use db2worm_restore::{
+    MsSqlRestoreScriptOptions, build_mssql_best_reachable_from_manifests,
+    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
+    generate_postgres_restore_script, generate_postgres_restore_script_with_options,
+    reconstruct_all_timelines, reconstruct_all_timelines_with_diagnostics,
+    select_latest_postgres_manifest,
+};
+use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
+use serde::{Deserialize, Serialize};
+
+use crate::benchmark::{
+    BenchmarkProfileSpec, BenchmarkSampleSource, CompressionBenchmarkRecord,
+    CompressionBenchmarkRequest, CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB,
+    MAX_WEB_BENCHMARK_THREADS, MAX_WEB_SAMPLE_MIB, default_benchmark_profiles, format_spec_label,
+    run_compression_benchmark, validate_benchmark_request,
+};
+use crate::config::{
+    DaemonConfig, DatabaseTargetConfig, LZLAB_SELFTEST_CACHE_FILE, OperatingMode, RemoteVerifyMode,
+    SmbTransportEncryption, Theme, UpdateChannel, extract_tailscale_ip_from_storage,
+    is_loopback_bind, resolve_lzlab_archiver,
+};
+use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
+use crate::doctor::{
+    CheckStatus, DoctorCheck, DoctorRunOptions, run_doctor, run_doctor_with_options,
+};
+use crate::executor::{
+    ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
+    execute_named_backup_job_with_options, execute_scheduled_action_with_job_options,
+    format_restore_test_target_label, promote_standby_mirror_task, save_observed_worm_level,
+};
+use crate::jobs::{
+    ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
+    ConfigWormLockProjection, CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig,
+    JobNotificationConfig, JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode,
+    RestoreMirrorTaskConfig, ServerRole, SqlServerCompressionMode,
+    estimate_daemon_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
+    parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
+};
+use crate::pipeline::{
+    PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
+    check_network_gate, open_configured_storage, open_configured_storage_with_s3_override,
+    parse_smb_transport_encryption_strict, run_storage_ab_upload_benchmark_with_options,
+    upload_worm_test_file,
+};
+use crate::scheduler::{
+    CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
+};
+use crate::secrets::{
+    SecretVault, delete_secret, resolve_secret, save_secret, validate_secret_key, vault_file_path,
+};
+use crate::service::{render_systemd_unit, render_windows_service_commands};
+use crate::standby::{
+    DisasterRestoreRequest, HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan,
+    StandbyStateStore, build_standby_restore_plan, collect_host_health_snapshot,
+    configured_scripts_dir, validate_script_path_in_root,
+};
+use crate::status::{compute_next_runs, load_watcher_status_snapshot};
+use crate::updater::{apply_verified_update, check_for_updates, detect_platform_install_mode};
+use crate::{CancelJobOutcome, JobCoordinator};
+
+mod auth;
+mod benchmarks;
+mod dashboard;
+mod jobs;
+mod restore;
+mod settings;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;
+mod wizards;
+
+use self::{auth::*, benchmarks::*, dashboard::*, jobs::*, restore::*, settings::*, wizards::*};
+
+const SESSION_COOKIE_NAME: &str = "db2worm_session";
+const THEME_COOKIE_NAME: &str = "db2worm_theme";
+const LANG_COOKIE_NAME: &str = "db2worm_lang";
+const MAX_ACTIVE_SESSIONS: usize = 64;
+const SESSION_TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
+const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
+const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
+const LOGIN_RATE_LIMIT_MAX_BUCKETS: usize = 1024;
+const LOGIN_RATE_LIMIT_OVERFLOW_KEY: &str = "__overflow__";
+const RATE_LIMIT_AUDIT_COOLDOWN: Duration = Duration::from_secs(60);
+const HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
+const SUMMARIES_CACHE_TTL: Duration = Duration::from_secs(30);
+const SEVEN_ZIP_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_FLASH_MESSAGES: usize = 64;
+const FLASH_MESSAGE_TTL: Duration = Duration::from_secs(60);
+const MAX_WEB_BODY_BYTES: usize = 64 * 1024;
+const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
+const APP_CSS: &str = include_str!("../../templates/app.css");
+const APP_JS: &str = include_str!("../../templates/app.js");
+const PRESET_TIMEZONES: &[&str] = &[
+    "UTC",
+    "Europe/Berlin",
+    "Europe/Vienna",
+    "Europe/Zurich",
+    "Europe/London",
+    "Europe/Paris",
+    "Europe/Amsterdam",
+    "Europe/Warsaw",
+    "Europe/Madrid",
+    "Europe/Rome",
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "Asia/Tokyo",
+    "Asia/Singapore",
+    "Australia/Sydney",
+];
+
+fn app_css_version() -> &'static str {
+    static VER: OnceLock<String> = OnceLock::new();
+    VER.get_or_init(|| {
+        let mut combined = Vec::with_capacity(APP_CSS.len() + APP_JS.len());
+        combined.extend_from_slice(APP_CSS.as_bytes());
+        combined.extend_from_slice(APP_JS.as_bytes());
+        let digest = db2worm_storage::sha256_hex(&combined);
+        digest[..16].to_string()
+    })
+}
+
+fn app_css_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| format!("\"{}\"", app_css_version()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AssetQuery {
+    v: Option<String>,
+}
+
+fn serve_static_asset(
+    headers: &HeaderMap,
+    query: &AssetQuery,
+    content_type: &'static str,
+    body: &'static str,
+) -> Response {
+    let etag = app_css_etag();
+    let cache_control = if query.v.as_deref() == Some(app_css_version()) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let matches = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| raw.split(',').any(|t| t.trim() == etag));
+    if matches {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, etag), (header::CACHE_CONTROL, cache_control)],
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn app_css_handler(headers: HeaderMap, Query(query): Query<AssetQuery>) -> Response {
+    serve_static_asset(&headers, &query, "text/css; charset=utf-8", APP_CSS)
+}
+
+async fn app_js_handler(headers: HeaderMap, Query(query): Query<AssetQuery>) -> Response {
+    serve_static_asset(
+        &headers,
+        &query,
+        "application/javascript; charset=utf-8",
+        APP_JS,
+    )
+}
+
+/// Offloads blocking `DaemonConfig::save` (`sync_all()`) off Tokio async worker threads (#104).
+async fn save_config_async(
+    cfg: DaemonConfig,
+    path: PathBuf,
+) -> Result<(), crate::config::ConfigError> {
+    tokio::task::spawn_blocking(move || cfg.save(&path))
+        .await
+        .map_err(|e| crate::config::ConfigError::Io(std::io::Error::other(e.to_string())))?
+}
+
+fn host_health_cache_key(cfg: &DaemonConfig) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        cfg.server.server_name,
+        cfg.server.timezone,
+        cfg.server.health_check_enabled,
+        cfg.server.min_free_disk_gb,
+        cfg.data_dir.display(),
+        cfg.databases.len(),
+        cfg.connections.len(),
+        cfg.jobs.len(),
+        cfg.restore_tasks.len()
+    )
+}
+
+fn generate_random_hex_token() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 32];
+    if SystemRandom::new().fill(&mut bytes).is_ok() {
+        return hex::encode(bytes);
+    }
+    format!(
+        "{}{}{}{}",
+        OperationId::new(),
+        OperationId::new(),
+        OperationId::new(),
+        OperationId::new()
+    )
+}
+
+type SummariesCacheSlot = (Instant, (u64, i64, u64, u64), Vec<DatabaseSummary>);
+
+pub struct AppState {
+    pub config: Mutex<Arc<DaemonConfig>>,
+    /// Serializes concurrent config read-modify-save handlers to prevent lost updates (#99).
+    pub config_write_lock: tokio::sync::Mutex<()>,
+    /// Serializes manual software updates against concurrent update requests (#117, #126).
+    pub update_lock: tokio::sync::Mutex<()>,
+    pub catalog: Mutex<CatalogStore>,
+    pub config_path: PathBuf,
+    pub coordinator: Arc<JobCoordinator>,
+    pub csrf_token: String,
+    pub admin_token: Option<String>,
+    pub session_tokens: Mutex<VecDeque<(String, Instant)>>,
+    /// Bounded per-client-IP sliding-window timestamps of failed `/login` or API token attempts (#57, #119).
+    login_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Per-client-IP cooldown timestamps throttling `auth.rate_limited` audit inserts (#57).
+    rate_limit_audit_last: Mutex<HashMap<String, Instant>>,
+    /// Cooldown timestamp so repeated brute-force login failures emit at most one external alert per window.
+    last_auth_alert_at: Mutex<Option<Instant>>,
+    /// Active delayed WORM probe target keys to prevent duplicate grace-period tasks (#126).
+    active_worm_probes: Arc<Mutex<HashSet<String>>>,
+    /// Short-lived (20s) cache for `collect_host_health_snapshot` (`sysinfo::Disks` + IP probe, #104).
+    host_health_cache: Mutex<Option<(Instant, String, HostHealthSnapshot)>>,
+    /// Stamp-validated cache for `CatalogStore::database_summaries()` so `/` and `/restore` do not
+    /// re-deserialize every active `manifest_json` on every page load.
+    summaries_cache: Mutex<Option<SummariesCacheSlot>>,
+    /// Short-lived (60s) cache for `7z` binary discovery + version banner on `/setup`.
+    seven_zip_cache: Mutex<Option<(Instant, (bool, String))>>,
+    /// Short-lived (15s) cache for loopback-only local database server auto-discovery.
+    local_discovery_cache: Mutex<Option<(Instant, LocalDiscoveryReport)>>,
+    /// Optional override used exclusively by `db2worm-lab` and unit tests to simulate detected local DB servers.
+    simulated_local_servers: Option<Vec<DetectedDbServer>>,
+    /// Bounded server-side one-time flash store for Post/Redirect/Get (`303 See Other`) handlers.
+    /// Keeps status text out of URL query parameters so untrusted links cannot spoof alerts.
+    flash_messages: Mutex<HashMap<String, (String, bool, Instant)>>,
+}
+
+impl AppState {
+    #[must_use]
+    pub fn new(config: DaemonConfig, catalog: CatalogStore, config_path: PathBuf) -> Self {
+        Self::new_with_token(config, catalog, config_path, None)
+    }
+
+    #[must_use]
+    pub fn new_with_token(
+        config: DaemonConfig,
+        catalog: CatalogStore,
+        config_path: PathBuf,
+        admin_token: Option<String>,
+    ) -> Self {
+        let csrf_token = generate_random_hex_token();
+        Self {
+            config: Mutex::new(Arc::new(config)),
+            config_write_lock: tokio::sync::Mutex::new(()),
+            update_lock: tokio::sync::Mutex::new(()),
+            catalog: Mutex::new(catalog),
+            config_path,
+            coordinator: Arc::new(JobCoordinator::new()),
+            csrf_token,
+            admin_token,
+            session_tokens: Mutex::new(VecDeque::new()),
+            login_failures: Mutex::new(HashMap::new()),
+            rate_limit_audit_last: Mutex::new(HashMap::new()),
+            last_auth_alert_at: Mutex::new(None),
+            active_worm_probes: Arc::new(Mutex::new(HashSet::new())),
+            host_health_cache: Mutex::new(None),
+            summaries_cache: Mutex::new(None),
+            seven_zip_cache: Mutex::new(None),
+            local_discovery_cache: Mutex::new(None),
+            simulated_local_servers: None,
+            flash_messages: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn push_flash(&self, message: String, is_error: bool) -> String {
+        let id = OperationId::new().to_string();
+        let now = Instant::now();
+        if let Ok(mut guard) = self.flash_messages.lock() {
+            guard.retain(|_, (_, _, created)| created.elapsed() < FLASH_MESSAGE_TTL);
+            while guard.len() >= MAX_FLASH_MESSAGES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, _, created))| *created)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            guard.insert(id.clone(), (message, is_error, now));
+        }
+        id
+    }
+
+    fn take_flash(&self, flash_id: Option<&str>) -> (String, bool) {
+        let Some(raw) = flash_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (String::new(), false);
+        };
+        let Ok(mut guard) = self.flash_messages.lock() else {
+            return (String::new(), false);
+        };
+        guard.retain(|_, (_, _, created)| created.elapsed() < FLASH_MESSAGE_TTL);
+        guard
+            .remove(raw)
+            .map_or_else(|| (String::new(), false), |(msg, is_err, _)| (msg, is_err))
+    }
+
+    /// Configures deterministic local DB server detection results (used by `db2worm-lab` and tests).
+    #[must_use]
+    pub fn with_simulated_local_servers(mut self, servers: Vec<DetectedDbServer>) -> Self {
+        self.simulated_local_servers = Some(servers);
+        self
+    }
+
+    fn cached_database_summaries(&self, cat: &CatalogStore) -> Vec<DatabaseSummary> {
+        let stamp = cat.active_catalog_stamp_with_worm().unwrap_or((0, 0, 0, 0));
+        if let Ok(guard) = self.summaries_cache.lock()
+            && let Some((captured_at, cached_stamp, summaries)) = guard.as_ref()
+            && *cached_stamp == stamp
+            && captured_at.elapsed() < SUMMARIES_CACHE_TTL
+        {
+            return summaries.clone();
+        }
+        let fresh = cat.database_summaries().unwrap_or_default();
+        if let Ok(mut guard) = self.summaries_cache.lock() {
+            *guard = Some((Instant::now(), stamp, fresh.clone()));
+        }
+        fresh
+    }
+
+    async fn cached_seven_zip_status(&self) -> (bool, String) {
+        if let Ok(guard) = self.seven_zip_cache.lock()
+            && let Some((captured_at, status)) = guard.as_ref()
+            && captured_at.elapsed() < SEVEN_ZIP_CACHE_TTL
+        {
+            return status.clone();
+        }
+        let sz_archiver = db2worm_archiver::SevenZipConfig::discover()
+            .and_then(db2worm_archiver::SevenZipArchiver::new);
+        let fresh = match sz_archiver {
+            Ok(a) => match a.detect_version().await.ok().flatten() {
+                Some((maj, min)) => (true, format!("7-Zip v{maj}.{min:02} · SHA-256 ✓")),
+                None => (true, "7-Zip · SHA-256 ✓".to_string()),
+            },
+            Err(err) => (false, err.to_string()),
+        };
+        if let Ok(mut guard) = self.seven_zip_cache.lock() {
+            *guard = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
+    fn cached_host_health_snapshot(&self, cfg: &DaemonConfig) -> HostHealthSnapshot {
+        let key = host_health_cache_key(cfg);
+        if let Ok(guard) = self.host_health_cache.lock()
+            && let Some((captured_at, cached_key, snap)) = guard.as_ref()
+            && *cached_key == key
+            && captured_at.elapsed() < HOST_HEALTH_CACHE_TTL
+        {
+            return snap.clone();
+        }
+        let fresh = collect_host_health_snapshot(cfg);
+        if let Ok(mut guard) = self.host_health_cache.lock() {
+            *guard = Some((Instant::now(), key, fresh.clone()));
+        }
+        fresh
+    }
+
+    fn issue_session_token(&self) -> String {
+        let tok = generate_random_hex_token();
+        let now = Instant::now();
+        let mut sessions = self
+            .session_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sessions.retain(|(_, issued)| now.saturating_duration_since(*issued) < SESSION_TOKEN_TTL);
+        while sessions.len() >= MAX_ACTIVE_SESSIONS {
+            sessions.pop_front();
+        }
+        sessions.push_back((tok.clone(), now));
+        tok
+    }
+
+    fn is_valid_session_token(&self, candidate: &str) -> bool {
+        let now = Instant::now();
+        let mut sessions = self
+            .session_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sessions.retain(|(_, issued)| now.saturating_duration_since(*issued) < SESSION_TOKEN_TTL);
+        sessions
+            .iter()
+            .any(|(s, _)| constant_time_eq(s.as_bytes(), candidate.as_bytes()))
+    }
+
+    fn revoke_session_token(&self, candidate: &str) {
+        let mut sessions = self
+            .session_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sessions.retain(|(s, _)| !constant_time_eq(s.as_bytes(), candidate.as_bytes()));
+    }
+
+    fn resolve_rate_limit_bucket_key(
+        buckets: &mut HashMap<String, VecDeque<Instant>>,
+        client_key: &str,
+        now: Instant,
+    ) -> String {
+        buckets.retain(|_, q| {
+            q.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+            !q.is_empty()
+        });
+        if buckets.contains_key(client_key) || buckets.len() < LOGIN_RATE_LIMIT_MAX_BUCKETS {
+            client_key.to_string()
+        } else {
+            LOGIN_RATE_LIMIT_OVERFLOW_KEY.to_string()
+        }
+    }
+
+    fn is_login_rate_limited(&self, client_key: &str) -> bool {
+        let now = Instant::now();
+        let mut buckets = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        buckets.retain(|_, q| {
+            q.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+            !q.is_empty()
+        });
+        if let Some(failures) = buckets.get(client_key) {
+            return failures.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES;
+        }
+        buckets.len() >= LOGIN_RATE_LIMIT_MAX_BUCKETS
+            && buckets
+                .get(LOGIN_RATE_LIMIT_OVERFLOW_KEY)
+                .is_some_and(|q| q.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES)
+    }
+
+    fn record_login_failure(&self, client_key: &str) -> usize {
+        let now = Instant::now();
+        let mut buckets = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let key = Self::resolve_rate_limit_bucket_key(&mut buckets, client_key, now);
+        let failures = buckets.entry(key).or_default();
+        failures.push_back(now);
+        failures.len()
+    }
+
+    fn should_record_rate_limit_audit(&self, client_key: &str) -> bool {
+        let now = Instant::now();
+        let mut last_map = self
+            .rate_limit_audit_last
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        last_map.retain(|_, ts| now.saturating_duration_since(*ts) < RATE_LIMIT_AUDIT_COOLDOWN);
+        let key =
+            if last_map.contains_key(client_key) || last_map.len() < LOGIN_RATE_LIMIT_MAX_BUCKETS {
+                client_key.to_string()
+            } else {
+                LOGIN_RATE_LIMIT_OVERFLOW_KEY.to_string()
+            };
+        if last_map.contains_key(&key) {
+            return false;
+        }
+        last_map.insert(key, now);
+        true
+    }
+
+    fn try_claim_auth_alert_slot(&self) -> bool {
+        let now = Instant::now();
+        let mut last = self
+            .last_auth_alert_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|ts| now.saturating_duration_since(ts) < LOGIN_RATE_LIMIT_WINDOW) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    fn clear_login_failures(&self, client_key: &str) {
+        self.login_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(client_key);
+    }
+
+    /// Returns a zero-copy shared reference (`Arc<DaemonConfig>`) to the active configuration,
+    /// avoiding deep cloning of targets/jobs/webhooks on read-only HTTP paths.
+    #[must_use]
+    pub fn config_arc(&self) -> Arc<DaemonConfig> {
+        Arc::clone(&self.config.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Atomically swaps the in-memory active configuration snapshot.
+    pub fn replace_config(&self, next: DaemonConfig) {
+        *self.config.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+    }
+
+    /// Returns a cloned snapshot of the active configuration, recovering from poisoned locks
+    /// instead of silently falling back to an empty default config (#63).
+    #[must_use]
+    pub fn config_snapshot(&self) -> DaemonConfig {
+        (*self.config_arc()).clone()
+    }
+}
+
+/// Escapes a CSV field according to RFC 4180 and neutralizes spreadsheet formula injection (#33).
+#[must_use]
+pub fn csv_escape_field(val: &str) -> String {
+    let formula_safe = if val.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{val}")
+    } else {
+        val.to_string()
+    };
+    if formula_safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", formula_safe.replace('"', "\"\""))
+    } else {
+        formula_safe
+    }
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Validates a post-login deep-link target (`?next=...`) against open-redirect and header injection.
+/// Only strictly relative Web UI paths (single leading `/`, no `//` or `\`, no control bytes, not
+/// auth/API/export endpoints) are preserved; everything else falls back safely to `/`.
+fn sanitize_login_next_path(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "/".to_string();
+    };
+    if candidate.len() > 512
+        || !candidate.starts_with('/')
+        || candidate.starts_with("//")
+        || candidate.starts_with("/\\")
+        || candidate.contains('\\')
+        || candidate.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return "/".to_string();
+    }
+    let path_only = candidate.split(['?', '#']).next().unwrap_or(candidate);
+    if path_only == "/login"
+        || path_only == "/logout"
+        || path_only.starts_with("/api/")
+        || path_only.starts_with("/assets/")
+        || path_only.starts_with("/export/")
+        || path_only.starts_with("/jobs/")
+    {
+        return "/".to_string();
+    }
+    candidate.to_string()
+}
+
+fn build_prg_redirect(
+    path: &str,
+    locale: Locale,
+    theme: Theme,
+    flash_id: &str,
+    hash: Option<&str>,
+) -> Response {
+    let mut url = format!(
+        "{path}?lang={}&theme={}&flash_id={}",
+        locale.code(),
+        theme.as_str(),
+        percent_encode_query_value(flash_id)
+    );
+    if let Some(h) = hash.filter(|s| !s.is_empty()) {
+        url.push('#');
+        url.push_str(h);
+    }
+    Redirect::to(&url).into_response()
+}
+
+/// Formats upcoming scheduled runs for both Dashboard and Settings, respecting `server.role`
+/// (`Hotspare`) and enabled `[[jobs]]` instead of showing legacy schedules when modern jobs rule.
+fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: Locale) -> String {
+    if cfg.server.role == ServerRole::Hotspare {
+        return match locale {
+            Locale::De => {
+                "Quell-Backup-Zeitpläne pausiert (Hotspare-Rolle — Warm-Standby-Sync aktiv)"
+                    .to_string()
+            }
+            Locale::En => {
+                "Source backup schedules paused (Hotspare role — Warm-Standby sync active)"
+                    .to_string()
+            }
+        };
+    }
+    if cfg.jobs.iter().any(|j| j.enabled) {
+        let upcoming = compute_next_runs(cfg, now_utc);
+        if upcoming.is_empty() {
+            return match locale {
+                Locale::De => "Nächste Läufe — keine aktiven Zeitpläne".to_string(),
+                Locale::En => "Next runs — no enabled schedules".to_string(),
+            };
+        }
+        let prefix = if locale == Locale::De {
+            "Nächste Läufe — "
+        } else {
+            "Next runs — "
+        };
+        let shown: Vec<String> = upcoming
+            .iter()
+            .take(3)
+            .map(|r| {
+                format!(
+                    "{}: {}",
+                    r.label,
+                    r.next_run_utc.format("%Y-%m-%d %H:%M UTC")
+                )
+            })
+            .collect();
+        let extra = if upcoming.len() > 3 {
+            format!(" (+{})", upcoming.len() - 3)
+        } else {
+            String::new()
+        };
+        return format!("{prefix}{}{extra}", shown.join(" | "));
+    }
+    let full_action = match cfg.mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    let fmt_next = |act: ScheduledAction| {
+        next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
+            || if locale == Locale::De { "aus" } else { "off" }.to_string(),
+            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+        )
+    };
+    match (cfg.mode, locale) {
+        (OperatingMode::Test, Locale::De) => format!(
+            "Nächste Läufe — FULL (COPY_ONLY): {} | Restore-Test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Test, Locale::En) => format!(
+            "Next runs — FULL (COPY_ONLY): {} | Restore test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Production, Locale::De) => format!(
+            "Nächste Läufe — FULL: {} | DIFF: {} | LOG: {} | Restore-Test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::Diff),
+            fmt_next(ScheduledAction::Log),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Production, Locale::En) => format!(
+            "Next runs — FULL: {} | DIFF: {} | LOG: {} | Restore test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::Diff),
+            fmt_next(ScheduledAction::Log),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+    }
+}
+
+/// Percent-encodes a URL query parameter value per RFC 3986 unreserved characters (#97).
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_required_u64(raw: &str, field: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid number for '{field}': '{}'", raw.trim()))
+}
+
+fn parse_required_u32(raw: &str, field: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid number for '{field}': '{}'", raw.trim()))
+}
+
+fn parse_optional_u32(raw: Option<&str>, field: &str) -> Result<Option<u32>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("Invalid number for '{field}': '{s}'")),
+        None => Ok(None),
+    }
+}
+
+fn percent_decode_form(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_urlencoded_field(body: &str, key: &str) -> Option<String> {
+    for pair in body.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(percent_decode_form(v));
+        }
+    }
+    None
+}
+
+fn extract_all_urlencoded_fields(body: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for pair in body.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            let decoded = percent_decode_form(v);
+            if !decoded.trim().is_empty() {
+                out.push(decoded);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UiParams {
+    pub lang: Option<String>,
+    pub theme: Option<String>,
+    pub q: Option<String>,
+    pub outcome: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
+    pub db: Option<String>,
+    pub engine: Option<String>,
+    pub stop_at: Option<String>,
+    pub edit: Option<String>,
+    pub new: Option<String>,
+    pub flash_id: Option<String>,
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SettingsForm {
+    pub csrf_token: Option<String>,
+    pub locale: String,
+    pub theme: String,
+    pub mode: String,
+    pub quota_gb: String,
+    pub retention_days: String,
+    pub worm_lock_days: String,
+    pub full_hour_utc: String,
+    pub full_minute_utc: String,
+    pub diff_start_hour_utc: Option<String>,
+    pub diff_end_hour_utc: Option<String>,
+    pub diff_interval_hours: Option<String>,
+    pub diff_minute_utc: Option<String>,
+    pub log_interval_minutes: String,
+    pub log_offset_minute: Option<String>,
+    pub restore_test_enabled_present: Option<String>,
+    pub restore_test_enabled: Option<String>,
+    pub allow_restore_test_on_source_server_present: Option<String>,
+    pub allow_restore_test_on_source_server: Option<String>,
+    pub restore_test_weekday: Option<String>,
+    pub restore_test_hour_utc: Option<String>,
+    pub restore_test_minute_utc: Option<String>,
+    pub encrypt_archives_present: Option<String>,
+    pub encrypt_archives: Option<String>,
+    pub recovery_key_confirmed_present: Option<String>,
+    pub recovery_key_confirmed: Option<String>,
+    pub lzlab_enabled_beta_present: Option<String>,
+    pub lzlab_enabled_beta: Option<String>,
+    pub lzlab_binary_path: Option<String>,
+    pub lzlab_expected_sha256: Option<String>,
+    pub lzlab_max_memory_mib: Option<String>,
+    pub lzlab_audit_threads: Option<String>,
+    pub network_profile: Option<String>,
+    pub tailscale_target_ip: Option<String>,
+    pub vendor_profile: Option<String>,
+    pub storage_type: Option<String>,
+    pub smb_unc: Option<String>,
+    pub smb_username: Option<String>,
+    pub smb_transport_encryption: Option<String>,
+    pub smb_adaptive_large_mtu_present: Option<String>,
+    pub smb_adaptive_large_mtu: Option<String>,
+    pub smb_parallel_streams: Option<String>,
+    pub remote_verify_mode: Option<String>,
+    pub local_path: Option<String>,
+    pub s3_endpoint: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_object_lock_mode: Option<String>,
+    pub subdir: Option<String>,
+    pub webhook_url: Option<String>,
+    pub webhook_urls: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    pub dead_man_switch_url: Option<String>,
+    pub update_channel: Option<String>,
+    pub confirm_worm_locked_space: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddDatabaseForm {
+    pub csrf_token: Option<String>,
+    pub name: String,
+    pub engine: String,
+    pub host: String,
+    pub port: Option<String>,
+    pub instance_name: Option<String>,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    pub vault_password: Option<String>,
+    pub windows_auth: Option<String>,
+    pub trust_server_certificate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemoveDatabaseForm {
+    pub csrf_token: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StorageTestRequest {
+    pub csrf_token: Option<String>,
+    pub network_profile: Option<String>,
+    pub tailscale_target_ip: Option<String>,
+    pub vendor_profile: Option<String>,
+    pub storage_type: Option<String>,
+    pub smb_unc: Option<String>,
+    pub smb_username: Option<String>,
+    pub smb_transport_encryption: Option<String>,
+    pub smb_password_once: Option<String>,
+    pub local_path: Option<String>,
+    pub s3_endpoint: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_access_key_once: Option<String>,
+    pub s3_secret_key_once: Option<String>,
+    pub subdir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct StorageTestResponse {
+    ok: bool,
+    summary: String,
+    warnings: Vec<String>,
+    elapsed_ms: u64,
+    operation_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StorageBenchmarkRequest {
+    pub csrf_token: Option<String>,
+    pub payload_mib: Option<u32>,
+    pub profile_b_adaptive_large_mtu: Option<bool>,
+    pub profile_b_parallel_streams: Option<u8>,
+    pub profile_b_smb_transport_encryption: Option<String>,
+    pub smb_password_once: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct StorageBenchmarkResponse {
+    ok: bool,
+    summary: String,
+    next_step: Option<String>,
+    operation_id: String,
+    report: Option<UploadAbBenchmarkReport>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DbConnectionRequest {
+    pub csrf_token: Option<String>,
+    /// If set, test the already-configured database by name (optionally using `password_once`).
+    pub configured_name: Option<String>,
+    /// If set, test or discover databases using a saved `DbmsConnectionConfig` by ID.
+    pub connection_id: Option<String>,
+    pub engine: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<String>,
+    pub instance_name: Option<String>,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    pub password_once: Option<String>,
+    pub windows_auth: Option<bool>,
+    pub encrypt_connection: Option<bool>,
+    pub trust_server_certificate: Option<bool>,
+    pub database_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SmtpTestRequest {
+    pub csrf_token: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<String>,
+    pub username: Option<String>,
+    pub password_once: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub tls_mode: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SmtpTestResponse {
+    ok: bool,
+    summary: String,
+    operation_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DbTestResponse {
+    ok: bool,
+    summary: String,
+    details: Vec<String>,
+    operation_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DiscoveredDbItem {
+    name: String,
+    engine: String,
+    recovery_model: String,
+    state: String,
+    size_mib: u64,
+    is_system: bool,
+    already_configured: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DbDiscoverResponse {
+    ok: bool,
+    server_banner: String,
+    databases: Vec<DiscoveredDbItem>,
+    error: Option<String>,
+    operation_id: String,
+}
+
+struct ConfiguredDbView {
+    name: String,
+    engine: String,
+    endpoint: String,
+    auth: String,
+    secret_ready: bool,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CutoverForm {
+    pub csrf_token: Option<String>,
+    pub nas_restore_verified: Option<String>,
+    pub foreign_tool_disabled: Option<String>,
+    pub minutes_since_foreign: Option<String>,
+    pub direct_fresh_server: Option<String>,
+    pub fresh_server_confirmed: Option<String>,
+    pub switch_to_test: Option<String>,
+    pub confirm_worm_locked_space: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SecretSaveRequest {
+    pub csrf_token: Option<String>,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SecretDeleteRequest {
+    pub csrf_token: Option<String>,
+    pub key: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SecretActionResponse {
+    ok: bool,
+    key: String,
+    source: String,
+    vault_keys: Vec<String>,
+    summary: String,
+    operation_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateCheckRequest {
+    pub csrf_token: Option<String>,
+    pub channel: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateApplyRequest {
+    pub csrf_token: Option<String>,
+    pub channel: Option<String>,
+    pub expected_tag: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestUploadForm {
+    pub csrf_token: Option<String>,
+    pub note: Option<String>,
+    pub smb_password_once: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PreviewRestoreTaskRequest {
+    pub csrf_token: Option<String>,
+    pub task_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PreviewRestoreTaskResponse {
+    ok: bool,
+    plan: Option<StandbyRestorePlan>,
+    error: Option<String>,
+    operation_id: String,
+}
+
+struct DbmsConnectionView {
+    id: String,
+    name: String,
+    engine: String,
+    engine_slug: String,
+    host: String,
+    port_input: String,
+    instance_name: String,
+    username: String,
+    password_env: String,
+    windows_auth: bool,
+    endpoint: String,
+    encrypt_connection: bool,
+    trust_server_certificate: bool,
+    auth: String,
+    secret_ready: bool,
+}
+
+struct BackupJobSummaryView {
+    id: String,
+    id_url: String,
+    name: String,
+    enabled: bool,
+    connection_name: String,
+    databases_label: String,
+    destination_label: String,
+    schedule_label: String,
+    next_run_label: String,
+    compression_label: String,
+    options_label: String,
+}
+
+struct JobEditorView {
+    id: String,
+    name: String,
+    enabled: bool,
+    connection_id: String,
+    selection_mode: String,
+    selected_databases_csv: String,
+    show_system_databases: bool,
+    destination_label: String,
+    estimated_db_size_gb: String,
+    local_backup_copy_dir: String,
+    full_interval_hours: u32,
+    full_hour_utc: u32,
+    full_minute_utc: u32,
+    diff_enabled: bool,
+    diff_interval_hours: u32,
+    diff_start_hour_utc: u32,
+    diff_end_hour_utc: u32,
+    diff_minute_utc: u32,
+    log_enabled: bool,
+    log_interval_minutes: u32,
+    log_offset_minute: u32,
+    wd_1: bool,
+    wd_2: bool,
+    wd_3: bool,
+    wd_4: bool,
+    wd_5: bool,
+    wd_6: bool,
+    wd_7: bool,
+    days_of_month_csv: String,
+    first_full_start_iso: String,
+    run_missed_backups: bool,
+    restore_test_enabled: bool,
+    allow_restore_test_on_source_server: bool,
+    restore_test_weekday: u32,
+    restore_test_hour_utc: u32,
+    restore_test_minute_utc: u32,
+    notify_on_failure: bool,
+    notify_on_success: bool,
+    send_email_confirmation: bool,
+    dead_man_switch_url: String,
+    archive_format: String,
+    compression_level: u8,
+    lzlab_profile: String,
+    lzlab_codec: String,
+    lzlab_zstd_level: u8,
+    recovery_parity_k: String,
+    compression_threads: String,
+    compression_priority: String,
+    filename_template: String,
+    custom_7z_switches: String,
+    encrypt: bool,
+    password_env: String,
+    scripts_enabled: bool,
+    before_backup_sql: String,
+    after_backup_sql: String,
+    before_backup_script: String,
+    after_backup_script: String,
+    script_timeout_secs: u64,
+    temp_staging_dir: String,
+    subfolder_per_database: bool,
+    one_db_at_a_time: bool,
+    checksum: bool,
+    verify_after_backup: bool,
+    copy_only: bool,
+    ignore_offline_databases: bool,
+    sql_compression: String,
+    broken_chain_behavior: String,
+}
+
+struct RestoreTaskView {
+    id: String,
+    name: String,
+    enabled: bool,
+    source_job_id: String,
+    source_database: String,
+    source_worm_subdir: String,
+    target_connection_id: String,
+    target_connection_name: String,
+    target_database_name: String,
+    restore_mode: String,
+    relocate_data_dir: String,
+    overwrite_existing: bool,
+    run_after_backup: bool,
+    poll_interval_minutes: u32,
+    verify_checkdb: bool,
+    checkdb_hour_input: String,
+    checkdb_hour_label: String,
+    last_sync_label: String,
+    covered_until_label: String,
+    last_checkdb_badge_class: String,
+    last_checkdb_label: String,
+    last_error: String,
+    can_promote: bool,
+}
+
+struct UiChrome {
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+}
+
+impl UiChrome {
+    fn build(locale: Locale, theme: Theme, mode: OperatingMode) -> Self {
+        let alt_theme = match theme {
+            Theme::Light => "dark",
+            Theme::Dark => "light",
+        };
+        let (theme_toggle, nav_overview, nav_jobs, nav_restore, nav_history, nav_settings) =
+            match locale {
+                Locale::En => (
+                    if theme == Theme::Light {
+                        "Dark Mode"
+                    } else {
+                        "Light Mode"
+                    },
+                    "Servers & Overview",
+                    "Backup Jobs",
+                    "Restore & Mirror",
+                    "History",
+                    "Settings",
+                ),
+                Locale::De => (
+                    if theme == Theme::Light {
+                        "Dunkel"
+                    } else {
+                        "Hell"
+                    },
+                    "Server & Übersicht",
+                    "Backup-Jobs",
+                    "Restore & Mirror",
+                    "Verlauf",
+                    "Einstellungen",
+                ),
+            };
+        let mode_label = match mode {
+            OperatingMode::Test => "TEST",
+            OperatingMode::Production => "PRODUCTION",
+        };
+        Self {
+            lang: locale.code().to_string(),
+            theme: theme.as_str().to_string(),
+            alt_theme: alt_theme.to_string(),
+            theme_toggle_label: theme_toggle.to_string(),
+            mode_label: mode_label.to_string(),
+            nav_overview: nav_overview.to_string(),
+            nav_jobs: nav_jobs.to_string(),
+            nav_restore: nav_restore.to_string(),
+            nav_history: nav_history.to_string(),
+            nav_settings: nav_settings.to_string(),
+            css_version: app_css_version(),
+        }
+    }
+}
+
+struct DbRowView {
+    name: String,
+    name_url: String,
+    engine_url: String,
+    latest_full: String,
+    latest_diff: String,
+    latest_log: String,
+    recoverable_until: String,
+    worm_label: String,
+    worm_badge_class: String,
+}
+
+#[derive(Template)]
+#[template(path = "dashboard.html")]
+struct DashboardTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    kpi_recoverable: String,
+    kpi_databases: String,
+    kpi_storage: String,
+    kpi_restore_test: String,
+    latest_recoverable: String,
+    storage_usage_pct: u8,
+    days_remaining: String,
+    worm_lock_summary: String,
+    worm_lock_warn: bool,
+    worm_lock_over_quota: bool,
+    last_restore_test: String,
+    heading_databases: String,
+    empty_databases: String,
+    heading_nas_guidance: String,
+    nas_guidance: String,
+    zero_db_warning: String,
+    next_runs_summary: String,
+    next_restore_test_summary: String,
+    databases: Vec<DbRowView>,
+    host: HostHealthSnapshot,
+    connections: Vec<DbmsConnectionView>,
+    jobs: Vec<BackupJobSummaryView>,
+    server_role: String,
+    is_hotspare: bool,
+    is_first_run: bool,
+    hotspare_task_count: usize,
+    hotspare_synced_count: usize,
+    hotspare_last_sync: String,
+    hotspare_last_checkdb: String,
+    hotspare_checkdb_state: String,
+    watcher_present: bool,
+    watcher_healthy: bool,
+    watcher_checked_at: String,
+    watcher_manifests_total: usize,
+    watcher_problems_count: usize,
+    watcher_degraded_sidecars: usize,
+    watcher_summary_detail: String,
+    csrf_token: String,
+    auth_active: bool,
+}
+
+struct BenchmarkResultRowView {
+    format_value: String,
+    level: u8,
+    lzlab_profile: String,
+    lzlab_codec: String,
+    parity_k: String,
+    sidecar_mib: String,
+    is_beta: bool,
+    label: String,
+    ratio_pct: String,
+    savings_pct: String,
+    throughput: String,
+    projected_archive_gb: String,
+    projected_minutes: String,
+    is_recommended: bool,
+    exceeds_timeout: bool,
+    is_chosen: bool,
+}
+
+struct BenchmarkRecordView {
+    id: String,
+    created_utc: String,
+    server_name: String,
+    seven_zip_version: String,
+    seven_zip_sha256_prefix: String,
+    lzlab_version: String,
+    lzlab_sha256_prefix: String,
+    lzlab_simd_path: String,
+    sample_label: String,
+    sample_mib: String,
+    projected_db_gb: u64,
+    threads: u8,
+    encrypted: bool,
+    recommended_label: String,
+    recommended_reason: String,
+    chosen_label: String,
+    results: Vec<BenchmarkResultRowView>,
+}
+
+#[derive(Template)]
+#[template(path = "jobs.html")]
+struct BackupJobsTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    csrf_token: String,
+    auth_active: bool,
+    status_message: String,
+    status_is_error: bool,
+    jobs: Vec<BackupJobSummaryView>,
+    connections: Vec<DbmsConnectionView>,
+    editing: JobEditorView,
+    show_editor: bool,
+    smtp_configured: bool,
+    archive_pw_set: bool,
+    lzlab_enabled_beta: bool,
+    benchmark_history: Vec<BenchmarkRecordView>,
+    default_projected_db_gb: u64,
+    auto_threads: u8,
+    cfg_mode: String,
+    cfg_quota_gb: u64,
+    cfg_free_quota_gb: u64,
+    cfg_worm_lock_days: u32,
+    worm_lock_summary: String,
+    worm_lock_warn: bool,
+    worm_lock_over_quota: bool,
+    worm_confirm_required: bool,
+}
+
+struct PlanStepView {
+    kind: String,
+    finished_utc: String,
+    archive: String,
+    codec_badge: String,
+}
+
+struct RestoreDbOption {
+    name: String,
+    engine: String,
+    backup_count: usize,
+    recoverable_until: String,
+    selected: bool,
+}
+
+struct RecoveryPointOption {
+    timestamp_rfc3339: String,
+    timestamp_url_encoded: String,
+    display_label: String,
+    short_time: String,
+    kind: String,
+    kind_class: String,
+    selected: bool,
+}
+
+struct JobOptionView {
+    id: String,
+    name: String,
+}
+
+#[derive(Template)]
+#[template(path = "restore.html")]
+struct RestoreTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    heading_restore: String,
+    btn_calculate: String,
+    heading_chain: String,
+    selected_db_url: String,
+    selected_engine: String,
+    stop_at: String,
+    has_custom_stop_at: bool,
+    default_worm_subdir: String,
+    covered_until: String,
+    plan_error: String,
+    plan_steps: Vec<PlanStepView>,
+    sql_preview: String,
+    available_databases: Vec<RestoreDbOption>,
+    recovery_points: Vec<RecoveryPointOption>,
+    timeline_points: Vec<RecoveryPointOption>,
+    earliest_utc: String,
+    latest_utc: String,
+    is_postgres: bool,
+    has_backups: bool,
+    restore_tasks: Vec<RestoreTaskView>,
+    connections: Vec<DbmsConnectionView>,
+    jobs: Vec<JobOptionView>,
+    csrf_token: String,
+    auth_active: bool,
+    status_message: String,
+    status_is_error: bool,
+}
+
+/// Maximum rows rendered inline in the `/history` HTML view.
+const MAX_HISTORY_VIEW_EVENTS: usize = 200;
+/// Maximum rows exported in a single `/export/events.csv` download.
+const MAX_EXPORT_AUDIT_EVENTS: usize = 10_000;
+
+struct EventRowView {
+    time_utc: String,
+    operation_id: String,
+    action: String,
+    outcome: String,
+    outcome_badge_class: String,
+    detail: String,
+}
+
+#[derive(Template)]
+#[template(path = "history.html")]
+struct HistoryTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    heading_history: String,
+    btn_search: String,
+    search_query: String,
+    outcome_filter: String,
+    sort_field: String,
+    sort_dir: String,
+    has_active_filters: bool,
+    export_events_csv_url: String,
+    sort_url_time: String,
+    sort_url_op_id: String,
+    sort_url_action: String,
+    sort_url_outcome: String,
+    sort_indicator_time: &'static str,
+    sort_indicator_op_id: &'static str,
+    sort_indicator_action: &'static str,
+    sort_indicator_outcome: &'static str,
+    event_count: usize,
+    max_history_view_events: usize,
+    empty_events: String,
+    events: Vec<EventRowView>,
+    csrf_token: String,
+    auth_active: bool,
+}
+
+#[derive(Template)]
+#[template(path = "settings.html")]
+struct SettingsTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    heading_settings: String,
+    heading_databases: String,
+    heading_actions: String,
+    heading_test_upload: String,
+    hint_test_upload: String,
+    heading_cutover: String,
+    btn_save: String,
+    btn_add_db: String,
+    btn_remove: String,
+    btn_backup_now: String,
+    btn_restore_test: String,
+    btn_reconstruct: String,
+    btn_worm_probe: String,
+    btn_test_upload: String,
+    btn_cutover: String,
+    configured_databases: Vec<ConfiguredDbView>,
+    connections: Vec<DbmsConnectionView>,
+    status_message: String,
+    status_is_error: bool,
+    active_storage_type: String,
+    smb_password_env_set: bool,
+    smb_secret_source: String,
+    s3_keys_env_set: bool,
+    s3_ak_env: String,
+    s3_sk_env: String,
+    s3_ak_source: String,
+    s3_sk_source: String,
+    seven_zip_password_env_set: bool,
+    seven_zip_secret_source: String,
+    smtp_password_env_set: bool,
+    smtp_secret_source: String,
+    telegram_token_env: String,
+    telegram_token_env_set: bool,
+    telegram_secret_source: String,
+    vault_keys: Vec<String>,
+    vault_file_display: String,
+    current_version: String,
+    cfg_update_channel: String,
+    cfg_update_repo: String,
+    install_mode_label: String,
+    cfg_encrypt_archives: bool,
+    cutover_encryption_enabled: bool,
+    cutover_archive_passwords_ready: bool,
+    has_enabled_targets: bool,
+    storage_secret_ready: bool,
+    next_runs_summary: String,
+    cfg_server_name: String,
+    cfg_server_role: String,
+    cfg_timezone: String,
+    cfg_timezone_is_preset: bool,
+    backup_now_tier_label: String,
+    cfg_health_check_enabled: bool,
+    cfg_min_free_disk_gb: u64,
+    cfg_alert_on_server_down: bool,
+    cfg_alert_on_db_health_error: bool,
+    cfg_smtp_host: String,
+    cfg_smtp_port: u16,
+    cfg_smtp_username: String,
+    cfg_smtp_from: String,
+    cfg_smtp_to: String,
+    cfg_smtp_tls_mode: String,
+    cfg_mode: String,
+    cfg_quota_gb: u64,
+    cfg_retention_days: u32,
+    cfg_worm_lock_days: u32,
+    worm_lock_summary_current: String,
+    worm_lock_warn_current: bool,
+    worm_lock_summary_prod: String,
+    worm_lock_warn_prod: bool,
+    worm_lock_over_quota_prod: bool,
+    cfg_full_hour_utc: u32,
+    cfg_full_minute_utc: u32,
+    cfg_diff_start_hour_utc: u32,
+    cfg_diff_end_hour_utc: u32,
+    cfg_diff_interval_hours: u32,
+    cfg_diff_minute_utc: u32,
+    cfg_log_interval_minutes: u32,
+    cfg_log_offset_minute: u32,
+    cfg_restore_test_enabled: bool,
+    cfg_allow_restore_test_on_source_server: bool,
+    cfg_restore_test_weekday: u32,
+    cfg_restore_test_hour_utc: u32,
+    cfg_restore_test_minute_utc: u32,
+    cfg_recovery_key_confirmed: bool,
+    cfg_lzlab_enabled_beta: bool,
+    cfg_lzlab_binary_path: String,
+    cfg_lzlab_expected_sha256: String,
+    cfg_lzlab_max_memory_mib: String,
+    cfg_lzlab_audit_threads: String,
+    lzlab_selftest_ok: bool,
+    lzlab_selftest_summary: String,
+    cfg_network_profile: String,
+    cfg_tailscale_target_ip: String,
+    cfg_vendor_profile: String,
+    cfg_smb_unc: String,
+    cfg_smb_username: String,
+    cfg_smb_transport_encryption: String,
+    cfg_smb_adaptive_large_mtu: bool,
+    cfg_smb_parallel_streams: u8,
+    cfg_remote_verify_mode: String,
+    cfg_local_path: String,
+    cfg_s3_endpoint: String,
+    cfg_s3_region: String,
+    cfg_s3_bucket: String,
+    cfg_s3_object_lock_mode: String,
+    cfg_subdir: String,
+    cfg_webhook_urls: String,
+    cfg_telegram_chat_id: String,
+    cfg_dead_man_switch_url: String,
+    csrf_token: String,
+    auth_active: bool,
+    config_toml: String,
+    systemd_unit: String,
+    windows_cmds: String,
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let auth_routes = Router::new()
+        .route("/login", get(login_page_handler).post(login_submit_handler))
+        .route("/logout", post(logout_handler))
+        .layer(DefaultBodyLimit::max(MAX_AUTH_BODY_BYTES));
+
+    Router::new()
+        .route("/assets/app.css", get(app_css_handler))
+        .route("/assets/app.js", get(app_js_handler))
+        .merge(auth_routes)
+        .route("/", get(dashboard_handler))
+        .route("/setup", get(setup_wizards_handler))
+        .route("/api/wizard/doctor", post(wizard_doctor_handler))
+        .route("/api/wizard/reconstruct", post(wizard_reconstruct_handler))
+        .route(
+            "/api/wizard/backup/apply",
+            post(wizard_apply_backup_handler),
+        )
+        .route(
+            "/api/wizard/hotspare/apply",
+            post(wizard_apply_hotspare_handler),
+        )
+        .route(
+            "/api/wizard/disaster/plan",
+            post(wizard_disaster_plan_handler),
+        )
+        .route(
+            "/api/wizard/disaster/execute",
+            post(wizard_disaster_execute_handler),
+        )
+        .route("/backup-jobs", get(backup_jobs_handler))
+        .route("/backup-jobs/save", post(save_backup_job_handler))
+        .route("/backup-jobs/delete", post(delete_backup_job_handler))
+        .route("/backup-jobs/run", post(run_backup_job_handler))
+        .route(
+            "/api/benchmark/compression/history",
+            get(benchmark_history_handler),
+        )
+        .route(
+            "/api/benchmark/compression/run",
+            post(benchmark_run_handler),
+        )
+        .route(
+            "/api/benchmark/compression/choose",
+            post(benchmark_choose_handler),
+        )
+        .route("/restore", get(restore_handler))
+        .route("/restore/tasks/save", post(save_restore_task_handler))
+        .route("/restore/tasks/toggle", post(toggle_restore_task_handler))
+        .route("/restore/tasks/delete", post(delete_restore_task_handler))
+        .route("/restore/tasks/run", post(run_restore_task_handler))
+        .route("/restore/tasks/verify", post(verify_restore_task_handler))
+        .route("/restore/tasks/promote", post(promote_restore_task_handler))
+        .route(
+            "/api/restore/tasks/preview",
+            post(preview_restore_task_handler),
+        )
+        .route("/history", get(history_handler))
+        .route("/settings", get(settings_handler))
+        .route("/settings/save", post(save_settings_handler))
+        .route("/settings/updates/save", post(save_update_settings_handler))
+        .route("/settings/server/save", post(save_server_and_smtp_handler))
+        .route("/settings/connections/save", post(save_connection_handler))
+        .route(
+            "/settings/connections/remove",
+            post(remove_connection_handler),
+        )
+        .route("/settings/databases/add", post(add_database_handler))
+        .route(
+            "/settings/databases/bulk-add",
+            post(bulk_add_databases_handler),
+        )
+        .route("/settings/databases/remove", post(remove_database_handler))
+        .route("/api/secrets/save", post(save_secret_handler))
+        .route("/api/secrets/delete", post(delete_secret_handler))
+        .route("/api/updates/check", post(check_updates_handler))
+        .route("/api/updates/apply", post(apply_update_handler))
+        .route("/api/lzlab/test", post(test_lzlab_handler))
+        .route("/api/storage/test", post(test_storage_connection_handler))
+        .route(
+            "/api/storage/benchmark-upload",
+            post(benchmark_storage_upload_handler),
+        )
+        .route(
+            "/api/storage/benchmark-upload/history",
+            get(benchmark_storage_upload_history_handler),
+        )
+        .route("/api/smtp/test", post(test_smtp_handler))
+        .route("/api/telegram/test", post(test_telegram_handler))
+        .route("/api/webhooks/test", post(test_webhooks_handler))
+        .route(
+            "/api/databases/local-servers",
+            get(local_db_servers_handler),
+        )
+        .route(
+            "/api/connections/quick-save",
+            post(quick_save_connection_handler),
+        )
+        .route(
+            "/api/databases/test",
+            post(test_database_connection_handler),
+        )
+        .route("/api/databases/discover", post(discover_databases_handler))
+        .route("/api/worm/estimate", post(worm_estimate_api_handler))
+        .route("/actions/backup-now", post(backup_now_action_handler))
+        .route("/actions/restore-test", post(restore_test_action_handler))
+        .route("/actions/reconstruct", post(reconstruct_action_handler))
+        .route("/actions/worm-probe", post(worm_probe_action_handler))
+        .route("/actions/test-upload", post(test_upload_action_handler))
+        .route("/actions/cutover", post(cutover_action_handler))
+        .route("/jobs/{id}", get(job_status_handler))
+        .route("/api/jobs", get(list_jobs_handler))
+        .route("/api/jobs/{id}/cancel", post(cancel_job_handler))
+        .route("/export/backups.csv", get(export_backups_csv))
+        .route("/export/events.csv", get(export_events_csv))
+        .route("/export/config.toml", get(export_config_toml))
+        .route("/export/restore-tests.json", get(export_restore_tests_json))
+        .route(
+            "/export/support-bundle.json",
+            get(export_support_bundle_handler),
+        )
+        .route(
+            "/api/diagnostics/support-bundle",
+            get(export_support_bundle_handler),
+        )
+        .route("/health", get(health_handler))
+        .layer(DefaultBodyLimit::max(MAX_WEB_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_and_auth_middleware,
+        ))
+        .with_state(state)
+}
+
+fn resolve_ui_prefs(
+    cfg: &DaemonConfig,
+    headers: &HeaderMap,
+    params: Option<&UiParams>,
+) -> (Locale, Theme) {
+    let locale = params
+        .and_then(|p| p.lang.as_deref())
+        .map(Locale::parse_or_default)
+        .or_else(|| {
+            extract_cookie_value(headers, LANG_COOKIE_NAME).map(|v| Locale::parse_or_default(&v))
+        })
+        .unwrap_or(cfg.locale);
+    let theme = params
+        .and_then(|p| p.theme.as_deref())
+        .map(Theme::parse_or_default)
+        .or_else(|| {
+            extract_cookie_value(headers, THEME_COOKIE_NAME).map(|v| Theme::parse_or_default(&v))
+        })
+        .unwrap_or(cfg.theme);
+    (locale, theme)
+}
+
+fn open_catalog_if_exists(data_dir: &std::path::Path) -> Option<CatalogStore> {
+    let path = data_dir.join("catalog.db");
+    if path.exists() {
+        CatalogStore::open(&path).ok()
+    } else {
+        None
+    }
+}
+
+fn compute_worm_projection_sync(
+    cfg: &DaemonConfig,
+    mode_override: Option<OperatingMode>,
+    catalog: Option<&CatalogStore>,
+) -> ConfigWormLockProjection {
+    let benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
+    estimate_daemon_worm_locked_space(cfg, mode_override, catalog, &benchmarks)
+}
+
+fn format_worm_confirm_required_error(
+    proj: &ConfigWormLockProjection,
+    locale: Locale,
+    op_id: OperationId,
+) -> String {
+    let summary = format_worm_locked_space_summary(proj, locale);
+    match locale {
+        Locale::De => format!(
+            "WORM-Sperrspeicher-Bestätigung erforderlich (>={WORM_LOCK_WARN_FREE_QUOTA_PERCENT} % des freien NAS-Kontingents): {summary}. Bitte das Bestätigungskästchen unter der WORM-Prognose anhaken oder erst mit einem separaten 7-Tage-Testordner / angepasstem Zeitplan starten (op={op_id})."
+        ),
+        Locale::En => format!(
+            "WORM locked-space confirmation required (>={WORM_LOCK_WARN_FREE_QUOTA_PERCENT}% of free NAS quota): {summary}. Tick the confirmation checkbox under the WORM estimate, or start in a separate 7-day trial folder / adjust the schedule (op={op_id})."
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WormEstimateRequest {
+    csrf_token: Option<String>,
+    /// `"job"` (Backup Job editor) or `"wizard"` (Setup Wizard 1).
+    source: Option<String>,
+    editing_id: Option<String>,
+    enabled: Option<bool>,
+    connection_id: Option<String>,
+    engine: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+    instance_name: Option<String>,
+    selection_mode: Option<String>,
+    selected_databases: Option<Vec<String>>,
+    estimated_db_size_gb: Option<u64>,
+    full_interval_hours: Option<u32>,
+    full_hour_utc: Option<u32>,
+    full_minute_utc: Option<u32>,
+    first_full_start_iso: Option<String>,
+    diff_enabled: Option<bool>,
+    diff_interval_hours: Option<u32>,
+    diff_start_hour_utc: Option<u32>,
+    diff_end_hour_utc: Option<u32>,
+    diff_minute_utc: Option<u32>,
+    log_enabled: Option<bool>,
+    log_interval_minutes: Option<u32>,
+    log_offset_minute: Option<u32>,
+    run_weekdays: Option<Vec<u32>>,
+    days_of_month: Option<Vec<u32>>,
+    archive_format: Option<String>,
+    compression_level: Option<u8>,
+    lzlab_codec: Option<String>,
+    lzlab_zstd_level: Option<u8>,
+    recovery_parity_k: Option<u8>,
+    schedule_preset: Option<String>,
+    mode: Option<String>,
+    subdir: Option<String>,
+    quota_gb: Option<u64>,
+    worm_lock_days: Option<u32>,
+    lang: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WormEstimateResponse {
+    ok: bool,
+    summary: String,
+    pct_of_free_quota: u16,
+    exceeds_warn_threshold: bool,
+    exceeds_free_quota: bool,
+    estimated_locked_gb: u64,
+    free_quota_gb: u64,
+    quota_gb: u64,
+}
+
+fn apply_wizard_schedule_preset(
+    legacy_sched: &mut crate::config::ScheduleConfig,
+    engine: DatabaseEngine,
+    preset: &str,
+) -> JobScheduleConfig {
+    let mut job_sched = JobScheduleConfig::default();
+    match preset {
+        "tight" => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            legacy_sched.diff_start_hour_utc = 3;
+            legacy_sched.diff_end_hour_utc = 23;
+            legacy_sched.diff_interval_hours = 2;
+            legacy_sched.diff_minute_utc = 5;
+            legacy_sched.log_interval_minutes = 5;
+            legacy_sched.log_offset_minute = 2;
+            job_sched.full_hour_utc = 1;
+            job_sched.full_minute_utc = 5;
+            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.diff_interval_hours = 2;
+            job_sched.diff_start_hour_utc = 3;
+            job_sched.diff_end_hour_utc = 23;
+            job_sched.diff_minute_utc = 5;
+            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.log_interval_minutes = 5;
+            job_sched.log_offset_minute = 2;
+        }
+        "daily" => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            job_sched.full_hour_utc = 1;
+            job_sched.full_minute_utc = 5;
+            job_sched.diff_enabled = false;
+            job_sched.log_enabled = false;
+        }
+        _ => {
+            legacy_sched.full_hour_utc = 1;
+            legacy_sched.full_minute_utc = 5;
+            legacy_sched.diff_start_hour_utc = 5;
+            legacy_sched.diff_end_hour_utc = 21;
+            legacy_sched.diff_interval_hours = 4;
+            legacy_sched.diff_minute_utc = 5;
+            legacy_sched.log_interval_minutes = 10;
+            legacy_sched.log_offset_minute = 5;
+            job_sched.diff_enabled = engine == DatabaseEngine::MsSql;
+            job_sched.log_enabled = engine == DatabaseEngine::MsSql;
+        }
+    }
+    job_sched
+}
+
+fn render_template<T: Template>(tmpl: T) -> Html<String> {
+    match tmpl.render() {
+        Ok(html) => Html(html),
+        Err(err) => {
+            let escaped = err
+                .to_string()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;");
+            Html(format!(
+                "<h1>Template render error</h1><pre>{escaped}</pre>"
+            ))
+        }
+    }
+}
+
+fn fmt_opt_time(t: Option<DateTime<Utc>>) -> String {
+    t.map_or_else(
+        || "—".to_string(),
+        |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+fn vendor_profile_slug(profile: NasVendorProfile) -> &'static str {
+    match profile {
+        NasVendorProfile::SynologyWriteOnce => "synology_write_once",
+        NasVendorProfile::UbiquitiUniFiEnas => "ubiquiti_unifi_enas",
+        NasVendorProfile::UbiquitiUniFiUnas => "ubiquiti_unifi_unas",
+        NasVendorProfile::TrueNas => "truenas",
+        NasVendorProfile::S3ObjectLock => "s3_object_lock",
+        NasVendorProfile::GenericSmb => "generic_smb",
+        NasVendorProfile::LocalUsbOffline => "local_usb_offline",
+    }
+}
+
+fn parse_vendor_profile(raw: &str) -> NasVendorProfile {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ubiquiti_unifi_enas" => NasVendorProfile::UbiquitiUniFiEnas,
+        "ubiquiti_unifi_unas" => NasVendorProfile::UbiquitiUniFiUnas,
+        "truenas" => NasVendorProfile::TrueNas,
+        "s3_object_lock" => NasVendorProfile::S3ObjectLock,
+        "generic_smb" => NasVendorProfile::GenericSmb,
+        "local_usb_offline" => NasVendorProfile::LocalUsbOffline,
+        _ => NasVendorProfile::SynologyWriteOnce,
+    }
+}
