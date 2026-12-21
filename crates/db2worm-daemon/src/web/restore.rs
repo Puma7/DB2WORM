@@ -1,0 +1,1501 @@
+use super::*;
+
+pub(super) async fn restore_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> impl IntoResponse {
+    let cfg = state.config_arc();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let (flash_msg, flash_err) = state.take_flash(params.flash_id.as_deref());
+    let st = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        render_restore_page(&st, &cfg, &params, locale, theme, flash_msg, flash_err)
+    })
+    .await
+    .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
+}
+
+pub(super) fn render_restore_page(
+    state: &AppState,
+    cfg: &DaemonConfig,
+    params: &UiParams,
+    locale: Locale,
+    theme: Theme,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
+    let chrome = UiChrome::build(locale, theme, cfg.mode);
+
+    // Gather all real databases from cached catalog summaries + configured targets.
+    let summaries = state
+        .catalog
+        .lock()
+        .map(|c| state.cached_database_summaries(&c))
+        .unwrap_or_default();
+
+    let mut db_map: std::collections::BTreeMap<(String, String), RestoreDbOption> =
+        std::collections::BTreeMap::new();
+    let db_id_key = |engine: DatabaseEngine, name: &str| match engine {
+        DatabaseEngine::MsSql => name.to_ascii_lowercase(),
+        DatabaseEngine::PostgreSql => name.to_string(),
+    };
+    for s in summaries {
+        let eng = format!("{:?}", s.engine);
+        let id_key = db_id_key(s.engine, &s.database_name);
+        db_map.insert(
+            (eng.clone(), id_key),
+            RestoreDbOption {
+                name: s.database_name,
+                engine: eng,
+                backup_count: s.backup_count,
+                recoverable_until: fmt_opt_time(s.recoverable_until_utc),
+                selected: false,
+            },
+        );
+    }
+    for d in &cfg.databases {
+        let eng = format!("{:?}", d.engine);
+        let id_key = db_id_key(d.engine, &d.name);
+        db_map
+            .entry((eng.clone(), id_key))
+            .or_insert_with(|| RestoreDbOption {
+                name: d.name.clone(),
+                engine: eng,
+                backup_count: 0,
+                recoverable_until: "—".to_string(),
+                selected: false,
+            });
+    }
+
+    let mut selected_db = params.db.clone().unwrap_or_default().trim().to_string();
+    let requested_engine = params
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Auto-select the first database with real backups when visiting /restore without ?db=...
+    let mut selected_engine = requested_engine.map(str::to_string);
+    if selected_db.is_empty() {
+        if let Some(first_with_backups) = db_map.values().find(|d| d.backup_count > 0) {
+            selected_db = first_with_backups.name.clone();
+            if selected_engine.is_none() {
+                selected_engine = Some(first_with_backups.engine.clone());
+            }
+        } else if let Some(first_any) = db_map.values().next() {
+            selected_db = first_any.name.clone();
+            if selected_engine.is_none() {
+                selected_engine = Some(first_any.engine.clone());
+            }
+        }
+    }
+    let opt_matches_db = |engine_str: &str, opt_name: &str, target_name: &str| {
+        if engine_str.eq_ignore_ascii_case("PostgreSql") {
+            db2worm_core::db_names_match(DatabaseEngine::PostgreSql, opt_name, target_name)
+        } else {
+            db2worm_core::db_names_match(DatabaseEngine::MsSql, opt_name, target_name)
+        }
+    };
+    if selected_engine.is_none() {
+        // When `?db=` omits engine, prefer a colliding entry that actually has backups over an empty one.
+        selected_engine = db_map
+            .values()
+            .find(|d| opt_matches_db(&d.engine, &d.name, &selected_db) && d.backup_count > 0)
+            .or_else(|| {
+                db_map
+                    .values()
+                    .find(|d| opt_matches_db(&d.engine, &d.name, &selected_db))
+            })
+            .map(|d| d.engine.clone());
+    }
+    let available_databases: Vec<RestoreDbOption> = db_map
+        .into_values()
+        .map(|mut opt| {
+            opt.selected = opt_matches_db(&opt.engine, &opt.name, &selected_db)
+                && selected_engine
+                    .as_deref()
+                    .is_none_or(|e| e.eq_ignore_ascii_case(&opt.engine));
+            opt
+        })
+        .collect();
+
+    let stop_at = params.stop_at.clone().unwrap_or_default();
+
+    let mut plan_error = String::new();
+    let mut plan_steps = Vec::new();
+    let mut covered_until = String::new();
+    let mut sql_preview = String::new();
+    let mut recovery_points = Vec::new();
+    let mut timeline_points = Vec::new();
+    let mut earliest_utc = String::new();
+    let mut latest_utc = String::new();
+    let mut is_postgres = false;
+    let mut has_backups = false;
+
+    if !selected_db.is_empty() {
+        let mut rows = state
+            .catalog
+            .lock()
+            .map(|c| {
+                c.list_all_active_for_database(&selected_db)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if let Some(ref eng) = selected_engine {
+            rows.retain(|r| format!("{:?}", r.manifest.engine).eq_ignore_ascii_case(eng));
+        }
+        has_backups = !rows.is_empty();
+        is_postgres = rows
+            .first()
+            .is_some_and(|r| r.manifest.engine == DatabaseEngine::PostgreSql);
+
+        // Sort in-place (avoiding 2x extra Vec<CatalogBackupRow> + Vec<BackupManifest> clones in RAM).
+        rows.sort_by_key(|r| r.manifest.created_at_utc);
+        if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+            let first_ts = first.manifest.created_at_utc;
+            let last_ts = last.manifest.created_at_utc;
+            earliest_utc = first_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+            latest_utc = last_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+        }
+        let parsed_stop_for_match = if stop_at.trim().is_empty() {
+            None
+        } else {
+            DateTime::parse_from_rfc3339(stop_at.trim())
+                .ok()
+                .map(|d| d.with_timezone(&Utc))
+        };
+        let make_point = |r: &db2worm_catalog::CatalogBackupRow| -> RecoveryPointOption {
+            let ts = r.manifest.created_at_utc;
+            // Use `Z` UTC suffix (never `+00:00`) so URL query strings stay unambiguous (#97).
+            let rfc = ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+            let kind = r.manifest.backup_kind.as_str().to_string();
+            let kind_class = match r.manifest.backup_kind {
+                BackupKind::Full => "pt-full",
+                BackupKind::Diff => "pt-diff",
+                BackupKind::Log => "pt-log",
+            }
+            .to_string();
+            let copy_tag = if r.manifest.is_copy_only {
+                " (COPY_ONLY)"
+            } else {
+                ""
+            };
+            let is_selected = (!stop_at.trim().is_empty() && stop_at.trim() == rfc)
+                || parsed_stop_for_match.is_some_and(|p| p == ts);
+            RecoveryPointOption {
+                display_label: format!("[{kind}{copy_tag}] {} UTC", ts.format("%Y-%m-%d %H:%M:%S")),
+                short_time: ts.format("%m-%d %H:%M").to_string(),
+                selected: is_selected,
+                timestamp_url_encoded: percent_encode_query_value(&rfc),
+                timestamp_rfc3339: rfc,
+                kind,
+                kind_class,
+            }
+        };
+        let total_pts = rows.len();
+        let timeline_start = total_pts.saturating_sub(36);
+        timeline_points = rows[timeline_start..].iter().map(make_point).collect();
+        recovery_points = rows.iter().rev().take(200).map(make_point).collect();
+
+        let parsed_stop: Result<Option<DateTime<Utc>>, String> = if stop_at.trim().is_empty() {
+            Ok(None)
+        } else {
+            DateTime::parse_from_rfc3339(stop_at.trim())
+                .map(|d| Some(d.with_timezone(&Utc)))
+                .map_err(|e| format!("Invalid RFC3339 UTC timestamp: {e}"))
+        };
+
+        let manifests: Vec<_> = rows.into_iter().map(|r| r.manifest).collect();
+        match parsed_stop {
+            Err(err) => plan_error = err,
+            Ok(target_utc) => {
+                if is_postgres {
+                    match select_latest_postgres_manifest(&manifests, target_utc) {
+                        Ok(manifest) => {
+                            covered_until = manifest.created_at_utc.to_rfc3339();
+                            plan_steps.push(PlanStepView {
+                                kind: manifest.backup_kind.as_str().to_string(),
+                                finished_utc: manifest
+                                    .created_at_utc
+                                    .format("%Y-%m-%d %H:%M:%S")
+                                    .to_string(),
+                                archive: manifest.archive_file_name.clone(),
+                                codec_badge: format_manifest_codec_badge(Some(manifest)),
+                            });
+                            let test_db = format!("{}_RestoreTest", manifest.database_name);
+                            let safe_db = sanitize_identifier(&manifest.database_name);
+                            let dump_rel = format!(
+                                "./restore-kit/pg_{}/{}",
+                                manifest.backup_id, manifest.original_file_name
+                            );
+                            let globals = format!(
+                                "./restore-kit/pg_{}/{safe_db}_globals.sql",
+                                manifest.backup_id
+                            );
+                            let has_globals = matches!(
+                                manifest.pg_globals_status,
+                                Some(
+                                    PgGlobalsStatus::Included
+                                        | PgGlobalsStatus::IncludedNoRolePasswords
+                                )
+                            );
+                            let uses_lzlab = manifest.archive_codec
+                                == Some(db2worm_core::ArchiveCodec::LzLabV1)
+                                || manifest.recovery_sidecar.is_some();
+                            let prep_cmd = build_restore_prepare_cli_command(
+                                cfg,
+                                &cfg.storage.subdir,
+                                &manifest.database_name,
+                                true,
+                                manifest.source_id.as_deref(),
+                                &test_db,
+                                false,
+                                target_utc,
+                                "./restore-kit",
+                                uses_lzlab,
+                            );
+                            let rendered = generate_postgres_restore_script(
+                                &test_db,
+                                false,
+                                &dump_rel,
+                                has_globals.then_some(globals.as_str()),
+                            )
+                            .unwrap_or_else(|e| format!("# error: {e}"));
+                            sql_preview = format!(
+                                "# Step 1: Extract & verify native dump from WORM storage:\n#   {prep_cmd}\n\n{rendered}"
+                            );
+                        }
+                        Err(err) => plan_error = err.to_string(),
+                    }
+                } else {
+                    // Use the single shared MS SQL chain planner & script renderer (native extracted paths,
+                    // local-TZ STOPAT, WITH MOVE, and db2worm-restore prepare instructions — never `.7z` paths, #21)!
+                    match build_mssql_plan_from_manifests(&manifests, target_utc) {
+                        Ok(plan) => {
+                            covered_until = plan.covered_until_utc.to_rfc3339();
+                            let test_db = format!("{}_RestoreTest", plan.database_name);
+                            let mut native_steps = Vec::with_capacity(plan.steps.len());
+                            let mut chain_uses_lzlab = false;
+                            let mut chain_source_id: Option<&str> = None;
+                            for (idx, step) in plan.steps.iter().enumerate() {
+                                let matched = manifests
+                                    .iter()
+                                    .find(|m| m.archive_file_name == step.file_path);
+                                if let Some(m) = matched {
+                                    if m.archive_codec == Some(db2worm_core::ArchiveCodec::LzLabV1)
+                                        || m.recovery_sidecar.is_some()
+                                    {
+                                        chain_uses_lzlab = true;
+                                    }
+                                    if chain_source_id.is_none() {
+                                        chain_source_id = m.source_id.as_deref();
+                                    }
+                                }
+                                plan_steps.push(PlanStepView {
+                                    kind: step.backup_kind.as_str().to_string(),
+                                    finished_utc: step
+                                        .backup_finish_utc
+                                        .format("%Y-%m-%d %H:%M:%S")
+                                        .to_string(),
+                                    archive: step.file_path.clone(),
+                                    codec_badge: format_manifest_codec_badge(matched),
+                                });
+                                let native_path = if let Some(m) = matched {
+                                    format!(
+                                        r"C:\DB2WORM-Restore\step_{idx:03}_{}\{}",
+                                        m.backup_id, m.original_file_name
+                                    )
+                                } else {
+                                    format!(r"C:\DB2WORM-Restore\step_{idx:03}\{}", step.file_path)
+                                };
+                                native_steps.push((step.backup_kind, native_path));
+                            }
+                            let first_full = plan.steps.first();
+                            let per_step_logical_files: Vec<Vec<_>> =
+                                plan.steps.iter().map(|s| s.logical_files.clone()).collect();
+                            let use_checksum = plan
+                                .steps
+                                .iter()
+                                .all(|s| s.has_backup_checksums.unwrap_or(true));
+                            let offset_windows: Vec<_> = plan
+                                .steps
+                                .iter()
+                                .map(|s| {
+                                    (
+                                        s.backup_start_utc,
+                                        s.backup_finish_utc,
+                                        s.server_utc_offset_minutes,
+                                    )
+                                })
+                                .collect();
+                            let (stopat_offset, dst_ambiguous) =
+                                db2worm_core::select_stopat_offset_minutes(
+                                    &offset_windows,
+                                    target_utc,
+                                    None,
+                                );
+                            let rendered = generate_mssql_restore_script_with_options(
+                                &test_db,
+                                &native_steps,
+                                &MsSqlRestoreScriptOptions {
+                                    allow_overwrite: false,
+                                    stop_at_utc: target_utc,
+                                    server_utc_offset_minutes: stopat_offset,
+                                    logical_files: first_full
+                                        .map(|s| s.logical_files.as_slice())
+                                        .unwrap_or(&[]),
+                                    per_step_logical_files: &per_step_logical_files,
+                                    relocate_data_dir: None,
+                                    use_checksum,
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap_or_else(|e| format!("-- error: {e}"));
+                            let dst_warn = if dst_ambiguous {
+                                "-- WARNING: target timestamp falls between backup steps spanning a DST transition; verify local STOPAT or re-run db2worm-restore with --server-tz-offset.\n"
+                            } else {
+                                ""
+                            };
+                            let prep_cmd = build_restore_prepare_cli_command(
+                                cfg,
+                                &cfg.storage.subdir,
+                                &plan.database_name,
+                                false,
+                                chain_source_id,
+                                &test_db,
+                                false,
+                                target_utc,
+                                r"C:\DB2WORM-Restore",
+                                chain_uses_lzlab,
+                            );
+                            sql_preview = format!(
+                                "{dst_warn}-- Step 1: Extract & verify native files using:\n--   {prep_cmd}\n\n{rendered}"
+                            );
+                        }
+                        Err(err) => plan_error = err.to_string(),
+                    }
+                }
+            }
+        }
+    }
+
+    let (heading_restore, btn_calculate, heading_chain) = match locale {
+        Locale::En => (
+            "Point-in-Time Restore Assistant",
+            "Calculate Chain",
+            "Verified Chain",
+        ),
+        Locale::De => (
+            "Zeitpunkt-Wiederherstellung",
+            "Kette berechnen",
+            "Geprüfte Kette",
+        ),
+    };
+
+    let has_custom_stop_at =
+        !stop_at.trim().is_empty() && !recovery_points.iter().any(|pt| pt.selected);
+    let vault_snap = SecretVault::load(&cfg.data_dir).unwrap_or_default();
+
+    render_template(RestoreTemplate {
+        is_de: locale == Locale::De,
+        lang: chrome.lang,
+        theme: chrome.theme,
+        alt_theme: chrome.alt_theme,
+        theme_toggle_label: chrome.theme_toggle_label,
+        mode_label: chrome.mode_label,
+        nav_overview: chrome.nav_overview,
+        nav_jobs: chrome.nav_jobs,
+        nav_restore: chrome.nav_restore,
+        nav_history: chrome.nav_history,
+        nav_settings: chrome.nav_settings,
+        css_version: chrome.css_version,
+        current_path: "/restore".to_string(),
+        page_title: if locale == Locale::De {
+            "Wiederherstellung"
+        } else {
+            "Restore"
+        }
+        .to_string(),
+        heading_restore: heading_restore.to_string(),
+        btn_calculate: btn_calculate.to_string(),
+        heading_chain: heading_chain.to_string(),
+        selected_db_url: percent_encode_query_value(&selected_db),
+        selected_engine: selected_engine.unwrap_or_default(),
+        stop_at,
+        has_custom_stop_at,
+        default_worm_subdir: cfg.storage.subdir.clone(),
+        covered_until,
+        plan_error,
+        plan_steps,
+        sql_preview,
+        available_databases,
+        recovery_points,
+        timeline_points,
+        earliest_utc,
+        latest_utc,
+        is_postgres,
+        has_backups,
+        restore_tasks: build_restore_task_views(cfg, locale),
+        connections: build_connection_views_with_vault(cfg, &vault_snap),
+        jobs: cfg
+            .jobs
+            .iter()
+            .map(|j| JobOptionView {
+                id: j.id.clone(),
+                name: j.name.clone(),
+            })
+            .collect(),
+        csrf_token: state.csrf_token.clone(),
+        auth_active: state.admin_token.is_some(),
+        status_message,
+        status_is_error,
+    })
+}
+
+pub(super) async fn render_restore_page_async(
+    state: Arc<AppState>,
+    cfg: DaemonConfig,
+    params: UiParams,
+    locale: Locale,
+    theme: Theme,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
+    tokio::task::spawn_blocking(move || {
+        render_restore_page(
+            &state,
+            &cfg,
+            &params,
+            locale,
+            theme,
+            status_message,
+            status_is_error,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
+}
+
+pub(super) async fn restore_test_action_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
+    let cfg = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let enabled_dbs = cfg.databases.iter().any(|d| d.enabled);
+    let enabled_jobs: Vec<String> = cfg
+        .jobs
+        .iter()
+        .filter(|j| j.enabled)
+        .map(|j| j.id.clone())
+        .collect();
+    let mut op_ids = Vec::new();
+    for job_id in &enabled_jobs {
+        op_ids.push(
+            state
+                .coordinator
+                .spawn_named_job(
+                    Arc::clone(&state),
+                    job_id.clone(),
+                    ScheduledAction::RestoreTest,
+                )
+                .to_string(),
+        );
+    }
+    if enabled_dbs || enabled_jobs.is_empty() {
+        op_ids.push(
+            state
+                .coordinator
+                .spawn_action(Arc::clone(&state), ScheduledAction::RestoreTest)
+                .to_string(),
+        );
+    }
+    let has_targets = enabled_dbs || !enabled_jobs.is_empty();
+    let first_op = op_ids.first().cloned().unwrap_or_default();
+    let msg = if has_targets {
+        if op_ids.len() == 1 {
+            format!(
+                "Restore test started in background (op={first_op}). Track live progress at /jobs/{first_op}."
+            )
+        } else {
+            format!(
+                "{} restore test(s) started in background (ops={}). Track live progress at /jobs/{first_op}.",
+                op_ids.len(),
+                op_ids.join(", ")
+            )
+        }
+    } else {
+        format!(
+            "Restore test dispatched in background (op={first_op}, status: /jobs/{first_op}) — Warning: No enabled databases or backup jobs configured."
+        )
+    };
+    let flash_id = state.push_flash(msg, !has_targets);
+    build_prg_redirect("/settings", ui_locale, ui_theme, &flash_id, None)
+}
+
+pub(super) async fn reconstruct_action_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
+    let cfg = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+
+    // Run catalog reconstruction on the daemon-owned JobCoordinator so browser disconnects never
+    // abort NAS scans and errors are redacted before logging (#119, #126).
+    let recon_op_id = state.coordinator.spawn_serialized_task(
+        Arc::clone(&state),
+        ScheduledAction::RestoreTest,
+        "catalog:reconstruct".to_string(),
+        move |bg_state, bg_op_id| async move {
+            let bg_cfg = bg_state.config_snapshot();
+            let smb_pw = resolve_secret(&bg_cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+            let result: Result<usize, String> = async {
+                check_network_gate(&bg_cfg)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let backend = open_configured_storage(&bg_cfg, smb_pw.as_ref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let diag_res = reconstruct_all_timelines_with_diagnostics(
+                    backend.as_ref(),
+                    &bg_cfg.storage.subdir,
+                )
+                .await
+                .map_err(|e| e.to_string());
+                let _ = backend.close().await;
+                let diag = diag_res?;
+                let root = normalize_rel_path(&bg_cfg.storage.subdir).map_err(|e| e.to_string())?;
+                let target_id = bg_cfg.storage.target_id.clone();
+                let st_bg = Arc::clone(&bg_state);
+                let imported = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                    let mut items = Vec::new();
+                    for tl in &diag.timelines {
+                        let fallback_db_dir =
+                            join_rel(&root, &sanitize_identifier(&tl.database_name));
+                        for m in &tl.manifests {
+                            let rel = if let Some(dir) = tl.manifest_dirs.get(&m.backup_id) {
+                                join_rel(dir, &m.archive_file_name)
+                            } else {
+                                let tier_dir = join_rel(&fallback_db_dir, m.backup_kind.as_str());
+                                join_rel(&tier_dir, &m.archive_file_name)
+                            };
+                            items.push((rel, m));
+                        }
+                    }
+                    let batch: Vec<(&str, &str, &db2worm_core::BackupManifest)> = items
+                        .iter()
+                        .map(|(rel, m)| (target_id.as_str(), rel.as_str(), *m))
+                        .collect();
+                    let cat = st_bg.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                    let count = cat
+                        .record_backups_batch(&batch)
+                        .map_err(|e| e.to_string())?;
+                    let _ = cat.record_audit_event(&AuditEvent::success(
+                        bg_op_id,
+                        "catalog.reconstruct",
+                        format!("Reconstructed {count} backup manifest(s) from NAS"),
+                    ));
+                    Ok(count)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                Ok(imported)
+            }
+            .await;
+
+            match result {
+                Ok(count) => ActionRunSummary {
+                    operation_id: bg_op_id,
+                    action: ScheduledAction::RestoreTest,
+                    succeeded_dbs: vec![format!("reconstructed:{count}")],
+                    failed_dbs: Vec::new(),
+                    preflight_warnings: Vec::new(),
+                    alert_decision: "catalog_reconstructed".to_string(),
+                    dead_man_pinged: false,
+                },
+                Err(raw_err) => {
+                    let safe_err = redact_secret(&raw_err, smb_pw.as_ref());
+                    if let Ok(cat) = bg_state.catalog.lock() {
+                        let _ = cat.record_audit_event(&AuditEvent::failure(
+                            bg_op_id,
+                            "catalog.reconstruct",
+                            "E_CATALOG_RECONSTRUCT",
+                            safe_err.clone(),
+                        ));
+                    }
+                    ActionRunSummary {
+                        operation_id: bg_op_id,
+                        action: ScheduledAction::RestoreTest,
+                        succeeded_dbs: Vec::new(),
+                        failed_dbs: vec![("catalog".to_string(), safe_err)],
+                        preflight_warnings: Vec::new(),
+                        alert_decision: "catalog_reconstruct_failed".to_string(),
+                        dead_man_pinged: false,
+                    }
+                }
+            }
+        },
+    );
+
+    let msg = match ui_locale {
+        Locale::De => format!(
+            "Katalog-Rekonstruktion vom NAS im Hintergrund gestartet (op={recon_op_id}). Status unter /jobs/{recon_op_id} oder Verlauf."
+        ),
+        Locale::En => format!(
+            "Catalog reconstruction from NAS started in background (op={recon_op_id}). Track progress at /jobs/{recon_op_id} or History."
+        ),
+    };
+    render_settings_page_async(cfg, Arc::clone(&state), ui_locale, ui_theme, msg, false)
+        .await
+        .into_response()
+}
+
+pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTaskView> {
+    let sb_state = StandbyStateStore::load(&cfg.data_dir);
+    cfg.restore_tasks
+        .iter()
+        .map(|t| {
+            let conn = cfg
+                .connections
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(&t.target_connection_id));
+            let conn_name = conn
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| t.target_connection_id.clone());
+            let is_mssql = conn.is_some_and(|c| c.engine == DatabaseEngine::MsSql);
+            let mode = match t.restore_mode {
+                RestoreMirrorMode::Recovery => "recovery",
+                RestoreMirrorMode::NoRecovery => "no_recovery",
+                RestoreMirrorMode::Standby => "standby",
+            }
+            .to_string();
+            let can_promote = is_mssql
+                && matches!(
+                    t.restore_mode,
+                    RestoreMirrorMode::NoRecovery | RestoreMirrorMode::Standby
+                );
+            let checkdb_hour_label = if !t.verify_checkdb {
+                match locale {
+                    Locale::De => "Aus".to_string(),
+                    Locale::En => "Off".to_string(),
+                }
+            } else if let Some(h) = t.checkdb_hour_utc {
+                format!("{h:02}:00 UTC")
+            } else {
+                match locale {
+                    Locale::De => "Nach jedem FULL".to_string(),
+                    Locale::En => "After every FULL".to_string(),
+                }
+            };
+            let entries = sb_state.entries_for_task(&t.id);
+            let last_sync_label =
+                fmt_opt_time(entries.iter().filter_map(|e| e.last_sync_utc).max());
+            let covered_until_label =
+                fmt_opt_time(entries.iter().filter_map(|e| e.covered_until_utc).min());
+            let total_entries = entries.len();
+            let passed_count = entries
+                .iter()
+                .filter(|e| e.last_checkdb_passed == Some(true))
+                .count();
+            let any_checkdb_failed = entries.iter().any(|e| e.last_checkdb_passed == Some(false));
+            let all_checkdb_passed = total_entries > 0 && passed_count == total_entries;
+            let last_checkdb_time = if any_checkdb_failed {
+                entries
+                    .iter()
+                    .filter(|e| e.last_checkdb_passed == Some(false))
+                    .filter_map(|e| e.last_checkdb_utc)
+                    .max()
+            } else {
+                entries.iter().filter_map(|e| e.last_checkdb_utc).min()
+            };
+            let (last_checkdb_badge_class, last_checkdb_label) = if any_checkdb_failed {
+                (
+                    "badge-err".to_string(),
+                    match locale {
+                        Locale::De => {
+                            format!("CHECKDB FEHLER ({})", fmt_opt_time(last_checkdb_time))
+                        }
+                        Locale::En => {
+                            format!("CHECKDB FAILED ({})", fmt_opt_time(last_checkdb_time))
+                        }
+                    },
+                )
+            } else if all_checkdb_passed {
+                (
+                    "badge-ok".to_string(),
+                    format!("CHECKDB OK ({})", fmt_opt_time(last_checkdb_time)),
+                )
+            } else if passed_count > 0 {
+                (
+                    "badge-warn".to_string(),
+                    match locale {
+                        Locale::De => format!("CHECKDB TEILWEISE ({passed_count}/{total_entries})"),
+                        Locale::En => format!("CHECKDB PARTIAL ({passed_count}/{total_entries})"),
+                    },
+                )
+            } else {
+                (
+                    "badge-info".to_string(),
+                    match locale {
+                        Locale::De => "Noch nicht geprüft".to_string(),
+                        Locale::En => "Not verified yet".to_string(),
+                    },
+                )
+            };
+            let last_error = entries
+                .iter()
+                .filter_map(|e| {
+                    e.last_error
+                        .as_deref()
+                        .map(|err| format!("[{}] {err}", e.target_database))
+                })
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" | ");
+
+            RestoreTaskView {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                enabled: t.enabled,
+                source_job_id: t.source_job_id.clone().unwrap_or_default(),
+                source_database: t.source_database.clone(),
+                source_worm_subdir: t.source_worm_subdir.clone(),
+                target_connection_id: t.target_connection_id.clone(),
+                target_connection_name: conn_name,
+                target_database_name: t.target_database_name.clone().unwrap_or_default(),
+                restore_mode: mode,
+                relocate_data_dir: t
+                    .relocate_data_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                overwrite_existing: t.overwrite_existing,
+                run_after_backup: t.run_after_backup,
+                poll_interval_minutes: t.poll_interval_minutes,
+                verify_checkdb: t.verify_checkdb,
+                checkdb_hour_input: t
+                    .checkdb_hour_utc
+                    .map(|h| h.to_string())
+                    .unwrap_or_default(),
+                checkdb_hour_label,
+                last_sync_label,
+                covered_until_label,
+                last_checkdb_badge_class,
+                last_checkdb_label,
+                last_error,
+                can_promote,
+            }
+        })
+        .collect()
+}
+
+pub(super) async fn save_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<UiParams>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
+    let get_s = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let get_b = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1")
+    };
+    let name = get_s("name").unwrap_or_else(|| "Standby Mirror Task".to_string());
+    let explicit_id = get_s("editing_id").or_else(|| get_s("id"));
+    let is_creating = explicit_id.is_none();
+    let id = explicit_id.unwrap_or_else(|| slugify_id(&name));
+    if is_creating
+        && current
+            .restore_tasks
+            .iter()
+            .any(|t| t.id.eq_ignore_ascii_case(&id))
+    {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!(
+                "Rejected restore task: a task with id '{id}' already exists. Edit it or choose a distinct name (op={op_id})."
+            ),
+            true,
+        )
+        .await
+        .into_response();
+    }
+    let checkdb_hour_utc = match get_s("checkdb_hour_utc") {
+        None => None,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(h) => Some(h),
+            Err(_) => {
+                return render_restore_page_async(
+                    Arc::clone(&state),
+                    current,
+                    UiParams::default(),
+                    ui_locale,
+                    ui_theme,
+                    format!(
+                        "Rejected restore task: checkdb_hour_utc must be an integer 0..23 or blank (op={op_id})."
+                    ),
+                    true,
+                )
+                .await
+                .into_response();
+            }
+        },
+    };
+    let poll_interval_minutes = match get_s("poll_interval_minutes") {
+        None => 0,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(m) => m,
+            Err(_) => {
+                return render_restore_page_async(
+                    Arc::clone(&state),
+                    current,
+                    UiParams::default(),
+                    ui_locale,
+                    ui_theme,
+                    format!(
+                        "Rejected restore task: poll_interval_minutes must be a non-negative integer (op={op_id})."
+                    ),
+                    true,
+                )
+                .await
+                .into_response();
+            }
+        },
+    };
+    let task = RestoreMirrorTaskConfig {
+        id: id.clone(),
+        name: name.clone(),
+        enabled: get_b("enabled"),
+        source_job_id: get_s("source_job_id"),
+        source_database: get_s("source_database").unwrap_or_else(|| "*".to_string()),
+        source_worm_subdir: extract_urlencoded_field(&body, "source_worm_subdir")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| current.storage.subdir.clone()),
+        target_connection_id: get_s("target_connection_id").unwrap_or_default(),
+        target_database_name: get_s("target_database_name"),
+        restore_mode: RestoreMirrorMode::parse_or_default(
+            get_s("restore_mode").as_deref(),
+            RestoreMirrorMode::Recovery,
+        ),
+        relocate_data_dir: get_s("relocate_data_dir").map(PathBuf::from),
+        overwrite_existing: get_b("overwrite_existing"),
+        run_after_backup: get_b("run_after_backup"),
+        poll_interval_minutes,
+        verify_checkdb: get_b("verify_checkdb"),
+        checkdb_hour_utc,
+    };
+    if task.enabled
+        && let Some(target_conn) = current
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id) && c.enabled)
+        && let Some(reason) = hotspare_collides_with_backup_source(
+            &current,
+            target_conn,
+            &task.source_database,
+            task.target_database_name.as_deref(),
+        )
+    {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Rejected restore task: {reason} (op={op_id})"),
+            true,
+        )
+        .await
+        .into_response();
+    }
+    let mut candidate = current.clone();
+    candidate
+        .restore_tasks
+        .retain(|t| !t.id.eq_ignore_ascii_case(&id));
+    candidate.restore_tasks.push(task);
+
+    let redirect_loc = format!(
+        "/restore?lang={}&theme={}#section-standby",
+        ui_locale.code(),
+        ui_theme.as_str()
+    );
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
+        Ok(()) => {
+            state.replace_config(candidate.clone());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "restore_tasks.save",
+                    format!("Saved standby restore task '{name}' (id={id})"),
+                ));
+            }
+            (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
+        }
+        Err(err) => render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Rejected restore task: {err} (op={op_id})"),
+            true,
+        )
+        .await
+        .into_response(),
+    }
+}
+
+pub(super) async fn toggle_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<UiParams>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let current = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
+    let mut candidate = current.clone();
+    let Some(task) = candidate
+        .restore_tasks
+        .iter_mut()
+        .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
+    else {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Standby restore task '{id}' not found (op={op_id})."),
+            true,
+        )
+        .await
+        .into_response();
+    };
+    task.enabled = !task.enabled;
+    let new_enabled = task.enabled;
+    let redirect_loc = format!(
+        "/restore?lang={}&theme={}#section-standby",
+        ui_locale.code(),
+        ui_theme.as_str()
+    );
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
+        Ok(()) => {
+            state.replace_config(candidate);
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "restore_tasks.toggle",
+                    format!("Toggled standby restore task '{id}' enabled={new_enabled}"),
+                ));
+            }
+            (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
+        }
+        Err(err) => render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Failed to update restore task '{id}': {err} (op={op_id})"),
+            true,
+        )
+        .await
+        .into_response(),
+    }
+}
+
+pub(super) async fn delete_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<UiParams>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let current = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
+    let mut candidate = current.clone();
+    candidate
+        .restore_tasks
+        .retain(|t| !t.id.eq_ignore_ascii_case(id.trim()));
+    let redirect_loc = format!(
+        "/restore?lang={}&theme={}#section-standby",
+        ui_locale.code(),
+        ui_theme.as_str()
+    );
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
+        Ok(()) => {
+            state.replace_config(candidate);
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "restore_tasks.delete",
+                format!("Deleted standby restore task '{id}'"),
+            ));
+            (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
+        }
+        Err(err) => render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Failed to delete restore task '{id}': {err} (op={op_id})"),
+            true,
+        )
+        .await
+        .into_response(),
+    }
+}
+
+pub(super) async fn run_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    dispatch_restore_task_action(state, headers, params, body, false).await
+}
+
+pub(super) async fn verify_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    dispatch_restore_task_action(state, headers, params, body, true).await
+}
+
+pub(super) async fn dispatch_restore_task_action(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    params: UiParams,
+    body: String,
+    force_verify: bool,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let cfg = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let Some(task) = cfg
+        .restore_tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
+        .cloned()
+    else {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            cfg,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Standby restore task '{id}' not found."),
+            true,
+        )
+        .await
+        .into_response();
+    };
+    if let Some(target_conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+        && let Some(reason) = hotspare_collides_with_backup_source(
+            &cfg,
+            target_conn,
+            &task.source_database,
+            task.target_database_name.as_deref(),
+        )
+    {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            cfg,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Refused running restore task '{}': {reason}", task.name),
+            true,
+        )
+        .await
+        .into_response();
+    }
+    let op_id =
+        state
+            .coordinator
+            .spawn_standby_task(Arc::clone(&state), task.id.clone(), force_verify);
+    let msg = match (ui_locale, force_verify) {
+        (Locale::De, false) => format!(
+            "Warm-Standby-Sync für '{}' im Hintergrund gestartet (op={op_id}). Status unter /jobs/{op_id} oder Verlauf.",
+            task.name
+        ),
+        (Locale::En, false) => format!(
+            "Warm-Standby sync for '{}' started in background (op={op_id}). Track progress under /jobs/{op_id} or History.",
+            task.name
+        ),
+        (Locale::De, true) => format!(
+            "Isolierter Restore- & DBCC-CHECKDB-Lauf für '{}' im Hintergrund gestartet (op={op_id}). Prüfe das Ergebnis im Verlauf oder auf dem Dashboard.",
+            task.name
+        ),
+        (Locale::En, true) => format!(
+            "Isolated Restore + DBCC CHECKDB run for '{}' started in background (op={op_id}). Check results in History or Dashboard.",
+            task.name
+        ),
+    };
+    let flash_id = state.push_flash(msg, false);
+    build_prg_redirect("/restore", ui_locale, ui_theme, &flash_id, None)
+}
+
+pub(super) async fn promote_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let confirm = extract_urlencoded_field(&body, "confirm_promote")
+        .as_deref()
+        .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    let target_db = extract_urlencoded_field(&body, "target_db")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cfg = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+
+    if !confirm {
+        let msg = match ui_locale {
+            Locale::De => format!(
+                "Notfall-Failover abgebrochen: Bitte bestätige die Sicherheits-Checkbox, bevor die Warm-Standby-Datenbank ONLINE geschaltet wird (op={op_id})."
+            ),
+            Locale::En => format!(
+                "Emergency Failover cancelled: check the confirmation box before promoting the warm-standby database ONLINE (op={op_id})."
+            ),
+        };
+        return render_restore_page_async(
+            Arc::clone(&state),
+            cfg,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            msg,
+            true,
+        )
+        .await
+        .into_response();
+    }
+
+    if !cfg
+        .restore_tasks
+        .iter()
+        .any(|t| t.id.eq_ignore_ascii_case(id.trim()))
+    {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            cfg,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Standby restore task '{id}' not found (op={op_id})."),
+            true,
+        )
+        .await
+        .into_response();
+    }
+
+    // Dispatch Emergency Failover promote onto JobCoordinator so tab close never interrupts
+    // WITH RECOVERY, execution_lock prevents races with sync polls, and task.enabled is
+    // automatically disabled upon successful promotion (#113, #126).
+    let task_id_bg = id.clone();
+    let target_db_bg = target_db.clone();
+    let promo_op_id = state.coordinator.spawn_serialized_task(
+        Arc::clone(&state),
+        ScheduledAction::RestoreTest,
+        format!("promote:{}", id.trim().to_ascii_lowercase()),
+        move |bg_state, bg_op_id| async move {
+            let snap = bg_state.config_snapshot();
+            let summary = promote_standby_mirror_task(
+                &snap,
+                &bg_state.catalog,
+                &task_id_bg,
+                target_db_bg.as_deref(),
+                bg_op_id,
+            )
+            .await;
+
+            // Auto-disable task.enabled = false under config_write_lock when all databases in the
+            // task have been promoted so scheduled standby syncs cannot resume against production (#113).
+            if summary.failed_dbs.is_empty() && !summary.promoted_dbs.is_empty() {
+                let should_disable = match StandbyStateStore::load_checked(&snap.data_dir) {
+                    Ok(sb_state) => {
+                        let task_entries = sb_state.entries_for_task(&task_id_bg);
+                        let is_wildcard = snap
+                            .restore_tasks
+                            .iter()
+                            .find(|t| t.id.eq_ignore_ascii_case(task_id_bg.trim()))
+                            .is_some_and(|t| t.source_database.trim() == "*");
+                        target_db_bg.is_none()
+                            || (!is_wildcard
+                                && !task_entries.is_empty()
+                                && task_entries.iter().all(|e| e.promoted_at_utc.is_some()))
+                    }
+                    Err(err) => {
+                        tracing::warn!(task_id = %task_id_bg, error = %err, "Failed loading standby_state.json for auto-disable check (#14)");
+                        target_db_bg.is_none()
+                    }
+                };
+                if should_disable {
+                    let _cfg_guard = bg_state.config_write_lock.lock().await;
+                    let mut fresh = bg_state.config_snapshot();
+                    if let Some(t) = fresh
+                        .restore_tasks
+                        .iter_mut()
+                        .find(|t| t.id.eq_ignore_ascii_case(task_id_bg.trim()))
+                        && t.enabled
+                    {
+                        t.enabled = false;
+                        if save_config_async(fresh.clone(), bg_state.config_path.clone())
+                            .await
+                            .is_ok()
+                        {
+                            bg_state.replace_config(fresh);
+                            if let Ok(cat) = bg_state.catalog.lock() {
+                                let _ = cat.record_audit_event(&AuditEvent::success(
+                                    bg_op_id,
+                                    "restore_tasks.promoted_disabled",
+                                    format!(
+                                        "Automatically disabled standby task '{}' after failover promotion",
+                                        task_id_bg
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let failed_empty = summary.failed_dbs.is_empty();
+            ActionRunSummary {
+                operation_id: bg_op_id,
+                action: ScheduledAction::RestoreTest,
+                succeeded_dbs: summary.promoted_dbs,
+                failed_dbs: summary.failed_dbs,
+                preflight_warnings: Vec::new(),
+                alert_decision: if failed_empty {
+                    "standby_promoted".to_string()
+                } else {
+                    "standby_promote_failed".to_string()
+                },
+                dead_man_pinged: false,
+            }
+        },
+    );
+
+    let msg = match ui_locale {
+        Locale::De => format!(
+            "Notfall-Failover (WITH RECOVERY) für '{}' im Hintergrund gestartet (op={promo_op_id}). Status unter /jobs/{promo_op_id} oder Verlauf.",
+            id
+        ),
+        Locale::En => format!(
+            "Emergency Failover (WITH RECOVERY) for '{}' started in background (op={promo_op_id}). Track progress at /jobs/{promo_op_id} or History.",
+            id
+        ),
+    };
+    let flash_id = state.push_flash(msg, false);
+    build_prg_redirect("/restore", ui_locale, ui_theme, &flash_id, None)
+}
+
+pub(super) async fn preview_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewRestoreTaskRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let Some(task) = cfg
+        .restore_tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(req.task_id.trim()))
+        .cloned()
+    else {
+        return Json(PreviewRestoreTaskResponse {
+            ok: false,
+            plan: None,
+            error: Some(format!("Restore task '{}' not found.", req.task_id)),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    };
+    let Some(target_conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+        .cloned()
+    else {
+        return Json(PreviewRestoreTaskResponse {
+            ok: false,
+            plan: None,
+            error: Some(format!(
+                "Target DBMS connection '{}' not found.",
+                task.target_connection_id
+            )),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    };
+
+    // Prefer live WORM manifest scan so dedicated Warm-Standby Server B (empty SQLite) works
+    // identically to Server A; fall back to local catalog (offloaded via spawn_blocking) if needed (#126).
+    // Preserve explicit empty `source_worm_subdir` (`""` = share root, matching live sync & #72).
+    let subdir = task.source_worm_subdir.trim().to_string();
+    let dd_smb = cfg.data_dir.clone();
+    let smb_pw =
+        tokio::task::spawn_blocking(move || resolve_secret(&dd_smb, "DB2WORM_SMB_PASSWORD"))
+            .await
+            .ok()
+            .flatten();
+    let mut manifests: Vec<db2worm_core::BackupManifest> = Vec::new();
+    let mut worm_err: Option<String> = None;
+    match check_network_gate(&cfg).await {
+        Ok(_) => match open_configured_storage(&cfg, smb_pw.as_ref()).await {
+            Ok(backend) => {
+                match reconstruct_all_timelines(backend.as_ref(), &subdir).await {
+                    Ok(timelines) => {
+                        for tl in timelines {
+                            manifests.extend(tl.manifests);
+                        }
+                    }
+                    Err(err) => {
+                        worm_err = Some(redact_secret(&err.to_string(), smb_pw.as_ref()));
+                    }
+                }
+                let _ = backend.close().await;
+            }
+            Err(err) => {
+                worm_err = Some(redact_secret(&err.to_string(), smb_pw.as_ref()));
+            }
+        },
+        Err(err) => {
+            worm_err = Some(err.to_string());
+        }
+    }
+    if manifests.is_empty() {
+        let st_bg = Arc::clone(&state);
+        let target_id_filter = cfg.storage.target_id.clone();
+        let subdir_filter = subdir.clone();
+        manifests = tokio::task::spawn_blocking(move || {
+            st_bg
+                .catalog
+                .lock()
+                .map(|c| {
+                    c.list_backups(None, usize::MAX)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|r| {
+                            r.target_id.eq_ignore_ascii_case(&target_id_filter)
+                                && rel_path_within_subdir(&r.rel_path, &subdir_filter)
+                        })
+                        .map(|r| r.manifest)
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+    }
+    if manifests.is_empty()
+        && let Some(err_msg) = worm_err
+    {
+        return Json(PreviewRestoreTaskResponse {
+            ok: false,
+            plan: None,
+            error: Some(format!("WORM scan failed: {err_msg}")),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    match build_standby_restore_plan(&task, &target_conn, &manifests) {
+        Ok(plan) => {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "restore_tasks.preview",
+                    format!(
+                        "Computed standby mirror plan for '{}' -> {} ({:?})",
+                        plan.source_database, plan.target_database, plan.restore_mode
+                    ),
+                ));
+            }
+            Json(PreviewRestoreTaskResponse {
+                ok: true,
+                plan: Some(plan),
+                error: None,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Err(err) => Json(PreviewRestoreTaskResponse {
+            ok: false,
+            plan: None,
+            error: Some(err),
+            operation_id: op_id.to_string(),
+        })
+        .into_response(),
+    }
+}
+
+// ============================================================================
+// Guided 3-Wizard Setup Hub (/setup & /api/wizard/...)
+// ============================================================================
