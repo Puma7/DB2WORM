@@ -2891,7 +2891,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                         .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
                     steps,
                     total_archive_bytes: m.archive_size_bytes,
-                    limitation: None,
+                    limitation: postgres_logical_fallback_warning(&manifests, target_utc, m),
                     restore_script: script,
                     cli_command,
                     error: None,

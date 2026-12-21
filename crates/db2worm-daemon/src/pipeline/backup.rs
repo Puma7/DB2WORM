@@ -1883,6 +1883,18 @@ pub async fn archive_postgres_wal_segment_with_backend(
         .await
         .map_err(|e| PipelineError::Producer(format!("WAL hash task join failed: {e}")))??;
 
+    // Auxiliary files carry no cluster identity themselves; the running cluster's control file does.
+    let system_identifier = match &parsed_kind {
+        db2worm_db_postgres::PgArchiveFileKind::WalSegment { .. }
+        | db2worm_db_postgres::PgArchiveFileKind::PartialSegment { .. } => {
+            db2worm_db_postgres::read_wal_system_identifier(wal_path)
+        }
+        db2worm_db_postgres::PgArchiveFileKind::BackupHistory { .. }
+        | db2worm_db_postgres::PgArchiveFileKind::TimelineHistory { .. } => {
+            db2worm_db_postgres::read_control_file_system_identifier(wal_path)
+        }
+    };
+
     // Resolve the matching PostgreSQL job/source identity BEFORE idempotency/collision lookups so
     // migrating a cluster label to a new host never collides with or reuses an older host's WALs.
     let wal_ctx = resolve_pg_wal_job_context(cfg, db_name)?;
@@ -1901,12 +1913,17 @@ pub async fn archive_postgres_wal_segment_with_backend(
                     && row.manifest.backup_kind == BackupKind::Log
                     && row.manifest.source_id.as_deref() == wal_ctx.source_id.as_deref()
                     && row.manifest.pg_pitr.as_ref().is_some_and(|p| {
-                        p.wal_segment_name
+                        // A re-initialised cluster legitimately repeats names: not a collision.
+                        db2worm_db_postgres::pg_system_identifiers_compatible(
+                            p.system_identifier,
+                            system_identifier,
+                        ) && (p
+                            .wal_segment_name
                             .as_deref()
                             .is_some_and(|w| w.eq_ignore_ascii_case(&canonical_name))
                             || p.auxiliary_file_name
                                 .as_deref()
-                                .is_some_and(|a| a.eq_ignore_ascii_case(&canonical_name))
+                                .is_some_and(|a| a.eq_ignore_ascii_case(&canonical_name)))
                     })
             })
             .collect::<Vec<_>>()
@@ -1998,11 +2015,13 @@ pub async fn archive_postgres_wal_segment_with_backend(
                     wal_segsize_bytes: Some(wal_segsize),
                     last_commit_utc: commit_ts,
                     total_uncompressed_bytes: None,
+                    system_identifier,
                 },
                 commit_ts,
             )
         }
         db2worm_db_postgres::PgArchiveFileKind::BackupHistory { .. }
+        | db2worm_db_postgres::PgArchiveFileKind::PartialSegment { .. }
         | db2worm_db_postgres::PgArchiveFileKind::TimelineHistory { .. } => (
             PgPitrMetadata {
                 timeline_id,
@@ -2013,6 +2032,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
                 wal_segsize_bytes: None,
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
+                system_identifier,
             },
             None,
         ),

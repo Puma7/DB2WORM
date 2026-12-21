@@ -1169,6 +1169,7 @@ mod tests {
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: None,
             total_uncompressed_bytes: Some(4096 + 4096),
+            system_identifier: None,
         });
         assert!(mssql_with_pitr.validate().is_err());
 
@@ -1262,6 +1263,7 @@ mod tests {
             wal_segsize_bytes: None,
             last_commit_utc: Some(now),
             total_uncompressed_bytes: None,
+            system_identifier: None,
         });
         assert!(pg_log.validate().is_ok());
 
@@ -1284,6 +1286,7 @@ mod tests {
             wal_segsize_bytes: None,
             last_commit_utc: None,
             total_uncompressed_bytes: None,
+            system_identifier: None,
         });
         assert!(pg_hist.validate().is_ok());
 
@@ -1318,10 +1321,17 @@ mod tests {
             wal_segsize_bytes: None,
             last_commit_utc: None,
             total_uncompressed_bytes: None,
+            system_identifier: None,
         });
         assert!(pg_bkp.validate().is_ok());
+        let mut pg_partial = pg_bkp.clone();
+        pg_partial.pg_pitr.as_mut().unwrap().auxiliary_file_name =
+            Some("0000000100001234000055CD.partial".to_string());
+        assert!(pg_partial.validate().is_ok());
 
         for bad_aux in [
+            "0000000200001234000055CD.partial",
+            "55CD.partial",
             "0000000100001234000055CD.007C.backup",
             "0000000100001234000055CD.007C933Z.backup",
             "0000000200001234000055CD.007C9330.backup",

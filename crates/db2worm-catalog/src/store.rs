@@ -1865,6 +1865,7 @@ fn best_pg_physical_pitr_summary(
                 stop_wal: stop_raw.to_string(),
                 finished_at_utc: item.created_at_utc,
                 verified: true,
+                system_identifier: pitr.system_identifier,
             });
         } else if item.backup_kind == BackupKind::Log
             && let Some(wal_raw) = pitr.wal_segment_name.as_deref()
@@ -1875,6 +1876,7 @@ fn best_pg_physical_pitr_summary(
                 path: item.archive_file_name.clone(),
                 archived_at_utc: item.created_at_utc,
                 last_commit_utc: pitr.last_commit_utc,
+                system_identifier: pitr.system_identifier,
             });
         }
     }

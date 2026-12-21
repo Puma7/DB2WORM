@@ -712,6 +712,7 @@ fn chaos_cutover_guardrails_postgres_wraparound_and_nas_honesty() {
         stop_wal: "0000000100000000000000FF".to_string(),
         finished_at_utc: t(0),
         verified: true,
+        system_identifier: None,
     };
     let wals = vec![
         PgWalSegmentInfo {
@@ -719,18 +720,21 @@ fn chaos_cutover_guardrails_postgres_wraparound_and_nas_honesty() {
             path: "wFE.7z".to_string(),
             archived_at_utc: t(1),
             last_commit_utc: Some(t(1)),
+            system_identifier: None,
         },
         PgWalSegmentInfo {
             file_name: "0000000100000000000000FF".to_string(),
             path: "wFF.7z".to_string(),
             archived_at_utc: t(2),
             last_commit_utc: Some(t(2)),
+            system_identifier: None,
         },
         PgWalSegmentInfo {
             file_name: "000000010000000100000000".to_string(),
             path: "w100.7z".to_string(),
             archived_at_utc: t(5),
             last_commit_utc: Some(t(5)),
+            system_identifier: None,
         },
     ];
     let ok_plan = resolve_pg_pitr_chain(std::slice::from_ref(&base), &wals, Some(t(4))).unwrap();

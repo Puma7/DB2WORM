@@ -224,19 +224,21 @@ fn find_versioned_pg_tool_in_roots(
 }
 
 /// Validates a PostgreSQL database name against libpq conninfo/URI hijacking (`=`, `://`),
-/// option injection (leading `-`), backslashes, whitespace, and control characters (#48).
+/// option injection (leading `-`), backslashes, and control characters (#48). Spaces inside a name
+/// are legal (`"my shop"`) and safe, because names are never passed through a shell or conninfo.
 pub fn validate_pg_database_name(database: &str) -> Result<(), PgError> {
     if database.is_empty()
         || database.starts_with('-')
         || database.contains('=')
         || database.contains("://")
         || database.contains('\\')
+        || database != database.trim()
         || database
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+            .any(|c| (c.is_whitespace() && c != ' ') || c.is_control())
     {
         return Err(PgError::InvalidConfig(format!(
-            "unsafe PostgreSQL database name '{database}' (must not start with '-', contain '=', '://', '\\', whitespace, or control chars)"
+            "unsafe PostgreSQL database name '{database}' (must not start with '-', contain '=', '://', '\\', leading or trailing spaces, tabs, or control chars)"
         )));
     }
     Ok(())
@@ -619,6 +621,35 @@ pub async fn query_postgres_server_major_version(cfg: &PgConfig) -> Result<u32, 
     })
 }
 
+/// Queries the cluster's unique `system_identifier`, which changes with every `initdb`.
+pub async fn query_postgres_system_identifier(cfg: &PgConfig) -> Result<u64, PgError> {
+    cfg.validate()?;
+    let args = vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        "postgres".to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "--tuples-only".to_string(),
+        "--no-align".to_string(),
+        "--command".to_string(),
+        "SELECT system_identifier FROM pg_control_system();".to_string(),
+    ];
+    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    stdout.trim().parse::<u64>().map_err(|_| {
+        PgError::InvalidConfig(format!(
+            "unexpected PostgreSQL system_identifier output '{}'",
+            stdout.trim()
+        ))
+    })
+}
+
 /// Checks that a PostgreSQL client binary (e.g. `pg_dump`, `pg_restore`) is installed and returns its version line (#64).
 pub async fn check_pg_tool_version(cfg: &PgConfig, tool: &str) -> Result<String, PgError> {
     let bin = cfg.resolve_tool(tool);
@@ -661,15 +692,25 @@ async fn check_pg_binary_version(bin: &Path, tool: &str) -> Result<String, PgErr
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Builds `pg_restore --exit-on-error --no-owner --no-privileges --dbname <target_db> -- <dump>`
-/// arguments for live restore verification (prevents role-grant failures when `globals.sql` is skipped, #122).
+/// Whether a live restore replays object owners and GRANTs from the dump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgOwnership {
+    /// Restore owners and privileges. Every referenced role must exist on the target.
+    Keep,
+    /// `--no-owner --no-privileges`: everything belongs to the restoring role (#122).
+    Skip,
+}
+
+/// Builds `pg_restore --exit-on-error [...] --dbname <target_db> -- <dump>` arguments for live
+/// restores.
 #[must_use]
 pub fn build_pg_restore_live_args(
     cfg: &PgConfig,
     target_db: &str,
     dump_file: &Path,
+    ownership: PgOwnership,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--host".to_string(),
         cfg.host.clone(),
         "--port".to_string(),
@@ -678,13 +719,130 @@ pub fn build_pg_restore_live_args(
         cfg.username.clone(),
         "--no-password".to_string(),
         "--exit-on-error".to_string(),
-        "--no-owner".to_string(),
-        "--no-privileges".to_string(),
+    ];
+    if ownership == PgOwnership::Skip {
+        args.push("--no-owner".to_string());
+        args.push("--no-privileges".to_string());
+    }
+    args.extend([
         "--dbname".to_string(),
         target_db.to_string(),
         "--".to_string(),
         dump_file.to_string_lossy().into_owned(),
+    ]);
+    args
+}
+
+/// Database-level properties recorded in a dump: `CREATE DATABASE` options (template, encoding,
+/// locale) and the owner, both as SQL text generated and quoted by `pg_restore`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PgDumpDatabaseDefinition {
+    pub create_options: Option<String>,
+    pub owner: Option<String>,
+}
+
+/// Parses `pg_restore --create --schema-only` output. Anything that does not look exactly like the
+/// statements `pg_restore` generates is ignored, so no foreign SQL can slip through.
+#[must_use]
+pub fn parse_pg_dump_database_definition(sql: &str) -> PgDumpDatabaseDefinition {
+    let mut definition = PgDumpDatabaseDefinition::default();
+    for line in sql.lines() {
+        let Some(statement) = line.strip_suffix(';') else {
+            continue;
+        };
+        if statement.starts_with("CREATE DATABASE ")
+            && let Some(pos) = statement.rfind(" WITH TEMPLATE = template0")
+        {
+            let options = &statement[pos + " WITH ".len()..];
+            if options.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, ' ' | '=' | '\'' | '_' | '-' | '.' | '@')
+            }) {
+                definition.create_options = Some(options.to_string());
+            }
+        } else if statement.starts_with("ALTER DATABASE ")
+            && let Some((_, owner)) = statement.rsplit_once(" OWNER TO ")
+        {
+            let plain = owner
+                .strip_prefix('"')
+                .and_then(|o| o.strip_suffix('"'))
+                .unwrap_or(owner);
+            if !plain.is_empty() && !plain.contains('"') && !plain.contains(';') {
+                definition.owner = Some(owner.to_string());
+            }
+        }
+    }
+    definition
+}
+
+async fn read_pg_dump_database_definition(
+    cfg: &PgConfig,
+    dump_file: &Path,
+) -> PgDumpDatabaseDefinition {
+    // `--table` with a name that matches nothing limits the output to the database itself.
+    let args = [
+        "--create",
+        "--schema-only",
+        "--table=__db2worm_none__",
+        "--file=-",
+        "--",
     ]
+    .iter()
+    .map(ToString::to_string)
+    .chain([dump_file.to_string_lossy().into_owned()])
+    .collect::<Vec<_>>();
+    match run_pg_command_capture(cfg, "pg_restore", &args).await {
+        Ok(sql) => parse_pg_dump_database_definition(&sql),
+        Err(err) => {
+            warn!(error = %err, "Could not read database encoding and locale from the dump; using target defaults");
+            PgDumpDatabaseDefinition::default()
+        }
+    }
+}
+
+/// Creates an empty database with the encoding and locale of the dumped one. `template0` keeps
+/// local additions to `template1` from colliding with restored objects. Returns `false` when the
+/// target server does not support the source locale and its defaults were used instead.
+async fn create_database_for_restore(
+    cfg: &PgConfig,
+    quoted_ident: &str,
+    definition: &PgDumpDatabaseDefinition,
+) -> Result<bool, PgError> {
+    if let Some(options) = &definition.create_options {
+        match run_psql_admin_sql(
+            cfg,
+            &format!("CREATE DATABASE {quoted_ident} WITH {options};"),
+        )
+        .await
+        {
+            Ok(()) => return Ok(true),
+            Err(err) => warn!(
+                error = %err,
+                options = %options,
+                "Target server rejected the source database encoding/locale; retrying with its defaults"
+            ),
+        }
+    }
+    run_psql_admin_sql(
+        cfg,
+        &format!("CREATE DATABASE {quoted_ident} WITH TEMPLATE = template0;"),
+    )
+    .await?;
+    Ok(false)
+}
+
+/// True when owners or GRANTs cannot be replayed because of the roles on the target server.
+#[must_use]
+pub fn is_pg_role_error(err: &PgError) -> bool {
+    let PgError::CommandFailed { stderr, .. } = err else {
+        return false;
+    };
+    let text = stderr.to_ascii_lowercase();
+    (text.contains("role \"") && text.contains("\" does not exist"))
+        || text.contains("must be able to set role")
+        || text.contains("must be member of role")
+        || text.contains("must be owner of")
+        || text.contains("must be superuser")
+        || text.contains("permission denied")
 }
 
 async fn drop_database_force(
@@ -1321,6 +1479,27 @@ async fn verify_restored_postgres_database(
     Ok("pg_class integrity check passed")
 }
 
+/// Creates the staging database and marks it as owned by DB2WORM, so an interrupted run can be
+/// cleaned up safely.
+async fn create_marked_stage_database(
+    cfg: &PgConfig,
+    stage_db: &str,
+    quoted_stage: &str,
+    definition: &PgDumpDatabaseDefinition,
+) -> Result<bool, PgError> {
+    let locale_kept = create_database_for_restore(cfg, quoted_stage, definition).await?;
+    if let Err(err) = run_psql_admin_sql(
+        cfg,
+        &format!("COMMENT ON DATABASE {quoted_stage} IS '{PG_RESTORE_TEST_COMMENT_MARKER}';"),
+    )
+    .await
+    {
+        let _ = drop_database_force(cfg, stage_db, quoted_stage).await;
+        return Err(err);
+    }
+    Ok(locale_kept)
+}
+
 /// Restores a PostgreSQL Custom-format dump live into `target_db`, runs catalog (`pg_class`) +
 /// optional `amcheck` verification, and either:
 /// - when `drop_after = true`: restores into `target_db`, stamps `DB2WORM_MANAGED_RESTORE_TEST`,
@@ -1345,7 +1524,8 @@ pub async fn restore_database_and_verify(
         if overwrite_existing {
             drop_database_force(cfg, target_db, &quoted_target).await?;
         }
-        run_psql_admin_sql(cfg, &format!("CREATE DATABASE {quoted_target};")).await?;
+        let definition = read_pg_dump_database_definition(cfg, dump_file).await;
+        create_database_for_restore(cfg, &quoted_target, &definition).await?;
         // Stamp ownership comment best-effort right after creation so crash recovery knows DB2WORM owns it.
         let _ = run_psql_admin_sql(
             cfg,
@@ -1353,7 +1533,7 @@ pub async fn restore_database_and_verify(
         )
         .await;
 
-        let restore_args = build_pg_restore_live_args(cfg, target_db, dump_file);
+        let restore_args = build_pg_restore_live_args(cfg, target_db, dump_file, PgOwnership::Skip);
         let restore_res = run_pg_command(cfg, "pg_restore", &restore_args, true).await;
         let verify_res = if restore_res.is_ok() {
             verify_restored_postgres_database(cfg, target_db).await
@@ -1422,21 +1602,44 @@ pub async fn restore_database_and_verify(
         drop_database_force(cfg, &old_db, &quoted_old).await?;
     }
 
-    run_psql_admin_sql(cfg, &format!("CREATE DATABASE {quoted_stage};")).await?;
-    if let Err(err) = run_psql_admin_sql(
-        cfg,
-        &format!("COMMENT ON DATABASE {quoted_stage} IS '{PG_RESTORE_TEST_COMMENT_MARKER}';"),
-    )
-    .await
-    {
-        let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
-        return Err(err);
-    }
+    let definition = read_pg_dump_database_definition(cfg, dump_file).await;
+    create_marked_stage_database(cfg, &stage_db, &quoted_stage, &definition).await?;
 
-    let restore_args = build_pg_restore_live_args(cfg, &stage_db, dump_file);
+    // Dry-run the schema with owners and GRANTs first: it fails within seconds when a role is
+    // missing, instead of after hours of loading data.
+    let mut probe_args = build_pg_restore_live_args(cfg, &stage_db, dump_file, PgOwnership::Keep);
+    probe_args.insert(0, "--schema-only".to_string());
+    let probe_res = run_pg_command(cfg, "pg_restore", &probe_args, true).await;
+    drop_database_force(cfg, &stage_db, &quoted_stage).await?;
+    let ownership = match probe_res {
+        Ok(()) => PgOwnership::Keep,
+        Err(err) if is_pg_role_error(&err) => {
+            warn!(
+                target_db = %target_db,
+                error = %err,
+                "Restoring without owners and GRANTs because the target server lacks a role or privilege. Next step: create the roles (see the globals.sql of the backup) and sync again, or grant access manually"
+            );
+            PgOwnership::Skip
+        }
+        Err(err) => return Err(err),
+    };
+    let locale_kept =
+        create_marked_stage_database(cfg, &stage_db, &quoted_stage, &definition).await?;
+
+    let restore_args = build_pg_restore_live_args(cfg, &stage_db, dump_file, ownership);
     if let Err(err) = run_pg_command(cfg, "pg_restore", &restore_args, true).await {
         let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
         return Err(err);
+    }
+    if ownership == PgOwnership::Keep
+        && let Some(owner) = &definition.owner
+        && let Err(err) = run_psql_admin_sql(
+            cfg,
+            &format!("ALTER DATABASE {quoted_stage} OWNER TO {owner};"),
+        )
+        .await
+    {
+        warn!(target_db = %target_db, error = %err, "Could not restore the database owner");
     }
 
     let verify_note = match verify_restored_postgres_database(cfg, &stage_db).await {
@@ -1536,8 +1739,19 @@ pub async fn restore_database_and_verify(
         .await;
     }
 
+    let ownership_note = match ownership {
+        PgOwnership::Keep => "",
+        PgOwnership::Skip => {
+            " (WARNING: owners and GRANTs not restored, roles are missing on the target server)"
+        }
+    };
+    let locale_note = if locale_kept {
+        ""
+    } else {
+        " (WARNING: source encoding/locale not available, target defaults used)"
+    };
     Ok(format!(
-        "pg_restore --exit-on-error + atomic staging swap + {verify_note} on '{target_db}'"
+        "pg_restore --exit-on-error + atomic staging swap + {verify_note} on '{target_db}'{ownership_note}{locale_note}"
     ))
 }
 

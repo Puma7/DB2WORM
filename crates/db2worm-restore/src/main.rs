@@ -18,10 +18,10 @@ use db2worm_restore::{
     generate_postgres_pitr_restore_script,
     generate_postgres_restore_powershell_script_with_options,
     generate_postgres_restore_script_with_options, is_raw_unarchived_manifest,
-    reconstruct_all_timelines_with_diagnostics, select_pg_timeline_history_manifests,
-    select_postgres_best_reachable_strategy, select_postgres_restore_strategy,
-    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
-    stage_and_decrypt_postgres_pitr_chain_with_hooks,
+    postgres_logical_fallback_warning, reconstruct_all_timelines_with_diagnostics,
+    select_pg_timeline_history_manifests, select_postgres_best_reachable_strategy,
+    select_postgres_restore_strategy, stage_and_decrypt_chain_with_hooks,
+    stage_and_decrypt_postgres_dump_with_hooks, stage_and_decrypt_postgres_pitr_chain_with_hooks,
 };
 #[cfg(test)]
 use db2worm_restore::{
@@ -483,7 +483,15 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     }
                     strat
                 } else {
-                    select_postgres_restore_strategy(&tl.manifests, stop_utc)?
+                    let strat = select_postgres_restore_strategy(&tl.manifests, stop_utc)?;
+                    if let PgRestoreStrategy::LogicalDump(chosen) = &strat
+                        && let Some(warning) =
+                            postgres_logical_fallback_warning(&tl.manifests, stop_utc, chosen)
+                    {
+                        warn!(operation_id = %op_id, "{warning}");
+                        eprintln!("WARNING: {warning}");
+                    }
+                    strat
                 };
                 match pg_strategy {
                     PgRestoreStrategy::PhysicalPitr(plan) => {
@@ -1276,7 +1284,7 @@ mod tests {
         )
         .unwrap();
         assert!(sh.contains("pg_restore --file /dev/null -- '/tmp/shop'\"'\"'s.dump'"));
-        assert!(sh.contains("createdb -- 'shopdb_RestoreTest'\n"));
+        assert!(sh.contains("createdb --template template0 -- 'shopdb_RestoreTest'\n"));
         assert!(!sh.contains("|| true"));
         assert!(!sh.contains("dropdb"));
         assert!(sh.contains(
@@ -1294,7 +1302,7 @@ mod tests {
         )
         .unwrap();
         assert!(ps.contains("pg_restore.exe --file NUL --"));
-        assert!(ps.contains("createdb.exe -- 'shopdb_RestoreTest'"));
+        assert!(ps.contains("createdb.exe --template template0 -- 'shopdb_RestoreTest'"));
         assert!(ps.contains("pg_restore.exe --exit-on-error"));
 
         let ps_rec = generate_postgres_restore_powershell_script_with_options(
@@ -1305,7 +1313,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(ps_rec.contains("createdb.exe -- 'shopdb_Recovered'"));
+        assert!(ps_rec.contains("createdb.exe --template template0 -- 'shopdb_Recovered'"));
         assert!(!ps_rec.contains("dropdb.exe"));
     }
 

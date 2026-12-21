@@ -63,7 +63,8 @@ pub struct PgPitrMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_segment_name: Option<String>,
     /// Auxiliary PostgreSQL archive file passed to `archive_command` (`<24-hex>.<8-hex>.backup`
-    /// backup-history file or `<8-hex>.history` timeline-history file).
+    /// backup-history file, `<24-hex>.partial` last segment of an old timeline, or
+    /// `<8-hex>.history` timeline-history file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auxiliary_file_name: Option<String>,
     /// Optional PostgreSQL WAL segment size in bytes (power of two in `1 MiB..=1 GiB`; defaults to 16 MiB).
@@ -77,6 +78,10 @@ pub struct PgPitrMetadata {
     /// tablespaces) so restore extraction limits and disk checks budget multi-GiB tablespaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_uncompressed_bytes: Option<u64>,
+    /// PostgreSQL cluster `system_identifier`. Tells a re-initialised cluster that repeats WAL
+    /// segment names apart from the original one. Absent when it could not be determined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_identifier: Option<u64>,
 }
 
 /// SQL Server LSN, recovery-fork, native boundary, timezone offset & filelist metadata embedded
@@ -505,6 +510,8 @@ fn validate_pg_auxiliary_file(raw: &str, expected_timeline: u32) -> Result<(), C
                 "pg_pitr.auxiliary_file_name timeline ({tl}) does not match pg_pitr.timeline_id ({expected_timeline})"
             )));
         }
+    } else if let Some(wal_part) = raw.strip_suffix(".partial") {
+        return validate_pg_wal_hex(wal_part, expected_timeline, "auxiliary_file_name");
     } else if let Some(stem) = raw.strip_suffix(".backup")
         && let Some((wal_part, off_part)) = stem.split_once('.')
         && off_part.len() == 8
@@ -513,7 +520,7 @@ fn validate_pg_auxiliary_file(raw: &str, expected_timeline: u32) -> Result<(), C
         return validate_pg_wal_hex(wal_part, expected_timeline, "auxiliary_file_name");
     }
     Err(CoreError::InvalidManifest(format!(
-        "pg_pitr.auxiliary_file_name must be '<8-hex>.history' or '<24-hex>.<8-hex>.backup' (got '{raw}')"
+        "pg_pitr.auxiliary_file_name must be '<8-hex>.history', '<24-hex>.partial' or '<24-hex>.<8-hex>.backup' (got '{raw}')"
     )))
 }
 

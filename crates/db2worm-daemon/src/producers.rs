@@ -17,8 +17,8 @@ use db2worm_db_postgres::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, DEFAULT_POSTGRES_PORT, PgConfig, PgDatabaseInfo,
     PgTargetDbOwnership, dump_database_and_verify, dump_globals_with_fallback,
     extract_pg_backup_manifest_wal_range_from_file, query_postgres_cluster_size_bytes,
-    query_postgres_db_ownership, query_postgres_wal_segment_size, restore_database_and_verify,
-    run_basebackup_and_verify,
+    query_postgres_db_ownership, query_postgres_system_identifier, query_postgres_wal_segment_size,
+    restore_database_and_verify, run_basebackup_and_verify,
 };
 use tracing::{info, warn};
 
@@ -771,6 +771,18 @@ impl BackupProducer for PostgresBackupProducer {
                         ))
                     })?;
 
+            let system_identifier = match query_postgres_system_identifier(&pg_cfg).await {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    warn!(
+                        database = database_name,
+                        error = %err,
+                        "Could not read the PostgreSQL system_identifier; a re-initialised cluster cannot be told apart for this backup"
+                    );
+                    None
+                }
+            };
+
             let base_tar_path = base_dir.join("base.tar");
             if !base_tar_path.is_file() {
                 return Err(PipelineError::Producer(format!(
@@ -821,6 +833,7 @@ impl BackupProducer for PostgresBackupProducer {
                     wal_segsize_bytes: Some(wal_segsize),
                     last_commit_utc: None,
                     total_uncompressed_bytes: Some(total_uncompressed_bytes),
+                    system_identifier,
                 }),
             });
         }

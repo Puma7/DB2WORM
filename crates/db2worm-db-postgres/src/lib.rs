@@ -1,33 +1,37 @@
 pub mod chain;
 pub mod client;
 pub mod error;
+pub mod system_id;
 
 pub use chain::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, PgArchiveFileKind, PgBaseBackupInfo, PgBestReachablePlan,
     PgRestorePlan, PgWalSegmentInfo, build_pg_staging_db_name, extract_pg_pitr_chain_inputs,
-    format_wal_filename, lsn_to_wal_filename, next_wal_coords, next_wal_coords_with_segsize,
-    parse_pg_archive_filename, parse_pg_backup_manifest_wal_range, parse_pg_lsn,
-    parse_pg_wal_segment_size_bytes, parse_pg_waldump_last_commit_utc, parse_wal_filename,
-    render_pg_pitr_auto_conf, resolve_pg_best_reachable_chain,
-    resolve_pg_best_reachable_chain_with_segsize, resolve_pg_pitr_chain,
-    resolve_pg_pitr_chain_with_segsize,
+    find_unanchored_pg_wal, format_wal_filename, lsn_to_wal_filename, next_wal_coords,
+    next_wal_coords_with_segsize, parse_pg_archive_filename, parse_pg_backup_manifest_wal_range,
+    parse_pg_lsn, parse_pg_wal_segment_size_bytes, parse_pg_waldump_last_commit_utc,
+    parse_wal_filename, pg_system_identifiers_compatible, render_pg_pitr_auto_conf,
+    resolve_pg_best_reachable_chain, resolve_pg_best_reachable_chain_with_segsize,
+    resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
 };
 pub use client::{
     DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER,
-    PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo, PgHotsparePreSwapPlan,
-    PgHotspareSlotState, PgTargetDbOwnership, build_pg_basebackup_args, build_pg_dump_args,
-    build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
-    build_pg_restore_live_args, build_pg_restore_verify_args, build_pg_verifybackup_args,
-    build_psql_cluster_size_args, build_psql_discover_args, check_pg_tool_version,
-    discover_postgres_databases, dump_database_and_verify, dump_globals,
-    dump_globals_with_fallback, extract_pg_backup_manifest_wal_range_from_file,
-    extract_pg_wal_last_commit_utc, parse_pg_cluster_size_bytes, parse_pg_hotspare_slot_state,
-    parse_pg_server_major_version, parse_pg_target_db_ownership, parse_psql_discover_output,
-    plan_pg_hotspare_pre_swap, query_postgres_cluster_size_bytes, query_postgres_db_ownership,
-    query_postgres_server_major_version, query_postgres_wal_segment_size,
-    restore_database_and_verify, run_basebackup_and_verify, validate_pg_database_name,
+    PG_RESTORE_TEST_COMMENT_MARKER, PgConfig, PgDatabaseInfo, PgDumpDatabaseDefinition,
+    PgHotsparePreSwapPlan, PgHotspareSlotState, PgOwnership, PgTargetDbOwnership,
+    build_pg_basebackup_args, build_pg_dump_args, build_pg_dumpall_globals_args,
+    build_pg_dumpall_globals_no_passwords_args, build_pg_restore_live_args,
+    build_pg_restore_verify_args, build_pg_verifybackup_args, build_psql_cluster_size_args,
+    build_psql_discover_args, check_pg_tool_version, discover_postgres_databases,
+    dump_database_and_verify, dump_globals, dump_globals_with_fallback,
+    extract_pg_backup_manifest_wal_range_from_file, extract_pg_wal_last_commit_utc,
+    is_pg_role_error, parse_pg_cluster_size_bytes, parse_pg_dump_database_definition,
+    parse_pg_hotspare_slot_state, parse_pg_server_major_version, parse_pg_target_db_ownership,
+    parse_psql_discover_output, plan_pg_hotspare_pre_swap, query_postgres_cluster_size_bytes,
+    query_postgres_db_ownership, query_postgres_server_major_version,
+    query_postgres_system_identifier, query_postgres_wal_segment_size, restore_database_and_verify,
+    run_basebackup_and_verify, validate_pg_database_name,
 };
 pub use error::PgError;
+pub use system_id::{read_control_file_system_identifier, read_wal_system_identifier};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -98,6 +102,7 @@ mod tests {
             stop_wal: "0000000100000001000000FF".to_string(),
             finished_at_utc: utc(2, 0),
             verified: true,
+            system_identifier: None,
         };
         let wals = vec![
             PgWalSegmentInfo {
@@ -105,24 +110,28 @@ mod tests {
                 path: "wal/FE".to_string(),
                 archived_at_utc: utc(1, 55),
                 last_commit_utc: Some(utc(1, 55)),
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
                 path: "wal/FF".to_string(),
                 archived_at_utc: utc(2, 1),
                 last_commit_utc: Some(utc(2, 1)),
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000000".to_string(),
                 path: "wal/00".to_string(),
                 archived_at_utc: utc(2, 15),
                 last_commit_utc: Some(utc(2, 15)),
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000001".to_string(),
                 path: "wal/01".to_string(),
                 archived_at_utc: utc(2, 30),
                 last_commit_utc: Some(utc(2, 30)),
+                system_identifier: None,
             },
         ];
 
@@ -140,12 +149,14 @@ mod tests {
                 path: "wal/FE".to_string(),
                 archived_at_utc: utc(4, 0),
                 last_commit_utc: None,
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
                 path: "wal/FF".to_string(),
                 archived_at_utc: utc(4, 0),
                 last_commit_utc: None,
+                system_identifier: None,
             },
         ];
         assert!(matches!(
@@ -172,12 +183,14 @@ mod tests {
                 path: "wal/FE".to_string(),
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: Some(utc(1, 55)),
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
                 path: "wal/FF".to_string(),
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: Some(utc(2, 0)),
+                system_identifier: None,
             },
         ];
         let pre_base_plan =
@@ -191,18 +204,21 @@ mod tests {
                 path: "wal/FE".to_string(),
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: None,
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
                 path: "wal/FF".to_string(),
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: None,
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000000".to_string(),
                 path: "wal/00".to_string(),
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: Some(utc(2, 0)),
+                system_identifier: None,
             },
         ];
         assert!(
@@ -215,6 +231,7 @@ mod tests {
             path: "wal/01".to_string(),
             archived_at_utc: utc(2, 1),
             last_commit_utc: Some(utc(2, 1)),
+            system_identifier: None,
         });
         assert!(
             resolve_pg_pitr_chain(std::slice::from_ref(&base), &loop2_eq, None)
@@ -231,6 +248,7 @@ mod tests {
             stop_wal: "000000010000000200000000".to_string(),
             finished_at_utc: utc(2, 0),
             verified: true,
+            system_identifier: None,
         };
         let wals_64m = vec![
             PgWalSegmentInfo {
@@ -238,12 +256,14 @@ mod tests {
                 path: "wal/3F".to_string(),
                 archived_at_utc: utc(2, 0),
                 last_commit_utc: Some(utc(2, 0)),
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000000".to_string(),
                 path: "wal/00".to_string(),
                 archived_at_utc: utc(2, 5),
                 last_commit_utc: Some(utc(2, 5)),
+                system_identifier: None,
             },
         ];
         let plan_64m = resolve_pg_pitr_chain_with_segsize(
@@ -263,12 +283,14 @@ mod tests {
             path: "wal/tl2".to_string(),
             archived_at_utc: utc(2, 5),
             last_commit_utc: Some(utc(2, 5)),
+            system_identifier: None,
         });
         wals_with_extra.push(PgWalSegmentInfo {
             file_name: "000000010000000200000002".to_string(),
             path: "wal/02".to_string(),
             archived_at_utc: utc(2, 45),
             last_commit_utc: Some(utc(2, 45)),
+            system_identifier: None,
         });
         let early = resolve_pg_pitr_chain(
             std::slice::from_ref(&base),
@@ -276,8 +298,10 @@ mod tests {
             Some(utc(2, 15)),
         )
         .unwrap();
-        assert_eq!(early.wal_segments.len(), 3);
-        assert_eq!(early.covered_until_utc, utc(2, 15));
+        // PostgreSQL stops only at a commit LATER than the target, so that segment is staged too.
+        assert_eq!(early.wal_segments.len(), 4);
+        assert_eq!(early.covered_until_utc, utc(2, 30));
+        assert_eq!(early.target_utc, Some(utc(2, 15)));
 
         // Requesting basebackup finish time (`utc(2, 0)`) still MUST include BOTH start_wal (FE) and stop_wal (FF)!
         let at_base =
@@ -298,6 +322,7 @@ mod tests {
                 path: "wal/FD".to_string(),
                 archived_at_utc: utc(1, 50),
                 last_commit_utc: Some(utc(1, 50)),
+                system_identifier: None,
             },
             wals[1].clone(),
             wals[2].clone(),
@@ -386,6 +411,7 @@ mod tests {
             stop_wal: "000000020000000100000001".to_string(),
             finished_at_utc: utc(2, 10),
             verified: true,
+            system_identifier: None,
         };
         let mut wals_two_tls = wals.clone();
         wals_two_tls.push(PgWalSegmentInfo {
@@ -393,6 +419,7 @@ mod tests {
             path: "wal/tl2-only".to_string(),
             archived_at_utc: utc(2, 10),
             last_commit_utc: Some(utc(2, 10)),
+            system_identifier: None,
         });
         let older_wins_coverage = resolve_pg_best_reachable_chain(
             &[base.clone(), newer_shorter_tl2],
@@ -403,13 +430,13 @@ mod tests {
         assert_eq!(older_wins_coverage.plan.base_backup.backup_id, "b1");
         assert_eq!(older_wins_coverage.plan.covered_until_utc, utc(2, 30));
 
-        // Best-reachable intact chain with target == covered_until keeps `target_utc` and has NO
-        // limitation, while target > covered_until clears `target_utc` and reports "exceeds latest covered".
+        // Best-reachable intact chain with target == covered_until replays everything (no commit
+        // after the target exists) and has NO limitation, while target > covered_until clears `target_utc` and reports "exceeds latest covered".
         let best_exact =
             resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &wals, Some(utc(2, 30)))
                 .unwrap();
         assert_eq!(best_exact.plan.covered_until_utc, utc(2, 30));
-        assert_eq!(best_exact.plan.target_utc, Some(utc(2, 30)));
+        assert!(best_exact.plan.target_utc.is_none());
         assert!(best_exact.limitation.is_none());
         let best_past =
             resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &wals, Some(utc(4, 0)))
@@ -432,6 +459,7 @@ mod tests {
             stop_wal: "000000010000000000000002".to_string(),
             finished_at_utc: utc(1, 0),
             verified: true,
+            system_identifier: None,
         };
         let intact_with_old_broken =
             resolve_pg_best_reachable_chain(&[broken_older_base, base.clone()], &wals, None)
@@ -448,6 +476,7 @@ mod tests {
             stop_wal: "00000001000000000000000A".to_string(),
             finished_at_utc: utc(2, 0),
             verified: true,
+            system_identifier: None,
         };
         let intact_with_same_ts_broken =
             resolve_pg_best_reachable_chain(&[broken_same_ts_base, base.clone()], &wals, None)
@@ -465,6 +494,7 @@ mod tests {
             stop_wal: "000000010000000200000006".to_string(),
             finished_at_utc: utc(3, 30),
             verified: true,
+            system_identifier: None,
         };
         let fallback_plan = resolve_pg_best_reachable_chain(
             &[base.clone(), broken_newer_base.clone()],
@@ -495,6 +525,7 @@ mod tests {
             stop_wal: "0000000100000001000000FF".to_string(),
             finished_at_utc: utc(1, 50),
             verified: true,
+            system_identifier: None,
         };
         let tie_newer = PgBaseBackupInfo {
             backup_id: "b-tie-new".to_string(),
@@ -504,6 +535,7 @@ mod tests {
             stop_wal: "0000000100000001000000FF".to_string(),
             finished_at_utc: utc(2, 0),
             verified: true,
+            system_identifier: None,
         };
         let tie_keep_newest =
             resolve_pg_best_reachable_chain(&[tie_older.clone(), tie_newer], &wals[..2], None)
@@ -517,6 +549,7 @@ mod tests {
             stop_wal: "000000020000000100000001".to_string(),
             finished_at_utc: utc(2, 1),
             verified: true,
+            system_identifier: None,
         };
         let wals_tie_gap = vec![
             wals[0].clone(),
@@ -526,12 +559,14 @@ mod tests {
                 path: "wal/tl2-01".to_string(),
                 archived_at_utc: utc(2, 1),
                 last_commit_utc: Some(utc(2, 1)),
+                system_identifier: None,
             },
             PgWalSegmentInfo {
                 file_name: "000000020000000100000003".to_string(),
                 path: "wal/tl2-03".to_string(),
                 archived_at_utc: utc(2, 5),
                 last_commit_utc: Some(utc(2, 5)),
+                system_identifier: None,
             },
         ];
         let tie_prefer_gap_free =
@@ -581,6 +616,7 @@ mod tests {
             wal_segsize_bytes: Some(64 * 1024 * 1024),
             last_commit_utc: None,
             total_uncompressed_bytes: None,
+            system_identifier: None,
         };
         let p_wal_old = db2worm_core::PgPitrMetadata {
             timeline_id: 1,
@@ -591,6 +627,7 @@ mod tests {
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: Some(utc(2, 0)),
             total_uncompressed_bytes: None,
+            system_identifier: None,
         };
         let p_aux = db2worm_core::PgPitrMetadata {
             timeline_id: 1,
@@ -601,6 +638,7 @@ mod tests {
             wal_segsize_bytes: None,
             last_commit_utc: None,
             total_uncompressed_bytes: None,
+            system_identifier: None,
         };
         let mut p_base_eq = p_base.clone();
         p_base_eq.wal_segsize_bytes = Some(32 * 1024 * 1024);
@@ -681,8 +719,12 @@ mod tests {
         assert_eq!(verify[0], "--file");
         assert_eq!(verify[2], "--");
         assert_eq!(verify[3], "/tmp/shopdb.dump");
-        let live_restore =
-            build_pg_restore_live_args(&cfg, "shopdb_check", Path::new("/tmp/shopdb.dump"));
+        let live_restore = build_pg_restore_live_args(
+            &cfg,
+            "shopdb_check",
+            Path::new("/tmp/shopdb.dump"),
+            PgOwnership::Skip,
+        );
         assert!(live_restore.contains(&"--no-owner".to_string()));
         assert!(live_restore.contains(&"--no-privileges".to_string()));
         assert!(live_restore.contains(&"--exit-on-error".to_string()));
@@ -699,10 +741,14 @@ mod tests {
             "host=evil.com dbname=x",
             "postgresql://evil/db",
             "db\nnewline",
+            "tab\tname",
+            " leading",
+            "trailing ",
         ] {
             assert!(validate_pg_database_name(bad_db).is_err());
         }
         assert!(validate_pg_database_name("shop_db-01").is_ok());
+        assert!(validate_pg_database_name("my shop").is_ok());
 
         let bad_cfg = PgConfig::new("", 5432, "postgres", None);
         assert!(matches!(bad_cfg.validate(), Err(PgError::InvalidConfig(_))));
@@ -1093,5 +1139,223 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         ] {
             assert!(render_pg_pitr_auto_conf(bad_win, 1, None, true).is_err());
         }
+    }
+
+    fn wal(name: &str, minute: u32, commit: Option<u32>, id: Option<u64>) -> PgWalSegmentInfo {
+        PgWalSegmentInfo {
+            file_name: name.to_string(),
+            path: format!("{name}@{minute}"),
+            archived_at_utc: utc(2, minute),
+            last_commit_utc: commit.map(|m| utc(2, m)),
+            system_identifier: id,
+        }
+    }
+
+    fn one_segment_base(id: Option<u64>) -> PgBaseBackupInfo {
+        PgBaseBackupInfo {
+            backup_id: "base".to_string(),
+            path: "base".to_string(),
+            timeline_id: 1,
+            start_wal: "000000010000000000000001".to_string(),
+            stop_wal: "000000010000000000000001".to_string(),
+            finished_at_utc: utc(2, 0),
+            verified: true,
+            system_identifier: id,
+        }
+    }
+
+    #[test]
+    fn pitr_target_needs_a_later_commit_or_a_full_replay() {
+        let base = [one_segment_base(None)];
+        let mut wals = vec![
+            wal("000000010000000000000001", 0, None, None),
+            wal("000000010000000000000002", 10, Some(10), None),
+            wal("000000010000000000000003", 20, None, None),
+            wal("000000010000000000000004", 30, Some(30), None),
+        ];
+        // The later commit is two segments away: all of them are needed for PostgreSQL to stop.
+        let plan = resolve_pg_pitr_chain(&base, &wals, Some(utc(2, 10))).unwrap();
+        assert_eq!(plan.wal_segments.len(), 4);
+        assert_eq!(plan.target_utc, Some(utc(2, 10)));
+
+        // Target between two commits.
+        let plan = resolve_pg_pitr_chain(&base, &wals, Some(utc(2, 15))).unwrap();
+        assert_eq!(plan.wal_segments.len(), 4);
+        assert_eq!(plan.target_utc, Some(utc(2, 15)));
+
+        // Target equals the last archived commit: replay all WAL, never render a target.
+        let plan = resolve_pg_pitr_chain(&base, &wals, Some(utc(2, 30))).unwrap();
+        assert_eq!(plan.wal_segments.len(), 4);
+        assert!(plan.target_utc.is_none());
+        assert_eq!(plan.covered_until_utc, utc(2, 30));
+
+        // Idle segments behind the target add nothing.
+        let mut idle = wals.clone();
+        idle.push(wal("000000010000000000000005", 40, None, None));
+        idle.push(wal("000000010000000000000006", 50, None, None));
+        let plan = resolve_pg_pitr_chain(&base, &idle, Some(utc(2, 30))).unwrap();
+        assert_eq!(plan.wal_segments.len(), 4);
+
+        // A gap behind the segment that reaches the target is no error for this target.
+        wals.remove(2);
+        let plan = resolve_pg_pitr_chain(&base, &wals, Some(utc(2, 10))).unwrap();
+        assert_eq!(plan.wal_segments.len(), 2);
+        assert!(plan.target_utc.is_none());
+        assert!(matches!(
+            resolve_pg_pitr_chain(&base, &wals, Some(utc(2, 15))),
+            Err(PgError::WalGapDetected { .. })
+        ));
+
+        // Same for a target at the base backup's end without any later commit.
+        let plan = resolve_pg_pitr_chain(&base, &wals[..1], Some(utc(2, 0))).unwrap();
+        assert_eq!(plan.wal_segments.len(), 1);
+        assert!(plan.target_utc.is_none());
+    }
+
+    #[test]
+    fn idle_segments_count_as_current_but_delayed_commits_do_not() {
+        let base = [one_segment_base(None)];
+        let mut wals = vec![
+            wal("000000010000000000000001", 0, None, None),
+            wal("000000010000000000000002", 40, Some(10), None),
+        ];
+        let delayed = resolve_pg_pitr_chain(&base, &wals, None).unwrap();
+        assert_eq!(delayed.archive_current_until_utc(), utc(2, 10));
+        wals.push(wal("000000010000000000000003", 50, None, None));
+        let idle = resolve_pg_pitr_chain(&base, &wals, None).unwrap();
+        assert_eq!(idle.covered_until_utc, utc(2, 10));
+        assert_eq!(idle.archive_current_until_utc(), utc(2, 50));
+    }
+
+    #[test]
+    fn reinitialised_cluster_and_new_timeline_are_kept_apart() {
+        let seg1 = "000000010000000000000001";
+        let seg2 = "000000010000000000000002";
+        assert!(pg_system_identifiers_compatible(None, Some(1)));
+        assert!(pg_system_identifiers_compatible(Some(1), None));
+        assert!(pg_system_identifiers_compatible(Some(1), Some(1)));
+        assert!(!pg_system_identifiers_compatible(Some(1), Some(2)));
+
+        // Cluster 2 repeats the names of cluster 1; each base only uses its own WAL.
+        let wals = vec![
+            wal(seg1, 0, None, Some(1)),
+            wal(seg2, 5, Some(5), Some(1)),
+            wal(seg1, 20, None, Some(2)),
+            wal(seg2, 25, Some(25), Some(2)),
+        ];
+        let old = resolve_pg_pitr_chain(&[one_segment_base(Some(1))], &wals, None).unwrap();
+        assert_eq!(old.covered_until_utc, utc(2, 5));
+        assert_eq!(old.wal_segments[0].path, format!("{seg1}@0"));
+        let new = resolve_pg_pitr_chain(&[one_segment_base(Some(2))], &wals, None).unwrap();
+        assert_eq!(new.covered_until_utc, utc(2, 25));
+
+        // An exact match wins over WAL without identifier, in any order; among equals the last wins.
+        for mixed in [
+            [wal(seg1, 1, None, None), wal(seg1, 2, None, Some(1))],
+            [wal(seg1, 2, None, Some(1)), wal(seg1, 1, None, None)],
+            [wal(seg1, 1, None, Some(1)), wal(seg1, 2, None, Some(1))],
+        ] {
+            let plan = resolve_pg_pitr_chain(&[one_segment_base(Some(1))], &mixed, None).unwrap();
+            assert_eq!(plan.wal_segments[0].path, format!("{seg1}@2"));
+        }
+
+        // WAL without a matching base backup is reported, WAL older than the base is not.
+        let base = [one_segment_base(Some(1))];
+        assert_eq!(
+            find_unanchored_pg_wal(&base, &wals).map(|w| w.path.clone()),
+            Some(format!("{seg2}@25"))
+        );
+        assert!(find_unanchored_pg_wal(&base, &wals[..2]).is_none());
+        assert!(find_unanchored_pg_wal(&[], &wals).is_none());
+        let new_timeline = "000000020000000000000003";
+        let tl2 = [wal(seg1, 0, None, None), wal(new_timeline, 9, None, None)];
+        assert_eq!(
+            find_unanchored_pg_wal(&base, &tl2).map(|w| w.file_name.as_str()),
+            Some(new_timeline)
+        );
+        assert!(find_unanchored_pg_wal(&base, &[wal(new_timeline, 0, None, None)]).is_none());
+        let best = resolve_pg_best_reachable_chain(&base, &tl2, None).unwrap();
+        assert!(best.limitation.is_some_and(|l| l.contains(new_timeline)));
+        let best = resolve_pg_best_reachable_chain(&base, &tl2, Some(utc(2, 0))).unwrap();
+        assert!(best.limitation.is_none());
+    }
+
+    #[test]
+    fn partial_segments_are_recognised_and_restored_copies_do_not_archive() {
+        let kind = parse_pg_archive_filename("00000001000000000000000a.partial").unwrap();
+        assert_eq!(
+            kind,
+            PgArchiveFileKind::PartialSegment {
+                timeline_id: 1,
+                canonical_name: "00000001000000000000000A.partial".to_string(),
+            }
+        );
+        assert_eq!(kind.timeline_id(), 1);
+        assert_eq!(kind.canonical_name(), "00000001000000000000000A.partial");
+        assert!(parse_pg_archive_filename("00000000000000000000000A.partial").is_err());
+        assert!(parse_pg_archive_filename("0000000A.partial").is_err());
+
+        let conf = render_pg_pitr_auto_conf("/wal", 1, None, false).unwrap();
+        assert!(conf.lines().any(|l| l == "archive_mode = 'off'"));
+    }
+
+    #[test]
+    fn dump_definition_and_role_errors_are_parsed_strictly() {
+        let sql = "SET x = 1;\nCREATE DATABASE \"my shop\" WITH TEMPLATE = template0 ENCODING = 'LATIN1' LOCALE_PROVIDER = libc LOCALE = 'de_DE.ISO-8859-1';\nALTER DATABASE \"my shop\" OWNER TO \"app owner\";\n";
+        let def = parse_pg_dump_database_definition(sql);
+        assert_eq!(
+            def.create_options.as_deref(),
+            Some(
+                "TEMPLATE = template0 ENCODING = 'LATIN1' LOCALE_PROVIDER = libc LOCALE = 'de_DE.ISO-8859-1'"
+            )
+        );
+        assert_eq!(def.owner.as_deref(), Some("\"app owner\""));
+        for bad in [
+            "CREATE DATABASE x WITH TEMPLATE = template0 ENCODING = 'U'; DROP DATABASE y;",
+            "CREATE DATABASE x WITH TEMPLATE = template0",
+            "ALTER DATABASE x OWNER TO a; DROP DATABASE y;",
+            "ALTER DATABASE x OWNER TO \"a\"b\";",
+            "ALTER DATABASE x OWNER TO \"\";",
+            "ALTER TABLE x OWNER TO y;",
+        ] {
+            assert_eq!(
+                parse_pg_dump_database_definition(bad),
+                PgDumpDatabaseDefinition::default(),
+                "{bad}"
+            );
+        }
+
+        let failed = |stderr: &str| PgError::CommandFailed {
+            tool: "pg_restore".to_string(),
+            code: Some(1),
+            stderr: stderr.to_string(),
+        };
+        for role_error in [
+            "ERROR:  role \"app\" does not exist",
+            "ERROR:  must be able to SET ROLE \"app\"",
+            "ERROR:  must be member of role \"app\"",
+            "ERROR:  must be owner of table t",
+            "ERROR:  must be superuser to do this",
+            "ERROR:  permission denied for schema public",
+        ] {
+            assert!(is_pg_role_error(&failed(role_error)), "{role_error}");
+        }
+        for other in [
+            "ERROR:  type \"x\" does not exist",
+            "ERROR:  role \"x\" is fine",
+        ] {
+            assert!(!is_pg_role_error(&failed(other)), "{other}");
+        }
+        assert!(!is_pg_role_error(&PgError::NoBaseBackupFound));
+
+        let cfg = PgConfig::new("localhost", 5432, "postgres", None);
+        let keep =
+            build_pg_restore_live_args(&cfg, "db", Path::new("/tmp/x.dump"), PgOwnership::Keep);
+        assert!(
+            !keep
+                .iter()
+                .any(|a| a.starts_with("--no-owner") || a == "--no-privileges")
+        );
+        assert!(keep.contains(&"--exit-on-error".to_string()));
     }
 }

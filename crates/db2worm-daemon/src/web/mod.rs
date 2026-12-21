@@ -35,7 +35,7 @@ use db2worm_restore::{
     MsSqlRestoreScriptOptions, PgRestoreStrategy, build_mssql_best_reachable_from_manifests,
     build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
     generate_postgres_restore_script, generate_postgres_restore_script_with_options,
-    has_postgres_pitr_manifests, reconstruct_all_timelines,
+    has_postgres_pitr_manifests, postgres_logical_fallback_warning, reconstruct_all_timelines,
     reconstruct_all_timelines_with_diagnostics, select_pg_timeline_history_manifests,
     select_postgres_restore_strategy,
 };
