@@ -204,21 +204,29 @@ pub(super) fn render_restore_page(
                 .into_iter()
                 .take(24)
                 .map(|g| {
-                    let (worm_lock_badge_class, worm_lock_label) = if g.is_worm_locked {
-                        let lbl = if locale == Locale::De {
-                            format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
+                    let (worm_lock_badge_class, worm_lock_label) =
+                        if g.worm_level == WormProtectionLevel::Standard {
+                            let lbl = if locale == Locale::De {
+                                "Änderbar (Standard)".to_string()
+                            } else {
+                                "Mutable (Standard)".to_string()
+                            };
+                            ("badge-info", lbl)
+                        } else if g.is_worm_locked {
+                            let lbl = if locale == Locale::De {
+                                format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
+                            } else {
+                                format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
+                            };
+                            ("badge-ok", lbl)
                         } else {
-                            format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
+                            let lbl = if locale == Locale::De {
+                                "Entsperrt (abgelaufen)".to_string()
+                            } else {
+                                "Unlocked (expired)".to_string()
+                            };
+                            ("badge-info", lbl)
                         };
-                        ("badge-ok", lbl)
-                    } else {
-                        let lbl = if locale == Locale::De {
-                            "Entsperrt (abgelaufen)".to_string()
-                        } else {
-                            "Unlocked (expired)".to_string()
-                        };
-                        ("badge-info", lbl)
-                    };
                     let (status_badge_class, status_label) = if g.has_lsn_gap {
                         let lbl = if locale == Locale::De {
                             "⚠ LSN-Lücke".to_string()
@@ -239,6 +247,7 @@ pub(super) fn render_restore_page(
                             .full_created_utc
                             .format("%Y-%m-%d %H:%M UTC")
                             .to_string(),
+                        source_id: g.source_id.unwrap_or_default(),
                         is_copy_only: g.is_copy_only,
                         diff_count: g.diff_count,
                         log_count: g.log_count,
@@ -248,10 +257,11 @@ pub(super) fn render_restore_page(
                             .to_string(),
                         size_label: format_bytes_human(g.total_archive_bytes),
                         storage_share_pct: g.storage_share_pct,
-                        worm_lock_expires_utc: g
-                            .worm_lock_expires_utc
-                            .format("%Y-%m-%d")
-                            .to_string(),
+                        worm_lock_expires_utc: if g.worm_level == WormProtectionLevel::Standard {
+                            "—".to_string()
+                        } else {
+                            g.worm_lock_expires_utc.format("%Y-%m-%d").to_string()
+                        },
                         worm_lock_badge_class,
                         worm_lock_label,
                         status_badge_class,

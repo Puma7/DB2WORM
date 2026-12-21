@@ -4,7 +4,10 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use db2worm_catalog::CatalogStore;
-use db2worm_core::{DatabaseEngine, Locale, NetworkProfile, SecretString};
+use db2worm_core::{
+    DatabaseEngine, Locale, NetworkProfile, SecretString, db_name_key, db_names_match,
+    source_id_key,
+};
 use db2worm_notify::DEFAULT_TELEGRAM_BOT_TOKEN_ENV;
 use db2worm_storage::NasVendorProfile;
 use serde::Serialize;
@@ -262,9 +265,9 @@ where
     let vault = SecretVault::load(&cfg.data_dir).unwrap_or_default();
 
     let resolve_entry = |key_name: &str, purpose: &str| -> KeyCheckEntry {
-        let env_val = env_lookup(key_name)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+        // Preserve original secret bytes (including leading/trailing spaces) to match
+        // `secrets.rs::lookup_env_case_fallback` used during backup/restore execution.
+        let env_val = env_lookup(key_name).filter(|v| !v.trim().is_empty());
         let (source, secret) = if let Some(v) = env_val {
             (SecretSource::Env, Some(SecretString::new(v)))
         } else if let Some(v) = vault.get(key_name) {
@@ -299,7 +302,7 @@ where
             let lock_mode = cfg
                 .storage
                 .s3_object_lock_mode
-                .map_or("auto/none", |m| m.as_str());
+                .map_or("auto/none", |m| m.as_header_value());
             (
                 "S3".to_string(),
                 format!("{ep} · bucket={bucket} · region={region} · lock={lock_mode}"),
@@ -310,11 +313,20 @@ where
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            let user = cfg.storage.smb_username.as_deref().unwrap_or("-");
+            let auth_state = if cfg
+                .storage
+                .smb_username
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+            {
+                "configured"
+            } else {
+                "unset"
+            };
             (
                 "SMB".to_string(),
                 format!(
-                    "{unc} · user={user} · enc={}",
+                    "{unc} · auth={auth_state} · enc={}",
                     cfg.storage.smb_transport_encryption.as_str()
                 ),
             )
@@ -336,14 +348,8 @@ where
         ));
     }
     for job in &cfg.jobs {
-        if let Some(env_name) = job
-            .compression
-            .archive_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && seen_keys.insert(env_name.to_string())
-        {
+        let env_name = job.compression.password_env.trim();
+        if !env_name.is_empty() && seen_keys.insert(env_name.to_string()) {
             key_checks.push(resolve_entry(
                 env_name,
                 if is_de {
@@ -364,39 +370,26 @@ where
             },
         ));
     } else if storage_backend_kind == "S3" {
+        // Match exact runtime defaults in `pipeline::open_configured_storage_with_s3_override`.
         let ak_env = cfg
             .storage
             .s3_access_key_env
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("AWS_ACCESS_KEY_ID");
+            .unwrap_or("DB2WORM_S3_ACCESS_KEY");
         let sk_env = cfg
             .storage
             .s3_secret_key_env
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("AWS_SECRET_ACCESS_KEY");
+            .unwrap_or("DB2WORM_S3_SECRET_KEY");
         if seen_keys.insert(ak_env.to_string()) {
-            key_checks.push(resolve_entry(
-                ak_env,
-                if is_de {
-                    "S3 Access Key ID"
-                } else {
-                    "S3 Access Key ID"
-                },
-            ));
+            key_checks.push(resolve_entry(ak_env, "S3 Access Key ID"));
         }
         if seen_keys.insert(sk_env.to_string()) {
-            key_checks.push(resolve_entry(
-                sk_env,
-                if is_de {
-                    "S3 Secret Access Key"
-                } else {
-                    "S3 Secret Access Key"
-                },
-            ));
+            key_checks.push(resolve_entry(sk_env, "S3 Secret Access Key"));
         }
     }
 
@@ -411,11 +404,11 @@ where
         ));
     }
     if let Some(ref tg) = cfg.notify.telegram {
-        let env_name = tg
-            .bot_token_env
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_TELEGRAM_BOT_TOKEN_ENV);
+        let env_name = if tg.bot_token_env.trim().is_empty() {
+            DEFAULT_TELEGRAM_BOT_TOKEN_ENV
+        } else {
+            tg.bot_token_env.trim()
+        };
         alert_channels_summary.push(format!(
             "Telegram: chat_id configured (token_env={env_name}, redacted)"
         ));
@@ -469,8 +462,11 @@ where
                 format!("{:?}", s.engine),
                 format!(
                     "{}::{}",
-                    s.database_name.to_ascii_lowercase(),
-                    source_id.as_deref().unwrap_or("")
+                    db_name_key(s.engine, &s.database_name),
+                    source_id
+                        .as_deref()
+                        .map(|sid| source_id_key(s.engine, sid))
+                        .unwrap_or_default()
                 ),
             );
             db_entries.insert(
@@ -491,9 +487,9 @@ where
 
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         let eng_key = format!("{:?}", db.engine);
-        let already_present = db_entries
-            .values()
-            .any(|e| e.engine == db.engine && e.database_name.eq_ignore_ascii_case(&db.name));
+        let already_present = db_entries.values().any(|e| {
+            e.engine == db.engine && db_names_match(db.engine, &e.database_name, &db.name)
+        });
         if !already_present {
             let target_db = format!("{}_RestoreTest", db.name);
             let prepare_command = build_restore_prepare_cli_command(
@@ -509,7 +505,7 @@ where
                 cfg.lzlab.enabled_beta,
             );
             db_entries.insert(
-                (eng_key, db.name.to_ascii_lowercase()),
+                (eng_key, db_name_key(db.engine, &db.name)),
                 RecoverySheetDatabase {
                     database_name: db.name.clone(),
                     engine: db.engine,
@@ -536,20 +532,15 @@ where
             .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id))
             .map_or(DatabaseEngine::MsSql, |c| c.engine);
         if job.selection_mode == DatabaseSelectionMode::Selected {
-            let subdir = job
-                .worm_subdir_override
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&cfg.storage.subdir);
             for name in &job.selected_databases {
                 let already_present = db_entries
                     .values()
-                    .any(|e| e.engine == engine && e.database_name.eq_ignore_ascii_case(name));
+                    .any(|e| e.engine == engine && db_names_match(engine, &e.database_name, name));
                 if !already_present {
                     let target_db = format!("{name}_RestoreTest");
                     let prepare_command = build_restore_prepare_cli_command(
                         cfg,
-                        subdir,
+                        &cfg.storage.subdir,
                         name,
                         engine == DatabaseEngine::PostgreSql,
                         None,
@@ -560,7 +551,7 @@ where
                         cfg.lzlab.enabled_beta,
                     );
                     db_entries.insert(
-                        (format!("{engine:?}"), name.to_ascii_lowercase()),
+                        (format!("{engine:?}"), db_name_key(engine, name)),
                         RecoverySheetDatabase {
                             database_name: name.clone(),
                             engine,
@@ -1445,34 +1436,38 @@ mod tests {
         cfg.notify.smtp = Some(SmtpConfig {
             host: "mail.example.com".to_string(),
             port: 587,
-            username: Some("alerts@example.com".to_string()),
-            password_env: Some("DB2WORM_SMTP_PASSWORD".to_string()),
+            username: "alerts@example.com".to_string(),
+            password: Some("SmtpSecretShouldNeverLeak".to_string()),
             from: "alerts@example.com".to_string(),
             to: vec!["dba@example.com".to_string()],
             tls_mode: SmtpTlsMode::StartTls,
         });
         cfg.notify.telegram = Some(TelegramConfig {
-            bot_token_env: None,
+            bot_token_env: String::new(),
+            bot_token: None,
             chat_id: "-100999888".to_string(),
             api_base_url: None,
         });
-        cfg.databases.push(DatabaseTargetConfig {
-            name: "shop_pg".to_string(),
-            engine: DatabaseEngine::PostgreSql,
-            host: "127.0.0.1".to_string(),
-            port: Some(5432),
-            instance_name: None,
-            username: Some("postgres".to_string()),
-            password_env: None,
-            windows_auth: false,
-            trust_server_certificate: false,
-            ca_cert_path: None,
-            sql_server_staging_dir: None,
-            msdb_cleanup_retention_days: None,
-            require_pg_globals: false,
-            sql_compress: false,
-            enabled: true,
-        });
+        // Two case-distinct PostgreSQL databases (`Sales` and `sales`) must BOTH be preserved!
+        for pg_name in ["Sales", "sales"] {
+            cfg.databases.push(DatabaseTargetConfig {
+                name: pg_name.to_string(),
+                engine: DatabaseEngine::PostgreSql,
+                host: "127.0.0.1".to_string(),
+                port: Some(5432),
+                instance_name: None,
+                username: Some("postgres".to_string()),
+                password_env: None,
+                windows_auth: false,
+                trust_server_certificate: false,
+                ca_cert_path: None,
+                sql_server_staging_dir: None,
+                msdb_cleanup_retention_days: None,
+                require_pg_globals: false,
+                sql_compress: false,
+                enabled: true,
+            });
+        }
         cfg.connections.push(DbmsConnectionConfig {
             id: "pg1".to_string(),
             name: "PG Local".to_string(),
@@ -1483,10 +1478,10 @@ mod tests {
             username: Some("postgres".to_string()),
             password_env: None,
             windows_auth: false,
+            encrypt_connection: false,
             trust_server_certificate: false,
             ca_cert_path: None,
             sql_server_staging_dir: None,
-            msdb_cleanup_retention_days: None,
             enabled: true,
         });
         let mut job = BackupJobConfig::default();
@@ -1494,10 +1489,12 @@ mod tests {
         job.connection_id = "pg1".to_string();
         job.selection_mode = DatabaseSelectionMode::Selected;
         job.selected_databases = vec!["analytics".to_string()];
-        job.compression.archive_password_env = Some("DB2WORM_JOB_KEY".to_string());
+        job.compression.password_env = "DB2WORM_JOB_KEY".to_string();
         cfg.jobs.push(job);
 
-        let env_secret = "Env7zMasterSecret#2026!";
+        // Preserve leading/trailing whitespace in env secret bytes (exact parity with backup runtime).
+        let env_secret = "  Env7zMasterSecret#2026!  ";
+        let expected_fp = compute_key_check_fingerprint(&SecretString::new(env_secret.to_string()));
         let doc = generate_recovery_sheet_with_env(
             &cfg,
             Path::new("/etc/db2worm/db2worm.toml"),
@@ -1507,11 +1504,13 @@ mod tests {
             |k| (k == "DB2WORM_7Z_PASSWORD").then(|| env_secret.to_string()),
         );
         assert_eq!(doc.storage_backend_kind, "SMB");
-        assert_eq!(doc.databases.len(), 3);
+        assert_eq!(doc.databases.len(), 4);
+        assert!(doc.databases.iter().any(|d| d.database_name == "Sales"));
+        assert!(doc.databases.iter().any(|d| d.database_name == "sales"));
         assert!(doc.key_checks.iter().any(|k| {
             k.key_name == "DB2WORM_7Z_PASSWORD"
                 && k.source == SecretSource::Env
-                && k.verification_fingerprint.is_some()
+                && k.verification_fingerprint.as_deref() == Some(expected_fp.as_str())
         }));
         assert!(doc.key_checks.iter().any(|k| {
             k.key_name == "DB2WORM_SMB_PASSWORD"
@@ -1530,10 +1529,12 @@ mod tests {
         let html_en = render_recovery_sheet_html(&doc, Locale::En);
 
         for rendered in [&md_de, &md_en, &html_de, &html_en] {
-            assert!(!rendered.contains(env_secret));
+            assert!(!rendered.contains("Env7zMasterSecret"));
             assert!(!rendered.contains("SmbVaultSecret999!"));
+            assert!(!rendered.contains("SmtpSecretShouldNeverLeak"));
             assert!(!rendered.contains("secret-token-xyz"));
             assert!(!rendered.contains("secret-uuid-123"));
+            assert!(rendered.contains(&expected_fp));
             assert!(rendered.contains("--lzlab-bin"));
             assert!(rendered.contains("--lzlab-sha256"));
             assert!(rendered.contains("db2worm-restore"));
@@ -1543,7 +1544,7 @@ mod tests {
         assert!(html_de.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html_de.contains("Prod-&lt;SQL&gt;&amp;01"));
 
-        // S3 + Local + Empty catalog branches
+        // S3 + Local + Empty catalog branches (matching runtime DB2WORM_S3_* defaults)
         let mut s3_cfg = DaemonConfig::default();
         s3_cfg.data_dir = dir.path().join("empty_data");
         s3_cfg.network_profile = NetworkProfile::OfflineLan;
@@ -1566,7 +1567,13 @@ mod tests {
             s3_doc
                 .key_checks
                 .iter()
-                .any(|k| k.key_name == "AWS_ACCESS_KEY_ID")
+                .any(|k| k.key_name == "DB2WORM_S3_ACCESS_KEY")
+        );
+        assert!(
+            s3_doc
+                .key_checks
+                .iter()
+                .any(|k| k.key_name == "DB2WORM_S3_SECRET_KEY")
         );
         assert!(render_recovery_sheet_markdown(&s3_doc, Locale::En).contains("scan"));
         assert!(render_recovery_sheet_html(&s3_doc, Locale::En).contains("scan"));

@@ -1084,6 +1084,7 @@ async fn export_recovery_sheet_inner(
     if let Err(err) = verify_admin_token(&state, &headers) {
         return err.into_response();
     }
+    let op_id = OperationId::new();
     let cfg = state.config_arc();
     let (locale, _) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let now = Utc::now();
@@ -1096,7 +1097,7 @@ async fn export_recovery_sheet_inner(
             RecoverySheetFormat::Html => render_recovery_sheet_html(&doc, locale),
         };
         let _ = cat.record_audit_event(&AuditEvent::success(
-            OperationId::new(),
+            op_id,
             "diagnostics.recovery_sheet_exported",
             format!(
                 "Exported offline disaster recovery sheet (format={}, lang={}, databases={}, bytes={})",
@@ -1113,11 +1114,18 @@ async fn export_recovery_sheet_inner(
     let body = match rendered_res {
         Ok(text) => text,
         Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed generating recovery sheet: {err}"),
-            )
-                .into_response();
+            tracing::error!(
+                operation_id = %op_id,
+                error = %err,
+                "Offline disaster recovery sheet export failed"
+            );
+            let actionable = ActionableError::new(
+                op_id,
+                "E_RECOVERY_SHEET",
+                format!("Failed generating offline disaster recovery sheet: {err}"),
+                "Retry the export, inspect daemon logs with this operation_id, or run `db2wormd recovery-sheet --config <path>` via CLI.",
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, actionable.to_string()).into_response();
         }
     };
     let filename = default_recovery_sheet_filename(now, format);
@@ -1143,6 +1151,7 @@ pub(super) async fn metrics_handler(
     if let Err(err) = verify_admin_token(&state, &headers) {
         return err.into_response();
     }
+    let op_id = OperationId::new();
     let cfg = state.config_arc();
     let live = state.coordinator.list_jobs_snapshot(1);
     let now = Utc::now();
@@ -1178,10 +1187,19 @@ pub(super) async fn metrics_handler(
             body,
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed rendering Prometheus metrics: {err}"),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!(
+                operation_id = %op_id,
+                error = %err,
+                "Prometheus /metrics collection failed"
+            );
+            let actionable = ActionableError::new(
+                op_id,
+                "E_METRICS",
+                format!("Failed rendering Prometheus metrics: {err}"),
+                "Inspect daemon logs with this operation_id and run `db2wormd doctor` to verify catalog and config health.",
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, actionable.to_string()).into_response()
+        }
     }
 }

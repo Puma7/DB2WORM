@@ -1494,6 +1494,7 @@ struct JobOptionView {
 
 struct ChainGenerationView {
     full_created_utc: String,
+    source_id: String,
     is_copy_only: bool,
     diff_count: usize,
     log_count: usize,

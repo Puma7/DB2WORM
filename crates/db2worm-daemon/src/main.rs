@@ -492,7 +492,10 @@ fn run_recovery_sheet_cmd(
             out_path.display()
         );
     } else {
-        print!("{rendered}");
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(rendered.as_bytes())?;
+        stdout.flush()?;
     }
     Ok(())
 }

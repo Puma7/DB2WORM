@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -5,6 +6,7 @@ use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogBackupRow, CatalogStore, DatabaseSummary, RestoreTestRecord};
 use db2worm_core::{
     ArchiveCodec, BackupKind, BackupManifest, DatabaseEngine, GIB, Locale, NetworkProfile,
+    WormProtectionLevel, source_id_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +70,8 @@ pub fn load_watcher_status_snapshot(cfg: &DaemonConfig) -> Option<WatcherStatusS
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChainGenerationSummary {
     pub full_backup_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub full_created_utc: DateTime<Utc>,
     pub is_copy_only: bool,
     pub diff_count: usize,
@@ -75,6 +79,7 @@ pub struct ChainGenerationSummary {
     pub covered_until_utc: DateTime<Utc>,
     pub total_archive_bytes: u64,
     pub storage_share_pct: u8,
+    pub worm_level: WormProtectionLevel,
     pub worm_lock_expires_utc: DateTime<Utc>,
     pub worm_locked_remaining_days: i64,
     pub is_worm_locked: bool,
@@ -82,8 +87,17 @@ pub struct ChainGenerationSummary {
     pub codec_summary: String,
 }
 
-/// Groups a database's active catalog rows into FULL-anchored backup generations with storage
-/// share, WORM lock expiry countdown, and MS SQL LSN continuity gap detection (newest first).
+fn worm_level_rank(level: WormProtectionLevel) -> u8 {
+    match level {
+        WormProtectionLevel::Standard => 0,
+        WormProtectionLevel::Configured => 1,
+        WormProtectionLevel::Verified => 2,
+    }
+}
+
+/// Groups a database's active catalog rows into FULL-anchored backup generations partitioned by
+/// source identity, with storage share, truthful WORM lock status (never marking `Standard`
+/// mutable storage as locked), and MS SQL LSN continuity gap detection (newest first).
 #[must_use]
 pub fn build_database_chain_overview(
     rows: &[CatalogBackupRow],
@@ -93,37 +107,53 @@ pub fn build_database_chain_overview(
     if rows.is_empty() {
         return Vec::new();
     }
-    let mut sorted: Vec<&BackupManifest> = rows.iter().map(|r| &r.manifest).collect();
+    let mut sorted: Vec<&CatalogBackupRow> = rows.iter().collect();
     sorted.sort_by(|a, b| {
-        a.created_at_utc
-            .cmp(&b.created_at_utc)
-            .then_with(|| a.backup_id.to_string().cmp(&b.backup_id.to_string()))
+        a.manifest
+            .created_at_utc
+            .cmp(&b.manifest.created_at_utc)
+            .then_with(|| {
+                a.manifest
+                    .backup_id
+                    .to_string()
+                    .cmp(&b.manifest.backup_id.to_string())
+            })
     });
 
-    let mut generations: Vec<Vec<&BackupManifest>> = Vec::new();
-    let mut current_regular_idx: Option<usize> = None;
-    for m in sorted {
+    // Partition active regular FULL anchors by `(engine, normalized_source_id)` so two SQL Server
+    // connections backing up the same database name never mix DIFF/LOG members across sources.
+    let mut generations: Vec<Vec<&CatalogBackupRow>> = Vec::new();
+    let mut current_regular_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
+    for row in sorted {
+        let m = &row.manifest;
+        let src_key = m
+            .source_id
+            .as_deref()
+            .map(|sid| source_id_key(m.engine, sid))
+            .unwrap_or_default();
+        let partition_key = (m.engine, src_key);
         if m.backup_kind == BackupKind::Full {
-            generations.push(vec![m]);
+            generations.push(vec![row]);
             if !m.is_copy_only {
-                current_regular_idx = Some(generations.len() - 1);
+                current_regular_by_source.insert(partition_key, generations.len() - 1);
             }
-        } else if let Some(idx) = current_regular_idx {
-            generations[idx].push(m);
+        } else if let Some(&idx) = current_regular_by_source.get(&partition_key) {
+            generations[idx].push(row);
         }
     }
 
     let grand_total_bytes: u128 = generations
         .iter()
         .flat_map(|g| g.iter())
-        .map(|m| u128::from(m.archive_size_bytes))
+        .map(|r| u128::from(r.manifest.archive_size_bytes))
         .sum();
 
     let mut out = Vec::with_capacity(generations.len());
     for group in generations {
-        let Some(&full) = group.first() else {
+        let Some(&first_row) = group.first() else {
             continue;
         };
+        let full = &first_row.manifest;
         let mut diff_count = 0usize;
         let mut log_count = 0usize;
         let mut total_archive_bytes = 0u64;
@@ -131,8 +161,10 @@ pub fn build_database_chain_overview(
         let mut has_lzlab = false;
         let mut has_non_lzlab = false;
         let mut any_encrypted = false;
+        let mut weakest_worm = first_row.verified_worm_level;
 
-        for m in &group {
+        for r in &group {
+            let m = &r.manifest;
             match m.backup_kind {
                 BackupKind::Full => {}
                 BackupKind::Diff => diff_count += 1,
@@ -150,22 +182,24 @@ pub fn build_database_chain_overview(
             if m.encrypted {
                 any_encrypted = true;
             }
+            if worm_level_rank(r.verified_worm_level) < worm_level_rank(weakest_worm) {
+                weakest_worm = r.verified_worm_level;
+            }
         }
 
-        let (covered_until_utc, has_lsn_gap) = if full.engine == DatabaseEngine::MsSql
-            && group.len() > 1
-        {
-            let owned: Vec<BackupManifest> = group.iter().map(|m| (*m).clone()).collect();
-            match db2worm_restore::build_mssql_best_reachable_from_manifests(&owned, None) {
-                Ok(best) => (
-                    best.plan.covered_until_utc,
-                    best.limitation.is_some() || best.plan.covered_until_utc < latest_member_utc,
-                ),
-                Err(_) => (full.created_at_utc, true),
-            }
-        } else {
-            (latest_member_utc, false)
-        };
+        // Use the MS SQL chain resolver's native continuity diagnostics (`limitation`) rather
+        // than comparing `covered_until_utc` (native `backup_start_utc` on LOGs) against manifest
+        // archive creation timestamps, which would false-positive on healthy LOG-ending chains.
+        let (covered_until_utc, has_lsn_gap) =
+            if full.engine == DatabaseEngine::MsSql && group.len() > 1 {
+                let owned: Vec<BackupManifest> = group.iter().map(|r| r.manifest.clone()).collect();
+                match db2worm_restore::build_mssql_best_reachable_from_manifests(&owned, None) {
+                    Ok(best) => (best.plan.covered_until_utc, best.limitation.is_some()),
+                    Err(_) => (full.created_at_utc, true),
+                }
+            } else {
+                (latest_member_utc, false)
+            };
 
         let storage_share_pct = if grand_total_bytes > 0 {
             ((u128::from(total_archive_bytes) * 100) / grand_total_bytes).min(100) as u8
@@ -175,8 +209,10 @@ pub fn build_database_chain_overview(
         let worm_lock_expires_utc =
             latest_member_utc + chrono::Duration::days(i64::from(worm_lock_days));
         let remaining_secs = (worm_lock_expires_utc - now_utc).num_seconds();
-        let is_worm_locked = remaining_secs > 0;
-        let worm_locked_remaining_days = if remaining_secs > 0 {
+        // Only treat the generation as WORM-locked when catalog rows actually carry Configured or
+        // Verified WORM protection (never claim mutable `Standard` local/generic SMB files are locked).
+        let is_worm_locked = remaining_secs > 0 && weakest_worm != WormProtectionLevel::Standard;
+        let worm_locked_remaining_days = if is_worm_locked {
             (remaining_secs + 86_399) / 86_400
         } else {
             0
@@ -190,6 +226,12 @@ pub fn build_database_chain_overview(
 
         out.push(ChainGenerationSummary {
             full_backup_id: full.backup_id.to_string(),
+            source_id: full
+                .source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             full_created_utc: full.created_at_utc,
             is_copy_only: full.is_copy_only,
             diff_count,
@@ -197,6 +239,7 @@ pub fn build_database_chain_overview(
             covered_until_utc,
             total_archive_bytes,
             storage_share_pct,
+            worm_level: weakest_worm,
             worm_lock_expires_utc,
             worm_locked_remaining_days,
             is_worm_locked,
@@ -1499,11 +1542,105 @@ mod tests {
         assert_eq!(chains[1].storage_share_pct, 10);
         assert_eq!(chains[1].codec_summary, "LZLab (.lzl)");
 
-        // Unencrypted 7z/ZIP & zero-byte edge case
-        let zero_row = mk_row(BackupKind::Full, now, 0, false, None, None, false);
-        let zero_chains = build_database_chain_overview(&[zero_row], 0, now);
+        // Unencrypted 7z/ZIP & zero-byte edge case + Standard (mutable) storage must NOT report locked!
+        let mut std_row = mk_row(BackupKind::Full, now, 0, false, None, None, false);
+        std_row.verified_worm_level = WormProtectionLevel::Standard;
+        let zero_chains = build_database_chain_overview(&[std_row], 30, now);
         assert_eq!(zero_chains[0].storage_share_pct, 0);
         assert_eq!(zero_chains[0].codec_summary, "7z / ZIP");
         assert!(!zero_chains[0].is_worm_locked);
+        assert_eq!(zero_chains[0].worm_locked_remaining_days, 0);
+        assert_eq!(zero_chains[0].worm_level, WormProtectionLevel::Standard);
+
+        // Healthy LOG-ending chain where native `backup_start_utc < created_at_utc` MUST NOT flag LSN gap!
+        let hf_ts = now - chrono::Duration::hours(3);
+        let hl_start = now - chrono::Duration::minutes(20);
+        let hl_created = now - chrono::Duration::minutes(10);
+        let healthy_full = mk_row(
+            BackupKind::Full,
+            hf_ts,
+            400,
+            false,
+            Some(MsSqlLsnMetadata {
+                backup_set_guid: "hg-full".to_string(),
+                database_backup_lsn: "100".to_string(),
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "100".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-h".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(hf_ts - chrono::Duration::minutes(2)),
+                backup_finish_utc: Some(hf_ts),
+                server_utc_offset_minutes: None,
+                has_backup_checksums: Some(true),
+                logical_files: vec![],
+            }),
+            None,
+            true,
+        );
+        let healthy_log = mk_row(
+            BackupKind::Log,
+            hl_created,
+            100,
+            false,
+            Some(MsSqlLsnMetadata {
+                backup_set_guid: "hg-log".to_string(),
+                database_backup_lsn: "100".to_string(),
+                first_lsn: "200".to_string(),
+                last_lsn: "250".to_string(),
+                checkpoint_lsn: "200".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-h".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(hl_start),
+                backup_finish_utc: Some(hl_start + chrono::Duration::seconds(30)),
+                server_utc_offset_minutes: None,
+                has_backup_checksums: Some(true),
+                logical_files: vec![],
+            }),
+            None,
+            true,
+        );
+        let healthy_chains = build_database_chain_overview(&[healthy_full, healthy_log], 30, now);
+        assert_eq!(healthy_chains.len(), 1);
+        assert!(!healthy_chains[0].has_lsn_gap);
+        assert_eq!(healthy_chains[0].log_count, 1);
+
+        // Two distinct SQL servers backing up the same DB name must partition generations by source_id!
+        let mut s1_full = mk_row(BackupKind::Full, hf_ts, 300, false, None, None, true);
+        s1_full.manifest.source_id = Some("mssql:sql01:1433:-:erp".to_string());
+        let mut s2_full = mk_row(
+            BackupKind::Full,
+            hf_ts + chrono::Duration::minutes(5),
+            300,
+            false,
+            None,
+            None,
+            true,
+        );
+        s2_full.manifest.source_id = Some("mssql:sql02:1433:-:erp".to_string());
+        let mut s1_diff = mk_row(
+            BackupKind::Diff,
+            hf_ts + chrono::Duration::minutes(10),
+            100,
+            false,
+            None,
+            None,
+            true,
+        );
+        s1_diff.manifest.source_id = Some("mssql:sql01:1433:-:erp".to_string());
+        let multi = build_database_chain_overview(&[s1_full, s2_full, s1_diff], 30, now);
+        assert_eq!(multi.len(), 2);
+        let g_sql01 = multi
+            .iter()
+            .find(|g| g.source_id.as_deref() == Some("mssql:sql01:1433:-:erp"))
+            .unwrap();
+        let g_sql02 = multi
+            .iter()
+            .find(|g| g.source_id.as_deref() == Some("mssql:sql02:1433:-:erp"))
+            .unwrap();
+        assert_eq!(g_sql01.diff_count, 1);
+        assert_eq!(g_sql02.diff_count, 0);
     }
 }

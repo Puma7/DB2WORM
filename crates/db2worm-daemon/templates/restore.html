@@ -201,6 +201,7 @@
         <tr>
           <td class="cell-nowrap">
             <strong>{{ g.full_created_utc }}</strong>
+            {% if !g.source_id.is_empty() %}<div class="small muted"><code>{{ g.source_id }}</code></div>{% endif %}
             {% if g.is_copy_only %}<div><span class="badge badge-info">COPY_ONLY</span></div>{% endif %}
           </td>
           <td class="cell-nowrap">
