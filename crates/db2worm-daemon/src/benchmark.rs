@@ -1803,15 +1803,16 @@ mod tests {
         }
 
         // Verify `load_newest_first` preserves newest-first ordering across appended records.
+        let order_tmp = tempdir().unwrap();
         let mut older = rec.clone();
         older.id = OperationId::new();
         older.seven_zip_version = "older-entry".to_string();
         let mut newer = rec;
         newer.id = OperationId::new();
         newer.seven_zip_version = "newer-entry".to_string();
-        CompressionBenchmarkStore::append_record(tmp.path(), older).unwrap();
-        CompressionBenchmarkStore::append_record(tmp.path(), newer).unwrap();
-        let loaded = CompressionBenchmarkStore::load_newest_first(tmp.path()).unwrap();
+        CompressionBenchmarkStore::append_record(order_tmp.path(), older).unwrap();
+        CompressionBenchmarkStore::append_record(order_tmp.path(), newer).unwrap();
+        let loaded = CompressionBenchmarkStore::load_newest_first(order_tmp.path()).unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].seven_zip_version, "newer-entry");
         assert_eq!(loaded[1].seven_zip_version, "older-entry");

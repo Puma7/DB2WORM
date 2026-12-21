@@ -1027,9 +1027,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div class="field">
             <label class="field-label" for="lzlab_max_memory_mib">
               {% if is_de %}RAM-Obergrenze <code>--max-memory</code> (MiB, optional){% else %}RAM Ceiling <code>--max-memory</code> (MiB, optional){% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Begrenzt den maximalen Arbeitsspeicher pro LZLab-Aufruf (mind. 64 MiB, z. B. 512) zum Schutz von Datenbank-Servern mit knappem RAM. Leer = LZLab-Standard.{% else %}Caps maximum RAM per LZLab run (min 64 MiB, e.g. 512) to protect RAM-tight database hosts. Blank = LZLab default.{% endif %}">?</span>
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Begrenzt den maximalen Arbeitsspeicher pro LZLab-Aufruf (positive Ganzzahl in MiB, z. B. 512) zum Schutz von Datenbank-Servern mit knappem RAM. Leer = LZLab-Standard.{% else %}Caps maximum RAM per LZLab run (positive integer MiB, e.g. 512) to protect RAM-tight database hosts. Blank = LZLab default.{% endif %}">?</span>
             </label>
-            <input id="lzlab_max_memory_mib" type="number" name="lzlab_max_memory_mib" min="64" step="64" value="{{ cfg_lzlab_max_memory_mib }}" placeholder="{% if is_de %}Leer = Standard (z. B. 512){% else %}Blank = default (e.g. 512){% endif %}" />
+            <input id="lzlab_max_memory_mib" type="number" name="lzlab_max_memory_mib" min="1" step="1" value="{{ cfg_lzlab_max_memory_mib }}" placeholder="{% if is_de %}Leer = Standard (z. B. 512){% else %}Blank = default (e.g. 512){% endif %}" />
           </div>
           <div class="field">
             <label class="field-label" for="lzlab_audit_threads">

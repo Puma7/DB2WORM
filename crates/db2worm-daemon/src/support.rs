@@ -2799,7 +2799,15 @@ async fn read_linux_journald_tail(max_lines: usize) -> Option<Vec<String>> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         tokio::process::Command::new("journalctl")
-            .args(["-u", "db2wormd", "--no-pager", "-n", &max_lines.to_string()])
+            .args([
+                "-u",
+                "db2worm.service",
+                "-u",
+                "db2wormd.service",
+                "--no-pager",
+                "-n",
+                &max_lines.to_string(),
+            ])
             .output(),
     )
     .await
@@ -3790,7 +3798,7 @@ mod tests {
         ];
         for raw in watcher_cases {
             let clean = r.summarize_watcher_problem(raw);
-            for secret in [
+            for marker in [
                 "UnknownCustDb",
                 "cust-db01",
                 "PayrollInst",
@@ -3800,8 +3808,8 @@ mod tests {
                 "SecretHost",
             ] {
                 assert!(
-                    !clean.contains(secret),
-                    "watcher problem leaked '{secret}': raw='{raw}' -> clean='{clean}'"
+                    !clean.contains(marker),
+                    "watcher problem leaked unexpected identifier: raw='{raw}' -> clean='{clean}'"
                 );
             }
         }

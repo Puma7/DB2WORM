@@ -2928,7 +2928,7 @@ mod tests {
         assert_eq!(settings_resp.status(), reqwest::StatusCode::OK);
         let settings_html = settings_resp.text().await.unwrap();
         let toml_preview = settings_html
-            .split("<pre>")
+            .split("<pre id=\"pre-config-toml\">")
             .nth(1)
             .and_then(|rest| rest.split("</pre>").next())
             .unwrap();

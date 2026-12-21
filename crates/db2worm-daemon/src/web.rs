@@ -17155,8 +17155,12 @@ mod tests {
             recovery_sidecar: None,
             lzlab_variant: None,
         };
-        cat.record_backup(&cfg.storage.target_id, "DB2WORM/DrAppDb_FULL.7z", &manifest)
-            .unwrap();
+        cat.record_backup(
+            &cfg.storage.target_id,
+            "DB2WORM/DrAppDb/FULL/DrAppDb_FULL.7z",
+            &manifest,
+        )
+        .unwrap();
 
         let state = Arc::new(AppState::new(cfg, cat, cfg_path));
         let csrf = state.csrf_token.clone();
