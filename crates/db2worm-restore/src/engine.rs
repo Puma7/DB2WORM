@@ -3030,4 +3030,109 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&repaired_trunc[0].1).unwrap(), trunc_payload);
     }
+
+    #[test]
+    fn mutation_hardening_covers_raw_flags_stopat_wrapper_legacy_note_and_pg_hyphen() {
+        let now = Utc::now();
+        // 1. Kill `is_raw_unarchived_manifest` `||` -> `&&` mutants: each flag alone MUST return false.
+        let mut raw_m = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "erp_full.bak".to_string(),
+            archive_size_bytes: 10,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "erp_full.bak".to_string(),
+            original_size_bytes: 10,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 100,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.22".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+            worm_lock_until_utc: None,
+        };
+        assert!(is_raw_unarchived_manifest(&raw_m));
+        let mut only_enc = raw_m.clone();
+        only_enc.encrypted = true;
+        assert!(!is_raw_unarchived_manifest(&only_enc));
+        let mut only_hdr = raw_m.clone();
+        only_hdr.header_encrypted = true;
+        assert!(!is_raw_unarchived_manifest(&only_hdr));
+        raw_m.compression_level = 1;
+        assert!(!is_raw_unarchived_manifest(&raw_m));
+
+        // 2. Kill `generate_mssql_restore_script` deleted `stop_at_utc` field mutant.
+        let steps = vec![
+            (BackupKind::Full, r"C:\restore\erp.bak".to_string()),
+            (BackupKind::Log, r"C:\restore\erp.trn".to_string()),
+        ];
+        let sql_stopat =
+            generate_mssql_restore_script("erp_RestoreTest", false, &steps, Some(now)).unwrap();
+        assert!(sql_stopat.contains("STOPAT ="));
+
+        // 3. Kill `generate_mssql_restore_script_with_options` `!full_has_logical && !opts.allow_overwrite` mutant.
+        let sql_overwrite_legacy = generate_mssql_restore_script_with_options(
+            "erp",
+            &steps[..1],
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !sql_overwrite_legacy.contains("Legacy manifest lacks RESTORE FILELISTONLY"),
+            "allow_overwrite=true must not emit side-by-side legacy FILELISTONLY note"
+        );
+        let logical = vec![MsSqlLogicalFile {
+            logical_name: "erp".to_string(),
+            physical_name: r"C:\Data\erp.mdf".to_string(),
+            file_type: "D".to_string(),
+            size_bytes: Some(1024),
+        }];
+        let sql_with_logical = generate_mssql_restore_script_with_options(
+            "erp_RestoreTest",
+            &steps[..1],
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: false,
+                logical_files: &logical,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !sql_with_logical.contains("Legacy manifest lacks RESTORE FILELISTONLY"),
+            "present logical_files must not emit legacy FILELISTONLY note"
+        );
+        let sql_side_by_side_legacy = generate_mssql_restore_script_with_options(
+            "erp_RestoreTest",
+            &steps[..1],
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(sql_side_by_side_legacy.contains("Legacy manifest lacks RESTORE FILELISTONLY"));
+
+        // 4. Kill `validate_pg_target_db` `b == b'-'` -> `b != b'-'` mutant.
+        assert!(validate_pg_target_db("my-app_RestoreTest", false, false).is_ok());
+        assert!(matches!(
+            validate_pg_target_db("my$app_RestoreTest", false, false),
+            Err(RestoreError::InvalidTargetName(_))
+        ));
+    }
 }

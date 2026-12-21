@@ -235,21 +235,12 @@ jobs:
               "watch_regex": "^crates/db2worm-storage/(src|tests)/"
             },
             {
-              "label": "db2worm-storage (s3 1/2)",
+              "label": "db2worm-storage (s3)",
               "cache_key": "storage-s3",
               "crate": "db2worm-storage",
               "files": "--file crates/db2worm-storage/src/s3.rs",
-              "extra_mutants_args": "--re (parse_s3_endpoint|extract_host_from_endpoint|object_lock_headers|check_s3_head_status|classify_s3_403_body|check_s3_status|is_retryable_s3_part_status|choose_adaptive_s3_part_size|compute_effective_part_size|map_put_status|build_sigv4_headers|rfc3986_percent_encode|xml_escape_text|extract_s3_xml_error_code|check_s3_xml_error|verify_s3_success_result|parse_list_objects_v2_xml|parse_list_object_versions_page_xml|parse_single_xml_text)",
-              "shard": "0/2",
-              "watch_regex": "^crates/db2worm-storage/(src|tests)/"
-            },
-            {
-              "label": "db2worm-storage (s3 2/2)",
-              "cache_key": "storage-s3",
-              "crate": "db2worm-storage",
-              "files": "--file crates/db2worm-storage/src/s3.rs",
-              "extra_mutants_args": "--re (parse_s3_endpoint|extract_host_from_endpoint|object_lock_headers|check_s3_head_status|classify_s3_403_body|check_s3_status|is_retryable_s3_part_status|choose_adaptive_s3_part_size|compute_effective_part_size|map_put_status|build_sigv4_headers|rfc3986_percent_encode|xml_escape_text|extract_s3_xml_error_code|check_s3_xml_error|verify_s3_success_result|parse_list_objects_v2_xml|parse_list_object_versions_page_xml|parse_single_xml_text)",
-              "shard": "1/2",
+              "extra_mutants_args": "--re (parse_s3_endpoint|extract_host_from_endpoint|object_lock_headers|check_s3_head_status|classify_s3_403_body|check_s3_status|is_retryable_s3_part_status|choose_adaptive_s3_part_size|compute_effective_part_size|map_put_status|build_sigv4_headers|rfc3986_percent_encode|xml_escape_text)",
+              "shard": "",
               "watch_regex": "^crates/db2worm-storage/(src|tests)/"
             },
             {

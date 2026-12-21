@@ -5884,3 +5884,404 @@ async fn disaster_restore_aborts_on_low_volume_space_and_detects_pitr_msg_4338()
         "expected RESTORE WITH MOVE to target E:\\CustomMove"
     );
 }
+
+#[tokio::test]
+async fn standby_state_host_health_and_planner_edge_branches() {
+    let dir = tempdir().unwrap();
+
+    // 1. StandbyStateStore corrupt JSON fallback (`load` vs fail-closed `load_checked`),
+    //    legacy lowercased PG lookup, and case-preserving `Shop` vs `shop` relocation in `upsert`.
+    let state_file = dir.path().join(STANDBY_STATE_FILE);
+    std::fs::write(&state_file, "{not-valid-json").unwrap();
+    assert!(StandbyStateStore::load_checked(dir.path()).is_err());
+    assert!(StandbyStateStore::load(dir.path()).entries.is_empty());
+    std::fs::remove_file(&state_file).unwrap();
+
+    let mut store = StandbyStateStore::default();
+    let legacy_upper = StandbyDbState::empty(
+        "pg-task",
+        "Shop",
+        "Shop",
+        "Shop",
+        DatabaseEngine::PostgreSql,
+    );
+    // Simulate pre-upgrade lowercased key holding exact-case `"Shop"`.
+    store
+        .entries
+        .insert("pg-task::shop".to_string(), legacy_upper);
+    assert_eq!(
+        store
+            .get_for_engine(DatabaseEngine::PostgreSql, "pg-task", "Shop")
+            .unwrap()
+            .source_database,
+        "Shop"
+    );
+    assert!(
+        store
+            .get_for_engine(DatabaseEngine::PostgreSql, "pg-task", "shop")
+            .is_none()
+    );
+    // Upserting lowercase `"shop"` relocates `"Shop"` instead of overwriting it!
+    let lower_state = StandbyDbState::empty(
+        "pg-task",
+        "shop",
+        "shop",
+        "shop",
+        DatabaseEngine::PostgreSql,
+    );
+    store.upsert(lower_state);
+    assert_eq!(store.entries_for_task("pg-task").len(), 2);
+    assert!(
+        store
+            .get_for_engine(DatabaseEngine::PostgreSql, "pg-task", "Shop")
+            .is_some()
+    );
+    assert!(
+        store
+            .get_for_engine(DatabaseEngine::PostgreSql, "pg-task", "shop")
+            .is_some()
+    );
+    // Upserting `"Shop"` cleans up any matching legacy lowercased slot and persists cleanly.
+    let updated_upper = StandbyDbState::empty(
+        "pg-task",
+        "Shop",
+        "Shop",
+        "Shop_Target",
+        DatabaseEngine::PostgreSql,
+    );
+    store.upsert(updated_upper);
+    store.save(dir.path()).unwrap();
+    let reloaded = StandbyStateStore::load_checked(dir.path()).unwrap();
+    assert_eq!(reloaded.entries_for_task("pg-task").len(), 2);
+
+    // 2. RestoreTestOwnershipStore PG + MS SQL key building, corrupt JSON, record & remove.
+    let pg_key = RestoreTestOwnershipStore::build_key(
+        DatabaseEngine::PostgreSql,
+        "PG-HOST",
+        None,
+        None,
+        "AppDB_RestoreTest",
+    );
+    assert!(pg_key.starts_with("postgresql:pg-host:5432:-:"));
+    let ms_key = RestoreTestOwnershipStore::build_key(
+        DatabaseEngine::MsSql,
+        "SQL-HOST",
+        Some(1444),
+        Some("SQLEXPRESS"),
+        "ERP_RestoreTest",
+    );
+    assert!(ms_key.starts_with("mssql:sql-host:1444:sqlexpress:"));
+
+    let own_file = dir.path().join(OWNED_RESTORE_TEST_DBS_FILE);
+    std::fs::write(&own_file, "not-json").unwrap();
+    assert!(RestoreTestOwnershipStore::load_checked(dir.path()).is_err());
+    std::fs::remove_file(&own_file).unwrap();
+
+    let mut own = RestoreTestOwnershipStore::load_checked(dir.path()).unwrap();
+    own.record_owned(dir.path(), pg_key.clone()).unwrap();
+    assert!(own.is_owned(&pg_key));
+    own.remove_owned(dir.path(), "nonexistent-key").unwrap();
+    own.remove_owned(dir.path(), &pg_key).unwrap();
+    assert!(!own.is_owned(&pg_key));
+
+    // 3. host_health: low-disk & empty-connection warnings, script validation errors,
+    //    extension resolvers, and failing script exit code.
+    let mut cfg = DaemonConfig::for_config_path(&dir.path().join("db2worm.toml"));
+    cfg.server.health_check_enabled = true;
+    cfg.server.min_free_disk_gb = u64::MAX;
+    cfg.connections.clear();
+    cfg.databases.clear();
+    let snap = collect_host_health_snapshot(&cfg);
+    assert!(!snap.disk_healthy);
+    assert!(!snap.healthy);
+    assert!(snap.warnings.iter().any(|w| w.contains("below threshold")));
+    assert!(
+        snap.warnings
+            .iter()
+            .any(|w| w.contains("No DBMS connection"))
+    );
+
+    let scripts_dir = dir.path().join("scripts");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    let sub_dir = scripts_dir.join("nested_dir");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let dummy_file = dir.path().join("outside.sh");
+    std::fs::write(&dummy_file, "echo hi\n").unwrap();
+
+    assert!(validate_script_path_in_root("   ", &scripts_dir).is_err());
+    assert!(validate_script_path_in_root("bad;cmd.sh", &scripts_dir).is_err());
+    assert!(validate_script_path_in_root("ok.sh", &dir.path().join("no_such_root")).is_err());
+    assert!(validate_script_path_in_root("ok.sh", &dummy_file).is_err());
+    assert!(validate_script_path_in_root("nested_dir", &scripts_dir).is_err());
+    assert!(validate_script_path_in_root("missing.sh", &scripts_dir).is_err());
+    assert!(validate_script_path_in_root(dummy_file.to_str().unwrap(), &scripts_dir).is_err());
+    #[cfg(unix)]
+    {
+        let link = scripts_dir.join("link.sh");
+        std::os::unix::fs::symlink(&dummy_file, &link).unwrap();
+        assert!(
+            validate_script_path_in_root("link.sh", &scripts_dir)
+                .unwrap_err()
+                .contains("symbolic link")
+        );
+    }
+
+    assert!(
+        resolve_script_invocation("hook.ps1")
+            .1
+            .iter()
+            .any(|a| a == "-File")
+    );
+    assert!(
+        resolve_script_invocation("hook.cmd")
+            .1
+            .iter()
+            .any(|a| a == "call")
+    );
+    assert!(
+        resolve_script_invocation("hook.bat")
+            .1
+            .iter()
+            .any(|a| a == "call")
+    );
+    assert_eq!(resolve_script_invocation("hook.sh").1, vec!["hook.sh"]);
+    assert!(
+        resolve_script_invocation("/usr/local/bin/hook")
+            .1
+            .is_empty()
+    );
+
+    #[cfg(unix)]
+    {
+        let fail_sh = scripts_dir.join("fail.sh");
+        std::fs::write(&fail_sh, "echo oops >&2\nexit 7\n").unwrap();
+        let err = run_custom_os_script_in_dir("fail.sh", &scripts_dir, 5)
+            .await
+            .unwrap_err();
+        assert!(err.contains("exited with Some(7)") && err.contains("oops"));
+
+        let slow_sh = scripts_dir.join("slow.sh");
+        std::fs::write(&slow_sh, "sleep 3\n").unwrap();
+        let timeout_err = run_custom_os_script_in_dir("slow.sh", &scripts_dir, 1)
+            .await
+            .unwrap_err();
+        assert!(timeout_err.contains("timed out"));
+    }
+
+    // 4. planner: undo root `/`, empty files volume check, Linux fallback shared-FS aggregation &
+    //    unmatched volume error, plus graceful fallback when executor cannot query volume stats.
+    assert_eq!(build_standby_undo_path("/", "erp"), "/erp_standby.undo");
+    assert_eq!(
+        build_standby_undo_path("/var/opt/mssql/data/", "erp"),
+        "/var/opt/mssql/data/erp_standby.undo"
+    );
+    assert!(validate_mssql_restore_volume_space(&[], "/data", "/log", &[], 1024).is_ok());
+
+    let linux_files = vec![
+        MsSqlLogicalFile {
+            logical_name: "d".to_string(),
+            physical_name: "/var/opt/mssql/data//erp.mdf/".to_string(),
+            file_type: "D".to_string(),
+            size_bytes: Some(2 * GIB),
+        },
+        MsSqlLogicalFile {
+            logical_name: "l".to_string(),
+            physical_name: "/var/opt/mssql/log/erp.ldf".to_string(),
+            file_type: "L".to_string(),
+            size_bytes: Some(2 * GIB),
+        },
+    ];
+    let linux_vols = vec![
+        MsSqlVolumeInfo {
+            volume_mount_point: "/var/opt/mssql/data".to_string(),
+            total_bytes: 100 * GIB,
+            available_bytes: 3 * GIB,
+            is_linux_path_fallback: true,
+        },
+        MsSqlVolumeInfo {
+            volume_mount_point: "/var/opt/mssql/log".to_string(),
+            total_bytes: 100 * GIB,
+            available_bytes: 3 * GIB,
+            is_linux_path_fallback: true,
+        },
+    ];
+    assert!(
+        validate_mssql_restore_volume_space(
+            &linux_files,
+            "/var/opt/mssql/data",
+            "/var/opt/mssql/log",
+            &linux_vols,
+            0,
+        )
+        .unwrap_err()
+        .contains("Insufficient free space")
+    );
+    // Unmatched mount fails closed.
+    let root_fallback = vec![MsSqlVolumeInfo {
+        volume_mount_point: "/".to_string(),
+        total_bytes: 50 * GIB,
+        available_bytes: 40 * GIB,
+        is_linux_path_fallback: true,
+    }];
+    assert!(
+        validate_mssql_restore_volume_space(
+            &linux_files,
+            "/mnt/other",
+            "/mnt/other",
+            &root_fallback,
+            0,
+        )
+        .unwrap_err()
+        .contains("no matching volume")
+    );
+    // Graceful continuation when volume stats query itself returns Err (missing VIEW SERVER STATE).
+    struct NoVolStatsExec;
+    #[async_trait]
+    impl StandbyTargetExecutor for NoVolStatsExec {
+        async fn query_mssql_db_state(&self, _db: &str) -> Result<TargetDbState, String> {
+            Ok(TargetDbState::Missing)
+        }
+        async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
+            Ok((r"C:\Data".to_string(), r"C:\Log".to_string()))
+        }
+        async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
+            Err("VIEW SERVER STATE denied".to_string())
+        }
+        async fn query_mssql_db_file_allocations(
+            &self,
+            _db: &str,
+        ) -> Result<Vec<MsSqlDbFileAllocation>, String> {
+            Err("sys.master_files denied".to_string())
+        }
+        async fn execute_mssql_sql(&self, _sql: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn run_mssql_checkdb(&self, _db: &str) -> Result<CheckDbReport, String> {
+            Ok(CheckDbReport {
+                database_name: "d".to_string(),
+                passed: true,
+                summary: "ok".to_string(),
+            })
+        }
+        async fn drop_mssql_db_if_exists(&self, _db: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn restore_and_verify_postgres(
+            &self,
+            _target_db: &str,
+            _dump_file: &Path,
+            _allow_overwrite: bool,
+            _drop_after: bool,
+        ) -> Result<String, String> {
+            Ok("ok".to_string())
+        }
+    }
+    assert!(
+        check_mssql_target_volume_space(
+            &NoVolStatsExec,
+            &linux_files,
+            &[],
+            "/var/opt/mssql/data",
+            "/var/opt/mssql/log",
+            Some("erp"),
+        )
+        .await
+        .is_ok()
+    );
+
+    // 5. disaster.rs: `attach_mssql_stopat_clause` (with & without `;`, extreme offset fallback)
+    //    and early fail-closed validation guards (empty names, invalid subdir, invalid target ident, missing DB).
+    let ts = Utc::now();
+    let with_semi = attach_mssql_stopat_clause("RESTORE LOG [db] FROM DISK = N'x';", ts, Some(60));
+    assert!(with_semi.contains(", STOPAT = '") && with_semi.ends_with(';'));
+    let no_semi =
+        attach_mssql_stopat_clause("RESTORE LOG [db] FROM DISK = N'x'", ts, Some(i32::MAX));
+    assert!(no_semi.contains(", STOPAT = '") && no_semi.ends_with(';'));
+
+    let cat = Mutex::new(CatalogStore::open_in_memory().unwrap());
+    let nas_dir = dir.path().join("empty_nas");
+    std::fs::create_dir_all(&nas_dir).unwrap();
+    let local_backend = db2worm_storage::LocalStorageBackend::new(&nas_dir).unwrap();
+    let ms_conn = DbmsConnectionConfig {
+        id: "dr-sql".to_string(),
+        name: "DR SQL".to_string(),
+        engine: DatabaseEngine::MsSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(1433),
+        instance_name: None,
+        windows_auth: true,
+        username: None,
+        password_env: None,
+        encrypt_connection: true,
+        trust_server_certificate: false,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    };
+
+    let mk_req = |src: &str, tgt: &str, sub: &str| DisasterRestoreRequest {
+        source_database: src.to_string(),
+        source_id: None,
+        source_worm_subdir: sub.to_string(),
+        target_database: tgt.to_string(),
+        stop_at_utc: None,
+        allow_overwrite: false,
+        run_checkdb: false,
+        relocate_data_dir: None,
+    };
+    let r_empty = execute_one_time_disaster_restore_with_executor(
+        &mk_req("", "tgt", "DB2WORM"),
+        &ms_conn,
+        &local_backend,
+        None,
+        &cat,
+        dir.path(),
+        None,
+        &NoVolStatsExec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!r_empty.passed && r_empty.summary.contains("must not be empty"));
+
+    let r_sub = execute_one_time_disaster_restore_with_executor(
+        &mk_req("erp", "erp_DR", "../escape"),
+        &ms_conn,
+        &local_backend,
+        None,
+        &cat,
+        dir.path(),
+        None,
+        &NoVolStatsExec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!r_sub.passed && r_sub.summary.contains("Invalid WORM subdir"));
+
+    let r_bad_tgt = execute_one_time_disaster_restore_with_executor(
+        &mk_req("erp", "bad\0name", "DB2WORM"),
+        &ms_conn,
+        &local_backend,
+        None,
+        &cat,
+        dir.path(),
+        None,
+        &NoVolStatsExec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!r_bad_tgt.passed && r_bad_tgt.summary.contains("Invalid MS SQL target"));
+
+    let r_missing = execute_one_time_disaster_restore_with_executor(
+        &mk_req("MissingDb", "MissingDb_DR", "DB2WORM"),
+        &ms_conn,
+        &local_backend,
+        None,
+        &cat,
+        dir.path(),
+        None,
+        &NoVolStatsExec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(!r_missing.passed && r_missing.error.is_some());
+}
