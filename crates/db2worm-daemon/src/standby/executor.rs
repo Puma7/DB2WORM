@@ -58,10 +58,6 @@ pub trait StandbyTargetExecutor: Send + Sync {
     async fn query_postgres_hotspare(&self, _db_name: &str) -> Result<PgHotspareStatus, String> {
         Ok(PgHotspareStatus::Foreign)
     }
-    /// Marks a freshly synced mirror as created by DB2WORM.
-    async fn mark_postgres_hotspare(&self, _db_name: &str) -> Result<(), String> {
-        Ok(())
-    }
     /// Removes the mark of a promoted mirror, so no later task takes it for its own.
     async fn release_postgres_hotspare(&self, _db_name: &str) -> Result<(), String> {
         Ok(())
@@ -71,7 +67,7 @@ pub trait StandbyTargetExecutor: Send + Sync {
         target_db: &str,
         dump_path: &Path,
         overwrite_existing: bool,
-        drop_after: bool,
+        purpose: PgRestorePurpose,
     ) -> Result<String, String>;
 }
 
@@ -2076,14 +2072,14 @@ async fn execute_single_postgres_standby_db_with_progress(
     }
 
     if !up_to_date {
-        let synced_before = !target_changed
+        let unmarked_mirror = !target_changed
             && prev_state
                 .as_ref()
-                .is_some_and(|p| p.applied_backup_id.is_some());
+                .is_some_and(|p| p.applied_backup_id.is_some() && !p.pg_write_protected);
         let refusal = match executor.query_postgres_hotspare(target_db).await {
             Ok(PgHotspareStatus::NotFound | PgHotspareStatus::Managed { written: false }) => None,
-            // Mirrors created before the mark existed.
-            Ok(PgHotspareStatus::Foreign) if synced_before => None,
+            // Mirrors created before the write mark existed.
+            Ok(PgHotspareStatus::Foreign) if unmarked_mirror => None,
             Ok(PgHotspareStatus::Foreign) => Some((
                 "refused_foreign",
                 format!(
@@ -2093,7 +2089,7 @@ async fn execute_single_postgres_standby_db_with_progress(
             Ok(PgHotspareStatus::Managed { written: true }) => Some((
                 "refused_promoted",
                 format!(
-                    "Hotspare database '{target_db}' was changed since the last sync, or its server lost its statistics (for example in a crash) and changes cannot be ruled out; refusing to overwrite it. Next step: after a failover, press Promote for this task. If the changes are not needed, drop the database and the next sync rebuilds it."
+                    "Hotspare database '{target_db}' was changed since the last sync, or its server lost its statistics (for example in a crash) and changes cannot be ruled out; refusing to overwrite it. Next step: after a failover, press Emergency Failover for this task. If the changes are not needed, drop the database and the next sync rebuilds it."
                 ),
             )),
             Err(err) => Some((
@@ -2178,7 +2174,7 @@ async fn execute_single_postgres_standby_db_with_progress(
                 target_db,
                 Path::new(&dump_path),
                 task.overwrite_existing,
-                false,
+                PgRestorePurpose::Hotspare,
             )
             .await
         {
@@ -2221,9 +2217,7 @@ async fn execute_single_postgres_standby_db_with_progress(
             Ok(detail) => {
                 let duration_secs = sync_started.elapsed().as_secs();
                 applied_steps = 1;
-                if let Err(err) = executor.mark_postgres_hotspare(target_db).await {
-                    warn!(operation_id = %op_id, db = target_db, error = %err, "Could not mark the hotspare database; writes to it stay undetected until the next sync");
-                }
+                cur_state.pg_write_protected = true;
                 cur_state.applied_backup_id = Some(latest_id.clone());
                 cur_state.covered_until_utc = Some(manifest.created_at_utc);
                 // Live pg_restore + relation verification already validated this dump; avoid redundant double-restore (#113)!
@@ -2281,7 +2275,12 @@ async fn execute_single_postgres_standby_db_with_progress(
         checkdb_ran = true;
         let started = Instant::now();
         let res = executor
-            .restore_and_verify_postgres(&check_db, Path::new(&dump_path), true, true)
+            .restore_and_verify_postgres(
+                &check_db,
+                Path::new(&dump_path),
+                true,
+                PgRestorePurpose::Test,
+            )
             .await;
         let duration_secs = started.elapsed().as_secs();
         let attempted_at = Utc::now();

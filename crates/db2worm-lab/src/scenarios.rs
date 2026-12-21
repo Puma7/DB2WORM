@@ -512,6 +512,7 @@ impl LabSandbox {
                         last_attempted_checkdb_utc: Some(now - Duration::hours(2)),
                         applied_restore_mode: Some(RestoreMirrorMode::Standby),
                         applied_logical_files: Vec::new(),
+                        pg_write_protected: false,
                     },
                 );
                 sb.entries.insert(
@@ -545,6 +546,7 @@ impl LabSandbox {
                         last_attempted_checkdb_utc: Some(now - Duration::minutes(9)),
                         applied_restore_mode: Some(RestoreMirrorMode::Standby),
                         applied_logical_files: Vec::new(),
+                        pg_write_protected: false,
                     },
                 );
                 sb.save(&data_dir)
@@ -1577,6 +1579,7 @@ impl LabSandbox {
                 last_attempted_checkdb_utc: Some(now),
                 applied_restore_mode: Some(restore_mode),
                 applied_logical_files: Vec::new(),
+                pg_write_protected: false,
             },
         );
         store

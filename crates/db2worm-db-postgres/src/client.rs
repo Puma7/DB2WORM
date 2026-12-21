@@ -1214,6 +1214,8 @@ pub enum PgHotspareSlotState {
     NotFound,
     ManagedStage,
     ManagedSwapOld,
+    /// Carries a [`PgWriteMark`]: a live hotspare, or a staging database right before its swap.
+    MarkedHotspare,
     OtherExisting,
 }
 
@@ -1252,8 +1254,12 @@ pub fn parse_pg_hotspare_slot_state(stdout: &str) -> PgHotspareSlotState {
         PgHotspareSlotState::NotFound
     } else if trimmed == PG_RESTORE_TEST_COMMENT_MARKER {
         PgHotspareSlotState::ManagedStage
-    } else if trimmed == PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER {
+    } else if trimmed == PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER
+        || parse_mark_behind(trimmed, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER).is_some()
+    {
         PgHotspareSlotState::ManagedSwapOld
+    } else if parse_pg_hotspare_write_mark(trimmed).is_some() {
+        PgHotspareSlotState::MarkedHotspare
     } else {
         PgHotspareSlotState::OtherExisting
     }
@@ -1270,7 +1276,7 @@ pub fn plan_pg_hotspare_pre_swap(
 ) -> Result<PgHotsparePreSwapPlan, PgError> {
     let drop_stage_db = match stage {
         PgHotspareSlotState::NotFound => false,
-        PgHotspareSlotState::ManagedStage => true,
+        PgHotspareSlotState::ManagedStage | PgHotspareSlotState::MarkedHotspare => true,
         PgHotspareSlotState::ManagedSwapOld | PgHotspareSlotState::OtherExisting => {
             return Err(PgError::InvalidConfig(format!(
                 "Refusing PostgreSQL atomic staging swap: database '{stage_db}' already exists without DB2WORM staging ownership marker"
@@ -1287,7 +1293,7 @@ pub fn plan_pg_hotspare_pre_swap(
             }
         }
         PgHotspareSlotState::ManagedStage => (false, true),
-        PgHotspareSlotState::OtherExisting => {
+        PgHotspareSlotState::MarkedHotspare | PgHotspareSlotState::OtherExisting => {
             return Err(PgError::InvalidConfig(format!(
                 "Refusing PostgreSQL atomic staging swap: database '{old_db}' already exists without DB2WORM ownership marker"
             )));
@@ -1340,7 +1346,7 @@ pub async fn query_postgres_db_ownership(
 
 /// Prefix of the comment on a hotspare that DB2WORM keeps in sync. A [`PgWriteMark`] taken right
 /// after the last sync follows it.
-pub const PG_HOTSPARE_LIVE_COMMENT_PREFIX: &str = "DB2WORM_MANAGED_HOTSPARE ";
+pub const PG_HOTSPARE_LIVE_COMMENT_MARKER: &str = "DB2WORM_MANAGED_HOTSPARE";
 
 /// State of a hotspare target database before the next sync replaces it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1380,14 +1386,19 @@ impl std::fmt::Display for PgWriteMark {
     }
 }
 
-/// Returns the write mark from the comment of a DB2WORM hotspare.
+fn parse_mark_behind(comment: &str, marker: &str) -> Option<PgWriteMark> {
+    PgWriteMark::parse(comment.trim().strip_prefix(marker)?.strip_prefix(' ')?)
+}
+
+/// Returns the write mark from the comment of a DB2WORM hotspare, also of one in the middle of a swap.
 #[must_use]
 pub fn parse_pg_hotspare_write_mark(comment: &str) -> Option<PgWriteMark> {
-    PgWriteMark::parse(
-        comment
-            .trim()
-            .strip_prefix(PG_HOTSPARE_LIVE_COMMENT_PREFIX)?,
-    )
+    parse_mark_behind(comment, PG_HOTSPARE_LIVE_COMMENT_MARKER)
+        .or_else(|| parse_mark_behind(comment, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER))
+}
+
+fn live_hotspare_comment(mark: &PgWriteMark) -> String {
+    format!("{PG_HOTSPARE_LIVE_COMMENT_MARKER} {mark}")
 }
 
 /// Counts row changes in the user tables of `target_db`. Vacuum and analyze do not change it.
@@ -1442,28 +1453,24 @@ pub async fn query_postgres_hotspare(
         PgHotspareSlotState::ManagedStage | PgHotspareSlotState::ManagedSwapOld => {
             PgHotspareStatus::Managed { written: false }
         }
-        PgHotspareSlotState::OtherExisting => PgHotspareStatus::Foreign,
+        PgHotspareSlotState::MarkedHotspare | PgHotspareSlotState::OtherExisting => {
+            PgHotspareStatus::Foreign
+        }
     })
 }
 
-/// Marks a freshly synced hotspare together with its current row-change counter.
-pub async fn mark_postgres_hotspare(cfg: &PgConfig, target_db: &str) -> Result<(), PgError> {
-    // The sessions of pg_restore report their statistics with a short delay.
-    let mut mark = query_pg_write_mark(cfg, target_db).await?;
+/// Reads the write mark once finished sessions have reported their statistics (a short delay).
+async fn query_settled_pg_write_mark(cfg: &PgConfig, db: &str) -> Result<PgWriteMark, PgError> {
+    let mut mark = query_pg_write_mark(cfg, db).await?;
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let now = query_pg_write_mark(cfg, target_db).await?;
+        let now = query_pg_write_mark(cfg, db).await?;
         if now == mark {
             break;
         }
         mark = now;
     }
-    set_pg_database_comment(
-        cfg,
-        target_db,
-        Some(&format!("{PG_HOTSPARE_LIVE_COMMENT_PREFIX}{mark}")),
-    )
-    .await
+    Ok(mark)
 }
 
 /// Removes the hotspare mark of a promoted database. Other comments stay untouched.
@@ -1650,13 +1657,23 @@ async fn create_marked_stage_database(
     Ok(locale_kept)
 }
 
+/// Purpose of a PostgreSQL restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgRestorePurpose {
+    /// Restore, verify and drop the database again.
+    Test,
+    /// Restore a database for production use (disaster restore).
+    Live,
+    /// Refresh a hotspare. It gets a [`PgWriteMark`], and a changed mirror is not replaced.
+    Hotspare,
+}
+
 /// Restores a PostgreSQL Custom-format dump live into `target_db`, runs catalog (`pg_class`) +
 /// optional `amcheck` verification, and either:
-/// - when `drop_after = true`: restores into `target_db`, stamps `DB2WORM_MANAGED_RESTORE_TEST`,
-///   verifies, and drops `target_db`;
-/// - when `drop_after = false` (Hotspare Mirror / Disaster Restore): restores and verifies into an
-///   isolated `<target>_db2worm_stage` database first, then performs an atomic `ALTER DATABASE RENAME`
-///   swap so an existing live Hotspare stays 100% online if `pg_restore` or verification fails!
+/// - for [`PgRestorePurpose::Test`]: restores into `target_db`, stamps
+///   `DB2WORM_MANAGED_RESTORE_TEST`, verifies, and drops `target_db`;
+/// - otherwise (Hotspare Mirror / Disaster Restore): restores and verifies into an isolated
+///   `<target>_db2worm_stage` database first, then performs an atomic `ALTER DATABASE RENAME` swap so an existing live Hotspare stays 100% online if `pg_restore` or verification fails!
 ///
 /// NEVER drops a pre-existing database when `overwrite_existing = false` (#114).
 pub async fn restore_database_and_verify(
@@ -1664,13 +1681,13 @@ pub async fn restore_database_and_verify(
     target_db: &str,
     dump_file: &Path,
     overwrite_existing: bool,
-    drop_after: bool,
+    purpose: PgRestorePurpose,
 ) -> Result<String, PgError> {
     cfg.validate()?;
     validate_pg_database_name(target_db)?;
     let quoted_target = format!("\"{}\"", target_db.replace('"', "\"\""));
 
-    if drop_after {
+    if purpose == PgRestorePurpose::Test {
         if overwrite_existing {
             drop_database_force(cfg, target_db, &quoted_target).await?;
         }
@@ -1700,7 +1717,7 @@ pub async fn restore_database_and_verify(
         ));
     }
 
-    // Atomic Staging-DB Swap path (`drop_after = false`): live `target_db` is never dropped
+    // Atomic Staging-DB Swap path: live `target_db` is never dropped
     // until the replacement dump has been 100% restored and verified inside `stage_db`!
     let stage_db = build_pg_staging_db_name(target_db, "_db2worm_stage");
     let old_db = build_pg_staging_db_name(target_db, "_db2worm_old");
@@ -1709,7 +1726,8 @@ pub async fn restore_database_and_verify(
 
     let initial_target_state = query_postgres_hotspare_slot_state(cfg, target_db).await?;
     let stage_state = query_postgres_hotspare_slot_state(cfg, &stage_db).await?;
-    let old_state = query_postgres_hotspare_slot_state(cfg, &old_db).await?;
+    let old_comment = query_postgres_db_comment_raw(cfg, &old_db).await?;
+    let old_state = parse_pg_hotspare_slot_state(&old_comment);
     let pre_swap = plan_pg_hotspare_pre_swap(
         initial_target_state,
         stage_state,
@@ -1725,11 +1743,14 @@ pub async fn restore_database_and_verify(
             &format!("ALTER DATABASE {quoted_old} RENAME TO {quoted_target};"),
         )
         .await?;
-        let _ = run_psql_admin_sql(
+        // The mark also reveals writes from before the interruption.
+        let mark = parse_pg_hotspare_write_mark(&old_comment);
+        set_pg_database_comment(
             cfg,
-            &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
+            target_db,
+            mark.as_ref().map(live_hotspare_comment).as_deref(),
         )
-        .await;
+        .await?;
         warn!(
             target_db = %target_db,
             old_db = %old_db,
@@ -1815,10 +1836,23 @@ pub async fn restore_database_and_verify(
     // BEFORE renaming `target -> old` so `old_db` atomically inherits the recovery marker the
     // instant the rename commits (zero unmarked race window if the daemon crashes mid-swap).
     terminate_pg_database_sessions(cfg, &stage_db).await;
+    if purpose == PgRestorePurpose::Hotspare {
+        // Marked before it goes live, so a hotspare never lacks its write protection.
+        let marked = match query_settled_pg_write_mark(cfg, &stage_db).await {
+            Ok(mark) => {
+                set_pg_database_comment(cfg, &stage_db, Some(&live_hotspare_comment(&mark))).await
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = marked {
+            let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
+            return Err(err);
+        }
+    }
     let current_comment = query_postgres_db_comment_raw(cfg, target_db).await?;
     // Keeps the hotspare mark when the swap fails and the previous database stays live.
-    let kept_mark =
-        parse_pg_hotspare_write_mark(&current_comment).map(|_| current_comment.trim().to_string());
+    let kept_mark = parse_pg_hotspare_write_mark(&current_comment);
+    let kept_comment = kept_mark.as_ref().map(live_hotspare_comment);
     if parse_pg_hotspare_slot_state(&current_comment) != PgHotspareSlotState::NotFound {
         if !overwrite_existing {
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
@@ -1826,14 +1860,11 @@ pub async fn restore_database_and_verify(
                 "Target PostgreSQL database '{target_db}' appeared before swap while overwrite_existing = false"
             )));
         }
-        if let Err(err) = run_psql_admin_sql(
-            cfg,
-            &format!(
-                "COMMENT ON DATABASE {quoted_target} IS '{PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER}';"
-            ),
-        )
-        .await
-        {
+        let old_marker = kept_mark.as_ref().map_or_else(
+            || PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER.to_string(),
+            |mark| format!("{PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER} {mark}"),
+        );
+        if let Err(err) = set_pg_database_comment(cfg, target_db, Some(&old_marker)).await {
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(err);
         }
@@ -1844,33 +1875,47 @@ pub async fn restore_database_and_verify(
         )
         .await
         {
-            let _ = set_pg_database_comment(cfg, target_db, kept_mark.as_deref()).await;
+            let _ = set_pg_database_comment(cfg, target_db, kept_comment.as_deref()).await;
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(err);
         }
-        if let Err(err) = run_psql_admin_sql(
-            cfg,
-            &format!("ALTER DATABASE {quoted_stage} RENAME TO {quoted_target};"),
-        )
-        .await
-        {
+        // Applications cannot reach the renamed database, so this check cannot miss a write.
+        let unchanged = match &kept_mark {
+            Some(mark) if purpose == PgRestorePurpose::Hotspare => {
+                query_settled_pg_write_mark(cfg, &old_db)
+                    .await
+                    .and_then(|now| {
+                        if now == *mark {
+                            return Ok(());
+                        }
+                        Err(PgError::InvalidConfig(format!(
+                            "Hotspare database '{target_db}' was changed while the sync was running, so an application may be using it; it was not replaced. Next step: after a failover, press Emergency Failover for this task. If the changes are not needed, drop the database and the next sync rebuilds it."
+                        )))
+                    })
+            }
+            _ => Ok(()),
+        };
+        let swapped = match unchanged {
+            Ok(()) => {
+                run_psql_admin_sql(
+                    cfg,
+                    &format!("ALTER DATABASE {quoted_stage} RENAME TO {quoted_target};"),
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = swapped {
             // Roll back previous live database immediately so Hotspare remains online!
             let _ = run_psql_admin_sql(
                 cfg,
                 &format!("ALTER DATABASE {quoted_old} RENAME TO {quoted_target};"),
             )
             .await;
-            let _ = set_pg_database_comment(cfg, target_db, kept_mark.as_deref()).await;
+            let _ = set_pg_database_comment(cfg, target_db, kept_comment.as_deref()).await;
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(err);
         }
-        // Clear DB2WORM staging marker from the newly live Hotspare DB (`old_db` already carries
-        // `PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER` atomically from before the rename).
-        let _ = run_psql_admin_sql(
-            cfg,
-            &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
-        )
-        .await;
         if let Err(err) = drop_database_force(cfg, &old_db, &quoted_old).await {
             warn!(
                 old_db = %old_db,
@@ -1888,11 +1933,10 @@ pub async fn restore_database_and_verify(
             let _ = drop_database_force(cfg, &stage_db, &quoted_stage).await;
             return Err(err);
         }
-        let _ = run_psql_admin_sql(
-            cfg,
-            &format!("COMMENT ON DATABASE {quoted_target} IS NULL;"),
-        )
-        .await;
+    }
+    if purpose == PgRestorePurpose::Live {
+        // Clear the staging marker from the new live database.
+        let _ = set_pg_database_comment(cfg, target_db, None).await;
     }
 
     let ownership_note = match ownership {

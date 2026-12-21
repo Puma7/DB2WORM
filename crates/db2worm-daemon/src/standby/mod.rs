@@ -18,7 +18,7 @@ use db2worm_db_mssql::{
     RestorePlan, TargetDbState, build_mssql_restore_step_sql_with_checksum,
     build_relocate_dest_path, quote_ident, quote_literal,
 };
-use db2worm_db_postgres::{PgHotspareStatus, PgTargetDbOwnership};
+use db2worm_db_postgres::{PgHotspareStatus, PgRestorePurpose, PgTargetDbOwnership};
 use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy, RestoreError,
     RestorePhaseCallback, RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,

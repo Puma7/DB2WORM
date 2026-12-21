@@ -334,6 +334,13 @@ pub(super) fn follow_seeded_chain(
         .collect();
     let followed = build_mssql_plan_from_manifests(&old_chain, None).ok()?;
     let last = followed.steps.last()?;
+    // LSNs of different recovery forks are not comparable: the source was restored in between.
+    if !last
+        .recovery_fork_id
+        .eq_ignore_ascii_case(&new_full.recovery_fork_id)
+    {
+        return None;
+    }
     // The wait starts at the first FULL past the old chain. Later FULLs must not restart it.
     let waiting_since = manifests_to_mssql_headers(manifests)
         .ok()?
