@@ -233,7 +233,8 @@ const PG_MAX_IDENT_BYTES: usize = 63;
 #[must_use]
 const fn effective_pg_wal_segsize(wal_segsize_bytes: u64) -> u64 {
     if wal_segsize_bytes.is_power_of_two()
-        && (MIN_PG_WAL_SEGSIZE_BYTES..=MAX_PG_WAL_SEGSIZE_BYTES).contains(&wal_segsize_bytes)
+        && wal_segsize_bytes >= MIN_PG_WAL_SEGSIZE_BYTES
+        && wal_segsize_bytes <= MAX_PG_WAL_SEGSIZE_BYTES
     {
         wal_segsize_bytes
     } else {

@@ -58,6 +58,100 @@ fn parse_lsn(raw: &str) -> Option<u128> {
     raw.parse::<u128>().ok()
 }
 
+/// Protects PostgreSQL physical PITR (`pg_basebackup` + WAL + `.history`) chain dependencies:
+/// 1. Any retained physical WAL segment protects its latest preceding physical FULL
+///    (`start_wal <= wal`, same timeline) plus all expired bridge WAL segments in `start_wal..=wal`.
+/// 2. Any kept physical FULL (`retained` or `chain_protected`) protects all expired WAL segments
+///    within its own `start_wal..=stop_wal` range (preventing `WalGapDetected` when retention cuts
+///    between pre-completion WAL archival and basebackup finish time).
+/// 3. Any kept physical FULL protects expired `.history` timeline-history files on the timeline.
+fn protect_pg_pitr_dependencies(
+    db_manifests: &[&BackupManifest],
+    retained_ids: &HashSet<BackupId>,
+    expired_regular_logs: &[usize],
+    chain_protected_ids: &mut HashSet<BackupId>,
+) {
+    let mut physical_fulls: Vec<(&BackupManifest, u32, String, String)> = Vec::new();
+    for m in db_manifests {
+        if m.engine == DatabaseEngine::PostgreSql
+            && m.backup_kind == BackupKind::Full
+            && !m.is_copy_only
+            && let Some(pitr) = &m.pg_pitr
+            && let (Some(start_wal), Some(stop_wal)) =
+                (pitr.start_wal.as_deref(), pitr.stop_wal.as_deref())
+        {
+            physical_fulls.push((
+                m,
+                pitr.timeline_id,
+                start_wal.to_ascii_uppercase(),
+                stop_wal.to_ascii_uppercase(),
+            ));
+        }
+    }
+    if physical_fulls.is_empty() {
+        return;
+    }
+
+    let mut required_wal_ranges: Vec<(u32, String, String)> = Vec::new();
+    for m in db_manifests {
+        if !retained_ids.contains(&m.backup_id)
+            || m.engine != DatabaseEngine::PostgreSql
+            || m.backup_kind != BackupKind::Log
+            || m.is_copy_only
+        {
+            continue;
+        }
+        let Some(pitr) = &m.pg_pitr else {
+            continue;
+        };
+        let Some(wal_raw) = pitr.wal_segment_name.as_deref() else {
+            continue;
+        };
+        let wal_upper = wal_raw.to_ascii_uppercase();
+        if let Some((base_m, tl, start_wal, _)) =
+            physical_fulls.iter().rev().find(|(_, tl, start_wal, _)| {
+                *tl == pitr.timeline_id && start_wal.as_str() <= wal_upper.as_str()
+            })
+        {
+            chain_protected_ids.insert(base_m.backup_id);
+            required_wal_ranges.push((*tl, start_wal.clone(), wal_upper));
+        }
+    }
+
+    let mut any_kept_physical_full = false;
+    for (full_m, tl, start_wal, stop_wal) in &physical_fulls {
+        if retained_ids.contains(&full_m.backup_id)
+            || chain_protected_ids.contains(&full_m.backup_id)
+        {
+            any_kept_physical_full = true;
+            required_wal_ranges.push((*tl, start_wal.clone(), stop_wal.clone()));
+        }
+    }
+
+    for &cand_idx in expired_regular_logs {
+        let cand = db_manifests[cand_idx];
+        let Some(pitr) = &cand.pg_pitr else {
+            continue;
+        };
+        if let Some(wal_raw) = pitr.wal_segment_name.as_deref() {
+            let cand_wal = wal_raw.to_ascii_uppercase();
+            let needed = required_wal_ranges.iter().any(|(tl, lo, hi)| {
+                *tl == pitr.timeline_id && (lo.as_str()..=hi.as_str()).contains(&cand_wal.as_str())
+            });
+            if needed {
+                chain_protected_ids.insert(cand.backup_id);
+            }
+        } else if any_kept_physical_full
+            && pitr
+                .auxiliary_file_name
+                .as_deref()
+                .is_some_and(|a| a.ends_with(".history"))
+        {
+            chain_protected_ids.insert(cand.backup_id);
+        }
+    }
+}
+
 /// Checks whether a backup artifact is still protected by WORM immutability at `now_utc`.
 /// When the manifest records an explicit per-object `worm_lock_until_utc` deadline (e.g. from
 /// S3 Object Lock `HEAD` or frozen at upload time), that exact timestamp takes precedence over
@@ -199,6 +293,7 @@ pub fn plan_retention(
                 if !retained_ids.contains(&m.backup_id)
                     || m.backup_kind == BackupKind::Full
                     || m.is_copy_only
+                    || (m.engine == DatabaseEngine::PostgreSql && m.pg_pitr.is_some())
                 {
                     continue;
                 }
@@ -303,6 +398,13 @@ pub fn plan_retention(
                     }
                 }
             }
+
+            protect_pg_pitr_dependencies(
+                db_manifests,
+                &retained_ids,
+                &expired_regular_logs,
+                &mut chain_protected_ids,
+            );
         }
 
         for m in db_manifests.iter() {

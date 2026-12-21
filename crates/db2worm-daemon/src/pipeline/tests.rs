@@ -3301,25 +3301,52 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         "pg-conn-1",
         vec!["pg_cluster".to_string()],
     ));
-    multi_cfg.jobs.push(mk_pg_job(
-        "job-pg-2",
-        "pg-conn-2",
-        vec!["pg_cluster_b".to_string()],
-    ));
+    let mut job_b = mk_pg_job("job-pg-2", "pg-conn-2", vec!["pg_cluster_b".to_string()]);
+    job_b.compression.password_env = "PG_CUSTOM_7Z_PW".to_string();
+    job_b.compression.format = ArchiveFormat::Zip;
+    multi_cfg.jobs.push(job_b);
+
+    let ctx_a = resolve_pg_wal_job_context(&multi_cfg, "pg_cluster").unwrap();
     assert_eq!(
-        resolve_pg_wal_source_id(&multi_cfg, "pg_cluster")
-            .unwrap()
-            .as_deref(),
+        ctx_a.source_id.as_deref(),
         Some("postgres:127.0.0.1:5432:-:pg_cluster")
     );
+    assert_eq!(ctx_a.password_env, "DB2WORM_7Z_PASSWORD");
+    assert_eq!(ctx_a.archive_format, ArchiveFormat::SevenZip);
+
+    let ctx_b = resolve_pg_wal_job_context(&multi_cfg, "pg_cluster_b").unwrap();
     assert_eq!(
-        resolve_pg_wal_source_id(&multi_cfg, "pg_cluster_b")
-            .unwrap()
-            .as_deref(),
+        ctx_b.source_id.as_deref(),
         Some("postgres:10.0.0.22:5432:-:pg_cluster_b")
     );
+    assert_eq!(ctx_b.password_env, "PG_CUSTOM_7Z_PW");
+    assert_eq!(ctx_b.archive_format, ArchiveFormat::Zip);
+
+    // Ambiguous same-name across two hosts or conflicting password_env fails closed!
     multi_cfg.jobs[1].selected_databases = vec!["pg_cluster".to_string()];
-    assert!(resolve_pg_wal_source_id(&multi_cfg, "pg_cluster").is_err());
+    assert!(resolve_pg_wal_job_context(&multi_cfg, "pg_cluster").is_err());
+
+    // Incompatible `encrypt_archives = true` + job `ArchiveFormat::None` fails closed!
+    let mut enc_conflict = multi_cfg.clone();
+    enc_conflict.jobs.pop();
+    enc_conflict.encrypt_archives = true;
+    enc_conflict.jobs[0].compression.format = ArchiveFormat::None;
+    assert!(matches!(
+        archive_postgres_wal_segment_with_backend(
+            &enc_conflict,
+            &backend,
+            None,
+            &catalog,
+            &wal_path,
+            "000000010000000000000005",
+            "pg_cluster",
+            Some(&SecretString::new("pw")),
+            WormProtectionLevel::Configured,
+            OperationId::new(),
+        )
+        .await,
+        Err(PipelineError::UnencryptedArchiveRejected)
+    ));
 
     // 4. Multi-file physical pg_basebackup rejects ArchiveFormat::None cleanly.
     struct FakePhysicalBaseProducer;

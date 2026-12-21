@@ -1140,6 +1140,8 @@ mod tests {
 
         // PgPitrMetadata validation: reject on MS SQL, Diff, timeline 0, bad segsize, mismatched kind/timeline/hex
         let mut mssql_with_pitr = base.clone();
+        mssql_with_pitr.original_size_bytes = 4096;
+        mssql_with_pitr.archive_size_bytes = 2048;
         mssql_with_pitr.pg_pitr = Some(PgPitrMetadata {
             timeline_id: 1,
             start_wal: Some("000000010000000000000002".to_string()),
@@ -1148,7 +1150,7 @@ mod tests {
             auxiliary_file_name: None,
             wal_segsize_bytes: Some(16 * 1024 * 1024),
             last_commit_utc: None,
-            total_uncompressed_bytes: Some(base.original_size_bytes + 4096),
+            total_uncompressed_bytes: Some(4096 + 4096),
         });
         assert!(mssql_with_pitr.validate().is_err());
 

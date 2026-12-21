@@ -3185,6 +3185,250 @@ mod tests {
         assert_eq!(upgraded.active_storage_totals().unwrap(), (1, 1250));
     }
 
+    #[test]
+    fn retention_protects_postgres_physical_base_wal_ranges_bridge_wals_and_history_files() {
+        let now = Utc::now();
+        let policy = RetentionPolicy {
+            retention_days: 35,
+            worm_lock_days: 0,
+            require_fresh_full_hours: 48,
+        };
+
+        let mk_pg = |kind: BackupKind,
+                     age_hours: i64,
+                     pitr: db2worm_core::PgPitrMetadata|
+         -> BackupManifest {
+            let mut m = mk_manifest_at(
+                "pg_cluster",
+                kind,
+                now - Duration::hours(age_hours),
+                1024,
+                false,
+            );
+            m.engine = DatabaseEngine::PostgreSql;
+            m.pg_pitr = Some(pitr);
+            m
+        };
+
+        // Scenario 1: Retention cutoff falls between expired pre-completion WAL `02` and retained
+        // physical basebackup FULL (`start_wal = 02, stop_wal = 03`), plus expired out-of-range WAL `01`,
+        // wrong-timeline WAL `02` (tl=2), expired `.backup` (deletable), and expired `.history` (protected).
+        let wal01_old = mk_pg(
+            BackupKind::Log,
+            37 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000001".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: None,
+            },
+        );
+        let wal02_pre_base = mk_pg(
+            BackupKind::Log,
+            36 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000002".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: None,
+            },
+        );
+        let wal02_tl2 = mk_pg(
+            BackupKind::Log,
+            36 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 2,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000020000000000000002".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: None,
+            },
+        );
+        let hist_expired = mk_pg(
+            BackupKind::Log,
+            37 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 2,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: None,
+                auxiliary_file_name: Some("00000002.history".to_string()),
+                wal_segsize_bytes: None,
+                last_commit_utc: None,
+                total_uncompressed_bytes: None,
+            },
+        );
+        let bkp_expired = mk_pg(
+            BackupKind::Log,
+            37 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: None,
+                auxiliary_file_name: Some("000000010000000000000001.00000028.backup".to_string()),
+                wal_segsize_bytes: None,
+                last_commit_utc: None,
+                total_uncompressed_bytes: None,
+            },
+        );
+        let retained_base = mk_pg(
+            BackupKind::Full,
+            34 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000002".to_string()),
+                stop_wal: Some("000000010000000000000003".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4096),
+            },
+        );
+        let fresh_base = mk_pg(
+            BackupKind::Full,
+            2,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000010".to_string()),
+                stop_wal: Some("000000010000000000000010".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4096),
+            },
+        );
+
+        let plan1 = plan_retention(
+            &[
+                wal01_old.clone(),
+                wal02_pre_base.clone(),
+                wal02_tl2.clone(),
+                hist_expired.clone(),
+                bkp_expired.clone(),
+                retained_base.clone(),
+                fresh_base.clone(),
+            ],
+            &policy,
+            now,
+        );
+        let del1: std::collections::HashSet<_> =
+            plan1.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(!del1.contains(&wal02_pre_base.backup_id));
+        assert!(!del1.contains(&hist_expired.backup_id));
+        assert!(del1.contains(&wal01_old.backup_id));
+        assert!(del1.contains(&wal02_tl2.backup_id));
+        assert!(del1.contains(&bkp_expired.backup_id));
+        assert_eq!(plan1.protected_by_chain, 2);
+
+        // Scenario 2: Retained WAL `05` anchors onto expired physical FULL `03..04` and protects
+        // expired bridge WALs `03` and `04`, while older expired physical FULL `01..01` + WAL `01` delete!
+        let old_base_01 = mk_pg(
+            BackupKind::Full,
+            45 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000001".to_string()),
+                stop_wal: Some("000000010000000000000001".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4096),
+            },
+        );
+        let expired_anchor_base = mk_pg(
+            BackupKind::Full,
+            40 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000003".to_string()),
+                stop_wal: Some("000000010000000000000004".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4096),
+            },
+        );
+        let wal03_bridge = mk_pg(
+            BackupKind::Log,
+            40 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000003".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: None,
+            },
+        );
+        let wal04_bridge = mk_pg(
+            BackupKind::Log,
+            39 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000004".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: None,
+            },
+        );
+        let wal05_retained = mk_pg(
+            BackupKind::Log,
+            30 * 24,
+            db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000005".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: None,
+            },
+        );
+        let plan2 = plan_retention(
+            &[
+                old_base_01.clone(),
+                wal01_old.clone(),
+                expired_anchor_base.clone(),
+                wal03_bridge.clone(),
+                wal04_bridge.clone(),
+                wal05_retained.clone(),
+                fresh_base,
+            ],
+            &policy,
+            now,
+        );
+        let del2: std::collections::HashSet<_> =
+            plan2.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(del2.contains(&old_base_01.backup_id));
+        assert!(del2.contains(&wal01_old.backup_id));
+        assert!(!del2.contains(&expired_anchor_base.backup_id));
+        assert!(!del2.contains(&wal03_bridge.backup_id));
+        assert!(!del2.contains(&wal04_bridge.backup_id));
+        assert_eq!(plan2.protected_by_chain, 3);
+    }
+
     trait TempHelper {
         fn path_join_sample(&self, name: &str) -> std::path::PathBuf;
     }

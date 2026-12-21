@@ -1607,21 +1607,50 @@ impl BackupProducer for StaticPgWalProducer {
     }
 }
 
-/// Resolves the deterministic PostgreSQL `source_id` matching `db_name` so `pg_basebackup` FULLs
-/// and archived WAL/history `LOG` items reconstruct into one unified timeline. Fails closed when
-/// multiple distinct PostgreSQL connections ambiguously match `db_name`.
-pub(super) fn resolve_pg_wal_source_id(
+/// Resolved PostgreSQL job context (`source_id`, `password_env`, and `archive_format`) matching
+/// `db_name` so `db2wormd archive-wal` uses the exact same timeline identity and encryption secret
+/// as the scheduled `pg_basebackup` job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PgWalJobContext {
+    pub source_id: Option<String>,
+    pub password_env: String,
+    pub archive_format: ArchiveFormat,
+}
+
+fn push_unique_wal_ctx(list: &mut Vec<PgWalJobContext>, item: PgWalJobContext) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+/// Resolves the deterministic PostgreSQL job context matching `db_name` so `pg_basebackup` FULLs
+/// and archived WAL/history `LOG` items reconstruct into one unified timeline with matching
+/// encryption credentials. Fails closed when multiple distinct connections or conflicting archive
+/// configurations ambiguously match `db_name`.
+pub(super) fn resolve_pg_wal_job_context(
     cfg: &DaemonConfig,
     db_name: &str,
-) -> Result<Option<String>, PipelineError> {
-    let mut tier1 = std::collections::BTreeSet::new();
+) -> Result<PgWalJobContext, PipelineError> {
+    let default_format = if cfg.encrypt_archives {
+        ArchiveFormat::SevenZip
+    } else {
+        ArchiveFormat::None
+    };
+    let mut tier1: Vec<PgWalJobContext> = Vec::new();
     for d in &cfg.databases {
         if d.engine == DatabaseEngine::PostgreSql && d.name == db_name {
-            tier1.insert(crate::producers::build_source_id(d, db_name));
+            push_unique_wal_ctx(
+                &mut tier1,
+                PgWalJobContext {
+                    source_id: Some(crate::producers::build_source_id(d, db_name)),
+                    password_env: "DB2WORM_7Z_PASSWORD".to_string(),
+                    archive_format: default_format,
+                },
+            );
         }
     }
-    let mut tier2 = std::collections::BTreeSet::new();
-    let mut tier3 = std::collections::BTreeSet::new();
+    let mut tier2: Vec<PgWalJobContext> = Vec::new();
+    let mut tier3: Vec<PgWalJobContext> = Vec::new();
     for job in &cfg.jobs {
         let Some(conn) = cfg
             .connections
@@ -1635,15 +1664,25 @@ pub(super) fn resolve_pg_wal_source_id(
         let explicitly_selected = job.selected_databases.iter().any(|s| s == db_name);
         let wildcard_selected =
             job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem;
+        let mk_ctx = || {
+            let target = conn.to_database_target(db_name, &job.options);
+            let pw_env = job.compression.password_env.trim();
+            PgWalJobContext {
+                source_id: Some(crate::producers::build_source_id(&target, db_name)),
+                password_env: if pw_env.is_empty() {
+                    "DB2WORM_7Z_PASSWORD".to_string()
+                } else {
+                    pw_env.to_string()
+                },
+                archive_format: job.compression.format,
+            }
+        };
         if is_physical && explicitly_selected {
-            let target = conn.to_database_target(db_name, &job.options);
-            tier1.insert(crate::producers::build_source_id(&target, db_name));
+            push_unique_wal_ctx(&mut tier1, mk_ctx());
         } else if explicitly_selected {
-            let target = conn.to_database_target(db_name, &job.options);
-            tier2.insert(crate::producers::build_source_id(&target, db_name));
+            push_unique_wal_ctx(&mut tier2, mk_ctx());
         } else if is_physical && wildcard_selected {
-            let target = conn.to_database_target(db_name, &job.options);
-            tier3.insert(crate::producers::build_source_id(&target, db_name));
+            push_unique_wal_ctx(&mut tier3, mk_ctx());
         }
     }
 
@@ -1655,12 +1694,33 @@ pub(super) fn resolve_pg_wal_source_id(
         tier3
     };
     match chosen.len() {
-        0 => Ok(None),
-        1 => Ok(chosen.into_iter().next()),
-        _ => Err(PipelineError::Producer(format!(
-            "Ambiguous PostgreSQL source_id for archive-wal database '{db_name}': multiple PostgreSQL connections matched ({}). Configure distinct database/cluster names per PostgreSQL connection.",
-            chosen.into_iter().collect::<Vec<_>>().join(", ")
-        ))),
+        0 => Ok(PgWalJobContext {
+            source_id: None,
+            password_env: "DB2WORM_7Z_PASSWORD".to_string(),
+            archive_format: default_format,
+        }),
+        1 => Ok(chosen.into_iter().next().unwrap_or(PgWalJobContext {
+            source_id: None,
+            password_env: "DB2WORM_7Z_PASSWORD".to_string(),
+            archive_format: default_format,
+        })),
+        _ => {
+            let summary = chosen
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} (env={}, fmt={:?})",
+                        c.source_id.as_deref().unwrap_or("<none>"),
+                        c.password_env,
+                        c.archive_format
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(PipelineError::Producer(format!(
+                "Ambiguous PostgreSQL backup configuration for archive-wal database '{db_name}': multiple jobs/connections matched ({summary}). Configure distinct database/cluster names or matching archive settings per PostgreSQL job."
+            )))
+        }
     }
 }
 
@@ -1843,15 +1903,28 @@ pub async fn archive_postgres_wal_segment_with_backend(
         ),
     };
 
-    let matched_source_id = resolve_pg_wal_source_id(cfg, db_name)?;
+    let wal_ctx = resolve_pg_wal_job_context(cfg, db_name)?;
+    if cfg.encrypt_archives
+        && matches!(
+            wal_ctx.archive_format,
+            ArchiveFormat::None | ArchiveFormat::LzLab
+        )
+    {
+        return Err(PipelineError::UnencryptedArchiveRejected);
+    }
     let producer = StaticPgWalProducer {
         wal_path: wal_path.to_path_buf(),
         wal_file: canonical_name.clone(),
-        source_id: matched_source_id,
+        source_id: wal_ctx.source_id,
         pitr,
     };
     let archive_format = if cfg.encrypt_archives || archiver.is_some() {
-        ArchiveFormat::SevenZip
+        match wal_ctx.archive_format {
+            ArchiveFormat::Zip => ArchiveFormat::Zip,
+            ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => {
+                ArchiveFormat::SevenZip
+            }
+        }
     } else {
         ArchiveFormat::None
     };
@@ -1893,7 +1966,8 @@ pub async fn archive_postgres_wal_segment_with_backend(
 }
 
 /// High-level CLI entrypoint for `db2wormd archive-wal`: opens configured storage, resolves Vault/env
-/// archive password and 7-Zip binary, and archives the WAL segment atomically onto WORM storage.
+/// archive password (honoring the matching physical job's `compression.password_env` and archive
+/// format) and 7-Zip binary, and archives the WAL segment atomically onto WORM storage.
 pub async fn archive_postgres_wal_segment(
     cfg: &DaemonConfig,
     catalog: &Mutex<CatalogStore>,
@@ -1902,15 +1976,46 @@ pub async fn archive_postgres_wal_segment(
     database_name: &str,
     op_id: OperationId,
 ) -> Result<PgWalArchiveOutcome, PipelineError> {
+    let db_name = database_name.trim();
+    if db_name.is_empty() {
+        return Err(PipelineError::Producer(
+            "database_name must not be empty for archive-wal".to_string(),
+        ));
+    }
+    let wal_ctx = resolve_pg_wal_job_context(cfg, db_name)?;
+    let archive_pw = if cfg.encrypt_archives {
+        if matches!(
+            wal_ctx.archive_format,
+            ArchiveFormat::None | ArchiveFormat::LzLab
+        ) {
+            return Err(PipelineError::UnencryptedArchiveRejected);
+        }
+        match crate::secrets::resolve_secret(&cfg.data_dir, &wal_ctx.password_env) {
+            Some(secret) => Some(secret),
+            None => return Err(PipelineError::MissingArchivePassword),
+        }
+    } else {
+        None
+    };
     let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
     let backend = open_configured_storage(cfg, smb_pw.as_ref()).await?;
-    let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD");
+    let sz_kind = match wal_ctx.archive_format {
+        ArchiveFormat::Zip => ArchiveFormatKind::Zip,
+        ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => {
+            ArchiveFormatKind::SevenZip
+        }
+    };
     let archiver = if cfg.encrypt_archives {
-        Some(SevenZipArchiver::new(SevenZipConfig::discover()?)?)
+        let mut sz = SevenZipConfig::discover()?;
+        sz.format = sz_kind;
+        Some(SevenZipArchiver::new(sz)?)
+    } else if wal_ctx.archive_format == ArchiveFormat::None {
+        None
     } else {
-        SevenZipConfig::discover()
-            .ok()
-            .and_then(|c| SevenZipArchiver::new(c).ok())
+        SevenZipConfig::discover().ok().and_then(|mut sz| {
+            sz.format = sz_kind;
+            SevenZipArchiver::new(sz).ok()
+        })
     };
     let observed_worm =
         crate::executor::load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
@@ -1921,7 +2026,7 @@ pub async fn archive_postgres_wal_segment(
         catalog,
         wal_path,
         wal_file,
-        database_name,
+        db_name,
         archive_pw.as_ref(),
         observed_worm,
         op_id,
