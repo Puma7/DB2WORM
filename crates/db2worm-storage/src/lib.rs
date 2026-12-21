@@ -979,7 +979,7 @@ mod tests {
         );
 
         // Verify default `verify_artifact_lock_status` delegates to `verify_artifact_protection`
-        struct LevelOnlyBackend(LocalStorageBackend);
+        struct LevelOnlyBackend(LocalStorageBackend, WormProtectionLevel);
         #[async_trait::async_trait]
         impl StorageBackend for LevelOnlyBackend {
             async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
@@ -1017,10 +1017,13 @@ mod tests {
                 &self,
                 _rel_path: &str,
             ) -> Result<Option<WormProtectionLevel>, StorageError> {
-                Ok(Some(WormProtectionLevel::Configured))
+                Ok(Some(self.1))
             }
         }
-        let level_only = LevelOnlyBackend(LocalStorageBackend::new(nas_dir.path()).unwrap());
+        let level_only = LevelOnlyBackend(
+            LocalStorageBackend::new(nas_dir.path()).unwrap(),
+            WormProtectionLevel::Configured,
+        );
         assert_eq!(
             level_only
                 .verify_artifact_lock_status("DB2WORM/eazybusiness/FULL/any.7z")
@@ -1029,13 +1032,31 @@ mod tests {
             Some(ArtifactWormStatus {
                 level: WormProtectionLevel::Configured,
                 retain_until_utc: None,
+                compliance_mode: false,
+            })
+        );
+        let verified_only = LevelOnlyBackend(
+            LocalStorageBackend::new(nas_dir.path()).unwrap(),
+            WormProtectionLevel::Verified,
+        );
+        assert_eq!(
+            verified_only
+                .verify_artifact_lock_status("DB2WORM/eazybusiness/FULL/any.7z")
+                .await
+                .unwrap(),
+            Some(ArtifactWormStatus {
+                level: WormProtectionLevel::Verified,
+                retain_until_utc: None,
+                compliance_mode: true,
             })
         );
         // Uploading to a backend that reports `Configured` without a server-side retain-until date
         // must preserve the manifest's pre-filled `worm_lock_until_utc` (kills protocol.rs mutants).
         let level_dir = tempdir().unwrap();
-        let level_upload_backend =
-            LevelOnlyBackend(LocalStorageBackend::new(level_dir.path()).unwrap());
+        let level_upload_backend = LevelOnlyBackend(
+            LocalStorageBackend::new(level_dir.path()).unwrap(),
+            WormProtectionLevel::Configured,
+        );
         let mut frozen_manifest = sample_manifest(&local_archive, "frozen_lock.7z");
         let frozen_until = chrono::DateTime::parse_from_rfc3339("2027-01-15T00:00:00Z")
             .unwrap()
@@ -1058,6 +1079,7 @@ mod tests {
             Some(ArtifactWormStatus {
                 level: WormProtectionLevel::Configured,
                 retain_until_utc: None,
+                compliance_mode: false,
             })
         );
         let manifest = sample_manifest(&local_archive, "truncated.7z");

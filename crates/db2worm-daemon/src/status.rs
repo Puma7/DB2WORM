@@ -137,28 +137,63 @@ pub fn build_database_chain_overview(
             })
     });
 
-    // Partition active FULL anchors by `(engine, normalized_source_id)` so two SQL Server
-    // connections backing up the same database name never mix DIFF/LOG members across sources.
-    // Regular FULLs anchor both DIFF and LOG chains; COPY_ONLY FULLs cannot anchor DIFFs, but
-    // can still anchor subsequent LOG restores when no regular FULL precedes them on that source.
+    // Pass 1: create one generation per active FULL anchor (preserving chronological order),
+    // recording physical PG basebackup WAL ranges so pre-completion WALs (`start_wal..=stop_wal`)
+    // archived while `pg_basebackup` was still running group with THEIR basebackup rather than the
+    // chronologically preceding generation.
     let mut generations: Vec<Vec<&CatalogBackupRow>> = Vec::new();
+    let mut full_index_for_sorted_pos: Vec<Option<usize>> = vec![None; sorted.len()];
+    let mut pg_physical_fulls: Vec<(usize, String, u32, String, String)> = Vec::new();
+    for (pos, row) in sorted.iter().enumerate() {
+        let m = &row.manifest;
+        if m.backup_kind == BackupKind::Full {
+            let gen_idx = generations.len();
+            generations.push(vec![row]);
+            full_index_for_sorted_pos[pos] = Some(gen_idx);
+            if m.engine == DatabaseEngine::PostgreSql
+                && let Some(pitr) = m.pg_pitr.as_ref()
+                && let (Some(start_wal), Some(stop_wal)) =
+                    (pitr.start_wal.as_deref(), pitr.stop_wal.as_deref())
+            {
+                let src_key = m
+                    .source_id
+                    .as_deref()
+                    .map(|sid| source_id_key(m.engine, sid))
+                    .unwrap_or_default();
+                pg_physical_fulls.push((
+                    gen_idx,
+                    src_key,
+                    pitr.timeline_id,
+                    start_wal.to_ascii_uppercase(),
+                    stop_wal.to_ascii_uppercase(),
+                ));
+            }
+        }
+    }
+
+    // Pass 2: attach DIFF and LOG/WAL members to their rightful FULL anchor (exclusive storage
+    // attribution), while also indexing shared PG physical WAL inventory per `(src_key, timeline)`
+    // so overlapping physical FULLs (`02..03` and `03..04`) validate and calculate chain protection
+    // cleanly without false gaps or missed shared-WAL lock expiry.
+    let mut shared_pg_wals_by_src_tl: HashMap<(String, u32), Vec<&CatalogBackupRow>> =
+        HashMap::new();
     let mut current_regular_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
     let mut current_any_full_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
-    for row in sorted {
+    for (pos, row) in sorted.iter().enumerate() {
         let m = &row.manifest;
         let src_key = m
             .source_id
             .as_deref()
             .map(|sid| source_id_key(m.engine, sid))
             .unwrap_or_default();
-        let partition_key = (m.engine, src_key);
+        let partition_key = (m.engine, src_key.clone());
         match m.backup_kind {
             BackupKind::Full => {
-                generations.push(vec![row]);
-                let idx = generations.len() - 1;
-                current_any_full_by_source.insert(partition_key.clone(), idx);
-                if !m.is_copy_only {
-                    current_regular_by_source.insert(partition_key, idx);
+                if let Some(idx) = full_index_for_sorted_pos[pos] {
+                    current_any_full_by_source.insert(partition_key.clone(), idx);
+                    if !m.is_copy_only {
+                        current_regular_by_source.insert(partition_key, idx);
+                    }
                 }
             }
             BackupKind::Diff => {
@@ -167,7 +202,50 @@ pub fn build_database_chain_overview(
                 }
             }
             BackupKind::Log => {
-                if let Some(&idx) = current_regular_by_source
+                if m.engine == DatabaseEngine::PostgreSql
+                    && let Some(pitr) = m.pg_pitr.as_ref()
+                {
+                    if let Some(wal_raw) = pitr.wal_segment_name.as_deref() {
+                        shared_pg_wals_by_src_tl
+                            .entry((src_key.clone(), pitr.timeline_id))
+                            .or_default()
+                            .push(row);
+                        let wal_upper = wal_raw.to_ascii_uppercase();
+                        // Attribute WAL storage strictly by monotonic WAL coordinates (not
+                        // `last_commit_utc`, which may precede the FULL manifest timestamp while
+                        // post-backup verification finishes): match the latest physical FULL on the
+                        // same source/timeline whose `start_wal <= wal` (preferring an explicit
+                        // `start_wal..=stop_wal` span match when present).
+                        let target_gen = pg_physical_fulls
+                            .iter()
+                            .rev()
+                            .find(|(_, f_src, f_tl, start_w, stop_w)| {
+                                *f_src == src_key
+                                    && *f_tl == pitr.timeline_id
+                                    && (start_w.as_str()..=stop_w.as_str())
+                                        .contains(&wal_upper.as_str())
+                            })
+                            .or_else(|| {
+                                pg_physical_fulls.iter().rev().find(
+                                    |(_, f_src, f_tl, start_w, _)| {
+                                        *f_src == src_key
+                                            && *f_tl == pitr.timeline_id
+                                            && start_w.as_str() <= wal_upper.as_str()
+                                    },
+                                )
+                            })
+                            .map(|(gen_idx, ..)| *gen_idx);
+                        if let Some(idx) = target_gen {
+                            generations[idx].push(row);
+                        }
+                    } else if let Some((idx, ..)) = pg_physical_fulls
+                        .iter()
+                        .rev()
+                        .find(|(_, f_src, ..)| *f_src == src_key)
+                    {
+                        generations[*idx].push(row);
+                    }
+                } else if let Some(&idx) = current_regular_by_source
                     .get(&partition_key)
                     .or_else(|| current_any_full_by_source.get(&partition_key))
                 {
@@ -196,7 +274,6 @@ pub fn build_database_chain_overview(
         let mut has_lzlab = false;
         let mut has_non_lzlab = false;
         let mut any_encrypted = false;
-        let mut weakest_worm = first_row.verified_worm_level;
 
         for r in &group {
             let m = &r.manifest;
@@ -217,14 +294,13 @@ pub fn build_database_chain_overview(
             if m.encrypted {
                 any_encrypted = true;
             }
-            if worm_level_rank(r.verified_worm_level) < worm_level_rank(weakest_worm) {
-                weakest_worm = r.verified_worm_level;
-            }
         }
 
-        // Use the MS SQL chain resolver's native continuity diagnostics (`limitation`) and native
-        // header finish timestamps even for single-FULL generations so coverage never advertises
-        // post-verification manifest creation time beyond what the backup actually contains.
+        // Use native chain resolvers for BOTH MS SQL LSN chains and PostgreSQL physical PITR
+        // (`pg_basebackup` + contiguous WAL segments) so coverage uses real commit/finish
+        // timestamps, WAL gaps are honestly flagged, AND chain WORM protection covers every
+        // required shared WAL selected by the resolved recovery plan.
+        let mut pg_plan_protection_members: Option<Vec<&CatalogBackupRow>> = None;
         let (covered_until_utc, has_lsn_gap) = if full.engine == DatabaseEngine::MsSql
             && group.iter().any(|r| r.manifest.mssql_lsn.is_some())
         {
@@ -233,19 +309,67 @@ pub fn build_database_chain_overview(
                 Ok(best) => (best.plan.covered_until_utc, best.limitation.is_some()),
                 Err(_) => (full.created_at_utc, true),
             }
+        } else if full.engine == DatabaseEngine::PostgreSql
+            && let Some(pitr) = full.pg_pitr.as_ref()
+        {
+            let full_src_key = full
+                .source_id
+                .as_deref()
+                .map(|sid| source_id_key(full.engine, sid))
+                .unwrap_or_default();
+            let shared_wals = shared_pg_wals_by_src_tl
+                .get(&(full_src_key, pitr.timeline_id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut validation_set: Vec<BackupManifest> = Vec::with_capacity(1 + shared_wals.len());
+            validation_set.push(full.clone());
+            validation_set.extend(shared_wals.iter().map(|r| r.manifest.clone()));
+            match db2worm_restore::build_postgres_pitr_best_reachable_from_manifests(
+                &validation_set,
+                None,
+            ) {
+                Ok(best) => {
+                    let selected_wal_paths: std::collections::HashSet<&str> = best
+                        .plan
+                        .wal_segments
+                        .iter()
+                        .map(|seg| seg.path.as_str())
+                        .collect();
+                    let mut members: Vec<&CatalogBackupRow> =
+                        Vec::with_capacity(1 + selected_wal_paths.len());
+                    members.push(first_row);
+                    for wal_row in shared_wals {
+                        if selected_wal_paths.contains(wal_row.manifest.archive_file_name.as_str())
+                        {
+                            members.push(wal_row);
+                        }
+                    }
+                    pg_plan_protection_members = Some(members);
+                    (best.plan.covered_until_utc, best.limitation.is_some())
+                }
+                Err(_) => (full.created_at_utc, true),
+            }
         } else {
             (latest_member_utc, false)
         };
+
+        let protection_members: &[&CatalogBackupRow] =
+            pg_plan_protection_members.as_deref().unwrap_or(&group);
+        let weakest_worm = protection_members
+            .iter()
+            .map(|r| r.verified_worm_level)
+            .min_by_key(|lvl| worm_level_rank(*lvl))
+            .unwrap_or(first_row.verified_worm_level);
 
         let storage_share_pct = (u128::from(total_archive_bytes) * 100)
             .checked_div(grand_total_bytes)
             .map_or(0, |pct| pct.min(100) as u8);
         // Whole-chain WORM protection depends on EVERY required member in the chain:
         // S3 Object Lock and NAS WriteOnce set per-object retention independently, so lowering
-        // `worm_lock_days` between a FULL and a subsequent DIFF/LOG can leave a newer member
-        // expiring BEFORE the FULL anchor. Take the earliest member expiry as the whole-chain
-        // deadline, and the latest member expiry to detect partial protection regardless of
-        // whether the expired member is the FULL or a DIFF/LOG.
+        // `worm_lock_days` between a FULL and a subsequent DIFF/LOG (or a shared physical WAL
+        // archived under a newer generation) can leave a required member expiring BEFORE the FULL
+        // anchor. Take the earliest member expiry as the whole-chain deadline, and the latest
+        // member expiry to detect partial protection regardless of which member expired first.
         let lock_duration = chrono::Duration::days(i64::from(worm_lock_days));
         let member_lock_expiry = |m: &BackupManifest| -> (DateTime<Utc>, bool) {
             match m.worm_lock_until_utc {
@@ -253,15 +377,15 @@ pub fn build_database_chain_overview(
                 None => (m.created_at_utc + lock_duration, true),
             }
         };
-        let worm_lock_expires_utc = group
+        let worm_lock_expires_utc = protection_members
             .iter()
             .map(|r| member_lock_expiry(&r.manifest).0)
             .min()
             .unwrap_or_else(|| member_lock_expiry(full).0);
-        let worm_lock_is_estimated = group
+        let worm_lock_is_estimated = protection_members
             .iter()
             .any(|r| r.manifest.worm_lock_until_utc.is_none());
-        let latest_member_lock_expires_utc = group
+        let latest_member_lock_expires_utc = protection_members
             .iter()
             .map(|r| member_lock_expiry(&r.manifest).0)
             .max()
@@ -1976,5 +2100,182 @@ mod tests {
             earliest_member_chain[0].worm_lock_expires_utc,
             now + chrono::Duration::days(7)
         );
+
+        // PostgreSQL physical PITR generation: groups pre-completion `start_wal..=stop_wal` WALs
+        // with their own physical FULL, uses `pg_pitr.last_commit_utc` (not WAL arrival time),
+        // and flags WAL gaps as `has_lsn_gap = true`!
+        let mut pg_full = mk_row(
+            BackupKind::Full,
+            now - chrono::Duration::hours(2),
+            400,
+            false,
+            None,
+            None,
+            true,
+        );
+        pg_full.manifest.engine = DatabaseEngine::PostgreSql;
+        pg_full.manifest.database_name = "pg_cluster".to_string();
+        pg_full.manifest.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: Some("000000010000000000000002".to_string()),
+            stop_wal: Some("000000010000000000000002".to_string()),
+            wal_segment_name: None,
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: Some(4096),
+        });
+        let mut pg_wal2_pre = mk_row(
+            BackupKind::Log,
+            // Archived BEFORE `pg_full` finished!
+            now - chrono::Duration::hours(2) - chrono::Duration::minutes(5),
+            100,
+            false,
+            None,
+            None,
+            true,
+        );
+        pg_wal2_pre.manifest.engine = DatabaseEngine::PostgreSql;
+        pg_wal2_pre.manifest.database_name = "pg_cluster".to_string();
+        pg_wal2_pre.manifest.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000000000002".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: Some(now - chrono::Duration::hours(2) - chrono::Duration::minutes(6)),
+            total_uncompressed_bytes: None,
+        });
+        let commit_ts = now - chrono::Duration::minutes(30);
+        let mut pg_wal3 = mk_row(
+            BackupKind::Log,
+            now - chrono::Duration::minutes(10),
+            100,
+            false,
+            None,
+            None,
+            true,
+        );
+        pg_wal3.manifest.engine = DatabaseEngine::PostgreSql;
+        pg_wal3.manifest.database_name = "pg_cluster".to_string();
+        pg_wal3.manifest.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000000000003".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: Some(commit_ts),
+            total_uncompressed_bytes: None,
+        });
+        let intact_pg = build_database_chain_overview(
+            &[pg_wal2_pre, pg_full.clone(), pg_wal3.clone()],
+            30,
+            now,
+        );
+        assert_eq!(intact_pg.len(), 1);
+        assert_eq!(intact_pg[0].log_count, 2);
+        assert!(!intact_pg[0].has_lsn_gap);
+        assert_eq!(intact_pg[0].covered_until_utc, commit_ts);
+
+        // Missing mandatory `wal2` -> flagged as `has_lsn_gap = true`!
+        let gapped_pg = build_database_chain_overview(&[pg_full.clone(), pg_wal3.clone()], 30, now);
+        assert_eq!(gapped_pg.len(), 1);
+        assert!(gapped_pg[0].has_lsn_gap);
+
+        // Overlapping physical FULL A (`02..03`, +20d lock) and FULL B (`03..04`, +20d lock):
+        // shared WAL `03` is attributed once to FULL B for storage accounting, yet BOTH generations
+        // validate intact AND FULL A inherits WAL `03`'s expired lock (`-1d`) in chain protection!
+        let mut pg_full_a = pg_full.clone();
+        pg_full_a.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_full_a.manifest.archive_file_name = "full_a.7z".to_string();
+        pg_full_a.manifest.worm_lock_until_utc = Some(now + chrono::Duration::days(20));
+        pg_full_a.manifest.pg_pitr.as_mut().unwrap().stop_wal =
+            Some("000000010000000000000003".to_string());
+        let mut pg_full_b = pg_full;
+        pg_full_b.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_full_b.manifest.archive_file_name = "full_b.7z".to_string();
+        pg_full_b.manifest.created_at_utc = now - chrono::Duration::hours(1);
+        pg_full_b.manifest.worm_lock_until_utc = Some(now + chrono::Duration::days(20));
+        pg_full_b.manifest.pg_pitr.as_mut().unwrap().start_wal =
+            Some("000000010000000000000003".to_string());
+        pg_full_b.manifest.pg_pitr.as_mut().unwrap().stop_wal =
+            Some("000000010000000000000004".to_string());
+        let mut pg_wal2_ov = pg_wal3.clone();
+        pg_wal2_ov.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_wal2_ov.manifest.archive_file_name = "wal02.wal".to_string();
+        pg_wal2_ov.manifest.created_at_utc = now - chrono::Duration::hours(2);
+        pg_wal2_ov.manifest.worm_lock_until_utc = Some(now + chrono::Duration::days(20));
+        pg_wal2_ov
+            .manifest
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .wal_segment_name = Some("000000010000000000000002".to_string());
+        pg_wal2_ov
+            .manifest
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .last_commit_utc = Some(now - chrono::Duration::hours(2));
+        let mut pg_wal3_shared = pg_wal3.clone();
+        pg_wal3_shared.manifest.archive_file_name = "wal03.wal".to_string();
+        pg_wal3_shared.manifest.worm_lock_until_utc = Some(now - chrono::Duration::days(1));
+        let mut pg_wal4 = pg_wal3.clone();
+        pg_wal4.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_wal4.manifest.archive_file_name = "wal04.wal".to_string();
+        pg_wal4.manifest.created_at_utc = now - chrono::Duration::minutes(5);
+        pg_wal4.manifest.worm_lock_until_utc = Some(now + chrono::Duration::days(20));
+        pg_wal4.manifest.pg_pitr.as_mut().unwrap().wal_segment_name =
+            Some("000000010000000000000004".to_string());
+        pg_wal4.manifest.pg_pitr.as_mut().unwrap().last_commit_utc =
+            Some(now - chrono::Duration::minutes(5));
+        let overlap_pg = build_database_chain_overview(
+            &[
+                pg_full_a,
+                pg_full_b.clone(),
+                pg_wal2_ov,
+                pg_wal3_shared,
+                pg_wal4,
+            ],
+            30,
+            now,
+        );
+        assert_eq!(overlap_pg.len(), 2);
+        assert!(
+            !overlap_pg[0].has_lsn_gap && !overlap_pg[1].has_lsn_gap,
+            "overlapping physical FULLs sharing WAL 03 must both validate intact"
+        );
+        // FULL A must inherit shared WAL `03`'s expired `-1d` lock (not report fully WORM-locked!).
+        assert!(!overlap_pg[0].is_worm_locked);
+        assert!(overlap_pg[0].is_partially_worm_locked);
+        assert_eq!(
+            overlap_pg[0].worm_lock_expires_utc,
+            now - chrono::Duration::days(1)
+        );
+
+        // Post-stop WAL (`05`) whose `last_commit_utc` precedes the FULL manifest timestamp must
+        // still be attributed to FULL B for storage accounting (`log_count == 1`).
+        let mut pg_wal5_early_commit = pg_wal3;
+        pg_wal5_early_commit.manifest.backup_id = db2worm_core::BackupId::new();
+        pg_wal5_early_commit.manifest.archive_file_name = "wal05.wal".to_string();
+        pg_wal5_early_commit.manifest.created_at_utc = now - chrono::Duration::minutes(30);
+        pg_wal5_early_commit
+            .manifest
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .wal_segment_name = Some("000000010000000000000005".to_string());
+        pg_wal5_early_commit
+            .manifest
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .last_commit_utc = Some(now - chrono::Duration::hours(2));
+        let post_stop_attr =
+            build_database_chain_overview(&[pg_full_b, pg_wal5_early_commit], 30, now);
+        assert_eq!(post_stop_attr.len(), 1);
+        assert_eq!(post_stop_attr[0].log_count, 1);
     }
 }

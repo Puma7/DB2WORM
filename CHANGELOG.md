@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **S3 Object Lock Matured-Compliance Auditing (`db2worm-storage`, `db2worm-watch`):** Preserved `compliance_mode` in `ArtifactWormStatus` so `db2worm-watch --require-worm-locked` no longer triggers permanent Day-30 false alarms when an S3 `COMPLIANCE` lock legitimately matures (`manifest.worm_lock_until_utc <= now_utc` confirmed by live S3 `HeadObject` `retain-until` within 60s skew), while still flagging unlocked, shortened, or bypassed `GOVERNANCE` objects and counting only actively locked archives in `worm_immutable_archives`.
+- **Deduplicated Degraded Sidecars & Sidecar `NotFound` Handling (`db2worm-watch`):** Local NAS (`audit.rs`) and S3 (`s3_audit.rs`) audits now increment `degraded_sidecars` at most once per manifest and skip redundant remote SHA-256 reads when a sidecar already vanished during `HeadObject`.
+- **PostgreSQL Physical PITR Auditing, Honest Catalog RPO & Chain Overview (`db2worm-watch`, `db2worm-catalog`, `db2worm-daemon`):**
+  - `db2worm-watch` (both NAS and S3) now recognizes raw `.wal`/`.history`/`.backup` orphans, validates contiguous PostgreSQL physical PITR WAL chains, and checks WAL freshness under `--check-logs` whenever physical PITR is the active recovery strategy (automatically standing down if a target switches back to newer logical `pg_dump` backups).
+  - `CatalogStore::database_summaries()` now computes honest `recoverable_until_utc` and conservative chain-minimum WORM levels for PostgreSQL physical PITR timelines from intact contiguous WAL prefixes (`last_commit_utc`), failing closed when mandatory `start_wal..=stop_wal` segments are missing.
+  - `build_database_chain_overview` (`/restore`) now groups pre-completion `start_wal..=stop_wal` WALs with their physical basebackup, validates overlapping physical basebackups against the shared WAL inventory, and flags WAL gaps honestly.
+
+### Changed
+- **Expanded CI Mutation Testing (`.github/workflows/ci.yml`):** Added a `db2worm-watch` mutation suite covering S3 lock expiry, grace-period, orphan extension, and PG PITR bucket validation, and expanded the `db2worm-restore` mutation suite to cover PR `#129`'s PG physical PITR planners and tablespace discovery helpers.
+
 ## [1.0.0-rc.23] - 2026-12-21
 
 ### Added

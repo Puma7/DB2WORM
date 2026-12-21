@@ -19,8 +19,9 @@ use db2worm_restore::{
     generate_postgres_restore_powershell_script_with_options,
     generate_postgres_restore_script_with_options, is_raw_unarchived_manifest,
     reconstruct_all_timelines_with_diagnostics, select_pg_timeline_history_manifests,
-    select_postgres_restore_strategy, stage_and_decrypt_chain_with_hooks,
-    stage_and_decrypt_postgres_dump_with_hooks, stage_and_decrypt_postgres_pitr_chain_with_hooks,
+    select_postgres_best_reachable_strategy, select_postgres_restore_strategy,
+    stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
+    stage_and_decrypt_postgres_pitr_chain_with_hooks,
 };
 #[cfg(test)]
 use db2worm_restore::{
@@ -467,7 +468,18 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             };
 
             if tl.engine == DatabaseEngine::PostgreSql {
-                match select_postgres_restore_strategy(&tl.manifests, stop_utc)? {
+                let pg_strategy = if latest_reachable {
+                    let (strat, lim) =
+                        select_postgres_best_reachable_strategy(&tl.manifests, stop_utc)?;
+                    if let Some(ref lim) = lim {
+                        warn!(operation_id = %op_id, "{lim}");
+                        eprintln!("WARNING: {lim}");
+                    }
+                    strat
+                } else {
+                    select_postgres_restore_strategy(&tl.manifests, stop_utc)?
+                };
+                match pg_strategy {
                     PgRestoreStrategy::PhysicalPitr(plan) => {
                         let history_manifests = select_pg_timeline_history_manifests(&tl.manifests);
                         let mut selected_manifests: Vec<&_> = tl

@@ -1926,6 +1926,7 @@ impl StorageBackend for S3ObjectLockBackend {
         Ok(Some(ArtifactWormStatus {
             level: status.level,
             retain_until_utc: status.retain_until_utc,
+            compliance_mode: status.mode == Some(S3ObjectLockMode::Compliance),
         }))
     }
 }

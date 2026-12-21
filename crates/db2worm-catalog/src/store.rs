@@ -3,9 +3,14 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use db2worm_core::{
     AuditEvent, AuditOutcome, BackupId, BackupKind, BackupManifest, DatabaseEngine,
-    MANIFEST_FILE_SUFFIX, OperationId, WormProtectionLevel, is_internal_storage_dir,
+    MANIFEST_FILE_SUFFIX, OperationId, PgPitrMetadata, WormProtectionLevel,
+    is_internal_storage_dir,
 };
 use db2worm_db_mssql::{BackupHeaderInfo, resolve_best_reachable_chain};
+use db2worm_db_postgres::{
+    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgWalSegmentInfo, parse_wal_filename,
+    resolve_pg_best_reachable_chain_with_segsize,
+};
 use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -1245,6 +1250,7 @@ impl CatalogStore {
                 verified_worm_level,
                 mssql_header: header,
                 has_raw_mssql_lsn: has_raw_lsn,
+                pg_pitr: m.pg_pitr,
             });
         }
 
@@ -1643,6 +1649,7 @@ struct SummaryChainItem {
     verified_worm_level: WormProtectionLevel,
     mssql_header: Option<BackupHeaderInfo>,
     has_raw_mssql_lsn: bool,
+    pg_pitr: Option<PgPitrMetadata>,
 }
 
 async fn collect_tier_manifests(
@@ -1762,24 +1769,107 @@ fn total_bytes_f64_to_u64(total: f64) -> u64 {
     }
 }
 
+/// Computes the best intact reachable PostgreSQL physical PITR `(covered_until_utc, weakest_worm)`
+/// via the shared `db2worm_db_postgres::resolve_pg_best_reachable_chain_with_segsize` Single Source
+/// of Truth so catalog summaries, WORM reconstruction, and `--latest-reachable` restores agree 100%.
+fn best_pg_physical_pitr_summary(
+    items: &[SummaryChainItem],
+) -> Option<(DateTime<Utc>, WormProtectionLevel)> {
+    let mut bases: Vec<PgBaseBackupInfo> = Vec::new();
+    let mut wals: Vec<PgWalSegmentInfo> = Vec::new();
+    let mut worm_by_archive: std::collections::HashMap<&str, WormProtectionLevel> =
+        std::collections::HashMap::new();
+    let mut fallback_segsize: Option<(DateTime<Utc>, u64)> = None;
+
+    for item in items {
+        worm_by_archive
+            .entry(item.archive_file_name.as_str())
+            .and_modify(|existing| {
+                *existing = weakest_worm_level(*existing, item.verified_worm_level);
+            })
+            .or_insert(item.verified_worm_level);
+        let Some(pitr) = item.pg_pitr.as_ref() else {
+            continue;
+        };
+        if let Some(sz) = pitr.wal_segsize_bytes
+            && fallback_segsize.is_none_or(|(ts, _)| item.created_at_utc > ts)
+        {
+            fallback_segsize = Some((item.created_at_utc, sz));
+        }
+        if item.backup_kind == BackupKind::Full
+            && let (Some(start_raw), Some(stop_raw)) =
+                (pitr.start_wal.as_deref(), pitr.stop_wal.as_deref())
+            && parse_wal_filename(start_raw).is_ok()
+            && parse_wal_filename(stop_raw).is_ok()
+        {
+            bases.push(PgBaseBackupInfo {
+                backup_id: item.archive_file_name.clone(),
+                path: item.archive_file_name.clone(),
+                timeline_id: pitr.timeline_id,
+                start_wal: start_raw.to_string(),
+                stop_wal: stop_raw.to_string(),
+                finished_at_utc: item.created_at_utc,
+                verified: true,
+            });
+        } else if item.backup_kind == BackupKind::Log
+            && let Some(wal_raw) = pitr.wal_segment_name.as_deref()
+            && parse_wal_filename(wal_raw).is_ok()
+        {
+            wals.push(PgWalSegmentInfo {
+                file_name: wal_raw.to_string(),
+                path: item.archive_file_name.clone(),
+                archived_at_utc: item.created_at_utc,
+                last_commit_utc: pitr.last_commit_utc,
+            });
+        }
+    }
+
+    if bases.is_empty() {
+        return None;
+    }
+    let segsize = fallback_segsize.map_or(DEFAULT_PG_WAL_SEGSIZE_BYTES, |(_, sz)| sz);
+    let best = resolve_pg_best_reachable_chain_with_segsize(&bases, &wals, None, segsize).ok()?;
+    let mut chain_worm = worm_by_archive
+        .get(best.plan.base_backup.path.as_str())
+        .copied()
+        .unwrap_or(WormProtectionLevel::Standard);
+    for seg in &best.plan.wal_segments {
+        if let Some(&lvl) = worm_by_archive.get(seg.path.as_str()) {
+            chain_worm = weakest_worm_level(chain_worm, lvl);
+        }
+    }
+    Some((best.plan.covered_until_utc, chain_worm))
+}
+
 /// Computes an honest `(recoverable_until_utc, chain_weakest_worm)` using real chain/FULL-anchor rules (#9, #29):
 /// - MS SQL with LSN metadata: resolves the best reachable intact FULL[+DIFF+LOG] chain and reports the
 ///   weakest WORM protection level among the members of that active recovery chain.
 /// - MS SQL without LSN metadata (legacy): requires at least one FULL backup anchor.
-/// - PostgreSQL: latest FULL dump snapshot timestamp and its WORM level.
+/// - PostgreSQL: compares the latest logical FULL dump against the best intact physical `pg_basebackup`
+///   + contiguous WAL PITR chain (failing closed when mandatory `start_wal..=stop_wal` WALs are missing).
 fn compute_honest_recoverable_until(
     summary: &DatabaseSummary,
     items: &[SummaryChainItem],
 ) -> (Option<DateTime<Utc>>, Option<WormProtectionLevel>) {
     match summary.engine {
         DatabaseEngine::PostgreSql => {
-            let latest = items
+            let best_logical = items
                 .iter()
-                .filter(|item| item.backup_kind == BackupKind::Full)
-                .max_by_key(|item| item.created_at_utc);
-            match latest {
-                Some(item) => (Some(item.created_at_utc), Some(item.verified_worm_level)),
-                None => (None, None),
+                .filter(|item| item.backup_kind == BackupKind::Full && item.pg_pitr.is_none())
+                .max_by_key(|item| item.created_at_utc)
+                .map(|item| (item.created_at_utc, item.verified_worm_level));
+            let best_physical = best_pg_physical_pitr_summary(items);
+            match (best_logical, best_physical) {
+                (Some((lt, lw)), Some((pt, pw))) => {
+                    if pt >= lt {
+                        (Some(pt), Some(pw))
+                    } else {
+                        (Some(lt), Some(lw))
+                    }
+                }
+                (None, Some((pt, pw))) => (Some(pt), Some(pw)),
+                (Some((lt, lw)), None) => (Some(lt), Some(lw)),
+                (None, None) => (None, None),
             }
         }
         DatabaseEngine::MsSql => {

@@ -8,6 +8,9 @@ use db2worm_core::{
     PART_FILE_SUFFIX, is_internal_storage_dir, sha256_file_with_cancel,
 };
 use db2worm_db_mssql::{BackupHeaderInfo, resolve_restore_chain};
+use db2worm_db_postgres::{
+    PgError, PgRestorePlan, extract_pg_pitr_chain_inputs, resolve_pg_pitr_chain_with_segsize,
+};
 use db2worm_notify::{
     AlertDecision, AlertState, diff_max_age_minutes_in_window, plan_alert_transition,
 };
@@ -314,7 +317,16 @@ pub(crate) fn is_backup_archive_filename(name: &str) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "7z" | "zip" | "bak" | "trn" | "dump" | "lzl" | "lzf" | "lzr"
+                "7z" | "zip"
+                    | "bak"
+                    | "trn"
+                    | "dump"
+                    | "lzl"
+                    | "lzf"
+                    | "lzr"
+                    | "wal"
+                    | "history"
+                    | "backup"
             )
         })
 }
@@ -669,6 +681,7 @@ pub fn run_nas_audit_planned_with_cancel(
 
         // Verify optional V2 LZLab parity sidecar (`.lzf` / `.lzr`) — including WORM lock status
         // when `require_worm_locked` is enabled — without masking intact archive availability.
+        // Deduplicate `degraded_sidecars` so each manifest increments it at most once.
         let mut intact_sidecar_hint: Option<String> = None;
         if let Some(sc) = manifest.recovery_sidecar.as_ref() {
             let sidecar_path = path
@@ -677,6 +690,7 @@ pub fn run_nas_audit_planned_with_cancel(
                 .join(&sc.file_name);
             let sidecar_cache_key = format!("{rel_key}::sidecar");
             seen_manifest_keys.insert(sidecar_cache_key.clone());
+            let mut sidecar_degraded = false;
 
             match std::fs::metadata(&sidecar_path) {
                 Ok(sc_meta) if sc_meta.is_file() => {
@@ -723,7 +737,7 @@ pub fn run_nas_audit_planned_with_cancel(
                             > Duration::minutes(cfg.worm_lock_grace_minutes)
                         && !sc_worm_locked
                     {
-                        degraded_sidecars += 1;
+                        sidecar_degraded = true;
                         problems.push(format!(
                             "Degraded parity protection for '{}': recovery sidecar '{}' is NOT WORM-locked after {} min grace period",
                             manifest.archive_file_name, sc.file_name, cfg.worm_lock_grace_minutes
@@ -731,7 +745,7 @@ pub fn run_nas_audit_planned_with_cancel(
                     }
 
                     if sc_meta.len() != sc.size_bytes {
-                        degraded_sidecars += 1;
+                        sidecar_degraded = true;
                         problems.push(format!(
                             "Degraded parity protection for '{}': recovery sidecar '{}' size mismatch (expected {} B, got {} B)",
                             manifest.archive_file_name,
@@ -777,7 +791,7 @@ pub fn run_nas_audit_planned_with_cancel(
                                     return Err(WatchError::Cancelled);
                                 }
                                 Err(err) => {
-                                    degraded_sidecars += 1;
+                                    sidecar_degraded = true;
                                     problems.push(format!(
                                         "Degraded parity protection for '{}': failed to read recovery sidecar '{}': {err}",
                                         manifest.archive_file_name, sc.file_name
@@ -788,7 +802,7 @@ pub fn run_nas_audit_planned_with_cancel(
                         };
                         if let Some(actual_sc_sha) = sc_sha_opt {
                             if !actual_sc_sha.eq_ignore_ascii_case(&sc.sha256) {
-                                degraded_sidecars += 1;
+                                sidecar_degraded = true;
                                 problems.push(format!(
                                     "Degraded parity protection for '{}': recovery sidecar '{}' SHA-256 mismatch",
                                     manifest.archive_file_name, sc.file_name
@@ -803,7 +817,7 @@ pub fn run_nas_audit_planned_with_cancel(
                     }
                 }
                 _ => {
-                    degraded_sidecars += 1;
+                    sidecar_degraded = true;
                     problems.push(format!(
                         "Degraded parity protection for '{}': recovery sidecar '{}' is missing on NAS",
                         manifest.archive_file_name, sc.file_name
@@ -812,6 +826,9 @@ pub fn run_nas_audit_planned_with_cancel(
                         cache_dirty = true;
                     }
                 }
+            }
+            if sidecar_degraded {
+                degraded_sidecars += 1;
             }
         }
 
@@ -1026,14 +1043,45 @@ pub(crate) fn evaluate_inventory_and_plan(
             }
         }
 
-        // LOG freshness check (#10): never falsely demand LOGs from PostgreSQL dump-only DBs!
+        // LOG / WAL freshness check (#10): check MS SQL LOGs and actively physical PostgreSQL
+        // WAL-PITR timelines, while never falsely demanding LOGs from logical dump-only DBs OR
+        // PostgreSQL DBs that have switched from physical PITR back to newer logical dumps!
+        let latest_logical_pg_full = db_manifests
+            .iter()
+            .filter(|m| {
+                m.engine == DatabaseEngine::PostgreSql
+                    && m.backup_kind == BackupKind::Full
+                    && m.pg_pitr.is_none()
+            })
+            .map(|m| m.created_at_utc)
+            .max();
+        let latest_physical_pg_ts = db_manifests
+            .iter()
+            .filter(|m| m.engine == DatabaseEngine::PostgreSql && m.pg_pitr.is_some())
+            .map(|m| {
+                m.pg_pitr
+                    .as_ref()
+                    .and_then(|p| p.last_commit_utc)
+                    .map_or(m.created_at_utc, |c| c.max(m.created_at_utc))
+            })
+            .max();
+        let active_pg_pitr = engine == DatabaseEngine::PostgreSql
+            && latest_physical_pg_ts.is_some_and(|phys_ts| {
+                latest_logical_pg_full.is_none_or(|log_ts| phys_ts >= log_ts)
+            });
         let should_check_log = exp
             .expect_log
-            .unwrap_or(cfg.check_logs && engine == DatabaseEngine::MsSql);
+            .unwrap_or(cfg.check_logs && (engine == DatabaseEngine::MsSql || active_pg_pitr));
         if should_check_log {
             let latest_log = db_manifests
                 .iter()
-                .filter(|m| m.backup_kind == BackupKind::Log)
+                .filter(|m| {
+                    m.backup_kind == BackupKind::Log
+                        && (!active_pg_pitr
+                            || m.pg_pitr
+                                .as_ref()
+                                .is_some_and(|p| p.wal_segment_name.is_some()))
+                })
                 .map(|m| m.created_at_utc)
                 .max();
             match latest_log {
@@ -1076,6 +1124,37 @@ pub(crate) fn evaluate_inventory_and_plan(
                 }
                 Err(err) => {
                     problems.push(format!("Database '{db}': broken restore chain: {err}"));
+                }
+            }
+        }
+
+        // Validate PostgreSQL physical PITR (`pg_basebackup` + contiguous WAL segments) on BOTH
+        // NAS and S3 when physical PITR is the active recovery strategy for this bucket!
+        if active_pg_pitr && let Some(pitr_res) = validate_pg_pitr_bucket(db_manifests) {
+            match pitr_res {
+                Ok(plan) => {
+                    if now_utc - plan.covered_until_utc > Duration::hours(cfg.max_full_age_hours) {
+                        problems.push(format!(
+                            "Database '{db}': PostgreSQL PITR chain stops at {}, exceeding max FULL age ({}h). Next step: Trigger a fresh PostgreSQL pg_basebackup FULL and verify archive_command uploads to {target_label} (operation_id={op_id})",
+                            plan.covered_until_utc.to_rfc3339(),
+                            cfg.max_full_age_hours
+                        ));
+                    } else if should_check_log
+                        && plan.commit_coverage_verified
+                        && now_utc - plan.covered_until_utc
+                            > Duration::minutes(cfg.max_log_age_minutes)
+                    {
+                        problems.push(format!(
+                            "Database '{db}': PostgreSQL PITR commit coverage stops at {}, exceeding max LOG age ({} min). Next step: Verify PostgreSQL archive_command / `db2wormd archive-wal` delivery and inspect `pg_stat_archiver` (operation_id={op_id})",
+                            plan.covered_until_utc.to_rfc3339(),
+                            cfg.max_log_age_minutes
+                        ));
+                    }
+                }
+                Err(err) => {
+                    problems.push(format!(
+                        "Database '{db}': broken PostgreSQL PITR WAL chain: {err}. Next step: Run a fresh PostgreSQL pg_basebackup FULL to re-anchor PITR and inspect `pg_stat_archiver` / {target_label} WAL uploads (operation_id={op_id})"
+                    ));
                 }
             }
         }
@@ -1268,6 +1347,20 @@ fn manifest_to_mssql_header(m: &BackupManifest) -> Option<BackupHeaderInfo> {
         logical_files: lsn.logical_files.clone(),
         has_backup_checksums: lsn.has_backup_checksums,
     })
+}
+
+/// Validates PostgreSQL physical PITR (`pg_basebackup` + contiguous WAL segments) for a database
+/// bucket when any manifest carries `pg_pitr` metadata; returns `None` for logical-only PG DBs.
+pub(crate) fn validate_pg_pitr_bucket(
+    db_manifests: &[BackupManifest],
+) -> Option<Result<PgRestorePlan, PgError>> {
+    let (bases, wals, segsize) = extract_pg_pitr_chain_inputs(db_manifests);
+    if bases.is_empty() && wals.is_empty() {
+        return None;
+    }
+    Some(resolve_pg_pitr_chain_with_segsize(
+        &bases, &wals, None, segsize,
+    ))
 }
 
 /// Safely walks backup directories without following symlinks, skipping NAS metadata/internal dirs
