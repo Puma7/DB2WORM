@@ -1406,20 +1406,44 @@ fn live_hotspare_comment(mark: &PgWriteMark) -> String {
 
 /// Reads a [`PgWriteMark`]. Autovacuum, analyze and temporary tables do not change it.
 ///
-/// - `writes`: rows changed in user tables and large objects.
+/// - `writes`: rows changed in user tables and in the system catalogs of this database, except the
+///   catalogs that temporary tables or analyze also write to.
 /// - `stats`: a crash resets the server-wide time, `pg_stat_reset()` the time of the database.
-/// - `schema`: every TRUNCATE and nearly all DDL write a new `pg_class` or `pg_proc` row version.
+/// - `schema`: row versions of permanent objects in the catalogs that `writes` leaves out, and the
+///   settings, owner and GRANTs of the database. A TRUNCATE writes a new `pg_class` row version.
 const PG_WRITE_MARK_SQL: &str = "\
+WITH kept AS (SELECT oid, xmin FROM pg_class WHERE oid >= 16384 AND relpersistence <> 't'),
+versions AS (
+  SELECT concat('c', oid, ':', xmin) AS v FROM kept
+  UNION ALL SELECT concat('a', attrelid, '.', attnum, ':', a.xmin)
+    FROM pg_attribute a JOIN kept ON kept.oid = attrelid
+  UNION ALL SELECT concat('d', d.oid, ':', d.xmin) FROM pg_attrdef d JOIN kept ON kept.oid = adrelid
+  UNION ALL SELECT concat('i', indexrelid, ':', i.xmin)
+    FROM pg_index i JOIN kept ON kept.oid = indexrelid
+  UNION ALL SELECT concat('s', seqrelid, ':', s.xmin)
+    FROM pg_sequence s JOIN kept ON kept.oid = seqrelid
+  UNION ALL SELECT concat('k', oid, ':', xmin) FROM pg_constraint WHERE oid >= 16384
+    AND (conrelid = 0 OR conrelid IN (SELECT oid FROM kept))
+  UNION ALL SELECT concat('t', oid, ':', xmin) FROM pg_type WHERE oid >= 16384
+    AND typnamespace IN (SELECT oid FROM pg_namespace WHERE nspname !~ '^pg_temp_')
+  UNION ALL SELECT concat('n', oid, ':', xmin) FROM pg_namespace
+    WHERE nspname !~ '^pg_(toast_)?temp_'
+  UNION ALL SELECT concat('o', setrole, ':', setconfig) FROM pg_db_role_setting
+    WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())
+  UNION ALL SELECT concat('b', datdba, ':', datacl) FROM pg_database
+    WHERE datname = current_database()
+)
 SELECT CASE WHEN current_setting('track_counts')::boolean THEN concat(
   'writes=', (SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint
-    FROM pg_stat_all_tables WHERE relid = 'pg_largeobject'::regclass
-    OR relid IN (SELECT relid FROM pg_stat_user_tables)),
+    FROM pg_stat_all_tables WHERE relid IN (SELECT relid FROM pg_stat_user_tables)
+    OR relid IN (SELECT oid FROM pg_class WHERE relnamespace = 'pg_catalog'::regnamespace
+      AND NOT relisshared AND relname NOT IN ('pg_class', 'pg_attribute', 'pg_attrdef', 'pg_index',
+      'pg_sequence', 'pg_constraint', 'pg_type', 'pg_namespace', 'pg_depend', 'pg_inherits',
+      'pg_statistic', 'pg_statistic_ext_data'))),
   ' stats=', COALESCE((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '-'),
   '/', COALESCE((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_database
     WHERE datname = current_database()), '-'),
-  ' schema=', (SELECT md5(COALESCE(string_agg(v, ',' ORDER BY v), '')) FROM (
-    SELECT concat(oid, ':', xmin) AS v FROM pg_class WHERE oid >= 16384 AND relpersistence <> 't'
-    UNION ALL SELECT concat(oid, ':', xmin) FROM pg_proc WHERE oid >= 16384) versions)
+  ' schema=', (SELECT md5(string_agg(v, ',' ORDER BY v)) FROM versions)
 ) ELSE 'track_counts=off' END;";
 
 async fn query_pg_write_mark(cfg: &PgConfig, target_db: &str) -> Result<PgWriteMark, PgError> {
