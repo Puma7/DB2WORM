@@ -352,7 +352,7 @@ pub async fn run_remote_audit_planned_with_cancel(
                 && now_utc - mod_utc > Duration::hours(cfg.max_stuck_part_age_hours)
             {
                 problems.push(format!(
-                    "Stuck partial upload found on S3 (> {}h old): {}",
+                    "Stuck partial upload found on S3 (> {}h old): '{}'",
                     cfg.max_stuck_part_age_hours, rel_key
                 ));
             }
@@ -484,7 +484,7 @@ pub async fn run_remote_audit_planned_with_cancel(
 
         let Some(arch_entry) = file_index.get(archive_rel.as_str()).copied() else {
             problems.push(format!(
-                "Missing backup archive on S3 for manifest '{rel_key}': {}",
+                "Missing backup archive on S3 for manifest '{rel_key}': '{}'",
                 manifest.archive_file_name
             ));
             if cache.entries.remove(rel_key).is_some() {
@@ -522,7 +522,7 @@ pub async fn run_remote_audit_planned_with_cancel(
                 }
                 Ok(Err(StorageError::NotFound(_))) => {
                     problems.push(format!(
-                        "Missing backup archive on S3 for manifest '{rel_key}': {}",
+                        "Missing backup archive on S3 for manifest '{rel_key}': '{}'",
                         manifest.archive_file_name
                     ));
                     if cache.entries.remove(rel_key).is_some() {
@@ -602,7 +602,7 @@ pub async fn run_remote_audit_planned_with_cancel(
                 }
                 Ok(Err(StorageError::NotFound(_))) => {
                     problems.push(format!(
-                        "Missing backup archive on S3 for manifest '{rel_key}': {}",
+                        "Missing backup archive on S3 for manifest '{rel_key}': '{}'",
                         manifest.archive_file_name
                     ));
                     continue;
@@ -842,7 +842,7 @@ pub async fn run_remote_audit_planned_with_cancel(
         {
             counters.orphaned_archives += 1;
             problems.push(format!(
-                "Orphaned archive without manifest on S3 (> {} min old): {}",
+                "Orphaned archive without manifest on S3 (> {} min old): '{}'",
                 cfg.orphan_archive_grace_minutes, arch_rel
             ));
         }
@@ -2662,9 +2662,10 @@ mod tests {
         .unwrap()
         .report;
         assert!(
-            rep_tl2.problems.iter().any(
-                |p| p.contains("000000020000000000000004") && p.contains("no base backup yet")
-            ),
+            rep_tl2
+                .problems
+                .iter()
+                .any(|p| p.contains("new timeline") && p.contains("no base backup yet")),
             "expected new-timeline alert, got {:?}",
             rep_tl2.problems
         );

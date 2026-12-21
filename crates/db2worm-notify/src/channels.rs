@@ -410,6 +410,13 @@ impl Notifier {
         Ok(Self { config })
     }
 
+    /// Whether the alert state may be saved: somebody was informed, or no channel exists. One broken
+    /// channel must not turn the working ones into a repeat alarm on every run; its error is logged.
+    #[must_use]
+    pub fn confirms_delivery(&self, report: &DispatchReport) -> bool {
+        report.delivered_count > 0 || !self.has_alert_channels()
+    }
+
     #[must_use]
     pub fn has_alert_channels(&self) -> bool {
         let has_webhook = self
@@ -509,6 +516,10 @@ impl Notifier {
         report.errors.extend(wh_errs);
         report.errors.extend(smtp_errs);
         report.errors.extend(tg_errs);
+        // Logged here, because callers treat the message as reported once one channel worked.
+        for err in &report.errors {
+            warn!(operation_id = %msg.operation_id, error = %err, "Notification channel failed");
+        }
         report
     }
 

@@ -223,9 +223,7 @@ pub(super) async fn dashboard_handler(
 
     let last_restore_test = match last_test {
         Some(t) if t.passed && t.checkdb_passed => format!("OK ({}s)", t.duration_secs),
-        Some(t) if !t.checkdb_passed && t.summary.contains("Archive verified") => {
-            "ARCHIVE ONLY".to_string()
-        }
+        Some(t) if t.is_archive_only() => t.result_label().to_string(),
         Some(_) => "FAILED".to_string(),
         None => "—".to_string(),
     };

@@ -990,9 +990,15 @@ pub fn render_status_text(
             } else {
                 "Restore Test:"
             },
-            if rt.passed { "PASS" } else { "FAIL" },
+            rt.result_label(),
             rt.database_name,
-            if rt.checkdb_passed { "OK" } else { "FAIL" },
+            if rt.checkdb_passed {
+                "OK"
+            } else if rt.is_archive_only() {
+                "n/a"
+            } else {
+                "FAIL"
+            },
             rt.tested_at_utc.format("%Y-%m-%d %H:%M UTC")
         );
     }

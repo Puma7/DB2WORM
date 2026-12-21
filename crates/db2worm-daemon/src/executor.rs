@@ -322,6 +322,9 @@ pub async fn execute_scheduled_action_with_job_options(
     let mut failed_dbs: Vec<(String, String)> = Vec::new();
     let mut problem_keys: Vec<ProblemKey> = Vec::new();
     let mut preflight_warnings: Vec<String> = Vec::new();
+    if job_opts.alert_scope_prefix.is_none() {
+        crate::alert_scopes::prune_orphaned_alert_scopes(cfg);
+    }
     let action_scope = match job_opts.alert_scope_prefix.as_deref() {
         Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}:{action:?}"),
         _ => format!("{action:?}"),
@@ -973,12 +976,11 @@ pub async fn execute_scheduled_action_with_job_options(
                         succeeded_dbs.push(db.name.clone());
                     }
                     Ok(rec) => {
-                        failed_dbs.push((db.name.clone(), rec.summary));
-                        problem_keys.push(ProblemKey::new(
-                            &db.name,
-                            &action_scope,
-                            "E_RESTORE_UNVERIFIED",
-                        ));
+                        // The archive is intact, but nothing could replay it (physical PITR or no
+                        // standby server). That is a limit of the setup, not an incident.
+                        warn!(operation_id = %op_id, db = %db.name, detail = %rec.summary, "Restore test verified the archive only");
+                        preflight_warnings.push(format!("[{}] {}", db.name, rec.summary));
+                        succeeded_dbs.push(db.name.clone());
                     }
                     Err(PipelineError::Cancelled) => {
                         info!(operation_id = %op_id, db = %db.name, "Automated restore test cancelled by operator before DB commit");
@@ -1311,15 +1313,33 @@ pub async fn execute_scheduled_action_with_job_options(
     }
     if cancelled_by_operator {
         preflight_warnings.push("Cancelled by operator".to_string());
-        return ActionRunSummary {
-            operation_id: op_id,
+        if failed_dbs.is_empty() {
+            return ActionRunSummary {
+                operation_id: op_id,
+                action,
+                succeeded_dbs,
+                failed_dbs,
+                preflight_warnings,
+                alert_decision: "cancelled".to_string(),
+                dead_man_pinged: false,
+            };
+        }
+        // Databases that failed before the cancellation still need an alert.
+        let mut summary = finalize_with_notify_opts(
+            cfg,
+            op_id,
             action,
+            &action_scope,
             succeeded_dbs,
             failed_dbs,
+            problem_keys,
             preflight_warnings,
-            alert_decision: "cancelled".to_string(),
-            dead_man_pinged: false,
-        };
+            job_opts.notify_on_failure,
+            true,
+        )
+        .await;
+        summary.alert_decision = "cancelled".to_string();
+        return summary;
     }
 
     // If every applicable database was skipped offline, do NOT emit a false ALL CLEAR recovery or ping DMS (#118)!
@@ -1399,7 +1419,7 @@ async fn dispatch_preflight_warning_alert(
                 body: warnings.join("\n"),
             })
             .await;
-        if !notifier.has_alert_channels() || disp.all_succeeded() {
+        if notifier.confirms_delivery(&disp) {
             let _ = next_state.save(&state_path);
         }
     }
@@ -1431,7 +1451,7 @@ async fn clear_preflight_warning_alert(cfg: &DaemonConfig, op_id: OperationId) {
                 body: "Tailscale pre-flight no longer reports an expiring node key.".to_string(),
             })
             .await;
-        if notifier.has_alert_channels() && !disp.all_succeeded() {
+        if !notifier.confirms_delivery(&disp) {
             state_committed = false;
         }
     }
@@ -1471,7 +1491,7 @@ async fn dispatch_derp_relay_warning_alert(
                 ),
             })
             .await;
-        if !notifier.has_alert_channels() || disp.all_succeeded() {
+        if notifier.confirms_delivery(&disp) {
             let _ = next_state.save(&state_path);
         }
     }
@@ -1504,7 +1524,7 @@ async fn clear_derp_relay_warning_alert(cfg: &DaemonConfig, op_id: OperationId) 
                         .to_string(),
             })
             .await;
-        if notifier.has_alert_channels() && !disp.all_succeeded() {
+        if !notifier.confirms_delivery(&disp) {
             state_committed = false;
         }
     }
@@ -1605,7 +1625,7 @@ async fn finalize_with_notify_opts(
                         ),
                     })
                     .await;
-                if notifier.has_alert_channels() && !disp.all_succeeded() {
+                if !notifier.confirms_delivery(&disp) {
                     warn!(operation_id = %op_id, errors = ?disp.errors, "Recovery delivery failed; deferring AlertState commit (#34)");
                     state_committed = false;
                 }
@@ -1626,7 +1646,7 @@ async fn finalize_with_notify_opts(
                     body: problems.join("\n"),
                 })
                 .await;
-            if notifier.has_alert_channels() && !disp.all_succeeded() {
+            if !notifier.confirms_delivery(&disp) {
                 warn!(operation_id = %op_id, errors = ?disp.errors, "Alert delivery failed; deferring AlertState commit so next run retries (#34)");
                 state_committed = false;
             }
@@ -1729,6 +1749,7 @@ pub async fn execute_named_backup_job_with_override(
     override_stuck_part_breaker: bool,
     progress: Option<crate::JobProgressHandle>,
 ) -> ActionRunSummary {
+    crate::alert_scopes::prune_orphaned_alert_scopes(cfg);
     let scope_prefix = format!("job:{}", job_id.trim().to_ascii_lowercase());
     let fallback_scope = format!("{scope_prefix}:{action:?}");
 
@@ -2234,11 +2255,14 @@ pub async fn execute_named_backup_job_with_override(
                         job.name
                     ),
                     body: if effective_action == ScheduledAction::RestoreTest {
-                        format!(
+                        // The warnings name every database that was verified at archive level only.
+                        let mut lines = vec![format!(
                             "Restore test verified {} database(s): {}",
                             summary.succeeded_dbs.len(),
                             summary.succeeded_dbs.join(", ")
-                        )
+                        )];
+                        lines.extend(summary.preflight_warnings.iter().cloned());
+                        lines.join("\n")
                     } else {
                         format!(
                             "Backed up {} database(s): {}",
@@ -2955,7 +2979,7 @@ async fn finalize_standby_alerts(
 
         for (label, m) in messages {
             let disp = notifier.dispatch_report(&m).await;
-            if notifier.has_alert_channels() && !disp.all_succeeded() {
+            if !notifier.confirms_delivery(&disp) {
                 warn!(
                     operation_id = %summary.operation_id,
                     scope = label,
@@ -3017,6 +3041,8 @@ pub async fn execute_standby_mirror_task_with_progress(
         alert_decision: "none".to_string(),
         cancelled: false,
     };
+
+    crate::alert_scopes::prune_orphaned_alert_scopes(cfg);
 
     let Some(task) = cfg
         .restore_tasks

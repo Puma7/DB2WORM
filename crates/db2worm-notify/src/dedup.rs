@@ -132,10 +132,19 @@ pub fn fingerprint_problem_keys(keys: &[ProblemKey]) -> String {
 /// timestamps, and 26-char ULIDs so volatile staging paths & counters never trigger alert storms (#52, #69).
 #[must_use]
 pub fn fingerprint_problems(problems: &[String]) -> String {
-    let mut normalized: Vec<String> = problems
-        .iter()
-        .map(|p| normalize_volatile_tokens(p))
-        .collect();
+    fingerprint_lines(problems.iter().map(|p| normalize_volatile_tokens(p)))
+}
+
+/// Like [`fingerprint_problems`], but keeps names in single quotes verbatim. Audit problems quote
+/// stable identities (database names, archives on WORM storage), and `'shop_2024'` failing is a
+/// different incident than `'shop_2025'` failing.
+#[must_use]
+pub fn fingerprint_audit_problems(problems: &[String]) -> String {
+    fingerprint_lines(problems.iter().map(|p| normalize_outside_quotes(p)))
+}
+
+fn fingerprint_lines(lines: impl Iterator<Item = String>) -> String {
+    let mut normalized: Vec<String> = lines.collect();
     normalized.sort();
     normalized.dedup();
     let mut hasher = Sha256::new();
@@ -144,6 +153,36 @@ pub fn fingerprint_problems(problems: &[String]) -> String {
         hasher.update(b"\n");
     }
     hex::encode(hasher.finalize())
+}
+
+/// A quote opens after a non-alphanumeric character and closes before one, so apostrophes inside
+/// words ("doesn't") are plain text.
+fn normalize_outside_quotes(input: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut plain = String::new();
+    let mut quoted: Option<String> = None;
+    let mut prev = ' ';
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        let word_follows = chars.peek().is_some_and(|n| n.is_alphanumeric());
+        match quoted.take() {
+            None if c == '\'' && !prev.is_alphanumeric() => {
+                out.push(normalize_volatile_tokens(&std::mem::take(&mut plain)));
+                quoted = Some(String::new());
+            }
+            None => plain.push(c),
+            Some(name) if c == '\'' && !word_follows => out.push(format!("'{name}'")),
+            Some(mut name) => {
+                name.push(c);
+                quoted = Some(name);
+            }
+        }
+        prev = c;
+    }
+    // An unclosed quote is plain text.
+    plain.push_str(&quoted.unwrap_or_default());
+    out.push(normalize_volatile_tokens(&plain));
+    out.join(" ")
 }
 
 fn is_ulid_token(tok: &str) -> bool {
@@ -219,7 +258,11 @@ fn normalize_volatile_tokens(input: &str) -> String {
     let mut out = Vec::new();
     for tok in input
         .split(|c: char| {
-            c.is_whitespace() || matches!(c, '/' | '\\' | '\'' | '"' | '(' | ')' | ',' | ';' | '_')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '/' | '\\' | '\'' | '"' | '(' | ')' | ',' | ';' | '_' | '='
+                )
         })
         .filter(|tok| !tok.is_empty())
     {
@@ -290,7 +333,7 @@ pub fn plan_alert_transition(
         active_fingerprint: current.active_fingerprint.clone(),
         last_notified_utc: current.last_notified_utc,
     };
-    let fp = (!problems.is_empty()).then(|| fingerprint_problems(problems));
+    let fp = (!problems.is_empty()).then(|| fingerprint_audit_problems(problems));
     let (decision, next_inc) = evaluate_incident(Some(&cur_inc), fp, reminder_hours, now_utc);
     let mut next = current.clone();
     match &decision {
@@ -383,4 +426,52 @@ pub const fn diff_max_age_minutes(
         daytime_max_minutes,
         night_max_minutes,
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_fingerprint_keeps_quoted_names_and_drops_volatile_text() {
+        let fp = |p: &str| fingerprint_audit_problems(&[p.to_string()]);
+        // Another database or another archive is another incident.
+        assert_ne!(
+            fp("Database 'shop_2024': last FULL is 30h old"),
+            fp("Database 'shop_2025': last FULL is 30h old")
+        );
+        assert_ne!(
+            fp("Missing backup archive for manifest 'a/2026.json': 'x_1.7z'"),
+            fp("Missing backup archive for manifest 'a/2026.json': 'x_2.7z'")
+        );
+        // Ages and operation IDs change with every run.
+        assert_eq!(
+            fp(
+                "Database 'shop_2024': last FULL is 30 h old (operation_id=01JZX3V5T8QW4RK7M2N9P6B1CD)"
+            ),
+            fp(
+                "Database 'shop_2024': last FULL is 31 h old (operation_id=01JZX3V5T8QW4RK7M2N9P6B1CE)"
+            )
+        );
+        // Apostrophes inside words neither open nor close a name.
+        assert_eq!(
+            fp("Server doesn't answer after 5 s, can't reach 'nas_1'"),
+            fp("Server doesn't answer after 6 s, can't reach 'nas_1'")
+        );
+        assert_ne!(fp("Name 'it's 1' failed"), fp("Name 'it's 2' failed"));
+        // An unclosed quote is plain text.
+        assert_eq!(fp("Broken 'quote 5"), fp("Broken 'quote 6"));
+        // The transition used by the watcher applies the same rule.
+        let now = Utc::now();
+        let (_, state) = plan_alert_transition(
+            &AlertState::default(),
+            &["Database 'db_1' failed".to_string()],
+            24,
+            now,
+        );
+        let (decision, _) =
+            plan_alert_transition(&state, &["Database 'db_2' failed".to_string()], 24, now);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+    }
 }

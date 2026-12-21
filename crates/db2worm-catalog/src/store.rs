@@ -197,6 +197,26 @@ pub struct RestoreTestRecord {
     pub summary: String,
 }
 
+impl RestoreTestRecord {
+    /// Archives were downloaded, decrypted and verified, but no server replayed them.
+    #[must_use]
+    pub fn is_archive_only(&self) -> bool {
+        !self.passed && !self.checkdb_passed && self.summary.starts_with("Archive verified")
+    }
+
+    /// `PASS`, `ARCHIVE ONLY` or `FAIL`.
+    #[must_use]
+    pub fn result_label(&self) -> &'static str {
+        if self.passed {
+            "PASS"
+        } else if self.is_archive_only() {
+            "ARCHIVE ONLY"
+        } else {
+            "FAIL"
+        }
+    }
+}
+
 /// Reconstructible SQLite (WAL) working catalog.
 /// Never a Single Point of Failure: `reconstruct_from_storage` rebuilds all backup records from NAS manifests.
 pub struct CatalogStore {
@@ -2118,5 +2138,26 @@ mod store_tests {
 
         let err = retry_on_sqlite_busy::<()>(|| Err(rusqlite::Error::QueryReturnedNoRows));
         assert!(matches!(err, Err(rusqlite::Error::QueryReturnedNoRows)));
+    }
+
+    #[test]
+    fn restore_test_result_label_separates_archive_only_from_failures() {
+        let rec = |passed, checkdb_passed, summary: &str| RestoreTestRecord {
+            operation_id: OperationId::new(),
+            database_name: "Shop".to_string(),
+            tested_at_utc: Utc::now(),
+            target_point_in_time_utc: Utc::now(),
+            duration_secs: 1,
+            files_restored: 1,
+            checkdb_passed,
+            passed,
+            summary: summary.to_string(),
+        };
+        let archive = "Archive verified & decrypted (1 archive(s))";
+        assert_eq!(rec(false, false, archive).result_label(), "ARCHIVE ONLY");
+        assert_eq!(rec(true, true, archive).result_label(), "PASS");
+        assert!(!rec(true, false, archive).is_archive_only());
+        assert_eq!(rec(false, true, archive).result_label(), "FAIL");
+        assert_eq!(rec(false, false, "Restore failed").result_label(), "FAIL");
     }
 }

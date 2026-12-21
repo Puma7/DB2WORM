@@ -54,6 +54,8 @@ pub struct WatchConfig {
     pub state_dir: PathBuf,
     /// Optional required database specs: either `"db"` or `"db:mssql:full+diff+log"` / `"db:postgres:full"` (#10).
     pub required_databases: Vec<String>,
+    /// Decommissioned databases (name or source ID) exempt from freshness checks unless required.
+    pub retired_databases: Vec<String>,
     pub max_full_age_hours: i64,
     pub max_diff_age_minutes_day: i64,
     pub max_diff_age_minutes_night: i64,
@@ -80,6 +82,7 @@ impl Default for WatchConfig {
             backup_root: PathBuf::from("/backups/DB2WORM"),
             state_dir: PathBuf::from("/state"),
             required_databases: Vec::new(),
+            retired_databases: Vec::new(),
             max_full_age_hours: 26,
             max_diff_age_minutes_day: 360,
             max_diff_age_minutes_night: 660,
@@ -443,7 +446,7 @@ pub fn run_nas_audit_planned_with_cancel(
             let mod_utc: DateTime<Utc> = modified.into();
             if now_utc - mod_utc > Duration::hours(cfg.max_stuck_part_age_hours) {
                 problems.push(format!(
-                    "Stuck partial upload found on NAS (> {}h old): {}",
+                    "Stuck partial upload found on NAS (> {}h old): '{}'",
                     cfg.max_stuck_part_age_hours, name
                 ));
             }
@@ -527,7 +530,7 @@ pub fn run_nas_audit_planned_with_cancel(
             Ok(m) if m.is_file() => m,
             _ => {
                 problems.push(format!(
-                    "Missing backup archive for manifest '{rel_key}': {}",
+                    "Missing backup archive for manifest '{rel_key}': '{}'",
                     manifest.archive_file_name
                 ));
                 if cache.entries.remove(&rel_key).is_some() {
@@ -882,7 +885,7 @@ pub fn run_nas_audit_planned_with_cancel(
                 .to_string_lossy()
                 .replace('\\', "/");
             problems.push(format!(
-                "Orphaned archive without manifest (> {} min old): {}",
+                "Orphaned archive without manifest (> {} min old): '{}'",
                 cfg.orphan_archive_grace_minutes, rel
             ));
         }
@@ -920,6 +923,15 @@ pub fn run_nas_audit_planned_with_cancel(
     )
 }
 
+/// Matches a bucket by database name or by its exact source ID.
+fn bucket_matches(bucket: &AuditedBucket, name: &str) -> bool {
+    db2worm_core::db_names_match(bucket.engine, &bucket.database_name, name)
+        || bucket.source_id.as_deref().is_some_and(|sid| {
+            db2worm_core::source_id_key(bucket.engine, sid)
+                == db2worm_core::source_id_key(bucket.engine, name)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_inventory_and_plan(
     cfg: &WatchConfig,
@@ -951,11 +963,7 @@ pub(crate) fn evaluate_inventory_and_plan(
                 let matched: Vec<&AuditedBucket> = by_db
                     .values()
                     .filter(|b| {
-                        (db2worm_core::db_names_match(b.engine, &b.database_name, &exp.name)
-                            || b.source_id.as_deref().is_some_and(|sid| {
-                                db2worm_core::source_id_key(b.engine, sid)
-                                    == db2worm_core::source_id_key(b.engine, &exp.name)
-                            }))
+                        bucket_matches(b, &exp.name)
                             && exp.engine_override.is_none_or(|eng| b.engine == eng)
                     })
                     .collect();
@@ -983,6 +991,15 @@ pub(crate) fn evaluate_inventory_and_plan(
                 .collect()
         };
 
+    // An explicit requirement wins over the list of retired databases.
+    let is_retired = |bucket: &AuditedBucket| {
+        cfg.required_databases.is_empty()
+            && cfg
+                .retired_databases
+                .iter()
+                .any(|name| bucket_matches(bucket, name.trim()))
+    };
+
     for (db, bucket_opt, exp) in &audit_targets {
         let Some(bucket) = bucket_opt else {
             problems.push(format!(
@@ -991,6 +1008,9 @@ pub(crate) fn evaluate_inventory_and_plan(
             continue;
         };
         let db_manifests = &bucket.manifests;
+        // A retired database gets no new backups, but the existing ones must stay restorable. So
+        // only the age limits are skipped below, never the chain checks.
+        let retired = is_retired(bucket);
 
         let engine = exp
             .engine_override
@@ -1003,7 +1023,7 @@ pub(crate) fn evaluate_inventory_and_plan(
             .map(|m| m.created_at_utc)
             .max();
         match latest_full {
-            Some(ts) if now_utc - ts <= Duration::hours(cfg.max_full_age_hours) => {}
+            Some(ts) if retired || now_utc - ts <= Duration::hours(cfg.max_full_age_hours) => {}
             Some(ts) => problems.push(format!(
                 "Database '{db}': latest FULL backup is too old (last: {}, max {}h)",
                 ts.to_rfc3339(),
@@ -1015,9 +1035,10 @@ pub(crate) fn evaluate_inventory_and_plan(
         }
 
         // DIFF freshness check with active daytime/night window (#71) — MS SQL by default (or explicit override).
-        let should_check_diff = exp
-            .expect_diff
-            .unwrap_or(cfg.check_diffs && engine == DatabaseEngine::MsSql);
+        let should_check_diff = !retired
+            && exp
+                .expect_diff
+                .unwrap_or(cfg.check_diffs && engine == DatabaseEngine::MsSql);
         if should_check_diff {
             let max_diff_mins = diff_max_age_minutes_in_window(
                 now_utc.hour(),
@@ -1070,9 +1091,10 @@ pub(crate) fn evaluate_inventory_and_plan(
             && latest_physical_pg_ts.is_some_and(|phys_ts| {
                 latest_logical_pg_full.is_none_or(|log_ts| phys_ts >= log_ts)
             });
-        let should_check_log = exp
-            .expect_log
-            .unwrap_or(cfg.check_logs && (engine == DatabaseEngine::MsSql || active_pg_pitr));
+        let should_check_log = !retired
+            && exp
+                .expect_log
+                .unwrap_or(cfg.check_logs && (engine == DatabaseEngine::MsSql || active_pg_pitr));
         if should_check_log {
             let latest_log = db_manifests
                 .iter()
@@ -1106,7 +1128,10 @@ pub(crate) fn evaluate_inventory_and_plan(
         if !headers.is_empty() {
             match resolve_restore_chain(&headers, None) {
                 Ok(plan) => {
-                    if now_utc - plan.covered_until_utc > Duration::hours(cfg.max_full_age_hours) {
+                    if !retired
+                        && now_utc - plan.covered_until_utc
+                            > Duration::hours(cfg.max_full_age_hours)
+                    {
                         problems.push(format!(
                             "Database '{db}': recoverable chain stops at {}, exceeding max FULL age ({}h)",
                             plan.covered_until_utc.to_rfc3339(),
@@ -1134,8 +1159,9 @@ pub(crate) fn evaluate_inventory_and_plan(
         if active_pg_pitr && let Some(pitr_res) = validate_pg_pitr_bucket(db_manifests) {
             match pitr_res {
                 Ok(plan) => {
-                    if now_utc - plan.archive_current_until_utc()
-                        > Duration::hours(cfg.max_full_age_hours)
+                    if !retired
+                        && now_utc - plan.archive_current_until_utc()
+                            > Duration::hours(cfg.max_full_age_hours)
                     {
                         problems.push(format!(
                             "Database '{db}': PostgreSQL PITR chain stops at {}, exceeding max FULL age ({}h). Next step: Trigger a fresh PostgreSQL pg_basebackup FULL and verify archive_command uploads to {target_label} (operation_id={op_id})",
@@ -1161,10 +1187,10 @@ pub(crate) fn evaluate_inventory_and_plan(
                 }
             }
             let (bases, wals, _) = extract_pg_pitr_chain_inputs(db_manifests);
-            if let Some(wal) = find_unanchored_pg_wal(&bases, &wals) {
+            // No segment name here: it changes with every archived segment and would re-alert.
+            if find_unanchored_pg_wal(&bases, &wals).is_some() {
                 problems.push(format!(
-                    "Database '{db}': WAL segment {} belongs to a new timeline or a re-initialised cluster that has no base backup yet, so PITR does not cover it. Next step: Run a fresh PostgreSQL pg_basebackup FULL now (operation_id={op_id})",
-                    wal.file_name
+                    "Database '{db}': The newest WAL belongs to a new timeline or a re-initialised cluster that has no base backup yet, so PITR does not cover it. Next step: Run a fresh PostgreSQL pg_basebackup FULL now (operation_id={op_id})"
                 ));
             }
         }
