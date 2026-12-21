@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.21] - 2026-12-21
+
 ### Added
 - **Offline LZLab Damage Assessment & Manifest-Driven Repair (`db2worm-restore`):** Added read-only `db2worm-restore assess --archive <file> [--sidecar ...] [--expected-sha256 ...] [--manifest ...] [--json]` (`assess` / `assess-file`), optional `--manifest` and automatic sibling `<archive>.manifest.json` resolution in both `repair` and `assess`, codec/parity summaries in `db2worm-restore scan`, and explicit `RestoreError::RepairableChecksumMismatch` / `RestoreError::RepairFailed` diagnostics.
 - **LZLab Daemon Memory/Audit Ceilings & Catalog Schema v5 Sidecar Accounting (`db2worm-daemon`, `db2worm-archiver`, `db2worm-catalog`):** Added `lzlab.max_memory_mib` and `lzlab.audit_threads` (`1 | 2`) to `[lzlab]` config (plus forward-compatible `max_audit_threads` capability parsing in `db2worm-archiver`), and migrated SQLite catalog to Schema v5 (`sidecar_size_bytes` with backfill & covering index) so storage totals, database summaries, and WORM forecasts include `.lzf`/`.lzr` parity overhead.
