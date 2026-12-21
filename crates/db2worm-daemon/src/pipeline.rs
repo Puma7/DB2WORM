@@ -3898,7 +3898,9 @@ impl UploadBenchmarkStore {
         let _guard = UPLOAD_BENCHMARK_STORE_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut records = Self::load_unlocked(data_dir).unwrap_or_default();
+        // Propagate actual read/JSON-parse errors instead of silently overwriting an existing
+        // history file with a single record (`load_unlocked` already returns `Ok(vec![])` when absent).
+        let mut records = Self::load_unlocked(data_dir)?;
         records.push(record.clone());
         if records.len() > MAX_UPLOAD_BENCHMARK_HISTORY {
             let excess = records.len() - MAX_UPLOAD_BENCHMARK_HISTORY;
@@ -4003,8 +4005,8 @@ pub fn render_upload_benchmark_text(report: &UploadAbBenchmarkReport, locale: Lo
         "MB/s",
         "Mbit/s",
         if is_de { "Dauer" } else { "Elapsed" },
-        if is_de { "Chunk" } else { "Chunk" },
-        if is_de { "Streams" } else { "Streams" }
+        "Chunk",
+        "Streams"
     );
     let _ = writeln!(out, "{}", "-".repeat(72));
     for p in [&report.profile_a, &report.profile_b] {
@@ -4110,12 +4112,24 @@ fn compute_mb_and_mbit_per_sec(bytes: u64, elapsed: std::time::Duration) -> (f64
 /// auto-lock never locks benchmark data.
 ///
 /// For SMB3 targets:
-/// - **Profile A (Baseline):** `64 KiB` fixed chunks × `1` TCP stream
+/// - **Profile A (Baseline):** `64 KiB` fixed chunks × `1` TCP stream using the saved encryption policy
 /// - **Profile B (Optimized):** configured `smb_adaptive_large_mtu` (`256 KiB–1 MiB`) × `smb_parallel_streams` (`1..=4`)
 pub async fn run_storage_ab_upload_benchmark(
     cfg: &DaemonConfig,
     smb_password: Option<&SecretString>,
     payload_mib: u32,
+) -> Result<UploadAbBenchmarkReport, PipelineError> {
+    run_storage_ab_upload_benchmark_with_options(cfg, smb_password, payload_mib, None).await
+}
+
+/// Runs a live A/B upload throughput benchmark while optionally overriding SMB3 transport
+/// encryption **only for Profile B** (keeping Profile A strictly on the saved encryption policy so
+/// the A/B comparison accurately measures the speedup of changing encryption).
+pub async fn run_storage_ab_upload_benchmark_with_options(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+    payload_mib: u32,
+    profile_b_smb_encryption_override: Option<crate::config::SmbTransportEncryption>,
 ) -> Result<UploadAbBenchmarkReport, PipelineError> {
     let op_id = OperationId::new();
     let clamped_mib = payload_mib.clamp(UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB);
@@ -4123,6 +4137,13 @@ pub async fn run_storage_ab_upload_benchmark(
 
     cfg.validate_smb_transport_policy()
         .map_err(PipelineError::InvalidStorageConfig)?;
+    let mut cfg_b_policy = cfg.clone();
+    if let Some(enc_override) = profile_b_smb_encryption_override {
+        cfg_b_policy.storage.smb_transport_encryption = enc_override;
+        cfg_b_policy
+            .validate_smb_transport_policy()
+            .map_err(PipelineError::InvalidStorageConfig)?;
+    }
     let preflight = check_network_gate(cfg).await?;
     let tailscale_link_mode = preflight
         .target_link_mode
@@ -4164,11 +4185,12 @@ pub async fn run_storage_ab_upload_benchmark(
                     .to_string(),
             )
         })?;
-        let require_enc = effective_smb_require_encryption(cfg);
+        let require_enc_a = effective_smb_require_encryption(cfg);
+        let require_enc_b = effective_smb_require_encryption(&cfg_b_policy);
 
-        // Profile A: Baseline 64 KiB × 1 stream
+        // Profile A: Baseline 64 KiB × 1 stream (always preserves saved SMB3 encryption policy)
         let mut cfg_a = Smb3Config::new(unc, user, pass.clone());
-        cfg_a.require_encryption = require_enc;
+        cfg_a.require_encryption = require_enc_a;
         cfg_a.adaptive_large_mtu = false;
         cfg_a.parallel_streams = 1;
         let backend_a = Smb3StorageBackend::connect(&cfg_a).await?;
@@ -4209,13 +4231,13 @@ pub async fn run_storage_ab_upload_benchmark(
             cleanup_warning: cleanup_warn_a,
         };
 
-        // Profile B: Configured Adaptive Large-MTU × N parallel streams
+        // Profile B: Configured Adaptive Large-MTU × N parallel streams (+ optional Profile B encryption override)
         let target_streams = cfg
             .storage
             .smb_parallel_streams
             .clamp(1, SMB_MAX_PARALLEL_STREAMS);
         let mut cfg_b = Smb3Config::new(unc, user, pass.clone());
-        cfg_b.require_encryption = require_enc;
+        cfg_b.require_encryption = require_enc_b;
         cfg_b.adaptive_large_mtu = cfg.storage.smb_adaptive_large_mtu;
         cfg_b.parallel_streams = target_streams;
         let backend_b = Smb3StorageBackend::connect(&cfg_b).await?;
@@ -4236,9 +4258,18 @@ pub async fn run_storage_ab_upload_benchmark(
         };
         let _ = backend_b.close().await;
         let (mb_b, mbit_b) = compute_mb_and_mbit_per_sec(bytes_b, elapsed_b);
+        let enc_suffix = if require_enc_a != require_enc_b {
+            if require_enc_b {
+                " · SMB3 AES-GCM"
+            } else {
+                " · WireGuard-only"
+            }
+        } else {
+            ""
+        };
         let profile_b = UploadBenchmarkRunResult {
             label: format!(
-                "{} × {} stream(s)",
+                "{} × {} stream(s){enc_suffix}",
                 if cfg.storage.smb_adaptive_large_mtu {
                     "Adaptive Large-MTU"
                 } else {
@@ -4268,7 +4299,7 @@ pub async fn run_storage_ab_upload_benchmark(
         let diagnosis = Some(diagnose_upload_bottleneck(
             "smb3",
             tailscale_link_mode.as_deref(),
-            Some(require_enc),
+            Some(require_enc_b),
             &profile_a,
             &profile_b,
             speedup_factor,
@@ -4281,7 +4312,7 @@ pub async fn run_storage_ab_upload_benchmark(
             payload_bytes,
             negotiated,
             tailscale_link_mode,
-            smb_encryption_enforced: Some(require_enc),
+            smb_encryption_enforced: Some(require_enc_b),
             profile_a,
             profile_b,
             speedup_factor,
@@ -7887,5 +7918,29 @@ mod tests {
             UploadBenchmarkStore::load(&data_dir).unwrap().len(),
             MAX_UPLOAD_BENCHMARK_HISTORY
         );
+
+        // Corrupt existing upload_benchmarks.json must NOT be silently wiped by append()!
+        let hist_path = UploadBenchmarkStore::file_path(&data_dir);
+        let corrupt_payload = b"[{corrupt-json-preserve-me";
+        std::fs::write(&hist_path, corrupt_payload).unwrap();
+        assert!(
+            UploadBenchmarkStore::append(&data_dir, &report).is_err(),
+            "append must fail closed when existing history file is unreadable/malformed"
+        );
+        assert_eq!(
+            std::fs::read(&hist_path).unwrap(),
+            corrupt_payload,
+            "corrupt upload_benchmarks.json must remain intact on append error"
+        );
+
+        // Profile B encryption override rejects policy violations (OfflineLan + AutoInTailscale)
+        let rej = run_storage_ab_upload_benchmark_with_options(
+            &cfg,
+            None,
+            1,
+            Some(crate::config::SmbTransportEncryption::AutoInTailscale),
+        )
+        .await;
+        assert!(matches!(rej, Err(PipelineError::InvalidStorageConfig(_))));
     }
 }

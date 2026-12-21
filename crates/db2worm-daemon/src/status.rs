@@ -300,7 +300,8 @@ where
             speedup_factor: b.speedup_factor,
             diagnosis_code: b.diagnosis.map(|d| d.code),
         });
-    let latest_compression_benchmark = comp_benchmarks.last().map(|b| {
+    // `CompressionBenchmarkStore::load` returns newest-first (append_record inserts at index 0).
+    let latest_compression_benchmark = comp_benchmarks.first().map(|b| {
         let rec_row = b
             .results
             .iter()
@@ -982,6 +983,68 @@ mod tests {
                 .iter()
                 .any(|r| r.label.starts_with("default (")),
             "disabled legacy databases must not schedule legacy runs when [[jobs]] exists (#67)"
+        );
+
+        // CompressionBenchmarkStore stores newest-first; status must report index 0 (newest), not oldest.
+        let sample_bytes = 16 * 1024 * 1024;
+        let old_res = vec![crate::benchmark::compute_profile_metrics(
+            crate::jobs::ArchiveFormat::Zip,
+            1,
+            sample_bytes,
+            12 * 1024 * 1024,
+            1000,
+            50,
+        )];
+        let new_res = vec![crate::benchmark::compute_profile_metrics(
+            crate::jobs::ArchiveFormat::SevenZip,
+            3,
+            sample_bytes,
+            7 * 1024 * 1024,
+            1200,
+            50,
+        )];
+        let older_rec = crate::benchmark::CompressionBenchmarkRecord {
+            id: db2worm_core::OperationId::new(),
+            created_at_utc: now - chrono::Duration::days(7),
+            server_name: "SRV".to_string(),
+            os: "linux".to_string(),
+            cpu_count: 4,
+            job_id: None,
+            job_name: None,
+            seven_zip_version: "26.06".to_string(),
+            seven_zip_sha256_prefix: "aaaa".to_string(),
+            sample_source: crate::benchmark::BenchmarkSampleSource::SyntheticDbPages,
+            sample_size_bytes: sample_bytes,
+            projected_db_gb: 50,
+            threads: 2,
+            priority: crate::jobs::CompressionPriority::BelowNormal,
+            encrypted: true,
+            recommendation: crate::benchmark::select_recommendation(&old_res, 50),
+            results: old_res,
+            chosen: None,
+            lzlab_version: None,
+            lzlab_sha256_prefix: None,
+            lzlab_simd_path: None,
+        };
+        let newer_ts = now - chrono::Duration::hours(1);
+        let newer_rec = crate::benchmark::CompressionBenchmarkRecord {
+            id: db2worm_core::OperationId::new(),
+            created_at_utc: newer_ts,
+            recommendation: crate::benchmark::select_recommendation(&new_res, 50),
+            results: new_res,
+            ..older_rec.clone()
+        };
+        CompressionBenchmarkStore::append_record(&mig_cfg.data_dir, older_rec).unwrap();
+        CompressionBenchmarkStore::append_record(&mig_cfg.data_dir, newer_rec).unwrap();
+        let comp_rep = collect_daemon_status_with_env(&mig_cfg, now, Locale::En, |_| None).unwrap();
+        let latest_comp = comp_rep
+            .latest_compression_benchmark
+            .expect("latest compression benchmark must be populated");
+        assert_eq!(latest_comp.created_at_utc, newer_ts);
+        assert!(
+            latest_comp.recommended_label.contains("7-Zip"),
+            "must select newest compression benchmark, got {}",
+            latest_comp.recommended_label
         );
     }
 }

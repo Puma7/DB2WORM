@@ -3257,6 +3257,7 @@ mod tests {
                     transfer: None,
                     network_path: None,
                     network_relayed: false,
+                    transport_detail: None,
                 },
                 // Live first-ever backup of a brand-new `AllNonSystem` database (absent from config & catalog)
                 BackgroundJobStatus {
@@ -3289,6 +3290,7 @@ mod tests {
                     transfer: None,
                     network_path: None,
                     network_relayed: false,
+                    transport_detail: None,
                 },
                 // Live short (3-char) newly discovered database embedded in archive filename
                 BackgroundJobStatus {
@@ -3320,6 +3322,7 @@ mod tests {
                     transfer: None,
                     network_path: None,
                     network_relayed: false,
+                    transport_detail: None,
                 },
             ],
             running_count: 2,

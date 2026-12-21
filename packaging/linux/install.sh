@@ -33,13 +33,23 @@ SERVICE_USER="db2worm"
 SERVICE_GROUP="db2worm"
 
 # Respect existing bind_addr & data_dir from /etc/db2worm/db2worm.toml on upgrades (#100)
-# Supports both double-quoted ("...") and single-quoted ('...') TOML strings.
+# Match opening and closing TOML delimiters separately so apostrophes inside double-quoted paths
+# (e.g. `data_dir = "/srv/John's backups"`) or double quotes inside single-quoted literals stay intact.
+parse_toml_string_key() {
+  local key="$1"
+  local file="$2"
+  sed -nE \
+    -e "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\1/p" \
+    -e "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*'([^']+)'.*/\1/p" \
+    "${file}" | head -n 1 || true
+}
+
 if [[ -f "${CONFIG_PATH}" ]]; then
-  CFG_DATA_DIR="$(sed -nE "s/^[[:space:]]*data_dir[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "${CONFIG_PATH}" | head -n 1 || true)"
+  CFG_DATA_DIR="$(parse_toml_string_key "data_dir" "${CONFIG_PATH}")"
   if [[ -n "${CFG_DATA_DIR}" && "${CFG_DATA_DIR}" == /* ]]; then
     DATA_DIR="${CFG_DATA_DIR}"
   fi
-  CFG_BIND_ADDR="$(sed -nE "s/^[[:space:]]*bind_addr[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "${CONFIG_PATH}" | head -n 1 || true)"
+  CFG_BIND_ADDR="$(parse_toml_string_key "bind_addr" "${CONFIG_PATH}")"
   if [[ -n "${CFG_BIND_ADDR}" ]]; then
     BIND_ADDR="${CFG_BIND_ADDR}"
   fi

@@ -15,8 +15,9 @@ use db2worm_daemon::{
     parse_smb_transport_encryption_strict, render_benchmark_text, render_status_text,
     render_systemd_unit, render_upload_benchmark_text, render_windows_service_commands,
     resolve_admin_token, resolve_secret, run_compression_benchmark, run_daemon_server, run_doctor,
-    run_storage_ab_upload_benchmark, save_admin_token_in_vault, service::start_windows_service,
-    upload_worm_test_file, validate_action_for_mode, write_support_bundle_file,
+    run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
+    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
+    write_support_bundle_file,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -778,13 +779,25 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             if let Some(lm) = large_mtu {
                 cfg.storage.smb_adaptive_large_mtu = lm;
             }
-            if let Some(raw_enc) = smb_transport_encryption {
-                cfg.storage.smb_transport_encryption =
-                    parse_smb_transport_encryption_strict(&raw_enc)?;
-            }
+            let profile_b_enc_override = if let Some(raw_enc) = smb_transport_encryption {
+                Some(parse_smb_transport_encryption_strict(&raw_enc)?)
+            } else {
+                None
+            };
             cfg.validate_smb_transport_policy()?;
+            if let Some(enc_override) = profile_b_enc_override {
+                let mut check_b = cfg.clone();
+                check_b.storage.smb_transport_encryption = enc_override;
+                check_b.validate_smb_transport_policy()?;
+            }
             let smb_pw = resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
-            let report = run_storage_ab_upload_benchmark(&cfg, smb_pw.as_ref(), mib).await?;
+            let report = run_storage_ab_upload_benchmark_with_options(
+                &cfg,
+                smb_pw.as_ref(),
+                mib,
+                profile_b_enc_override,
+            )
+            .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

@@ -72,7 +72,7 @@ use crate::jobs::{
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
     check_network_gate, open_configured_storage, parse_smb_transport_encryption_strict,
-    run_storage_ab_upload_benchmark, upload_worm_test_file,
+    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
 };
 use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
@@ -5635,14 +5635,15 @@ async fn benchmark_storage_upload_handler(
         bench_cfg.storage.smb_parallel_streams =
             streams.clamp(1, db2worm_storage::SMB_MAX_PARALLEL_STREAMS);
     }
+    let mut profile_b_enc_override = None;
     if let Some(raw_enc) = req
         .profile_b_smb_transport_encryption
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match parse_smb_transport_encryption_strict(raw_enc) {
-            Ok(mode) => bench_cfg.storage.smb_transport_encryption = mode,
+        let mode = match parse_smb_transport_encryption_strict(raw_enc) {
+            Ok(m) => m,
             Err(err) => {
                 let op_id = OperationId::new();
                 return Json(StorageBenchmarkResponse {
@@ -5661,8 +5662,10 @@ async fn benchmark_storage_upload_handler(
                 })
                 .into_response();
             }
-        }
-        if let Err(err) = bench_cfg.validate_smb_transport_policy() {
+        };
+        let mut policy_check_cfg = bench_cfg.clone();
+        policy_check_cfg.storage.smb_transport_encryption = mode;
+        if let Err(err) = policy_check_cfg.validate_smb_transport_policy() {
             let op_id = OperationId::new();
             let next_step = match ui_locale {
                 Locale::De => {
@@ -5683,6 +5686,7 @@ async fn benchmark_storage_upload_handler(
             })
             .into_response();
         }
+        profile_b_enc_override = Some(mode);
     }
     let payload_mib = req
         .payload_mib
@@ -5699,7 +5703,14 @@ async fn benchmark_storage_upload_handler(
             .flatten()
     };
 
-    match run_storage_ab_upload_benchmark(&bench_cfg, smb_pw.as_ref(), payload_mib).await {
+    match run_storage_ab_upload_benchmark_with_options(
+        &bench_cfg,
+        smb_pw.as_ref(),
+        payload_mib,
+        profile_b_enc_override,
+    )
+    .await
+    {
         Ok(report) => {
             let summary = match ui_locale {
                 Locale::De => format!(

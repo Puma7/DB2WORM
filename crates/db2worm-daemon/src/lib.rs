@@ -96,7 +96,8 @@ pub use pipeline::{
     execute_backup_pipeline, execute_backup_pipeline_with_options, format_transfer_throughput,
     list_pending_uploads, open_configured_storage, parse_smb_transport_encryption_strict,
     render_upload_benchmark_text, replay_pending_uploads, run_storage_ab_upload_benchmark,
-    upload_worm_test_file, upload_worm_test_file_to_backend,
+    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
+    upload_worm_test_file_to_backend,
 };
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,
