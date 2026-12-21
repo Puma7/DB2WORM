@@ -10,6 +10,7 @@ use db2worm_core::{
 use db2worm_storage::{
     ArtifactWormStatus, DEFAULT_S3_MULTIPART_PART_BYTES, RemoteEntry, S3Config,
     S3ObjectLockBackend, StorageBackend, StorageError, join_rel, normalize_rel_path,
+    parse_s3_endpoint,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,16 +60,37 @@ struct VerifiedRemoteCache {
     entries: HashMap<String, CachedRemoteDigest>,
 }
 
-fn s3_cache_target_scope(s3: &WatchS3Config) -> String {
-    format!(
-        "s3|{}|{}|{}",
-        s3.endpoint
-            .trim()
-            .trim_end_matches('/')
-            .to_ascii_lowercase(),
+fn s3_cache_target_scope(s3: &WatchS3Config) -> Result<String, StorageError> {
+    // Reuse `parse_s3_endpoint` (Single Source of Truth) so scheme/host are normalized while
+    // case-sensitive gateway base paths (`/StoreA` vs `/storea`) stay strictly distinct.
+    let parsed = parse_s3_endpoint(&s3.endpoint, s3.allow_insecure_http)?;
+    Ok(format!(
+        "s3|{}{}|{}|{}",
+        parsed.origin,
+        parsed.base_path,
         s3.region.trim().to_ascii_lowercase(),
         s3.bucket.trim()
-    )
+    ))
+}
+
+fn lock_deadline_shortened_msg(
+    subject: &str,
+    expected_until: Option<DateTime<Utc>>,
+    live_until: Option<DateTime<Utc>>,
+    now_utc: DateTime<Utc>,
+) -> Option<String> {
+    let (Some(expected), Some(actual)) = (expected_until, live_until) else {
+        return None;
+    };
+    if expected > now_utc && actual + Duration::seconds(60) < expected {
+        Some(format!(
+            "{subject} S3 Object Lock retain-until ({}) is earlier than manifest expectation ({})",
+            actual.to_rfc3339(),
+            expected.to_rfc3339()
+        ))
+    } else {
+        None
+    }
 }
 
 fn eval_lock_status(
@@ -220,7 +242,7 @@ pub async fn run_s3_audit_planned_with_cancel(
         multipart_part_size_bytes: DEFAULT_S3_MULTIPART_PART_BYTES,
         ca_cert_path: s3.ca_cert_path.clone(),
     })?;
-    let target_scope = s3_cache_target_scope(s3);
+    let target_scope = s3_cache_target_scope(s3)?;
     run_remote_audit_planned_with_cancel(
         cfg,
         &backend,
@@ -410,8 +432,17 @@ pub async fn run_remote_audit_planned_with_cancel(
         if cfg.require_worm_locked {
             match await_cancellable(cancel, backend.verify_artifact_lock_status(rel_key)).await {
                 Ok(Ok(status)) => {
-                    let (locked, _, detail) = eval_lock_status(status, now_utc);
-                    if !locked && past_grace {
+                    let (locked, actual_until, detail) = eval_lock_status(status, now_utc);
+                    if locked {
+                        if let Some(msg) = lock_deadline_shortened_msg(
+                            &format!("Manifest '{rel_key}'"),
+                            manifest.worm_lock_until_utc,
+                            actual_until,
+                            now_utc,
+                        ) {
+                            problems.push(msg);
+                        }
+                    } else if past_grace {
                         problems.push(format!(
                             "Manifest '{rel_key}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
                             cfg.worm_lock_grace_minutes
@@ -454,17 +485,13 @@ pub async fn run_remote_audit_planned_with_cancel(
                     let (locked, actual_until, detail) = eval_lock_status(status, now_utc);
                     if locked {
                         counters.worm_immutable_archives += 1;
-                        if let (Some(expected_until), Some(live_until)) =
-                            (manifest.worm_lock_until_utc, actual_until)
-                            && expected_until > now_utc
-                            && live_until + Duration::seconds(60) < expected_until
-                        {
-                            problems.push(format!(
-                                "Archive '{}' S3 Object Lock retain-until ({}) is earlier than manifest expectation ({})",
-                                manifest.archive_file_name,
-                                live_until.to_rfc3339(),
-                                expected_until.to_rfc3339()
-                            ));
+                        if let Some(msg) = lock_deadline_shortened_msg(
+                            &format!("Archive '{}'", manifest.archive_file_name),
+                            manifest.worm_lock_until_utc,
+                            actual_until,
+                            now_utc,
+                        ) {
+                            problems.push(msg);
                         }
                     } else if past_grace {
                         problems.push(format!(
@@ -600,8 +627,22 @@ pub async fn run_remote_audit_planned_with_cancel(
                         .await
                         {
                             Ok(Ok(status)) => {
-                                let (locked, _, detail) = eval_lock_status(status, now_utc);
-                                if !locked && past_grace {
+                                let (locked, actual_until, detail) =
+                                    eval_lock_status(status, now_utc);
+                                if locked {
+                                    if let Some(msg) = lock_deadline_shortened_msg(
+                                        &format!(
+                                            "Degraded parity protection for '{}': recovery sidecar '{}'",
+                                            manifest.archive_file_name, sc.file_name
+                                        ),
+                                        manifest.worm_lock_until_utc,
+                                        actual_until,
+                                        now_utc,
+                                    ) {
+                                        counters.degraded_sidecars += 1;
+                                        problems.push(msg);
+                                    }
+                                } else if past_grace {
                                     counters.degraded_sidecars += 1;
                                     problems.push(format!(
                                         "Degraded parity protection for '{}': recovery sidecar '{}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
@@ -799,7 +840,9 @@ mod tests {
 
     use async_trait::async_trait;
     use db2worm_core::{
-        BackupId, BackupKind, DatabaseEngine, GIB, MANIFEST_SCHEMA_VERSION, RecoverySidecarInfo,
+        BackupId, BackupKind, DatabaseEngine, GIB, MANIFEST_SCHEMA_VERSION,
+        MANIFEST_SCHEMA_VERSION_V2, RecoveryProtectionStatus, RecoverySidecarFormat,
+        RecoverySidecarMetadata,
     };
     use db2worm_storage::sha256_hex;
     use tempfile::tempdir;
@@ -978,16 +1021,34 @@ mod tests {
         }
     }
 
+    fn make_sidecar(file_name: &str, bytes: &[u8]) -> RecoverySidecarMetadata {
+        RecoverySidecarMetadata {
+            file_name: file_name.to_string(),
+            size_bytes: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+            format: RecoverySidecarFormat::Lzrf01,
+            parity_k: 16,
+            tool_version: "0.7.2".to_string(),
+            tool_sha256: None,
+            status: RecoveryProtectionStatus::Verified,
+        }
+    }
+
     fn make_manifest(
         db: &str,
         archive_name: &str,
         archive_bytes: &[u8],
         created: DateTime<Utc>,
         lock_until: Option<DateTime<Utc>>,
-        sidecar: Option<RecoverySidecarInfo>,
+        sidecar: Option<RecoverySidecarMetadata>,
     ) -> BackupManifest {
+        let schema_version = if sidecar.is_some() {
+            MANIFEST_SCHEMA_VERSION_V2
+        } else {
+            MANIFEST_SCHEMA_VERSION
+        };
         BackupManifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
+            schema_version,
             backup_id: BackupId::new(),
             engine: DatabaseEngine::PostgreSql,
             database_name: db.to_string(),
@@ -1033,13 +1094,7 @@ mod tests {
 
         let arch_bytes = b"encrypted-pg-backup-bytes".to_vec();
         let sc_bytes = b"LZRF01-parity-sidecar".to_vec();
-        let sc = RecoverySidecarInfo {
-            file_name: "pg_full.7z.lzf".to_string(),
-            size_bytes: sc_bytes.len() as u64,
-            sha256: sha256_hex(&sc_bytes),
-            parity_k: 4,
-            format: "lzf".to_string(),
-        };
+        let sc = make_sidecar("pg_full.7z.lzf", &sc_bytes);
         let manifest = make_manifest(
             "appdb",
             "pg_full.7z",
@@ -1048,7 +1103,7 @@ mod tests {
             Some(lock_until),
             Some(sc),
         );
-        let manifest_bytes = manifest.to_json().unwrap().into_bytes();
+        let manifest_bytes = manifest.to_pretty_json().unwrap().into_bytes();
 
         backend.put(
             "DB2WORM/appdb/FULL/pg_full.7z",
@@ -1158,13 +1213,7 @@ mod tests {
 
         let arch = b"archive-payload".to_vec();
         let sc_bytes = b"sidecar-payload".to_vec();
-        let sc = RecoverySidecarInfo {
-            file_name: "db.7z.lzf".to_string(),
-            size_bytes: sc_bytes.len() as u64,
-            sha256: sha256_hex(&sc_bytes),
-            parity_k: 2,
-            format: "lzf".to_string(),
-        };
+        let sc = make_sidecar("db.7z.lzf", &sc_bytes);
         let manifest = make_manifest(
             "db1",
             "db.7z",
@@ -1173,7 +1222,7 @@ mod tests {
             Some(now + Duration::days(30)),
             Some(sc),
         );
-        let manifest_bytes = manifest.to_json().unwrap().into_bytes();
+        let manifest_bytes = manifest.to_pretty_json().unwrap().into_bytes();
 
         // GOVERNANCE mode is NOT Compliance-verified; manifest has None; sidecar has expired Compliance.
         backend.put(
@@ -1228,7 +1277,7 @@ mod tests {
                 .any(|p| p.contains("recovery sidecar 'db.7z.lzf' is NOT S3 Object Lock"))
         );
 
-        // Shortened retain-until compared to manifest expectation is also caught!
+        // Shortened retain-until compared to manifest expectation is caught on archive, manifest, AND sidecar!
         backend.put(
             "DB2WORM/db1/FULL/db.7z",
             arch,
@@ -1239,13 +1288,13 @@ mod tests {
             "DB2WORM/db1/FULL/db.7z.manifest.json",
             manifest_bytes,
             now - Duration::hours(1),
-            compliance_lock(now + Duration::days(30)),
+            compliance_lock(now + Duration::days(2)),
         );
         backend.put(
             "DB2WORM/db1/FULL/db.7z.lzf",
             sc_bytes,
             now - Duration::hours(1),
-            compliance_lock(now + Duration::days(30)),
+            compliance_lock(now + Duration::days(3)),
         );
         let rep2 = run_remote_audit_planned_with_cancel(
             &cfg, &backend, TEST_SCOPE, "DB2WORM", true, now, None,
@@ -1255,11 +1304,18 @@ mod tests {
         .report;
         assert!(!rep2.healthy);
         assert_eq!(rep2.worm_immutable_archives, 1);
-        assert!(
-            rep2.problems
-                .iter()
-                .any(|p| p.contains("earlier than manifest expectation"))
-        );
+        assert_eq!(rep2.degraded_sidecars, 1);
+        assert!(rep2.problems.iter().any(|p| {
+            p.contains("Archive 'db.7z'") && p.contains("earlier than manifest expectation")
+        }));
+        assert!(rep2.problems.iter().any(|p| {
+            p.contains("Manifest 'DB2WORM/db1/FULL/db.7z.manifest.json'")
+                && p.contains("earlier than manifest expectation")
+        }));
+        assert!(rep2.problems.iter().any(|p| {
+            p.contains("recovery sidecar 'db.7z.lzf'")
+                && p.contains("earlier than manifest expectation")
+        }));
     }
 
     #[tokio::test]
@@ -1272,30 +1328,27 @@ mod tests {
         let orig_arch = b"good-archive-bytes-0123".to_vec();
         let bad_arch = b"BAD!-archive-bytes-0123".to_vec();
         let sc_bytes = b"LZRF01-intact-parity".to_vec();
-        let sc = RecoverySidecarInfo {
-            file_name: "corrupt.7z.lzf".to_string(),
-            size_bytes: sc_bytes.len() as u64,
-            sha256: sha256_hex(&sc_bytes),
-            parity_k: 4,
-            format: "lzf".to_string(),
-        };
+        let sc = make_sidecar("corrupt.7z.lzf", &sc_bytes);
         let m1 = make_manifest("db_bad", "corrupt.7z", &orig_arch, now, None, Some(sc));
         backend.put("DB2WORM/db_bad/FULL/corrupt.7z", bad_arch, now, None);
         backend.put("DB2WORM/db_bad/FULL/corrupt.7z.lzf", sc_bytes, now, None);
         backend.put(
             "DB2WORM/db_bad/FULL/corrupt.7z.manifest.json",
-            m1.to_json().unwrap().into_bytes(),
+            m1.to_pretty_json().unwrap().into_bytes(),
             now,
             None,
         );
 
         // 2. Truncated archive + missing sidecar.
-        let sc_missing = RecoverySidecarInfo {
+        let sc_missing = RecoverySidecarMetadata {
             file_name: "trunc.7z.lzf".to_string(),
             size_bytes: 12,
             sha256: "a".repeat(64),
-            parity_k: 2,
-            format: "lzf".to_string(),
+            format: RecoverySidecarFormat::Lzrf01,
+            parity_k: 16,
+            tool_version: "0.7.2".to_string(),
+            tool_sha256: None,
+            status: RecoveryProtectionStatus::Verified,
         };
         let m2 = make_manifest(
             "db_trunc",
@@ -1308,7 +1361,7 @@ mod tests {
         backend.put("DB2WORM/db_trunc/FULL/trunc.7z", b"123".to_vec(), now, None);
         backend.put(
             "DB2WORM/db_trunc/FULL/trunc.7z.manifest.json",
-            m2.to_json().unwrap().into_bytes(),
+            m2.to_pretty_json().unwrap().into_bytes(),
             now,
             None,
         );
@@ -1317,7 +1370,7 @@ mod tests {
         let m3 = make_manifest("db_miss", "missing.7z", b"abc", now, None, None);
         backend.put(
             "DB2WORM/db_miss/FULL/missing.7z.manifest.json",
-            m3.to_json().unwrap().into_bytes(),
+            m3.to_pretty_json().unwrap().into_bytes(),
             now,
             None,
         );
@@ -1338,7 +1391,7 @@ mod tests {
         let m_wrong_name = make_manifest("db_name", "real.7z", b"abc", now, None, None);
         backend.put(
             "DB2WORM/bad/FULL/wrong.7z.manifest.json",
-            m_wrong_name.to_json().unwrap().into_bytes(),
+            m_wrong_name.to_pretty_json().unwrap().into_bytes(),
             now,
             None,
         );
@@ -1358,19 +1411,22 @@ mod tests {
 
         // 5. Intact archive with corrupt sidecar (size mismatch & sha mismatch tested below).
         let sc_bad_bytes = b"CORRUPT-sidecar".to_vec();
-        let sc_expect = RecoverySidecarInfo {
+        let sc_expect = RecoverySidecarMetadata {
             file_name: "ok.7z.lzf".to_string(),
             size_bytes: sc_bad_bytes.len() as u64,
             sha256: "b".repeat(64),
-            parity_k: 2,
-            format: "lzf".to_string(),
+            format: RecoverySidecarFormat::Lzrf01,
+            parity_k: 16,
+            tool_version: "0.7.2".to_string(),
+            tool_sha256: None,
+            status: RecoveryProtectionStatus::Verified,
         };
         let m_ok = make_manifest("db_ok", "ok.7z", b"ok-data", now, None, Some(sc_expect));
         backend.put("DB2WORM/db_ok/FULL/ok.7z", b"ok-data".to_vec(), now, None);
         backend.put("DB2WORM/db_ok/FULL/ok.7z.lzf", sc_bad_bytes, now, None);
         backend.put(
             "DB2WORM/db_ok/FULL/ok.7z.manifest.json",
-            m_ok.to_json().unwrap().into_bytes(),
+            m_ok.to_pretty_json().unwrap().into_bytes(),
             now,
             None,
         );
@@ -1498,7 +1554,7 @@ mod tests {
         backend.put("DB2WORM/db_err/FULL/e.7z", b"payload".to_vec(), now, None);
         backend.put(
             "DB2WORM/db_err/FULL/e.7z.manifest.json",
-            m.to_json().unwrap().into_bytes(),
+            m.to_pretty_json().unwrap().into_bytes(),
             now,
             None,
         );
@@ -1552,13 +1608,7 @@ mod tests {
         // Seed archive + sidecar and warm the cache first.
         let arch = b"archive-bytes-for-cache".to_vec();
         let sc_bytes = b"sidecar-bytes-for-cache".to_vec();
-        let sc = RecoverySidecarInfo {
-            file_name: "a.7z.lzf".to_string(),
-            size_bytes: sc_bytes.len() as u64,
-            sha256: sha256_hex(&sc_bytes),
-            parity_k: 2,
-            format: "lzf".to_string(),
-        };
+        let sc = make_sidecar("a.7z.lzf", &sc_bytes);
         let m = make_manifest("db_a", "a.7z", &arch, now, Some(lock_until), Some(sc));
         backend.put(
             "DB2WORM/db_a/FULL/a.7z",
@@ -1574,7 +1624,7 @@ mod tests {
         );
         backend.put(
             "DB2WORM/db_a/FULL/a.7z.manifest.json",
-            m.to_json().unwrap().into_bytes(),
+            m.to_pretty_json().unwrap().into_bytes(),
             now,
             compliance_lock(lock_until),
         );
@@ -1787,15 +1837,9 @@ mod tests {
 
         let good_arch = b"intact-archive-bytes-012345".to_vec();
         let good_sc = b"intact-sidecar-bytes-012345".to_vec();
-        let sc = RecoverySidecarInfo {
-            file_name: "db.7z.lzf".to_string(),
-            size_bytes: good_sc.len() as u64,
-            sha256: sha256_hex(&good_sc),
-            parity_k: 2,
-            format: "lzf".to_string(),
-        };
+        let sc = make_sidecar("db.7z.lzf", &good_sc);
         let manifest = make_manifest("db", "db.7z", &good_arch, ts, None, Some(sc));
-        let manifest_bytes = manifest.to_json().unwrap().into_bytes();
+        let manifest_bytes = manifest.to_pretty_json().unwrap().into_bytes();
 
         let bucket_a = MockS3Backend::default();
         bucket_a.put("DB2WORM/db/FULL/db.7z", good_arch.clone(), ts, None);
@@ -1893,7 +1937,7 @@ mod tests {
         backend.put("DB2WORM/slowdb/FULL/slow.7z", arch, now, None);
         backend.put(
             "DB2WORM/slowdb/FULL/slow.7z.manifest.json",
-            m.to_json().unwrap().into_bytes(),
+            m.to_pretty_json().unwrap().into_bytes(),
             now,
             None,
         );
@@ -1926,12 +1970,33 @@ mod tests {
             "in-flight S3 scrub must abort promptly upon shutdown signal, took {:?}",
             started.elapsed()
         );
+        // Endpoint path case is preserved in `s3_cache_target_scope` while host case is normalized.
+        let mk = |ep: &str| WatchS3Config {
+            endpoint: ep.to_string(),
+            region: "EU-Central-1".to_string(),
+            bucket: "worm-b".to_string(),
+            subdir: "DB2WORM".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            ca_cert_path: None,
+            allow_insecure_http: false,
+            skip_sha256_scrub: false,
+        };
+        assert_eq!(
+            s3_cache_target_scope(&mk("https://Gateway.Example/StoreA/")).unwrap(),
+            s3_cache_target_scope(&mk("https://gateway.example/StoreA")).unwrap()
+        );
+        assert_ne!(
+            s3_cache_target_scope(&mk("https://gateway.example/StoreA")).unwrap(),
+            s3_cache_target_scope(&mk("https://gateway.example/storea")).unwrap()
+        );
     }
 
     #[tokio::test]
     async fn run_s3_audit_works_end_to_end_against_local_http_s3_mock() {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
 
         let dir = tempdir().unwrap();
         let now = Utc::now();
@@ -1948,18 +2013,20 @@ mod tests {
             Some(lock_until),
             None,
         );
-        let manifest_bytes = manifest.to_json().unwrap().into_bytes();
+        let manifest_bytes = manifest.to_pretty_json().unwrap().into_bytes();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let arch_len = arch_bytes.len();
         let manifest_len = manifest_bytes.len();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
 
         let server = std::thread::spawn(move || {
-            for _ in 0..8 {
-                let Ok((mut stream, _)) = listener.accept() else {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_srv.load(Ordering::SeqCst) {
                     break;
-                };
+                }
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
@@ -2064,12 +2131,14 @@ mod tests {
         };
 
         let report = run_s3_audit(&cfg, &s3, now).await.unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        server.join().unwrap();
         assert!(report.healthy, "problems: {:?}", report.problems);
         assert_eq!(report.manifests_total, 1);
         assert_eq!(report.manifests_verified_now, 1);
         assert_eq!(report.worm_immutable_archives, 1);
         assert!(dir.path().join("alert_state.json").is_file());
         assert!(dir.path().join("verified_cache_s3.json").is_file());
-        let _ = server.join();
     }
 }
