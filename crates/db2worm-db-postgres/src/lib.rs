@@ -111,7 +111,7 @@ mod tests {
                 archived_at_utc: utc(1, 55),
                 last_commit_utc: Some(utc(1, 55)),
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             },
             PgWalSegmentInfo {
                 file_name: "0000000100000001000000FF".to_string(),
@@ -119,7 +119,7 @@ mod tests {
                 archived_at_utc: utc(2, 1),
                 last_commit_utc: Some(utc(2, 1)),
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000000".to_string(),
@@ -127,7 +127,7 @@ mod tests {
                 archived_at_utc: utc(2, 15),
                 last_commit_utc: Some(utc(2, 15)),
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             },
             PgWalSegmentInfo {
                 file_name: "000000010000000200000001".to_string(),
@@ -135,7 +135,7 @@ mod tests {
                 archived_at_utc: utc(2, 30),
                 last_commit_utc: Some(utc(2, 30)),
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             },
         ];
 
@@ -1171,7 +1171,7 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
             archived_at_utc: utc(2, minute),
             last_commit_utc: commit.map(|m| utc(2, m)),
             system_identifier: id,
-            wal_commits_inspected: false,
+            wal_commits_inspected: true,
         }
     }
 
@@ -1213,6 +1213,16 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         assert!(plan.target_utc.is_none());
         assert_eq!(plan.covered_until_utc, utc(2, 30));
 
+        // An unread segment may hide a later commit: keep the target and stage all WAL.
+        for unread in 0..wals.len() {
+            let mut wals = wals.clone();
+            wals.push(wal("000000010000000000000005", 40, None, None));
+            wals[unread].wal_commits_inspected = false;
+            let plan = resolve_pg_pitr_chain(&base, &wals, Some(utc(2, 30))).unwrap();
+            assert_eq!(plan.target_utc, Some(utc(2, 30)));
+            assert_eq!(plan.wal_segments.len(), 5);
+        }
+
         // Idle segments behind the target add nothing.
         let mut idle = wals.clone();
         idle.push(wal("000000010000000000000005", 40, None, None));
@@ -1246,6 +1256,7 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         let delayed = resolve_pg_pitr_chain(&base, &wals, None).unwrap();
         assert_eq!(delayed.archive_current_until_utc(), utc(2, 10));
         wals.push(wal("000000010000000000000003", 50, None, None));
+        wals[2].wal_commits_inspected = false;
         let unread = resolve_pg_pitr_chain(&base, &wals, None).unwrap();
         assert_eq!(unread.archive_current_until_utc(), utc(2, 10));
         wals[2].wal_commits_inspected = true;

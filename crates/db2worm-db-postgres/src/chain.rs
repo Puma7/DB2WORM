@@ -368,9 +368,13 @@ fn walk_pg_base_chain(
     if covered_until == limit
         && let Some(len) = len_reaching_target
     {
-        chosen.truncate(len);
         post_gap = None;
-        recovery_target = None;
+        // Replaying everything is only exact when no unread segment can hide a later commit.
+        // Otherwise the target stays: PostgreSQL then refuses to start rather than replay too much.
+        if chosen[..len].iter().all(|seg| seg.wal_commits_inspected) {
+            chosen.truncate(len);
+            recovery_target = None;
+        }
     }
 
     Ok((
@@ -783,6 +787,9 @@ pub fn render_pg_pitr_auto_conf(
     conf.push_str(&format!("restore_command = '{pg_escaped_cmd}'\n"));
     conf.push_str(&format!("recovery_target_timeline = '{timeline_id}'\n"));
     if let Some(ts) = stop_at_utc {
+        conf.push_str(
+            "# PostgreSQL refuses to start when the WAL ends before this time. If that happens, the target\n# is the last archived commit: remove the next two lines to replay all staged WAL.\n",
+        );
         conf.push_str(&format!(
             "recovery_target_time = '{}'\n",
             ts.format("%Y-%m-%d %H:%M:%S%.f+00")

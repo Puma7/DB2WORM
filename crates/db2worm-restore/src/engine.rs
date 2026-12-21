@@ -3885,7 +3885,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: Some(base_bytes.len() as u64 + 1024),
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             }),
         );
         let m_wal1 = mk_pg_m(
@@ -3904,7 +3904,7 @@ mod tests {
                 last_commit_utc: Some(t1),
                 total_uncompressed_bytes: None,
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             }),
         );
         let m_wal2 = mk_pg_m(
@@ -3923,7 +3923,7 @@ mod tests {
                 last_commit_utc: Some(t2),
                 total_uncompressed_bytes: None,
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             }),
         );
         let m_hist_old = mk_pg_m(
@@ -3942,7 +3942,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             }),
         );
         let m_hist_new = mk_pg_m(
@@ -3961,7 +3961,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             }),
         );
         let m_bkp_hist = mk_pg_m(
@@ -3980,7 +3980,7 @@ mod tests {
                 last_commit_utc: None,
                 total_uncompressed_bytes: None,
                 system_identifier: None,
-                wal_commits_inspected: false,
+                wal_commits_inspected: true,
             }),
         );
 
@@ -4182,7 +4182,7 @@ mod tests {
             last_commit_utc: None,
             total_uncompressed_bytes: None,
             system_identifier: None,
-            wal_commits_inspected: false,
+            wal_commits_inspected: true,
         });
         let mut wal_3f = m_wal1.clone();
         wal_3f.pg_pitr = Some(db2worm_core::PgPitrMetadata {
@@ -4195,7 +4195,7 @@ mod tests {
             last_commit_utc: Some(t1),
             total_uncompressed_bytes: None,
             system_identifier: None,
-            wal_commits_inspected: false,
+            wal_commits_inspected: true,
         });
         let mut wal_00 = m_wal2.clone();
         wal_00.pg_pitr = Some(db2worm_core::PgPitrMetadata {
@@ -4208,7 +4208,7 @@ mod tests {
             last_commit_utc: Some(t2),
             total_uncompressed_bytes: None,
             system_identifier: None,
-            wal_commits_inspected: false,
+            wal_commits_inspected: true,
         });
         let plan_64m = build_postgres_pitr_plan_from_manifests(
             &[fake_mssql, logical_before.clone(), base_64m, wal_3f, wal_00],
@@ -4329,7 +4329,7 @@ mod tests {
             last_commit_utc: Some(t3),
             total_uncompressed_bytes: None,
             system_identifier: None,
-            wal_commits_inspected: false,
+            wal_commits_inspected: true,
         });
         let post_gap_set = [
             m_base.clone(),
