@@ -3794,6 +3794,29 @@ pub fn diagnose_upload_bottleneck(
             recommendation_de: "Paketverluste auf Netzwerkkarte/VPN, MTU-Fragmentierung und NAS-SMB-Limits prüfen; bei wiederholten Abbrüchen parallel_streams auf 1–2 begrenzen.".to_string(),
         };
     }
+    if backend_kind == "smb3" && speedup_factor < 0.85 {
+        return UploadBenchmarkDiagnosis {
+            code: "profile_b_regression".to_string(),
+            summary_en: format!(
+                "Profile B ({} KiB × {} stream(s): {:.1} MB/s) was significantly slower than the 64 KiB baseline ({:.1} MB/s, factor {:.2}×) — multi-stream contention or Large-MTU overhead likely hurt NAS write throughput.",
+                profile_b.effective_chunk_bytes / 1024,
+                profile_b.active_streams,
+                profile_b.mb_per_sec,
+                profile_a.mb_per_sec,
+                speedup_factor
+            ),
+            summary_de: format!(
+                "Profil B ({} KiB × {} Stream(s): {:.1} MB/s) war deutlich langsamer als die 64-KiB-Basis ({:.1} MB/s, Faktor {:.2}×) — parallele Streams oder Large-MTU-Overhead bremsen vermutlich das NAS-Schreiben.",
+                profile_b.effective_chunk_bytes / 1024,
+                profile_b.active_streams,
+                profile_b.mb_per_sec,
+                profile_a.mb_per_sec,
+                speedup_factor
+            ),
+            recommendation_en: "Reduce `storage.smb_parallel_streams` to 1 (avoids HDD/RAID write contention) and re-test; if still slower, disable `storage.smb_adaptive_large_mtu`.".to_string(),
+            recommendation_de: "`storage.smb_parallel_streams` auf 1 reduzieren (vermeidet HDD-/RAID-Schreibkonflikte) und erneut messen; falls weiter langsamer, `storage.smb_adaptive_large_mtu` deaktivieren.".to_string(),
+        };
+    }
     if backend_kind == "smb3"
         && smb_encryption_enforced == Some(true)
         && ts_lower.contains("direct")
@@ -7867,7 +7890,12 @@ mod tests {
         );
         assert_eq!(d_gain.code, "large_mtu_multistream_gain");
 
-        // 5) Saturated SMB3 link and generic S3/local ceiling.
+        // 5) Significant Profile B slowdown must report `profile_b_regression`, not link saturation.
+        let d_reg = diagnose_upload_bottleneck("smb3", None, Some(true), &fast, &base, 0.20);
+        assert_eq!(d_reg.code, "profile_b_regression");
+        assert!(d_reg.recommendation_en.contains("smb_parallel_streams"));
+
+        // 6) Saturated SMB3 link and generic S3/local ceiling.
         let d_sat = diagnose_upload_bottleneck("smb3", None, Some(false), &fast, &fast, 1.02);
         assert_eq!(d_sat.code, "nas_or_link_ceiling");
         let d_local = diagnose_upload_bottleneck("local", None, None, &base, &base, 1.0);

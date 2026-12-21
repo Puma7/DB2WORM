@@ -2184,9 +2184,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       tdDiag.className = 'cell-wrap small';
       if (rec.diagnosis) {
         const dBadge = document.createElement('span');
-        const sev = rec.diagnosis.severity || 'info';
-        dBadge.className = 'badge ' + (sev === 'warn' ? 'badge-warn' : (sev === 'ok' ? 'badge-ok' : 'badge-info'));
-        dBadge.textContent = rec.diagnosis.code || sev;
+        const code = rec.diagnosis.code || '';
+        const warnCodes = ['derp_relay', 'connection_instability', 'profile_b_regression', 'smb_encryption_over_tailscale'];
+        dBadge.className = 'badge ' + (warnCodes.indexOf(code) !== -1 ? 'badge-warn' : (code === 'large_mtu_multistream_gain' ? 'badge-ok' : 'badge-info'));
+        dBadge.textContent = code || 'info';
         tdDiag.appendChild(dBadge);
         const dTxt = document.createElement('div');
         dTxt.className = 'muted';
