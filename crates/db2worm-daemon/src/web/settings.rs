@@ -5724,6 +5724,49 @@ pub(super) async fn recommend_lzlab_handler(
     }
     let upload_mbps = req.upload_mbps.unwrap_or(0);
 
+    // Serialize LZLab calibration against active backups, restores, compression benchmarks,
+    // software updates, and concurrent browser tabs using the shared coordinator execution lock.
+    if state.coordinator.is_shutting_down() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": "Daemon is shutting down; cannot start LZLab calibration."
+            })),
+        )
+            .into_response();
+    }
+    let exec_lock = state.coordinator.execution_lock();
+    let Ok(_exec_guard) = exec_lock.try_lock_owned() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": format!(
+                    "Cannot run LZLab calibration while {} backup, restore, or benchmark job(s) are running — retry once idle.",
+                    state.coordinator.running_jobs_count().max(1)
+                )
+            })),
+        )
+            .into_response();
+    };
+    let running = state.coordinator.running_jobs_count();
+    if running > 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id.to_string(),
+                "error": format!(
+                    "Cannot run LZLab calibration while {running} backup, restore, or benchmark job(s) are running — retry once idle."
+                )
+            })),
+        )
+            .into_response();
+    }
+
     let cfg = state.config_snapshot();
     let lzlab = match resolve_lzlab_archiver(&cfg, Some(threads), true) {
         Ok(Some(lz)) => lz,
@@ -5782,7 +5825,14 @@ pub(super) async fn recommend_lzlab_handler(
         }))
         .into_response();
     }
+    struct TempSampleCleanupGuard(PathBuf);
+    impl Drop for TempSampleCleanupGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     let sample_path = scratch_root.join(format!("web_sample_{op_id}.bak"));
+    let _sample_cleanup = TempSampleCleanupGuard(sample_path.clone());
     let sample_clone = sample_path.clone();
     let sample_bytes = sample_mib.saturating_mul(1024 * 1024);
     let gen_res = tokio::task::spawn_blocking(move || {
@@ -5790,7 +5840,6 @@ pub(super) async fn recommend_lzlab_handler(
     })
     .await;
     if let Err(err) = gen_res.map_err(|e| e.to_string()).and_then(|r| r) {
-        let _ = std::fs::remove_file(&sample_path);
         return Json(serde_json::json!({
             "ok": false,
             "operation_id": op_id.to_string(),
@@ -5807,15 +5856,18 @@ pub(super) async fn recommend_lzlab_handler(
         include_lz4,
         tune_resources,
     };
+    let floor_bytes = cfg
+        .server
+        .min_free_disk_gb
+        .saturating_mul(db2worm_core::GIB);
+    let hooks = db2worm_archiver::ArchiveProgressHooks {
+        disk_floor: (floor_bytes > 0).then_some((scratch_root.as_path(), floor_bytes)),
+        ..Default::default()
+    };
     let rec_res = lzlab
-        .recommend(
-            &sample_path,
-            &scratch_root,
-            &opts,
-            &db2worm_archiver::ArchiveProgressHooks::default(),
-        )
+        .recommend(&sample_path, &scratch_root, &opts, &hooks)
         .await;
-    let _ = std::fs::remove_file(&sample_path);
+    drop(_sample_cleanup);
 
     match rec_res {
         Ok(report) => {

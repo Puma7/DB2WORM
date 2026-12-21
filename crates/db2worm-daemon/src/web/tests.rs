@@ -1381,7 +1381,8 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
     assert_eq!(jobs[0].compression.lzlab_codec, LzLabCodec::Zstd);
     assert_eq!(jobs[0].compression.lzlab_zstd_level, 2);
 
-    // 4. `/api/lzlab/recommend` enforces CSRF and returns schema-2 recommendation for 0.7.5
+    // 4. `/api/lzlab/recommend` enforces CSRF, serializes on `execution_lock` (409 when busy),
+    //    and returns schema-2 recommendation for 0.7.5 once idle
     let no_csrf = client
         .post(format!("{base}/api/lzlab/recommend"))
         .json(&serde_json::json!({ "sample_mib": 8 }))
@@ -1389,6 +1390,26 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
         .await
         .unwrap();
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let busy_guard = state.coordinator.execution_lock().lock_owned().await;
+    let busy_resp = client
+        .post(format!("{base}/api/lzlab/recommend"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "sample_mib": 8,
+            "threads": 2,
+            "parity_k": 32,
+            "sample_blocks": 4
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), StatusCode::CONFLICT);
+    let busy_body: serde_json::Value = busy_resp.json().await.unwrap();
+    assert_eq!(busy_body["ok"], false);
+    drop(busy_guard);
 
     let rec_resp: serde_json::Value = client
         .post(format!("{base}/api/lzlab/recommend"))
