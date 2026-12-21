@@ -421,7 +421,7 @@ jobs:
 
       - name: Install 7-Zip on Ubuntu
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources && sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -465,7 +465,7 @@ jobs:
           key: llvm-cov
 
       - name: Install 7-Zip
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources && sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip
 
       - name: Install cargo-llvm-cov and cargo-nextest
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
@@ -496,7 +496,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install fast linker (mold + clang)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold clang
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources && sudo apt-get update && sudo apt-get install -y --no-install-recommends mold clang
 
       - name: Cache Cargo registry and mutation target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

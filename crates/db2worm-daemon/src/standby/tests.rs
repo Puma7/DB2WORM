@@ -6851,3 +6851,538 @@ async fn disaster_restore_error_paths_and_rollback_safety() {
     .await;
     assert!(!no_match.failed_dbs.is_empty());
 }
+
+#[tokio::test]
+async fn postgres_standby_and_promote_edge_branches() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let work_dir = dir.path().join("work");
+    let nas_dir = dir.path().join("nas");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&nas_dir).unwrap();
+
+    let backend = db2worm_storage::LocalStorageBackend::new(&nas_dir).unwrap();
+    let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+
+    struct PgPromoteExec {
+        states: Mutex<std::collections::VecDeque<Result<TargetDbState, String>>>,
+        disconnect: Mutex<Result<(), String>>,
+        promote: Mutex<Result<(), String>>,
+        pg_restore: Mutex<Result<String, String>>,
+    }
+
+    impl PgPromoteExec {
+        fn new() -> Self {
+            Self {
+                states: Mutex::new(std::collections::VecDeque::new()),
+                disconnect: Mutex::new(Ok(())),
+                promote: Mutex::new(Ok(())),
+                pg_restore: Mutex::new(Ok("pg verified".to_string())),
+            }
+        }
+
+        fn set_states(&self, seq: Vec<Result<TargetDbState, String>>) {
+            *self.states.lock().unwrap() = seq.into();
+        }
+    }
+
+    #[async_trait]
+    impl StandbyTargetExecutor for PgPromoteExec {
+        async fn query_mssql_db_state(&self, _db: &str) -> Result<TargetDbState, String> {
+            self.states
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(TargetDbState::NotFound))
+        }
+        async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
+            Ok((r"C:\Data".to_string(), r"C:\Log".to_string()))
+        }
+        async fn read_mssql_filelist(
+            &self,
+            _server_backup_path: &str,
+        ) -> Result<Vec<MsSqlLogicalFile>, String> {
+            Ok(Vec::new())
+        }
+        async fn disconnect_mssql_sessions(&self, _db: &str) -> Result<(), String> {
+            self.disconnect.lock().unwrap().clone()
+        }
+        async fn execute_mssql_sql(&self, _sql: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn run_mssql_checkdb(&self, _db: &str) -> Result<CheckDbReport, String> {
+            Ok(CheckDbReport {
+                database_name: "db".to_string(),
+                passed: true,
+                summary: "ok".to_string(),
+                issues: Vec::new(),
+            })
+        }
+        async fn drop_mssql_database(&self, _db: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn promote_mssql_database(&self, _db: &str) -> Result<(), String> {
+            self.promote.lock().unwrap().clone()
+        }
+        async fn restore_and_verify_postgres(
+            &self,
+            _target_db: &str,
+            _dump_file: &Path,
+            _allow_overwrite: bool,
+            _drop_after: bool,
+        ) -> Result<String, String> {
+            self.pg_restore.lock().unwrap().clone()
+        }
+    }
+
+    let exec = PgPromoteExec::new();
+    let now = Utc::now();
+    let tier = nas_dir.join("DB2WORM").join("pgapp").join("FULL");
+    std::fs::create_dir_all(&tier).unwrap();
+    let raw_bytes = b"PGDMP-standby-edge-bytes";
+    std::fs::write(tier.join("pgapp_full.dump"), raw_bytes).unwrap();
+    let pg_manifest = BackupManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        backup_id: BackupId::new(),
+        engine: DatabaseEngine::PostgreSql,
+        database_name: "pgapp".to_string(),
+        backup_kind: BackupKind::Full,
+        is_copy_only: false,
+        created_at_utc: now,
+        created_at_epoch: now.timestamp(),
+        archive_file_name: "pgapp_full.dump".to_string(),
+        archive_size_bytes: raw_bytes.len() as u64,
+        archive_sha256: db2worm_storage::sha256_hex(raw_bytes),
+        original_file_name: "pgapp_full.dump".to_string(),
+        original_size_bytes: raw_bytes.len() as u64,
+        encrypted: false,
+        header_encrypted: false,
+        compression_level: 0,
+        server_free_bytes: 200 * GIB,
+        worm_level_at_upload: WormProtectionLevel::Configured,
+        mssql_lsn: None,
+        tool_version: "1.0.0-rc.22".to_string(),
+        source_id: None,
+        pg_globals_status: None,
+        archive_codec: None,
+        original_sha256: None,
+        recovery_sidecar: None,
+        lzlab_variant: None,
+        worm_lock_until_utc: None,
+    };
+    let manifest_dirs = HashMap::from([(pg_manifest.backup_id, "DB2WORM/pgapp/FULL".to_string())]);
+
+    let pg_task = RestoreMirrorTaskConfig {
+        id: "pg-edge-task".to_string(),
+        name: "PG Edge Task".to_string(),
+        enabled: true,
+        source_job_id: None,
+        source_database: "pgapp".to_string(),
+        source_worm_subdir: "DB2WORM".to_string(),
+        target_connection_id: "pg-conn".to_string(),
+        target_database_name: Some("pgapp_standby".to_string()),
+        restore_mode: RestoreMirrorMode::Recovery,
+        relocate_data_dir: None,
+        overwrite_existing: true,
+        run_after_backup: false,
+        poll_interval_minutes: 15,
+        verify_checkdb: true,
+        checkdb_hour_utc: None,
+    };
+
+    // 1. Promoted failover fence blocks PostgreSQL overwrite.
+    let mut store = StandbyStateStore::default();
+    let mut fenced = StandbyDbState::empty(
+        &pg_task.id,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        DatabaseEngine::PostgreSql,
+    );
+    fenced.promoted_at_utc = Some(now);
+    let r_fenced = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &manifest_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        Some(fenced),
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        false,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(r_fenced.sync_action, "refused_promoted");
+    assert!(r_fenced.error.is_some());
+
+    // 2. Empty manifests list returns error.
+    let r_empty = execute_single_postgres_standby_db(
+        &pg_task,
+        &[],
+        &manifest_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        None,
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        false,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(r_empty.sync_action, "error");
+
+    // 3. Rollback to older dump refused when `manifest.created_at_utc < prev.covered_until_utc`.
+    let mut newer_prev = StandbyDbState::empty(
+        &pg_task.id,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        DatabaseEngine::PostgreSql,
+    );
+    newer_prev.applied_backup_id = Some(BackupId::new().to_string());
+    newer_prev.covered_until_utc = Some(now + chrono::Duration::hours(2));
+    let r_older = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &manifest_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        Some(newer_prev),
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        false,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(r_older.sync_action, "error");
+    assert!(
+        r_older
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Refusing PostgreSQL standby rollback")
+    );
+
+    // 4. Target DB changed invalidates cursor + staging failure when dump is missing from WORM.
+    let mut old_target_prev = StandbyDbState::empty(
+        &pg_task.id,
+        "pgapp",
+        "pgapp",
+        "pgapp_old_target",
+        DatabaseEngine::PostgreSql,
+    );
+    old_target_prev.applied_backup_id = Some(pg_manifest.backup_id.to_string());
+    let missing_dirs = HashMap::from([(pg_manifest.backup_id, "DB2WORM/missing/FULL".to_string())]);
+    let r_stage_err = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &missing_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        Some(old_target_prev),
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        false,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(r_stage_err.sync_action, "error");
+    assert!(
+        r_stage_err
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Failed staging PostgreSQL dump")
+    );
+
+    // 5. `pg_restore` failure with `need_verify = true` records failed checkdb + restore test.
+    *exec.pg_restore.lock().unwrap() = Err("pg_restore failed on corrupt page".to_string());
+    let r_pg_fail = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &manifest_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        None,
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        true,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(r_pg_fail.checkdb_passed, Some(false));
+    assert!(r_pg_fail.error.is_some());
+
+    // 6. `up_to_date && !need_verify` preserves active checkdb failure summary when `last_error` is None.
+    let mut up_to_date_failed = StandbyDbState::empty(
+        &pg_task.id,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        DatabaseEngine::PostgreSql,
+    );
+    up_to_date_failed.applied_backup_id = Some(pg_manifest.backup_id.to_string());
+    up_to_date_failed.verified_full_guid = Some(pg_manifest.backup_id.to_string());
+    up_to_date_failed.last_attempted_checkdb_full_guid = Some(pg_manifest.backup_id.to_string());
+    up_to_date_failed.last_checkdb_passed = Some(false);
+    up_to_date_failed.last_checkdb_summary = Some("prior checkdb error".to_string());
+    let r_noop = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &manifest_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        Some(up_to_date_failed.clone()),
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        false,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(r_noop.sync_action, "up_to_date");
+
+    // 7. `up_to_date && need_verify`: isolated `_db2worm_check` failure AND success paths.
+    let r_iso_fail = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &manifest_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        Some(up_to_date_failed.clone()),
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        true,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert!(r_iso_fail.checkdb_ran);
+    assert_eq!(r_iso_fail.checkdb_passed, Some(false));
+    assert!(r_iso_fail.error.is_some());
+
+    *exec.pg_restore.lock().unwrap() = Ok("isolated check ok".to_string());
+    let r_iso_ok = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &manifest_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        Some(up_to_date_failed),
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        true,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert!(r_iso_ok.checkdb_ran);
+    assert_eq!(r_iso_ok.checkdb_passed, Some(true));
+    assert!(r_iso_ok.error.is_none());
+
+    // 8. `promote_standby_task_with_executor` error & state transition paths.
+    let ms_conn = DbmsConnectionConfig {
+        id: "ms-prom".to_string(),
+        name: "MS Prom".to_string(),
+        engine: DatabaseEngine::MsSql,
+        host: "127.0.0.1".to_string(),
+        port: Some(1433),
+        instance_name: None,
+        windows_auth: true,
+        username: None,
+        password_env: None,
+        encrypt_connection: true,
+        trust_server_certificate: false,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        enabled: true,
+    };
+    let prom_dir = dir.path().join("promote_state");
+    std::fs::create_dir_all(&prom_dir).unwrap();
+    let mut wild_task = pg_task.clone();
+    wild_task.id = "ms-prom-task".to_string();
+    wild_task.source_database = "*".to_string();
+    wild_task.target_database_name = None;
+
+    // Empty targets (wildcard + empty state store).
+    let p_empty = promote_standby_task_with_executor(
+        &wild_task,
+        &ms_conn,
+        &prom_dir,
+        None,
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(p_empty.failed_dbs.len(), 1);
+
+    // TargetDbState::NotFound -> fails cleanly.
+    exec.set_states(vec![Ok(TargetDbState::NotFound)]);
+    let p_nf = promote_standby_task_with_executor(
+        &wild_task,
+        &ms_conn,
+        &prom_dir,
+        Some("MissingDb"),
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(p_nf.failed_dbs[0].1.contains("does not exist"));
+
+    // TargetDbState::Standby + disconnect error.
+    exec.set_states(vec![Ok(TargetDbState::Standby)]);
+    *exec.disconnect.lock().unwrap() = Err("kill denied".to_string());
+    let p_disc = promote_standby_task_with_executor(
+        &wild_task,
+        &ms_conn,
+        &prom_dir,
+        Some("ErpStandby"),
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(p_disc.failed_dbs[0].1.contains("kill denied"));
+    *exec.disconnect.lock().unwrap() = Ok(());
+
+    // TargetDbState::Standby + promote_mssql_database error.
+    exec.set_states(vec![Ok(TargetDbState::Standby)]);
+    *exec.promote.lock().unwrap() = Err("WITH RECOVERY failed".to_string());
+    let p_err = promote_standby_task_with_executor(
+        &wild_task,
+        &ms_conn,
+        &prom_dir,
+        Some("ErpStandby"),
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(p_err.failed_dbs[0].1.contains("WITH RECOVERY failed"));
+    *exec.promote.lock().unwrap() = Ok(());
+
+    // Post-promote state still Restoring -> reported as failed.
+    exec.set_states(vec![
+        Ok(TargetDbState::Restoring),
+        Ok(TargetDbState::Restoring),
+    ]);
+    let p_stuck = promote_standby_task_with_executor(
+        &wild_task,
+        &ms_conn,
+        &prom_dir,
+        Some("ErpStandby"),
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(p_stuck.failed_dbs[0].1.contains("still Restoring"));
+
+    // Post-promote state query error + initial query error.
+    exec.set_states(vec![
+        Ok(TargetDbState::Restoring),
+        Err("post-state timeout".to_string()),
+    ]);
+    let p_post_err = promote_standby_task_with_executor(
+        &wild_task,
+        &ms_conn,
+        &prom_dir,
+        Some("ErpStandby"),
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(p_post_err.failed_dbs[0].1.contains("post-state timeout"));
+
+    exec.set_states(vec![Err("initial query error".to_string())]);
+    let p_init_err = promote_standby_task_with_executor(
+        &wild_task,
+        &ms_conn,
+        &prom_dir,
+        Some("ErpStandby"),
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert!(p_init_err.failed_dbs[0].1.contains("initial query error"));
+
+    // Already Online -> marks promoted & persists failover fence even without prior entry.
+    exec.set_states(vec![Ok(TargetDbState::Online)]);
+    let p_online = promote_standby_task_with_executor(
+        &wild_task,
+        &ms_conn,
+        &prom_dir,
+        Some("ErpAlreadyOnline"),
+        &exec,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(p_online.promoted_dbs, vec!["ErpAlreadyOnline"]);
+    let reloaded = StandbyStateStore::load_checked(&prom_dir).unwrap();
+    assert!(
+        reloaded
+            .entries_for_task(&wild_task.id)
+            .iter()
+            .any(|e| e.target_database == "ErpAlreadyOnline" && e.promoted_at_utc.is_some())
+    );
+}
