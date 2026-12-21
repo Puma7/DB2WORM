@@ -3755,9 +3755,11 @@ pub fn diagnose_upload_bottleneck(
     speedup_factor: f64,
 ) -> UploadBenchmarkDiagnosis {
     let ts_lower = tailscale_link_mode
-        .map(str::to_ascii_lowercase)
+        .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    if ts_lower.contains("derp") {
+    // Match active `TailscaleLinkMode::DerpRelay` ("DERP Relay (...)") strictly — never
+    // `TailscaleLinkMode::Idle` ("Tailscale Idle (home DERP: ...)"), which is not relayed.
+    if ts_lower.starts_with("derp relay") {
         return UploadBenchmarkDiagnosis {
             code: "derp_relay".to_string(),
             summary_en: format!(
@@ -3819,7 +3821,7 @@ pub fn diagnose_upload_bottleneck(
     }
     if backend_kind == "smb3"
         && smb_encryption_enforced == Some(true)
-        && ts_lower.contains("direct")
+        && ts_lower.starts_with("direct")
         && profile_b.mb_per_sec < 65.0
     {
         return UploadBenchmarkDiagnosis {
@@ -7850,6 +7852,20 @@ mod tests {
         );
         assert_eq!(d_derp.code, "derp_relay");
         assert!(d_derp.recommendation_de.contains("41641"));
+
+        // 1b) Idle peer home-DERP metadata ("Tailscale Idle (home DERP: fra)") is NOT an active relay!
+        let d_idle = diagnose_upload_bottleneck(
+            "smb3",
+            Some("Tailscale Idle (home DERP: fra)"),
+            Some(true),
+            &base,
+            &opt,
+            2.25,
+        );
+        assert_eq!(
+            d_idle.code, "large_mtu_multistream_gain",
+            "idle home-DERP metadata must not trigger derp_relay diagnosis"
+        );
 
         // 2) Resumes flag connection instability.
         let mut flaky = opt.clone();
