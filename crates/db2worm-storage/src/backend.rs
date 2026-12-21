@@ -50,6 +50,11 @@ pub type TransferProgressCallback = Arc<dyn Fn(TransferProgress) + Send + Sync>;
 pub struct ArtifactWormStatus {
     pub level: db2worm_core::WormProtectionLevel,
     pub retain_until_utc: Option<chrono::DateTime<chrono::Utc>>,
+    /// True ONLY when the backend explicitly confirmed `COMPLIANCE`-grade immutability
+    /// (e.g. S3 `x-amz-object-lock-mode: COMPLIANCE`), preserved even after `retain_until_utc`
+    /// naturally matures so independent auditors distinguish matured COMPLIANCE locks from
+    /// bypassed `GOVERNANCE` or unlocked objects.
+    pub compliance_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +320,7 @@ pub trait StorageBackend: Send + Sync {
             .map(|level| ArtifactWormStatus {
                 level,
                 retain_until_utc: None,
+                compliance_mode: level == db2worm_core::WormProtectionLevel::Verified,
             }))
     }
 

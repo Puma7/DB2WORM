@@ -3,9 +3,13 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use db2worm_core::{
     AuditEvent, AuditOutcome, BackupId, BackupKind, BackupManifest, DatabaseEngine,
-    MANIFEST_FILE_SUFFIX, OperationId, WormProtectionLevel, is_internal_storage_dir,
+    MANIFEST_FILE_SUFFIX, OperationId, PgPitrMetadata, WormProtectionLevel,
+    is_internal_storage_dir,
 };
 use db2worm_db_mssql::{BackupHeaderInfo, resolve_best_reachable_chain};
+use db2worm_db_postgres::{
+    DEFAULT_PG_WAL_SEGSIZE_BYTES, next_wal_coords_with_segsize, parse_wal_filename,
+};
 use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -1245,6 +1249,7 @@ impl CatalogStore {
                 verified_worm_level,
                 mssql_header: header,
                 has_raw_mssql_lsn: has_raw_lsn,
+                pg_pitr: m.pg_pitr,
             });
         }
 
@@ -1643,6 +1648,7 @@ struct SummaryChainItem {
     verified_worm_level: WormProtectionLevel,
     mssql_header: Option<BackupHeaderInfo>,
     has_raw_mssql_lsn: bool,
+    pg_pitr: Option<PgPitrMetadata>,
 }
 
 async fn collect_tier_manifests(
@@ -1762,24 +1768,150 @@ fn total_bytes_f64_to_u64(total: f64) -> u64 {
     }
 }
 
+/// Computes the best intact reachable PostgreSQL physical PITR `(covered_until_utc, weakest_worm)`
+/// across all physical `pg_basebackup` + contiguous WAL prefixes (stopping honestly before any WAL
+/// gap and failing closed when mandatory `start_wal..=stop_wal` segments are missing).
+fn best_pg_physical_pitr_summary(
+    items: &[SummaryChainItem],
+) -> Option<(DateTime<Utc>, WormProtectionLevel)> {
+    let mut bases: Vec<(
+        &SummaryChainItem,
+        u32,
+        (u32, u32, u32),
+        (u32, u32, u32),
+        u64,
+    )> = Vec::new();
+    let mut wal_map: std::collections::HashMap<
+        (u32, u32, u32),
+        (Option<DateTime<Utc>>, WormProtectionLevel),
+    > = std::collections::HashMap::new();
+    let mut fallback_segsize: Option<(DateTime<Utc>, u64)> = None;
+
+    for item in items {
+        let Some(pitr) = item.pg_pitr.as_ref() else {
+            continue;
+        };
+        if let Some(sz) = pitr.wal_segsize_bytes
+            && fallback_segsize.is_none_or(|(ts, _)| item.created_at_utc >= ts)
+        {
+            fallback_segsize = Some((item.created_at_utc, sz));
+        }
+        if item.backup_kind == BackupKind::Full
+            && let (Some(start_raw), Some(stop_raw)) =
+                (pitr.start_wal.as_deref(), pitr.stop_wal.as_deref())
+            && let (Ok(start_c), Ok(stop_c)) =
+                (parse_wal_filename(start_raw), parse_wal_filename(stop_raw))
+            && start_c.0 == pitr.timeline_id
+            && stop_c.0 == pitr.timeline_id
+        {
+            let segsize = pitr.wal_segsize_bytes.unwrap_or(0);
+            bases.push((item, pitr.timeline_id, start_c, stop_c, segsize));
+        } else if item.backup_kind == BackupKind::Log
+            && let Some(wal_raw) = pitr.wal_segment_name.as_deref()
+            && let Ok(coords) = parse_wal_filename(wal_raw)
+        {
+            wal_map
+                .entry(coords)
+                .and_modify(|(existing_ts, existing_worm)| {
+                    if let Some(ts) = pitr.last_commit_utc {
+                        *existing_ts = Some(existing_ts.map_or(ts, |prev| prev.max(ts)));
+                    }
+                    *existing_worm = weakest_worm_level(*existing_worm, item.verified_worm_level);
+                })
+                .or_insert((pitr.last_commit_utc, item.verified_worm_level));
+        }
+    }
+
+    if bases.is_empty() {
+        return None;
+    }
+    let default_segsize = fallback_segsize.map_or(DEFAULT_PG_WAL_SEGSIZE_BYTES, |(_, sz)| sz);
+    bases.sort_by(|a, b| b.0.created_at_utc.cmp(&a.0.created_at_utc));
+
+    let mut best: Option<(DateTime<Utc>, WormProtectionLevel)> = None;
+    for (base_item, _tl, start_c, stop_c, base_segsize) in bases {
+        let segsize = if base_segsize > 0 {
+            base_segsize
+        } else {
+            default_segsize
+        };
+        let mut cur = start_c;
+        let mut covered = base_item.created_at_utc;
+        let mut chain_worm = base_item.verified_worm_level;
+        let mut reached_stop = false;
+
+        // Mandatory basebackup consistency span `start_wal..=stop_wal` (fail closed on any gap).
+        for _ in 0..=wal_map.len() {
+            let Some(&(wal_commit, wal_worm)) = wal_map.get(&cur) else {
+                break;
+            };
+            if let Some(ts) = wal_commit {
+                covered = covered.max(ts);
+            }
+            chain_worm = weakest_worm_level(chain_worm, wal_worm);
+            if cur == stop_c {
+                reached_stop = true;
+                break;
+            }
+            cur = next_wal_coords_with_segsize(cur.0, cur.1, cur.2, segsize);
+        }
+        if !reached_stop {
+            continue;
+        }
+
+        // Walk contiguous WAL segments beyond `stop_wal`, stopping honestly before any WAL gap.
+        let mut next_cur = next_wal_coords_with_segsize(cur.0, cur.1, cur.2, segsize);
+        for _ in 0..=wal_map.len() {
+            let Some(&(wal_commit, wal_worm)) = wal_map.get(&next_cur) else {
+                break;
+            };
+            if let Some(ts) = wal_commit {
+                covered = covered.max(ts);
+            }
+            chain_worm = weakest_worm_level(chain_worm, wal_worm);
+            next_cur = next_wal_coords_with_segsize(next_cur.0, next_cur.1, next_cur.2, segsize);
+        }
+
+        let replace = match best {
+            None => true,
+            Some((best_ts, _)) => covered > best_ts,
+        };
+        if replace {
+            best = Some((covered, chain_worm));
+        }
+    }
+    best
+}
+
 /// Computes an honest `(recoverable_until_utc, chain_weakest_worm)` using real chain/FULL-anchor rules (#9, #29):
 /// - MS SQL with LSN metadata: resolves the best reachable intact FULL[+DIFF+LOG] chain and reports the
 ///   weakest WORM protection level among the members of that active recovery chain.
 /// - MS SQL without LSN metadata (legacy): requires at least one FULL backup anchor.
-/// - PostgreSQL: latest FULL dump snapshot timestamp and its WORM level.
+/// - PostgreSQL: compares the latest logical FULL dump against the best intact physical `pg_basebackup`
+///   + contiguous WAL PITR chain (failing closed when mandatory `start_wal..=stop_wal` WALs are missing).
 fn compute_honest_recoverable_until(
     summary: &DatabaseSummary,
     items: &[SummaryChainItem],
 ) -> (Option<DateTime<Utc>>, Option<WormProtectionLevel>) {
     match summary.engine {
         DatabaseEngine::PostgreSql => {
-            let latest = items
+            let best_logical = items
                 .iter()
-                .filter(|item| item.backup_kind == BackupKind::Full)
-                .max_by_key(|item| item.created_at_utc);
-            match latest {
-                Some(item) => (Some(item.created_at_utc), Some(item.verified_worm_level)),
-                None => (None, None),
+                .filter(|item| item.backup_kind == BackupKind::Full && item.pg_pitr.is_none())
+                .max_by_key(|item| item.created_at_utc)
+                .map(|item| (item.created_at_utc, item.verified_worm_level));
+            let best_physical = best_pg_physical_pitr_summary(items);
+            match (best_logical, best_physical) {
+                (Some((lt, lw)), Some((pt, pw))) => {
+                    if pt >= lt {
+                        (Some(pt), Some(pw))
+                    } else {
+                        (Some(lt), Some(lw))
+                    }
+                }
+                (None, Some((pt, pw))) => (Some(pt), Some(pw)),
+                (Some((lt, lw)), None) => (Some(lt), Some(lw)),
+                (None, None) => (None, None),
             }
         }
         DatabaseEngine::MsSql => {

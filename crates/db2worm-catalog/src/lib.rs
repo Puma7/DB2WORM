@@ -3733,6 +3733,148 @@ mod tests {
         assert_eq!(plan4f.protected_by_chain, 0);
     }
 
+    #[test]
+    fn database_summaries_honestly_compute_postgres_physical_pitr_rpo_gaps_and_worm_level() {
+        let now = Utc::now();
+        let store = CatalogStore::open_in_memory().unwrap();
+
+        let mk_pg = |db: &str,
+                     kind: BackupKind,
+                     age_mins: i64,
+                     archive: &str,
+                     worm: WormProtectionLevel,
+                     pitr: Option<db2worm_core::PgPitrMetadata>| {
+            let mut m = mk_manifest_at(db, kind, now - Duration::minutes(age_mins), 1024, false);
+            m.engine = DatabaseEngine::PostgreSql;
+            m.archive_file_name = archive.to_string();
+            m.worm_level_at_upload = worm;
+            m.pg_pitr = pitr;
+            m
+        };
+
+        // 1. Intact PG physical chain: base (Verified, -120m, `02..02`) + WAL `02` (Verified) +
+        //    WAL `03` (Standard, commit -15m) + GAP `04` missing + WAL `05` (commit -5m).
+        //    Must stop honestly at `-15m` (NOT `-5m`!) and report conservative WORM = Standard!
+        let commit_03 = now - Duration::minutes(15);
+        let commit_05 = now - Duration::minutes(5);
+        let base_ok = mk_pg(
+            "pg_pitr_ok",
+            BackupKind::Full,
+            120,
+            "base.7z",
+            WormProtectionLevel::Verified,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000002".to_string()),
+                stop_wal: Some("000000010000000000000002".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4096),
+            }),
+        );
+        let wal_02 = mk_pg(
+            "pg_pitr_ok",
+            BackupKind::Log,
+            119,
+            "000000010000000000000002.wal",
+            WormProtectionLevel::Verified,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000002".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: Some(now - Duration::minutes(119)),
+                total_uncompressed_bytes: None,
+            }),
+        );
+        let wal_03 = mk_pg(
+            "pg_pitr_ok",
+            BackupKind::Log,
+            10,
+            "000000010000000000000003.wal",
+            WormProtectionLevel::Standard,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000003".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: Some(commit_03),
+                total_uncompressed_bytes: None,
+            }),
+        );
+        let wal_05_detached = mk_pg(
+            "pg_pitr_ok",
+            BackupKind::Log,
+            4,
+            "000000010000000000000005.wal",
+            WormProtectionLevel::Verified,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some("000000010000000000000005".to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: Some(commit_05),
+                total_uncompressed_bytes: None,
+            }),
+        );
+        store
+            .record_backup("s3-1", "pg_pitr_ok/FULL/base.7z", &base_ok)
+            .unwrap();
+        store
+            .record_backup("s3-1", "pg_pitr_ok/LOG/wal02", &wal_02)
+            .unwrap();
+        store
+            .record_backup("s3-1", "pg_pitr_ok/LOG/wal03", &wal_03)
+            .unwrap();
+        store
+            .record_backup("s3-1", "pg_pitr_ok/LOG/wal05", &wal_05_detached)
+            .unwrap();
+
+        // 2. Broken physical base (missing mandatory `start_wal = 02`) must fail closed (`None`)!
+        let base_broken = mk_pg(
+            "pg_pitr_broken",
+            BackupKind::Full,
+            60,
+            "broken_base.7z",
+            WormProtectionLevel::Verified,
+            Some(db2worm_core::PgPitrMetadata {
+                timeline_id: 1,
+                start_wal: Some("000000010000000000000002".to_string()),
+                stop_wal: Some("000000010000000000000003".to_string()),
+                wal_segment_name: None,
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: None,
+                total_uncompressed_bytes: Some(4096),
+            }),
+        );
+        store
+            .record_backup("s3-1", "pg_pitr_broken/FULL/broken_base.7z", &base_broken)
+            .unwrap();
+
+        let sums = store.database_summaries().unwrap();
+        let ok_sum = sums
+            .iter()
+            .find(|s| s.database_name == "pg_pitr_ok")
+            .unwrap();
+        assert_eq!(ok_sum.recoverable_until_utc, Some(commit_03));
+        assert_eq!(ok_sum.worm_level, WormProtectionLevel::Standard);
+
+        let broken_sum = sums
+            .iter()
+            .find(|s| s.database_name == "pg_pitr_broken")
+            .unwrap();
+        assert_eq!(broken_sum.recoverable_until_utc, None);
+    }
+
     trait TempHelper {
         fn path_join_sample(&self, name: &str) -> std::path::PathBuf;
     }

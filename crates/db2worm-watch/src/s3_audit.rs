@@ -93,37 +93,48 @@ fn lock_deadline_shortened_msg(
     }
 }
 
-fn eval_lock_status(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum S3LockOutcome {
+    /// Actively locked under S3 `COMPLIANCE` mode beyond `now_utc`.
+    ActiveCompliance { retain_until: DateTime<Utc> },
+    /// Lock naturally matured (`COMPLIANCE` mode + live `retain_until <= now_utc` matching the
+    /// manifest's own matured `worm_lock_until_utc <= now_utc` within 60s skew), avoiding permanent
+    /// Day-30 false alarms when `worm_lock_days < retention_days`.
+    MaturedCompliance,
+    /// Violated, unlocked, `GOVERNANCE`-only, shortened, or missing backend lock metadata.
+    Unprotected { detail: String },
+}
+
+fn eval_s3_lock_outcome(
     status: Option<ArtifactWormStatus>,
+    expected_until: Option<DateTime<Utc>>,
     now_utc: DateTime<Utc>,
-) -> (bool, Option<DateTime<Utc>>, String) {
-    match status {
-        Some(s)
-            if s.level == WormProtectionLevel::Verified
-                && s.retain_until_utc.is_some_and(|until| until > now_utc) =>
-        {
-            let until = s.retain_until_utc;
-            (
-                true,
-                until,
-                until.map_or_else(|| "none".to_string(), |u| u.to_rfc3339()),
-            )
-        }
-        Some(s) => {
-            let until_str = s
-                .retain_until_utc
-                .map_or_else(|| "none".to_string(), |u| u.to_rfc3339());
-            (
-                false,
-                s.retain_until_utc,
-                format!("level={:?}, retain_until={until_str}", s.level),
-            )
-        }
-        None => (
-            false,
-            None,
-            "backend does not report native S3 Object Lock".to_string(),
-        ),
+) -> S3LockOutcome {
+    let Some(s) = status else {
+        return S3LockOutcome::Unprotected {
+            detail: "backend does not report native S3 Object Lock".to_string(),
+        };
+    };
+    if s.level == WormProtectionLevel::Verified
+        && let Some(until) = s.retain_until_utc
+        && until > now_utc
+    {
+        return S3LockOutcome::ActiveCompliance {
+            retain_until: until,
+        };
+    }
+    if s.compliance_mode
+        && let (Some(actual), Some(expected)) = (s.retain_until_utc, expected_until)
+        && expected <= now_utc
+        && actual + Duration::seconds(60) >= expected
+    {
+        return S3LockOutcome::MaturedCompliance;
+    }
+    let until_str = s
+        .retain_until_utc
+        .map_or_else(|| "none".to_string(), |u| u.to_rfc3339());
+    S3LockOutcome::Unprotected {
+        detail: format!("level={:?}, retain_until={until_str}", s.level),
     }
 }
 
@@ -432,21 +443,25 @@ pub async fn run_remote_audit_planned_with_cancel(
         if cfg.require_worm_locked {
             match await_cancellable(cancel, backend.verify_artifact_lock_status(rel_key)).await {
                 Ok(Ok(status)) => {
-                    let (locked, actual_until, detail) = eval_lock_status(status, now_utc);
-                    if locked {
-                        if let Some(msg) = lock_deadline_shortened_msg(
-                            &format!("Manifest '{rel_key}'"),
-                            manifest.worm_lock_until_utc,
-                            actual_until,
-                            now_utc,
-                        ) {
-                            problems.push(msg);
+                    match eval_s3_lock_outcome(status, manifest.worm_lock_until_utc, now_utc) {
+                        S3LockOutcome::ActiveCompliance { retain_until } => {
+                            if let Some(msg) = lock_deadline_shortened_msg(
+                                &format!("Manifest '{rel_key}'"),
+                                manifest.worm_lock_until_utc,
+                                Some(retain_until),
+                                now_utc,
+                            ) {
+                                problems.push(msg);
+                            }
                         }
-                    } else if past_grace {
-                        problems.push(format!(
-                            "Manifest '{rel_key}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
-                            cfg.worm_lock_grace_minutes
-                        ));
+                        S3LockOutcome::MaturedCompliance => {}
+                        S3LockOutcome::Unprotected { detail } if past_grace => {
+                            problems.push(format!(
+                                "Manifest '{rel_key}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
+                                cfg.worm_lock_grace_minutes
+                            ));
+                        }
+                        S3LockOutcome::Unprotected { .. } => {}
                     }
                 }
                 Ok(Err(StorageError::NotFound(_))) => {
@@ -482,22 +497,26 @@ pub async fn run_remote_audit_planned_with_cancel(
             match await_cancellable(cancel, backend.verify_artifact_lock_status(&archive_rel)).await
             {
                 Ok(Ok(status)) => {
-                    let (locked, actual_until, detail) = eval_lock_status(status, now_utc);
-                    if locked {
-                        counters.worm_immutable_archives += 1;
-                        if let Some(msg) = lock_deadline_shortened_msg(
-                            &format!("Archive '{}'", manifest.archive_file_name),
-                            manifest.worm_lock_until_utc,
-                            actual_until,
-                            now_utc,
-                        ) {
-                            problems.push(msg);
+                    match eval_s3_lock_outcome(status, manifest.worm_lock_until_utc, now_utc) {
+                        S3LockOutcome::ActiveCompliance { retain_until } => {
+                            counters.worm_immutable_archives += 1;
+                            if let Some(msg) = lock_deadline_shortened_msg(
+                                &format!("Archive '{}'", manifest.archive_file_name),
+                                manifest.worm_lock_until_utc,
+                                Some(retain_until),
+                                now_utc,
+                            ) {
+                                problems.push(msg);
+                            }
                         }
-                    } else if past_grace {
-                        problems.push(format!(
-                            "Archive '{}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
-                            manifest.archive_file_name, cfg.worm_lock_grace_minutes
-                        ));
+                        S3LockOutcome::MaturedCompliance => {}
+                        S3LockOutcome::Unprotected { detail } if past_grace => {
+                            problems.push(format!(
+                                "Archive '{}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
+                                manifest.archive_file_name, cfg.worm_lock_grace_minutes
+                            ));
+                        }
+                        S3LockOutcome::Unprotected { .. } => {}
                     }
                 }
                 Ok(Err(StorageError::NotFound(_))) => {
@@ -611,14 +630,17 @@ pub async fn run_remote_audit_planned_with_cancel(
         }
 
         // Verify optional LZLab parity sidecar (`.lzf` / `.lzr`) including Object Lock & checksum.
+        // Deduplicate `counters.degraded_sidecars` so each manifest increments it at most once.
         let mut intact_sidecar_hint: Option<String> = None;
         if let Some(sc) = manifest.recovery_sidecar.as_ref() {
             let sidecar_rel = join_rel(parent_dir, &sc.file_name);
             let sidecar_cache_key = format!("{rel_key}::sidecar");
             seen_manifest_keys.insert(sidecar_cache_key.clone());
+            let mut sidecar_degraded = false;
 
             match file_index.get(sidecar_rel.as_str()).copied() {
                 Some(sc_entry) => {
+                    let mut sidecar_missing = false;
                     if cfg.require_worm_locked {
                         match await_cancellable(
                             cancel,
@@ -627,37 +649,48 @@ pub async fn run_remote_audit_planned_with_cancel(
                         .await
                         {
                             Ok(Ok(status)) => {
-                                let (locked, actual_until, detail) =
-                                    eval_lock_status(status, now_utc);
-                                if locked {
-                                    if let Some(msg) = lock_deadline_shortened_msg(
-                                        &format!(
-                                            "Degraded parity protection for '{}': recovery sidecar '{}'",
-                                            manifest.archive_file_name, sc.file_name
-                                        ),
-                                        manifest.worm_lock_until_utc,
-                                        actual_until,
-                                        now_utc,
-                                    ) {
-                                        counters.degraded_sidecars += 1;
-                                        problems.push(msg);
+                                match eval_s3_lock_outcome(
+                                    status,
+                                    manifest.worm_lock_until_utc,
+                                    now_utc,
+                                ) {
+                                    S3LockOutcome::ActiveCompliance { retain_until } => {
+                                        if let Some(msg) = lock_deadline_shortened_msg(
+                                            &format!(
+                                                "Degraded parity protection for '{}': recovery sidecar '{}'",
+                                                manifest.archive_file_name, sc.file_name
+                                            ),
+                                            manifest.worm_lock_until_utc,
+                                            Some(retain_until),
+                                            now_utc,
+                                        ) {
+                                            sidecar_degraded = true;
+                                            problems.push(msg);
+                                        }
                                     }
-                                } else if past_grace {
-                                    counters.degraded_sidecars += 1;
-                                    problems.push(format!(
-                                        "Degraded parity protection for '{}': recovery sidecar '{}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
-                                        manifest.archive_file_name,
-                                        sc.file_name,
-                                        cfg.worm_lock_grace_minutes
-                                    ));
+                                    S3LockOutcome::MaturedCompliance => {}
+                                    S3LockOutcome::Unprotected { detail } if past_grace => {
+                                        sidecar_degraded = true;
+                                        problems.push(format!(
+                                            "Degraded parity protection for '{}': recovery sidecar '{}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
+                                            manifest.archive_file_name,
+                                            sc.file_name,
+                                            cfg.worm_lock_grace_minutes
+                                        ));
+                                    }
+                                    S3LockOutcome::Unprotected { .. } => {}
                                 }
                             }
                             Ok(Err(StorageError::NotFound(_))) => {
-                                counters.degraded_sidecars += 1;
+                                sidecar_degraded = true;
+                                sidecar_missing = true;
                                 problems.push(format!(
                                     "Degraded parity protection for '{}': recovery sidecar '{}' disappeared on S3",
                                     manifest.archive_file_name, sc.file_name
                                 ));
+                                if cache.entries.remove(&sidecar_cache_key).is_some() {
+                                    cache_dirty = true;
+                                }
                             }
                             Ok(Err(err)) => {
                                 persist_cache_if_dirty(&cache_path, &cache, cache_dirty);
@@ -670,8 +703,10 @@ pub async fn run_remote_audit_planned_with_cancel(
                         }
                     }
 
-                    if sc_entry.size_bytes != sc.size_bytes {
-                        counters.degraded_sidecars += 1;
+                    if sidecar_missing {
+                        // Sidecar vanished during lock HEAD check; do not re-fetch or double-report.
+                    } else if sc_entry.size_bytes != sc.size_bytes {
+                        sidecar_degraded = true;
                         problems.push(format!(
                             "Degraded parity protection for '{}': recovery sidecar '{}' size mismatch (expected {} B, got {} B)",
                             manifest.archive_file_name,
@@ -720,7 +755,7 @@ pub async fn run_remote_audit_planned_with_cancel(
                                     Some(sha)
                                 }
                                 Ok(Err(err)) => {
-                                    counters.degraded_sidecars += 1;
+                                    sidecar_degraded = true;
                                     problems.push(format!(
                                         "Degraded parity protection for '{}': failed to read recovery sidecar '{}' from S3: {err}",
                                         manifest.archive_file_name, sc.file_name
@@ -735,7 +770,7 @@ pub async fn run_remote_audit_planned_with_cancel(
                         };
                         if let Some(actual_sc_sha) = sc_sha_opt {
                             if !actual_sc_sha.eq_ignore_ascii_case(&sc.sha256) {
-                                counters.degraded_sidecars += 1;
+                                sidecar_degraded = true;
                                 problems.push(format!(
                                     "Degraded parity protection for '{}': recovery sidecar '{}' SHA-256 mismatch",
                                     manifest.archive_file_name, sc.file_name
@@ -750,7 +785,7 @@ pub async fn run_remote_audit_planned_with_cancel(
                     }
                 }
                 None => {
-                    counters.degraded_sidecars += 1;
+                    sidecar_degraded = true;
                     problems.push(format!(
                         "Degraded parity protection for '{}': recovery sidecar '{}' is missing on S3",
                         manifest.archive_file_name, sc.file_name
@@ -759,6 +794,9 @@ pub async fn run_remote_audit_planned_with_cancel(
                         cache_dirty = true;
                     }
                 }
+            }
+            if sidecar_degraded {
+                counters.degraded_sidecars += 1;
             }
         }
 
@@ -1083,6 +1121,7 @@ mod tests {
         Some(ArtifactWormStatus {
             level: WormProtectionLevel::Verified,
             retain_until_utc: Some(until),
+            compliance_mode: true,
         })
     }
 
@@ -1233,6 +1272,7 @@ mod tests {
             Some(ArtifactWormStatus {
                 level: WormProtectionLevel::Configured,
                 retain_until_utc: Some(now + Duration::days(30)),
+                compliance_mode: false,
             }),
         );
         backend.put(
@@ -2141,5 +2181,469 @@ mod tests {
         assert_eq!(report.worm_immutable_archives, 1);
         assert!(dir.path().join("alert_state.json").is_file());
         assert!(dir.path().join("verified_cache_s3.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn s3_audit_accepts_naturally_matured_compliance_locks_dedups_sidecars_and_audits_pg_pitr()
+     {
+        let dir = tempdir().unwrap();
+        let now = Utc::now();
+
+        // 1. Direct boundary tests for pure S3/watch decision helpers (zero surviving mutants).
+        assert!(is_past_worm_grace(now, now, 0));
+        assert!(is_past_worm_grace(now, now, -5));
+        assert!(!is_past_worm_grace(now, now - Duration::minutes(5), 5));
+        assert!(is_past_worm_grace(now, now - Duration::minutes(6), 5));
+        assert!(!is_past_worm_grace(now, now - Duration::minutes(4), 5));
+
+        assert!(
+            lock_deadline_shortened_msg("A", Some(now), Some(now - Duration::hours(1)), now)
+                .is_none()
+        );
+        assert!(
+            lock_deadline_shortened_msg(
+                "A",
+                Some(now + Duration::hours(1)),
+                Some(now + Duration::hours(1) - Duration::seconds(60)),
+                now,
+            )
+            .is_none()
+        );
+        assert!(
+            lock_deadline_shortened_msg(
+                "A",
+                Some(now + Duration::hours(1)),
+                Some(now + Duration::hours(1) - Duration::seconds(61)),
+                now,
+            )
+            .is_some()
+        );
+
+        let matured_status = Some(ArtifactWormStatus {
+            level: WormProtectionLevel::Standard,
+            retain_until_utc: Some(now - Duration::days(2)),
+            compliance_mode: true,
+        });
+        assert_eq!(
+            eval_s3_lock_outcome(matured_status, Some(now - Duration::days(2)), now),
+            S3LockOutcome::MaturedCompliance
+        );
+        assert_eq!(
+            eval_s3_lock_outcome(
+                matured_status,
+                Some(now - Duration::days(2) + Duration::seconds(60)),
+                now
+            ),
+            S3LockOutcome::MaturedCompliance
+        );
+        // Exact `expected == now_utc` boundary with matured actual lock
+        assert_eq!(
+            eval_s3_lock_outcome(
+                Some(ArtifactWormStatus {
+                    level: WormProtectionLevel::Standard,
+                    retain_until_utc: Some(now),
+                    compliance_mode: true,
+                }),
+                Some(now),
+                now,
+            ),
+            S3LockOutcome::MaturedCompliance
+        );
+        // Shortened expired COMPLIANCE lock (>60s earlier than manifest expectation) MUST still fail
+        assert!(matches!(
+            eval_s3_lock_outcome(
+                matured_status,
+                Some(now - Duration::days(2) + Duration::seconds(61)),
+                now
+            ),
+            S3LockOutcome::Unprotected { .. }
+        ));
+        // Expired GOVERNANCE lock (`compliance_mode: false`) MUST still fail
+        assert!(matches!(
+            eval_s3_lock_outcome(
+                Some(ArtifactWormStatus {
+                    level: WormProtectionLevel::Standard,
+                    retain_until_utc: Some(now - Duration::days(2)),
+                    compliance_mode: false,
+                }),
+                Some(now - Duration::days(2)),
+                now
+            ),
+            S3LockOutcome::Unprotected { .. }
+        ));
+        // Expired COMPLIANCE lock when manifest expected it still locked (`expected > now`) MUST fail
+        assert!(matches!(
+            eval_s3_lock_outcome(matured_status, Some(now + Duration::days(1)), now),
+            S3LockOutcome::Unprotected { .. }
+        ));
+        // Exact `until == now_utc` is NOT actively locked
+        assert!(matches!(
+            eval_s3_lock_outcome(compliance_lock(now), Some(now + Duration::days(1)), now),
+            S3LockOutcome::Unprotected { .. }
+        ));
+        assert!(matches!(
+            eval_s3_lock_outcome(None, Some(now - Duration::days(1)), now),
+            S3LockOutcome::Unprotected { .. }
+        ));
+
+        for ext in [
+            "a.7z",
+            "a.zip",
+            "a.bak",
+            "a.trn",
+            "a.dump",
+            "a.lzl",
+            "a.lzf",
+            "a.lzr",
+            "a.wal",
+            "a.WAL",
+            "a.history",
+            "a.backup",
+        ] {
+            assert!(is_backup_archive_filename(ext), "expected match for {ext}");
+        }
+        assert!(!is_backup_archive_filename("readme.txt"));
+        assert!(!is_backup_archive_filename("noext"));
+
+        // 2. Day-32 backup whose 30-day S3 COMPLIANCE lock naturally matured alongside a fresh
+        //    Day-0 backup: ZERO false alarms while only the active backup counts as immutable!
+        let backend = MockS3Backend::default();
+        let old_bytes = b"day-32-matured-archive".to_vec();
+        let old_sc_bytes = b"day-32-matured-sidecar".to_vec();
+        let old_sc = make_sidecar("old.7z.lzf", &old_sc_bytes);
+        let matured_deadline = now - Duration::days(2);
+        let old_m = make_manifest(
+            "appdb",
+            "old.7z",
+            &old_bytes,
+            now - Duration::days(32),
+            Some(matured_deadline),
+            Some(old_sc),
+        );
+        backend.put(
+            "DB2WORM/appdb/FULL/old.7z",
+            old_bytes,
+            now - Duration::days(32),
+            matured_status,
+        );
+        backend.put(
+            "DB2WORM/appdb/FULL/old.7z.lzf",
+            old_sc_bytes,
+            now - Duration::days(32),
+            matured_status,
+        );
+        backend.put(
+            "DB2WORM/appdb/FULL/old.7z.manifest.json",
+            old_m.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::days(32),
+            matured_status,
+        );
+
+        let fresh_bytes = b"day-0-active-archive".to_vec();
+        let fresh_lock = now + Duration::days(30);
+        let fresh_m = make_manifest(
+            "appdb",
+            "fresh.7z",
+            &fresh_bytes,
+            now - Duration::hours(1),
+            Some(fresh_lock),
+            None,
+        );
+        backend.put(
+            "DB2WORM/appdb/FULL/fresh.7z",
+            fresh_bytes,
+            now - Duration::hours(1),
+            compliance_lock(fresh_lock),
+        );
+        backend.put(
+            "DB2WORM/appdb/FULL/fresh.7z.manifest.json",
+            fresh_m.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::hours(1),
+            compliance_lock(fresh_lock),
+        );
+
+        let cfg = WatchConfig {
+            state_dir: dir.path().to_path_buf(),
+            require_worm_locked: true,
+            worm_lock_grace_minutes: 5,
+            ..WatchConfig::default()
+        };
+        let rep = run_remote_audit_planned_with_cancel(
+            &cfg, &backend, TEST_SCOPE, "DB2WORM", true, now, None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert!(
+            rep.healthy,
+            "unexpected Day-32 false alarms: {:?}",
+            rep.problems
+        );
+        assert_eq!(rep.manifests_total, 2);
+        assert_eq!(rep.worm_immutable_archives, 1);
+        assert_eq!(rep.degraded_sidecars, 0);
+
+        // 3. Single manifest whose sidecar is BOTH unlocked AND truncated increments degraded_sidecars ONCE!
+        let bad_sc_backend = MockS3Backend::default();
+        let a3 = b"archive-3".to_vec();
+        let sc3_bytes = b"expected-sidecar-bytes".to_vec();
+        let sc3 = make_sidecar("a3.7z.lzf", &sc3_bytes);
+        let m3 = make_manifest(
+            "db3",
+            "a3.7z",
+            &a3,
+            now - Duration::hours(1),
+            Some(fresh_lock),
+            Some(sc3),
+        );
+        bad_sc_backend.put(
+            "DB2WORM/db3/FULL/a3.7z",
+            a3,
+            now - Duration::hours(1),
+            compliance_lock(fresh_lock),
+        );
+        bad_sc_backend.put(
+            "DB2WORM/db3/FULL/a3.7z.manifest.json",
+            m3.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::hours(1),
+            compliance_lock(fresh_lock),
+        );
+        bad_sc_backend.put(
+            "DB2WORM/db3/FULL/a3.7z.lzf",
+            b"short".to_vec(),
+            now - Duration::hours(1),
+            None,
+        );
+        let rep_dedup = run_remote_audit_planned_with_cancel(
+            &cfg,
+            &bad_sc_backend,
+            TEST_SCOPE,
+            "DB2WORM",
+            false,
+            now,
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert!(!rep_dedup.healthy);
+        assert_eq!(
+            rep_dedup.degraded_sidecars, 1,
+            "one manifest must increment degraded_sidecars at most once"
+        );
+
+        // 4. PostgreSQL physical PITR auditing on S3: detects WAL gaps AND raw `.wal` orphans!
+        let pg_backend = MockS3Backend::default();
+        let base_bytes = b"pg-basebackup-archive".to_vec();
+        let wal2_bytes = b"pg-wal-03-bytes".to_vec();
+        let mut pg_base = make_manifest(
+            "pg_cluster",
+            "pg_base.7z",
+            &base_bytes,
+            now - Duration::hours(1),
+            Some(fresh_lock),
+            None,
+        );
+        pg_base.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: Some("000000010000000000000002".to_string()),
+            stop_wal: Some("000000010000000000000002".to_string()),
+            wal_segment_name: None,
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: Some(4096),
+        });
+        let mut pg_wal3 = make_manifest(
+            "pg_cluster",
+            "000000010000000000000003.wal",
+            &wal2_bytes,
+            now - Duration::minutes(10),
+            Some(fresh_lock),
+            None,
+        );
+        pg_wal3.backup_kind = BackupKind::Log;
+        pg_wal3.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000000000003".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: Some(now - Duration::minutes(10)),
+            total_uncompressed_bytes: None,
+        });
+        pg_backend.put(
+            "DB2WORM/pg_cluster/FULL/pg_base.7z",
+            base_bytes,
+            now - Duration::hours(1),
+            compliance_lock(fresh_lock),
+        );
+        pg_backend.put(
+            "DB2WORM/pg_cluster/FULL/pg_base.7z.manifest.json",
+            pg_base.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::hours(1),
+            compliance_lock(fresh_lock),
+        );
+        pg_backend.put(
+            "DB2WORM/pg_cluster/LOG/000000010000000000000003.wal",
+            wal2_bytes,
+            now - Duration::minutes(10),
+            compliance_lock(fresh_lock),
+        );
+        pg_backend.put(
+            "DB2WORM/pg_cluster/LOG/000000010000000000000003.wal.manifest.json",
+            pg_wal3.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::minutes(10),
+            compliance_lock(fresh_lock),
+        );
+        // Orphan raw `.wal` without manifest!
+        pg_backend.put(
+            "DB2WORM/pg_cluster/LOG/orphan_segment.wal",
+            b"orphan".to_vec(),
+            now - Duration::hours(2),
+            compliance_lock(fresh_lock),
+        );
+        let pg_cfg = WatchConfig {
+            state_dir: dir.path().join("pg_state"),
+            check_logs: true,
+            max_log_age_minutes: 30,
+            require_worm_locked: true,
+            worm_lock_grace_minutes: 5,
+            orphan_archive_grace_minutes: 30,
+            ..WatchConfig::default()
+        };
+        let rep_gap = run_remote_audit_planned_with_cancel(
+            &pg_cfg,
+            &pg_backend,
+            TEST_SCOPE,
+            "DB2WORM",
+            true,
+            now,
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert!(!rep_gap.healthy);
+        assert_eq!(rep_gap.orphaned_archives, 1);
+        assert!(
+            rep_gap
+                .problems
+                .iter()
+                .any(|p| p.contains("broken PostgreSQL PITR WAL chain")),
+            "expected PG PITR WAL gap alert, got {:?}",
+            rep_gap.problems
+        );
+
+        // Add missing WAL `02` and remove orphan -> healthy!
+        let wal2_ok_bytes = b"pg-wal-02-bytes".to_vec();
+        let mut pg_wal2 = make_manifest(
+            "pg_cluster",
+            "000000010000000000000002.wal",
+            &wal2_ok_bytes,
+            now - Duration::minutes(50),
+            Some(fresh_lock),
+            None,
+        );
+        pg_wal2.backup_kind = BackupKind::Log;
+        pg_wal2.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000000000002".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: Some(now - Duration::minutes(50)),
+            total_uncompressed_bytes: None,
+        });
+        pg_backend.put(
+            "DB2WORM/pg_cluster/LOG/000000010000000000000002.wal",
+            wal2_ok_bytes,
+            now - Duration::minutes(50),
+            compliance_lock(fresh_lock),
+        );
+        pg_backend.put(
+            "DB2WORM/pg_cluster/LOG/000000010000000000000002.wal.manifest.json",
+            pg_wal2.to_pretty_json().unwrap().into_bytes(),
+            now - Duration::minutes(50),
+            compliance_lock(fresh_lock),
+        );
+        pg_backend
+            .objects
+            .lock()
+            .unwrap()
+            .remove("DB2WORM/pg_cluster/LOG/orphan_segment.wal");
+        let rep_ok = run_remote_audit_planned_with_cancel(
+            &pg_cfg,
+            &pg_backend,
+            TEST_SCOPE,
+            "DB2WORM",
+            true,
+            now,
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert!(
+            rep_ok.healthy,
+            "expected healthy PG PITR S3 audit, got {:?}",
+            rep_ok.problems
+        );
+
+        // 5. Direct unit assertions for `validate_pg_pitr_bucket` (empty/MS SQL/logical -> None,
+        //    WAL-only -> Err, custom 64 MiB segsize wraparound `0x3F -> 0x00` -> Ok).
+        let mut fake_mssql = pg_base.clone();
+        fake_mssql.engine = DatabaseEngine::MsSql;
+        assert!(crate::audit::validate_pg_pitr_bucket(&[fake_mssql]).is_none());
+        let mut logical_pg = pg_base.clone();
+        logical_pg.pg_pitr = None;
+        assert!(crate::audit::validate_pg_pitr_bucket(&[logical_pg]).is_none());
+        assert!(
+            crate::audit::validate_pg_pitr_bucket(std::slice::from_ref(&pg_wal2))
+                .unwrap()
+                .is_err()
+        );
+        let mut base_64m = pg_base.clone();
+        base_64m.created_at_utc = now - Duration::minutes(40);
+        base_64m.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: Some("00000001000000010000003F".to_string()),
+            stop_wal: Some("000000010000000200000000".to_string()),
+            wal_segment_name: None,
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(64 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: Some(4096),
+        });
+        let mut wal_3f = pg_wal2.clone();
+        wal_3f.created_at_utc = now - Duration::minutes(45);
+        wal_3f.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("00000001000000010000003F".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024), // older segsize must be superseded by newer base_64m
+            last_commit_utc: Some(now - Duration::minutes(45)),
+            total_uncompressed_bytes: None,
+        });
+        let mut wal_00 = pg_wal3.clone();
+        wal_00.created_at_utc = now - Duration::minutes(35);
+        wal_00.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000200000000".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: None,
+            last_commit_utc: Some(now - Duration::minutes(35)),
+            total_uncompressed_bytes: None,
+        });
+        let plan_64m = crate::audit::validate_pg_pitr_bucket(&[wal_3f, base_64m, wal_00])
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan_64m.wal_segments.len(), 2);
     }
 }

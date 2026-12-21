@@ -18,6 +18,7 @@ chrono.workspace = true
 clap.workspace = true
 db2worm-core.workspace = true
 db2worm-db-mssql.workspace = true
+db2worm-db-postgres.workspace = true
 db2worm-notify.workspace = true
 db2worm-storage.workspace = true
 serde.workspace = true
