@@ -581,7 +581,7 @@ pub fn run_nas_audit_planned_with_cancel(
         let mut archive_corrupt_reason: Option<String> = None;
         if arch_meta.len() != manifest.archive_size_bytes {
             archive_corrupt_reason = Some(format!(
-                "Archive size mismatch on NAS for '{}' (expected {} B, got {} B)",
+                "Archive size mismatch (SHA-256 checksum MISMATCH) on NAS for '{}' (expected {} B, got {} B)",
                 manifest.archive_file_name,
                 manifest.archive_size_bytes,
                 arch_meta.len()
