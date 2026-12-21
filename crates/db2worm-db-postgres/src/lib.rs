@@ -3,12 +3,14 @@ pub mod client;
 pub mod error;
 
 pub use chain::{
-    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgArchiveFileKind, PgBaseBackupInfo, PgRestorePlan,
-    PgWalSegmentInfo, build_pg_staging_db_name, format_wal_filename, lsn_to_wal_filename,
-    next_wal_coords, next_wal_coords_with_segsize, parse_pg_archive_filename,
-    parse_pg_backup_manifest_wal_range, parse_pg_lsn, parse_pg_wal_segment_size_bytes,
-    parse_pg_waldump_last_commit_utc, parse_wal_filename, render_pg_pitr_auto_conf,
-    resolve_pg_pitr_chain, resolve_pg_pitr_chain_with_segsize,
+    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgArchiveFileKind, PgBaseBackupInfo, PgBestReachablePlan,
+    PgRestorePlan, PgWalSegmentInfo, build_pg_staging_db_name, extract_pg_pitr_chain_inputs,
+    format_wal_filename, lsn_to_wal_filename, next_wal_coords, next_wal_coords_with_segsize,
+    parse_pg_archive_filename, parse_pg_backup_manifest_wal_range, parse_pg_lsn,
+    parse_pg_wal_segment_size_bytes, parse_pg_waldump_last_commit_utc, parse_wal_filename,
+    render_pg_pitr_auto_conf, resolve_pg_best_reachable_chain,
+    resolve_pg_best_reachable_chain_with_segsize, resolve_pg_pitr_chain,
+    resolve_pg_pitr_chain_with_segsize,
 };
 pub use client::{
     DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER,
@@ -330,12 +332,289 @@ mod tests {
         assert!(matches!(err, PgError::WalGapDetected { timeline: 1, .. }));
 
         // Unverified base backup must be ignored -> NoBaseBackupFound.
-        let mut unverified = base;
+        let mut unverified = base.clone();
         unverified.verified = false;
         assert!(matches!(
-            resolve_pg_pitr_chain(&[unverified], &wals, None),
+            resolve_pg_pitr_chain(&[unverified.clone()], &wals, None),
             Err(PgError::NoBaseBackupFound)
         ));
+        assert!(matches!(
+            resolve_pg_best_reachable_chain(&[unverified], &wals, None),
+            Err(PgError::NoBaseBackupFound)
+        ));
+
+        // Best-reachable prefix: WAL 00010001FE + FF present, 00020000 missing, 00020001 detached
+        // -> resolves cleanly through FF (02:01) with an explicit WAL-gap limitation!
+        let best_gap =
+            resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &broken, None).unwrap();
+        assert_eq!(best_gap.plan.covered_until_utc, utc(2, 1));
+        assert_eq!(best_gap.plan.wal_segments.len(), 2);
+        assert!(best_gap.limitation.as_deref().is_some_and(
+            |l| l.contains("WAL gap detected") && l.contains("000000010000000200000000")
+        ));
+
+        // Best-reachable with requested target beyond gap reports BOTH gap and requested time.
+        let best_gap_target =
+            resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &broken, Some(utc(3, 0)))
+                .unwrap();
+        assert_eq!(best_gap_target.plan.covered_until_utc, utc(2, 1));
+        assert!(
+            best_gap_target
+                .limitation
+                .as_deref()
+                .is_some_and(|l| l.contains("WAL gap detected") && l.contains("before requested"))
+        );
+
+        // Exact base finish boundary `target_utc == base.finished_at_utc` is eligible (`<= limit`).
+        let best_at_base = resolve_pg_best_reachable_chain(
+            std::slice::from_ref(&base),
+            &wals[..2],
+            Some(utc(2, 0)),
+        )
+        .unwrap();
+        assert_eq!(best_at_base.plan.base_backup.backup_id, "b1");
+        assert!(best_at_base.limitation.is_none());
+
+        // When an older base backup reaches a strictly LATER commit timestamp than a newer base
+        // backup on another timeline, the older base wins by higher `covered_until_utc`.
+        let newer_shorter_tl2 = PgBaseBackupInfo {
+            backup_id: "b-newer-shorter".to_string(),
+            path: "base-newer-shorter".to_string(),
+            timeline_id: 2,
+            start_wal: "000000020000000100000001".to_string(),
+            stop_wal: "000000020000000100000001".to_string(),
+            finished_at_utc: utc(2, 10),
+            verified: true,
+        };
+        let mut wals_two_tls = wals.clone();
+        wals_two_tls.push(PgWalSegmentInfo {
+            file_name: "000000020000000100000001".to_string(),
+            path: "wal/tl2-only".to_string(),
+            archived_at_utc: utc(2, 10),
+            last_commit_utc: Some(utc(2, 10)),
+        });
+        let older_wins_coverage = resolve_pg_best_reachable_chain(
+            &[base.clone(), newer_shorter_tl2],
+            &wals_two_tls,
+            None,
+        )
+        .unwrap();
+        assert_eq!(older_wins_coverage.plan.base_backup.backup_id, "b1");
+        assert_eq!(older_wins_coverage.plan.covered_until_utc, utc(2, 45));
+
+        // Best-reachable intact chain with target == covered_until has NO limitation, while
+        // target > covered_until reports "exceeds latest covered".
+        let best_exact =
+            resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &wals, Some(utc(2, 45)))
+                .unwrap();
+        assert_eq!(best_exact.plan.covered_until_utc, utc(2, 45));
+        assert!(best_exact.limitation.is_none());
+        let best_past =
+            resolve_pg_best_reachable_chain(std::slice::from_ref(&base), &wals, Some(utc(4, 0)))
+                .unwrap();
+        assert!(
+            best_past
+                .limitation
+                .as_deref()
+                .is_some_and(|l| l.contains("exceeds latest covered"))
+        );
+
+        // Newer incomplete base backup (missing mandatory WAL) falls back to older intact base
+        // backup and emits a limitation warning.
+        let broken_newer_base = PgBaseBackupInfo {
+            backup_id: "b-newer-broken".to_string(),
+            path: "base-newer".to_string(),
+            timeline_id: 1,
+            start_wal: "000000010000000200000005".to_string(),
+            stop_wal: "000000010000000200000006".to_string(),
+            finished_at_utc: utc(3, 30),
+            verified: true,
+        };
+        let fallback_plan = resolve_pg_best_reachable_chain(
+            &[base.clone(), broken_newer_base.clone()],
+            &wals,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fallback_plan.plan.base_backup.backup_id, "b1");
+        assert!(
+            fallback_plan
+                .limitation
+                .as_deref()
+                .is_some_and(|l| l.contains("Newer PostgreSQL base backup is incomplete"))
+        );
+        // If ALL bases are broken, fail closed with WalGapDetected from the newest base.
+        assert!(matches!(
+            resolve_pg_best_reachable_chain(&[broken_newer_base], &wals, None),
+            Err(PgError::WalGapDetected { .. })
+        ));
+
+        // Tie-breaking: equal covered_until keeps the newer intact base (`b-tie-new`), and a
+        // gap-free older base beats an equal-coverage newer base that hit a post-stop gap!
+        let tie_older = PgBaseBackupInfo {
+            backup_id: "b-tie-old".to_string(),
+            path: "base-old".to_string(),
+            timeline_id: 1,
+            start_wal: "0000000100000001000000FE".to_string(),
+            stop_wal: "0000000100000001000000FF".to_string(),
+            finished_at_utc: utc(1, 50),
+            verified: true,
+        };
+        let tie_newer = PgBaseBackupInfo {
+            backup_id: "b-tie-new".to_string(),
+            path: "base-new".to_string(),
+            timeline_id: 1,
+            start_wal: "0000000100000001000000FE".to_string(),
+            stop_wal: "0000000100000001000000FF".to_string(),
+            finished_at_utc: utc(2, 0),
+            verified: true,
+        };
+        let tie_keep_newest =
+            resolve_pg_best_reachable_chain(&[tie_older.clone(), tie_newer], &wals[..2], None)
+                .unwrap();
+        assert_eq!(tie_keep_newest.plan.base_backup.backup_id, "b-tie-new");
+        let gap_newer_tl2 = PgBaseBackupInfo {
+            backup_id: "b-tl2-gapped".to_string(),
+            path: "base-tl2".to_string(),
+            timeline_id: 2,
+            start_wal: "000000020000000100000001".to_string(),
+            stop_wal: "000000020000000100000001".to_string(),
+            finished_at_utc: utc(2, 1),
+            verified: true,
+        };
+        let wals_tie_gap = vec![
+            wals[0].clone(),
+            wals[1].clone(),
+            PgWalSegmentInfo {
+                file_name: "000000020000000100000001".to_string(),
+                path: "wal/tl2-01".to_string(),
+                archived_at_utc: utc(2, 1),
+                last_commit_utc: Some(utc(2, 1)),
+            },
+            PgWalSegmentInfo {
+                file_name: "000000020000000100000003".to_string(),
+                path: "wal/tl2-03".to_string(),
+                archived_at_utc: utc(2, 5),
+                last_commit_utc: Some(utc(2, 5)),
+            },
+        ];
+        let tie_prefer_gap_free =
+            resolve_pg_best_reachable_chain(&[tie_older, gap_newer_tl2], &wals_tie_gap, None)
+                .unwrap();
+        assert_eq!(tie_prefer_gap_free.plan.base_backup.backup_id, "b-tie-old");
+        assert!(tie_prefer_gap_free.limitation.is_none());
+
+        // `extract_pg_pitr_chain_inputs`: ignores non-PG, non-pitr, DIFF, auxiliary logs, and
+        // incomplete FULLs; picks the newest `wal_segsize_bytes` deterministically.
+        let mk_m = |eng, kind, ts, pitr| db2worm_core::BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: db2worm_core::BackupId::new(),
+            engine: eng,
+            database_name: "pgdb".to_string(),
+            backup_kind: kind,
+            is_copy_only: false,
+            created_at_utc: ts,
+            created_at_epoch: ts.timestamp(),
+            archive_file_name: "a.7z".to_string(),
+            archive_size_bytes: 10,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "a.tar".to_string(),
+            original_size_bytes: 10,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 1000,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Verified,
+            mssql_lsn: None,
+            pg_globals_status: None,
+            tool_version: "1.0.0-rc.24".to_string(),
+            source_id: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+            worm_lock_until_utc: None,
+            pg_pitr: pitr,
+        };
+        let p_base = db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: Some("000000010000000100000001".to_string()),
+            stop_wal: Some("000000010000000100000002".to_string()),
+            wal_segment_name: None,
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(64 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: None,
+        };
+        let p_wal_old = db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000100000001".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: Some(utc(2, 0)),
+            total_uncompressed_bytes: None,
+        };
+        let p_aux = db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: None,
+            auxiliary_file_name: Some("00000001.history".to_string()),
+            wal_segsize_bytes: None,
+            last_commit_utc: None,
+            total_uncompressed_bytes: None,
+        };
+        let mut p_base_eq = p_base.clone();
+        p_base_eq.wal_segsize_bytes = Some(32 * 1024 * 1024);
+        let (ex_bases, ex_wals, ex_sz) = extract_pg_pitr_chain_inputs(&[
+            mk_m(
+                db2worm_core::DatabaseEngine::MsSql,
+                db2worm_core::BackupKind::Full,
+                utc(3, 0),
+                Some(p_base.clone()),
+            ),
+            mk_m(
+                db2worm_core::DatabaseEngine::PostgreSql,
+                db2worm_core::BackupKind::Full,
+                utc(2, 0),
+                None,
+            ),
+            mk_m(
+                db2worm_core::DatabaseEngine::PostgreSql,
+                db2worm_core::BackupKind::Diff,
+                utc(2, 5),
+                Some(p_wal_old.clone()),
+            ),
+            mk_m(
+                db2worm_core::DatabaseEngine::PostgreSql,
+                db2worm_core::BackupKind::Log,
+                utc(1, 50),
+                Some(p_wal_old),
+            ),
+            mk_m(
+                db2worm_core::DatabaseEngine::PostgreSql,
+                db2worm_core::BackupKind::Full,
+                utc(2, 10),
+                Some(p_base),
+            ),
+            mk_m(
+                db2worm_core::DatabaseEngine::PostgreSql,
+                db2worm_core::BackupKind::Full,
+                utc(2, 10),
+                Some(p_base_eq),
+            ),
+            mk_m(
+                db2worm_core::DatabaseEngine::PostgreSql,
+                db2worm_core::BackupKind::Log,
+                utc(2, 15),
+                Some(p_aux),
+            ),
+        ]);
+        assert_eq!(ex_bases.len(), 2);
+        assert_eq!(ex_wals.len(), 1);
+        assert_eq!(ex_sz, 64 * 1024 * 1024);
     }
 
     #[test]

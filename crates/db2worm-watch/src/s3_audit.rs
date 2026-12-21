@@ -2549,11 +2549,12 @@ mod tests {
         assert!(!rep_gap.healthy);
         assert_eq!(rep_gap.orphaned_archives, 1);
         assert!(
-            rep_gap
-                .problems
-                .iter()
-                .any(|p| p.contains("broken PostgreSQL PITR WAL chain")),
-            "expected PG PITR WAL gap alert, got {:?}",
+            rep_gap.problems.iter().any(|p| {
+                p.contains("broken PostgreSQL PITR WAL chain")
+                    && p.contains("Next step:")
+                    && p.contains(&format!("operation_id={}", rep_gap.operation_id))
+            }),
+            "expected actionable PG PITR WAL gap alert with operation_id, got {:?}",
             rep_gap.problems
         );
 

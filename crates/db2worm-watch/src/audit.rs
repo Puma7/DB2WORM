@@ -9,8 +9,7 @@ use db2worm_core::{
 };
 use db2worm_db_mssql::{BackupHeaderInfo, resolve_restore_chain};
 use db2worm_db_postgres::{
-    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgError, PgRestorePlan, PgWalSegmentInfo,
-    resolve_pg_pitr_chain_with_segsize,
+    PgError, PgRestorePlan, extract_pg_pitr_chain_inputs, resolve_pg_pitr_chain_with_segsize,
 };
 use db2worm_notify::{
     AlertDecision, AlertState, diff_max_age_minutes_in_window, plan_alert_transition,
@@ -1136,7 +1135,7 @@ pub(crate) fn evaluate_inventory_and_plan(
                 Ok(plan) => {
                     if now_utc - plan.covered_until_utc > Duration::hours(cfg.max_full_age_hours) {
                         problems.push(format!(
-                            "Database '{db}': PostgreSQL PITR chain stops at {}, exceeding max FULL age ({}h)",
+                            "Database '{db}': PostgreSQL PITR chain stops at {}, exceeding max FULL age ({}h). Next step: Trigger a fresh PostgreSQL pg_basebackup FULL and verify archive_command uploads to {target_label} (operation_id={op_id})",
                             plan.covered_until_utc.to_rfc3339(),
                             cfg.max_full_age_hours
                         ));
@@ -1146,7 +1145,7 @@ pub(crate) fn evaluate_inventory_and_plan(
                             > Duration::minutes(cfg.max_log_age_minutes)
                     {
                         problems.push(format!(
-                            "Database '{db}': PostgreSQL PITR commit coverage stops at {}, exceeding max LOG age ({} min)",
+                            "Database '{db}': PostgreSQL PITR commit coverage stops at {}, exceeding max LOG age ({} min). Next step: Verify PostgreSQL archive_command / `db2wormd archive-wal` delivery and inspect `pg_stat_archiver` (operation_id={op_id})",
                             plan.covered_until_utc.to_rfc3339(),
                             cfg.max_log_age_minutes
                         ));
@@ -1154,7 +1153,7 @@ pub(crate) fn evaluate_inventory_and_plan(
                 }
                 Err(err) => {
                     problems.push(format!(
-                        "Database '{db}': broken PostgreSQL PITR WAL chain: {err}"
+                        "Database '{db}': broken PostgreSQL PITR WAL chain: {err}. Next step: Run a fresh PostgreSQL pg_basebackup FULL to re-anchor PITR and inspect `pg_stat_archiver` / {target_label} WAL uploads (operation_id={op_id})"
                     ));
                 }
             }
@@ -1355,51 +1354,10 @@ fn manifest_to_mssql_header(m: &BackupManifest) -> Option<BackupHeaderInfo> {
 pub(crate) fn validate_pg_pitr_bucket(
     db_manifests: &[BackupManifest],
 ) -> Option<Result<PgRestorePlan, PgError>> {
-    let mut bases: Vec<PgBaseBackupInfo> = Vec::new();
-    let mut wals: Vec<PgWalSegmentInfo> = Vec::new();
-    let mut segsize_latest: Option<(DateTime<Utc>, u64)> = None;
-
-    for m in db_manifests {
-        if m.engine != DatabaseEngine::PostgreSql {
-            continue;
-        }
-        let Some(pitr) = m.pg_pitr.as_ref() else {
-            continue;
-        };
-        if let Some(sz) = pitr.wal_segsize_bytes
-            && segsize_latest.is_none_or(|(ts, _)| m.created_at_utc >= ts)
-        {
-            segsize_latest = Some((m.created_at_utc, sz));
-        }
-        if m.backup_kind == BackupKind::Full
-            && let (Some(start_wal), Some(stop_wal)) =
-                (pitr.start_wal.as_ref(), pitr.stop_wal.as_ref())
-        {
-            bases.push(PgBaseBackupInfo {
-                backup_id: m.backup_id.to_string(),
-                path: m.archive_file_name.clone(),
-                timeline_id: pitr.timeline_id,
-                start_wal: start_wal.clone(),
-                stop_wal: stop_wal.clone(),
-                finished_at_utc: m.created_at_utc,
-                verified: true,
-            });
-        } else if m.backup_kind == BackupKind::Log
-            && let Some(wal_name) = pitr.wal_segment_name.as_ref()
-        {
-            wals.push(PgWalSegmentInfo {
-                file_name: wal_name.clone(),
-                path: m.archive_file_name.clone(),
-                archived_at_utc: m.created_at_utc,
-                last_commit_utc: pitr.last_commit_utc,
-            });
-        }
-    }
-
+    let (bases, wals, segsize) = extract_pg_pitr_chain_inputs(db_manifests);
     if bases.is_empty() && wals.is_empty() {
         return None;
     }
-    let segsize = segsize_latest.map_or(DEFAULT_PG_WAL_SEGSIZE_BYTES, |(_, sz)| sz);
     Some(resolve_pg_pitr_chain_with_segsize(
         &bases, &wals, None, segsize,
     ))

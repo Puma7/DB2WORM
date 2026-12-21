@@ -324,9 +324,13 @@ pub fn build_database_chain_overview(
             let mut validation_set: Vec<BackupManifest> = Vec::with_capacity(1 + shared_wals.len());
             validation_set.push(full.clone());
             validation_set.extend(shared_wals.iter().map(|r| r.manifest.clone()));
-            match db2worm_restore::build_postgres_pitr_plan_from_manifests(&validation_set, None) {
-                Ok(plan) => {
-                    let selected_wal_paths: std::collections::HashSet<&str> = plan
+            match db2worm_restore::build_postgres_pitr_best_reachable_from_manifests(
+                &validation_set,
+                None,
+            ) {
+                Ok(best) => {
+                    let selected_wal_paths: std::collections::HashSet<&str> = best
+                        .plan
                         .wal_segments
                         .iter()
                         .map(|seg| seg.path.as_str())
@@ -341,7 +345,7 @@ pub fn build_database_chain_overview(
                         }
                     }
                     pg_plan_protection_members = Some(members);
-                    (plan.covered_until_utc, false)
+                    (best.plan.covered_until_utc, best.limitation.is_some())
                 }
                 Err(_) => (full.created_at_utc, true),
             }

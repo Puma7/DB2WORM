@@ -18,8 +18,8 @@ use db2worm_db_mssql::{
     quote_literal, resolve_best_reachable_chain, resolve_restore_chain,
 };
 use db2worm_db_postgres::{
-    DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgRestorePlan, PgWalSegmentInfo,
-    render_pg_pitr_auto_conf, resolve_pg_pitr_chain_with_segsize,
+    PgBestReachablePlan, PgRestorePlan, extract_pg_pitr_chain_inputs, render_pg_pitr_auto_conf,
+    resolve_pg_best_reachable_chain_with_segsize, resolve_pg_pitr_chain_with_segsize,
 };
 use db2worm_storage::{StorageBackend, TransferProgressCallback, join_rel, normalize_rel_path};
 use futures_util::stream::{self, StreamExt};
@@ -492,38 +492,22 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                 }
             }
             DatabaseEngine::PostgreSql => {
-                let pitr_res = has_postgres_pitr_manifests(&manifests)
-                    .then(|| build_postgres_pitr_plan_from_manifests(&manifests, None));
-                let logical_res = select_latest_postgres_manifest(&manifests, None).ok();
-                match (pitr_res, logical_res) {
-                    (Some(Ok(plan)), Some(logical)) => {
-                        if logical.created_at_utc > plan.covered_until_utc {
-                            (
-                                Some(logical.created_at_utc),
-                                None,
-                                logical.pg_globals_status.clone(),
-                            )
-                        } else {
-                            (Some(plan.covered_until_utc), None, None)
-                        }
+                match select_postgres_best_reachable_strategy(&manifests, None) {
+                    Ok((PgRestoreStrategy::PhysicalPitr(plan), lim)) => {
+                        (Some(plan.covered_until_utc), lim, None)
                     }
-                    (Some(Ok(plan)), None) => (Some(plan.covered_until_utc), None, None),
-                    (Some(Err(err)), Some(logical)) => (
+                    Ok((PgRestoreStrategy::LogicalDump(logical), lim)) => (
                         Some(logical.created_at_utc),
-                        Some(format!(
-                            "Physical PITR chain incomplete ({err}); logical pg_dump available"
-                        )),
+                        lim,
                         logical.pg_globals_status.clone(),
                     ),
-                    (Some(Err(err)), None) => (None, Some(err.to_string()), None),
-                    (None, Some(logical)) => (
-                        Some(logical.created_at_utc),
+                    Err(err) => (
                         None,
-                        logical.pg_globals_status.clone(),
-                    ),
-                    (None, None) => (
-                        None,
-                        Some("No PostgreSQL FULL dump found".to_string()),
+                        Some(if has_postgres_pitr_manifests(&manifests) {
+                            err.to_string()
+                        } else {
+                            "No PostgreSQL FULL dump found".to_string()
+                        }),
                         None,
                     ),
                 }
@@ -1397,49 +1381,21 @@ pub fn build_postgres_pitr_plan_from_manifests(
     manifests: &[BackupManifest],
     target_utc: Option<DateTime<Utc>>,
 ) -> Result<PgRestorePlan, RestoreError> {
-    let mut bases = Vec::new();
-    let mut wals = Vec::new();
-    let mut segsize = DEFAULT_PG_WAL_SEGSIZE_BYTES;
-    for m in manifests {
-        if m.engine != DatabaseEngine::PostgreSql {
-            continue;
-        }
-        let Some(pitr) = &m.pg_pitr else {
-            continue;
-        };
-        if let Some(sz) = pitr.wal_segsize_bytes {
-            segsize = sz;
-        }
-        match m.backup_kind {
-            BackupKind::Full => {
-                if let (Some(start_wal), Some(stop_wal)) =
-                    (pitr.start_wal.as_ref(), pitr.stop_wal.as_ref())
-                {
-                    bases.push(PgBaseBackupInfo {
-                        backup_id: m.backup_id.to_string(),
-                        path: m.archive_file_name.clone(),
-                        timeline_id: pitr.timeline_id,
-                        start_wal: start_wal.clone(),
-                        stop_wal: stop_wal.clone(),
-                        finished_at_utc: m.created_at_utc,
-                        verified: true,
-                    });
-                }
-            }
-            BackupKind::Log => {
-                if let Some(wal_name) = pitr.wal_segment_name.as_ref() {
-                    wals.push(PgWalSegmentInfo {
-                        file_name: wal_name.clone(),
-                        path: m.archive_file_name.clone(),
-                        archived_at_utc: m.created_at_utc,
-                        last_commit_utc: pitr.last_commit_utc,
-                    });
-                }
-            }
-            BackupKind::Diff => {}
-        }
-    }
+    let (bases, wals, segsize) = extract_pg_pitr_chain_inputs(manifests);
     Ok(resolve_pg_pitr_chain_with_segsize(
+        &bases, &wals, target_utc, segsize,
+    )?)
+}
+
+/// Resolves the best reachable consistent PostgreSQL physical PITR prefix directly from WORM
+/// manifests, stopping honestly before any post-base WAL gap or falling back to an older intact
+/// base backup and returning the exact `limitation` diagnostic.
+pub fn build_postgres_pitr_best_reachable_from_manifests(
+    manifests: &[BackupManifest],
+    target_utc: Option<DateTime<Utc>>,
+) -> Result<PgBestReachablePlan, RestoreError> {
+    let (bases, wals, segsize) = extract_pg_pitr_chain_inputs(manifests);
+    Ok(resolve_pg_best_reachable_chain_with_segsize(
         &bases, &wals, target_utc, segsize,
     )?)
 }
@@ -1453,8 +1409,8 @@ pub enum PgRestoreStrategy<'a> {
     LogicalDump(&'a BackupManifest),
 }
 
-/// Chooses between physical `pg_basebackup` + WAL PITR and logical `pg_dump` FULL snapshots on
-/// pure or mixed PostgreSQL timelines based on `target_utc` and intact coverage.
+/// Chooses between strict physical `pg_basebackup` + WAL PITR and logical `pg_dump` FULL snapshots
+/// on pure or mixed PostgreSQL timelines based on `target_utc` and intact coverage.
 pub fn select_postgres_restore_strategy(
     manifests: &[BackupManifest],
     target_utc: Option<DateTime<Utc>>,
@@ -1474,6 +1430,39 @@ pub fn select_postgres_restore_strategy(
         (Some(Err(_)), Ok(logical_m)) => Ok(PgRestoreStrategy::LogicalDump(logical_m)),
         (Some(Err(pitr_err)), Err(_)) => Err(pitr_err),
         (None, Ok(logical_m)) => Ok(PgRestoreStrategy::LogicalDump(logical_m)),
+        (None, Err(logical_err)) => Err(logical_err),
+    }
+}
+
+/// Best-reachable counterpart to [`select_postgres_restore_strategy`] shared by timeline
+/// reconstruction and `db2worm-restore prepare --latest-reachable`: preserves intact physical
+/// PITR prefixes before post-base WAL gaps and surfaces any gap/fallback as `Some(limitation)`.
+pub fn select_postgres_best_reachable_strategy(
+    manifests: &[BackupManifest],
+    target_utc: Option<DateTime<Utc>>,
+) -> Result<(PgRestoreStrategy<'_>, Option<String>), RestoreError> {
+    let physical = has_postgres_pitr_manifests(manifests)
+        .then(|| build_postgres_pitr_best_reachable_from_manifests(manifests, target_utc));
+    let logical = select_latest_postgres_manifest(manifests, target_utc);
+    match (physical, logical) {
+        (Some(Ok(best)), Ok(logical_m)) => {
+            if logical_m.created_at_utc > best.plan.covered_until_utc {
+                Ok((PgRestoreStrategy::LogicalDump(logical_m), None))
+            } else {
+                Ok((PgRestoreStrategy::PhysicalPitr(best.plan), best.limitation))
+            }
+        }
+        (Some(Ok(best)), Err(_)) => {
+            Ok((PgRestoreStrategy::PhysicalPitr(best.plan), best.limitation))
+        }
+        (Some(Err(err)), Ok(logical_m)) => Ok((
+            PgRestoreStrategy::LogicalDump(logical_m),
+            Some(format!(
+                "Physical PITR chain incomplete ({err}); logical pg_dump available"
+            )),
+        )),
+        (Some(Err(pitr_err)), Err(_)) => Err(pitr_err),
+        (None, Ok(logical_m)) => Ok((PgRestoreStrategy::LogicalDump(logical_m), None)),
         (None, Err(logical_err)) => Err(logical_err),
     }
 }
@@ -4142,6 +4131,50 @@ mod tests {
             Some(db2worm_core::PgGlobalsStatus::Included)
         );
         std::fs::remove_file(full_dir.join(logical_newer.manifest_file_name())).unwrap();
+
+        // Post-base WAL gap: mandatory WAL1 + WAL2 present, WAL3 missing, WAL4 detached ->
+        // strict plan rejects with WalGapDetected, while best-reachable strategy recovers through
+        // WAL2 (t2) with an explicit limitation!
+        let mut m_wal4_detached = m_wal2.clone();
+        m_wal4_detached.backup_id = BackupId::new();
+        m_wal4_detached.archive_file_name = "wal4.7z".to_string();
+        m_wal4_detached.original_file_name = "000000010000000000000004".to_string();
+        m_wal4_detached.created_at_utc = t3;
+        m_wal4_detached.created_at_epoch = t3.timestamp();
+        m_wal4_detached.pg_pitr = Some(db2worm_core::PgPitrMetadata {
+            timeline_id: 1,
+            start_wal: None,
+            stop_wal: None,
+            wal_segment_name: Some("000000010000000000000004".to_string()),
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: Some(t3),
+            total_uncompressed_bytes: None,
+        });
+        let post_gap_set = [
+            m_base.clone(),
+            m_wal1.clone(),
+            m_wal2.clone(),
+            m_wal4_detached,
+        ];
+        assert!(build_postgres_pitr_plan_from_manifests(&post_gap_set, None).is_err());
+        let best_post_gap =
+            build_postgres_pitr_best_reachable_from_manifests(&post_gap_set, None).unwrap();
+        assert_eq!(best_post_gap.plan.covered_until_utc, t2);
+        assert_eq!(best_post_gap.plan.wal_segments.len(), 2);
+        assert!(
+            best_post_gap
+                .limitation
+                .as_deref()
+                .is_some_and(|l| l.contains("WAL gap detected"))
+        );
+        let (best_strat, best_lim) =
+            select_postgres_best_reachable_strategy(&post_gap_set, None).unwrap();
+        assert!(matches!(
+            best_strat,
+            PgRestoreStrategy::PhysicalPitr(p) if p.covered_until_utc == t2
+        ));
+        assert!(best_lim.as_deref().is_some_and(|l| l.contains("WAL gap")));
 
         // Plan & stage full PITR kit (including WAL gap error check when WAL1 missing)
         let broken_plan =

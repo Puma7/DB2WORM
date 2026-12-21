@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use db2worm_core::{BackupKind, BackupManifest, DatabaseEngine};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PgError;
 
 /// Default PostgreSQL WAL segment size (16 MiB).
 pub const DEFAULT_PG_WAL_SEGSIZE_BYTES: u64 = 16 * 1024 * 1024;
+type WalCoords = (u32, u32, u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PgBaseBackupInfo {
@@ -38,6 +40,73 @@ pub struct PgRestorePlan {
     pub target_utc: Option<DateTime<Utc>>,
     /// True only when commit timestamps confirm coverage beyond the base backup finish boundary (#19).
     pub commit_coverage_verified: bool,
+}
+
+/// Best reachable consistent PostgreSQL physical PITR recovery point (stopping honestly before
+/// any post-base WAL gap or falling back to an older intact base backup when a newer base backup
+/// is missing mandatory `start_wal..=stop_wal` segments), accompanied by an explicit `limitation`
+/// diagnostic whenever a gap, fallback, or unreached target constrained recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgBestReachablePlan {
+    pub plan: PgRestorePlan,
+    pub limitation: Option<String>,
+}
+
+/// Extracts PostgreSQL physical PITR chain inputs `(bases, wals, wal_segsize_bytes)` directly from
+/// a slice of `BackupManifest`s so catalog, watcher, restore, and daemon status share one
+/// deterministic Single Source of Truth.
+#[must_use]
+pub fn extract_pg_pitr_chain_inputs(
+    manifests: &[BackupManifest],
+) -> (Vec<PgBaseBackupInfo>, Vec<PgWalSegmentInfo>, u64) {
+    let mut bases = Vec::new();
+    let mut wals = Vec::new();
+    let mut segsize_latest: Option<(DateTime<Utc>, u64)> = None;
+
+    for m in manifests {
+        if m.engine != DatabaseEngine::PostgreSql {
+            continue;
+        }
+        let Some(pitr) = m.pg_pitr.as_ref() else {
+            continue;
+        };
+        if let Some(sz) = pitr.wal_segsize_bytes
+            && segsize_latest.is_none_or(|(ts, _)| m.created_at_utc > ts)
+        {
+            segsize_latest = Some((m.created_at_utc, sz));
+        }
+        match m.backup_kind {
+            BackupKind::Full => {
+                if let (Some(start_wal), Some(stop_wal)) =
+                    (pitr.start_wal.as_ref(), pitr.stop_wal.as_ref())
+                {
+                    bases.push(PgBaseBackupInfo {
+                        backup_id: m.backup_id.to_string(),
+                        path: m.archive_file_name.clone(),
+                        timeline_id: pitr.timeline_id,
+                        start_wal: start_wal.clone(),
+                        stop_wal: stop_wal.clone(),
+                        finished_at_utc: m.created_at_utc,
+                        verified: true,
+                    });
+                }
+            }
+            BackupKind::Log => {
+                if let Some(wal_name) = pitr.wal_segment_name.as_ref() {
+                    wals.push(PgWalSegmentInfo {
+                        file_name: wal_name.clone(),
+                        path: m.archive_file_name.clone(),
+                        archived_at_utc: m.created_at_utc,
+                        last_commit_utc: pitr.last_commit_utc,
+                    });
+                }
+            }
+            BackupKind::Diff => {}
+        }
+    }
+
+    let segsize = segsize_latest.map_or(DEFAULT_PG_WAL_SEGSIZE_BYTES, |(_, sz)| sz);
+    (bases, wals, segsize)
 }
 
 /// Parses a standard 24-hex-digit PostgreSQL WAL segment filename (`TTTTTTTTLLLLLLLLSSSSSSSS`).
@@ -105,39 +174,23 @@ pub fn resolve_pg_pitr_chain(
     )
 }
 
-/// Resolves a gap-free PostgreSQL physical PITR chain honoring a custom `wal_segsize_bytes`
-/// (e.g., 64 MiB or 1 GiB) and setting `commit_coverage_verified` only from commits strictly
-/// beyond `base.finished_at_utc` (#36).
-pub fn resolve_pg_pitr_chain_with_segsize(
-    base_backups: &[PgBaseBackupInfo],
-    wal_segments: &[PgWalSegmentInfo],
+/// Shared base+WAL walker used by both strict PITR resolution and best-reachable prefix selection.
+/// Returns `(plan, post_stop_gap)` where `post_stop_gap` is `Some((expected_wal, next_available_wal))`
+/// whenever a detached WAL exists beyond a gap after `stop_wal`.
+fn walk_pg_base_chain(
+    base: &PgBaseBackupInfo,
+    wal_by_coords: &HashMap<WalCoords, &PgWalSegmentInfo>,
+    timeline_wals: &[(WalCoords, &PgWalSegmentInfo)],
+    total_wal_count: usize,
     target_utc: Option<DateTime<Utc>>,
+    limit: DateTime<Utc>,
     wal_segsize_bytes: u64,
-) -> Result<PgRestorePlan, PgError> {
-    let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
-
-    let base = base_backups
-        .iter()
-        .filter(|b| b.verified && b.finished_at_utc <= limit)
-        .max_by_key(|b| b.finished_at_utc)
-        .ok_or(PgError::NoBaseBackupFound)?;
-
+) -> Result<(PgRestorePlan, Option<(String, String)>), PgError> {
     let (start_tl, start_log, start_seg) = parse_wal_filename(&base.start_wal)?;
     let (stop_tl, stop_log, stop_seg) = parse_wal_filename(&base.stop_wal)?;
     if start_tl != base.timeline_id || stop_tl != base.timeline_id {
         return Err(PgError::InvalidWalFilename(base.start_wal.clone()));
     }
-
-    let mut wal_by_coords: HashMap<(u32, u32, u32), &PgWalSegmentInfo> = HashMap::new();
-    let mut timeline_wals: Vec<((u32, u32, u32), &PgWalSegmentInfo)> = Vec::new();
-    for wal in wal_segments {
-        let coords = parse_wal_filename(&wal.file_name)?;
-        if coords.0 == base.timeline_id {
-            wal_by_coords.insert(coords, wal);
-            timeline_wals.push((coords, wal));
-        }
-    }
-    timeline_wals.sort_by_key(|(coords, _)| *coords);
 
     let mut chosen = Vec::new();
     let mut cur = (start_tl, start_log, start_seg);
@@ -146,7 +199,7 @@ pub fn resolve_pg_pitr_chain_with_segsize(
 
     // 1) Require every WAL segment from start_wal through stop_wal (mandatory for consistent basebackup recovery).
     let mut reached_stop = false;
-    for _ in 0..=wal_segments.len() {
+    for _ in 0..=total_wal_count {
         let Some(seg) = wal_by_coords.get(&cur) else {
             let next_avail = timeline_wals
                 .iter()
@@ -180,8 +233,9 @@ pub fn resolve_pg_pitr_chain_with_segsize(
     }
 
     // 2) Walk contiguous WAL segments beyond stop_wal up to limit (or latest contiguous WAL).
+    let mut post_gap: Option<(String, String)> = None;
     let mut next_cur = next_wal_coords_with_segsize(cur.0, cur.1, cur.2, wal_segsize_bytes);
-    for _ in 0..=wal_segments.len() {
+    for _ in 0..=total_wal_count {
         if covered_until >= limit {
             break;
         }
@@ -198,32 +252,220 @@ pub fn resolve_pg_pitr_chain_with_segsize(
         } else {
             if let Some((_, detached)) = timeline_wals.iter().find(|(c, _)| next_cur.cmp(c).is_lt())
             {
-                return Err(PgError::WalGapDetected {
-                    timeline: base.timeline_id,
-                    expected: format_wal_filename(next_cur.0, next_cur.1, next_cur.2),
-                    next_available: detached.file_name.clone(),
-                });
+                post_gap = Some((
+                    format_wal_filename(next_cur.0, next_cur.1, next_cur.2),
+                    detached.file_name.clone(),
+                ));
             }
             break;
         }
     }
 
+    Ok((
+        PgRestorePlan {
+            base_backup: base.clone(),
+            wal_segments: chosen,
+            covered_until_utc: covered_until,
+            target_utc,
+            commit_coverage_verified: any_commit_ts || target_utc == Some(base.finished_at_utc),
+        },
+        post_gap,
+    ))
+}
+
+/// Resolves a gap-free PostgreSQL physical PITR chain honoring a custom `wal_segsize_bytes`
+/// (e.g., 64 MiB or 1 GiB) and setting `commit_coverage_verified` only from commits strictly
+/// beyond `base.finished_at_utc` (#36).
+pub fn resolve_pg_pitr_chain_with_segsize(
+    base_backups: &[PgBaseBackupInfo],
+    wal_segments: &[PgWalSegmentInfo],
+    target_utc: Option<DateTime<Utc>>,
+    wal_segsize_bytes: u64,
+) -> Result<PgRestorePlan, PgError> {
+    let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
+
+    let base = base_backups
+        .iter()
+        .filter(|b| b.verified && b.finished_at_utc <= limit)
+        .max_by_key(|b| b.finished_at_utc)
+        .ok_or(PgError::NoBaseBackupFound)?;
+
+    let mut wal_by_coords: HashMap<(u32, u32, u32), &PgWalSegmentInfo> = HashMap::new();
+    let mut timeline_wals: Vec<((u32, u32, u32), &PgWalSegmentInfo)> = Vec::new();
+    for wal in wal_segments {
+        let coords = parse_wal_filename(&wal.file_name)?;
+        if coords.0 == base.timeline_id {
+            wal_by_coords.insert(coords, wal);
+            timeline_wals.push((coords, wal));
+        }
+    }
+    timeline_wals.sort_by_key(|(coords, _)| *coords);
+
+    let (plan, post_gap) = walk_pg_base_chain(
+        base,
+        &wal_by_coords,
+        &timeline_wals,
+        wal_segments.len(),
+        target_utc,
+        limit,
+        wal_segsize_bytes,
+    )?;
+
+    if let Some((expected, next_available)) = post_gap {
+        return Err(PgError::WalGapDetected {
+            timeline: base.timeline_id,
+            expected,
+            next_available,
+        });
+    }
+
     if let Some(requested) = target_utc
-        && covered_until < requested
+        && plan.covered_until_utc < requested
     {
         return Err(PgError::TargetTimeNotCovered {
-            covered_until: covered_until.to_rfc3339(),
+            covered_until: plan.covered_until_utc.to_rfc3339(),
             requested: requested.to_rfc3339(),
         });
     }
 
-    Ok(PgRestorePlan {
-        base_backup: base.clone(),
-        wal_segments: chosen,
-        covered_until_utc: covered_until,
+    Ok(plan)
+}
+
+/// Resolves the best reachable consistent PostgreSQL physical PITR prefix using the standard
+/// 16 MiB WAL segment size.
+pub fn resolve_pg_best_reachable_chain(
+    base_backups: &[PgBaseBackupInfo],
+    wal_segments: &[PgWalSegmentInfo],
+    target_utc: Option<DateTime<Utc>>,
+) -> Result<PgBestReachablePlan, PgError> {
+    resolve_pg_best_reachable_chain_with_segsize(
+        base_backups,
+        wal_segments,
         target_utc,
-        commit_coverage_verified: any_commit_ts || target_utc == Some(base.finished_at_utc),
-    })
+        DEFAULT_PG_WAL_SEGSIZE_BYTES,
+    )
+}
+
+/// Single-Source-of-Truth best-reachable PostgreSQL physical PITR resolver shared by catalog
+/// summaries, WORM timeline reconstruction, daemon chain overview, and `--latest-reachable`
+/// restores:
+/// - Fails closed on any base backup missing its mandatory `start_wal..=stop_wal` consistency span.
+/// - Stops honestly before any post-`stop_wal` WAL gap and falls back to an older intact base
+///   backup when a newer base backup is incomplete, surfacing the exact cause in `limitation`.
+pub fn resolve_pg_best_reachable_chain_with_segsize(
+    base_backups: &[PgBaseBackupInfo],
+    wal_segments: &[PgWalSegmentInfo],
+    target_utc: Option<DateTime<Utc>>,
+    wal_segsize_bytes: u64,
+) -> Result<PgBestReachablePlan, PgError> {
+    let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
+    let mut eligible_bases: Vec<&PgBaseBackupInfo> = base_backups
+        .iter()
+        .filter(|b| b.verified && b.finished_at_utc <= limit)
+        .collect();
+    if eligible_bases.is_empty() {
+        return Err(PgError::NoBaseBackupFound);
+    }
+    eligible_bases.sort_by_key(|b| std::cmp::Reverse(b.finished_at_utc));
+
+    let mut wal_by_coords_by_tl: HashMap<u32, HashMap<WalCoords, &PgWalSegmentInfo>> =
+        HashMap::new();
+    let mut timeline_wals_by_tl: HashMap<u32, Vec<(WalCoords, &PgWalSegmentInfo)>> = HashMap::new();
+    for wal in wal_segments {
+        let coords = parse_wal_filename(&wal.file_name)?;
+        wal_by_coords_by_tl
+            .entry(coords.0)
+            .or_default()
+            .insert(coords, wal);
+        timeline_wals_by_tl
+            .entry(coords.0)
+            .or_default()
+            .push((coords, wal));
+    }
+    for list in timeline_wals_by_tl.values_mut() {
+        list.sort_by_key(|(coords, _)| *coords);
+    }
+
+    let empty_map: HashMap<(u32, u32, u32), &PgWalSegmentInfo> = HashMap::new();
+    let mut best: Option<(PgRestorePlan, Option<(String, String)>)> = None;
+    let mut first_base_err: Option<PgError> = None;
+
+    for base in eligible_bases {
+        let wal_map = wal_by_coords_by_tl
+            .get(&base.timeline_id)
+            .unwrap_or(&empty_map);
+        let tl_wals = timeline_wals_by_tl
+            .get(&base.timeline_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match walk_pg_base_chain(
+            base,
+            wal_map,
+            tl_wals,
+            wal_segments.len(),
+            target_utc,
+            limit,
+            wal_segsize_bytes,
+        ) {
+            Ok((plan, post_gap)) => {
+                let replace = match &best {
+                    None => true,
+                    Some((cur_plan, cur_gap)) => {
+                        plan.covered_until_utc > cur_plan.covered_until_utc
+                            || (plan.covered_until_utc == cur_plan.covered_until_utc
+                                && post_gap.is_none()
+                                && cur_gap.is_some())
+                    }
+                };
+                if replace {
+                    best = Some((plan, post_gap));
+                }
+            }
+            Err(err) => {
+                if first_base_err.is_none() {
+                    first_base_err = Some(err);
+                }
+            }
+        }
+    }
+
+    let Some((plan, post_gap)) = best else {
+        return Err(first_base_err.unwrap_or(PgError::NoBaseBackupFound));
+    };
+
+    let limitation = if let Some(req) = target_utc
+        && plan.covered_until_utc < req
+    {
+        match post_gap {
+            Some((expected, detached)) => Some(format!(
+                "WAL gap detected on timeline {} (expected {expected}, next available {detached}); best reachable PITR point is {} (before requested {})",
+                plan.base_backup.timeline_id,
+                plan.covered_until_utc.to_rfc3339(),
+                req.to_rfc3339()
+            )),
+            None => Some(format!(
+                "Requested target {} exceeds latest covered PITR point {}",
+                req.to_rfc3339(),
+                plan.covered_until_utc.to_rfc3339()
+            )),
+        }
+    } else if let Some((expected, detached)) = post_gap {
+        Some(format!(
+            "WAL gap detected on timeline {} (expected {expected}, next available {detached}); best reachable PITR point is {}",
+            plan.base_backup.timeline_id,
+            plan.covered_until_utc.to_rfc3339()
+        ))
+    } else if let Some(newer_err) = first_base_err {
+        Some(format!(
+            "Newer PostgreSQL base backup is incomplete ({newer_err}); falling back to intact base backup '{}' covering up to {}",
+            plan.base_backup.backup_id,
+            plan.covered_until_utc.to_rfc3339()
+        ))
+    } else {
+        None
+    };
+
+    Ok(PgBestReachablePlan { plan, limitation })
 }
 
 const MIN_PG_WAL_SEGSIZE_BYTES: u64 = 1024 * 1024;
