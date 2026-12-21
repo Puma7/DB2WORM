@@ -28,6 +28,8 @@ env:
   DB2WORM_PG_PASSWORD: "Db2Worm_Pg!2026"
   DB2WORM_MSSQL_PASSWORD: "Db2Worm_Test!2026"
   DB2WORM_SMB_PASSWORD: "Db2Worm_Smb!2026"
+  DB2WORM_S3_ACCESS_KEY: "db2wormci"
+  DB2WORM_S3_SECRET_KEY: "Db2Worm_S3_Secret!2026"
   SEVENZIP_VERSION: "26.06"
   SEVENZIP_WIN_URL: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi
   SEVENZIP_WIN_SHA256: 6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f
@@ -200,6 +202,373 @@ jobs:
           ROW="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest -tAc "SELECT marker FROM integration_check WHERE id = 1;")"
           test "${ROW}" = "db2worm-verified-row"
           echo "PostgreSQL 17 native backup + LiveDbRestoreVerifier + foreign guard + portable restore PASSED"
+
+  s3-object-lock-native-roundtrip:
+    name: Native S3 Object Lock (TLS Compliance WORM) + PostgreSQL 17 + Recovery Sheet & /metrics Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17.2-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: Db2Worm_Pg!2026
+          POSTGRES_DB: db2worm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d db2worm_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install PostgreSQL 17 client tools & 7-Zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends 7zip curl ca-certificates gnupg openssl
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-17
+          pg_dump --version
+          7z i | head -n 5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Restore Cargo registry and debug build cache from main
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: workspace-debug
+          save-if: false
+
+      - name: Build daemon & restore binaries
+        run: cargo build --locked -p db2worm-daemon -p db2worm-restore
+
+      - name: Run Native HTTPS S3 Object Lock (COMPLIANCE) backup, 403 delete refusal, restore, recovery-sheet & /metrics gate
+        run: |
+          set -euo pipefail
+          WORKDIR="$(mktemp -d)"
+          DAEMON_PID=""
+          cleanup() {
+            if [ -n "${DAEMON_PID}" ]; then
+              kill "${DAEMON_PID}" 2>/dev/null || true
+              wait "${DAEMON_PID}" 2>/dev/null || true
+            fi
+            docker rm -f db2worm-ci-s3 >/dev/null 2>&1 || true
+            rm -rf "${WORKDIR}" || true
+          }
+          trap cleanup EXIT
+
+          mkdir -p "${WORKDIR}/certs" "${WORKDIR}/s3-data" "${WORKDIR}/s3-versioning" "${WORKDIR}/data" "${WORKDIR}/restore-out"
+          chmod 0777 "${WORKDIR}/s3-data" "${WORKDIR}/s3-versioning"
+
+          # 1) Generate ephemeral CI Root CA + server TLS certificate (real HTTPS TLS, never allow_insecure_http)
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout "${WORKDIR}/certs/ca.key" \
+            -out "${WORKDIR}/certs/ca.crt" \
+            -days 2 -subj "/CN=DB2WORM CI Root CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout "${WORKDIR}/certs/server.key" \
+            -out "${WORKDIR}/certs/server.csr" \
+            -subj "/CN=localhost"
+          cat > "${WORKDIR}/certs/server.ext" <<'EOF'
+          basicConstraints=CA:FALSE
+          keyUsage=digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectAltName=IP:127.0.0.1,DNS:localhost
+          EOF
+          openssl x509 -req -in "${WORKDIR}/certs/server.csr" \
+            -CA "${WORKDIR}/certs/ca.crt" -CAkey "${WORKDIR}/certs/ca.key" -CAcreateserial \
+            -out "${WORKDIR}/certs/server.crt" -days 2 -extfile "${WORKDIR}/certs/server.ext"
+          chmod 0644 "${WORKDIR}/certs/ca.crt" "${WORKDIR}/certs/server.crt" "${WORKDIR}/certs/server.key"
+
+          # 2) Boot pinned Versity S3 Gateway v1.12.0 with HTTPS TLS + POSIX versioning/Object Lock
+          docker run -d --name db2worm-ci-s3 \
+            -p 127.0.0.1:9000:9000 \
+            -e ROOT_ACCESS_KEY="${DB2WORM_S3_ACCESS_KEY}" \
+            -e ROOT_SECRET_KEY="${DB2WORM_S3_SECRET_KEY}" \
+            -v "${WORKDIR}/s3-data:/data" \
+            -v "${WORKDIR}/s3-versioning:/versioning" \
+            -v "${WORKDIR}/certs:/certs:ro" \
+            versity/versitygw:v1.12.0 \
+            --port :9000 \
+            --cert /certs/server.crt \
+            --key /certs/server.key \
+            posix --versioning-dir /versioning /data
+
+          S3_READY=0
+          for _ in $(seq 1 30); do
+            if python3 - "${WORKDIR}/certs/ca.crt" <<'PY' 2>/dev/null; then
+          import socket, ssl, sys
+          ctx = ssl.create_default_context(cafile=sys.argv[1])
+          with socket.create_connection(("127.0.0.1", 9000), timeout=2) as sock:
+              with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as tls:
+                  tls.getpeercert()
+          PY
+              S3_READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${S3_READY}" -ne 1 ]; then
+            docker logs db2worm-ci-s3 || true
+            echo "ERROR: Versity S3 Gateway TLS endpoint did not become ready on https://127.0.0.1:9000" >&2
+            exit 1
+          fi
+
+          # 3) Create Object-Lock-enabled bucket `db2worm-worm` using pure-stdlib SigV4 over verified HTTPS
+          python3 - "${WORKDIR}/certs/ca.crt" <<'PY'
+          import datetime, hashlib, hmac, os, ssl, sys, urllib.error, urllib.request
+
+          cafile = sys.argv[1]
+          ak = os.environ["DB2WORM_S3_ACCESS_KEY"]
+          sk = os.environ["DB2WORM_S3_SECRET_KEY"]
+          region = "us-east-1"
+
+          def sign_and_send(method, path, query="", extra_headers=None):
+              extra = {k.lower(): v for k, v in (extra_headers or {}).items()}
+              now = datetime.datetime.now(datetime.timezone.utc)
+              amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+              datestamp = now.strftime("%Y%m%d")
+              payload_hash = hashlib.sha256(b"").hexdigest()
+              headers = {"host": "127.0.0.1:9000", "x-amz-content-sha256": payload_hash, "x-amz-date": amz_date}
+              headers.update(extra)
+              signed_keys = sorted(headers.keys())
+              canon_headers = "".join(f"{k}:{headers[k].strip()}\n" for k in signed_keys)
+              signed_headers = ";".join(signed_keys)
+              canon_req = f"{method}\n{path}\n{query}\n{canon_headers}\n{signed_headers}\n{payload_hash}"
+              scope = f"{datestamp}/{region}/s3/aws4_request"
+              sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canon_req.encode()).hexdigest()}"
+              def h(key, msg): return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+              k_sign = h(h(h(h(("AWS4" + sk).encode(), datestamp), region), "s3"), "aws4_request")
+              sig = hmac.new(k_sign, sts.encode(), hashlib.sha256).hexdigest()
+              headers["authorization"] = f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+              url = f"https://127.0.0.1:9000{path}" + (f"?{query}" if query else "")
+              req = urllib.request.Request(url, method=method, headers=headers)
+              ctx = ssl.create_default_context(cafile=cafile)
+              try:
+                  with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+                      return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  return e.code, dict(e.headers), e.read().decode("utf-8", "replace")
+
+          status, _, body = sign_and_send("PUT", "/db2worm-worm", "", {"x-amz-bucket-object-lock-enabled": "true"})
+          assert status in (200, 204), f"CreateBucket with Object Lock failed: HTTP {status}: {body}"
+          print("Created S3 Object-Lock-enabled bucket /db2worm-worm (HTTP", status, ")")
+          PY
+
+          # 4) Seed PostgreSQL 17 database and configure DB2WORM for HTTPS S3 Object Lock COMPLIANCE
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test \
+            -c "CREATE TABLE s3_worm_check (id INT PRIMARY KEY, marker TEXT NOT NULL); INSERT INTO s3_worm_check VALUES (1, 'db2worm-s3-worm-verified');"
+
+          cat > "${WORKDIR}/db2worm.toml" <<EOF
+          bind_addr = "127.0.0.1:18742"
+          locale = "en"
+          theme = "light"
+          data_dir = "${WORKDIR}/data"
+          mode = "production"
+          encrypt_archives = true
+          recovery_key_confirmed = true
+          network_profile = "offline_lan"
+
+          [server]
+          server_name = "ci-s3-worm-node"
+          min_free_disk_gb = 1
+
+          [storage]
+          target_id = "ci-s3-worm"
+          vendor_profile = "s3_object_lock"
+          s3_endpoint = "https://127.0.0.1:9000"
+          s3_region = "us-east-1"
+          s3_bucket = "db2worm-worm"
+          s3_object_lock_mode = "COMPLIANCE"
+          s3_ca_cert_path = "${WORKDIR}/certs/ca.crt"
+          subdir = "DB2WORM"
+          quota_gb = 100
+          retention_days = 35
+          worm_lock_days = 1
+
+          [[connections]]
+          id = "pg-s3"
+          name = "CI PostgreSQL 17 S3"
+          engine = "postgresql"
+          host = "127.0.0.1"
+          port = 5432
+          username = "postgres"
+          password_env = "DB2WORM_PG_PASSWORD"
+          encrypt_connection = false
+          enabled = true
+
+          [[jobs]]
+          id = "job-pg-s3"
+          name = "CI PostgreSQL S3 Object Lock Backup"
+          enabled = true
+          connection_id = "pg-s3"
+          selection_mode = "selected"
+          selected_databases = ["db2worm_test"]
+
+          [schedule]
+          full_hour_utc = 1
+          full_minute_utc = 5
+          diff_start_hour_utc = 5
+          diff_end_hour_utc = 21
+          diff_interval_hours = 4
+          diff_minute_utc = 5
+          log_interval_minutes = 10
+          log_offset_minute = 5
+          restore_test_weekday = 7
+          restore_test_hour_utc = 6
+          restore_test_minute_utc = 5
+
+          [notify]
+          reminder_hours = 6
+          EOF
+
+          # 5) Doctor + test-storage probe + real FULL backup onto S3 Compliance Object Lock
+          ./target/debug/db2wormd doctor --config "${WORKDIR}/db2worm.toml"
+          ./target/debug/db2wormd test-storage --config "${WORKDIR}/db2worm.toml"
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --job job-pg-s3 --action full
+
+          # 6) Verify catalog recorded `verified` WORM level + prove live S3 HEAD lock headers & 403 AccessDenied DELETE refusal!
+          python3 - "${WORKDIR}/data/catalog.db" "${WORKDIR}/certs/ca.crt" <<'PY'
+          import datetime, hashlib, hmac, json, os, sqlite3, ssl, sys, urllib.error, urllib.parse, urllib.request
+          import xml.etree.ElementTree as ET
+
+          db_path, cafile = sys.argv[1], sys.argv[2]
+          con = sqlite3.connect(db_path)
+          row = con.execute("SELECT rel_path, verified_worm_level FROM backups WHERE lifecycle_state = 'active' LIMIT 1").fetchone()
+          assert row is not None, "Missing active backup row in catalog.db"
+          rel_path, raw_worm = row
+          worm_level = json.loads(raw_worm)
+          assert worm_level == "verified", f"Expected verified_worm_level == 'verified' via S3 HEAD Compliance lock, got {worm_level!r}"
+          print("Verified catalog.db S3 Object Lock row:", rel_path, "->", worm_level)
+
+          ak = os.environ["DB2WORM_S3_ACCESS_KEY"]
+          sk = os.environ["DB2WORM_S3_SECRET_KEY"]
+          region = "us-east-1"
+
+          def sign_and_send(method, path, query=""):
+              now = datetime.datetime.now(datetime.timezone.utc)
+              amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+              datestamp = now.strftime("%Y%m%d")
+              payload_hash = hashlib.sha256(b"").hexdigest()
+              headers = {"host": "127.0.0.1:9000", "x-amz-content-sha256": payload_hash, "x-amz-date": amz_date}
+              signed_keys = sorted(headers.keys())
+              canon_headers = "".join(f"{k}:{headers[k].strip()}\n" for k in signed_keys)
+              signed_headers = ";".join(signed_keys)
+              canon_req = f"{method}\n{path}\n{query}\n{canon_headers}\n{signed_headers}\n{payload_hash}"
+              scope = f"{datestamp}/{region}/s3/aws4_request"
+              sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canon_req.encode()).hexdigest()}"
+              def h(key, msg): return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+              k_sign = h(h(h(h(("AWS4" + sk).encode(), datestamp), region), "s3"), "aws4_request")
+              sig = hmac.new(k_sign, sts.encode(), hashlib.sha256).hexdigest()
+              headers["authorization"] = f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+              url = f"https://127.0.0.1:9000{path}" + (f"?{query}" if query else "")
+              req = urllib.request.Request(url, method=method, headers=headers)
+              ctx = ssl.create_default_context(cafile=cafile)
+              try:
+                  with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+                      return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read().decode("utf-8", "replace")
+
+          encoded_key = "/".join(urllib.parse.quote(seg, safe="-_.~") for seg in rel_path.split("/"))
+          head_status, head_hdrs, _ = sign_and_send("HEAD", f"/db2worm-worm/{encoded_key}")
+          assert head_status == 200, f"HEAD failed: {head_status}"
+          assert head_hdrs.get("x-amz-object-lock-mode") == "COMPLIANCE", f"Expected COMPLIANCE header, got {head_hdrs}"
+          assert head_hdrs.get("x-amz-object-lock-retain-until-date"), f"Missing retain-until header: {head_hdrs}"
+          vid = head_hdrs.get("x-amz-version-id")
+          assert vid and vid != "null", f"Expected non-null x-amz-version-id, got {vid!r}"
+          print("HEAD Object Lock verified:", head_hdrs["x-amz-object-lock-mode"], "until", head_hdrs["x-amz-object-lock-retain-until-date"], "vid=", vid)
+
+          del_query = "versionId=" + urllib.parse.quote(vid, safe="-_.~")
+          del_status, _, del_body = sign_and_send("DELETE", f"/db2worm-worm/{encoded_key}", del_query)
+          assert del_status == 403, f"Expected HTTP 403 AccessDenied on COMPLIANCE-locked version delete, got {del_status}: {del_body}"
+          assert "AccessDenied" in del_body, f"Expected AccessDenied XML error code, got: {del_body}"
+          print("Live S3 Object Lock COMPLIANCE delete refusal PROVEN: HTTP 403 AccessDenied")
+          PY
+
+          # 7) Zero-SQLite portable db2worm-restore scan + prepare directly from HTTPS S3 -> pg_restore -> verify row!
+          ./target/debug/db2worm-restore \
+            --s3-endpoint https://127.0.0.1:9000 \
+            --s3-region us-east-1 \
+            --s3-bucket db2worm-worm \
+            --s3-ca-cert "${WORKDIR}/certs/ca.crt" \
+            --subdir DB2WORM \
+            scan
+
+          ./target/debug/db2worm-restore \
+            --s3-endpoint https://127.0.0.1:9000 \
+            --s3-region us-east-1 \
+            --s3-bucket db2worm-worm \
+            --s3-ca-cert "${WORKDIR}/certs/ca.crt" \
+            --subdir DB2WORM \
+            prepare \
+            --database db2worm_test \
+            --output-dir "${WORKDIR}/restore-out"
+
+          DUMP_FILE="$(find "${WORKDIR}/restore-out" -name '*.dump' | head -n 1)"
+          test -n "${DUMP_FILE}"
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" createdb -h 127.0.0.1 -p 5432 -U postgres db2worm_test_RestoreTest
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" pg_restore --exit-on-error --no-owner \
+            -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest "${DUMP_FILE}"
+          ROW="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest -tAc "SELECT marker FROM s3_worm_check WHERE id = 1;")"
+          test "${ROW}" = "db2worm-s3-worm-verified"
+
+          # 8) Smoke-test Offline Disaster Recovery Sheet (MD + HTML) & live /metrics auth/output
+          ./target/debug/db2wormd recovery-sheet --config "${WORKDIR}/db2worm.toml" --format markdown --output "${WORKDIR}/recovery-sheet.md"
+          ./target/debug/db2wormd recovery-sheet --config "${WORKDIR}/db2worm.toml" --format html --output "${WORKDIR}/recovery-sheet.html"
+          python3 - "${WORKDIR}/recovery-sheet.md" "${WORKDIR}/recovery-sheet.html" <<'PY'
+          import os, sys
+          secrets = [os.environ["DB2WORM_7Z_PASSWORD"], os.environ["DB2WORM_S3_SECRET_KEY"], os.environ["DB2WORM_PG_PASSWORD"]]
+          for path in sys.argv[1:]:
+              text = open(path, encoding="utf-8").read()
+              assert "--s3-endpoint" in text and "--s3-ca-cert" in text, f"Missing S3/CA flags in {path}"
+              assert "DB2WORM_S3_ACCESS_KEY" in text and "DB2WORM_7Z_PASSWORD" in text, f"Missing key-check entries in {path}"
+              for s in secrets:
+                  assert s not in text, f"SECURITY VIOLATION: plaintext secret leaked into {path}!"
+          print("Verified recovery-sheet.md & recovery-sheet.html (zero plaintext secrets + --s3-ca-cert present)")
+          PY
+
+          DB2WORM_ADMIN_TOKEN="ci-metrics-token-0123456789abcdef" \
+            ./target/debug/db2wormd serve --config "${WORKDIR}/db2worm.toml" >"${WORKDIR}/daemon.log" 2>&1 &
+          DAEMON_PID=$!
+          DAEMON_READY=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18742/health >/dev/null 2>&1; then
+              DAEMON_READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${DAEMON_READY}" -ne 1 ]; then
+            cat "${WORKDIR}/daemon.log" || true
+            echo "ERROR: db2wormd serve did not become ready on http://127.0.0.1:18742/health" >&2
+            exit 1
+          fi
+          UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18742/metrics)"
+          test "${UNAUTH_CODE}" = "401"
+          METRICS_BODY="$(curl -fsS -H "Authorization: Bearer ci-metrics-token-0123456789abcdef" http://127.0.0.1:18742/metrics)"
+          python3 - "${METRICS_BODY}" <<'PY'
+          import os, sys
+          body = sys.argv[1]
+          assert "db2worm_up 1" in body, f"Missing db2worm_up 1: {body}"
+          assert "db2worm_backups_active_total 1" in body, f"Missing active backup metric: {body}"
+          assert "db2worm_standby_state_load_error 0" in body, f"Missing standby state load metric: {body}"
+          assert 'database="db2worm_test"' in body, f"Missing db2worm_test label: {body}"
+          for s in (os.environ["DB2WORM_7Z_PASSWORD"], os.environ["DB2WORM_S3_SECRET_KEY"], "ci-metrics-token-0123456789abcdef"):
+              assert s not in body, "SECURITY VIOLATION: secret leaked into /metrics!"
+          print("Verified live GET /metrics (401 unauth -> 200 Bearer, all metrics present, zero secret leaks)")
+          PY
+          echo "Native HTTPS S3 Object Lock (COMPLIANCE) + PostgreSQL 17 + Recovery Sheet & /metrics Gate PASSED"
 
   mssql-native-roundtrip:
     name: Native MS SQL ${{ matrix.label }} + Encrypted SMB3 + Coexistence + PITR + Live Restore Gate

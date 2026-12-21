@@ -97,8 +97,16 @@ pub fn build_restore_prepare_cli_command(
             .as_deref()
             .filter(|r| !r.trim().is_empty())
             .unwrap_or("us-east-1");
+        let ca_flag = cfg
+            .storage
+            .s3_ca_cert_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(" --s3-ca-cert {}", cli_quote(&s)))
+            .unwrap_or_default();
         format!(
-            "--s3-endpoint {} --s3-region {} --s3-bucket {}",
+            "--s3-endpoint {} --s3-region {} --s3-bucket {}{ca_flag}",
             cli_quote(ep),
             cli_quote(region),
             cli_quote(cfg.storage.s3_bucket.as_deref().unwrap_or_default())
@@ -1742,10 +1750,12 @@ mod tests {
         assert!(cmd_local.contains("--source-id ''"));
         assert!(cmd_local.contains("--allow-overwrite"));
         assert!(cmd_local.contains("--stop-at"));
+        s3_cfg.storage.s3_ca_cert_path = Some(PathBuf::from("/etc/ssl/s3-ca.pem"));
         let cmd_s3 = build_restore_prepare_cli_command(
             &s3_cfg, "DB2WORM", "db1", true, None, "db1_new", false, None, "/tmp/out", false,
         );
         assert!(cmd_s3.contains("--s3-endpoint"));
+        assert!(cmd_s3.contains("--s3-ca-cert '/etc/ssl/s3-ca.pem'"));
         assert!(cmd_s3.contains("--engine postgres"));
 
         // Explicit catalog_error warning rendering in both Markdown & HTML (escaped)

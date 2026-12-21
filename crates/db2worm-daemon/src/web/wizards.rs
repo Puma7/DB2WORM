@@ -1386,6 +1386,7 @@ pub(super) fn apply_wizard_storage_and_notify(
                 candidate.storage.s3_endpoint = None;
                 candidate.storage.s3_region = None;
                 candidate.storage.s3_bucket = None;
+                candidate.storage.s3_ca_cert_path = None;
             }
             "s3" => {
                 candidate.storage.local_path = None;
@@ -1398,6 +1399,7 @@ pub(super) fn apply_wizard_storage_and_notify(
                 candidate.storage.s3_endpoint = None;
                 candidate.storage.s3_region = None;
                 candidate.storage.s3_bucket = None;
+                candidate.storage.s3_ca_cert_path = None;
             }
             _ => {}
         }

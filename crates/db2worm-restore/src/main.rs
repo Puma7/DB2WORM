@@ -59,6 +59,9 @@ struct Cli {
     /// File containing S3 secret key (or set env `DB2WORM_S3_SECRET_KEY`; plaintext CLI flag removed, #48).
     #[arg(long, global = true)]
     s3_secret_key_file: Option<PathBuf>,
+    /// Optional custom PEM CA certificate bundle for private-CA HTTPS S3 endpoints.
+    #[arg(long, global = true, env = "DB2WORM_S3_CA_CERT")]
+    s3_ca_cert: Option<PathBuf>,
     #[arg(long, global = true, default_value = "DB2WORM")]
     subdir: String,
 
@@ -294,6 +297,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             retention_days: 0,
             allow_insecure_http: false,
             multipart_part_size_bytes: DEFAULT_S3_MULTIPART_PART_BYTES,
+            ca_cert_path: cli.s3_ca_cert,
         })?)
     } else if let Some(unc) = cli.smb_unc {
         let user = cli

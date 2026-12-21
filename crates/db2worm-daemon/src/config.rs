@@ -197,6 +197,10 @@ pub struct StorageTargetConfig {
     pub s3_secret_key_env: Option<String>,
     #[serde(default)]
     pub s3_object_lock_mode: Option<S3ObjectLockMode>,
+    /// Optional custom PEM CA certificate bundle for corporate PKI / self-hosted HTTPS S3 targets
+    /// (preserves HTTPS-only verification; never weakens `allow_insecure_http = false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_ca_cert_path: Option<PathBuf>,
     pub subdir: String,
     pub quota_gb: u64,
     pub retention_days: u32,
@@ -221,6 +225,7 @@ impl Default for StorageTargetConfig {
             s3_access_key_env: None,
             s3_secret_key_env: None,
             s3_object_lock_mode: None,
+            s3_ca_cert_path: None,
             subdir: "DB2WORM".to_string(),
             quota_gb: 4096,
             retention_days: 35,
@@ -724,6 +729,15 @@ impl DaemonConfig {
         if let Some(env_name) = self.storage.s3_secret_key_env.as_deref() {
             validate_env_var_name("storage.s3_secret_key_env", env_name)?;
         }
+        if let Some(ca) = self.storage.s3_ca_cert_path.as_ref() {
+            let ca_str = ca.to_string_lossy();
+            if ca_str.trim().is_empty() || ca_str.chars().any(char::is_control) {
+                return Err(ConfigError::Validation(
+                    "storage.s3_ca_cert_path must not be empty or contain control characters when set"
+                        .to_string(),
+                ));
+            }
+        }
         self.validate_smb_transport_policy()
             .map_err(ConfigError::Validation)?;
         let mut seen_names = std::collections::HashSet::new();
@@ -1058,6 +1072,15 @@ mod tests {
         cfg.storage.s3_bucket = Some("   ".to_string());
         cfg.storage.s3_endpoint = None;
         assert!(cfg.validate().is_ok());
+
+        // storage.s3_ca_cert_path rejects blank or control-character paths and allows valid PEM paths.
+        cfg.storage.s3_ca_cert_path = Some(PathBuf::from("   "));
+        assert!(cfg.validate().is_err());
+        cfg.storage.s3_ca_cert_path = Some(PathBuf::from("/etc/ssl/ca\n.pem"));
+        assert!(cfg.validate().is_err());
+        cfg.storage.s3_ca_cert_path = Some(PathBuf::from("/etc/ssl/s3-ca.pem"));
+        assert!(cfg.validate().is_ok());
+        cfg.storage.s3_ca_cert_path = None;
         cfg.storage.s3_bucket = None;
 
         // storage.subdir validated via normalize_rel_path when non-empty.
