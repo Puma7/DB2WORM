@@ -249,6 +249,8 @@ pub struct LzLabCapabilities {
     #[serde(default)]
     pub audit_threads: u32,
     #[serde(default)]
+    pub max_audit_threads: Option<u32>,
+    #[serde(default)]
     pub plan: bool,
     #[serde(default)]
     pub assess: bool,
@@ -345,6 +347,14 @@ impl LzLabCapabilities {
             .any(|c| c.eq_ignore_ascii_case("fast1") || c.eq_ignore_ascii_case("zstd-fast1"))
     }
 
+    /// Returns the maximum supported `--audit-threads` value advertised by this binary
+    /// (`2` when `max_audit_threads` is omitted as in LZLab 0.7.2).
+    #[must_use]
+    pub fn effective_max_audit_threads(&self) -> u8 {
+        self.max_audit_threads
+            .map_or(2, |n| u8::try_from(n.clamp(1, 16)).unwrap_or(16))
+    }
+
     #[must_use]
     pub fn codecs_summary(&self) -> String {
         if self.codecs.is_empty() {
@@ -405,6 +415,13 @@ pub struct LzLabAssessReport {
     pub data_read_errors_count: usize,
     #[serde(default)]
     pub parity_read_errors_count: usize,
+}
+
+impl LzLabAssessReport {
+    pub fn to_pretty_json(&self) -> Result<String, LzLabError> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| LzLabError::VerificationFailed(format!("serialize assess report: {e}")))
+    }
 }
 
 /// Output of a verified `lzlab --capabilities` + `lzlab self-test` handshake.
@@ -2639,6 +2656,7 @@ mod tests {
             parity: String::new(),
             fallback: false,
             audit_threads: 1,
+            max_audit_threads: None,
             plan: true,
             assess: true,
             salvage_scan: true,
@@ -3275,5 +3293,64 @@ fn main() {
                 .await,
             Err(LzLabError::Timeout(_))
         ));
+
+        // Capabilities `effective_max_audit_threads` fallback/clamp & `LzLabAssessReport::to_pretty_json`
+        let mut caps = LzLabCapabilities {
+            cli: LZLAB_EXPECTED_CLI,
+            exit_codes: LZLAB_EXPECTED_EXIT_CODES,
+            repair_requires_identity_or_opt_out: true,
+            best_effort_scan: true,
+            version: LZLAB_EXPECTED_VERSION.to_string(),
+            archive: LZLAB_EXPECTED_ARCHIVE_FORMAT.to_string(),
+            default_codec: "zstd".to_string(),
+            default_level: 2,
+            codecs: vec!["zstd".to_string(), "lz4".to_string()],
+            methods: vec![0, 6, 7, 8],
+            recovery: LZLAB_EXPECTED_RECOVERY_FORMAT.to_string(),
+            pack_protected: true,
+            pack_verified: true,
+            unpack_verified: true,
+            file_recovery: LZLAB_EXPECTED_FILE_RECOVERY_FORMAT.to_string(),
+            encryption: false,
+            authentication: false,
+            block_bytes: LZLAB_BLOCK_BYTES,
+            extra_parity_threads: 1,
+            zstd: "1.5.7".to_string(),
+            classifier: "avx2".to_string(),
+            parity: "avx2".to_string(),
+            fallback: false,
+            audit_threads: 2,
+            max_audit_threads: None,
+            plan: true,
+            assess: true,
+            salvage_scan: true,
+            rebuild: true,
+            tail: true,
+        };
+        assert_eq!(caps.effective_max_audit_threads(), 2);
+        caps.max_audit_threads = Some(1);
+        assert_eq!(caps.effective_max_audit_threads(), 1);
+        caps.max_audit_threads = Some(4);
+        assert_eq!(caps.effective_max_audit_threads(), 4);
+        caps.max_audit_threads = Some(999);
+        assert_eq!(caps.effective_max_audit_threads(), 16);
+
+        let assess_rep = LzLabAssessReport {
+            exit_code: Some(0),
+            exit_class: "ok".to_string(),
+            schema: 1,
+            file_sha256: Some("a".repeat(64)),
+            file_sha256_ok: true,
+            blocks_ok: Some(true),
+            repairable: Some(false),
+            sidecar_length_ok: Some(true),
+            archive_length_ok: Some(true),
+            archive_groups_bad: Vec::new(),
+            sidecar_groups_bad: Vec::new(),
+            data_read_errors_count: 0,
+            parity_read_errors_count: 0,
+        };
+        let assess_json = assess_rep.to_pretty_json().unwrap();
+        assert!(assess_json.contains("\"exit_class\": \"ok\""));
     }
 }

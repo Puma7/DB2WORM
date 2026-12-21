@@ -2995,6 +2995,7 @@ mod tests {
             enabled_beta: true,
             binary_path: Some(PathBuf::from("/opt/secret-corp-lzlab/lzlab")),
             expected_sha256: Some("a".repeat(64)),
+            ..Default::default()
         };
         let fake_st = db2worm_archiver::LzLabSelfTestReport {
             binary_sha256: "a".repeat(64),
@@ -3023,6 +3024,7 @@ mod tests {
                 parity: "avx2".to_string(),
                 fallback: false,
                 audit_threads: 1,
+                max_audit_threads: None,
                 plan: true,
                 assess: true,
                 salvage_scan: true,

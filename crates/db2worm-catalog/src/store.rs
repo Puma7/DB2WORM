@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::error::CatalogError;
 
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const CURRENT_SCHEMA_VERSION: i64 = 5;
 /// Maximum allowed `.manifest.json` size (4 MiB) to prevent OOM on corrupt/rogue files (#105).
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -354,9 +354,30 @@ impl CatalogStore {
                 )?;
                 self.conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
-                    params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
+                    params![4i64, Utc::now().to_rfc3339()],
                 )?;
                 migrated_to_v4 = true;
+            }
+            if current < 5 {
+                // Schema v5: track optional LZLab recovery sidecar bytes (`.lzf`/`.lzr`) alongside
+                // `archive_size_bytes` so WORM storage totals and exhaustion forecasts include real
+                // locked parity space without reading `manifest_json` blobs.
+                self.conn.execute_batch(
+                    "ALTER TABLE backups ADD COLUMN sidecar_size_bytes INTEGER NOT NULL DEFAULT 0;
+                     UPDATE backups
+                     SET sidecar_size_bytes = CASE
+                         WHEN json_valid(manifest_json)
+                         THEN COALESCE(CAST(json_extract(manifest_json, '$.recovery_sidecar.size_bytes') AS INTEGER), 0)
+                         ELSE 0
+                     END;
+                     DROP INDEX IF EXISTS idx_backups_lifecycle_time_size;
+                     CREATE INDEX IF NOT EXISTS idx_backups_lifecycle_time_size
+                         ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes, sidecar_size_bytes);",
+                )?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
+                    params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
+                )?;
             }
             Ok(())
         })();
@@ -408,14 +429,19 @@ impl CatalogStore {
         let engine_json = serde_json::to_string(&manifest.engine)?;
         let worm_json = serde_json::to_string(&manifest.worm_level_at_upload)?;
 
+        let sidecar_size_bytes = manifest
+            .recovery_sidecar
+            .as_ref()
+            .map_or(0u64, |s| s.size_bytes);
         self.conn.execute(
             "INSERT INTO backups (
                  backup_id, target_id, database_name, engine, backup_kind, is_copy_only,
-                 created_at_epoch, archive_size_bytes, archive_sha256, rel_path,
-                 verified_worm_level, manifest_json, lifecycle_state
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active')
+                 created_at_epoch, archive_size_bytes, sidecar_size_bytes, archive_sha256,
+                 rel_path, verified_worm_level, manifest_json, lifecycle_state
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'active')
              ON CONFLICT(backup_id, target_id) DO UPDATE SET
                  rel_path = excluded.rel_path,
+                 sidecar_size_bytes = excluded.sidecar_size_bytes,
                  manifest_json = excluded.manifest_json,
                  lifecycle_state = 'active'",
             params![
@@ -427,6 +453,7 @@ impl CatalogStore {
                 i32::from(manifest.is_copy_only),
                 manifest.created_at_epoch,
                 manifest.archive_size_bytes.cast_signed(),
+                sidecar_size_bytes.cast_signed(),
                 manifest.archive_sha256,
                 rel_path,
                 worm_json,
@@ -450,11 +477,12 @@ impl CatalogStore {
             let mut stmt = self.conn.prepare(
                 "INSERT INTO backups (
                      backup_id, target_id, database_name, engine, backup_kind, is_copy_only,
-                     created_at_epoch, archive_size_bytes, archive_sha256, rel_path,
-                     verified_worm_level, manifest_json, lifecycle_state
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active')
+                     created_at_epoch, archive_size_bytes, sidecar_size_bytes, archive_sha256,
+                     rel_path, verified_worm_level, manifest_json, lifecycle_state
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'active')
                  ON CONFLICT(backup_id, target_id) DO UPDATE SET
                      rel_path = excluded.rel_path,
+                     sidecar_size_bytes = excluded.sidecar_size_bytes,
                      manifest_json = excluded.manifest_json,
                      lifecycle_state = 'active'",
             )?;
@@ -463,6 +491,10 @@ impl CatalogStore {
                 let manifest_json = serde_json::to_string(manifest)?;
                 let engine_json = serde_json::to_string(&manifest.engine)?;
                 let worm_json = serde_json::to_string(&manifest.worm_level_at_upload)?;
+                let sidecar_size_bytes = manifest
+                    .recovery_sidecar
+                    .as_ref()
+                    .map_or(0u64, |s| s.size_bytes);
                 stmt.execute(params![
                     manifest.backup_id.to_string(),
                     *target_id,
@@ -472,6 +504,7 @@ impl CatalogStore {
                     i32::from(manifest.is_copy_only),
                     manifest.created_at_epoch,
                     manifest.archive_size_bytes.cast_signed(),
+                    sidecar_size_bytes.cast_signed(),
                     manifest.archive_sha256,
                     *rel_path,
                     worm_json,
@@ -503,7 +536,7 @@ impl CatalogStore {
         since_epoch: i64,
     ) -> Result<Vec<(i64, u64)>, CatalogError> {
         let mut stmt = self.conn.prepare(
-            "SELECT created_at_epoch, archive_size_bytes
+            "SELECT created_at_epoch, archive_size_bytes, sidecar_size_bytes
              FROM backups
              WHERE lifecycle_state = 'active'
                AND created_at_epoch >= ?1
@@ -511,8 +544,13 @@ impl CatalogStore {
         )?;
         let rows = stmt.query_map(params![since_epoch], |row| {
             let epoch: i64 = row.get(0)?;
-            let bytes: i64 = row.get(1)?;
-            Ok((epoch, bytes.max(0).cast_unsigned()))
+            let arch_bytes: i64 = row.get(1)?;
+            let sidecar_bytes: i64 = row.get(2)?;
+            let total = arch_bytes
+                .max(0)
+                .cast_unsigned()
+                .saturating_add(sidecar_bytes.max(0).cast_unsigned());
+            Ok((epoch, total))
         })?;
         let mut out = Vec::new();
         for r in rows {
@@ -540,7 +578,7 @@ impl CatalogStore {
 
     pub fn active_catalog_stamp(&self) -> Result<(u64, i64, u64), CatalogError> {
         let (cnt, max_ep, bytes_f): (i64, i64, f64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(created_at_epoch), 0), TOTAL(archive_size_bytes)
+            "SELECT COUNT(*), COALESCE(MAX(created_at_epoch), 0), TOTAL(CAST(archive_size_bytes AS REAL) + CAST(sidecar_size_bytes AS REAL))
              FROM backups
              WHERE lifecycle_state = 'active'",
             [],
@@ -721,14 +759,14 @@ impl CatalogStore {
     ) -> Result<(usize, u64), CatalogError> {
         let (cnt, bytes_f): (i64, f64) = match target_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(tid) => self.conn.query_row(
-                "SELECT COUNT(*), TOTAL(archive_size_bytes)
+                "SELECT COUNT(*), TOTAL(CAST(archive_size_bytes AS REAL) + CAST(sidecar_size_bytes AS REAL))
                  FROM backups
                  WHERE lifecycle_state = 'active' AND LOWER(target_id) = LOWER(?1)",
                 params![tid],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?,
             None => self.conn.query_row(
-                "SELECT COUNT(*), TOTAL(archive_size_bytes)
+                "SELECT COUNT(*), TOTAL(CAST(archive_size_bytes AS REAL) + CAST(sidecar_size_bytes AS REAL))
                  FROM backups
                  WHERE lifecycle_state = 'active'",
                 [],
@@ -808,7 +846,7 @@ impl CatalogStore {
                     TOTAL(CASE WHEN json_valid(manifest_json)
                           THEN COALESCE(CAST(json_extract(manifest_json, '$.original_size_bytes') AS REAL), 0.0)
                           ELSE 0.0 END),
-                    TOTAL(archive_size_bytes)
+                    TOTAL(CAST(archive_size_bytes AS REAL) + CAST(sidecar_size_bytes AS REAL))
              FROM backups
              WHERE lifecycle_state = 'active'
                AND created_at_epoch >= ?1
@@ -1146,9 +1184,11 @@ impl CatalogStore {
                 });
 
             entry.backup_count += 1;
+            let sidecar_bytes = m.recovery_sidecar.as_ref().map_or(0u64, |s| s.size_bytes);
             entry.total_archive_bytes = entry
                 .total_archive_bytes
-                .saturating_add(m.archive_size_bytes);
+                .saturating_add(m.archive_size_bytes)
+                .saturating_add(sidecar_bytes);
 
             match m.backup_kind {
                 BackupKind::Full => {
@@ -1674,6 +1714,20 @@ async fn collect_tier_manifests(
             .copied()
         {
             Some(actual_size) if actual_size == manifest.archive_size_bytes => {}
+            Some(actual_size)
+                if actual_size > 0
+                    && manifest.recovery_sidecar.as_ref().is_some_and(|sc| {
+                        existing_archives.get(sc.file_name.as_str()).copied() == Some(sc.size_bytes)
+                    }) =>
+            {
+                warn!(
+                    path = %manifest_rel,
+                    archive = %manifest.archive_file_name,
+                    expected_bytes = manifest.archive_size_bytes,
+                    actual_bytes = actual_size,
+                    "Retaining size-mismatched archive during catalog reconstruction because intact LZLab recovery sidecar is present for repair on restore"
+                );
+            }
             Some(actual_size) => {
                 warn!(
                     path = %manifest_rel,

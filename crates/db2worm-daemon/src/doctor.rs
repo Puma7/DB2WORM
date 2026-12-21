@@ -458,6 +458,34 @@ pub async fn run_doctor_with_options(
                     let has_unencrypted_lzl_job = cfg.jobs.iter().any(|j| {
                         j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
                     });
+                    let mut fatal_errors = Vec::new();
+                    for j in cfg.jobs.iter().filter(|j| {
+                        j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
+                    }) {
+                        if j.compression.lzlab_codec == db2worm_core::LzLabCodec::Lz4
+                            && !report.capabilities.supports_lz4()
+                        {
+                            fatal_errors.push(format!(
+                                "job '{}' requests LZ4, but lzlab binary does not advertise LZ4 methods [0,6,7,8]",
+                                j.name
+                            ));
+                        } else if j.compression.lzlab_codec == db2worm_core::LzLabCodec::ZstdFast1
+                            && !report.capabilities.supports_fast1()
+                        {
+                            fatal_errors.push(format!(
+                                "job '{}' requests Zstd Fast 1, but lzlab binary does not advertise fast1",
+                                j.name
+                            ));
+                        }
+                    }
+                    if let Some(req_audit) = cfg.lzlab.audit_threads
+                        && req_audit > report.capabilities.effective_max_audit_threads()
+                    {
+                        fatal_errors.push(format!(
+                            "lzlab.audit_threads={req_audit} exceeds binary max_audit_threads={}",
+                            report.capabilities.effective_max_audit_threads()
+                        ));
+                    }
                     let mut notes = Vec::new();
                     if !has_pin {
                         notes.push("expected_sha256 not pinned yet".to_string());
@@ -468,16 +496,20 @@ pub async fn run_doctor_with_options(
                                 .to_string(),
                         );
                     }
-                    let status = if notes.is_empty() {
+                    let status = if !fatal_errors.is_empty() {
+                        CheckStatus::Fail
+                    } else if notes.is_empty() {
                         CheckStatus::Ok
                     } else {
                         CheckStatus::Warn
                     };
-                    let suffix = if notes.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — WARNING: {}", notes.join("; "))
-                    };
+                    let mut suffix = String::new();
+                    if !fatal_errors.is_empty() {
+                        suffix.push_str(&format!(" — ERROR: {}", fatal_errors.join("; ")));
+                    }
+                    if !notes.is_empty() {
+                        suffix.push_str(&format!(" — WARNING: {}", notes.join("; ")));
+                    }
                     checks.push(DoctorCheck {
                         name: "lzlab_beta".to_string(),
                         status,
@@ -877,13 +909,16 @@ pub async fn run_doctor_with_options(
         && cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
     {
         if !effective_smb_require_encryption(cfg) {
-            let archive_encryption_active = cfg.encrypt_archives
-                || (!cfg.jobs.is_empty()
-                    && cfg
-                        .jobs
-                        .iter()
-                        .filter(|j| j.enabled)
-                        .all(|j| j.compression.encrypt));
+            let enabled_job_count = cfg.jobs.iter().filter(|j| j.enabled).count();
+            let enabled_legacy_count = cfg.databases.iter().filter(|d| d.enabled).count();
+            let all_enabled_jobs_encrypt = cfg
+                .jobs
+                .iter()
+                .filter(|j| j.enabled)
+                .all(|j| j.compression.encrypt);
+            let legacy_covered =
+                (enabled_legacy_count == 0 && enabled_job_count > 0) || cfg.encrypt_archives;
+            let archive_encryption_active = legacy_covered && all_enabled_jobs_encrypt;
             checks.push(DoctorCheck {
                 name: "storage_transport".to_string(),
                 status: if archive_encryption_active {
@@ -1102,31 +1137,61 @@ pub async fn run_doctor_with_options(
         });
     }
 
-    // 6c. Cross-OS local MS SQL staging ACL check (verifies SQL Server service account can write
-    //     to staging ONLY without exposing `<data_dir>` / Secret Vault).
-    if !is_hotspare {
+    // 6c. Cross-OS local MS SQL staging & standby work ACL check (verifies SQL Server service
+    //     account can access staging / standby_work ONLY without exposing `<data_dir>` / Vault).
+    {
         let mut seen_acl_targets: std::collections::HashSet<(std::path::PathBuf, String)> =
             std::collections::HashSet::new();
         let mut local_mssql_staging_targets: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
-        for db in cfg.databases.iter().filter(|d| {
-            d.enabled
-                && d.engine == DatabaseEngine::MsSql
-                && d.sql_server_staging_dir.is_none()
-                && crate::staging_acl::is_local_host(&d.host)
-        }) {
-            let root = cfg.data_dir.join("staging");
-            let inst_key = db
-                .instance_name
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if seen_acl_targets.insert((root.clone(), inst_key)) {
-                local_mssql_staging_targets.push((root, db.instance_name.clone()));
+        if !is_hotspare {
+            for db in cfg.databases.iter().filter(|d| {
+                d.enabled
+                    && d.engine == DatabaseEngine::MsSql
+                    && d.sql_server_staging_dir.is_none()
+                    && crate::staging_acl::is_local_host(&d.host)
+            }) {
+                let root = cfg.data_dir.join("staging");
+                let inst_key = db
+                    .instance_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if seen_acl_targets.insert((root.clone(), inst_key)) {
+                    local_mssql_staging_targets.push((root, db.instance_name.clone()));
+                }
+            }
+            for job in cfg.jobs.iter().filter(|j| j.enabled) {
+                let cid = job.connection_id.trim().to_ascii_lowercase();
+                let Some(conn) = cfg.connections.iter().find(|c| {
+                    c.enabled
+                        && c.id.trim().to_ascii_lowercase() == cid
+                        && c.engine == DatabaseEngine::MsSql
+                        && c.sql_server_staging_dir.is_none()
+                        && crate::staging_acl::is_local_host(&c.host)
+                }) else {
+                    continue;
+                };
+                let root = job
+                    .options
+                    .temp_staging_dir
+                    .clone()
+                    .unwrap_or_else(|| cfg.data_dir.join("staging"));
+                let inst_key = conn
+                    .instance_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if seen_acl_targets.insert((root.clone(), inst_key)) {
+                    local_mssql_staging_targets.push((root, conn.instance_name.clone()));
+                }
             }
         }
-        for job in cfg.jobs.iter().filter(|j| j.enabled) {
-            let cid = job.connection_id.trim().to_ascii_lowercase();
+        // Also inspect `<data_dir>/standby_work` for enabled local-host MS SQL warm-standby /
+        // Hotspare restore tasks so missing `NT SERVICE\MSSQLSERVER` read ACLs are caught upfront.
+        for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+            let cid = task.target_connection_id.trim().to_ascii_lowercase();
             let Some(conn) = cfg.connections.iter().find(|c| {
                 c.enabled
                     && c.id.trim().to_ascii_lowercase() == cid
@@ -1136,11 +1201,7 @@ pub async fn run_doctor_with_options(
             }) else {
                 continue;
             };
-            let root = job
-                .options
-                .temp_staging_dir
-                .clone()
-                .unwrap_or_else(|| cfg.data_dir.join("staging"));
+            let root = cfg.data_dir.join("standby_work");
             let inst_key = conn
                 .instance_name
                 .as_deref()
@@ -2722,6 +2783,43 @@ mod tests {
                 .any(|c| c.name == "pending_uploads" && c.status == CheckStatus::Fail),
             "expected pending_uploads Fail on corrupt JSON: {:?}",
             rep_fail.checks
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_storage_transport_warns_when_named_job_is_unencrypted_despite_legacy_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            network_profile: NetworkProfile::TailscaleStrict,
+            tailscale_target_ip: Some("100.64.0.10".to_string()),
+            encrypt_archives: true, // legacy default must NOT mask unencrypted named jobs
+            ..Default::default()
+        };
+        cfg.storage.local_path = None;
+        cfg.storage.smb_unc = Some(r"\\100.64.0.10\sqlbackup".to_string());
+        cfg.storage.smb_username = Some("backup".to_string());
+        cfg.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
+        let mut job = crate::jobs::BackupJobConfig {
+            id: "j-unenc".to_string(),
+            name: "Unencrypted LZL".to_string(),
+            connection_id: "c1".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        job.compression.format = crate::jobs::ArchiveFormat::None;
+        job.compression.encrypt = false;
+        cfg.jobs = vec![job];
+
+        let rep = run_doctor(&cfg, Locale::En).await;
+        assert!(
+            rep.checks.iter().any(|c| {
+                c.name == "storage_transport"
+                    && c.status == CheckStatus::Warn
+                    && c.detail.contains("archive encryption is disabled")
+            }),
+            "expected storage_transport Warn for unencrypted named job: {:?}",
+            rep.checks
         );
     }
 }

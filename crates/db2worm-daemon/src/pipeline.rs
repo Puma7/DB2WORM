@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use db2worm_archiver::{
     ArchiveFormatKind, ArchiveProgressHooks, ArchiverError, LzLabArchiver, LzLabError,
-    SevenZipArchiver,
+    SevenZipArchiver, SevenZipConfig,
 };
 use db2worm_catalog::{
     CatalogStore, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, RestoreTestRecord,
@@ -29,7 +29,7 @@ use db2worm_restore::{
     MsSqlRestoreScriptOptions, ReconstructedDbTimeline, RestoreError, RestorePhaseCallback,
     RestorePidCallback, RestoreStageHooks, RestoreWarningCallback, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script,
-    reconstruct_all_timelines, select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
+    select_latest_postgres_manifest, stage_and_decrypt_chain_with_hooks,
     stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{
@@ -45,7 +45,7 @@ use tracing::{info, warn};
 
 use crate::config::{
     DaemonConfig, RemoteVerifyMode, ensure_lzlab_self_tested, extract_tailscale_ip_from_storage,
-    resolve_lzlab_archiver, resolve_lzlab_archiver_for_restore,
+    resolve_lzlab_archiver,
 };
 use crate::jobs::{ArchiveFormat, render_backup_filename};
 
@@ -1387,13 +1387,56 @@ pub async fn replay_pending_uploads_with_options(
 
     for mut rec in pending {
         let op_id = OperationId::new();
+        // If `encrypt_archives` is now active while a pending segment was created under an
+        // unencrypted format (`None` or `LzLab`), safely upgrade it to encrypted `SevenZip`
+        // whenever its intact native input is still on disk and 7-Zip is available — preventing
+        // format/encryption switches from permanently wedging the MS SQL LOG chain.
         if cfg.encrypt_archives
             && matches!(
                 rec.archive_format,
                 ArchiveFormat::None | ArchiveFormat::LzLab
             )
         {
-            return Err(PipelineError::UnencryptedArchiveRejected);
+            let native_complete = rec.local_native_path.is_file()
+                && std::fs::metadata(&rec.local_native_path)
+                    .is_ok_and(|meta| meta.len() == rec.original_size_bytes)
+                && rec.sidecar_files.iter().all(|sc| sc.is_file());
+            let has_7z = archiver.is_some()
+                || SevenZipConfig::discover()
+                    .and_then(SevenZipArchiver::new)
+                    .is_ok();
+            if !native_complete || !has_7z {
+                return Err(PipelineError::UnencryptedArchiveRejected);
+            }
+            warn!(
+                operation_id = %op_id,
+                backup_id = %rec.backup_id,
+                previous_format = ?rec.archive_format,
+                "Pending segment used unencrypted format while encrypt_archives = true; upgrading replay to encrypted 7-Zip from intact native input"
+            );
+            let mut durable_paths = vec![rec.local_native_path.clone()];
+            durable_paths.extend(rec.sidecar_files.iter().cloned());
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                for p in durable_paths {
+                    sync_file_and_parent_dir(&p)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| PipelineError::Producer(format!("Native sync task panicked: {e}")))??;
+            let stale_arch = rec.local_archive_path.take();
+            let stale_sc = rec.local_recovery_sidecar_path.take();
+            rec.manifest = None;
+            rec.archive_format = ArchiveFormat::SevenZip;
+            save_pending_record(&cfg.data_dir, &rec)?;
+            if let Some(arch) = stale_arch
+                && arch != rec.local_native_path
+            {
+                let _ = std::fs::remove_file(&arch);
+            }
+            if let Some(sc) = stale_sc {
+                let _ = std::fs::remove_file(&sc);
+            }
         }
         // 1) Ensure encrypted/compressed archive (or raw native file) + optional recovery sidecar + manifest exist locally
         //    (never reuse a plaintext cache when encryption is enabled, #98).
@@ -1654,15 +1697,26 @@ pub async fn replay_pending_uploads_with_options(
                             )
                         })?;
                         let eff_k = rec.recovery_parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
+                        let native_bytes = std::fs::metadata(&rec.local_native_path)
+                            .map(|m| m.len())
+                            .unwrap_or(rec.original_size_bytes);
+                        let plan = lz
+                            .plan_pack(
+                                rec.lzlab_profile,
+                                rec.lzlab_codec,
+                                rec.lzlab_zstd_level,
+                                native_bytes,
+                                eff_k,
+                            )
+                            .await
+                            .map_err(PipelineError::LzLab)?;
                         if let Some(dg) = disk_guard {
-                            let native_bytes = std::fs::metadata(&rec.local_native_path)
-                                .map(|m| m.len())
-                                .unwrap_or(rec.original_size_bytes);
                             let (a_max, r_max) =
                                 estimate_lzlab_lzl_and_lzr_upper_bounds(native_bytes, eff_k)
                                     .map_err(PipelineError::Producer)?;
                             let lz_required = a_max
                                 .saturating_add(r_max.saturating_mul(2))
+                                .max(plan.extra_disk_bytes)
                                 .saturating_add(reserve_for_backup_kind(dg, rec.backup_kind));
                             if let Err(err) = check_available_space(&rec.staging_dir, lz_required) {
                                 return match err {
@@ -1752,12 +1806,20 @@ pub async fn replay_pending_uploads_with_options(
                         )
                     }
                     ArchiveFormat::SevenZip | ArchiveFormat::Zip => {
-                        let arch = archiver.ok_or_else(|| {
-                            PipelineError::Producer(
-                                "7-Zip archiver is required to replay pending 7z/zip segment"
-                                    .to_string(),
-                            )
-                        })?;
+                        let fallback_archiver;
+                        let arch = match archiver {
+                            Some(a) => a,
+                            None => {
+                                fallback_archiver = SevenZipConfig::discover()
+                                    .and_then(SevenZipArchiver::new)
+                                    .map_err(|err| {
+                                        PipelineError::Producer(format!(
+                                            "7-Zip archiver is required to replay pending 7z/zip segment: {err}"
+                                        ))
+                                    })?;
+                                &fallback_archiver
+                            }
+                        };
                         let desired_kind = match rec.archive_format {
                             ArchiveFormat::Zip => ArchiveFormatKind::Zip,
                             ArchiveFormat::SevenZip
@@ -2730,8 +2792,7 @@ pub async fn execute_backup_pipeline_with_options(
             let (a_max, r_max) =
                 estimate_lzlab_lzl_and_lzr_upper_bounds(produced.original_size_bytes, eff_k)
                     .map_err(PipelineError::Producer)?;
-            let mut planned_extra = a_max.saturating_add(r_max.saturating_mul(2));
-            if let Ok(plan) = lz
+            let plan = lz
                 .plan_pack(
                     opts.lzlab_profile,
                     opts.lzlab_codec,
@@ -2740,18 +2801,19 @@ pub async fn execute_backup_pipeline_with_options(
                     eff_k,
                 )
                 .await
-            {
-                planned_extra = planned_extra.max(plan.extra_disk_bytes);
-                info!(
-                    op_id = %op_id,
-                    db = %produced.database_name,
-                    codec = %plan.codec,
-                    estimated_mib = plan.estimated_mib,
-                    extra_disk_bytes = plan.extra_disk_bytes,
-                    workers = plan.workers,
-                    "LZLab 0.7.2 preflight plan verified"
-                );
-            }
+                .map_err(PipelineError::LzLab)?;
+            let planned_extra = a_max
+                .saturating_add(r_max.saturating_mul(2))
+                .max(plan.extra_disk_bytes);
+            info!(
+                op_id = %op_id,
+                db = %produced.database_name,
+                codec = %plan.codec,
+                estimated_mib = plan.estimated_mib,
+                extra_disk_bytes = plan.extra_disk_bytes,
+                workers = plan.workers,
+                "LZLab 0.7.2 preflight plan verified"
+            );
             let lz_required = planned_extra
                 .saturating_add(reserve_for_backup_kind(disk_guard, produced.backup_kind));
             if let Err(err) = check_available_space(&staging_dir, lz_required) {
@@ -4865,7 +4927,6 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             p.set_phase(phase, detail);
         }
     };
-    let restore_lzlab = resolve_lzlab_archiver_for_restore(cfg).ok().flatten();
     let on_warn_cb = |msg: &str| {
         warn!(operation_id = %op_id, db = database_name, "{msg}");
         if let Ok(cat) = catalog.lock() {
@@ -4882,21 +4943,28 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             handle.update_transfer_progress(ev.direction, ev.bytes_done, ev.total_bytes);
         }) as TransferProgressCallback
     });
-    let stage_hooks = RestoreStageHooks {
-        cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
-        cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
-        on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
-        on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
-        lzlab: restore_lzlab.as_ref(),
-        on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
-        transfer_progress: dl_progress_cb,
-    };
 
     let run_res: Result<RestoreTestRecord, PipelineError> = async {
         check_network_gate(cfg).await?;
         if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
             return Err(PipelineError::Cancelled);
         }
+        let restore_lzlab = crate::config::resolve_verified_lzlab_for_restore(cfg)
+            .await
+            .map_err(PipelineError::Producer)?;
+        let stage_hooks = RestoreStageHooks {
+            cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
+            cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
+            on_pid: progress.map(|_| &on_pid_cb as RestorePidCallback<'_>),
+            on_phase: progress.map(|_| &on_phase_cb as RestorePhaseCallback<'_>),
+            lzlab: restore_lzlab.as_ref(),
+            on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
+            transfer_progress: dl_progress_cb,
+            disk_floor_bytes: cfg
+                .server
+                .min_free_disk_gb
+                .saturating_mul(db2worm_core::GIB),
+        };
         let owned_timelines: Vec<ReconstructedDbTimeline>;
         let timelines: &[ReconstructedDbTimeline] = match pre_scanned_timelines {
             Some(pre) => pre,
@@ -4904,15 +4972,26 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                 if let Some(p) = progress {
                     p.set_phase("reconstructing", Some(database_name.to_string()));
                 }
-                owned_timelines = if let Some(p) = progress {
+                let report = if let Some(p) = progress {
                     tokio::select! {
                         biased;
                         () = p.wait_cancelled_while_unprotected() => return Err(PipelineError::Cancelled),
-                        res = reconstruct_all_timelines(backend, &cfg.storage.subdir) => res?,
+                        res = db2worm_restore::reconstruct_all_timelines_with_diagnostics(backend, &cfg.storage.subdir) => res?,
                     }
                 } else {
-                    reconstruct_all_timelines(backend, &cfg.storage.subdir).await?
+                    db2worm_restore::reconstruct_all_timelines_with_diagnostics(
+                        backend,
+                        &cfg.storage.subdir,
+                    )
+                    .await?
                 };
+                if let Some(storage_err) = report.diagnostics.iter().find(|d| d.is_storage_error) {
+                    return Err(PipelineError::Producer(format!(
+                        "Transient/fatal WORM read error while scanning '{}': {} ({}); refusing restore test to avoid incomplete chain",
+                        cfg.storage.subdir, storage_err.rel_path, storage_err.reason
+                    )));
+                }
+                owned_timelines = report.timelines;
                 &owned_timelines
             }
         };
@@ -7662,6 +7741,7 @@ mod tests {
                 enabled_beta: true,
                 binary_path: Some(bin),
                 expected_sha256: Some(bin_sha),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -7986,5 +8066,53 @@ mod tests {
         )
         .await;
         assert!(matches!(rej, Err(PipelineError::InvalidStorageConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn restore_test_persists_failed_record_when_lzlab_init_fails() {
+        let dir = tempdir().unwrap();
+        let nas_dir = dir.path().join("nas");
+        std::fs::create_dir_all(&nas_dir).unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(nas_dir.clone());
+        cfg.storage.smb_unc = None;
+        cfg.lzlab.binary_path = Some(dir.path().join("missing-lzlab-binary"));
+
+        let backend = LocalStorageBackend::new_simulated_worm(&nas_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+
+        let err = execute_automated_restore_test_with_timelines_and_progress(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            "ProductionDB",
+            None,
+            None,
+            None,
+            Some(&[]),
+            None,
+        )
+        .await
+        .expect_err("explicit missing LZLab binary must fail restore test");
+        assert!(
+            matches!(err, PipelineError::Producer(_)),
+            "expected producer error for LZLab init failure, got: {err:?}"
+        );
+
+        let tests = catalog.lock().unwrap().list_restore_tests(5).unwrap();
+        assert_eq!(
+            tests.len(),
+            1,
+            "LZLab initialization failure must persist a failed RestoreTestRecord"
+        );
+        assert!(!tests[0].passed);
+        assert_eq!(tests[0].database_name, "ProductionDB");
+        assert!(tests[0].summary.contains("Restore test failed:"));
     }
 }

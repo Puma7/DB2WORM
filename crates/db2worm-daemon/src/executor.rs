@@ -15,7 +15,7 @@ use db2worm_notify::{
 use serde::Serialize;
 use tracing::{error, info, warn};
 
-use crate::config::{DaemonConfig, resolve_lzlab_archiver, resolve_lzlab_archiver_for_restore};
+use crate::config::{DaemonConfig, resolve_lzlab_archiver};
 use crate::jobs::{
     ArchiveFormat, BrokenChainBehavior, CompressionPriority, DbmsConnectionConfig,
     SqlServerCompressionMode,
@@ -750,11 +750,27 @@ pub async fn execute_scheduled_action_with_job_options(
                         dead_man_pinged: false,
                     };
                 }
-                res = db2worm_restore::reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir) => res,
+                res = db2worm_restore::reconstruct_all_timelines_with_diagnostics(backend.as_ref(), &cfg.storage.subdir) => res,
             }
         } else {
-            db2worm_restore::reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir).await
+            db2worm_restore::reconstruct_all_timelines_with_diagnostics(
+                backend.as_ref(),
+                &cfg.storage.subdir,
+            )
+            .await
         };
+        let scan_res = scan_res.and_then(|report| {
+            if let Some(storage_err) = report.diagnostics.iter().find(|d| d.is_storage_error) {
+                Err(db2worm_restore::RestoreError::Storage(
+                    db2worm_storage::StorageError::Io(std::io::Error::other(format!(
+                        "Transient/fatal WORM read error while scanning '{}': {} ({})",
+                        cfg.storage.subdir, storage_err.rel_path, storage_err.reason
+                    ))),
+                ))
+            } else {
+                Ok(report.timelines)
+            }
+        });
         match scan_res {
             Ok(timelines) => Some(timelines),
             Err(err) => {
@@ -2854,7 +2870,22 @@ pub async fn execute_standby_mirror_task_with_progress(
         }
     };
 
-    let restore_lzlab = resolve_lzlab_archiver_for_restore(cfg).ok().flatten();
+    let restore_lzlab = match crate::config::resolve_verified_lzlab_for_restore(cfg).await {
+        Ok(lz) => lz,
+        Err(err) => {
+            let _ = backend.close().await;
+            return finalize_standby_alerts(
+                cfg,
+                catalog,
+                make_err(
+                    task.name.clone(),
+                    "lzlab".to_string(),
+                    format!("LZLab verification failed before standby sync: {err}"),
+                ),
+            )
+            .await;
+        }
+    };
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
         .with_min_free_disk_gb(cfg.server.min_free_disk_gb);
     let summary = Box::pin(execute_standby_task_with_executor_and_lzlab(
@@ -3127,7 +3158,15 @@ pub async fn execute_one_time_disaster_restore_with_progress(
         }
     };
 
-    let restore_lzlab = resolve_lzlab_archiver_for_restore(cfg).ok().flatten();
+    let restore_lzlab = match crate::config::resolve_verified_lzlab_for_restore(cfg).await {
+        Ok(lz) => lz,
+        Err(err) => {
+            let _ = backend.close().await;
+            return make_err(format!(
+                "LZLab verification failed before disaster restore: {err}"
+            ));
+        }
+    };
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
         .with_min_free_disk_gb(cfg.server.min_free_disk_gb);
     let outcome = Box::pin(execute_one_time_disaster_restore_with_executor_and_lzlab(

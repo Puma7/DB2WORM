@@ -113,15 +113,18 @@ enum Commands {
         /// Path to the damaged archive copy (`.7z`, `.zip`, `.lzl`, or raw backup).
         #[arg(long)]
         archive: PathBuf,
-        /// Path to the matching LZLab parity sidecar (`.lzf` or `.lzr`).
+        /// Path to the matching LZLab parity sidecar (`.lzf` or `.lzr`). Auto-detected from `--manifest` / sibling `<archive>.manifest.json` when omitted.
         #[arg(long)]
-        sidecar: PathBuf,
+        sidecar: Option<PathBuf>,
         /// New output path for the byte-verified repaired archive (must not exist yet).
         #[arg(long)]
         output: PathBuf,
-        /// Expected 64-char hex SHA-256 digest of the intact archive (from `.manifest.json`).
+        /// Expected 64-char hex SHA-256 digest of the intact archive (auto-loaded from `--manifest` or sibling `<archive>.manifest.json` when omitted).
         #[arg(long)]
-        expected_sha256: String,
+        expected_sha256: Option<String>,
+        /// Optional path to `.manifest.json` to auto-populate `expected_sha256` and recovery sidecar filename.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
         /// Sidecar format override (`lzf` for external archives, `lzl` for `.lzl` + `.lzr`; auto-detected from extension if omitted).
         #[arg(long)]
         format: Option<String>,
@@ -131,6 +134,33 @@ enum Commands {
         /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
         #[arg(long)]
         lzlab_sha256: Option<String>,
+    },
+    /// Read-only offline damage & repairability triage of an archive + `.lzf`/`.lzr` sidecar via LZLab `assess` / `assess-file` (Beta).
+    Assess {
+        /// Path to the archive copy (`.7z`, `.zip`, `.lzl`, or raw backup).
+        #[arg(long)]
+        archive: PathBuf,
+        /// Path to the matching LZLab parity sidecar (`.lzf` or `.lzr`). Auto-detected from `--manifest` / sibling `<archive>.manifest.json` when omitted.
+        #[arg(long)]
+        sidecar: Option<PathBuf>,
+        /// Expected 64-char hex SHA-256 digest of the intact archive (auto-loaded from `--manifest` or sibling `<archive>.manifest.json` when omitted).
+        #[arg(long)]
+        expected_sha256: Option<String>,
+        /// Optional path to `.manifest.json` to auto-populate `expected_sha256` and recovery sidecar filename.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Sidecar format override (`lzf` for external archives, `lzl` for `.lzl` + `.lzr`; auto-detected from extension if omitted).
+        #[arg(long)]
+        format: Option<String>,
+        /// Optional path to external `lzlab` 0.7.2 (CLI 3) binary (auto-discovered next to executable or on PATH if omitted).
+        #[arg(long)]
+        lzlab_bin: Option<PathBuf>,
+        /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
+        #[arg(long)]
+        lzlab_sha256: Option<String>,
+        /// Print full machine-readable JSON verdict from `lzlab assess`/`assess-file`.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -198,6 +228,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
         sidecar,
         output,
         expected_sha256,
+        manifest,
         format,
         lzlab_bin,
         lzlab_sha256,
@@ -208,9 +239,34 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             sidecar,
             output,
             expected_sha256,
+            manifest,
             format,
             lzlab_bin,
             lzlab_sha256,
+            op_id,
+        )
+        .await;
+    }
+    if let Commands::Assess {
+        archive,
+        sidecar,
+        expected_sha256,
+        manifest,
+        format,
+        lzlab_bin,
+        lzlab_sha256,
+        json,
+    } = cli.command
+    {
+        return run_offline_assess(
+            archive,
+            sidecar,
+            expected_sha256,
+            manifest,
+            format,
+            lzlab_bin,
+            lzlab_sha256,
+            json,
             op_id,
         )
         .await;
@@ -274,8 +330,9 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     (_, Some(g)) => format!(" | pg_globals={g:?}"),
                     _ => String::new(),
                 };
+                let codec_suffix = summarize_timeline_codec_and_parity(&tl.manifests);
                 println!(
-                    "- {}{} ({:?}) | backups={} | latest_uploaded={} | recoverable_until={}{}",
+                    "- {}{} ({:?}) | backups={} | latest_uploaded={} | recoverable_until={}{}{}",
                     tl.database_name,
                     source_suffix,
                     tl.engine,
@@ -284,6 +341,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         .map_or_else(|| "none".to_string(), |t| t.to_rfc3339()),
                     tl.recoverable_until_utc
                         .map_or_else(|| "NONE (no intact base)".to_string(), |t| t.to_rfc3339()),
+                    codec_suffix,
                     extra
                 );
             }
@@ -550,7 +608,9 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             }
             Ok(())
         }
-        Commands::Repair { .. } => unreachable!("handled before storage backend connection"),
+        Commands::Repair { .. } | Commands::Assess { .. } => {
+            unreachable!("handled before storage backend connection")
+        }
     }
 }
 
@@ -578,11 +638,110 @@ fn build_optional_lzlab_archiver(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn summarize_timeline_codec_and_parity(manifests: &[db2worm_core::BackupManifest]) -> String {
+    let latest = manifests.iter().max_by_key(|m| m.created_at_utc);
+    let Some(m) = latest else {
+        return String::new();
+    };
+    let has_lzl = manifests
+        .iter()
+        .any(|x| x.effective_codec() == ArchiveCodec::LzLabV1);
+    let parity_count = manifests
+        .iter()
+        .filter(|x| x.recovery_sidecar.is_some())
+        .count();
+    if !has_lzl && parity_count == 0 {
+        return String::new();
+    }
+    let codec_tag = match m.effective_codec() {
+        ArchiveCodec::LzLabV1 => "lzl",
+        ArchiveCodec::SevenZip => "7z",
+        ArchiveCodec::Zip => "zip",
+        ArchiveCodec::None => "raw",
+    };
+    match m.recovery_sidecar.as_ref() {
+        Some(sc) => format!(
+            " | codec={codec_tag}+{} (K={}, {parity_count}/{} protected)",
+            sc.format.as_str(),
+            sc.parity_k,
+            manifests.len()
+        ),
+        None => format!(
+            " | codec={codec_tag} ({parity_count}/{} parity-protected)",
+            manifests.len()
+        ),
+    }
+}
+
+fn resolve_offline_lzlab_inputs(
+    archive: &std::path::Path,
+    sidecar: Option<PathBuf>,
+    expected_sha256: Option<String>,
+    manifest_opt: Option<PathBuf>,
+) -> Result<(PathBuf, String), Box<dyn std::error::Error>> {
+    let manifest_path = match manifest_opt {
+        Some(p) => Some(p),
+        None if sidecar.is_none() || expected_sha256.is_none() => {
+            let mut candidate = archive.as_os_str().to_os_string();
+            candidate.push(db2worm_core::MANIFEST_FILE_SUFFIX);
+            let path = PathBuf::from(candidate);
+            path.is_file().then_some(path)
+        }
+        None => None,
+    };
+    let parsed_manifest = match manifest_path {
+        Some(ref mp) => {
+            let raw = std::fs::read_to_string(mp)
+                .map_err(|e| format!("Failed to read manifest '{}': {e}", mp.display()))?;
+            let m = db2worm_core::BackupManifest::from_json(&raw)
+                .map_err(|e| format!("Invalid manifest '{}': {e}", mp.display()))?;
+            Some(m)
+        }
+        None => None,
+    };
+
+    let resolved_sha = match expected_sha256
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(sha) => sha,
+        None => parsed_manifest
+            .as_ref()
+            .map(|m| m.archive_sha256.clone())
+            .ok_or(
+                "Missing --expected-sha256 (and no --manifest or sibling <archive>.manifest.json found)",
+            )?,
+    };
+
+    let resolved_sidecar = match sidecar {
+        Some(sc) => sc,
+        None => {
+            let sc_meta = parsed_manifest
+                .as_ref()
+                .and_then(|m| m.recovery_sidecar.as_ref())
+                .ok_or(
+                    "Missing --sidecar (and no recovery_sidecar entry found in --manifest or sibling <archive>.manifest.json)",
+                )?;
+            archive
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(
+                    || PathBuf::from(&sc_meta.file_name),
+                    |d| d.join(&sc_meta.file_name),
+                )
+        }
+    };
+
+    Ok((resolved_sidecar, resolved_sha))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_offline_repair(
     archive: PathBuf,
-    sidecar: PathBuf,
+    sidecar: Option<PathBuf>,
     output: PathBuf,
-    expected_sha256: String,
+    expected_sha256: Option<String>,
+    manifest: Option<PathBuf>,
     format: Option<String>,
     lzlab_bin: Option<PathBuf>,
     lzlab_sha256: Option<String>,
@@ -595,6 +754,8 @@ async fn run_offline_repair(
         )
         .into());
     }
+    let (resolved_sidecar, resolved_sha) =
+        resolve_offline_lzlab_inputs(&archive, sidecar, expected_sha256, manifest)?;
     let lzlab = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256)?
         .ok_or("External lzlab 0.7.2 (CLI 3) binary not found; pass --lzlab-bin <PATH>")?;
     let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
@@ -603,7 +764,7 @@ async fn run_offline_repair(
         Some(other) => {
             return Err(format!("Unsupported --format '{other}' (expected 'lzf' or 'lzl')").into());
         }
-        None => sidecar
+        None => resolved_sidecar
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("lzr")),
@@ -611,11 +772,11 @@ async fn run_offline_repair(
     let hooks = ArchiveProgressHooks::default();
     let outcome = if is_lzl {
         lzlab
-            .repair_archive(&archive, &sidecar, &output, &expected_sha256, &hooks)
+            .repair_archive(&archive, &resolved_sidecar, &output, &resolved_sha, &hooks)
             .await?
     } else {
         lzlab
-            .repair_file(&archive, &sidecar, &output, &expected_sha256, &hooks)
+            .repair_file(&archive, &resolved_sidecar, &output, &resolved_sha, &hooks)
             .await?
     };
     info!(
@@ -632,6 +793,69 @@ async fn run_offline_repair(
         outcome.repaired_size_bytes,
         outcome.repaired_sha256
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_offline_assess(
+    archive: PathBuf,
+    sidecar: Option<PathBuf>,
+    expected_sha256: Option<String>,
+    manifest: Option<PathBuf>,
+    format: Option<String>,
+    lzlab_bin: Option<PathBuf>,
+    lzlab_sha256: Option<String>,
+    json: bool,
+    op_id: OperationId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (resolved_sidecar, resolved_sha) =
+        resolve_offline_lzlab_inputs(&archive, sidecar, expected_sha256, manifest)?;
+    let lzlab = build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256)?
+        .ok_or("External lzlab 0.7.2 (CLI 3) binary not found; pass --lzlab-bin <PATH>")?;
+    let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref f) if f == "lzf" || f == "lzrf01" => false,
+        Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,
+        Some(other) => {
+            return Err(format!("Unsupported --format '{other}' (expected 'lzf' or 'lzl')").into());
+        }
+        None => resolved_sidecar
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lzr")),
+    };
+    let hooks = ArchiveProgressHooks::default();
+    let report = if is_lzl {
+        lzlab
+            .assess_archive(&archive, &resolved_sidecar, &resolved_sha, &hooks)
+            .await?
+    } else {
+        lzlab
+            .assess_file(&archive, &resolved_sidecar, &resolved_sha, &hooks)
+            .await?
+    };
+    info!(
+        operation_id = %op_id,
+        exit_class = %report.exit_class,
+        repairable = ?report.repairable,
+        archive_groups_bad = report.archive_groups_bad.len(),
+        sidecar_groups_bad = report.sidecar_groups_bad.len(),
+        "Offline LZLab damage assessment completed"
+    );
+    if json {
+        println!("{}", report.to_pretty_json()?);
+    } else {
+        println!(
+            "LZLab Assess Verdict: class={} | repairable={:?} | archive_length_ok={:?} | sidecar_length_ok={:?} | hash_ok={} | archive_groups_bad={} | sidecar_groups_bad={} | exit_code={:?}",
+            report.exit_class,
+            report.repairable,
+            report.archive_length_ok,
+            report.sidecar_length_ok,
+            report.file_sha256_ok,
+            report.archive_groups_bad.len(),
+            report.sidecar_groups_bad.len(),
+            report.exit_code
+        );
+    }
     Ok(())
 }
 
@@ -1713,10 +1937,11 @@ mod tests {
         std::fs::write(&damaged, &bad).unwrap();
         let fixed = dir.path().join("db_fixed.7z");
         run_offline_repair(
-            damaged,
-            lzf,
+            damaged.clone(),
+            Some(lzf.clone()),
             fixed.clone(),
-            sha.clone(),
+            Some(sha.clone()),
+            None,
             None,
             Some(bin.clone()),
             None,
@@ -1725,6 +1950,79 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&fixed).unwrap(), bytes);
+
+        // 1b. Read-only offline `assess` + sibling `.manifest.json` auto-resolution (omitting --sidecar and --expected-sha256)
+        let assess_manifest = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "Shop".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: Utc::now(),
+            created_at_epoch: Utc::now().timestamp(),
+            archive_file_name: "db_damaged.7z".to_string(),
+            archive_size_bytes: bytes.len() as u64,
+            archive_sha256: sha.clone(),
+            original_file_name: "db.bak".to_string(),
+            original_size_bytes: bytes.len() as u64,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 1,
+            server_free_bytes: 0,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.20".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: Some(ArchiveCodec::SevenZip),
+            original_sha256: None,
+            recovery_sidecar: Some(db2worm_core::RecoverySidecarMetadata {
+                file_name: "db.7z.lzf".to_string(),
+                size_bytes: std::fs::metadata(&lzf).unwrap().len(),
+                sha256: sha256_file(&lzf).unwrap().0,
+                format: db2worm_core::RecoverySidecarFormat::Lzrf01,
+                parity_k: 32,
+                tool_version: "0.7.2".to_string(),
+                tool_sha256: None,
+                status: db2worm_core::RecoveryProtectionStatus::Verified,
+            }),
+            lzlab_variant: None,
+        };
+        let sibling_manifest_path = dir.path().join("db_damaged.7z.manifest.json");
+        std::fs::write(
+            &sibling_manifest_path,
+            assess_manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        run_offline_assess(
+            damaged.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(bin.clone()),
+            None,
+            true,
+            OperationId::new(),
+        )
+        .await
+        .unwrap();
+        let fixed_from_manifest = dir.path().join("db_fixed_auto.7z");
+        run_offline_repair(
+            damaged,
+            None,
+            fixed_from_manifest.clone(),
+            None,
+            Some(sibling_manifest_path),
+            None,
+            Some(bin.clone()),
+            None,
+            OperationId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&fixed_from_manifest).unwrap(), bytes);
 
         // 2. Offline `.lzl` + `.lzr` repair
         let src = dir.path().join("raw.bak");
@@ -1749,17 +2047,31 @@ mod tests {
         std::fs::write(&damaged_lzl, &bad_lzl).unwrap();
         let fixed_lzl = dir.path().join("raw_fixed.lzl");
         run_offline_repair(
-            damaged_lzl,
-            lzr,
+            damaged_lzl.clone(),
+            Some(lzr.clone()),
             fixed_lzl.clone(),
-            packed.archive_sha256.clone(),
+            Some(packed.archive_sha256.clone()),
+            None,
             Some("lzl".to_string()),
-            Some(bin),
+            Some(bin.clone()),
             None,
             OperationId::new(),
         )
         .await
         .unwrap();
         assert_eq!(sha256_file(&fixed_lzl).unwrap().0, packed.archive_sha256);
+        run_offline_assess(
+            damaged_lzl,
+            Some(lzr),
+            Some(packed.archive_sha256),
+            None,
+            Some("lzl".to_string()),
+            Some(bin),
+            None,
+            false,
+            OperationId::new(),
+        )
+        .await
+        .unwrap();
     }
 }

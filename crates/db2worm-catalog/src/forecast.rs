@@ -259,7 +259,12 @@ pub fn compute_storage_forecast(
 ) -> StorageForecast {
     let samples: Vec<(i64, u64)> = manifests
         .iter()
-        .map(|m| (m.created_at_utc.timestamp(), m.archive_size_bytes))
+        .map(|m| {
+            let total = m
+                .archive_size_bytes
+                .saturating_add(m.recovery_sidecar.as_ref().map_or(0u64, |s| s.size_bytes));
+            (m.created_at_utc.timestamp(), total)
+        })
         .collect();
     compute_storage_forecast_from_samples(
         &samples,

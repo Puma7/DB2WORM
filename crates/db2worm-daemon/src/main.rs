@@ -735,8 +735,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)));
             let lzlab_opt =
                 db2worm_daemon::config::resolve_lzlab_archiver(&cfg, Some(threads), true)
-                    .ok()
-                    .flatten();
+                    .map_err(|e| format!("LZLab Beta configuration error: {e}"))?;
             let include_lzlab_beta = lzlab_opt.is_some();
             let req = CompressionBenchmarkRequest {
                 sample_mib,

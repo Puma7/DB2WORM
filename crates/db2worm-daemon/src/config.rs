@@ -315,6 +315,10 @@ pub struct LzLabDaemonConfig {
     pub binary_path: Option<PathBuf>,
     /// Optional 64-char hex SHA-256 digest pinning the exact external `lzlab` binary.
     pub expected_sha256: Option<String>,
+    /// Optional `--max-memory <MiB>` preflight RAM ceiling passed to `lzlab` (protects RAM-tight DB hosts).
+    pub max_memory_mib: Option<u64>,
+    /// Optional `--audit-threads <1|2>` concurrency cap for LZLab verification passes.
+    pub audit_threads: Option<u8>,
 }
 
 /// Filename of the cached per-binary-SHA-256 `lzlab self-test` verification receipt inside `<data_dir>/`.
@@ -339,6 +343,50 @@ pub fn resolve_lzlab_archiver_for_restore(
     cfg: &DaemonConfig,
 ) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
     resolve_lzlab_archiver_for_restore_with_discovery(cfg, db2worm_archiver::find_lzlab_binary)
+}
+
+/// Resolves and verifies (`ensure_lzlab_self_tested`) the optional external LZLab 0.7.2 archiver
+/// for restore / standby / disaster-recovery operations:
+/// - When `[lzlab]` is explicitly configured (`enabled_beta = true` or `binary_path` is set),
+///   any missing binary, SHA-256 pin mismatch, or CLI contract failure is surfaced fail-closed.
+/// - When `[lzlab]` is unconfigured (opportunistic `PATH` discovery only), failures log a warning
+///   and fall back to `None` so an unrelated binary on `PATH` cannot break pure 7-Zip restores.
+pub async fn resolve_verified_lzlab_for_restore(
+    cfg: &DaemonConfig,
+) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
+    resolve_verified_lzlab_for_restore_with_discovery(cfg, db2worm_archiver::find_lzlab_binary)
+        .await
+}
+
+async fn resolve_verified_lzlab_for_restore_with_discovery(
+    cfg: &DaemonConfig,
+    discover: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
+    let explicitly_configured = cfg.lzlab.enabled_beta
+        || cfg
+            .lzlab
+            .binary_path
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty());
+    let lz_opt = match resolve_lzlab_archiver_for_restore_with_discovery(cfg, discover) {
+        Ok(opt) => opt,
+        Err(err) if explicitly_configured => return Err(err),
+        Err(err) => {
+            tracing::warn!(error = %err, "Ignoring unconfigured PATH-discovered lzlab binary error during restore");
+            return Ok(None);
+        }
+    };
+    let Some(lz) = lz_opt else {
+        return Ok(None);
+    };
+    match ensure_lzlab_self_tested(&cfg.data_dir, &lz).await {
+        Ok(_) => Ok(Some(lz)),
+        Err(err) if explicitly_configured => Err(err),
+        Err(err) => {
+            tracing::warn!(error = %err, "Ignoring unconfigured PATH-discovered lzlab self-test failure during restore");
+            Ok(None)
+        }
+    }
 }
 
 fn resolve_lzlab_archiver_for_restore_with_discovery(
@@ -391,6 +439,12 @@ fn build_lzlab_from_config(
         .filter(|s| !s.is_empty())
     {
         lcfg = lcfg.with_expected_sha256(pin.to_string());
+    }
+    if let Some(mib) = lz.max_memory_mib {
+        lcfg = lcfg.with_max_memory_mib(mib);
+    }
+    if let Some(audit) = lz.audit_threads {
+        lcfg = lcfg.with_audit_threads(audit);
     }
     db2worm_archiver::LzLabArchiver::new(lcfg).map_err(|e| e.to_string())
 }
@@ -746,6 +800,20 @@ impl DaemonConfig {
             return Err(ConfigError::Validation(
                 "lzlab.expected_sha256 must be a 64-character hexadecimal SHA-256 digest"
                     .to_string(),
+            ));
+        }
+        if self.lzlab.max_memory_mib == Some(0) {
+            return Err(ConfigError::Validation(
+                "lzlab.max_memory_mib must be > 0 when set".to_string(),
+            ));
+        }
+        if self
+            .lzlab
+            .audit_threads
+            .is_some_and(|t| !matches!(t, 1 | 2))
+        {
+            return Err(ConfigError::Validation(
+                "lzlab.audit_threads must be 1 or 2 for LZLab 0.7.2".to_string(),
             ));
         }
         crate::jobs::validate_multi_server_config_with_lzlab(
@@ -1395,10 +1463,29 @@ trust_server_certificate = true\n"
                 enabled_beta: true,
                 binary_path: None,
                 expected_sha256: Some("not-a-sha256".to_string()),
+                ..Default::default()
             },
             ..Default::default()
         };
         assert!(bad_sha.validate().is_err());
+
+        // Invalid max_memory_mib / audit_threads rejected by DaemonConfig::validate
+        let bad_mem = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                max_memory_mib: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_mem.validate().is_err());
+        let bad_audit = DaemonConfig {
+            lzlab: LzLabDaemonConfig {
+                audit_threads: Some(3),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_audit.validate().is_err());
 
         // Disabled beta returns None for backup resolution and restore resolution when not installed
         let disabled = DaemonConfig::default();
@@ -1419,6 +1506,7 @@ trust_server_certificate = true\n"
                 enabled_beta: true,
                 binary_path: None,
                 expected_sha256: None,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1434,6 +1522,7 @@ trust_server_certificate = true\n"
                 enabled_beta: false,
                 binary_path: None,
                 expected_sha256: Some(bin_sha.clone()),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1455,6 +1544,7 @@ trust_server_certificate = true\n"
                 enabled_beta: false,
                 binary_path: Some(bin.clone()),
                 expected_sha256: Some(bin_sha.clone()),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1468,12 +1558,14 @@ trust_server_certificate = true\n"
             .unwrap()
             .expect("restore archiver must resolve when binary_path is set");
 
-        // Enabled beta resolves with explicit threads & runs + caches self-test
+        // Enabled beta resolves with explicit threads, memory cap, audit_threads & runs + caches self-test
         let enabled = DaemonConfig {
             lzlab: LzLabDaemonConfig {
                 enabled_beta: true,
                 binary_path: Some(bin),
                 expected_sha256: Some(bin_sha.clone()),
+                max_memory_mib: Some(512),
+                audit_threads: Some(2),
             },
             ..Default::default()
         };
@@ -1481,6 +1573,8 @@ trust_server_certificate = true\n"
             .unwrap()
             .unwrap();
         assert_eq!(arch.config().max_threads, Some(3));
+        assert_eq!(arch.config().max_memory_mib, Some(512));
+        assert_eq!(arch.config().audit_threads, Some(2));
         assert!(!arch.config().low_priority);
 
         let dir = tempfile::tempdir().unwrap();
@@ -1514,6 +1608,7 @@ trust_server_certificate = true\n"
                 enabled_beta: true,
                 binary_path: Some(PathBuf::from("/nonexistent/path/to/lzlab_missing_bin")),
                 expected_sha256: None,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1535,5 +1630,128 @@ trust_server_certificate = true\n"
         bad_job.compression.encrypt = true;
         bad_lzl_enc.jobs = vec![bad_job];
         assert!(bad_lzl_enc.validate().is_err());
+
+        // `resolve_verified_lzlab_for_restore` enforces fail-closed on explicit config and
+        // fail-open only on opportunistic PATH discovery:
+        let verify_dir = tempfile::tempdir().unwrap();
+        let valid_explicit = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(enabled.lzlab.binary_path.clone().unwrap()),
+                expected_sha256: Some(bin_sha.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore(&valid_explicit)
+                .await
+                .unwrap()
+                .is_some(),
+            "explicit binary_path with valid self-test must return Some(archiver)"
+        );
+
+        // 1) Explicit via enabled_beta=true only + missing binary -> Err
+        let beta_only_missing = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: true,
+                binary_path: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore_with_discovery(&beta_only_missing, || None)
+                .await
+                .is_err()
+        );
+
+        // 2) Explicit via binary_path only + missing binary -> Err
+        let path_only_missing = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(PathBuf::from("/nonexistent/path/to/lzlab_missing_bin")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore(&path_only_missing)
+                .await
+                .is_err()
+        );
+
+        // 3) Unconfigured with empty binary_path ("") + broken PATH binary -> Ok(None)
+        let unconfigured_empty_path = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(PathBuf::new()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore_with_discovery(&unconfigured_empty_path, || {
+                Some(PathBuf::from("/nonexistent/path/to/broken_path_lzlab"))
+            })
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // 4) Unconfigured + nothing discovered -> Ok(None)
+        let unconfigured_none = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig::default(),
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore_with_discovery(&unconfigured_none, || None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 5) Self-test / pin failure on explicit binary_path -> Err
+        let valid_bin_path = enabled.lzlab.binary_path.clone().unwrap();
+        let explicit_bad_pin = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: Some(valid_bin_path.clone()),
+                expected_sha256: Some("0".repeat(64)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore(&explicit_bad_pin)
+                .await
+                .is_err()
+        );
+
+        // 6) Self-test / pin failure on opportunistic PATH-discovered binary -> Ok(None)
+        let opportunistic_bad_pin = DaemonConfig {
+            data_dir: verify_dir.path().to_path_buf(),
+            lzlab: LzLabDaemonConfig {
+                enabled_beta: false,
+                binary_path: None,
+                expected_sha256: Some("0".repeat(64)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            resolve_verified_lzlab_for_restore_with_discovery(&opportunistic_bad_pin, || {
+                Some(valid_bin_path)
+            })
+            .await
+            .unwrap()
+            .is_none()
+        );
     }
 }

@@ -480,6 +480,16 @@ pub fn run_nas_audit_planned_with_cancel(
             .unwrap_or(&cfg.backup_root)
             .join(&manifest.archive_file_name);
         manifest_referenced_archives.insert(archive_path.clone());
+        // Register paired LZLab recovery sidecar BEFORE missing-archive early `continue` so a
+        // missing archive never generates a false-positive "Orphaned archive without manifest"
+        // alert for its legitimate `.lzf`/`.lzr` sidecar.
+        if let Some(sc) = manifest.recovery_sidecar.as_ref() {
+            let sidecar_path = path
+                .parent()
+                .unwrap_or(&cfg.backup_root)
+                .join(&sc.file_name);
+            manifest_referenced_archives.insert(sidecar_path);
+        }
 
         let arch_meta = match std::fs::metadata(&archive_path) {
             Ok(m) if m.is_file() => m,
@@ -561,13 +571,29 @@ pub fn run_nas_audit_planned_with_cancel(
         }
 
         // Compare cached computed digest against current manifest expected SHA-256 EVERY run (#18)!
-        let cached_digest = if still_fresh {
+        // Extract the owned digest BEFORE any mutable cache invalidation below so borrows stay disjoint.
+        let cached_digest = if still_fresh && arch_meta.len() == manifest.archive_size_bytes {
             cached_entry.map(|entry| entry.computed_sha256.clone())
         } else {
             None
         };
 
-        let actual_sha = if let Some(sha) = cached_digest {
+        let mut archive_corrupt_reason: Option<String> = None;
+        if arch_meta.len() != manifest.archive_size_bytes {
+            archive_corrupt_reason = Some(format!(
+                "Archive size mismatch (SHA-256 checksum MISMATCH) on NAS for '{}' (expected {} B, got {} B)",
+                manifest.archive_file_name,
+                manifest.archive_size_bytes,
+                arch_meta.len()
+            ));
+            if cache.entries.remove(&rel_key).is_some() {
+                cache_dirty = true;
+            }
+        }
+
+        let actual_sha = if archive_corrupt_reason.is_some() {
+            None
+        } else if let Some(sha) = cached_digest {
             if let Some(entry) = cache.entries.get_mut(&rel_key)
                 && (entry.is_immutable != cache_is_immutable
                     || entry.immutable_checked != cache_immutable_checked)
@@ -576,7 +602,7 @@ pub fn run_nas_audit_planned_with_cancel(
                 entry.immutable_checked = cache_immutable_checked;
                 cache_dirty = true;
             }
-            sha
+            Some(sha)
         } else {
             match sha256_file_with_cancel(&archive_path, cancel) {
                 Ok(Some((sha, _))) => {
@@ -595,7 +621,7 @@ pub fn run_nas_audit_planned_with_cancel(
                         },
                     );
                     cache_dirty = true;
-                    sha
+                    Some(sha)
                 }
                 Ok(None) => {
                     if cache_dirty && let Ok(json) = serde_json::to_string(&cache) {
@@ -613,25 +639,78 @@ pub fn run_nas_audit_planned_with_cancel(
             }
         };
 
-        if !actual_sha.eq_ignore_ascii_case(&manifest.archive_sha256) {
-            problems.push(format!(
+        if let Some(ref actual_sha) = actual_sha
+            && !actual_sha.eq_ignore_ascii_case(&manifest.archive_sha256)
+        {
+            archive_corrupt_reason = Some(format!(
                 "SHA-256 checksum MISMATCH on NAS for '{}'",
                 manifest.archive_file_name
             ));
         }
 
-        // Verify optional V2 LZLab parity sidecar (`.lzf` / `.lzr`) without masking intact archive availability.
+        // Verify optional V2 LZLab parity sidecar (`.lzf` / `.lzr`) — including WORM lock status
+        // when `require_worm_locked` is enabled — without masking intact archive availability.
+        let mut intact_sidecar_hint: Option<String> = None;
         if let Some(sc) = manifest.recovery_sidecar.as_ref() {
             let sidecar_path = path
                 .parent()
                 .unwrap_or(&cfg.backup_root)
                 .join(&sc.file_name);
-            manifest_referenced_archives.insert(sidecar_path.clone());
             let sidecar_cache_key = format!("{rel_key}::sidecar");
             seen_manifest_keys.insert(sidecar_cache_key.clone());
 
             match std::fs::metadata(&sidecar_path) {
                 Ok(sc_meta) if sc_meta.is_file() => {
+                    let sc_mtime_ns = sc_meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    let sc_ctime_ns = metadata_ctime_ns(&sc_meta);
+                    let sc_cached_entry = cache.entries.get(&sidecar_cache_key).filter(|entry| {
+                        entry.archive_file_name == sc.file_name
+                            && entry.size_bytes == sc_meta.len()
+                            && entry.mtime_ns == sc_mtime_ns
+                            && entry.ctime_ns == sc_ctime_ns
+                    });
+                    let sc_still_fresh = sc_cached_entry.is_some_and(|entry| {
+                        scrub_ttl_secs > 0
+                            && now_epoch >= entry.verified_at_epoch
+                            && (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs
+                    });
+                    let (sc_is_immutable, sc_cache_immutable, sc_cache_immutable_checked) =
+                        if !cfg.require_worm_locked {
+                            if sc_still_fresh && let Some(entry) = sc_cached_entry {
+                                (false, entry.is_immutable, entry.immutable_checked)
+                            } else {
+                                (false, false, false)
+                            }
+                        } else if sc_still_fresh
+                            && let Some(entry) = sc_cached_entry
+                            && entry.immutable_checked
+                        {
+                            (entry.is_immutable, entry.is_immutable, true)
+                        } else {
+                            let detected = detect_linux_immutable_flag(&sidecar_path);
+                            (detected, detected, true)
+                        };
+                    let sc_worm_locked = if cfg!(unix) {
+                        sc_is_immutable
+                    } else {
+                        sc_is_immutable || sc_meta.permissions().readonly()
+                    };
+                    if cfg.require_worm_locked
+                        && now_utc - manifest.created_at_utc
+                            > Duration::minutes(cfg.worm_lock_grace_minutes)
+                        && !sc_worm_locked
+                    {
+                        degraded_sidecars += 1;
+                        problems.push(format!(
+                            "Degraded parity protection for '{}': recovery sidecar '{}' is NOT WORM-locked after {} min grace period",
+                            manifest.archive_file_name, sc.file_name, cfg.worm_lock_grace_minutes
+                        ));
+                    }
+
                     if sc_meta.len() != sc.size_bytes {
                         degraded_sidecars += 1;
                         problems.push(format!(
@@ -642,23 +721,17 @@ pub fn run_nas_audit_planned_with_cancel(
                             sc_meta.len()
                         ));
                     } else {
-                        let sc_mtime_ns = sc_meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map_or(0, |d| d.as_nanos());
-                        let sc_ctime_ns = metadata_ctime_ns(&sc_meta);
-                        let sc_cached = cache.entries.get(&sidecar_cache_key).filter(|entry| {
-                            entry.archive_file_name == sc.file_name
-                                && entry.size_bytes == sc_meta.len()
-                                && entry.mtime_ns == sc_mtime_ns
-                                && entry.ctime_ns == sc_ctime_ns
-                                && scrub_ttl_secs > 0
-                                && now_epoch >= entry.verified_at_epoch
-                                && (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs
-                        });
-                        let sc_sha_opt = if let Some(entry) = sc_cached {
-                            Some(entry.computed_sha256.clone())
+                        let sc_sha_opt = if sc_still_fresh && let Some(entry) = sc_cached_entry {
+                            let sha = entry.computed_sha256.clone();
+                            if let Some(entry_mut) = cache.entries.get_mut(&sidecar_cache_key)
+                                && (entry_mut.is_immutable != sc_cache_immutable
+                                    || entry_mut.immutable_checked != sc_cache_immutable_checked)
+                            {
+                                entry_mut.is_immutable = sc_cache_immutable;
+                                entry_mut.immutable_checked = sc_cache_immutable_checked;
+                                cache_dirty = true;
+                            }
+                            Some(sha)
                         } else {
                             match sha256_file_with_cancel(&sidecar_path, cancel) {
                                 Ok(Some((sha, _))) => {
@@ -671,8 +744,8 @@ pub fn run_nas_audit_planned_with_cancel(
                                             ctime_ns: sc_ctime_ns,
                                             computed_sha256: sha.clone(),
                                             verified_at_epoch: now_epoch,
-                                            is_immutable: false,
-                                            immutable_checked: false,
+                                            is_immutable: sc_cache_immutable,
+                                            immutable_checked: sc_cache_immutable_checked,
                                         },
                                     );
                                     cache_dirty = true;
@@ -694,14 +767,19 @@ pub fn run_nas_audit_planned_with_cancel(
                                 }
                             }
                         };
-                        if let Some(actual_sc_sha) = sc_sha_opt
-                            && !actual_sc_sha.eq_ignore_ascii_case(&sc.sha256)
-                        {
-                            degraded_sidecars += 1;
-                            problems.push(format!(
-                                "Degraded parity protection for '{}': recovery sidecar '{}' SHA-256 mismatch",
-                                manifest.archive_file_name, sc.file_name
-                            ));
+                        if let Some(actual_sc_sha) = sc_sha_opt {
+                            if !actual_sc_sha.eq_ignore_ascii_case(&sc.sha256) {
+                                degraded_sidecars += 1;
+                                problems.push(format!(
+                                    "Degraded parity protection for '{}': recovery sidecar '{}' SHA-256 mismatch",
+                                    manifest.archive_file_name, sc.file_name
+                                ));
+                            } else {
+                                intact_sidecar_hint = Some(format!(
+                                    "intact LZLab recovery sidecar '{}' (K={}) available for `db2worm-restore repair`",
+                                    sc.file_name, sc.parity_k
+                                ));
+                            }
                         }
                     }
                 }
@@ -716,6 +794,17 @@ pub fn run_nas_audit_planned_with_cancel(
                     }
                 }
             }
+        }
+
+        if let Some(corrupt_msg) = archive_corrupt_reason {
+            if let Some(hint) = intact_sidecar_hint {
+                problems.push(format!("{corrupt_msg} — {hint}"));
+            } else {
+                problems.push(corrupt_msg);
+            }
+            // Exclude corrupted or truncated archives from `by_db` so they never mask stale intact
+            // FULL anchors or broken LSN chains during bucket evaluation.
+            continue;
         }
 
         let server_key = manifest_server_key(&manifest);

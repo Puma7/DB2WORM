@@ -889,7 +889,7 @@ impl SevenZipArchiver {
 
         hooks.report_phase("extracting");
         let output = self
-            .run_command_with_hooks(cmd, valid_password, false, hooks, false)
+            .run_command_with_hooks(cmd, valid_password, false, hooks, true)
             .await?;
         if !output.status.success() {
             return Err(ArchiverError::CommandFailed {

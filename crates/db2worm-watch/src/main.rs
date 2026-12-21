@@ -54,6 +54,21 @@ struct Cli {
     orphan_grace_minutes: i64,
     #[arg(long, env = "DB2WORM_REQUIRE_WORM_LOCKED", default_value_t = false)]
     require_worm_locked: bool,
+    /// Minimum free GiB reported by the database server staging volume before raising a low-disk alert (0 disables).
+    #[arg(long, env = "DB2WORM_MIN_SERVER_FREE_GB", default_value_t = 50)]
+    min_server_free_gb: u64,
+    /// Hours before cached SHA-256 scrub digests are re-hashed from NAS disk (0 = re-hash every run).
+    #[arg(long, env = "DB2WORM_SCRUB_TTL_HOURS", default_value_t = 168)]
+    scrub_ttl_hours: i64,
+    /// Grace window (minutes) after backup upload before requiring WORM immutability (`--require-worm-locked`).
+    #[arg(long, env = "DB2WORM_WORM_LOCK_GRACE_MINUTES", default_value_t = 60)]
+    worm_lock_grace_minutes: i64,
+    /// UTC hour (0..=23) when the daytime DIFF freshness window starts.
+    #[arg(long, env = "DB2WORM_DIFF_DAYTIME_START_HOUR", default_value_t = 6)]
+    diff_daytime_start_hour: u32,
+    /// UTC hour (0..=23) when the daytime DIFF freshness window ends.
+    #[arg(long, env = "DB2WORM_DIFF_DAYTIME_END_HOUR", default_value_t = 22)]
+    diff_daytime_end_hour: u32,
     #[arg(long, env = "DB2WORM_ALLOW_EMPTY", default_value_t = false)]
     allow_empty: bool,
     #[arg(
@@ -360,11 +375,16 @@ async fn main() -> ExitCode {
         check_logs: cli.check_logs,
         quota_bytes: cli.quota_gb.saturating_mul(db2worm_core::GIB),
         max_usage_percent: cli.max_usage_percent,
+        min_server_free_bytes: cli.min_server_free_gb.saturating_mul(db2worm_core::GIB),
+        max_stuck_part_age_hours: WatchConfig::default().max_stuck_part_age_hours,
         orphan_archive_grace_minutes: cli.orphan_grace_minutes,
         require_worm_locked: cli.require_worm_locked,
+        worm_lock_grace_minutes: cli.worm_lock_grace_minutes.max(0),
+        verify_scrub_ttl_hours: cli.scrub_ttl_hours.max(0),
+        diff_daytime_start_hour_utc: cli.diff_daytime_start_hour.min(23),
+        diff_daytime_end_hour_utc: cli.diff_daytime_end_hour.min(23),
         allow_empty_inventory: cli.allow_empty,
         reminder_hours: cli.reminder_hours,
-        ..Default::default()
     };
 
     let notify_cfg = NotifyConfig {
@@ -1634,5 +1654,60 @@ mod tests {
             db2worm_watch::run_nas_audit_planned_with_cancel(&cfg, now, Some(&cancel)),
             Err(db2worm_watch::WatchError::Cancelled)
         ));
+
+        // 6. Corrupt archive with intact `.lzf` sidecar is excluded from `by_db` AND reports repairability hint;
+        //    missing archive with existing `.lzf` sidecar must NOT raise a false-positive orphan alert for `.lzf`.
+        let _ = std::fs::remove_file(full_dir.join("orphan.lzl"));
+        let _ = std::fs::remove_file(full_dir.join("orphan.lzr"));
+        std::fs::write(&sc, b"LZRF01-parity-sidecar-bytes").unwrap();
+        std::fs::write(&arch, b"Xncrypted-7z-archive-data").unwrap();
+        let corrupt_arch_rep = run_nas_audit(&cfg, now).unwrap();
+        assert!(!corrupt_arch_rep.healthy);
+        assert!(
+            corrupt_arch_rep.problems.iter().any(|p| {
+                p.contains("SHA-256 checksum MISMATCH")
+                    && p.contains("intact LZLab recovery sidecar")
+                    && p.contains("db2worm-restore repair")
+            }),
+            "expected repairable sidecar hint on corrupt archive: {:?}",
+            corrupt_arch_rep.problems
+        );
+        assert!(
+            corrupt_arch_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("no backup manifests found")),
+            "corrupt archive must be excluded from by_db so it cannot mask missing intact FULLs: {:?}",
+            corrupt_arch_rep.problems
+        );
+
+        // 6b. `require_worm_locked = true` enforces WORM lock on paired `.lzf` sidecar too (fresh + cached).
+        std::fs::write(&arch, b"encrypted-7z-archive-data").unwrap();
+        let mut worm_cfg = cfg.clone();
+        worm_cfg.require_worm_locked = true;
+        worm_cfg.worm_lock_grace_minutes = 5;
+        worm_cfg.verify_scrub_ttl_hours = 168;
+        let locked_check = run_nas_audit(&worm_cfg, now + chrono::Duration::minutes(30)).unwrap();
+        assert!(!locked_check.healthy);
+        assert!(
+            locked_check.problems.iter().any(|p| {
+                p.contains("Degraded parity protection")
+                    && p.contains("recovery sidecar")
+                    && p.contains("NOT WORM-locked")
+            }),
+            "expected sidecar WORM-lock violation: {:?}",
+            locked_check.problems
+        );
+        // Second run within scrub TTL hits cached `immutable_checked` branch cleanly.
+        let locked_cached = run_nas_audit(&worm_cfg, now + chrono::Duration::minutes(31)).unwrap();
+        assert!(!locked_cached.healthy);
+
+        std::fs::remove_file(&arch).unwrap();
+        let missing_arch_rep = run_nas_audit(&cfg, now + chrono::Duration::hours(2)).unwrap();
+        assert_eq!(
+            missing_arch_rep.orphaned_archives, 0,
+            "paired .lzf sidecar of a missing archive must not trigger false-positive orphan alert: {:?}",
+            missing_arch_rep.problems
+        );
     }
 }

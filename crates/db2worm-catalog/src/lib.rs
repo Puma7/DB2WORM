@@ -1431,10 +1431,10 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 4);
-        // Reopening an already-v4 catalog hits the fast read-only schema check.
+        assert_eq!(store.schema_version().unwrap(), 5);
+        // Reopening an already-v5 catalog hits the fast read-only schema check.
         let store_reopen = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store_reopen.schema_version().unwrap(), 4);
+        assert_eq!(store_reopen.schema_version().unwrap(), 5);
         drop(store_reopen);
 
         let imported = store
@@ -1696,7 +1696,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 4);
+                    assert_eq!(store.schema_version().unwrap(), 5);
                 }));
             }
             for h in handles {
@@ -2980,6 +2980,129 @@ mod tests {
         assert_eq!(recent_evs.len(), 2);
         assert_eq!(recent_evs[0].detail, "new 4");
         assert_eq!(recent_evs[1].detail, "new 3");
+    }
+
+    #[tokio::test]
+    async fn schema_v5_sidecar_bytes_and_truncated_archive_retention() {
+        let dir = tempdir().unwrap();
+        let store = CatalogStore::open(&dir.path().join("cat_v5.db")).unwrap();
+        let now = Utc::now();
+
+        let mut m = mk_manifest_at("ShopDB", BackupKind::Full, now, 1000, false);
+        m.schema_version = db2worm_core::MANIFEST_SCHEMA_VERSION_V2;
+        m.recovery_sidecar = Some(db2worm_core::RecoverySidecarMetadata {
+            file_name: format!("{}.lzf", m.archive_file_name),
+            size_bytes: 250,
+            sha256: "b".repeat(64),
+            format: db2worm_core::RecoverySidecarFormat::Lzrf01,
+            parity_k: 32,
+            tool_version: "0.7.2".to_string(),
+            tool_sha256: None,
+            status: db2worm_core::RecoveryProtectionStatus::Verified,
+        });
+        store
+            .record_backup("nas-1", "ShopDB/FULL/shop.7z", &m)
+            .unwrap();
+
+        let (cnt, used) = store.active_storage_totals().unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(used, 1250);
+        let (_, _, stamp_bytes) = store.active_catalog_stamp().unwrap();
+        assert_eq!(stamp_bytes, 1250);
+        let samples = store
+            .list_forecast_samples_since((now - Duration::days(1)).timestamp())
+            .unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].1, 1250);
+        let agg = store
+            .summarize_backups_since((now - Duration::days(1)).timestamp())
+            .unwrap();
+        assert_eq!(agg.total_archive_bytes, 1250);
+        let summaries = store.database_summaries().unwrap();
+        assert_eq!(summaries[0].total_archive_bytes, 1250);
+        let fc = compute_storage_forecast(&[m.clone()], 1250, 10_000, 30, now);
+        assert!(fc.avg_daily_bytes >= 1250);
+
+        // Reconstruction retains a non-empty truncated archive when its paired LZLab sidecar is intact.
+        let worm = dir.path().join("worm");
+        let tier = worm.join("DB2WORM").join("ShopDB").join("FULL");
+        std::fs::create_dir_all(&tier).unwrap();
+        let truncated_bytes = b"truncated-but-non-empty";
+        let sidecar_bytes = vec![0x5Au8; 250];
+        std::fs::write(tier.join(&m.archive_file_name), truncated_bytes).unwrap();
+        std::fs::write(
+            tier.join(format!("{}.lzf", m.archive_file_name)),
+            &sidecar_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            tier.join(m.manifest_file_name()),
+            serde_json::to_string_pretty(&m).unwrap(),
+        )
+        .unwrap();
+
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm).unwrap();
+        let rebuilt = CatalogStore::open_in_memory().unwrap();
+        let count = rebuilt
+            .reconstruct_from_storage("nas-1", &backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Without the paired sidecar, a truncated archive MUST still be skipped.
+        std::fs::remove_file(tier.join(format!("{}.lzf", m.archive_file_name))).unwrap();
+        let rebuilt_no_sc = CatalogStore::open_in_memory().unwrap();
+        let count_no_sc = rebuilt_no_sc
+            .reconstruct_from_storage("nas-1", &backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(count_no_sc, 0);
+
+        // Live v4 -> v5 migration backfills `sidecar_size_bytes` from existing `manifest_json` rows.
+        let v4_path = dir.path().join("v4_upgrade.db");
+        {
+            let conn = rusqlite::Connection::open(&v4_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);
+                 INSERT INTO schema_migrations (version, applied_at_utc) VALUES (4, '2026-12-01T00:00:00Z');
+                 CREATE TABLE backups (
+                     backup_id TEXT NOT NULL,
+                     target_id TEXT NOT NULL,
+                     database_name TEXT NOT NULL,
+                     engine TEXT NOT NULL,
+                     backup_kind TEXT NOT NULL,
+                     is_copy_only INTEGER NOT NULL,
+                     created_at_epoch INTEGER NOT NULL,
+                     archive_size_bytes INTEGER NOT NULL,
+                     archive_sha256 TEXT NOT NULL,
+                     rel_path TEXT NOT NULL,
+                     verified_worm_level TEXT NOT NULL,
+                     manifest_json TEXT NOT NULL,
+                     lifecycle_state TEXT NOT NULL DEFAULT 'active',
+                     PRIMARY KEY (backup_id, target_id)
+                 );
+                 CREATE INDEX idx_backups_lifecycle_time_size
+                     ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO backups (
+                     backup_id, target_id, database_name, engine, backup_kind, is_copy_only,
+                     created_at_epoch, archive_size_bytes, archive_sha256, rel_path,
+                     verified_worm_level, manifest_json, lifecycle_state
+                 ) VALUES (?1, 'nas-1', 'ShopDB', 'ms_sql', 'full', 0, ?2, 1000, ?3, 'ShopDB/FULL/shop.7z', 'verified', ?4, 'active')",
+                rusqlite::params![
+                    m.backup_id.to_string(),
+                    m.created_at_epoch,
+                    m.archive_sha256,
+                    m.to_pretty_json().unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+        let upgraded = CatalogStore::open(&v4_path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), 5);
+        assert_eq!(upgraded.active_storage_totals().unwrap(), (1, 1250));
     }
 
     trait TempHelper {
