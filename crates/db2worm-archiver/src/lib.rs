@@ -6,10 +6,10 @@ pub use lzlab::{
     DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS, DEFAULT_LZLAB_TIMEOUT_SECS,
     LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_CLI, LZLAB_EXPECTED_EXIT_CODES,
     LZLAB_EXPECTED_FILE_RECOVERY_FORMAT, LZLAB_EXPECTED_RECOVERY_FORMAT, LZLAB_EXPECTED_VERSION,
-    LZLAB_LZ4_REQUIRED_METHODS, LzLabArchiver, LzLabAssessReport, LzLabCapabilities, LzLabConfig,
-    LzLabError, LzLabPackOutcome, LzLabPlanReport, LzLabRepairOutcome, LzLabSalvageReport,
-    LzLabSelfTestReport, LzLabSidecarOutcome, LzLabUnpackOutcome, classify_lzlab_exit_code,
-    find_lzlab_binary,
+    LZLAB_LZ4_REQUIRED_METHODS, LZLAB_SUPPORTED_CONTRACTS, LzLabArchiver, LzLabAssessReport,
+    LzLabCapabilities, LzLabConfig, LzLabError, LzLabPackOutcome, LzLabPlanReport,
+    LzLabRepairOutcome, LzLabSalvageReport, LzLabSelfTestReport, LzLabSidecarOutcome,
+    LzLabUnpackOutcome, classify_lzlab_exit_code, find_lzlab_binary,
 };
 
 use std::ffi::OsString;
@@ -185,6 +185,22 @@ impl SevenZipConfig {
     pub fn with_max_extract_bytes(mut self, max_bytes: u64) -> Self {
         self.max_extract_bytes = Some(max_bytes);
         self
+    }
+
+    /// Resolves the effective `-mmt=...` thread cap switch for `7z t` / `7z e`: honors any
+    /// explicit `-mmt=...` switch configured in `extra_switches` (matching `compress_files`),
+    /// falling back to `max_threads` when set.
+    #[must_use]
+    pub fn effective_mmt_switch(&self) -> Option<String> {
+        if let Some(explicit) = self
+            .extra_switches
+            .iter()
+            .rev()
+            .find(|sw| sw.to_ascii_lowercase().starts_with("-mmt="))
+        {
+            return Some(explicit.clone());
+        }
+        self.max_threads.map(|threads| format!("-mmt={threads}"))
     }
 
     pub fn validate(&self) -> Result<(), ArchiverError> {
@@ -794,8 +810,8 @@ impl SevenZipArchiver {
     ) -> Result<(), ArchiverError> {
         let mut cmd = self.build_base_command();
         cmd.arg("t").arg("-sccUTF-8").arg("-bd").arg("-y");
-        if let Some(threads) = self.config.max_threads {
-            cmd.arg(format!("-mmt={threads}"));
+        if let Some(mmt) = self.config.effective_mmt_switch() {
+            cmd.arg(mmt);
         }
         cmd.arg("--").arg(archive_path);
 
@@ -882,8 +898,8 @@ impl SevenZipArchiver {
 
         let mut cmd = self.build_base_command();
         cmd.arg("e").arg("-sccUTF-8").arg("-bd").arg("-y");
-        if let Some(threads) = self.config.max_threads {
-            cmd.arg(format!("-mmt={threads}"));
+        if let Some(mmt) = self.config.effective_mmt_switch() {
+            cmd.arg(mmt);
         }
         cmd.arg(out_arg).arg("--").arg(archive_path);
 
@@ -2287,6 +2303,18 @@ Attributes = D
         // Auto thread recommendation stays safely bounded in 2..=DEFAULT_AUTO_MAX_THREADS
         let auto_t = recommended_auto_threads();
         assert!((2..=DEFAULT_AUTO_MAX_THREADS).contains(&auto_t));
+
+        // `effective_mmt_switch` honors explicit `-mmt=...` in `extra_switches` across t/e parity
+        let mut mmt_cfg = cfg;
+        mmt_cfg.max_threads = Some(2);
+        mmt_cfg.extra_switches = Vec::new();
+        assert_eq!(mmt_cfg.effective_mmt_switch().as_deref(), Some("-mmt=2"));
+        mmt_cfg.extra_switches = vec!["-m0=lzma2".to_string(), "-MMT=4".to_string()];
+        assert_eq!(mmt_cfg.effective_mmt_switch().as_deref(), Some("-MMT=4"));
+        mmt_cfg.max_threads = None;
+        assert_eq!(mmt_cfg.effective_mmt_switch().as_deref(), Some("-MMT=4"));
+        mmt_cfg.extra_switches = vec!["-m0=lzma2".to_string()];
+        assert_eq!(mmt_cfg.effective_mmt_switch(), None);
 
         // Pre-cancelled ArchiveProgressHooks aborts immediately before running 7-Zip
         let cancel_flag = Arc::new(AtomicBool::new(true));
