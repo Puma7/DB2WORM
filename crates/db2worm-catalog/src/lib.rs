@@ -3044,7 +3044,7 @@ mod tests {
         let backend = db2worm_storage::LocalStorageBackend::new(&worm).unwrap();
         let rebuilt = CatalogStore::open_in_memory().unwrap();
         let count = rebuilt
-            .reconstruct_from_storage(&backend, "DB2WORM", "nas-1")
+            .reconstruct_from_storage("nas-1", &backend, "DB2WORM")
             .await
             .unwrap();
         assert_eq!(count, 1);
@@ -3053,7 +3053,7 @@ mod tests {
         std::fs::remove_file(tier.join(format!("{}.lzf", m.archive_file_name))).unwrap();
         let rebuilt_no_sc = CatalogStore::open_in_memory().unwrap();
         let count_no_sc = rebuilt_no_sc
-            .reconstruct_from_storage(&backend, "DB2WORM", "nas-1")
+            .reconstruct_from_storage("nas-1", &backend, "DB2WORM")
             .await
             .unwrap();
         assert_eq!(count_no_sc, 0);

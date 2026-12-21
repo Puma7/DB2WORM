@@ -570,6 +570,14 @@ pub fn run_nas_audit_planned_with_cancel(
             ));
         }
 
+        // Compare cached computed digest against current manifest expected SHA-256 EVERY run (#18)!
+        // Extract the owned digest BEFORE any mutable cache invalidation below so borrows stay disjoint.
+        let cached_digest = if still_fresh && arch_meta.len() == manifest.archive_size_bytes {
+            cached_entry.map(|entry| entry.computed_sha256.clone())
+        } else {
+            None
+        };
+
         let mut archive_corrupt_reason: Option<String> = None;
         if arch_meta.len() != manifest.archive_size_bytes {
             archive_corrupt_reason = Some(format!(
@@ -582,13 +590,6 @@ pub fn run_nas_audit_planned_with_cancel(
                 cache_dirty = true;
             }
         }
-
-        // Compare cached computed digest against current manifest expected SHA-256 EVERY run (#18)!
-        let cached_digest = if still_fresh && archive_corrupt_reason.is_none() {
-            cached_entry.map(|entry| entry.computed_sha256.clone())
-        } else {
-            None
-        };
 
         let actual_sha = if archive_corrupt_reason.is_some() {
             None
