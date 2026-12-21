@@ -1200,25 +1200,22 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         assert_eq!(parse_pg_hotspare_write_mark(&comment), Some(mark.clone()));
         assert_eq!(
             parse_pg_hotspare_slot_state(&comment),
-            PgHotspareSlotState::MarkedHotspare
+            PgHotspareSlotState::OtherExisting
         );
         // During a swap the previous database keeps its mark next to the recovery marker.
         let displaced = format!("{PG_HOTSPARE_SWAP_OLD_COMMENT_MARKER} {mark}");
-        assert_eq!(parse_pg_hotspare_write_mark(&displaced), Some(mark));
+        assert_eq!(parse_pg_hotspare_write_mark(&displaced), Some(mark.clone()));
         assert_eq!(
             parse_pg_hotspare_slot_state(&displaced),
             PgHotspareSlotState::ManagedSwapOld
         );
-        // A marked staging database is a leftover, a marked `_old` database is somebody's mirror.
-        let plan = |stage, old| {
-            plan_pg_hotspare_pre_swap(PgHotspareSlotState::MarkedHotspare, stage, old, "s", "o")
-        };
-        let (marked, none) = (
-            PgHotspareSlotState::MarkedHotspare,
-            PgHotspareSlotState::NotFound,
+        // A marked staging database is a leftover. A live mirror with the staging name is not.
+        let staged = format!("{PG_RESTORE_TEST_COMMENT_MARKER} {mark}");
+        assert_eq!(parse_pg_hotspare_write_mark(&staged), Some(mark));
+        assert_eq!(
+            parse_pg_hotspare_slot_state(&staged),
+            PgHotspareSlotState::ManagedStage
         );
-        assert!(plan(marked, none).unwrap().drop_stage_db);
-        assert!(plan(none, marked).is_err());
         for other in [
             "",
             "FOREIGN",

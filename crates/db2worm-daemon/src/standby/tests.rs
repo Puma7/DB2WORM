@@ -7764,6 +7764,13 @@ async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
     assert!(follow(&daily, &cursor, 23).is_some());
     assert!(follow(&daily, &cursor, 24).is_none());
     assert!(follow(&manifests, &cursor, 100).is_some());
+    // LOGs stop after one of them passed the FULL, but DIFFs continue.
+    let mut later_diff = manifests[3].clone();
+    later_diff.created_at_utc += chrono::Duration::hours(20) - chrono::Duration::minutes(5);
+    later_diff.mssql_lsn.as_mut().unwrap().last_lsn = "600".to_string();
+    let diffs = [&manifests[..], &[later_diff]].concat();
+    assert!(follow(&diffs, &cursor, 43).is_some());
+    assert!(follow(&diffs, &cursor, 44).is_none());
     // The source was restored to an earlier point: its new FULL starts another fork.
     let mut forked = manifests.clone();
     let lsn = forked[2].mssql_lsn.as_mut().unwrap();

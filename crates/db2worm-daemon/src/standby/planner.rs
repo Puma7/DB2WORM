@@ -302,7 +302,8 @@ pub(super) fn opt_eq_ignore_ascii_case(a: Option<&str>, b: &str) -> bool {
     a.is_some_and(|v| v.eq_ignore_ascii_case(b))
 }
 
-/// How long a mirror waits for the first LOG that reaches past a new FULL before it is rebuilt.
+/// How long a mirror waits for the next LOG while newer FULL or DIFF backups exist before it is
+/// rebuilt from them.
 const LOG_BRIDGE_WAIT_HOURS: i64 = 24;
 
 /// Returns the chain from the FULL that seeded the mirror, when it still carries the mirror forward.
@@ -341,18 +342,21 @@ pub(super) fn follow_seeded_chain(
     {
         return None;
     }
-    // The wait starts at the first FULL past the old chain. Later FULLs must not restart it.
+    if last.last_lsn >= newest.steps.last()?.last_lsn {
+        return Some(followed);
+    }
+    // The wait starts at the first FULL or DIFF past the old chain. Later ones do not restart it.
     let waiting_since = manifests_to_mssql_headers(manifests)
         .ok()?
         .iter()
-        .filter(|h| h.backup_kind == BackupKind::Full && !h.is_damaged)
+        .filter(|h| h.backup_kind != BackupKind::Log && !h.is_damaged)
         .filter(|h| h.last_lsn > last.last_lsn)
         .map(|h| h.backup_finish_utc)
         .min()
         .unwrap_or(new_full.backup_finish_utc);
     let waiting_for_log = last.backup_kind == BackupKind::Log
         && now_utc - waiting_since < chrono::Duration::hours(LOG_BRIDGE_WAIT_HOURS);
-    (last.last_lsn >= new_full.last_lsn || waiting_for_log).then_some(followed)
+    waiting_for_log.then_some(followed)
 }
 
 /// Computes the minimal MS SQL restore action (`UpToDate`, `TransitionToStandby`, `ApplyIncremental`,
