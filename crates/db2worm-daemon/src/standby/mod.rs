@@ -30,8 +30,8 @@ use db2worm_restore::{
 };
 use db2worm_storage::{StorageBackend, TransferProgressCallback, normalize_rel_path};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
 use crate::config::DaemonConfig;

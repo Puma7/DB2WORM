@@ -31,6 +31,8 @@ env:
   SEVENZIP_WIN_SHA256: 6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f
   SEVENZIP_LINUX_URL: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz
   SEVENZIP_LINUX_SHA256: 2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e
+  # Newest glibc that the Linux release binaries may require.
+  MAX_GLIBC: "2.31"
 
 jobs:
   detect-release:
@@ -283,16 +285,38 @@ jobs:
       - name: Cache Cargo registry and release build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: workspace-release
+          # Own cache: C objects compiled against the runner's newer glibc do not link here.
+          shared-key: workspace-release-glibc-2.31
 
-      - name: Build release binaries
+      # Binaries need at least the glibc they were linked against. Linking inside Debian 11
+      # (glibc 2.31) with the runner's Rust toolchain keeps them running on Debian 11+,
+      # Ubuntu 20.04+ and RHEL 9+; the runner's own glibc would exclude most servers.
+      - name: Build release binaries (glibc ${{ env.MAX_GLIBC }})
+        env:
+          BUILD_IMAGE: rust:1-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
         run: |
+          set -euo pipefail
           # Build each package separately to prevent Cargo feature unification from pulling
           # daemon-only features (e.g. db2worm-db-mssql/client, tokio/rt-multi-thread) into
           # the lightweight restore and watch binaries.
-          cargo build --release --locked -p db2worm-daemon
-          cargo build --release --locked -p db2worm-restore
-          cargo build --release --locked -p db2worm-watch
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${PWD}:${PWD}" -w "${PWD}" \
+            -v "${HOME}/.cargo:/host/cargo" -v "${HOME}/.rustup:/host/rustup:ro" \
+            -e HOME=/tmp -e CARGO_HOME=/host/cargo -e RUSTUP_HOME=/host/rustup \
+            -e RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)" \
+            -e PATH=/host/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            "${BUILD_IMAGE}" bash -euc '
+              for pkg in db2worm-daemon db2worm-restore db2worm-watch; do
+                cargo build --release --locked -p "${pkg}"
+              done'
+          for bin in db2wormd db2worm-restore db2worm-watch; do
+            needed="$(objdump -T "target/release/${bin}" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
+            echo "${bin} needs glibc ${needed}"
+            if [[ "$(printf '%s\n' "${needed}" "${MAX_GLIBC}" | sort -V | tail -n 1)" != "${MAX_GLIBC}" ]]; then
+              echo "ERROR: ${bin} needs glibc ${needed}, but releases must run on glibc ${MAX_GLIBC}." >&2
+              exit 1
+            fi
+          done
 
       - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }} Linux binary
         env:

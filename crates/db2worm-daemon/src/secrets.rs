@@ -394,6 +394,76 @@ pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, Va
     Ok(clean_key)
 }
 
+/// Separates an archive password key from the running number of a value that was replaced.
+const PREVIOUS_VALUE_INFIX: &str = "_PREVIOUS_";
+
+/// Stores a new archive password and keeps the replaced one under `<KEY>_PREVIOUS_<n>`: locked
+/// backups stay encrypted with the password they were written with. Returns the stored key and the
+/// key of the replaced value, if there was a different one.
+pub fn replace_archive_password(
+    data_dir: &Path,
+    key: &str,
+    value: &str,
+) -> Result<(String, Option<String>), VaultError> {
+    let vault = SecretVault::load(data_dir)?;
+    let mut kept_as = None;
+    if let Some(old) = vault.get(key)
+        && old.expose() != value
+    {
+        let prefix = format!("{}{PREVIOUS_VALUE_INFIX}", validate_secret_key(key)?);
+        let history: Vec<String> = vault
+            .keys()
+            .into_iter()
+            .filter(|k| k.starts_with(&prefix))
+            .collect();
+        kept_as = match history
+            .iter()
+            .find(|k| vault.get(k).is_some_and(|v| v.expose() == old.expose()))
+        {
+            Some(known) => Some(known.clone()),
+            None => {
+                let next = history
+                    .iter()
+                    .filter_map(|k| k[prefix.len()..].parse::<u32>().ok())
+                    .max()
+                    .map_or(1, |n| n.saturating_add(1));
+                // Saved before the new value, so no failure in between can lose the password.
+                Some(save_secret(
+                    data_dir,
+                    &format!("{prefix}{next}"),
+                    old.expose(),
+                )?)
+            }
+        };
+    }
+    Ok((save_secret(data_dir, key, value)?, kept_as))
+}
+
+/// All replaced archive passwords in the vault, the most recent ones first.
+#[must_use]
+pub fn previous_archive_passwords(data_dir: &Path) -> Vec<SecretString> {
+    let vault = match SecretVault::load(data_dir) {
+        Ok(vault) => vault,
+        Err(err) => {
+            tracing::warn!(error = %err, "Previous archive passwords could not be read from the vault");
+            return Vec::new();
+        }
+    };
+    let mut numbered: Vec<(u32, String)> = vault
+        .keys()
+        .into_iter()
+        .filter_map(|key| {
+            let (_, number) = key.rsplit_once(PREVIOUS_VALUE_INFIX)?;
+            Some((number.parse().ok()?, key))
+        })
+        .collect();
+    numbered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    numbered
+        .into_iter()
+        .filter_map(|(_, key)| vault.get(&key))
+        .collect()
+}
+
 /// Removes a stored secret from `<data_dir>/secrets.enc.json`. Returns `true` if a value existed.
 pub fn delete_secret(data_dir: &Path, key: &str) -> Result<bool, VaultError> {
     let clean_key = validate_secret_key(key)?;
@@ -677,7 +747,13 @@ fn ensure_private_dir(dir: &Path) -> Result<(), VaultError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        // 0710 is what `setfacl -m u:mssql:--x` leaves on a private directory: the group bits hold
+        // the ACL mask. Resetting them would lock a local SQL Server out of its staging directory.
+        let has_traverse_acl =
+            std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o077 == 0o010);
+        if !has_traverse_acl {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(())
 }
@@ -912,6 +988,65 @@ fn write_private_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaced_archive_passwords_stay_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let replace = |value: &str| {
+            replace_archive_password(dir.path(), "db2worm_7z_password", value)
+                .unwrap()
+                .1
+        };
+        assert_eq!(replace("first-password"), None);
+        assert_eq!(replace("first-password"), None);
+        assert!(previous_archive_passwords(dir.path()).is_empty());
+        assert_eq!(
+            replace("second-password").as_deref(),
+            Some("DB2WORM_7Z_PASSWORD_PREVIOUS_1")
+        );
+        assert_eq!(
+            replace("third-password").as_deref(),
+            Some("DB2WORM_7Z_PASSWORD_PREVIOUS_2")
+        );
+        // Switching back and forth does not store the same password twice.
+        replace("second-password");
+        assert_eq!(
+            replace("third-password").as_deref(),
+            Some("DB2WORM_7Z_PASSWORD_PREVIOUS_2")
+        );
+        let previous: Vec<String> = previous_archive_passwords(dir.path())
+            .iter()
+            .map(|p| p.expose().to_string())
+            .collect();
+        assert_eq!(
+            previous,
+            ["third-password", "second-password", "first-password"]
+        );
+        assert_eq!(
+            SecretVault::load(dir.path())
+                .unwrap()
+                .get("DB2WORM_7Z_PASSWORD")
+                .unwrap()
+                .expose(),
+            "third-password"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_secret_keeps_the_traverse_acl_of_the_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode_after_save = |before: u32| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(before)).unwrap();
+            save_secret(dir.path(), "DB2WORM_7Z_PASSWORD", "Archive-Key-42").unwrap();
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode_after_save(0o710), 0o710);
+        assert_eq!(mode_after_save(0o755), 0o700);
+        assert_eq!(mode_after_save(0o750), 0o700);
+        assert_eq!(mode_after_save(0o700), 0o700);
+    }
 
     #[test]
     fn key_validation_rejects_bad_and_reserved_names() {

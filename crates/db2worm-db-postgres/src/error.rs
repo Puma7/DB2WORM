@@ -8,7 +8,7 @@ pub enum PgError {
     #[error("Invalid PostgreSQL configuration: {0}")]
     InvalidConfig(String),
 
-    #[error("PostgreSQL command '{tool}' timed out after {timeout_secs}s and was terminated")]
+    #[error("PostgreSQL command '{tool}' timed out after {timeout_secs}s and was terminated{hint}", hint = db2worm_core::long_command_timeout_hint(*timeout_secs))]
     Timeout { tool: String, timeout_secs: u64 },
 
     #[error("PostgreSQL command '{tool}' exited with code {code:?}: {stderr}")]

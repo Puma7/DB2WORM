@@ -6,9 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- **Longer Timeout for Large Databases (`db2worm-core`, `db2worm-daemon`, #140):** `DB2WORM_LONG_COMMAND_TIMEOUT_HOURS` (1–168, default 4) sets the limit for single SQL Server, PostgreSQL and 7-Zip commands. Timeout errors name this setting.
 - **Retired Databases in the Watcher (`db2worm-watch`, #140):** `--retired-dbs` / `DB2WORM_RETIRED_DBS` names decommissioned databases whose locked backups remain on the target. Their archives and restore chains are still verified, but missing new backups no longer raise an alert.
 
 ### Fixed
+- **Broken Pending Uploads No Longer Stop Other Databases (`db2worm-daemon`, #140):** A damaged upload journal only affects its own database, and a new FULL still runs when just the pending segment is broken. The broken segment gets its own alert.
+- **A Lost Connection Keeps the Backup File (`db2worm-daemon`, #140):** When the SQL Server connection breaks during `BACKUP`, the staged file is kept, because the server may have finished the backup and moved the LOG chain.
+- **Failed After-Backup SQL Is a Separate Alert (`db2worm-daemon`, #140):** The stored backup counts as successful and retention runs. The script error is reported on its own.
+- **Interrupted Scheduled Backups Are Repeated (`db2worm-daemon`, #140):** Scheduled backups that were queued or running when the daemon stopped run once more after the next start (up to 24 hours later, if the job catches up missed runs). A clock set back by more than 15 minutes no longer pauses the scheduler for hours.
+- **Changing the Archive Password Keeps Old Backups Restorable (`db2worm-daemon`, `db2worm-restore`, #140):** The replaced password stays in the vault as `<KEY>_PREVIOUS_<n>`, and restores, restore tests and hotspares try it when the current one does not open an archive.
+- **Missing Base FULL Is Reported (`db2worm-daemon`, `db2worm-catalog`, #140):** Before a DIFF or LOG, DB2WORM checks that the last FULL exists on the storage target. If the storage settings now point to another target, an alert asks for a new FULL.
+- **S3 Uploads Survive a Lost Reply (`db2worm-storage`, #140):** When a retried upload finds the object already stored, it is accepted after a size and SHA-256 check. Incomplete multipart uploads are aborted with retries.
+- **WORM Probe Tests the Real Upload Path (`db2worm-storage`, #140):** The probe writes a `.part` file and renames it, so an account without the rename permission is found before the first backup.
+- **USB Disks with exFAT or FAT Work on Linux (`db2worm-storage`, #140):** These filesystems have no hard links, so finished files are renamed after a check that the target name is free.
+- **Fewer False Transfer Errors (`db2worm-storage`, `db2worm-daemon`, #140):** The size check after an upload is retried, and numbers inside URLs are no longer read as HTTP status codes.
+- **Catalog Reconstruction Reports Skipped Files (`db2worm-daemon`, `db2worm-catalog`, #140):** Unreadable or invalid manifests make the run fail visibly instead of being dropped silently. Reconstruction also refreshes archive size and hash, and catalog pruning now returns all freed disk space.
+- **Local SQL Server Keeps Access to Its Work Directories (`db2worm-daemon`, #140):** Saving a secret no longer removes the ACL on the data directory, and hotspare and restore-test directories get the ACL automatically.
+- **systemd Unit Allows Configured Directories (`db2worm-daemon`, #140):** `print-systemd` and `install.sh` add a local storage path, custom staging directories and local copy directories to `ReadWritePaths`.
+- **Timed-Out Scripts Stop Completely (`db2worm-daemon`, #140):** The timeout also stops the processes that a custom script started, and a background process no longer blocks a finished script.
+- **Linux Binaries Run on Older Distributions (#140):** Releases are linked against glibc 2.31 and run on Debian 11, Ubuntu 20.04 and RHEL 9 or newer.
 - **PostgreSQL Hotspares Are Never Overwritten After a Failover (`db2worm-daemon`, `db2worm-db-postgres`, #140):** Emergency Failover now works for PostgreSQL and stops further syncs. Even without it, a sync refuses to replace a mirror whose rows changed since the last sync (or whose server crashed since, which hides such changes), or a database that DB2WORM did not create.
 - **MS SQL Hotspares in Unexpected States Are Left Alone (`db2worm-daemon`, #140):** RECOVERING, SUSPECT or OFFLINE databases may be promoted ones after a reboot, so they are no longer re-seeded automatically.
 - **A New FULL No Longer Rebuilds the MS SQL Hotspare (`db2worm-daemon`, #140):** The mirror keeps following the LOG chain, so a failover target exists at all times. It is rebuilt only when the chain has a gap or no LOG follows the new FULL for 24 hours.

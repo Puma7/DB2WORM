@@ -3143,3 +3143,23 @@ async fn failover_promotion_does_not_wait_for_running_backups() {
         .unwrap();
     assert!(queued_rx.try_recv().is_err());
 }
+
+#[test]
+fn reconstruction_reports_manifests_it_could_not_import() {
+    let diag = |path: &str, is_storage_error| db2worm_restore::ManifestDiagnostic {
+        rel_path: path.to_string(),
+        reason: "bad json".to_string(),
+        is_storage_error,
+    };
+    assert_eq!(super::restore::describe_skipped_manifests(&[]), None);
+
+    let one = super::restore::describe_skipped_manifests(&[diag("root/a.json", false)]).unwrap();
+    assert!(one.starts_with("1 item(s) were not imported: root/a.json (bad json). Check"));
+
+    let many: Vec<_> = (0..7)
+        .map(|i| diag(&format!("root/{i}.json"), i == 6))
+        .collect();
+    let text = super::restore::describe_skipped_manifests(&many).unwrap();
+    assert!(text.contains("root/4.json") && !text.contains("root/5.json"));
+    assert!(text.contains("and 2 more") && text.contains("run the reconstruction again"));
+}

@@ -602,13 +602,20 @@ impl MsSqlClient {
         })
         .await;
         match backup_res {
-            Ok(inner_res) => {
-                inner_res?;
-                on_backup_committed();
+            Ok(Ok(_)) => on_backup_committed(),
+            // SQL Server itself reports that the backup failed.
+            Ok(Err(err @ tiberius::error::Error::Server(_))) => return Err(err.into()),
+            Ok(Err(err)) => {
+                // The connection broke. The backup may have finished before that, and SQL Server
+                // then already truncated the log or moved the differential base.
+                if backup_may_have_committed_without_reply(kind, opts.copy_only) {
+                    on_backup_committed();
+                }
+                return Err(err.into());
             }
             Err(_) => {
                 self.cancel_timed_out_query().await;
-                if should_disarm_staging_on_backup_timeout(kind, opts.copy_only) {
+                if backup_may_have_committed_without_reply(kind, opts.copy_only) {
                     // SQL Server may have completed/truncated the log or advanced the differential
                     // base right before the client timeout fired (#13); disarm staging cleanup so
                     // the `.trn`/`.bak` stays recoverable on disk.
@@ -1574,11 +1581,11 @@ fn extract_naive_datetime(
     )))
 }
 
-/// Returns `true` when a client-side `BACKUP` timeout must still disarm staging cleanup because
-/// SQL Server may have already committed a chain-advancing backup (regular `LOG` truncation or
+/// Returns `true` when a client-side `BACKUP` timeout or a broken connection must still disarm
+/// staging cleanup because SQL Server may have already committed a chain-advancing backup (regular `LOG` truncation or
 /// regular `FULL` differential base update).
 #[must_use]
-pub(crate) const fn should_disarm_staging_on_backup_timeout(
+pub(crate) const fn backup_may_have_committed_without_reply(
     kind: BackupKind,
     copy_only: bool,
 ) -> bool {
@@ -1589,7 +1596,7 @@ pub(crate) const fn should_disarm_staging_on_backup_timeout(
 mod client_tests {
     use db2worm_core::BackupKind;
 
-    use super::{should_disarm_staging_on_backup_timeout, unbracket_host};
+    use super::{backup_may_have_committed_without_reply, unbracket_host};
 
     #[test]
     fn unbracket_host_normalizes_ipv6_without_breaking_ipv4_or_hostnames() {
@@ -1602,27 +1609,27 @@ mod client_tests {
 
     #[test]
     fn timeout_commit_hook_disarms_regular_log_and_full_only() {
-        assert!(should_disarm_staging_on_backup_timeout(
+        assert!(backup_may_have_committed_without_reply(
             BackupKind::Log,
             false
         ));
-        assert!(should_disarm_staging_on_backup_timeout(
+        assert!(backup_may_have_committed_without_reply(
             BackupKind::Full,
             false
         ));
-        assert!(!should_disarm_staging_on_backup_timeout(
+        assert!(!backup_may_have_committed_without_reply(
             BackupKind::Diff,
             false
         ));
-        assert!(!should_disarm_staging_on_backup_timeout(
+        assert!(!backup_may_have_committed_without_reply(
             BackupKind::Log,
             true
         ));
-        assert!(!should_disarm_staging_on_backup_timeout(
+        assert!(!backup_may_have_committed_without_reply(
             BackupKind::Full,
             true
         ));
-        assert!(!should_disarm_staging_on_backup_timeout(
+        assert!(!backup_may_have_committed_without_reply(
             BackupKind::Diff,
             true
         ));

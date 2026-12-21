@@ -367,7 +367,11 @@ fn main() -> ExitCode {
             config,
             data_dir,
         } => {
-            print!("{}", render_systemd_unit(&binary, &config, &data_dir));
+            let extra = systemd_extra_write_paths(&config);
+            print!(
+                "{}",
+                render_systemd_unit(&binary, &config, &data_dir, &extra)
+            );
             Ok(())
         }
         Commands::PrintWindowsService { binary, config } => {
@@ -518,6 +522,24 @@ fn derive_config_error_next_step(err: &db2worm_daemon::ConfigError, _locale: Loc
             } else {
                 "Fix the reported setting in db2worm.toml and verify with `db2wormd doctor --config <path>`.".to_string()
             }
+        }
+    }
+}
+
+/// Directories outside the data directory that the configuration writes to; empty when there is no
+/// readable configuration yet.
+fn systemd_extra_write_paths(config: &std::path::Path) -> Vec<PathBuf> {
+    if !config.exists() {
+        return Vec::new();
+    }
+    match DaemonConfig::load(config) {
+        Ok(cfg) => cfg.external_write_paths(),
+        Err(err) => {
+            eprintln!(
+                "WARNING: '{}' could not be read ({err}); directories outside the data directory are not added to ReadWritePaths. Fix the file and print the unit again.",
+                config.display()
+            );
+            Vec::new()
         }
     }
 }
@@ -3301,6 +3323,7 @@ mod tests {
             std::path::Path::new("/usr/local/bin/db2wormd"),
             std::path::Path::new("/etc/db2worm/db2worm.toml"),
             std::path::Path::new("/var/lib/db2worm"),
+            &[],
         );
         assert!(unit.contains("NoNewPrivileges=true"));
         assert!(unit.contains("User=db2worm"));

@@ -53,8 +53,6 @@ pub const LZLAB_EXPECTED_ARCHIVE_FORMAT: &str = "LZLAB01";
 pub const LZLAB_EXPECTED_RECOVERY_FORMAT: &str = "LZLR01";
 /// Expected detached external-file recovery wire format reported by `lzlab --capabilities`.
 pub const LZLAB_EXPECTED_FILE_RECOVERY_FORMAT: &str = "LZRF01";
-/// Default wall-clock timeout for a single LZLab pack/protect/audit/repair/unpack invocation (4h).
-pub const DEFAULT_LZLAB_TIMEOUT_SECS: u64 = 4 * 3600;
 /// Default wall-clock timeout for `lzlab --capabilities`, `plan`, and `self-test` (2 min).
 pub const DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS: u64 = 120;
 /// Upper bound on captured `lzlab` stdout (64 KiB for standard commands).
@@ -121,7 +119,7 @@ pub enum LzLabError {
     #[error("Independent LZLab post-verification failed: {0}")]
     VerificationFailed(String),
 
-    #[error("LZLab timed out after {0}s")]
+    #[error("LZLab timed out after {0}s{hint}", hint = db2worm_core::long_command_timeout_hint(*.0))]
     Timeout(u64),
 
     #[error("LZLab operation cancelled by operator")]
@@ -180,7 +178,7 @@ impl LzLabConfig {
             max_memory_mib: None,
             audit_threads: Some(1),
             decode_threads: None,
-            command_timeout: Duration::from_secs(DEFAULT_LZLAB_TIMEOUT_SECS),
+            command_timeout: Duration::from_secs(db2worm_core::long_command_timeout_secs()),
             self_test_timeout: Duration::from_secs(DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS),
         }
     }

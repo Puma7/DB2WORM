@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod pipeline;
 pub mod producers;
 pub mod recovery_sheet;
+mod scheduled_runs;
 pub mod scheduler;
 pub mod secrets;
 pub mod service;
@@ -125,6 +126,7 @@ pub use recovery_sheet::{
     default_recovery_sheet_filename, generate_recovery_sheet, generate_recovery_sheet_with_env,
     render_recovery_sheet_html, render_recovery_sheet_markdown,
 };
+use scheduled_runs::{ScheduledRun, ScheduledRuns};
 pub use scheduler::{
     CutoverError, CutoverPhase, CutoverPreconditions, CutoverStateMachine,
     MIN_FOREIGN_QUIET_MINUTES, ScheduledAction, due_actions_at, due_actions_in_range,
@@ -1482,11 +1484,20 @@ impl JobCoordinator {
     }
 
     fn mark_aborted_on_shutdown(&self, op_id: OperationId, action: ScheduledAction) {
-        self.mark_aborted_before_start(
-            op_id,
-            action,
-            "Aborted before start due to daemon shutdown",
-        );
+        self.mark_aborted_before_start(op_id, action, ABORTED_ON_SHUTDOWN);
+    }
+
+    /// `true` once a run needs no repetition after a restart: it ended by itself or an operator
+    /// cancelled it. A queued run that the shutdown removed is not settled.
+    fn is_run_settled(&self, op_id: OperationId) -> bool {
+        self.job_status(op_id).is_none_or(|status| {
+            status.finished_at_utc.is_some()
+                && !status.summary.is_some_and(|s| {
+                    s.preflight_warnings
+                        .iter()
+                        .any(|w| w == ABORTED_ON_SHUTDOWN)
+                })
+        })
     }
 
     fn mark_aborted_before_start(&self, op_id: OperationId, action: ScheduledAction, reason: &str) {
@@ -2342,6 +2353,50 @@ pub fn validate_bind_addr_for_profile(
 const SCHEDULER_WATERMARK_FILE: &str = "scheduler_watermark.json";
 const SCHEDULER_CATCHUP_MAX_HOURS: i64 = 24;
 
+/// A smaller backward clock step pauses the scheduler until the clock has caught up, which avoids
+/// duplicate runs. After a larger one, a few repeated backups are better than hours without any.
+const MAX_HELD_CLOCK_STEP_MINUTES: i64 = 15;
+const ABORTED_ON_SHUTDOWN: &str = "Aborted before start due to daemon shutdown";
+
+/// Drops finished runs from the journal and writes it if it changed.
+async fn persist_scheduled_runs(state: &Arc<AppState>, runs: &Arc<Mutex<ScheduledRuns>>) {
+    let state = Arc::clone(state);
+    let runs = Arc::clone(runs);
+    let _ = tokio::task::spawn_blocking(move || {
+        let data_dir = state.config_snapshot().data_dir;
+        let mut runs = runs.lock().unwrap_or_else(|p| p.into_inner());
+        runs.settle(|op_id| state.coordinator.is_run_settled(op_id));
+        runs.save_if_changed(&data_dir);
+    })
+    .await;
+}
+
+/// Dispatches one scheduled backup and notes it in the journal of unfinished runs.
+fn dispatch_scheduled_run(
+    state: &Arc<AppState>,
+    runs: &Mutex<ScheduledRuns>,
+    job_id: Option<String>,
+    action: ScheduledAction,
+    dispatched_utc: DateTime<Utc>,
+    retried: bool,
+) {
+    let operation_id = match &job_id {
+        Some(id) => state
+            .coordinator
+            .spawn_named_job(Arc::clone(state), id.clone(), action),
+        None => state.coordinator.spawn_action(Arc::clone(state), action),
+    };
+    runs.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .record(ScheduledRun {
+            operation_id,
+            job_id,
+            action,
+            dispatched_utc,
+            retried,
+        });
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct SchedulerWatermark {
     last_evaluated_utc: DateTime<Utc>,
@@ -2382,17 +2437,27 @@ pub(crate) fn save_scheduler_watermark(
     data_dir: &std::path::Path,
     ts: DateTime<Utc>,
 ) -> std::io::Result<()> {
+    write_json_atomic(
+        data_dir,
+        SCHEDULER_WATERMARK_FILE,
+        &SchedulerWatermark {
+            last_evaluated_utc: ts,
+        },
+    )
+}
+
+/// Writes `<data_dir>/<file_name>` through a synced temporary file, so a crash never leaves a
+/// half-written state file.
+pub(crate) fn write_json_atomic<T: serde::Serialize>(
+    data_dir: &std::path::Path,
+    file_name: &str,
+    value: &T,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     std::fs::create_dir_all(data_dir)?;
-    let target = data_dir.join(SCHEDULER_WATERMARK_FILE);
-    let tmp = data_dir.join(format!(
-        ".{SCHEDULER_WATERMARK_FILE}.{}.tmp",
-        OperationId::new()
-    ));
-    let payload = serde_json::to_vec(&SchedulerWatermark {
-        last_evaluated_utc: ts,
-    })
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let target = data_dir.join(file_name);
+    let tmp = data_dir.join(format!(".{file_name}.{}.tmp", OperationId::new()));
+    let payload = serde_json::to_vec(value).map_err(|e| std::io::Error::other(e.to_string()))?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2512,6 +2577,14 @@ pub async fn run_daemon_server_with_ready(
     // Background minute-tick scheduler (deterministic UTC, coalesced catch-up for `[[jobs]]`,
     // legacy `schedule`, and autonomous Warm-Standby tasks, #13, #60, #67, #88, #124).
     let sched_state = Arc::clone(&state);
+    let scheduled_runs = {
+        let dir = state.config_snapshot().data_dir;
+        let runs = tokio::task::spawn_blocking(move || ScheduledRuns::load(&dir))
+            .await
+            .unwrap_or_default();
+        Arc::new(Mutex::new(runs))
+    };
+    let sched_runs = Arc::clone(&scheduled_runs);
     let mut sched_shutdown = shutdown_rx.clone();
     let sched_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
@@ -2526,6 +2599,27 @@ pub async fn run_daemon_server_with_ready(
         let mut last_persisted_minute: Option<i64> =
             last_evaluated.map(|ts| ts.timestamp().div_euclid(60));
         let mut last_daily_maintenance = Utc::now();
+        let interrupted = sched_runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_retryable(&sched_state.config_snapshot(), init_now);
+        for run in interrupted {
+            warn!(
+                job_id = run.job_id.as_deref().unwrap_or("legacy"),
+                action = ?run.action,
+                interrupted_operation_id = %run.operation_id,
+                "Repeating a scheduled backup that the last daemon stop interrupted"
+            );
+            // The dispatch time stays, so the age limit counts from the original run.
+            dispatch_scheduled_run(
+                &sched_state,
+                &sched_runs,
+                run.job_id,
+                run.action,
+                run.dispatched_utc,
+                true,
+            );
+        }
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
@@ -2535,7 +2629,7 @@ pub async fn run_daemon_server_with_ready(
                         && now < prev
                     {
                         let backwards = prev.signed_duration_since(now);
-                        if backwards <= chrono::Duration::hours(6) {
+                        if backwards <= chrono::Duration::minutes(MAX_HELD_CLOCK_STEP_MINUTES) {
                             warn!(
                                 backwards_secs = backwards.num_seconds(),
                                 "Detected backward wall-clock jump; holding scheduler watermark monotonic to prevent duplicate dispatches (#124)"
@@ -2544,7 +2638,7 @@ pub async fn run_daemon_server_with_ready(
                         }
                         warn!(
                             backwards_secs = backwards.num_seconds(),
-                            "Detected large backward clock reset (>6h); resetting scheduler watermark"
+                            "Detected large backward clock reset; resetting the scheduler watermark so backups go on"
                         );
                         last_evaluated = Some(now);
                         let wm_dir = sched_state.config_snapshot().data_dir;
@@ -2572,19 +2666,20 @@ pub async fn run_daemon_server_with_ready(
                             };
                             for action in job_actions {
                                 info!(job_id = %job.id, job_name = %job.name, ?action, "Dispatching scheduled named backup job via JobCoordinator");
-                                let _ = sched_state.coordinator.spawn_named_job(
-                                    Arc::clone(&sched_state),
-                                    job.id.clone(),
+                                dispatch_scheduled_run(
+                                    &sched_state,
+                                    &sched_runs,
+                                    Some(job.id.clone()),
                                     action,
+                                    now,
+                                    false,
                                 );
                             }
                         }
 
                         // Evaluate legacy top-level `schedule` only when enabled legacy `[[databases]]`
                         // exist OR neither `[[jobs]]` nor `[[restore_tasks]]` exist (#67, #88, #124).
-                        let run_legacy = cfg_snap.databases.iter().any(|d| d.enabled)
-                            || (cfg_snap.jobs.is_empty() && cfg_snap.restore_tasks.is_empty());
-                        if run_legacy {
+                        if cfg_snap.runs_legacy_schedule() {
                             let actions = match last_evaluated {
                                 Some(prev) => {
                                     due_actions_in_range(&cfg_snap.schedule, cfg_snap.mode, prev, now)
@@ -2593,9 +2688,14 @@ pub async fn run_daemon_server_with_ready(
                             };
                             for action in actions {
                                 info!(?action, "Dispatching scheduled legacy backup action via JobCoordinator");
-                                let _ = sched_state
-                                    .coordinator
-                                    .spawn_action(Arc::clone(&sched_state), action);
+                                dispatch_scheduled_run(
+                                    &sched_state,
+                                    &sched_runs,
+                                    None,
+                                    action,
+                                    now,
+                                    false,
+                                );
                             }
                         }
                     }
@@ -2653,6 +2753,7 @@ pub async fn run_daemon_server_with_ready(
                             .await;
                         });
                     }
+                    persist_scheduled_runs(&sched_state, &sched_runs).await;
                     last_evaluated = Some(now);
                     let now_min = now.timestamp().div_euclid(60);
                     if last_persisted_minute != Some(now_min) {
@@ -2733,6 +2834,7 @@ pub async fn run_daemon_server_with_ready(
         );
         state.coordinator.drain(Duration::from_secs(30)).await;
     }
+    persist_scheduled_runs(&state, &scheduled_runs).await;
     if let Ok(cat) = state.catalog.lock() {
         let _ = cat.record_audit_event(&AuditEvent::success(
             op_id,
@@ -2771,6 +2873,53 @@ mod watermark_tests {
         // Corrupt JSON recovers safely to None.
         std::fs::write(dir.path().join(SCHEDULER_WATERMARK_FILE), b"{corrupt").unwrap();
         assert!(load_scheduler_watermark(dir.path(), now).is_none());
+    }
+
+    #[tokio::test]
+    async fn run_removed_from_the_queue_by_a_shutdown_stays_in_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..DaemonConfig::default()
+        };
+        let state = Arc::new(AppState::new(
+            cfg,
+            CatalogStore::open_in_memory().unwrap(),
+            dir.path().join("db2worm.toml"),
+        ));
+        let exec_lock = state.coordinator.execution_lock();
+        let busy = exec_lock.lock().await;
+        let runs = Arc::new(Mutex::new(ScheduledRuns::default()));
+        let now = Utc::now();
+        dispatch_scheduled_run(
+            &state,
+            &runs,
+            None,
+            ScheduledAction::FullCopyOnly,
+            now,
+            false,
+        );
+        let cancelled = state
+            .coordinator
+            .spawn_action(Arc::clone(&state), ScheduledAction::RestoreTest);
+        state
+            .coordinator
+            .cancel_job(&cancelled.to_string(), &state.catalog);
+        state.coordinator.drain(Duration::from_millis(200)).await;
+        assert!(state.coordinator.is_run_settled(cancelled));
+
+        state.coordinator.mark_shutting_down();
+        state.coordinator.drain(Duration::from_secs(5)).await;
+        persist_scheduled_runs(&state, &runs).await;
+        drop(busy);
+
+        let left =
+            ScheduledRuns::load(dir.path()).take_retryable(&state.config_snapshot(), Utc::now());
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].action, ScheduledAction::FullCopyOnly);
+        assert_eq!(left[0].dispatched_utc, now);
+        assert!(!state.coordinator.is_run_settled(left[0].operation_id));
+        assert!(state.coordinator.is_run_settled(OperationId::new()));
     }
 
     #[test]

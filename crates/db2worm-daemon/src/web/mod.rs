@@ -92,7 +92,8 @@ use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
 };
 use crate::secrets::{
-    SecretVault, delete_secret, resolve_secret, save_secret, validate_secret_key, vault_file_path,
+    SecretVault, delete_secret, replace_archive_password, resolve_secret, save_secret,
+    validate_secret_key, vault_file_path,
 };
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 use crate::standby::{

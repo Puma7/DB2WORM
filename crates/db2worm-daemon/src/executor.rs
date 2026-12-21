@@ -1062,7 +1062,10 @@ pub async fn execute_scheduled_action_with_job_options(
                     {
                         let code = pipeline_error_code(&err);
                         error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending LOG upload segment");
-                        failed_dbs.push((db.name.clone(), err.to_string()));
+                        failed_dbs.push((
+                            db.name.clone(),
+                            describe_pending_replay_failure(&cfg.data_dir, &err),
+                        ));
                         problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
                         continue;
                     }
@@ -1112,7 +1115,10 @@ pub async fn execute_scheduled_action_with_job_options(
                             ));
                         } else {
                             error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending non-LOG upload segment");
-                            failed_dbs.push((db.name.clone(), err.to_string()));
+                            failed_dbs.push((
+                                db.name.clone(),
+                                describe_pending_replay_failure(&cfg.data_dir, &err),
+                            ));
                             problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
                             continue;
                         }
@@ -1134,9 +1140,36 @@ pub async fn execute_scheduled_action_with_job_options(
                 {
                     let code = pipeline_error_code(&err);
                     error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending upload segment");
-                    failed_dbs.push((db.name.clone(), err.to_string()));
-                    problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
-                    continue;
+                    let detail = describe_pending_replay_failure(&cfg.data_dir, &err);
+                    if kind == BackupKind::Full && !pending_failure_affects_new_uploads(&err) {
+                        // A new FULL does not depend on the broken segment and is what restarts
+                        // the chain, so it still runs. The broken segment keeps its own alert.
+                        failed_dbs.push((
+                            format!("{}:pending_upload", db.name),
+                            format!("{detail} (FULL backup still proceeding)"),
+                        ));
+                        problem_keys.push(ProblemKey::new(&db.name, "pending_upload_replay", code));
+                    } else {
+                        failed_dbs.push((db.name.clone(), detail));
+                        problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
+                        continue;
+                    }
+                }
+
+                if matches!(kind, BackupKind::Diff | BackupKind::Log)
+                    && let Some(detail) =
+                        missing_base_full(cfg, catalog, backend.as_ref(), &db.name, &source_id)
+                            .await
+                {
+                    // The backup itself still runs: the log must not grow without limit, and the
+                    // segment is needed if the missing FULL turns up again.
+                    error!(operation_id = %op_id, db = %db.name, "{detail}");
+                    failed_dbs.push((format!("{}:base_full", db.name), detail));
+                    problem_keys.push(ProblemKey::new(
+                        &db.name,
+                        "base_full",
+                        "E_BASE_FULL_MISSING",
+                    ));
                 }
 
                 let published_anchor_guid = if db.engine == DatabaseEngine::MsSql
@@ -1239,6 +1272,17 @@ pub async fn execute_scheduled_action_with_job_options(
                             archive = %outcome.remote_archive_path,
                             "Scheduled backup succeeded"
                         );
+                        if let Some(detail) = outcome.after_backup_sql_error {
+                            failed_dbs.push((
+                                format!("{}:after_backup_sql", db.name),
+                                format!("Backup is stored and usable, but the after-backup SQL failed: {detail}. Next step: check the script in the job settings"),
+                            ));
+                            problem_keys.push(ProblemKey::new(
+                                &db.name,
+                                "after_backup_sql",
+                                "E_AFTER_BACKUP_SQL",
+                            ));
+                        }
                         // Instance-wide msdb cleanup is decoupled from NAS retention and requires explicit opt-in (#36).
                         if matches!(action, ScheduledAction::FullRegular)
                             && db.engine == DatabaseEngine::MsSql
@@ -3639,7 +3683,18 @@ pub(crate) fn is_transient_storage_connect_error(err: &PipelineError) -> bool {
                 | std::io::ErrorKind::AddrNotAvailable
         ),
         StorageError::Smb(msg) | StorageError::S3(msg) => {
-            let lower = msg.to_ascii_lowercase();
+            // Driver messages quote the endpoint URL, whose host or bucket may contain any keyword.
+            let lower = msg
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .filter(|word| !word.contains("://"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let has_status = |codes: &[&str]| {
+                lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| codes.contains(&word))
+            };
             if lower.contains("logon")
                 || lower.contains("access denied")
                 || lower.contains("access_denied")
@@ -3664,14 +3719,61 @@ pub(crate) fn is_transient_storage_connect_error(err: &PipelineError) -> bool {
                 || lower.contains("dns")
                 || lower.contains("connect")
                 || lower.contains("eof")
-                || lower.contains("503")
-                || lower.contains("502")
-                || lower.contains("504")
+                || has_status(&["502", "503", "504"])
                 || lower.contains("service unavailable")
                 || lower.contains("temporarily")
         }
         _ => false,
     }
+}
+
+/// `true` when a failed replay of a pending upload points at the storage, the encryption setup or
+/// the operator, so a new backup would fail the same way. Otherwise only the pending item is broken.
+fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
+    matches!(
+        err,
+        PipelineError::Storage(_)
+            | PipelineError::PreflightBlocked(_)
+            | PipelineError::Tailscale(_)
+            | PipelineError::InvalidStorageConfig(_)
+            | PipelineError::RemoteVerificationFailed(_)
+            | PipelineError::MissingArchivePassword
+            | PipelineError::InsufficientStagingDisk { .. }
+            | PipelineError::Cancelled
+    )
+}
+
+/// Checks that the FULL which the next DIFF or LOG builds on exists on the storage target. It is
+/// missing when the storage settings were pointed at another NAS, share or bucket, or when someone
+/// removed the file. Storage errors are left to the upload, which reports them itself.
+async fn missing_base_full(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    backend: &dyn StorageBackend,
+    database_name: &str,
+    source_id: &str,
+) -> Option<String> {
+    let rel_path = catalog
+        .lock()
+        .ok()?
+        .latest_full_rel_path(database_name, source_id, &cfg.storage.target_id)
+        .ok()??;
+    match backend.file_size(&rel_path).await {
+        Ok(None) => Some(format!(
+            "The last FULL backup of '{database_name}' is not on the storage target (expected '{rel_path}'), so new DIFF and LOG backups cannot be restored there. Next step: run a FULL backup now. If the storage settings were changed, check that they point to the right target"
+        )),
+        _ => None,
+    }
+}
+
+fn describe_pending_replay_failure(data_dir: &std::path::Path, err: &PipelineError) -> String {
+    if pending_failure_affects_new_uploads(err) {
+        return err.to_string();
+    }
+    format!(
+        "An earlier backup is waiting for its upload and cannot be finished: {err}. LOG and DIFF backups of this database stay paused so that no gap goes unnoticed. Next step: fix the cause; if the staged file is lost, run a FULL backup and then move its journal out of '{}'",
+        data_dir.join("pending_uploads").display()
+    )
 }
 
 async fn retry_startup_with_outage_budget<T, F, Fut, P>(
@@ -4117,6 +4219,24 @@ mod tests {
         cat.record_backup(&cfg.storage.target_id, "erp/FULL/b-srv-a.7z", &manifest)
             .unwrap();
         let cat_mutex = Mutex::new(cat);
+
+        // A DIFF or LOG on this storage target has no base unless the FULL exists there.
+        let storage = db2worm_storage::LocalStorageBackend::new(dir.path().join("worm")).unwrap();
+        let missing =
+            super::missing_base_full(&cfg, &cat_mutex, &storage, "erp", "mssql://srv-a:1433").await;
+        assert!(missing.is_some_and(|m| m.contains("run a FULL backup now")));
+        assert_eq!(
+            super::missing_base_full(&cfg, &cat_mutex, &storage, "erp", "mssql://srv-b:1433").await,
+            None,
+            "a database without any FULL is not reported here"
+        );
+        db2worm_storage::StorageBackend::write_bytes(&storage, "erp/FULL/b-srv-a.7z", b"x")
+            .await
+            .unwrap();
+        assert_eq!(
+            super::missing_base_full(&cfg, &cat_mutex, &storage, "erp", "mssql://srv-a:1433").await,
+            None
+        );
         assert_eq!(
             estimate_db_size_from_catalog(
                 &cat_mutex,
@@ -4376,9 +4496,37 @@ mod tests {
     #[test]
     fn startup_outage_classifiers_distinguish_transient_outages_from_permanent_blocks() {
         use super::{
-            PipelineError, StorageError, is_transient_network_gate_error,
-            is_transient_storage_connect_error,
+            PipelineError, StorageError, describe_pending_replay_failure,
+            is_transient_network_gate_error, is_transient_storage_connect_error,
+            pending_failure_affects_new_uploads,
         };
+        // The quoted endpoint must not decide, and a request id is not an HTTP status.
+        for (msg, transient) in [
+            (
+                "dispatch failure: https://invalid-certificate.example.com timed out",
+                true,
+            ),
+            (
+                "bucket policy rejected for https://connect.example.com/dns",
+                false,
+            ),
+            ("HTTP 503", true),
+            ("request 15034 rejected", false),
+        ] {
+            let err = PipelineError::Storage(StorageError::S3(msg.to_string()));
+            assert_eq!(is_transient_storage_connect_error(&err), transient, "{msg}");
+        }
+        // Only a problem of the pending item itself lets a new FULL run.
+        let broken = PipelineError::Producer("staged file missing".to_string());
+        assert!(!pending_failure_affects_new_uploads(&broken));
+        let text = describe_pending_replay_failure(std::path::Path::new("/data"), &broken);
+        assert!(text.contains("staged file missing") && text.contains("Next step"));
+        let offline = PipelineError::Storage(StorageError::S3("offline".to_string()));
+        assert!(pending_failure_affects_new_uploads(&offline));
+        assert_eq!(
+            describe_pending_replay_failure(std::path::Path::new("/data"), &offline),
+            offline.to_string()
+        );
         // Network gate: transient ISP/Tailscale outages retry; permanent config/security errors fail fast
         assert!(is_transient_network_gate_error(
             &PipelineError::PreflightBlocked(

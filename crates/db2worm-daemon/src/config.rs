@@ -574,6 +574,47 @@ impl DaemonConfig {
         cfg
     }
 
+    /// The legacy top-level `[schedule]` only runs with enabled legacy `[[databases]]`, or when
+    /// neither `[[jobs]]` nor `[[restore_tasks]]` exist (#67, #88, #124).
+    #[must_use]
+    pub fn runs_legacy_schedule(&self) -> bool {
+        self.databases.iter().any(|d| d.enabled)
+            || (self.jobs.is_empty() && self.restore_tasks.is_empty())
+    }
+
+    /// Whether the vault entry `key` encrypts archives (the default key or one chosen in a job).
+    #[must_use]
+    pub fn is_archive_password_key(&self, key: &str) -> bool {
+        std::iter::once("DB2WORM_7Z_PASSWORD")
+            .chain(
+                self.jobs
+                    .iter()
+                    .map(|job| job.compression.password_env.as_str()),
+            )
+            .any(|known| known.trim().eq_ignore_ascii_case(key.trim()))
+    }
+
+    /// Directories outside `data_dir` that the configured storage and jobs write to. The systemd
+    /// unit has to list them, because it mounts the rest of the filesystem read-only.
+    #[must_use]
+    pub fn external_write_paths(&self) -> Vec<PathBuf> {
+        let jobs = self.jobs.iter().flat_map(|job| {
+            [
+                job.options.temp_staging_dir.as_ref(),
+                job.options.local_backup_copy_dir.as_ref(),
+            ]
+        });
+        let mut paths: Vec<PathBuf> = std::iter::once(self.storage.local_path.as_ref())
+            .chain(jobs)
+            .flatten()
+            .filter(|p| !p.as_os_str().is_empty() && !p.starts_with(&self.data_dir))
+            .cloned()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let cfg = Self::load_unvalidated(path)?;
         cfg.validate()?;
@@ -1925,6 +1966,50 @@ trust_server_certificate = true\n"
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn legacy_schedule_runs_only_without_newer_task_types_or_with_legacy_databases() {
+        let mut cfg = DaemonConfig::default();
+        assert!(cfg.runs_legacy_schedule());
+        cfg.jobs = vec![crate::jobs::BackupJobConfig::default()];
+        assert!(!cfg.runs_legacy_schedule());
+        cfg.jobs.clear();
+        cfg.restore_tasks = vec![crate::RestoreMirrorTaskConfig::default()];
+        assert!(!cfg.runs_legacy_schedule());
+
+        let legacy: DaemonConfig = toml::from_str(&format!(
+            "{}\n[[databases]]\nname = \"erp\"\nengine = \"mssql\"\nhost = \"127.0.0.1\"\n",
+            cfg.to_pretty_toml().unwrap()
+        ))
+        .unwrap();
+        assert!(legacy.databases[0].enabled && legacy.runs_legacy_schedule());
+    }
+
+    #[test]
+    fn external_write_paths_lists_directories_outside_data_dir_once() {
+        let mut cfg = DaemonConfig {
+            data_dir: PathBuf::from("/var/lib/db2worm"),
+            ..DaemonConfig::default()
+        };
+        cfg.storage.local_path = Some(PathBuf::from("/mnt/usb"));
+        let mut job = crate::jobs::BackupJobConfig::default();
+        job.options.temp_staging_dir = Some(PathBuf::from("/var/lib/db2worm/stage"));
+        job.options.local_backup_copy_dir = Some(PathBuf::from("/srv/copies"));
+        let mut twin = job.clone();
+        twin.options.temp_staging_dir = Some(PathBuf::new());
+        cfg.jobs = vec![job, twin];
+        assert_eq!(
+            cfg.external_write_paths(),
+            vec![PathBuf::from("/mnt/usb"), PathBuf::from("/srv/copies")]
+        );
+        cfg.jobs[0].compression.password_env = "ERP_ARCHIVE_KEY".to_string();
+        assert!(cfg.is_archive_password_key("erp_archive_key"));
+        assert!(cfg.is_archive_password_key("DB2WORM_7Z_PASSWORD"));
+        assert!(!cfg.is_archive_password_key("DB2WORM_SMB_PASSWORD"));
+        cfg.storage.local_path = None;
+        cfg.jobs.clear();
+        assert!(cfg.external_write_paths().is_empty());
     }
 
     #[test]

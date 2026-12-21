@@ -6157,6 +6157,30 @@ async fn standby_state_host_health_and_planner_edge_branches() {
             .await
             .unwrap_err();
         assert!(timeout_err.contains("timed out"));
+
+        // A timeout stops the processes that the script started, too.
+        let marker = scripts_dir.join("survivor.txt");
+        std::fs::write(
+            scripts_dir.join("tree.sh"),
+            format!("(sleep 2; echo alive > '{}') &\nwait\n", marker.display()),
+        )
+        .unwrap();
+        assert!(
+            run_custom_os_script_in_dir("tree.sh", &scripts_dir, 1)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+        assert!(!marker.exists(), "background child survived the timeout");
+
+        // A background process that keeps the pipes open does not block a finished script.
+        std::fs::write(scripts_dir.join("bg.sh"), "sleep 20 &\necho started\n").unwrap();
+        let started = std::time::Instant::now();
+        let out = run_custom_os_script_in_dir("bg.sh", &scripts_dir, 15)
+            .await
+            .unwrap();
+        assert_eq!(out, "started");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     // 4. planner: undo root `/`, empty files volume check, Linux fallback shared-FS aggregation &

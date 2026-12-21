@@ -783,6 +783,38 @@ pub(super) async fn restore_test_action_handler(
     build_prg_redirect("/settings", ui_locale, ui_theme, &flash_id, None)
 }
 
+/// Describes manifests that the catalog reconstruction could not import, or `None` when it
+/// imported everything it found.
+pub(super) fn describe_skipped_manifests(
+    diagnostics: &[db2worm_restore::ManifestDiagnostic],
+) -> Option<String> {
+    const SHOWN: usize = 5;
+    if diagnostics.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = diagnostics
+        .iter()
+        .take(SHOWN)
+        .map(|d| format!("{} ({})", d.rel_path, d.reason))
+        .collect();
+    let more = diagnostics.len().saturating_sub(SHOWN);
+    let tail = if more > 0 {
+        format!("; and {more} more")
+    } else {
+        String::new()
+    };
+    let next_step = if diagnostics.iter().any(|d| d.is_storage_error) {
+        "Part of the storage could not be read: check the connection and permissions, then run the reconstruction again."
+    } else {
+        "Check these files on the storage; the backups they describe are missing from the catalog."
+    };
+    Some(format!(
+        "{} item(s) were not imported: {}{tail}. {next_step}",
+        diagnostics.len(),
+        shown.join("; ")
+    ))
+}
+
 pub(super) async fn reconstruct_action_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -805,7 +837,7 @@ pub(super) async fn reconstruct_action_handler(
         move |bg_state, bg_op_id| async move {
             let bg_cfg = bg_state.config_snapshot();
             let smb_pw = resolve_secret(&bg_cfg.data_dir, "DB2WORM_SMB_PASSWORD");
-            let result: Result<usize, String> = async {
+            let result: Result<(usize, Option<String>), String> = async {
                 check_network_gate(&bg_cfg)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -823,6 +855,8 @@ pub(super) async fn reconstruct_action_handler(
                 let root = normalize_rel_path(&bg_cfg.storage.subdir).map_err(|e| e.to_string())?;
                 let target_id = bg_cfg.storage.target_id.clone();
                 let st_bg = Arc::clone(&bg_state);
+                let incomplete = describe_skipped_manifests(&diag.diagnostics);
+                let incomplete_audit = incomplete.clone();
                 let imported = tokio::task::spawn_blocking(move || -> Result<usize, String> {
                     let mut items = Vec::new();
                     for tl in &diag.timelines {
@@ -851,22 +885,37 @@ pub(super) async fn reconstruct_action_handler(
                         "catalog.reconstruct",
                         format!("Reconstructed {count} backup manifest(s) from NAS"),
                     ));
+                    if let Some(detail) = incomplete_audit {
+                        let _ = cat.record_audit_event(&AuditEvent::failure(
+                            bg_op_id,
+                            "catalog.reconstruct",
+                            "E_CATALOG_RECONSTRUCT_INCOMPLETE",
+                            detail,
+                        ));
+                    }
                     Ok(count)
                 })
                 .await
                 .map_err(|e| e.to_string())??;
-                Ok(imported)
+                Ok((imported, incomplete))
             }
             .await;
 
             match result {
-                Ok(count) => ActionRunSummary {
+                Ok((count, incomplete)) => ActionRunSummary {
                     operation_id: bg_op_id,
                     action: ScheduledAction::RestoreTest,
                     succeeded_dbs: vec![format!("reconstructed:{count}")],
-                    failed_dbs: Vec::new(),
+                    alert_decision: if incomplete.is_some() {
+                        "catalog_reconstruct_incomplete".to_string()
+                    } else {
+                        "catalog_reconstructed".to_string()
+                    },
+                    failed_dbs: incomplete
+                        .map(|detail| ("catalog".to_string(), detail))
+                        .into_iter()
+                        .collect(),
                     preflight_warnings: Vec::new(),
-                    alert_decision: "catalog_reconstructed".to_string(),
                     dead_man_pinged: false,
                 },
                 Err(raw_err) => {

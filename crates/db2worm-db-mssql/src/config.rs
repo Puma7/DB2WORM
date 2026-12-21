@@ -5,7 +5,6 @@ use db2worm_core::SecretString;
 pub const DEFAULT_MSSQL_PORT: u16 = 1433;
 pub const DEFAULT_MSSQL_CONNECT_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_MSSQL_METADATA_TIMEOUT_SECS: u64 = 30;
-pub const DEFAULT_MSSQL_BACKUP_TIMEOUT_SECS: u64 = 14_400;
 
 #[derive(Debug, Clone)]
 pub enum MsSqlAuth {
@@ -68,7 +67,7 @@ impl MsSqlConfig {
             hostname_in_certificate: None,
             connect_timeout_secs: DEFAULT_MSSQL_CONNECT_TIMEOUT_SECS,
             metadata_timeout_secs: DEFAULT_MSSQL_METADATA_TIMEOUT_SECS,
-            backup_timeout_secs: DEFAULT_MSSQL_BACKUP_TIMEOUT_SECS,
+            backup_timeout_secs: db2worm_core::long_command_timeout_secs(),
         }
     }
 
@@ -89,7 +88,7 @@ impl MsSqlConfig {
             hostname_in_certificate: None,
             connect_timeout_secs: DEFAULT_MSSQL_CONNECT_TIMEOUT_SECS,
             metadata_timeout_secs: DEFAULT_MSSQL_METADATA_TIMEOUT_SECS,
-            backup_timeout_secs: DEFAULT_MSSQL_BACKUP_TIMEOUT_SECS,
+            backup_timeout_secs: db2worm_core::long_command_timeout_secs(),
         }
     }
 

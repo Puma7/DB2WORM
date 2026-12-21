@@ -513,12 +513,17 @@ pub(super) async fn save_secret_handler(
     let data_dir = cfg.data_dir.clone();
     let req_key = req.key.clone();
     let req_val = req.value;
+    let is_archive_password = cfg.is_archive_password_key(&req_key);
     let res = tokio::task::spawn_blocking(move || {
-        let save_res = save_secret(&data_dir, &req_key, &req_val);
+        let save_res = if is_archive_password {
+            replace_archive_password(&data_dir, &req_key, &req_val)
+        } else {
+            save_secret(&data_dir, &req_key, &req_val).map(|key| (key, None))
+        };
         let vault = SecretVault::load(&data_dir).unwrap_or_default();
         let keys = vault.keys();
         match save_res {
-            Ok(clean_key) => {
+            Ok((clean_key, kept_as)) => {
                 let (src, resolved_opt) =
                     vault.resolve_with_source(&clean_key, |k| std::env::var(k).ok());
                 let fingerprint = if clean_key == "DB2WORM_7Z_PASSWORD" {
@@ -526,7 +531,7 @@ pub(super) async fn save_secret_handler(
                 } else {
                     None
                 };
-                Ok((clean_key, src, keys, fingerprint))
+                Ok((clean_key, kept_as, src, keys, fingerprint))
             }
             Err(err) => Err((err.to_string(), keys)),
         }
@@ -534,16 +539,20 @@ pub(super) async fn save_secret_handler(
     .await;
 
     match res {
-        Ok(Ok((clean_key, src, keys, fingerprint))) => {
+        Ok(Ok((clean_key, kept_as, src, keys, fingerprint))) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let kept = kept_as
+                    .as_ref()
+                    .map(|k| format!("; replaced archive password kept as '{k}'"))
+                    .unwrap_or_default();
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
                     "secrets.save",
-                    format!("Encrypted secret '{clean_key}' saved in local vault"),
+                    format!("Encrypted secret '{clean_key}' saved in local vault{kept}"),
                 ));
             }
-            let summary = match ui_locale {
+            let mut summary = match ui_locale {
                 Locale::De => format!(
                     "Passwort '{clean_key}' sicher AES-256-GCM verschlüsselt im Tresor gespeichert."
                 ),
@@ -551,6 +560,16 @@ pub(super) async fn save_secret_handler(
                     "Secret '{clean_key}' encrypted (AES-256-GCM) and saved in local vault."
                 ),
             };
+            if let Some(kept) = kept_as {
+                summary.push_str(&match ui_locale {
+                    Locale::De => format!(
+                        " Vorhandene Backups brauchen weiterhin das bisherige Archivpasswort. Es bleibt als '{kept}' im Tresor. Bewahren Sie beide Passwörter auch außerhalb dieses Servers auf."
+                    ),
+                    Locale::En => format!(
+                        " Existing backups still need the previous archive password. It stays in the vault as '{kept}'. Keep both passwords outside this server as well."
+                    ),
+                });
+            }
             Json(SecretActionResponse {
                 ok: true,
                 key: clean_key,
@@ -4949,7 +4968,12 @@ pub(super) fn render_settings_page(
     let chrome = UiChrome::build(locale, theme, cfg.mode);
     let config_toml = redact_config_for_preview(cfg);
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/db2wormd"));
-    let systemd_unit = render_systemd_unit(&bin, config_path, &cfg.data_dir);
+    let systemd_unit = render_systemd_unit(
+        &bin,
+        config_path,
+        &cfg.data_dir,
+        &cfg.external_write_paths(),
+    );
     let windows_cmds = render_windows_service_commands(&bin, config_path);
 
     let (

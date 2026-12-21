@@ -1715,6 +1715,11 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
         }
     }
 
+    async fn prepare_work_parent(&self, work_parent: &Path, data_dir: &Path) {
+        crate::staging_acl::provision_mssql_work_root(work_parent, data_dir, &self.executor.conn)
+            .await;
+    }
+
     async fn verify_mssql_restore(
         &self,
         target_db: &str,

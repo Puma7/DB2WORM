@@ -684,6 +684,12 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
                 .join("standby_work")
                 .join(format!("{op_id}_{}", sanitize_identifier(&source_db)))
         };
+        crate::staging_acl::provision_mssql_work_root(
+            &data_dir.join("standby_work"),
+            data_dir,
+            target_conn,
+        )
+        .await;
         let _cleanup_guard = StandbyWorkGuard(work_dir.clone());
         if let Some(p) = progress {
             p.set_staging_dir(Some(work_dir.clone()));
@@ -877,6 +883,7 @@ async fn execute_single_mssql_standby_db_with_progress(
             ));
         }
     };
+    let previous_passwords = crate::secrets::previous_archive_passwords(data_dir);
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
@@ -886,6 +893,7 @@ async fn execute_single_mssql_standby_db_with_progress(
         lzlab,
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
         disk_floor_bytes: executor.volume_reserve_bytes(),
+        previous_passwords: &previous_passwords,
     };
     let mut cur_state = prev_state.clone().unwrap_or_else(|| {
         StandbyDbState::empty(
@@ -1910,6 +1918,7 @@ async fn execute_single_postgres_standby_db_with_progress(
             ));
         }
     };
+    let previous_passwords = crate::secrets::previous_archive_passwords(data_dir);
     let stage_hooks = RestoreStageHooks {
         cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
         cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
@@ -1919,6 +1928,7 @@ async fn execute_single_postgres_standby_db_with_progress(
         lzlab,
         on_warning: Some(&on_warn_cb as RestoreWarningCallback<'_>),
         disk_floor_bytes: executor.volume_reserve_bytes(),
+        previous_passwords: &previous_passwords,
     };
     let mut cur_state = prev_state.clone().unwrap_or_else(|| {
         StandbyDbState::empty(

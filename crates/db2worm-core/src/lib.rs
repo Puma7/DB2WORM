@@ -12,6 +12,35 @@ pub const MAX_STUCK_PART_FILES: usize = 3;
 /// Tailscale key expiry threshold in days before emitting a proactive warning.
 pub const DEFAULT_KEY_EXPIRY_WARNING_DAYS: i64 = 30;
 
+/// Environment variable with the upper limit in hours for one long database or archive command
+/// (BACKUP, RESTORE, CHECKDB, `pg_dump`, `pg_basebackup`, compress, test, extract).
+pub const LONG_COMMAND_TIMEOUT_ENV: &str = "DB2WORM_LONG_COMMAND_TIMEOUT_HOURS";
+const DEFAULT_LONG_COMMAND_TIMEOUT_HOURS: u64 = 4;
+const MAX_LONG_COMMAND_TIMEOUT_HOURS: u64 = 7 * 24;
+
+/// Upper limit in seconds for one long database or archive command.
+#[must_use]
+pub fn long_command_timeout_secs() -> u64 {
+    parse_long_command_timeout_hours(std::env::var(LONG_COMMAND_TIMEOUT_ENV).ok().as_deref()) * 3600
+}
+
+/// Next step for a timeout message, empty for short commands that the setting does not affect.
+#[must_use]
+pub fn long_command_timeout_hint(timeout_secs: u64) -> String {
+    if timeout_secs < 3600 {
+        return String::new();
+    }
+    format!(
+        ". Next step: if the command was still making progress, raise {LONG_COMMAND_TIMEOUT_ENV} (hours, up to {MAX_LONG_COMMAND_TIMEOUT_HOURS}) in the service environment and restart"
+    )
+}
+
+fn parse_long_command_timeout_hours(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse().ok())
+        .filter(|hours| (1..=MAX_LONG_COMMAND_TIMEOUT_HOURS).contains(hours))
+        .unwrap_or(DEFAULT_LONG_COMMAND_TIMEOUT_HOURS)
+}
+
 pub use disk::{
     DiskCheckResult, DiskGuardConfig, GIB, atomic_replace_file, available_space_bytes,
     check_available_space, required_compression_staging_bytes, required_staging_bytes,
@@ -482,6 +511,23 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn long_command_timeout_accepts_one_hour_to_one_week() {
+        for (raw, hours) in [
+            (None, 4),
+            (Some("1"), 1),
+            (Some(" 24 "), 24),
+            (Some("168"), 168),
+            (Some("169"), 4),
+            (Some("0"), 4),
+            (Some("abc"), 4),
+        ] {
+            assert_eq!(parse_long_command_timeout_hours(raw), hours, "{raw:?}");
+        }
+        assert_eq!(long_command_timeout_hint(3599), "");
+        assert!(long_command_timeout_hint(3600).contains(LONG_COMMAND_TIMEOUT_ENV));
+    }
 
     fn valid_manifest() -> BackupManifest {
         let now = Utc::now();

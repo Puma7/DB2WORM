@@ -123,12 +123,22 @@ pub fn list_pending_uploads_checked(
                 path.display()
             ))
         })?;
-        let rec: PendingUploadRecord = serde_json::from_str(&raw).map_err(|e| {
-            PipelineError::Producer(format!(
-                "Corrupt pending LOG upload journal '{}': {e}",
-                path.display()
-            ))
-        })?;
+        let rec: PendingUploadRecord = match serde_json::from_str(&raw) {
+            Ok(rec) => rec,
+            Err(e) => {
+                // A damaged journal must only stop the database it belongs to. If it no longer
+                // names one, every database could be affected.
+                if let (Some(wanted), Some(owner)) = (database_name, damaged_journal_database(&raw))
+                    && !owner.eq_ignore_ascii_case(wanted)
+                {
+                    continue;
+                }
+                return Err(PipelineError::Producer(format!(
+                    "Corrupt pending LOG upload journal '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
         if database_name.is_none_or(|db| rec.database_name.eq_ignore_ascii_case(db))
             && source_id.is_none_or(|sid| {
                 rec.source_id
@@ -141,6 +151,15 @@ pub fn list_pending_uploads_checked(
     }
     records.sort_by_key(|r| r.created_at_utc);
     Ok(records)
+}
+
+/// Database a pending journal belongs to when the journal as a whole no longer parses.
+fn damaged_journal_database(raw: &str) -> Option<String> {
+    let (_, rest) = raw.split_once("\"database_name\":")?;
+    serde_json::Deserializer::from_str(rest)
+        .into_iter::<String>()
+        .next()?
+        .ok()
 }
 
 /// Best-effort read-only listing of persisted pending uploads for UI/status views (#20, #103).

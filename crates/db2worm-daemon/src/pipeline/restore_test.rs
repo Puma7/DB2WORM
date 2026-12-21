@@ -176,6 +176,9 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
     let work_parent = verifier
         .map(|v| v.staging_work_parent(&cfg.data_dir))
         .unwrap_or_else(|| cfg.data_dir.join("restore_tests"));
+    if let Some(v) = verifier {
+        v.prepare_work_parent(&work_parent, &cfg.data_dir).await;
+    }
     let work_dir = work_parent.join(format!("_restore_test_{op_id}"));
     let _cleanup_guard = DirCleanupGuard(work_dir.clone());
     struct RestoreProgressGuard<'a>(Option<&'a crate::JobProgressHandle>);
@@ -225,6 +228,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
         let restore_lzlab = crate::config::resolve_verified_lzlab_for_restore(cfg)
             .await
             .map_err(PipelineError::Producer)?;
+        let previous_passwords = crate::secrets::previous_archive_passwords(&cfg.data_dir);
         let stage_hooks = RestoreStageHooks {
             cancel_flag: progress.map(|p| p.cancel_handle().cancel_flag()),
             cancel_notify: progress.map(|p| p.cancel_handle().cancel_notify()),
@@ -237,6 +241,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                 .server
                 .min_free_disk_gb
                 .saturating_mul(db2worm_core::GIB),
+            previous_passwords: &previous_passwords,
         };
         let owned_timelines: Vec<ReconstructedDbTimeline>;
         let timelines: &[ReconstructedDbTimeline] = match pre_scanned_timelines {

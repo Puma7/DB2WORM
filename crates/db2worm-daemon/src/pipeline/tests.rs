@@ -1047,7 +1047,7 @@ async fn multi_db_pending_log_isolation_raw_replay_flat_layout_and_after_hook_sa
     ));
 
     // 5) Failing `after_backup_sql` hook runs AFTER WORM upload & cataloging (never deletes .trn, #114)!
-    let hook_err = execute_backup_pipeline_with_options(
+    let hook_outcome = execute_backup_pipeline_with_options(
         &cfg,
         &AfterHookFailProducer,
         None,
@@ -1063,8 +1063,12 @@ async fn multi_db_pending_log_isolation_raw_replay_flat_layout_and_after_hook_sa
         &raw_flat_opts,
     )
     .await
-    .unwrap_err();
-    assert!(hook_err.to_string().contains("after_backup_sql"));
+    .unwrap();
+    assert!(
+        hook_outcome
+            .after_backup_sql_error
+            .is_some_and(|e| e.contains("after_backup_sql"))
+    );
     // Backup was ALREADY safely published to WORM & recorded in catalog before hook ran!
     assert!(
         !catalog
@@ -1376,6 +1380,20 @@ async fn pending_log_finalizes_cleanly_when_local_files_removed_after_remote_pub
     .await
     .unwrap_err();
     assert!(matches!(err, PipelineError::Producer(_)));
+
+    // A damaged journal that still names its database only blocks that one.
+    std::fs::write(
+        pending_dir.join("corrupt.json"),
+        b"{\n  \"backup_id\": \"x\",\n  \"database_name\": \"Erp_Crash\",\n  \"eng",
+    )
+    .unwrap();
+    assert!(list_pending_uploads_checked(&data_dir, Some("erp_crash"), None).is_err());
+    assert!(list_pending_uploads_checked(&data_dir, None, None).is_err());
+    assert!(
+        list_pending_uploads_checked(&data_dir, Some("other_db"), None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
