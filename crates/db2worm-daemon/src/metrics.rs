@@ -135,26 +135,44 @@ pub fn render_prometheus_metrics(
     let _ = writeln!(out, "# TYPE db2worm_jobs_queued gauge");
     let _ = writeln!(out, "db2worm_jobs_queued {queued_jobs}");
 
+    let standby_state_failed = report.standby_state_error.is_some();
     let _ = writeln!(
         out,
-        "# HELP db2worm_standby_tasks_synced Number of warm-standby database mirrors currently healthy and synced."
+        "# HELP db2worm_standby_state_load_error 1 if standby_state.json could not be read or parsed, 0 otherwise."
     );
-    let _ = writeln!(out, "# TYPE db2worm_standby_tasks_synced gauge");
+    let _ = writeln!(out, "# TYPE db2worm_standby_state_load_error gauge");
     let _ = writeln!(
         out,
-        "db2worm_standby_tasks_synced {}",
-        report.standby_synced_count
+        "db2worm_standby_state_load_error {}",
+        u8::from(standby_state_failed)
     );
+
+    if !standby_state_failed {
+        let _ = writeln!(
+            out,
+            "# HELP db2worm_standby_tasks_synced Number of warm-standby database mirrors currently healthy and synced."
+        );
+        let _ = writeln!(out, "# TYPE db2worm_standby_tasks_synced gauge");
+        let _ = writeln!(
+            out,
+            "db2worm_standby_tasks_synced {}",
+            report.standby_synced_count
+        );
+    }
 
     let _ = writeln!(
         out,
-        "# HELP db2worm_standby_tasks_error Number of warm-standby database mirrors reporting sync or CHECKDB errors."
+        "# HELP db2worm_standby_tasks_error Number of warm-standby database mirrors reporting sync, CHECKDB, or state-load errors."
     );
     let _ = writeln!(out, "# TYPE db2worm_standby_tasks_error gauge");
     let _ = writeln!(
         out,
         "db2worm_standby_tasks_error {}",
-        report.standby_error_count
+        if standby_state_failed {
+            report.standby_error_count.max(1)
+        } else {
+            report.standby_error_count
+        }
     );
 
     if !report.databases.is_empty() {
@@ -310,7 +328,8 @@ pub fn render_prometheus_metrics(
         );
     }
 
-    if let Some(store) = standby_store
+    if !standby_state_failed
+        && let Some(store) = standby_store
         && !store.entries.is_empty()
     {
         if store
@@ -533,6 +552,9 @@ mod tests {
 
         let text = render_prometheus_metrics(&report, Some(&sb), 1, 2, now);
         assert!(text.contains("db2worm_up 1"));
+        assert!(text.contains("db2worm_standby_state_load_error 0"));
+        assert!(text.contains("db2worm_standby_tasks_synced 1"));
+        assert!(text.contains("db2worm_standby_tasks_error 0"));
         assert!(text.contains("db2worm_storage_usage_ratio 0.250000"));
         assert!(text.contains("db2worm_jobs_running 1"));
         assert!(text.contains("db2worm_jobs_queued 2"));
@@ -548,14 +570,20 @@ mod tests {
         assert!(text.contains("db2worm_watcher_healthy 1"));
         assert!(text.contains("db2worm_watcher_orphaned_archives 1"));
 
-        // Zero-quota & empty optional sections branch
+        // Zero-quota, corrupt standby_state.json & empty optional sections branch
         let mut minimal = report;
         minimal.storage_quota_bytes = 0;
         minimal.databases.clear();
         minimal.last_restore_test = None;
         minimal.watcher_status = None;
+        minimal.standby_synced_count = 0;
+        minimal.standby_error_count = 0;
+        minimal.standby_state_error = Some("corrupt JSON".to_string());
         let min_text = render_prometheus_metrics(&minimal, None, 0, 0, now);
         assert!(min_text.contains("db2worm_storage_usage_ratio 0.000000"));
+        assert!(min_text.contains("db2worm_standby_state_load_error 1"));
+        assert!(min_text.contains("db2worm_standby_tasks_error 1"));
+        assert!(!min_text.contains("db2worm_standby_tasks_synced"));
         assert!(!min_text.contains("db2worm_watcher_healthy"));
         assert!(!min_text.contains("db2worm_last_restore_test_passed"));
     }

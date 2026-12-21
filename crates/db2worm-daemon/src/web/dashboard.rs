@@ -1157,14 +1157,24 @@ pub(super) async fn metrics_handler(
     let now = Utc::now();
     let st = Arc::clone(&state);
     let rendered = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let report = {
+        let mut report = {
             let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
             collect_daemon_status_from_store(&cfg, Some(&cat), now, Locale::En, |k| {
                 std::env::var(k).ok()
             })
             .map_err(|e| e.to_string())?
         };
-        let standby = StandbyStateStore::load_checked(&cfg.data_dir).ok();
+        let standby = if report.standby_state_error.is_some() {
+            None
+        } else {
+            match StandbyStateStore::load_checked(&cfg.data_dir) {
+                Ok(store) => Some(store),
+                Err(err) => {
+                    report.standby_state_error = Some(err.to_string());
+                    None
+                }
+            }
+        };
         Ok(render_prometheus_metrics(
             &report,
             standby.as_ref(),

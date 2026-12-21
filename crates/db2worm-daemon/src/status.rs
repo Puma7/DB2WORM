@@ -80,11 +80,16 @@ pub struct ChainGenerationSummary {
     pub total_archive_bytes: u64,
     pub storage_share_pct: u8,
     pub worm_level: WormProtectionLevel,
+    /// Policy-derived estimate of when the FULL anchor's WORM lock expires under the current
+    /// `worm_lock_days` setting (actual NAS/S3 object locks were assigned independently at upload).
     pub worm_lock_expires_utc: DateTime<Utc>,
+    /// Remaining days under the current `worm_lock_days` policy estimate (0 when expired or non-WORM).
     pub worm_locked_remaining_days: i64,
+    /// True when the FULL anchor is still within the current `worm_lock_days` policy estimate
+    /// and carries `Configured` or `Verified` file-level WORM protection.
     pub is_worm_locked: bool,
-    /// True when the FULL anchor's WORM lock has already expired while newer DIFF/LOG members
-    /// in this generation are still within the lock window (partial chain protection).
+    /// True when the FULL anchor's policy lock window has expired while newer DIFF/LOG members
+    /// in this generation are still within the lock window (partial chain protection estimate).
     pub is_partially_worm_locked: bool,
     pub has_lsn_gap: bool,
     pub codec_summary: String,
@@ -214,19 +219,20 @@ pub fn build_database_chain_overview(
             }
         }
 
-        // Use the MS SQL chain resolver's native continuity diagnostics (`limitation`) rather
-        // than comparing `covered_until_utc` (native `backup_start_utc` on LOGs) against manifest
-        // archive creation timestamps, which would false-positive on healthy LOG-ending chains.
-        let (covered_until_utc, has_lsn_gap) =
-            if full.engine == DatabaseEngine::MsSql && group.len() > 1 {
-                let owned: Vec<BackupManifest> = group.iter().map(|r| r.manifest.clone()).collect();
-                match db2worm_restore::build_mssql_best_reachable_from_manifests(&owned, None) {
-                    Ok(best) => (best.plan.covered_until_utc, best.limitation.is_some()),
-                    Err(_) => (full.created_at_utc, true),
-                }
-            } else {
-                (latest_member_utc, false)
-            };
+        // Use the MS SQL chain resolver's native continuity diagnostics (`limitation`) and native
+        // header finish timestamps even for single-FULL generations so coverage never advertises
+        // post-verification manifest creation time beyond what the backup actually contains.
+        let (covered_until_utc, has_lsn_gap) = if full.engine == DatabaseEngine::MsSql
+            && group.iter().any(|r| r.manifest.mssql_lsn.is_some())
+        {
+            let owned: Vec<BackupManifest> = group.iter().map(|r| r.manifest.clone()).collect();
+            match db2worm_restore::build_mssql_best_reachable_from_manifests(&owned, None) {
+                Ok(best) => (best.plan.covered_until_utc, best.limitation.is_some()),
+                Err(_) => (full.created_at_utc, true),
+            }
+        } else {
+            (latest_member_utc, false)
+        };
 
         let storage_share_pct = (u128::from(total_archive_bytes) * 100)
             .checked_div(grand_total_bytes)
@@ -1807,5 +1813,36 @@ mod tests {
         assert_eq!(sidecar_chains[0].storage_share_pct, 50);
         assert_eq!(sidecar_chains[1].total_archive_bytes, 500);
         assert_eq!(sidecar_chains[1].storage_share_pct, 50);
+
+        // Single-FULL MS SQL generation MUST report native header `backup_finish_utc` rather than
+        // later manifest creation time (when verification/upload ran minutes after backup finished).
+        let native_finish = hf_ts - chrono::Duration::minutes(7);
+        let single_full = mk_row(
+            BackupKind::Full,
+            hf_ts,
+            400,
+            false,
+            Some(MsSqlLsnMetadata {
+                backup_set_guid: "single-full".to_string(),
+                database_backup_lsn: "900".to_string(),
+                first_lsn: "900".to_string(),
+                last_lsn: "950".to_string(),
+                checkpoint_lsn: "900".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-single".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(native_finish - chrono::Duration::minutes(2)),
+                backup_finish_utc: Some(native_finish),
+                server_utc_offset_minutes: None,
+                has_backup_checksums: Some(true),
+                logical_files: vec![],
+            }),
+            None,
+            true,
+        );
+        let single_chains = build_database_chain_overview(&[single_full], 30, now);
+        assert_eq!(single_chains.len(), 1);
+        assert_eq!(single_chains[0].covered_until_utc, native_finish);
+        assert!(!single_chains[0].has_lsn_gap);
     }
 }

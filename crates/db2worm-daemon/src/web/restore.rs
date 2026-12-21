@@ -227,9 +227,12 @@ pub(super) fn render_restore_page(
                             (
                                 "badge-ok",
                                 if locale == Locale::De {
-                                    format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
+                                    format!(
+                                        "🔒 Ca. ~{}d (Richtlinie)",
+                                        g.worm_locked_remaining_days
+                                    )
                                 } else {
-                                    format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
+                                    format!("🔒 Est. ~{}d (policy)", g.worm_locked_remaining_days)
                                 },
                             )
                         }
@@ -239,18 +242,18 @@ pub(super) fn render_restore_page(
                             (
                                 "badge-warn",
                                 if locale == Locale::De {
-                                    "⚠ Teilweise (FULL entsperrt)".to_string()
+                                    "⚠ Ca. teilweise (FULL abgelaufen)".to_string()
                                 } else {
-                                    "⚠ Partial (FULL unlocked)".to_string()
+                                    "⚠ Est. partial (FULL expired)".to_string()
                                 },
                             )
                         }
                         WormProtectionLevel::Configured | WormProtectionLevel::Verified => (
                             "badge-info",
                             if locale == Locale::De {
-                                "Entsperrt (abgelaufen)".to_string()
+                                "Ca. abgelaufen (Richtlinie)".to_string()
                             } else {
-                                "Unlocked (expired)".to_string()
+                                "Est. expired (policy)".to_string()
                             },
                         ),
                     };
@@ -288,7 +291,7 @@ pub(super) fn render_restore_page(
                             g.worm_level,
                             WormProtectionLevel::Configured | WormProtectionLevel::Verified
                         ) {
-                            g.worm_lock_expires_utc.format("%Y-%m-%d").to_string()
+                            format!("~{}", g.worm_lock_expires_utc.format("%Y-%m-%d"))
                         } else {
                             "—".to_string()
                         },
