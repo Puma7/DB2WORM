@@ -562,9 +562,9 @@
         <strong>{% if is_de %}BETA- &amp; Verschlüsselungshinweis (LZLab 0.7.2 .lzl):{% else %}BETA &amp; Encryption Notice (LZLab 0.7.2 .lzl):{% endif %}</strong>
         <span class="small">
           {% if is_de %}
-            LZLab 0.7.2 bietet aktuell <strong>keine Archiv-Verschlüsselung</strong>. Um <code>.lzl + .lzr</code> (Zstd / Fast 1 / LZ4) im Beta-Test zu nutzen, muss die AES-256-Checkbox unten für diesen Job <strong>explizit deaktiviert</strong> werden. Für produktive, verschlüsselte Backups mit Reparatur-Parität wähle stattdessen <strong>7-Zip (.7z · AES-256) + Parität K=32 (<code>.lzf</code>)</strong>!
+            LZLab 0.7.2–0.7.4 bietet aktuell <strong>keine Archiv-Verschlüsselung</strong>. Um <code>.lzl + .lzr</code> (Zstd / Fast 1 / LZ4) im Beta-Test zu nutzen, muss die AES-256-Checkbox unten für diesen Job <strong>explizit deaktiviert</strong> werden. Für produktive, verschlüsselte Backups mit Reparatur-Parität wähle stattdessen <strong>7-Zip (.7z · AES-256) + Parität K=32 (<code>.lzf</code>)</strong>!
           {% else %}
-            LZLab 0.7.2 does <strong>not</strong> include archive encryption yet. To evaluate <code>.lzl + .lzr</code> (Zstd / Fast 1 / LZ4) in Beta testing, you must <strong>explicitly uncheck AES-256 encryption</strong> below on this job. For encrypted production backups with repair parity, choose <strong>7-Zip (.7z · AES-256) + Parity K=32 (<code>.lzf</code>)</strong> instead!
+            LZLab 0.7.2–0.7.4 does <strong>not</strong> include archive encryption yet. To evaluate <code>.lzl + .lzr</code> (Zstd / Fast 1 / LZ4) in Beta testing, you must <strong>explicitly uncheck AES-256 encryption</strong> below on this job. For encrypted production backups with repair parity, choose <strong>7-Zip (.7z · AES-256) + Parity K=32 (<code>.lzf</code>)</strong> instead!
           {% endif %}
         </span>
       </div>
@@ -573,9 +573,9 @@
       <div id="lzlab-disabled-hint" class="alert alert-warn {% if editing.archive_format != "lz_lab" && editing.recovery_parity_k.is_empty() %}hidden{% endif %}" style="margin-top:10px; display:block;" role="status">
         <span class="small">
           {% if is_de %}
-            <strong>LZLab 0.7.2 Beta ist derzeit deaktiviert:</strong> Aktiviere die externe <code>lzlab</code>-Binary zuerst unter <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Einstellungen → LZLab 0.7.2 Beta</a>, bevor du diesen Job mit <code>.lzf</code>-Parität oder <code>.lzl</code> speicherst.
+            <strong>LZLab 0.7.2–0.7.4 Beta ist derzeit deaktiviert:</strong> Aktiviere die externe <code>lzlab</code>-Binary zuerst unter <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Einstellungen → LZLab Beta</a>, bevor du diesen Job mit <code>.lzf</code>-Parität oder <code>.lzl</code> speicherst.
           {% else %}
-            <strong>LZLab 0.7.2 Beta is currently disabled:</strong> Enable your external <code>lzlab</code> binary under <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Settings → LZLab 0.7.2 Beta</a> before saving a job with <code>.lzf</code> parity or <code>.lzl</code>.
+            <strong>LZLab 0.7.2–0.7.4 Beta is currently disabled:</strong> Enable your external <code>lzlab</code> binary under <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">Settings → LZLab Beta</a> before saving a job with <code>.lzf</code> parity or <code>.lzl</code>.
           {% endif %}
         </span>
       </div>
@@ -603,7 +603,7 @@
       </div>
       <label class="check-row" style="margin-top:8px;">
         <input id="job_encrypt" type="checkbox" name="encrypt" value="true"{% if editing.encrypt %} checked{% endif %} onchange="syncCompressionFormatUi()" />
-        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen · für 7-Zip/ZIP; bei LZLab 0.7.2 .lzl nicht verfügbar){% else %}Encrypt compressed archive with AES-256 (recommended · for 7-Zip/ZIP; unavailable on LZLab 0.7.2 .lzl){% endif %}</span>
+        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen · für 7-Zip/ZIP; bei LZLab 0.7.2–0.7.4 .lzl nicht verfügbar){% else %}Encrypt compressed archive with AES-256 (recommended · for 7-Zip/ZIP; unavailable on LZLab 0.7.2–0.7.4 .lzl){% endif %}</span>
       </label>
     </div>
 
@@ -743,7 +743,7 @@
     <div>
       <h2>{% if is_de %}Kompressions-Benchmark &amp; Historie{% else %}Compression Benchmark &amp; History{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Vergleiche 7-Zip (Stufen 0, 1, 3, 5), ZIP (Stufen 1, 3) und optional LZLab 0.7.2 Beta (<code>.lzf</code> Parität &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) auf synthetischen SQL-Pages auf diesem Host, rechne Größe &amp; Laufzeit auf deine Ziel-DB hoch und vergleiche frühere Messungen inkl. Tool-Versionen.{% else %}Compare 7-Zip (levels 0, 1, 3, 5), ZIP (levels 1, 3), and optionally LZLab 0.7.2 Beta (<code>.lzf</code> parity &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) on synthetic SQL pages on this host, project size &amp; duration for your target DB, and compare historical runs including tool versions.{% endif %}
+        {% if is_de %}Vergleiche 7-Zip (Stufen 0, 1, 3, 5), ZIP (Stufen 1, 3) und optional LZLab 0.7.2–0.7.4 Beta (<code>.lzf</code> Parität &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) auf synthetischen SQL-Pages auf diesem Host, rechne Größe &amp; Laufzeit auf deine Ziel-DB hoch und vergleiche frühere Messungen inkl. Tool-Versionen.{% else %}Compare 7-Zip (levels 0, 1, 3, 5), ZIP (levels 1, 3), and optionally LZLab 0.7.2–0.7.4 Beta (<code>.lzf</code> parity &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) on synthetic SQL pages on this host, project size &amp; duration for your target DB, and compare historical runs including tool versions.{% endif %}
       </div>
     </div>
   </div>
@@ -789,7 +789,7 @@
     <label class="check-row" style="margin:0;">
       <input type="checkbox" id="bench_include_lzlab_beta"{% if lzlab_enabled_beta %} checked{% else %} disabled{% endif %} />
       <span>
-        {% if is_de %}LZLab 0.7.2 Beta-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean){% else %}Include LZLab 0.7.2 Beta profiles (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean){% endif %}
+        {% if is_de %}LZLab 0.7.2–0.7.4 Beta-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean){% else %}Include LZLab 0.7.2–0.7.4 Beta profiles (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean){% endif %}
         <span class="badge badge-warn" style="margin-left:4px;">BETA</span>
         {% if !lzlab_enabled_beta %}
         <span class="small muted">(<a href="/settings?lang={{ lang }}&theme={{ theme }}#section-lzlab-beta">{% if is_de %}unter Einstellungen aktivierbar{% else %}enable under Settings{% endif %}</a>)</span>
@@ -1362,7 +1362,7 @@
         return;
       }
       const encHint = (fmt === 'lz_lab' || fmt === 'lzlab') && document.getElementById('job_encrypt')?.checked
-        ? (JOB_IS_DE ? ' Hinweis: Für LZLab 0.7.2 .lzl muss AES-256 im Editor explizit abgewählt werden.' : ' Note: For LZLab 0.7.2 .lzl you must explicitly uncheck AES-256 in the editor.')
+        ? (JOB_IS_DE ? ' Hinweis: Für LZLab 0.7.2–0.7.4 .lzl muss AES-256 im Editor explizit abgewählt werden.' : ' Note: For LZLab 0.7.2–0.7.4 .lzl you must explicitly uncheck AES-256 in the editor.')
         : '';
       status.className = 'inline-result show ok';
       status.textContent = (JOB_IS_DE ? 'Auswahl gespeichert: ' : 'Saved selection: ')

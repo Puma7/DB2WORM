@@ -47,7 +47,7 @@ pub enum RestoreError {
     ChecksumMismatch(String),
 
     #[error(
-        "Archive SHA-256 verification failed for '{archive}', but intact LZLab parity sidecar '{sidecar}' (K={parity_k}) is recorded in the manifest — configure external `lzlab` 0.7.2 (--lzlab-bin or Settings -> LZLab Beta) to attempt automatic repair"
+        "Archive SHA-256 verification failed for '{archive}', but intact LZLab parity sidecar '{sidecar}' (K={parity_k}) is recorded in the manifest — configure external `lzlab` 0.7.2–0.7.4 (--lzlab-bin or Settings -> LZLab Beta) to attempt automatic repair"
     )]
     RepairableChecksumMismatch {
         archive: String,
@@ -1027,7 +1027,7 @@ async fn extract_verified_archive_step(
         let Some(lzlab) = hooks.lzlab else {
             let _ = std::fs::remove_file(local_archive);
             return Err(RestoreError::LzLab(LzLabError::InvalidConfig(
-                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.7.2 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
+                "Backup uses LZLab (.lzl) format; configure the external lzlab 0.7.2–0.7.4 CLI (--lzlab-bin or Settings -> LZLab Beta)".to_string(),
             )));
         };
         let Some(orig_sha) = manifest.original_sha256.as_deref() else {

@@ -492,7 +492,7 @@ pub async fn run_doctor_with_options(
                     }
                     if has_unencrypted_lzl_job {
                         notes.push(
-                            "unencrypted .lzl Beta job active (LZLab 0.7.2 has no built-in encryption)"
+                            "unencrypted .lzl Beta job active (LZLab 0.7.2–0.7.4 has no built-in encryption)"
                                 .to_string(),
                         );
                     }
@@ -527,7 +527,7 @@ pub async fn run_doctor_with_options(
                 Err(err) => checks.push(DoctorCheck {
                     name: "lzlab_beta".to_string(),
                     status: CheckStatus::Fail,
-                    detail: format!("LZLab 0.7.2 self-test / contract check failed: {err}"),
+                    detail: format!("LZLab 0.7.2–0.7.4 self-test / contract check failed: {err}"),
                 }),
             },
             Ok(None) => checks.push(DoctorCheck {

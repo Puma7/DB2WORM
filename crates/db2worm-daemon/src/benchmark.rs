@@ -307,7 +307,7 @@ pub fn validate_benchmark_request(
                 let prof = p.lzlab_profile.unwrap_or_default();
                 if prof == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
                     return Err(
-                        "LZLab 0.7.2 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+                        "LZLab 0.7.2–0.7.4 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
                             .to_string(),
                     );
                 }
@@ -851,7 +851,7 @@ pub async fn run_compression_benchmark(
 
     let (lzlab_runner, lzlab_version, lzlab_sha256_prefix, lzlab_simd_path) = if needs_lzlab {
         let base_lz = req.lzlab.as_ref().ok_or_else(|| {
-            "LZLab benchmark profiles requested, but no external `lzlab` 0.7.2 CLI was configured"
+            "LZLab benchmark profiles requested, but no external `lzlab` 0.7.2–0.7.4 CLI was configured"
                 .to_string()
         })?;
         let mut lcfg = base_lz.config().clone();

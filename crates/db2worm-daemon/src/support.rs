@@ -3353,6 +3353,7 @@ mod tests {
                 methods: vec![0, 1, 3, 5, 6, 7, 8],
                 recovery: "LZLR01".to_string(),
                 pack_protected: true,
+                pack_checked: false,
                 pack_verified: true,
                 unpack_verified: true,
                 file_recovery: "LZRF01".to_string(),

@@ -22,10 +22,18 @@ use crate::BELOW_NORMAL_PRIORITY_CLASS;
 
 /// Expected LZLab CLI protocol generation (CLI 3: mandatory identity on `repair`, versioned exit codes).
 pub const LZLAB_EXPECTED_CLI: u32 = 3;
-/// Exact supported LZLab release version (unknown versions are rejected cleanly).
+/// Minimum reviewed LZLab release version (retained for backward-compatible callers/constants).
 pub const LZLAB_EXPECTED_VERSION: &str = "0.7.2";
-/// Expected versioned exit-code schema (`exit_codes = 1`, codes `0` and `2..=8`).
+/// Exit-code schema version for LZLab `0.7.2` (`exit_codes = 1`, codes `0` and `2..=8`).
 pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
+/// Reviewed `(version, cli, exit_codes)` contract allowlist accepted by DB2WORM:
+/// - `0.7.2`: CLI 3, Exit Schema 1 (`0`, `2..=8`)
+/// - `0.7.3`: CLI 3, Exit Schema 2 (`0`, `2..=9`; separates internal failures `9` from data validation `4`)
+/// - `0.7.4`: CLI 3, Exit Schema 2 (`0`, `2..=9`, `pack_checked` capability, late publication failure `3`)
+///
+/// Unreviewed versions or mismatched `(version, exit_codes)` pairs are rejected fail-closed.
+pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 3] =
+    [("0.7.2", 3, 1), ("0.7.3", 3, 2), ("0.7.4", 3, 2)];
 /// Archive block methods required for LZ4 support in LZLab 0.7+.
 pub const LZLAB_LZ4_REQUIRED_METHODS: [u8; 4] = [0, 6, 7, 8];
 /// Expected archive container wire format reported by `lzlab --capabilities`.
@@ -45,7 +53,17 @@ const MAX_LZLAB_ASSESS_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Upper bound on captured `lzlab` stderr (1 MiB).
 const MAX_LZLAB_STDERR_BYTES: usize = 1024 * 1024;
 
-/// Classifies LZLab 0.7.2 CLI 3 exit codes (`exit_codes = 1`) into actionable operational categories.
+/// Classifies LZLab 0.7.2–0.7.4 CLI 3 exit codes (`exit_codes = 1` and `exit_codes = 2`)
+/// into actionable operational categories:
+/// - `0`: success
+/// - `2`: usage, configuration, target-exists, or `--max-memory` limit exceeded
+/// - `3`: I/O, disk-space, or late publication error (Exit Schema 2)
+/// - `4`: archive data, checksum, or hash validation failure
+/// - `5`: recovery sidecar corrupt or inconsistent
+/// - `6`: partial salvage with missing blocks
+/// - `7`: damage exceeds recovery capacity
+/// - `8`: damaged but repairable dry-run (`assess` / `assess-file`)
+/// - `9`: internal failure (Exit Schema 2, distinct from data validation `4`)
 #[must_use]
 pub const fn classify_lzlab_exit_code(code: Option<i32>) -> &'static str {
     match code {
@@ -57,6 +75,7 @@ pub const fn classify_lzlab_exit_code(code: Option<i32>) -> &'static str {
         Some(6) => "partial_salvage_with_gaps",
         Some(7) => "damage_exceeds_recovery_capacity",
         Some(8) => "damaged_but_repairable_dry_run",
+        Some(9) => "internal_error",
         _ => "unexpected_exit",
     }
 }
@@ -230,6 +249,8 @@ pub struct LzLabCapabilities {
     pub recovery: String,
     #[serde(default)]
     pub pack_protected: bool,
+    #[serde(default)]
+    pub pack_checked: bool,
     pub pack_verified: bool,
     pub unpack_verified: bool,
     pub file_recovery: String,
@@ -263,8 +284,9 @@ pub struct LzLabCapabilities {
 }
 
 impl LzLabCapabilities {
-    /// Strictly validates the LZLab 0.7.2 (CLI 3) contract; unknown versions, missing identity
-    /// binding, or changed encryption semantics are rejected explicitly.
+    /// Strictly validates the reviewed LZLab 0.7.2–0.7.4 (CLI 3, exit_codes 1/2) contract;
+    /// unknown versions, mismatched exit-code schemas, missing identity binding, or changed
+    /// encryption semantics are rejected fail-closed.
     pub fn validate_contract(&self) -> Result<(), LzLabError> {
         if self.cli != LZLAB_EXPECTED_CLI {
             return Err(LzLabError::ContractMismatch(format!(
@@ -272,10 +294,15 @@ impl LzLabCapabilities {
                 self.cli
             )));
         }
-        if self.exit_codes != LZLAB_EXPECTED_EXIT_CODES {
+        let contract_allowed = LZLAB_SUPPORTED_CONTRACTS
+            .iter()
+            .any(|&(ver, cli, exit_codes)| {
+                self.version == ver && self.cli == cli && self.exit_codes == exit_codes
+            });
+        if !contract_allowed {
             return Err(LzLabError::ContractMismatch(format!(
-                "unsupported exit_codes schema {} (expected {LZLAB_EXPECTED_EXIT_CODES})",
-                self.exit_codes
+                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — reviewed allowlist: 0.7.2 (exit_codes=1), 0.7.3 (exit_codes=2), 0.7.4 (exit_codes=2)",
+                self.version, self.cli, self.exit_codes
             )));
         }
         if !self.repair_requires_identity_or_opt_out {
@@ -283,12 +310,6 @@ impl LzLabCapabilities {
                 "LZLab CLI 3 binary must advertise repair_requires_identity_or_opt_out=true"
                     .to_string(),
             ));
-        }
-        if self.version != LZLAB_EXPECTED_VERSION {
-            return Err(LzLabError::ContractMismatch(format!(
-                "unsupported LZLab version '{}' (expected exact '{LZLAB_EXPECTED_VERSION}')",
-                self.version
-            )));
         }
         if self.archive != LZLAB_EXPECTED_ARCHIVE_FORMAT {
             return Err(LzLabError::ContractMismatch(format!(
@@ -316,7 +337,7 @@ impl LzLabCapabilities {
         }
         if self.encryption || self.authentication {
             return Err(LzLabError::ContractMismatch(
-                "LZLab 0.7.2 contract requires encryption=false and authentication=false"
+                "LZLab 0.7.2–0.7.4 contract requires encryption=false and authentication=false"
                     .to_string(),
             ));
         }
@@ -2002,9 +2023,15 @@ fn main() {
         "--capabilities" => {
             if args.len() != 2 { die_code(2, "unexpected args for --capabilities"); }
             if env::var("MOCK_LZLAB_BAD_VERSION").is_ok() {
-                println!(r#"{{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.8.0","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}}"#);
+                println!(r#"{{"cli":3,"exit_codes":2,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.8.0","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_checked":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"mock","parity":"mock","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}}"#);
             } else {
-                println!(r#"{{"cli":3,"exit_codes":1,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.7.2","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"avx2","parity":"avx2","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}}"#);
+                let ver = env::var("MOCK_LZLAB_VERSION").unwrap_or_else(|_| "0.7.2".to_string());
+                let (exit_codes, pack_checked) = match ver.as_str() {
+                    "0.7.4" => (2, true),
+                    "0.7.3" => (2, false),
+                    _ => (1, false),
+                };
+                println!(r#"{{"cli":3,"exit_codes":{exit_codes},"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"{ver}","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_checked":{pack_checked},"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"avx2","parity":"avx2","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}}"#);
             }
         }
         "self-test" => {
@@ -2628,6 +2655,7 @@ mod tests {
             classify_lzlab_exit_code(Some(8)),
             "damaged_but_repairable_dry_run"
         );
+        assert_eq!(classify_lzlab_exit_code(Some(9)), "internal_error");
         assert_eq!(classify_lzlab_exit_code(Some(99)), "unexpected_exit");
         assert_eq!(classify_lzlab_exit_code(None), "unexpected_exit");
 
@@ -2644,6 +2672,7 @@ mod tests {
             methods: vec![0, 1, 3, 5, 6, 7, 8],
             recovery: "LZLR01".to_string(),
             pack_protected: true,
+            pack_checked: false,
             pack_verified: true,
             unpack_verified: true,
             file_recovery: "LZRF01".to_string(),
@@ -2669,10 +2698,42 @@ mod tests {
         assert_eq!(valid.codecs_summary(), "zstd, fast1, lz4");
         assert_eq!(valid.simd_summary(), "portable");
 
+        // Reviewed 0.7.3 & 0.7.4 (exit_codes = 2) contracts must pass; mismatched pairs must fail closed!
+        let mut v073 = valid.clone();
+        v073.version = "0.7.3".to_string();
+        v073.exit_codes = 2;
+        assert!(v073.validate_contract().is_ok());
+
+        let mut v074 = valid.clone();
+        v074.version = "0.7.4".to_string();
+        v074.exit_codes = 2;
+        v074.pack_checked = true;
+        assert!(v074.validate_contract().is_ok());
+
+        // Real 0.7.4 `--capabilities` JSON payload with `exit_codes: 2` and `pack_checked: true`
+        let raw_074 = r#"{"cli":3,"exit_codes":2,"repair_requires_identity_or_opt_out":true,"best_effort_scan":true,"version":"0.7.4","archive":"LZLAB01","default_codec":"zstd","default_level":2,"codecs":["zstd","fast1","lz4"],"methods":[0,1,3,5,6,7,8],"recovery":"LZLR01","pack_protected":true,"pack_checked":true,"pack_verified":true,"unpack_verified":true,"file_recovery":"LZRF01","encryption":false,"authentication":false,"block_bytes":4194304,"extra_parity_threads":1,"zstd":"1.5.7","classifier":"avx2","parity":"avx2","fallback":false,"audit_threads":1,"plan":true,"assess":true,"salvage_scan":true,"rebuild":true,"tail":true}"#;
+        let parsed_074: LzLabCapabilities = serde_json::from_str(raw_074).unwrap();
+        assert!(parsed_074.pack_checked);
+        assert_eq!(parsed_074.exit_codes, 2);
+        assert!(parsed_074.validate_contract().is_ok());
+
+        let mut v073_wrong_schema = v073.clone();
+        v073_wrong_schema.exit_codes = 1;
+        assert!(v073_wrong_schema.validate_contract().is_err());
+
+        let mut v074_wrong_schema = v074.clone();
+        v074_wrong_schema.exit_codes = 1;
+        assert!(v074_wrong_schema.validate_contract().is_err());
+
+        let mut v075_unreviewed = v074.clone();
+        v075_unreviewed.version = "0.7.5".to_string();
+        assert!(v075_unreviewed.validate_contract().is_err());
+
         let mut c = valid.clone();
         c.cli = 2;
         assert!(c.validate_contract().is_err());
 
+        // 0.7.2 paired with exit_codes=2 must also be rejected!
         let mut c = valid.clone();
         c.exit_codes = 2;
         assert!(c.validate_contract().is_err());
@@ -3308,6 +3369,7 @@ fn main() {
             methods: vec![0, 6, 7, 8],
             recovery: LZLAB_EXPECTED_RECOVERY_FORMAT.to_string(),
             pack_protected: true,
+            pack_checked: true,
             pack_verified: true,
             unpack_verified: true,
             file_recovery: LZLAB_EXPECTED_FILE_RECOVERY_FORMAT.to_string(),

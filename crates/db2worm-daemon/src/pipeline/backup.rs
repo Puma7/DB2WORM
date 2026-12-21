@@ -191,26 +191,27 @@ pub async fn execute_backup_pipeline_with_options(
         cfg.lzlab.enabled_beta,
     )
     .map_err(PipelineError::Producer)?;
-    let active_lzlab: Option<LzLabArchiver> =
-        if opts.archive_format == ArchiveFormat::LzLab || opts.recovery_parity_k.is_some() {
-            let lz = match opts.lzlab.clone() {
+    let active_lzlab: Option<LzLabArchiver> = if opts.archive_format == ArchiveFormat::LzLab
+        || opts.recovery_parity_k.is_some()
+    {
+        let lz = match opts.lzlab.clone() {
                 Some(lz) => lz,
                 None => resolve_lzlab_archiver(cfg, None, true)
                     .map_err(PipelineError::Producer)?
                     .ok_or_else(|| {
                         PipelineError::Producer(
-                        "LZLab Beta is requested, but no external `lzlab` 0.7.2 CLI is configured"
+                        "LZLab Beta is requested, but no external `lzlab` 0.7.2–0.7.4 CLI is configured"
                             .to_string(),
                     )
                     })?,
             };
-            ensure_lzlab_self_tested(&cfg.data_dir, &lz)
-                .await
-                .map_err(PipelineError::Producer)?;
-            Some(lz)
-        } else {
-            None
-        };
+        ensure_lzlab_self_tested(&cfg.data_dir, &lz)
+            .await
+            .map_err(PipelineError::Producer)?;
+        Some(lz)
+    } else {
+        None
+    };
 
     // 1c. Before taking a new non-copy-only backup (LOG, DIFF, or FULL), replay any previously
     // interrupted committed LOG or regular MS SQL FULL base for this DB so LSN and differential
