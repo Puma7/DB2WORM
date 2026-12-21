@@ -629,10 +629,9 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                     rec.summary.clone(),
                 ))?;
             } else {
-                cat.record_audit_event(&AuditEvent::failure(
+                cat.record_audit_event(&AuditEvent::success(
                     op_id,
-                    "restore_test.unverified",
-                    "E_RESTORE_UNVERIFIED",
+                    "restore_test.archive_only",
                     rec.summary.clone(),
                 ))?;
             }

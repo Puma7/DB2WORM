@@ -10,8 +10,8 @@ pub use channels::{
 pub use dedup::{
     AlertDecision, AlertState, DEFAULT_REMINDER_HOURS, MAX_REMINDER_HOURS, ProblemKey,
     ScopedIncident, diff_max_age_minutes, diff_max_age_minutes_in_window, evaluate_alert_state,
-    fingerprint_problem_keys, fingerprint_problems, non_empty_parent, plan_alert_transition,
-    plan_scoped_alert_transition,
+    fingerprint_audit_problems, fingerprint_problem_keys, fingerprint_problems, non_empty_parent,
+    plan_alert_transition, plan_scoped_alert_transition,
 };
 pub use error::NotifyError;
 
@@ -778,6 +778,19 @@ mod tests {
         );
         assert_eq!(report.errors.len(), 1);
         assert!(report.errors[0].to_string().contains("busy@example.com"));
+        // One working recipient or channel is enough to remember the incident.
+        assert!(!report.all_succeeded());
+        assert!(notifier.confirms_delivery(&report));
+        let undelivered = DispatchReport {
+            delivered_count: 0,
+            ..report
+        };
+        assert!(!notifier.confirms_delivery(&undelivered));
+        assert!(
+            Notifier::new(NotifyConfig::default())
+                .unwrap()
+                .confirms_delivery(&undelivered)
+        );
         srv.abort();
     }
 }
