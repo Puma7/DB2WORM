@@ -59,16 +59,21 @@ fn parse_lsn(raw: &str) -> Option<u128> {
 }
 
 /// Protects PostgreSQL physical PITR (`pg_basebackup` + WAL + `.history`) chain dependencies:
-/// 1. Any retained physical WAL segment protects its latest preceding physical FULL
-///    (`start_wal <= wal`, same timeline) plus all expired bridge WAL segments in `start_wal..=wal`.
-/// 2. Any kept physical FULL (`retained` or `chain_protected`) protects all expired WAL segments
+/// 1. Any retained physical WAL segment protects its latest preceding completed physical FULL
+///    (`created_at_utc <= min(last_commit_utc, wal.created_at_utc)` and `start_wal <= wal`, same
+///    timeline) plus all expired bridge WAL segments in `start_wal..=wal`.
+/// 2. If the earliest in-window physical FULL finished strictly after `retention_cutoff`, targets
+///    in `[retention_cutoff, first_in_window.created_at_utc)` cannot use that newer base, so the
+///    preceding completed physical FULL and its bridge WALs are preserved until those targets expire.
+/// 3. Any kept physical FULL (`retained` or `chain_protected`) protects all expired WAL segments
 ///    within its own `start_wal..=stop_wal` range (preventing `WalGapDetected` when retention cuts
 ///    between pre-completion WAL archival and basebackup finish time).
-/// 3. Any kept physical FULL protects expired `.history` timeline-history files on the timeline.
+/// 4. Any kept physical FULL protects expired `.history` timeline-history files on the timeline.
 fn protect_pg_pitr_dependencies(
     db_manifests: &[&BackupManifest],
     retained_ids: &HashSet<BackupId>,
     expired_regular_logs: &[usize],
+    retention_cutoff: DateTime<Utc>,
     chain_protected_ids: &mut HashSet<BackupId>,
 ) {
     let mut physical_fulls: Vec<(&BackupManifest, u32, String, String)> = Vec::new();
@@ -102,14 +107,35 @@ fn protect_pg_pitr_dependencies(
             continue;
         };
         let wal_upper = wal_raw.to_ascii_uppercase();
+        let wal_effective_ts = pitr
+            .last_commit_utc
+            .map_or(m.created_at_utc, |c| c.min(m.created_at_utc));
         if let Some((base_m, tl, start_wal, _)) =
-            physical_fulls.iter().rev().find(|(_, tl, start_wal, _)| {
-                *tl == pitr.timeline_id && start_wal.as_str() <= wal_upper.as_str()
+            physical_fulls.iter().rev().find(|(bm, tl, start_wal, _)| {
+                *tl == pitr.timeline_id
+                    && bm.created_at_utc <= wal_effective_ts
+                    && start_wal.as_str() <= wal_upper.as_str()
             })
         {
             chain_protected_ids.insert(base_m.backup_id);
             required_wal_ranges.push((*tl, start_wal.clone(), wal_upper));
         }
+    }
+
+    if let Some((prev_m, prev_tl, prev_start, _)) = physical_fulls
+        .iter()
+        .rev()
+        .find(|(m, _, _, _)| m.created_at_utc <= retention_cutoff)
+        && physical_fulls
+            .last()
+            .is_some_and(|(m, _, _, _)| m.created_at_utc > prev_m.created_at_utc)
+    {
+        chain_protected_ids.insert(prev_m.backup_id);
+        required_wal_ranges.push((
+            *prev_tl,
+            prev_start.clone(),
+            format!("{prev_tl:08X}FFFFFFFFFFFFFFFF"),
+        ));
     }
 
     let mut any_kept_physical_full = false;
@@ -397,6 +423,7 @@ pub fn plan_retention(
                 db_manifests,
                 &retained_ids,
                 &expired_regular_logs,
+                retention_cutoff,
                 &mut chain_protected_ids,
             );
         }

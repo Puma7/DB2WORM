@@ -14,10 +14,11 @@ use db2worm_db_mssql::{
     format_mssql_actionable_error,
 };
 use db2worm_db_postgres::{
-    DEFAULT_PG_WAL_SEGSIZE_BYTES, DEFAULT_POSTGRES_PORT, PgConfig, PgTargetDbOwnership,
-    dump_database_and_verify, dump_globals_with_fallback,
-    extract_pg_backup_manifest_wal_range_from_file, query_postgres_db_ownership,
-    query_postgres_wal_segment_size, restore_database_and_verify, run_basebackup_and_verify,
+    DEFAULT_PG_WAL_SEGSIZE_BYTES, DEFAULT_POSTGRES_PORT, PgConfig, PgDatabaseInfo,
+    PgTargetDbOwnership, dump_database_and_verify, dump_globals_with_fallback,
+    extract_pg_backup_manifest_wal_range_from_file, query_postgres_cluster_size_bytes,
+    query_postgres_db_ownership, query_postgres_wal_segment_size, restore_database_and_verify,
+    run_basebackup_and_verify,
 };
 use tracing::{info, warn};
 
@@ -643,6 +644,36 @@ impl PostgresBackupProducer {
     }
 }
 
+/// Computes the live DiskGuard byte budget for a PostgreSQL backup before starting `pg_dump` or
+/// `pg_basebackup`. Physical `pg_basebackup` copies the entire cluster (never just one DB label),
+/// so it budgets the cluster-wide size (falling back to the sum of all discovered databases and
+/// never dropping below `estimated_db_bytes`). Logical `pg_dump` budgets the single target DB on
+/// first-ever runs (`estimated_db_bytes == 0`).
+fn select_pg_live_disk_guard_bytes(
+    is_physical: bool,
+    database_name: &str,
+    estimated_db_bytes: u64,
+    cluster_bytes: Option<u64>,
+    discovered: &[PgDatabaseInfo],
+) -> Option<u64> {
+    if is_physical {
+        let discovered_sum = discovered
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.size_bytes));
+        let live = cluster_bytes.unwrap_or(0).max(discovered_sum);
+        let effective = live.max(estimated_db_bytes);
+        (effective > 0).then_some(effective)
+    } else if estimated_db_bytes == 0 {
+        discovered
+            .iter()
+            .find(|d| d.name == database_name)
+            .map(|d| d.size_bytes)
+            .filter(|&sz| sz > 0)
+    } else {
+        None
+    }
+}
+
 #[async_trait]
 impl BackupProducer for PostgresBackupProducer {
     async fn produce_backup(
@@ -653,36 +684,61 @@ impl BackupProducer for PostgresBackupProducer {
         staging_dir: &Path,
     ) -> Result<ProducedBackup, PipelineError> {
         let pg_cfg = self.build_pg_config()?;
+        let is_physical = self.target.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal;
 
-        // Layer 1 live DiskGuard for first-ever PostgreSQL backups when catalog has no prior size.
-        if self.options.estimated_db_bytes == 0
-            && self.options.disk_guard.full_reserve_bytes > 0
-            && let Ok(found) = db2worm_db_postgres::discover_postgres_databases(&pg_cfg).await
-            && let Some(db_info) = found.iter().find(|d| d.name == database_name)
-            && db_info.size_bytes > 0
+        // Layer 1 live DiskGuard:
+        // - Physical `pg_basebackup` backs up the entire cluster (often under a label such as
+        //   `pg_cluster`), so always resolve a cluster-wide byte budget before starting.
+        // - Logical `pg_dump` resolves the single target DB size on first-ever runs.
+        if self.options.disk_guard.full_reserve_bytes > 0
+            && (is_physical || self.options.estimated_db_bytes == 0)
         {
-            let live_required = required_staging_bytes(
-                db_info.size_bytes,
-                BackupKind::Full,
-                &self.options.disk_guard,
-            );
-            if let Err(err) = check_available_space(staging_dir, live_required) {
-                return match err {
-                    db2worm_core::CoreError::InsufficientDiskSpace {
-                        mount,
-                        available_bytes,
-                        required_bytes,
-                    } => Err(PipelineError::InsufficientStagingDisk {
-                        mount,
-                        available: available_bytes,
-                        required: required_bytes,
-                    }),
-                    other => Err(PipelineError::Core(other)),
+            let (cluster_bytes, discovered) = if is_physical {
+                let cluster = query_postgres_cluster_size_bytes(&pg_cfg).await.ok();
+                let dbs = if cluster.is_some_and(|b| b > 0) {
+                    Vec::new()
+                } else {
+                    db2worm_db_postgres::discover_postgres_databases(&pg_cfg)
+                        .await
+                        .unwrap_or_default()
                 };
+                (cluster, dbs)
+            } else {
+                let dbs = db2worm_db_postgres::discover_postgres_databases(&pg_cfg)
+                    .await
+                    .unwrap_or_default();
+                (None, dbs)
+            };
+            if let Some(budget_bytes) = select_pg_live_disk_guard_bytes(
+                is_physical,
+                database_name,
+                self.options.estimated_db_bytes,
+                cluster_bytes,
+                &discovered,
+            ) {
+                let live_required = required_staging_bytes(
+                    budget_bytes,
+                    BackupKind::Full,
+                    &self.options.disk_guard,
+                );
+                if let Err(err) = check_available_space(staging_dir, live_required) {
+                    return match err {
+                        db2worm_core::CoreError::InsufficientDiskSpace {
+                            mount,
+                            available_bytes,
+                            required_bytes,
+                        } => Err(PipelineError::InsufficientStagingDisk {
+                            mount,
+                            available: available_bytes,
+                            required: required_bytes,
+                        }),
+                        other => Err(PipelineError::Core(other)),
+                    };
+                }
             }
         }
 
-        if self.target.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal {
+        if is_physical {
             let base_dir = staging_dir.join("basebackup");
             std::fs::create_dir_all(&base_dir)?;
             run_basebackup_and_verify(&pg_cfg, &base_dir)
@@ -2108,5 +2164,56 @@ mod tests {
         // Ownership entry removed after successful cleanup DROP
         let store = RestoreTestOwnershipStore::load_checked(dir.path()).unwrap();
         assert!(store.owned_keys.is_empty());
+    }
+
+    #[test]
+    fn select_pg_live_disk_guard_bytes_budgets_full_cluster_for_physical_basebackup() {
+        let dbs = vec![
+            PgDatabaseInfo {
+                name: "app".to_string(),
+                size_bytes: 10 * GIB,
+            },
+            PgDatabaseInfo {
+                name: "analytics".to_string(),
+                size_bytes: 90 * GIB,
+            },
+        ];
+        // Physical cluster label (`pg_cluster`) uses live cluster size even when not in `dbs`
+        assert_eq!(
+            select_pg_live_disk_guard_bytes(true, "pg_cluster", 0, Some(105 * GIB), &[]),
+            Some(105 * GIB)
+        );
+        // Physical fallback sums ALL discovered databases even when label matches a smaller DB
+        assert_eq!(
+            select_pg_live_disk_guard_bytes(true, "app", 0, None, &dbs),
+            Some(100 * GIB)
+        );
+        // Physical never under-budgets below prior estimate or live cluster growth
+        assert_eq!(
+            select_pg_live_disk_guard_bytes(true, "app", 10 * GIB, Some(100 * GIB), &dbs),
+            Some(100 * GIB)
+        );
+        assert_eq!(
+            select_pg_live_disk_guard_bytes(true, "app", 120 * GIB, Some(100 * GIB), &dbs),
+            Some(120 * GIB)
+        );
+        assert_eq!(
+            select_pg_live_disk_guard_bytes(true, "pg_cluster", 0, Some(0), &[]),
+            None
+        );
+
+        // Logical dump budgets only the target DB on first-ever run (`estimated_db_bytes == 0`)
+        assert_eq!(
+            select_pg_live_disk_guard_bytes(false, "app", 0, None, &dbs),
+            Some(10 * GIB)
+        );
+        assert_eq!(
+            select_pg_live_disk_guard_bytes(false, "app", 10 * GIB, None, &dbs),
+            None
+        );
+        assert_eq!(
+            select_pg_live_disk_guard_bytes(false, "missing", 0, None, &dbs),
+            None
+        );
     }
 }

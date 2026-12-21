@@ -110,6 +110,30 @@ impl PgConfig {
 
     #[must_use]
     pub fn resolve_tool(&self, tool: &str) -> PathBuf {
+        let path_var = std::env::var_os("PATH");
+        #[cfg(unix)]
+        {
+            self.resolve_tool_with_fallback(
+                tool,
+                path_var.as_deref(),
+                &[Path::new("/usr/lib/postgresql")],
+                &[Path::new("/usr")],
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            self.resolve_tool_with_fallback(tool, path_var.as_deref(), &[], &[])
+        }
+    }
+
+    #[must_use]
+    fn resolve_tool_with_fallback(
+        &self,
+        tool: &str,
+        path_var: Option<&std::ffi::OsStr>,
+        debian_roots: &[&Path],
+        rhel_roots: &[&Path],
+    ) -> PathBuf {
         let exe = if cfg!(windows) && !tool.ends_with(".exe") {
             format!("{tool}.exe")
         } else {
@@ -118,8 +142,61 @@ impl PgConfig {
         if let Some(dir) = &self.pg_bin_dir {
             return dir.join(exe);
         }
+        if !find_executable_in_path_list(&exe, path_var)
+            && let Some(found) = find_versioned_pg_tool_in_roots(&exe, debian_roots, rhel_roots)
+        {
+            return found;
+        }
         PathBuf::from(exe)
     }
+}
+
+fn find_executable_in_path_list(exe: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    path_var.is_some_and(|paths| std::env::split_paths(paths).any(|dir| dir.join(exe).is_file()))
+}
+
+/// Scans Debian/Ubuntu (`/usr/lib/postgresql/<ver>/bin/<exe>`) and RHEL/PGDG
+/// (`/usr/pgsql-<ver>/bin/<exe>`) versioned directories and returns the highest major-version
+/// binary match when `<exe>` (e.g. `pg_verifybackup`, `pg_waldump`) is not symlinked into `PATH`.
+fn find_versioned_pg_tool_in_roots(
+    exe: &str,
+    debian_roots: &[&Path],
+    rhel_roots: &[&Path],
+) -> Option<PathBuf> {
+    let mut best: Option<(u32, PathBuf)> = None;
+    let mut consider = |ver: u32, cand: PathBuf| {
+        if cand.is_file() && best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
+            best = Some((ver, cand));
+        }
+    };
+    for root in debian_roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if let Some(ver) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                {
+                    consider(ver, entry.path().join("bin").join(exe));
+                }
+            }
+        }
+    }
+    for root in rhel_roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if let Some(ver) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("pgsql-"))
+                    .and_then(|raw| raw.parse::<u32>().ok())
+                {
+                    consider(ver, entry.path().join("bin").join(exe));
+                }
+            }
+        }
+    }
+    best.map(|(_, path)| path)
 }
 
 /// Validates a PostgreSQL database name against libpq conninfo/URI hijacking (`=`, `://`),
@@ -365,6 +442,56 @@ pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabas
     Ok(parse_psql_discover_output(&stdout))
 }
 
+/// Builds `psql` arguments to query total accessible PostgreSQL cluster size across `pg_database`
+/// (guarding `pg_database_size` with `pg_read_all_stats` / `has_database_privilege` so restricted
+/// backup roles never fail with `permission denied` on `template0`).
+#[must_use]
+pub fn build_psql_cluster_size_args(cfg: &PgConfig) -> Vec<String> {
+    vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--dbname".to_string(),
+        "postgres".to_string(),
+        "-v".to_string(),
+        "ON_ERROR_STOP=1".to_string(),
+        "--tuples-only".to_string(),
+        "--no-align".to_string(),
+        "--command".to_string(),
+        "SELECT COALESCE(SUM(CASE WHEN pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') OR has_database_privilege(oid, 'CONNECT') THEN COALESCE(pg_database_size(oid), 0) ELSE 0 END), 0)::bigint FROM pg_database;".to_string(),
+    ]
+}
+
+/// Parses `psql` single-scalar cluster byte size output.
+#[must_use]
+pub fn parse_pg_cluster_size_bytes(stdout: &str) -> Option<u64> {
+    stdout
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .and_then(|val| val.parse::<u64>().ok())
+}
+
+/// Queries the PostgreSQL cluster's total accessible database footprint in bytes for cluster-wide
+/// `pg_basebackup` staging DiskGuard budgeting.
+pub async fn query_postgres_cluster_size_bytes(cfg: &PgConfig) -> Result<u64, PgError> {
+    cfg.validate()?;
+    let args = build_psql_cluster_size_args(cfg);
+    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    parse_pg_cluster_size_bytes(&stdout).ok_or_else(|| {
+        PgError::InvalidConfig(format!(
+            "unexpected PostgreSQL cluster size output '{}'",
+            stdout.trim()
+        ))
+    })
+}
+
 async fn run_pg_command_capture(
     cfg: &PgConfig,
     tool: &str,
@@ -579,9 +706,25 @@ fn classify_pg_verifybackup_line(lower_trimmed: &str) -> PgVerifyLineClass {
     }
 }
 
-/// Runs `pg_verifybackup --no-parse-wal -- <output_dir>` while streaming `stderr` line-by-line in
-/// bounded O(1) memory: on PG 13-17 every single line is classified so `fatal:` / checksum /
-/// manifest errors are NEVER dropped or truncated even on clusters with 100k+ files (#71).
+/// Builds `pg_verifybackup` arguments for tar-format `pg_basebackup` directories:
+/// PostgreSQL 18+ supports native tar verification via `--format=t --no-parse-wal`, whereas
+/// PostgreSQL 13-17 does not recognize `--format=t` and must omit it.
+#[must_use]
+pub fn build_pg_verifybackup_args(output_dir: &Path, pg_major: Option<u32>) -> Vec<String> {
+    let mut args = Vec::with_capacity(4);
+    if pg_major.is_some_and(|v| v >= 18) {
+        args.push("--format=t".to_string());
+    }
+    args.push("--no-parse-wal".to_string());
+    args.push("--".to_string());
+    args.push(output_dir.to_string_lossy().into_owned());
+    args
+}
+
+/// Runs `pg_verifybackup` (`--format=t --no-parse-wal` on PG 18+, `--no-parse-wal` on PG 13-17)
+/// while streaming `stderr` line-by-line in bounded O(1) memory: on PG 13-17 every single line is
+/// classified so `fatal:` / checksum / manifest errors are NEVER dropped or truncated even on
+/// clusters with 100k+ files (#71).
 async fn run_pg_verifybackup_tar_compat(
     cfg: &PgConfig,
     output_dir: &Path,
@@ -591,20 +734,16 @@ async fn run_pg_verifybackup_tar_compat(
 
     let bin = cfg.resolve_tool("pg_verifybackup");
     let mut cmd = Command::new(&bin);
-    cmd.args([
-        "--no-parse-wal".to_string(),
-        "--".to_string(),
-        output_dir.to_string_lossy().into_owned(),
-    ])
-    .env("PGSSLMODE", &cfg.ssl_mode)
-    .env("LC_ALL", "C")
-    .env("LC_MESSAGES", "C")
-    .env("LANGUAGE", "C")
-    .env_remove("PGPASSWORD")
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    cmd.args(build_pg_verifybackup_args(output_dir, pg_major))
+        .env("PGSSLMODE", &cfg.ssl_mode)
+        .env("LC_ALL", "C")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
+        .env_remove("PGPASSWORD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if let Some(ca) = &cfg.ca_cert_path {
         cmd.env("PGSSLROOTCERT", ca);
     }
@@ -1723,5 +1862,102 @@ mod client_tests {
         assert_eq!(parsed[2].name, "no_size");
         assert_eq!(parsed[2].size_bytes, 0);
         assert!(validate_pg_database_name(r"bad\name").is_err());
+
+        // `build_pg_verifybackup_args` enables `--format=t` strictly for PG 18+
+        let out_dir = Path::new("/tmp/pg-base");
+        assert_eq!(
+            build_pg_verifybackup_args(out_dir, None),
+            vec!["--no-parse-wal", "--", "/tmp/pg-base"]
+        );
+        assert_eq!(
+            build_pg_verifybackup_args(out_dir, Some(17)),
+            vec!["--no-parse-wal", "--", "/tmp/pg-base"]
+        );
+        assert_eq!(
+            build_pg_verifybackup_args(out_dir, Some(18)),
+            vec!["--format=t", "--no-parse-wal", "--", "/tmp/pg-base"]
+        );
+        assert_eq!(
+            build_pg_verifybackup_args(out_dir, Some(19)),
+            vec!["--format=t", "--no-parse-wal", "--", "/tmp/pg-base"]
+        );
+
+        // Cluster-size SQL args & scalar parser
+        let pg_cfg = PgConfig::new("127.0.0.1", 5432, "postgres", None);
+        let size_args = build_psql_cluster_size_args(&pg_cfg);
+        assert!(
+            size_args
+                .iter()
+                .any(|a| a.contains("pg_database_size(oid)"))
+        );
+        assert!(size_args.iter().any(|a| a.contains("pg_read_all_stats")));
+        assert_eq!(
+            parse_pg_cluster_size_bytes("  1073741824 \n"),
+            Some(1_073_741_824)
+        );
+        assert_eq!(parse_pg_cluster_size_bytes("0\n"), Some(0));
+        assert_eq!(parse_pg_cluster_size_bytes(""), None);
+        assert_eq!(parse_pg_cluster_size_bytes("-5"), None);
+        assert_eq!(parse_pg_cluster_size_bytes("abc"), None);
+
+        // Versioned PostgreSQL tool discovery fallback (Debian/Ubuntu & RHEL PGDG)
+        let dir = tempfile::tempdir().unwrap();
+        let path_bin = dir.path().join("path_bin");
+        let deb_root = dir.path().join("deb_pg");
+        let rhel_root = dir.path().join("rhel_usr");
+        let exe = if cfg!(windows) {
+            "pg_verifybackup.exe"
+        } else {
+            "pg_verifybackup"
+        };
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(deb_root.join("16").join("bin")).unwrap();
+        std::fs::create_dir_all(deb_root.join("18").join("bin")).unwrap();
+        std::fs::create_dir_all(deb_root.join("non_num").join("bin")).unwrap();
+        std::fs::create_dir_all(rhel_root.join("pgsql-17").join("bin")).unwrap();
+        std::fs::write(deb_root.join("16").join("bin").join(exe), b"").unwrap();
+        std::fs::write(deb_root.join("18").join("bin").join(exe), b"").unwrap();
+        std::fs::write(deb_root.join("non_num").join("bin").join(exe), b"").unwrap();
+        std::fs::write(rhel_root.join("pgsql-17").join("bin").join(exe), b"").unwrap();
+
+        // When not in PATH, selects highest numeric version across Debian & RHEL roots (18 > 17 > 16)
+        let resolved_deb = pg_cfg.resolve_tool_with_fallback(
+            "pg_verifybackup",
+            Some(path_bin.as_os_str()),
+            &[deb_root.as_path()],
+            &[rhel_root.as_path()],
+        );
+        assert_eq!(resolved_deb, deb_root.join("18").join("bin").join(exe));
+
+        // When Debian root lacks the tool, falls back to RHEL `/usr/pgsql-<ver>/bin/<exe>`
+        let resolved_rhel =
+            pg_cfg.resolve_tool_with_fallback("pg_verifybackup", None, &[], &[rhel_root.as_path()]);
+        assert_eq!(
+            resolved_rhel,
+            rhel_root.join("pgsql-17").join("bin").join(exe)
+        );
+
+        // When present in PATH, PATH takes precedence (returns bare executable name)
+        std::fs::write(path_bin.join(exe), b"").unwrap();
+        let resolved_path = pg_cfg.resolve_tool_with_fallback(
+            "pg_verifybackup",
+            Some(path_bin.as_os_str()),
+            &[deb_root.as_path()],
+            &[rhel_root.as_path()],
+        );
+        assert_eq!(resolved_path, PathBuf::from(exe));
+
+        // Explicit `pg_bin_dir` always takes highest precedence
+        let mut explicit_cfg = pg_cfg.clone();
+        explicit_cfg.pg_bin_dir = Some(dir.path().join("custom_bin"));
+        assert_eq!(
+            explicit_cfg.resolve_tool_with_fallback(
+                "pg_verifybackup",
+                Some(path_bin.as_os_str()),
+                &[deb_root.as_path()],
+                &[rhel_root.as_path()],
+            ),
+            dir.path().join("custom_bin").join(exe)
+        );
     }
 }

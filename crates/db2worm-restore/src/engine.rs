@@ -3719,6 +3719,8 @@ mod tests {
         let hist_new_bytes = b"1\t0/3000000\tnew-history\n";
         let bkp_hist_bytes = b"START WAL LOCATION: 0/2000028\n";
         std::fs::write(full_dir.join("base.tar"), base_bytes).unwrap();
+        std::fs::write(full_dir.join("logical_before.dump"), base_bytes).unwrap();
+        std::fs::write(full_dir.join("logical_newer.dump"), base_bytes).unwrap();
         std::fs::write(log_dir.join("w1.wal"), wal1_bytes).unwrap();
         std::fs::write(log_dir.join("w2.wal"), wal2_bytes).unwrap();
         std::fs::write(log_dir.join("h_old.history"), hist_old_bytes).unwrap();
@@ -3875,6 +3877,16 @@ mod tests {
         assert_eq!(
             estimate_required_extract_bytes(&[&big_ts_base]),
             10 * 1024 * 1024 * 1024 + big_ts_base.archive_size_bytes
+        );
+        let mut small_ts_base = m_base.clone();
+        small_ts_base
+            .pg_pitr
+            .as_mut()
+            .unwrap()
+            .total_uncompressed_bytes = Some(1);
+        assert_eq!(
+            estimate_required_extract_bytes(&[&small_ts_base]),
+            small_ts_base.original_size_bytes + small_ts_base.archive_size_bytes
         );
 
         // Verify `.wal`, `.history`, `.backup` raw detection on V1 manifests + separation from logical `select_latest_postgres_manifest`

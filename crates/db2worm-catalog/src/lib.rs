@@ -3465,6 +3465,271 @@ mod tests {
                 .any(|m| m.backup_id == expired_copy_only_base.backup_id)
         );
         assert_eq!(plan3.protected_by_chain, 1);
+
+        // Scenario 4: Newer physical base backup spans the 1-day retention cutoff (ran -25h..-23h,
+        // `start_wal=03..stop_wal=05`). Targets during [-24h, -23h) cannot use `base_new` because
+        // `finished_at_utc (-23h) > target`, so `base_old` (-30h, `01..02`) and its bridge WALs
+        // (`01`, `02`, `03`) MUST remain protected until targets before `base_new` expire!
+        let pol_1d = RetentionPolicy {
+            retention_days: 1,
+            worm_lock_days: 0,
+            require_fresh_full_hours: 48,
+        };
+        let mk_pg_min = |kind: BackupKind,
+                         age_mins: i64,
+                         pitr: db2worm_core::PgPitrMetadata|
+         -> BackupManifest {
+            let mut m = mk_manifest_at(
+                "pg_span",
+                kind,
+                now - Duration::minutes(age_mins),
+                1024,
+                false,
+            );
+            m.engine = DatabaseEngine::PostgreSql;
+            m.pg_pitr = Some(pitr);
+            m
+        };
+        let mk_full_meta = |tl: u32, start: &str, stop: &str| db2worm_core::PgPitrMetadata {
+            timeline_id: tl,
+            start_wal: Some(start.to_string()),
+            stop_wal: Some(stop.to_string()),
+            wal_segment_name: None,
+            auxiliary_file_name: None,
+            wal_segsize_bytes: Some(16 * 1024 * 1024),
+            last_commit_utc: None,
+            total_uncompressed_bytes: Some(4096),
+        };
+        let mk_wal_meta =
+            |tl: u32, wal: &str, commit: Option<DateTime<Utc>>| db2worm_core::PgPitrMetadata {
+                timeline_id: tl,
+                start_wal: None,
+                stop_wal: None,
+                wal_segment_name: Some(wal.to_string()),
+                auxiliary_file_name: None,
+                wal_segsize_bytes: Some(16 * 1024 * 1024),
+                last_commit_utc: commit,
+                total_uncompressed_bytes: None,
+            };
+
+        let s4_ancient_base = mk_pg_min(
+            BackupKind::Full,
+            48 * 60,
+            mk_full_meta(1, "000000010000000000000000", "000000010000000000000000"),
+        );
+        let s4_wal00 = mk_pg_min(
+            BackupKind::Log,
+            48 * 60,
+            mk_wal_meta(1, "000000010000000000000000", None),
+        );
+        let s4_base_old = mk_pg_min(
+            BackupKind::Full,
+            30 * 60,
+            mk_full_meta(1, "000000010000000000000001", "000000010000000000000002"),
+        );
+        let s4_wal01 = mk_pg_min(
+            BackupKind::Log,
+            30 * 60,
+            mk_wal_meta(1, "000000010000000000000001", None),
+        );
+        let s4_wal02 = mk_pg_min(
+            BackupKind::Log,
+            29 * 60,
+            mk_wal_meta(1, "000000010000000000000002", None),
+        );
+        let s4_wal03 = mk_pg_min(
+            BackupKind::Log,
+            24 * 60 + 30,
+            mk_wal_meta(1, "000000010000000000000003", None),
+        );
+        let s4_wal04_during = mk_pg_min(
+            BackupKind::Log,
+            23 * 60 + 30,
+            mk_wal_meta(1, "000000010000000000000004", None),
+        );
+        let s4_base_new = mk_pg_min(
+            BackupKind::Full,
+            23 * 60,
+            mk_full_meta(1, "000000010000000000000003", "000000010000000000000005"),
+        );
+        let s4_wal05 = mk_pg_min(
+            BackupKind::Log,
+            22 * 60,
+            mk_wal_meta(1, "000000010000000000000005", None),
+        );
+
+        // 4a: With retained `wal04` archived during `base_new` (-23.5h)
+        let plan4a = plan_retention(
+            &[
+                s4_ancient_base.clone(),
+                s4_wal00.clone(),
+                s4_base_old.clone(),
+                s4_wal01.clone(),
+                s4_wal02.clone(),
+                s4_wal03.clone(),
+                s4_wal04_during,
+                s4_base_new.clone(),
+                s4_wal05.clone(),
+            ],
+            &pol_1d,
+            now,
+        );
+        let del4a: std::collections::HashSet<_> =
+            plan4a.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(del4a.contains(&s4_ancient_base.backup_id));
+        assert!(del4a.contains(&s4_wal00.backup_id));
+        assert!(!del4a.contains(&s4_base_old.backup_id));
+        assert!(!del4a.contains(&s4_wal01.backup_id));
+        assert!(!del4a.contains(&s4_wal02.backup_id));
+        assert!(!del4a.contains(&s4_wal03.backup_id));
+        assert_eq!(plan4a.protected_by_chain, 4);
+
+        // 4b: Without `wal04` (quiet window between -24h and -23h): cutoff-gap guard STILL protects
+        // `base_old` + `wal01..=wal03`!
+        let plan4b = plan_retention(
+            &[
+                s4_ancient_base.clone(),
+                s4_wal00.clone(),
+                s4_base_old.clone(),
+                s4_wal01.clone(),
+                s4_wal02.clone(),
+                s4_wal03.clone(),
+                s4_base_new,
+                s4_wal05.clone(),
+            ],
+            &pol_1d,
+            now,
+        );
+        let del4b: std::collections::HashSet<_> =
+            plan4b.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(del4b.contains(&s4_ancient_base.backup_id));
+        assert!(del4b.contains(&s4_wal00.backup_id));
+        assert!(!del4b.contains(&s4_base_old.backup_id));
+        assert!(!del4b.contains(&s4_wal01.backup_id));
+        assert!(!del4b.contains(&s4_wal02.backup_id));
+        assert!(!del4b.contains(&s4_wal03.backup_id));
+        assert_eq!(plan4b.protected_by_chain, 4);
+
+        // 4c: Once `base_new` sits right at `retention_cutoff` (-24h) alongside a newer fresh base
+        // (-2h) and `wal_exact` is at -24h, `base_old`, `wal01`, and `wal02` can safely expire
+        // (while `wal03` stays as `base_at_cutoff.start_wal`).
+        let s4_base_at_cutoff = mk_pg_min(
+            BackupKind::Full,
+            24 * 60,
+            mk_full_meta(1, "000000010000000000000003", "000000010000000000000005"),
+        );
+        let s4_wal_at_cutoff = mk_pg_min(
+            BackupKind::Log,
+            24 * 60,
+            mk_wal_meta(1, "000000010000000000000004", None),
+        );
+        let s4_fresh_base = mk_pg_min(
+            BackupKind::Full,
+            2 * 60,
+            mk_full_meta(1, "000000010000000000000010", "000000010000000000000010"),
+        );
+        let plan4c = plan_retention(
+            &[
+                s4_base_old.clone(),
+                s4_wal01.clone(),
+                s4_wal02.clone(),
+                s4_wal03.clone(),
+                s4_base_at_cutoff.clone(),
+                s4_wal_at_cutoff,
+                s4_wal05.clone(),
+                s4_fresh_base,
+            ],
+            &pol_1d,
+            now,
+        );
+        let del4c: std::collections::HashSet<_> =
+            plan4c.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(del4c.contains(&s4_base_old.backup_id));
+        assert!(del4c.contains(&s4_wal01.backup_id));
+        assert!(del4c.contains(&s4_wal02.backup_id));
+        assert!(!del4c.contains(&s4_wal03.backup_id));
+        assert_eq!(plan4c.protected_by_chain, 1);
+
+        // 4d: Step-1 timestamp & `last_commit_utc` guard in isolation (`base_at_cutoff` sits AT
+        // `retention_cutoff` so cutoff-gap guard does not trigger, while a retained WAL archived at
+        // -23h carries `last_commit_utc = -24.5h < base_at_cutoff`): must anchor onto `base_old`!
+        let s4_wal_late_archive = mk_pg_min(
+            BackupKind::Log,
+            23 * 60,
+            mk_wal_meta(
+                1,
+                "000000010000000000000004",
+                Some(now - Duration::minutes(24 * 60 + 30)),
+            ),
+        );
+        let plan4d = plan_retention(
+            &[
+                s4_base_old.clone(),
+                s4_wal01.clone(),
+                s4_wal02.clone(),
+                s4_wal03.clone(),
+                s4_base_at_cutoff,
+                s4_wal_late_archive,
+            ],
+            &pol_1d,
+            now,
+        );
+        let del4d: std::collections::HashSet<_> =
+            plan4d.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(!del4d.contains(&s4_base_old.backup_id));
+        assert!(!del4d.contains(&s4_wal01.backup_id));
+        assert!(!del4d.contains(&s4_wal02.backup_id));
+        assert!(!del4d.contains(&s4_wal03.backup_id));
+        assert_eq!(plan4d.protected_by_chain, 4);
+
+        // 4e: Cross-timeline spanning cutoff (`base_old` on tl=1, `base_new` promoted to tl=2 at -23h):
+        // preserves `base_old` and all tl=1 bridge WALs >= `01` (`01`, `02`, `03`) while deleting `00`.
+        let s4_base_tl2 = mk_pg_min(
+            BackupKind::Full,
+            23 * 60,
+            mk_full_meta(2, "000000020000000000000004", "000000020000000000000005"),
+        );
+        let s4_wal05_tl2 = mk_pg_min(
+            BackupKind::Log,
+            22 * 60,
+            mk_wal_meta(2, "000000020000000000000005", None),
+        );
+        let plan4e = plan_retention(
+            &[
+                s4_wal00.clone(),
+                s4_base_old.clone(),
+                s4_wal01.clone(),
+                s4_wal02.clone(),
+                s4_wal03.clone(),
+                s4_base_tl2,
+                s4_wal05_tl2,
+            ],
+            &pol_1d,
+            now,
+        );
+        let del4e: std::collections::HashSet<_> =
+            plan4e.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(del4e.contains(&s4_wal00.backup_id));
+        assert!(!del4e.contains(&s4_base_old.backup_id));
+        assert!(!del4e.contains(&s4_wal01.backup_id));
+        assert!(!del4e.contains(&s4_wal02.backup_id));
+        assert!(!del4e.contains(&s4_wal03.backup_id));
+        assert_eq!(plan4e.protected_by_chain, 4);
+
+        // 4f: When a target switches from physical PITR back to logical dumps (no physical FULL
+        // exists after `retention_cutoff`), expired physical bases can be pruned once expired.
+        let mut s4_fresh_logical = mk_manifest_at(
+            "pg_span",
+            BackupKind::Full,
+            now - Duration::hours(2),
+            1024,
+            false,
+        );
+        s4_fresh_logical.engine = DatabaseEngine::PostgreSql;
+        let plan4f = plan_retention(&[s4_base_old.clone(), s4_fresh_logical], &pol_1d, now);
+        assert_eq!(plan4f.deletable.len(), 1);
+        assert_eq!(plan4f.deletable[0].backup_id, s4_base_old.backup_id);
+        assert_eq!(plan4f.protected_by_chain, 0);
     }
 
     trait TempHelper {
