@@ -2270,6 +2270,11 @@ pub async fn replay_pending_uploads_with_options(
                     cfg.storage.worm_lock_days,
                     Utc::now(),
                 );
+                // Durably persist the refreshed upload-time lock deadline in the pending journal
+                // BEFORE uploading so a crash between archive upload and manifest publication
+                // never reverts to a stale/missing deadline on the next replay attempt.
+                rec.manifest = Some(manifest.clone());
+                save_pending_record(&cfg.data_dir, &rec)?;
             }
             let upload_opts = UploadOptions {
                 subfolder_per_database: rec.subfolder_per_database,

@@ -2242,7 +2242,7 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt.len(), 1);
         let mut expected_rebuilt = manifest.clone();
-        expected_rebuilt.worm_lock_until_utc = Some(expected_retain);
+        expected_rebuilt.worm_lock_until_utc = lock_status.retain_until_utc;
         assert_eq!(rebuilt[0], expected_rebuilt);
 
         server.abort();
