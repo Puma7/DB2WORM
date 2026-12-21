@@ -6395,7 +6395,6 @@ async fn disaster_restore_error_paths_and_rollback_safety() {
         .unwrap();
     }
 
-    #[derive(Default)]
     struct FaultyExec {
         db_state: Mutex<Result<TargetDbState, String>>,
         default_dirs: Mutex<Result<(String, String), String>>,
@@ -6708,7 +6707,7 @@ async fn disaster_restore_error_paths_and_rollback_safety() {
         database_name: "LegacyDb_DR".to_string(),
         passed: false,
         summary: "Found 2 allocation errors".to_string(),
-        issues: vec!["Msg 8928".to_string()],
+        issues: Vec::new(),
     });
     let chk_corrupt = execute_one_time_disaster_restore_with_executor(
         &DisasterRestoreRequest {
