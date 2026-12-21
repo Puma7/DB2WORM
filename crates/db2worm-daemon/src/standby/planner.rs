@@ -684,9 +684,9 @@ pub fn render_pg_pitr_prepare_runbook(
              {prep_cmd}\n\
              \n\
              # Step 2: Inspect and run the generated kit script (canonical wal_archive + tablespaces):\n\
-             #   Stop PostgreSQL, point $env:PGDATA to an empty target directory, then run:\n\
+             #   Stop PostgreSQL and set $env:PGDATA to a nonexistent target path (let the script create it), then run:\n\
              Get-Content \"{win_dir}\\restore-pitr.ps1\"\n\
-             # & \"{win_dir}\\restore-pitr.ps1\"\n"
+             # $env:PGDATA = \"C:\\PostgreSQL\\pitr_recovery\"; & \"{win_dir}\\restore-pitr.ps1\"\n"
         )
     } else {
         format!(
@@ -705,7 +705,7 @@ pub fn render_pg_pitr_prepare_runbook(
              {prep_cmd}\n\
              \n\
              # Step 2: Inspect and run the generated kit script (canonical wal_archive + tablespaces):\n\
-             #   Stop PostgreSQL, point PGDATA to an empty target directory, then run:\n\
+             #   Stop PostgreSQL and set PGDATA to a nonexistent target path (let the script create it), then run:\n\
              cat \"{clean_dir}/restore-pitr.sh\"\n\
              # sudo -u postgres PGDATA=/var/lib/postgresql/pitr_recovery bash \"{clean_dir}/restore-pitr.sh\"\n"
         )

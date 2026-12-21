@@ -10,7 +10,7 @@ use db2worm_core::{GIB, Locale, available_space_bytes};
 use serde::Serialize;
 
 use crate::benchmark::CompressionBenchmarkStore;
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, PostgreSqlBackupMode};
 use crate::config_history::list_config_snapshots;
 use crate::doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 use crate::jobs::DatabaseSelectionMode;
@@ -2159,7 +2159,11 @@ fn build_redacted_config(
             lzlab_zstd_level: j.compression.lzlab_zstd_level,
             recovery_parity_k: j.compression.recovery_parity_k,
             sql_compression: format!("{:?}", j.options.sql_compression),
-            pg_backup_mode: j.options.pg_backup_mode.as_str().to_string(),
+            pg_backup_mode: match j.options.pg_backup_mode {
+                PostgreSqlBackupMode::LogicalDump => "logical_dump",
+                PostgreSqlBackupMode::PhysicalBaseAndWal => "physical_base_and_wal",
+            }
+            .to_string(),
             verify_after_backup: j.options.verify_after_backup,
             checksum: j.options.checksum,
             copy_only: j.options.copy_only,

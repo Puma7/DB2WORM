@@ -1000,7 +1000,7 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
         if doc.has_pg_physical_pitr {
             let _ = writeln!(
                 out,
-                "- **PostgreSQL Physisches PITR (`pg_basebackup` + WAL):** `db2worm-restore ... prepare --engine postgres --database <cluster> [--stop-at <UTC>] --output-dir ./restore-kit` erstellt `basebackup/`, `wal_archive/`, `recovery.signal`, `postgresql.auto.conf.pitr` sowie `restore-pitr.sh` / `restore-pitr.ps1` (inkl. kanonischer absoluter Pfade und aller `<oid>.tar`-Tablespaces). Stoppe PostgreSQL, führe das erzeugte `restore-pitr`-Skript gegen ein leeres `PGDATA` aus und richte nach dem Go-Live `archive_command` (`db2wormd archive-wal`) wieder ein."
+                "- **PostgreSQL Physisches PITR (`pg_basebackup` + WAL):** `db2worm-restore ... prepare --engine postgres --database <cluster> [--stop-at <UTC>] --output-dir ./restore-kit` erstellt `basebackup/`, `wal_archive/`, `recovery.signal`, `postgresql.auto.conf.pitr` sowie `restore-pitr.sh` / `restore-pitr.ps1` (inkl. kanonischer absoluter Pfade und aller `<oid>.tar`-Tablespaces). Stoppe PostgreSQL, setze `PGDATA` (unter Windows `$env:PGDATA`) auf einen **noch nicht existierenden** Zielpfad (das Skript legt ihn selbst an und lehnt vorhandene Ordner ab), führe das erzeugte `restore-pitr`-Skript aus und richte nach dem Go-Live `archive_command` (`db2wormd archive-wal`) wieder ein."
             );
         }
     } else {
@@ -1033,7 +1033,7 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
         if doc.has_pg_physical_pitr {
             let _ = writeln!(
                 out,
-                "- **PostgreSQL Physical PITR (`pg_basebackup` + WAL):** `db2worm-restore ... prepare --engine postgres --database <cluster> [--stop-at <UTC>] --output-dir ./restore-kit` stages `basebackup/`, `wal_archive/`, `recovery.signal`, `postgresql.auto.conf.pitr`, and `restore-pitr.sh` / `restore-pitr.ps1` (with canonical absolute paths and all discovered `<oid>.tar` tablespaces). Stop PostgreSQL, execute the generated `restore-pitr` script into an empty `PGDATA`, and re-enable `archive_command` (`db2wormd archive-wal`) after cutover."
+                "- **PostgreSQL Physical PITR (`pg_basebackup` + WAL):** `db2worm-restore ... prepare --engine postgres --database <cluster> [--stop-at <UTC>] --output-dir ./restore-kit` stages `basebackup/`, `wal_archive/`, `recovery.signal`, `postgresql.auto.conf.pitr`, and `restore-pitr.sh` / `restore-pitr.ps1` (with canonical absolute paths and all discovered `<oid>.tar` tablespaces). Stop PostgreSQL, explicitly set `PGDATA` (`$env:PGDATA` on Windows) to a **nonexistent** target directory path (let the script create it — existing directories are rejected), execute the generated `restore-pitr` script, and re-enable `archive_command` (`db2wormd archive-wal`) after cutover."
             );
         }
     }
@@ -1497,9 +1497,9 @@ li {{ margin-bottom: 6px; }}
                 "PostgreSQL Physical PITR (pg_basebackup + WAL):"
             },
             if is_de {
-                "Führe <code>db2worm-restore ... prepare --engine postgres --database &lt;cluster&gt; [--stop-at &lt;UTC&gt;] --output-dir ./restore-kit</code> aus, prüfe das erzeugte <code>restore-pitr.sh</code> / <code>restore-pitr.ps1</code> (inkl. <code>basebackup/</code>, <code>wal_archive/</code>, kanonischer Pfade und aller <code>&lt;oid&gt;.tar</code>-Tablespaces), führe es gegen ein leeres Offline-<code>PGDATA</code> aus und aktiviere nach dem Go-Live <code>archive_command</code> (<code>db2wormd archive-wal</code>) wieder."
+                "Führe <code>db2worm-restore ... prepare --engine postgres --database &lt;cluster&gt; [--stop-at &lt;UTC&gt;] --output-dir ./restore-kit</code> aus, prüfe das erzeugte <code>restore-pitr.sh</code> / <code>restore-pitr.ps1</code> (inkl. <code>basebackup/</code>, <code>wal_archive/</code>, kanonischer Pfade und aller <code>&lt;oid&gt;.tar</code>-Tablespaces), setze <code>PGDATA</code> (unter Windows <code>$env:PGDATA</code>) explizit auf einen <strong>noch nicht existierenden</strong> Zielpfad (das Skript legt ihn selbst an und lehnt bestehende Ordner ab), führe das Skript aus und aktiviere nach dem Go-Live <code>archive_command</code> (<code>db2wormd archive-wal</code>) wieder."
             } else {
-                "Run <code>db2worm-restore ... prepare --engine postgres --database &lt;cluster&gt; [--stop-at &lt;UTC&gt;] --output-dir ./restore-kit</code>, inspect and execute the generated <code>restore-pitr.sh</code> / <code>restore-pitr.ps1</code> (containing <code>basebackup/</code>, <code>wal_archive/</code>, canonical absolute paths, and all <code>&lt;oid&gt;.tar</code> tablespaces) into an empty offline <code>PGDATA</code>, and re-enable <code>archive_command</code> (<code>db2wormd archive-wal</code>) after cutover."
+                "Run <code>db2worm-restore ... prepare --engine postgres --database &lt;cluster&gt; [--stop-at &lt;UTC&gt;] --output-dir ./restore-kit</code>, inspect the generated <code>restore-pitr.sh</code> / <code>restore-pitr.ps1</code> (containing <code>basebackup/</code>, <code>wal_archive/</code>, canonical absolute paths, and all <code>&lt;oid&gt;.tar</code> tablespaces), explicitly set <code>PGDATA</code> (<code>$env:PGDATA</code> on Windows) to a <strong>nonexistent</strong> target path (let the script create it — existing directories are rejected), run the script, and re-enable <code>archive_command</code> (<code>db2wormd archive-wal</code>) after cutover."
             }
         );
     }

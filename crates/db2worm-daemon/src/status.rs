@@ -2399,8 +2399,10 @@ mod tests {
         });
         let raw_toml = toml::to_string_pretty(&cfg).unwrap();
         std::fs::write(&cfg_path, &raw_toml).unwrap();
-        crate::config_history::capture_config_snapshot_if_changed(&data_dir, &raw_toml, "test")
-            .unwrap();
+        crate::config_history::capture_config_snapshot_if_changed(
+            &data_dir, &cfg_path, "# next", "test",
+        )
+        .unwrap();
 
         let now = Utc.with_ymd_and_hms(2026, 12, 21, 10, 0, 0).unwrap();
         let lock_until = now + chrono::Duration::days(30);
