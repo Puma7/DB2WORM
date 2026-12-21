@@ -1358,29 +1358,29 @@ pub enum PgHotspareStatus {
     Foreign,
 }
 
-/// Row-change counter of a database and the statistics epoch it belongs to.
+/// Row-change counter of a database and the state it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgWriteMark {
     pub writes: u64,
-    /// Reset times of the statistics. PostgreSQL also resets them after a crash.
-    pub stats_epoch: String,
+    /// Reset times of the statistics and a fingerprint of the schema. Only compared as a whole.
+    pub state: String,
 }
 
 impl PgWriteMark {
-    /// Reads `writes=<count> stats=<epoch>`.
+    /// Reads `writes=<count> stats=<state>`.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        let (writes, stats_epoch) = text.trim().strip_prefix("writes=")?.split_once(" stats=")?;
+        let (writes, state) = text.trim().strip_prefix("writes=")?.split_once(" stats=")?;
         Some(Self {
             writes: writes.parse().ok()?,
-            stats_epoch: stats_epoch.to_string(),
+            state: state.to_string(),
         })
     }
 }
 
 impl std::fmt::Display for PgWriteMark {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "writes={} stats={}", self.writes, self.stats_epoch)
+        write!(f, "writes={} stats={}", self.writes, self.state)
     }
 }
 
@@ -1404,7 +1404,24 @@ fn live_hotspare_comment(mark: &PgWriteMark) -> String {
     format!("{PG_HOTSPARE_LIVE_COMMENT_MARKER} {mark}")
 }
 
-/// Counts row changes in the user tables of `target_db`. Vacuum and analyze do not change it.
+/// Reads a [`PgWriteMark`]. Autovacuum, analyze and temporary tables do not change it.
+///
+/// - `writes`: rows changed in user tables and large objects.
+/// - `stats`: a crash resets the server-wide time, `pg_stat_reset()` the time of the database.
+/// - `schema`: every TRUNCATE and nearly all DDL write a new `pg_class` or `pg_proc` row version.
+const PG_WRITE_MARK_SQL: &str = "\
+SELECT CASE WHEN current_setting('track_counts')::boolean THEN concat(
+  'writes=', (SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint
+    FROM pg_stat_all_tables WHERE relid = 'pg_largeobject'::regclass
+    OR relid IN (SELECT relid FROM pg_stat_user_tables)),
+  ' stats=', COALESCE((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '-'),
+  '/', COALESCE((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_database
+    WHERE datname = current_database()), '-'),
+  ' schema=', (SELECT md5(COALESCE(string_agg(v, ',' ORDER BY v), '')) FROM (
+    SELECT concat(oid, ':', xmin) AS v FROM pg_class WHERE oid >= 16384 AND relpersistence <> 't'
+    UNION ALL SELECT concat(oid, ':', xmin) FROM pg_proc WHERE oid >= 16384) versions)
+) ELSE 'track_counts=off' END;";
+
 async fn query_pg_write_mark(cfg: &PgConfig, target_db: &str) -> Result<PgWriteMark, PgError> {
     cfg.validate()?;
     validate_pg_database_name(target_db)?;
@@ -1423,13 +1440,7 @@ async fn query_pg_write_mark(cfg: &PgConfig, target_db: &str) -> Result<PgWriteM
         "-t".to_string(),
         "-A".to_string(),
         "-c".to_string(),
-        // A crash resets the server-wide times, `pg_stat_reset()` the time of the database.
-        "SELECT CASE WHEN current_setting('track_counts')::boolean THEN 'writes=' || (SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint \
-         FROM pg_stat_user_tables) || ' stats=' \
-         || COALESCE((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '-') || '/' \
-         || COALESCE((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_database \
-         WHERE datname = current_database()), '-') ELSE 'track_counts=off' END;"
-            .to_string(),
+        PG_WRITE_MARK_SQL.to_string(),
     ];
     let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
     if stdout.trim() == "track_counts=off" {

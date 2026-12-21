@@ -1194,7 +1194,7 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
     fn hotspare_write_mark_is_parsed_strictly() {
         let mark = PgWriteMark {
             writes: 42,
-            stats_epoch: "1797800000.5/-".to_string(),
+            state: "1797800000.5/- schema=0f".to_string(),
         };
         let comment = format!("{PG_HOTSPARE_LIVE_COMMENT_MARKER} {mark}\n");
         assert_eq!(parse_pg_hotspare_write_mark(&comment), Some(mark.clone()));
