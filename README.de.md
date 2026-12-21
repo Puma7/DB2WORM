@@ -186,6 +186,9 @@ sudo -u db2worm db2wormd doctor --config /etc/db2worm/db2worm.toml --lang de
 # Kompressions-Benchmark (7-Zip vs ZIP) mit Ziel-DB-Prognose & Historie inkl. 7-Zip-Version
 sudo -u db2worm db2wormd benchmark-compression --config /etc/db2worm/db2worm.toml --projected-db-gb 120 --lang de
 
+# Live-Upload-Speed-Benchmark (64 KiB × 1 vs. Adaptive Large-MTU × N Streams) inkl. Engpass-Diagnose & Historie
+sudo -u db2worm db2wormd benchmark-upload --config /etc/db2worm/db2worm.toml --mib 32 --streams 4 --lang de
+
 # Admin-Token ausschließlich per CLI verschlüsselt im Tresor setzen (mind. 16 Zeichen, nie via argv)
 sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
 # Oder eigenes Token über stdin übergeben:
@@ -287,7 +290,7 @@ cargo run -p db2worm-lab -- --scenario healthy-backup --lang de
 </p>
 
 - **8 Ein-Klick-Szenario-Presets:** `fresh-install`, `healthy-backup`, `broken-chain-alert`, `hotspare-standby`, `disaster-recovery`, `remote-auth-login`, `multi-server-enterprise` und `windows-prod-safe-onboarding` (sicherer `TEST`-Modus mit `COPY_ONLY FULL` für einen produktiven Windows SQL Server auf schreibgeschütztem WORM-Speicher; live in isolierten Temp-Sandboxen ohne Neustart umschaltbar).
-- **Live-Event-Simulatoren & Sink:** Injiziert konsistente `FULL`/`DIFF`/`LOG`-Archive, LSN-Sprünge, schreibgeschützte WORM-`.7z.part`-Dateien, `CHECKDB`-PASS/FAIL-Tests, Warm-Standby-Zustände und echte `db2worm-notify`-Alarme in einen Live-Webhook-/Telegram-/DMS-Inspektor samt live gerenderter `db2wormd status`-Ausgabe (`en`/`de`).
+- **Live-Event-Simulatoren & Sink:** Injiziert konsistente `FULL`/`DIFF`/`LOG`-Archive, LSN-Sprünge, schreibgeschützte WORM-`.7z.part`-Dateien, `CHECKDB`-PASS/FAIL-Tests, Warm-Standby-Zustände, simulierte Live-Übertragungen (`direct` / `derp` / `stalled` / `download` mit echtem Fortschrittsbalken, Transport-Badges & Abbruch) und echte `db2worm-notify`-Alarme in einen Live-Webhook-/Telegram-/DMS-Inspektor samt live gerenderter `db2wormd status`-Ausgabe (`en`/`de`) und vorbelegter Upload-Benchmark-Historie.
 
 ---
 
@@ -295,10 +298,10 @@ cargo run -p db2worm-lab -- --scenario healthy-backup --lang de
 
 | Binary / Crate | Aufgabe | Im Release enthalten? |
 |---|---|---|
-| **`db2wormd`** (`crates/db2worm-daemon`) | Hintergrunddienst für Backups & Warm-Standby, eingebettete Web-UI (`Askama + vanilla JS`), verschlüsselter Geheimnistresor, manueller SHA-256-Updater, `doctor`, `status`, `auth`, `test-storage`, `run-once`, `run-standby` | **Ja** |
+| **`db2wormd`** (`crates/db2worm-daemon`) | Hintergrunddienst für Backups & Warm-Standby, eingebettete Web-UI (`Askama + vanilla JS`), verschlüsselter Geheimnistresor, manueller Ed25519+SHA-256-Updater, `doctor`, `status`, `auth`, `test-storage`, `benchmark-compression`, `benchmark-upload`, `support-bundle`, `run-once`, `run-standby` | **Ja** |
 | **`db2worm-watch`** (`crates/db2worm-watch`) | Unabhängiger NAS-/Container-Wächter (SHA-256-Bit-Rot-Cache, Hardware-WORM-Sperrprüfung, MS-SQL-LSN-Audit, deduplizierte Alarme & Dead-Man's-Switch) | **Ja** |
 | **`db2worm-restore`** (`crates/db2worm-restore`) | Portables Zero-SQLite-Notfall-CLI (`scan`, `prepare`, `repair`) direkt gegen Lokal/USB, SMB3 oder S3 Object Lock | **Ja** |
-| **`db2worm-lab`** (`crates/db2worm-lab`) | Interaktives lokales Dev- & QA-Labor (7 Presets, Live-Injektoren, Notification-Sink) | Nein (nur Dev/QA) |
+| **`db2worm-lab`** (`crates/db2worm-lab`) | Interaktives lokales Dev- & QA-Labor (8 Presets, Live-Transfer-/Event-Injektoren, Notification-Sink) | Nein (nur Dev/QA) |
 | **8 Kern-Bibliotheken** | `db2worm-core`, `db2worm-archiver`, `db2worm-tailscale`, `db2worm-storage`, `db2worm-db-mssql`, `db2worm-db-postgres`, `db2worm-catalog`, `db2worm-notify` | In Produktions-Binaries gelinkt |
 
 ### Aus dem Quellcode bauen & testen
