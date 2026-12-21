@@ -3563,6 +3563,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         cat.record_backup(&cfg.storage.target_id, "erp/FULL/b-srv-a.7z", &manifest)
             .unwrap();

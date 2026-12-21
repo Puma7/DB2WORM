@@ -444,12 +444,14 @@ jobs:
 
           db_path, cafile = sys.argv[1], sys.argv[2]
           con = sqlite3.connect(db_path)
-          row = con.execute("SELECT rel_path, verified_worm_level FROM backups WHERE lifecycle_state = 'active' LIMIT 1").fetchone()
+          row = con.execute("SELECT rel_path, verified_worm_level, manifest_json FROM backups WHERE lifecycle_state = 'active' LIMIT 1").fetchone()
           assert row is not None, "Missing active backup row in catalog.db"
-          rel_path, raw_worm = row
+          rel_path, raw_worm, manifest_raw = row
           worm_level = json.loads(raw_worm)
           assert worm_level == "verified", f"Expected verified_worm_level == 'verified' via S3 HEAD Compliance lock, got {worm_level!r}"
-          print("Verified catalog.db S3 Object Lock row:", rel_path, "->", worm_level)
+          manifest_obj = json.loads(manifest_raw)
+          assert manifest_obj.get("worm_lock_until_utc"), f"Expected per-object worm_lock_until_utc in catalog manifest, got {manifest_obj}"
+          print("Verified catalog.db S3 Object Lock row:", rel_path, "->", worm_level, "lock_until=", manifest_obj["worm_lock_until_utc"])
 
           ak = os.environ["DB2WORM_S3_ACCESS_KEY"]
           sk = os.environ["DB2WORM_S3_SECRET_KEY"]

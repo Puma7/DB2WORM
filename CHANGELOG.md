@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Per-Object WORM Lock Expiry (`worm_lock_until_utc`):** Added backward-compatible `worm_lock_until_utc` to `BackupManifest` populated from real S3 Object Lock `HeadObject` (`x-amz-object-lock-retain-until-date`) prior to `.manifest.json` publication (or frozen from `worm_lock_days` at upload time on NAS WriteOnce targets), honored directly by `plan_retention` and surfaced accurately on `/restore` (distinguishing exact per-object lock dates from `~` policy estimates on legacy manifests).
+
 ### Changed
 - **Commercial License Fee:** Updated the commercial license fee across `COMMERCIAL-LICENSE.md`, `LICENSE`, `installer/wix/LICENSE.rtf`, `README.md`, `README.de.md`, `CONTRIBUTING.md`, `AGENTS.md`, and `docs/MASTERPLAN.md` from **€5/month per company** to **€9/month per company** (private use, noncommercial testing, education, research, and qualifying non-profits remain free of charge under PolyForm Noncommercial 1.0.0).
 

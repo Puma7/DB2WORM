@@ -506,6 +506,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         }
     }
 
@@ -542,9 +543,19 @@ mod tests {
     fn manifest_roundtrip_and_exhaustive_validation() {
         let manifest = valid_manifest();
         let json = manifest.to_pretty_json().unwrap();
+        assert!(!json.contains("worm_lock_until_utc"));
         let decoded = BackupManifest::from_json(&json).unwrap();
         assert_eq!(decoded, manifest);
         assert!(decoded.manifest_file_name().ends_with(".7z.manifest.json"));
+
+        // Optional per-object `worm_lock_until_utc` roundtrips cleanly when set
+        let mut locked_manifest = manifest.clone();
+        let lock_until = manifest.created_at_utc + chrono::Duration::days(30);
+        locked_manifest.worm_lock_until_utc = Some(lock_until);
+        let locked_json = locked_manifest.to_pretty_json().unwrap();
+        assert!(locked_json.contains("worm_lock_until_utc"));
+        let locked_decoded = BackupManifest::from_json(&locked_json).unwrap();
+        assert_eq!(locked_decoded.worm_lock_until_utc, Some(lock_until));
         assert_eq!(
             BackupManifest::part_file_name("sample.7z"),
             "sample.7z.part"
@@ -1086,6 +1097,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         assert!(base.validate().is_ok());
 

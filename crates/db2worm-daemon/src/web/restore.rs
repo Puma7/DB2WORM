@@ -226,13 +226,22 @@ pub(super) fn render_restore_page(
                         {
                             (
                                 "badge-ok",
-                                if locale == Locale::De {
-                                    format!(
-                                        "🔒 Ca. ~{}d (Richtlinie)",
-                                        g.worm_locked_remaining_days
-                                    )
+                                if g.worm_lock_is_estimated {
+                                    if locale == Locale::De {
+                                        format!(
+                                            "🔒 Ca. ~{}d (Richtlinie)",
+                                            g.worm_locked_remaining_days
+                                        )
+                                    } else {
+                                        format!(
+                                            "🔒 Est. ~{}d (policy)",
+                                            g.worm_locked_remaining_days
+                                        )
+                                    }
+                                } else if locale == Locale::De {
+                                    format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
                                 } else {
-                                    format!("🔒 Est. ~{}d (policy)", g.worm_locked_remaining_days)
+                                    format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
                                 },
                             )
                         }
@@ -241,19 +250,31 @@ pub(super) fn render_restore_page(
                         {
                             (
                                 "badge-warn",
-                                if locale == Locale::De {
-                                    "⚠ Ca. teilweise (FULL abgelaufen)".to_string()
+                                if g.worm_lock_is_estimated {
+                                    if locale == Locale::De {
+                                        "⚠ Ca. teilweise (Teil abgelaufen)".to_string()
+                                    } else {
+                                        "⚠ Est. partial (member expired)".to_string()
+                                    }
+                                } else if locale == Locale::De {
+                                    "⚠ Teilweise (Teil abgelaufen)".to_string()
                                 } else {
-                                    "⚠ Est. partial (FULL expired)".to_string()
+                                    "⚠ Partial (member expired)".to_string()
                                 },
                             )
                         }
                         WormProtectionLevel::Configured | WormProtectionLevel::Verified => (
                             "badge-info",
-                            if locale == Locale::De {
-                                "Ca. abgelaufen (Richtlinie)".to_string()
+                            if g.worm_lock_is_estimated {
+                                if locale == Locale::De {
+                                    "Ca. abgelaufen (Richtlinie)".to_string()
+                                } else {
+                                    "Est. expired (policy)".to_string()
+                                }
+                            } else if locale == Locale::De {
+                                "Entsperrt (abgelaufen)".to_string()
                             } else {
-                                "Est. expired (policy)".to_string()
+                                "Unlocked (expired)".to_string()
                             },
                         ),
                     };
@@ -291,7 +312,12 @@ pub(super) fn render_restore_page(
                             g.worm_level,
                             WormProtectionLevel::Configured | WormProtectionLevel::Verified
                         ) {
-                            format!("~{}", g.worm_lock_expires_utc.format("%Y-%m-%d"))
+                            let date_str = g.worm_lock_expires_utc.format("%Y-%m-%d").to_string();
+                            if g.worm_lock_is_estimated {
+                                format!("~{date_str}")
+                            } else {
+                                date_str
+                            }
                         } else {
                             "—".to_string()
                         },

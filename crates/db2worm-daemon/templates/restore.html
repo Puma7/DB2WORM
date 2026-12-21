@@ -178,21 +178,21 @@
     <div>
       <h2>{% if is_de %}Backup-Ketten &amp; WORM-Sperrfrist-Übersicht{% else %}Backup Chains &amp; WORM Lock Expiry Overview{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Zeigt jede FULL-Generation mit zugehörigen DIFF/LOG-Dateien, Speicheranteil, LSN-Lückenprüfung und geschätzter WORM-Sperrfrist laut aktueller Richtlinie ({{ worm_lock_days }} Tage; tatsächliche NAS/S3-Objektsperren wurden beim Upload gesetzt).{% else %}Shows every FULL generation with its DIFF/LOG chain, storage share, LSN continuity status, and estimated WORM lock window under the current policy ({{ worm_lock_days }} days; actual NAS/S3 object locks were assigned at upload time).{% endif %}
+        {% if is_de %}Zeigt jede FULL-Generation mit zugehörigen DIFF/LOG-Dateien, Speicheranteil, LSN-Lückenprüfung und per-Objekt-WORM-Sperrfrist (Alt-Backups ohne gespeicherte Frist sind mit <code>~</code> als Richtlinien-Schätzung für {{ worm_lock_days }} Tage markiert).{% else %}Shows every FULL generation with its DIFF/LOG chain, storage share, LSN continuity status, and per-object WORM lock expiry (legacy backups without a recorded lock deadline are marked with <code>~</code> using the current {{ worm_lock_days }}-day policy estimate).{% endif %}
       </div>
     </div>
     <span class="badge badge-info">{{ chain_generations.len() }} {% if is_de %}Ketten{% else %}chains{% endif %}</span>
   </div>
   <div class="table-wrap" tabindex="0" role="region" aria-label="{% if is_de %}Backup-Ketten und WORM-Sperrfristen{% else %}Backup chains and WORM lock expiry{% endif %}">
     <table>
-      <caption class="sr-only">{% if is_de %}Übersicht der FULL-Backup-Generationen mit DIFF/LOG-Anzahl, Speicheranteil, geschätzter WORM-Sperrfrist und Kettenstatus{% else %}Overview of FULL backup generations with DIFF/LOG counts, storage share, estimated WORM lock expiry, and chain integrity{% endif %}</caption>
+      <caption class="sr-only">{% if is_de %}Übersicht der FULL-Backup-Generationen mit DIFF/LOG-Anzahl, Speicheranteil, WORM-Sperrfrist und Kettenstatus{% else %}Overview of FULL backup generations with DIFF/LOG counts, storage share, WORM lock expiry, and chain integrity{% endif %}</caption>
       <thead>
         <tr>
           <th scope="col">{% if is_de %}FULL-Anker (UTC){% else %}FULL Anchor (UTC){% endif %}</th>
           <th scope="col">{% if is_de %}Kette{% else %}Chain{% endif %}</th>
           <th scope="col">{% if is_de %}Abgedeckt bis{% else %}Covered Until{% endif %}</th>
           <th scope="col">{% if is_de %}Größe &amp; Anteil{% else %}Size &amp; Share{% endif %}</th>
-          <th scope="col">{% if is_de %}WORM-Sperre (Richtlinie){% else %}Est. WORM Lock (Policy){% endif %}</th>
+          <th scope="col">{% if is_de %}WORM-Sperre bis{% else %}WORM Lock Until{% endif %}</th>
           <th scope="col">Status</th>
         </tr>
       </thead>

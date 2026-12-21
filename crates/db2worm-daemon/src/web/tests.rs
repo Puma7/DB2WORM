@@ -1558,6 +1558,7 @@ async fn login_blocks_cross_origin_before_rate_limit_and_cli_helper_includes_lzl
             status: db2worm_core::RecoveryProtectionStatus::Verified,
         }),
         lzlab_variant: None,
+        worm_lock_until_utc: None,
     };
     assert_eq!(
         format_manifest_codec_badge(Some(&manifest)),
@@ -1694,6 +1695,7 @@ async fn wizard_disaster_plan_and_execute_carry_selected_storage_with_92_guard()
         original_sha256: None,
         recovery_sidecar: None,
         lzlab_variant: None,
+        worm_lock_until_utc: None,
     };
     cat.record_backup(
         &cfg.storage.target_id,
@@ -1893,6 +1895,7 @@ async fn metrics_recovery_sheet_and_restore_chains_enforce_auth_and_redact_secre
         original_sha256: None,
         recovery_sidecar: None,
         lzlab_variant: None,
+        worm_lock_until_utc: None,
     };
     catalog
         .record_backup("nas", "DB2WORM/erp_live/FULL/erp_live.7z", &manifest)

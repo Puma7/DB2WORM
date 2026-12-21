@@ -1464,6 +1464,7 @@ mod tests {
             original_sha256: None,
             recovery_sidecar: None,
             lzlab_variant: None,
+            worm_lock_until_utc: None,
         };
         store
             .record_backup("nas", "DB2WORM/erp/FULL/erp.7z", &manifest)

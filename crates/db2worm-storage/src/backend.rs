@@ -44,6 +44,14 @@ pub struct TransferProgress {
 /// Thread-safe callback receiving live storage transfer progress snapshots.
 pub type TransferProgressCallback = Arc<dyn Fn(TransferProgress) + Send + Sync>;
 
+/// Per-artifact WORM lock status reported natively by backends supporting object-level lock
+/// inspection (e.g. S3 Object Lock `HeadObject`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactWormStatus {
+    pub level: db2worm_core::WormProtectionLevel,
+    pub retain_until_utc: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
     pub name: String,
@@ -293,6 +301,21 @@ pub trait StorageBackend: Send + Sync {
         _rel_path: &str,
     ) -> Result<Option<db2worm_core::WormProtectionLevel>, StorageError> {
         Ok(None)
+    }
+
+    /// Queries both the native per-artifact WORM protection level and optional per-object lock
+    /// expiry timestamp (`retain_until_utc`) when supported by the backend.
+    async fn verify_artifact_lock_status(
+        &self,
+        rel_path: &str,
+    ) -> Result<Option<ArtifactWormStatus>, StorageError> {
+        Ok(self
+            .verify_artifact_protection(rel_path)
+            .await?
+            .map(|level| ArtifactWormStatus {
+                level,
+                retain_until_utc: None,
+            }))
     }
 
     /// Returns negotiated transport capabilities and most recent transfer telemetry when supported

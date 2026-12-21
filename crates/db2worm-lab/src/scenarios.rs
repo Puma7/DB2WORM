@@ -2090,6 +2090,7 @@ fn write_mssql_artifact_opts(
         original_sha256: None,
         recovery_sidecar: None,
         lzlab_variant: None,
+        worm_lock_until_utc: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
     let json =
@@ -2181,6 +2182,7 @@ fn write_postgres_artifact(
         original_sha256: None,
         recovery_sidecar: None,
         lzlab_variant: None,
+        worm_lock_until_utc: None,
     };
     let manifest_path = tier_dir.join(format!("{archive_name}{MANIFEST_FILE_SUFFIX}"));
     let json =

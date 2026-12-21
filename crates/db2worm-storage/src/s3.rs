@@ -22,8 +22,8 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::backend::{
-    RemoteEntry, StorageBackend, TransferDirection, TransferProgressCallback, join_rel,
-    normalize_rel_path, temp_download_path,
+    ArtifactWormStatus, RemoteEntry, StorageBackend, TransferDirection, TransferProgressCallback,
+    join_rel, normalize_rel_path, temp_download_path,
 };
 use crate::error::StorageError;
 use crate::progress::ProgressThrottle;
@@ -1916,6 +1916,17 @@ impl StorageBackend for S3ObjectLockBackend {
     ) -> Result<Option<WormProtectionLevel>, StorageError> {
         let status = self.verify_object_lock(rel_path).await?;
         Ok(Some(status.level))
+    }
+
+    async fn verify_artifact_lock_status(
+        &self,
+        rel_path: &str,
+    ) -> Result<Option<ArtifactWormStatus>, StorageError> {
+        let status = self.verify_object_lock(rel_path).await?;
+        Ok(Some(ArtifactWormStatus {
+            level: status.level,
+            retain_until_utc: status.retain_until_utc,
+        }))
     }
 }
 
