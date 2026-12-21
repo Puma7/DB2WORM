@@ -1422,11 +1422,13 @@ mod tests {
             .record_backup("nas", "DB2WORM/erp/FULL/erp_legacy.7z", &legacy_manifest)
             .unwrap();
 
-        let mut cfg = DaemonConfig::default();
-        cfg.data_dir = data_dir;
+        let mut cfg = DaemonConfig {
+            data_dir,
+            mode: OperatingMode::Production,
+            recovery_key_confirmed: true,
+            ..Default::default()
+        };
         cfg.server.server_name = "Prod-<SQL>&01".to_string();
-        cfg.mode = OperatingMode::Production;
-        cfg.recovery_key_confirmed = true;
         cfg.storage.smb_unc = Some(r"\\100.64.0.10\worm".to_string());
         cfg.storage.smb_username = Some("db2worm".to_string());
         cfg.lzlab.enabled_beta = true;
@@ -1485,16 +1487,20 @@ mod tests {
             sql_server_staging_dir: None,
             enabled: true,
         });
-        let mut job = BackupJobConfig::default();
-        job.id = "j1".to_string();
-        job.connection_id = "pg1".to_string();
-        job.selection_mode = DatabaseSelectionMode::Selected;
-        job.selected_databases = vec!["analytics".to_string()];
+        let mut job = BackupJobConfig {
+            id: "j1".to_string(),
+            connection_id: "pg1".to_string(),
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: vec!["analytics".to_string()],
+            ..Default::default()
+        };
         job.compression.password_env = "db2worm_job_key".to_string();
         cfg.jobs.push(job);
-        let mut missing_job = BackupJobConfig::default();
-        missing_job.id = "j2".to_string();
-        missing_job.connection_id = "pg1".to_string();
+        let mut missing_job = BackupJobConfig {
+            id: "j2".to_string(),
+            connection_id: "pg1".to_string(),
+            ..Default::default()
+        };
         missing_job.compression.password_env = "DB2WORM_MISSING_KEY".to_string();
         cfg.jobs.push(missing_job);
 
@@ -1582,9 +1588,11 @@ mod tests {
         assert!(html_de.contains("Prod-&lt;SQL&gt;&amp;01"));
 
         // S3 + Local + Empty catalog branches (matching runtime DB2WORM_S3_* defaults)
-        let mut s3_cfg = DaemonConfig::default();
-        s3_cfg.data_dir = dir.path().join("empty_data");
-        s3_cfg.network_profile = NetworkProfile::OfflineLan;
+        let mut s3_cfg = DaemonConfig {
+            data_dir: dir.path().join("empty_data"),
+            network_profile: NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
         s3_cfg.storage.smb_unc = None;
         s3_cfg.storage.s3_endpoint = Some("https://s3.internal:9000".to_string());
         s3_cfg.storage.s3_bucket = Some("worm-bucket".to_string());
@@ -1615,8 +1623,10 @@ mod tests {
         assert!(render_recovery_sheet_markdown(&s3_doc, Locale::En).contains("scan"));
         assert!(render_recovery_sheet_html(&s3_doc, Locale::En).contains("scan"));
 
-        let mut local_cfg = DaemonConfig::default();
-        local_cfg.data_dir = dir.path().join("local_data");
+        let mut local_cfg = DaemonConfig {
+            data_dir: dir.path().join("local_data"),
+            ..Default::default()
+        };
         local_cfg.storage.smb_unc = None;
         local_cfg.storage.local_path = Some(PathBuf::from("/mnt/worm"));
         local_cfg.storage.vendor_profile = NasVendorProfile::LocalUsbOffline;
@@ -1624,8 +1634,10 @@ mod tests {
             generate_recovery_sheet(&local_cfg, Path::new("db2worm.toml"), None, now, Locale::En);
         assert_eq!(local_doc.storage_backend_kind, "Local");
 
-        let mut unconf = DaemonConfig::default();
-        unconf.data_dir = dir.path().join("unconf_data");
+        let mut unconf = DaemonConfig {
+            data_dir: dir.path().join("unconf_data"),
+            ..Default::default()
+        };
         unconf.storage.smb_unc = None;
         unconf.storage.vendor_profile = NasVendorProfile::TrueNas;
         let unconf_doc = generate_recovery_sheet_with_env(

@@ -233,6 +233,18 @@ pub(super) fn render_restore_page(
                                 },
                             )
                         }
+                        WormProtectionLevel::Configured | WormProtectionLevel::Verified
+                            if g.is_partially_worm_locked =>
+                        {
+                            (
+                                "badge-warn",
+                                if locale == Locale::De {
+                                    "⚠ Teilweise (FULL entsperrt)".to_string()
+                                } else {
+                                    "⚠ Partial (FULL unlocked)".to_string()
+                                },
+                            )
+                        }
                         WormProtectionLevel::Configured | WormProtectionLevel::Verified => (
                             "badge-info",
                             if locale == Locale::De {

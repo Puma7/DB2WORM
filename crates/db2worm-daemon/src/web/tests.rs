@@ -1853,8 +1853,10 @@ async fn metrics_recovery_sheet_and_restore_chains_enforce_auth_and_redact_secre
     save_secret(&data_dir, "DB2WORM_SMB_PASSWORD", "VaultSmbTopSecret!99").unwrap();
     save_secret(&data_dir, "DB2WORM_7Z_PASSWORD", "Vault7zTopSecret!88").unwrap();
 
-    let mut cfg = DaemonConfig::default();
-    cfg.data_dir = data_dir;
+    let mut cfg = DaemonConfig {
+        data_dir,
+        ..Default::default()
+    };
     cfg.server.server_name = "DR-<Prod>&01".to_string();
     cfg.storage.smb_unc = Some(r"\\100.64.0.10\worm".to_string());
     cfg.storage.smb_username = Some("db2worm".to_string());

@@ -481,10 +481,38 @@ fn run_recovery_sheet_cmd(
         RecoverySheetFormat::Html => render_recovery_sheet_html(&doc, locale),
     };
     if let Some(out_path) = output {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            out_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("recovery-sheet"),
+            OperationId::new()
+        );
+        let tmp_path = parent.join(tmp_name);
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            if let Err(err) = file
+                .write_all(rendered.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
         }
-        db2worm_core::atomic_replace_file(&out_path, rendered.as_bytes())?;
+        if let Err(err) = db2worm_core::atomic_replace_file(&tmp_path, &out_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         println!(
             "Wrote offline disaster recovery sheet ({}, {} bytes) to {}",
             fmt.as_str(),
@@ -609,6 +637,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
         Commands::InitConfig { .. }
         | Commands::RunService { .. }
         | Commands::Status { .. }
+        | Commands::RecoverySheet { .. }
         | Commands::Auth { .. }
         | Commands::PrintSystemd { .. }
         | Commands::PrintWindowsService { .. } => {

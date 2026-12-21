@@ -83,6 +83,9 @@ pub struct ChainGenerationSummary {
     pub worm_lock_expires_utc: DateTime<Utc>,
     pub worm_locked_remaining_days: i64,
     pub is_worm_locked: bool,
+    /// True when the FULL anchor's WORM lock has already expired while newer DIFF/LOG members
+    /// in this generation are still within the lock window (partial chain protection).
+    pub is_partially_worm_locked: bool,
     pub has_lsn_gap: bool,
     pub codec_summary: String,
 }
@@ -121,10 +124,13 @@ pub fn build_database_chain_overview(
             })
     });
 
-    // Partition active regular FULL anchors by `(engine, normalized_source_id)` so two SQL Server
+    // Partition active FULL anchors by `(engine, normalized_source_id)` so two SQL Server
     // connections backing up the same database name never mix DIFF/LOG members across sources.
+    // Regular FULLs anchor both DIFF and LOG chains; COPY_ONLY FULLs cannot anchor DIFFs, but
+    // can still anchor subsequent LOG restores when no regular FULL precedes them on that source.
     let mut generations: Vec<Vec<&CatalogBackupRow>> = Vec::new();
     let mut current_regular_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
+    let mut current_any_full_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
     for row in sorted {
         let m = &row.manifest;
         let src_key = m
@@ -133,13 +139,28 @@ pub fn build_database_chain_overview(
             .map(|sid| source_id_key(m.engine, sid))
             .unwrap_or_default();
         let partition_key = (m.engine, src_key);
-        if m.backup_kind == BackupKind::Full {
-            generations.push(vec![row]);
-            if !m.is_copy_only {
-                current_regular_by_source.insert(partition_key, generations.len() - 1);
+        match m.backup_kind {
+            BackupKind::Full => {
+                generations.push(vec![row]);
+                let idx = generations.len() - 1;
+                current_any_full_by_source.insert(partition_key.clone(), idx);
+                if !m.is_copy_only {
+                    current_regular_by_source.insert(partition_key, idx);
+                }
             }
-        } else if let Some(&idx) = current_regular_by_source.get(&partition_key) {
-            generations[idx].push(row);
+            BackupKind::Diff => {
+                if let Some(&idx) = current_regular_by_source.get(&partition_key) {
+                    generations[idx].push(row);
+                }
+            }
+            BackupKind::Log => {
+                if let Some(&idx) = current_regular_by_source
+                    .get(&partition_key)
+                    .or_else(|| current_any_full_by_source.get(&partition_key))
+                {
+                    generations[idx].push(row);
+                }
+            }
         }
     }
 
@@ -202,24 +223,27 @@ pub fn build_database_chain_overview(
                 (latest_member_utc, false)
             };
 
-        let storage_share_pct = if grand_total_bytes > 0 {
-            ((u128::from(total_archive_bytes) * 100) / grand_total_bytes).min(100) as u8
-        } else {
-            0
-        };
-        let worm_lock_expires_utc =
-            latest_member_utc + chrono::Duration::days(i64::from(worm_lock_days));
-        let remaining_secs = (worm_lock_expires_utc - now_utc).num_seconds();
-        // Only treat the generation as file-level WORM-locked when catalog rows actually carry
-        // Configured or Verified WORM protection (never claim mutable `Standard` or snapshot-only
-        // `SnapshotProtected` backups hold a per-file WORM lock).
-        let is_worm_locked = remaining_secs > 0
-            && matches!(
-                weakest_worm,
-                WormProtectionLevel::Configured | WormProtectionLevel::Verified
-            );
+        let storage_share_pct = (u128::from(total_archive_bytes) * 100)
+            .checked_div(grand_total_bytes)
+            .map_or(0, |pct| pct.min(100) as u8);
+        // Whole-chain WORM protection depends on the earliest required member (the FULL anchor):
+        // S3 Object Lock and NAS WriteOnce set per-object retention independently, so uploading a
+        // newer LOG does NOT extend the FULL anchor's lock. Track both the FULL anchor expiry and
+        // whether newer members remain partially locked after the FULL becomes mutable.
+        let lock_duration = chrono::Duration::days(i64::from(worm_lock_days));
+        let worm_lock_expires_utc = full.created_at_utc + lock_duration;
+        let latest_member_lock_expires_utc = latest_member_utc + lock_duration;
+        let full_remaining_secs = (worm_lock_expires_utc - now_utc).num_seconds();
+        let latest_remaining_secs = (latest_member_lock_expires_utc - now_utc).num_seconds();
+        let has_file_worm = matches!(
+            weakest_worm,
+            WormProtectionLevel::Configured | WormProtectionLevel::Verified
+        );
+        let is_worm_locked = has_file_worm && full_remaining_secs > 0;
+        let is_partially_worm_locked =
+            has_file_worm && !is_worm_locked && latest_remaining_secs > 0;
         let worm_locked_remaining_days = if is_worm_locked {
-            (remaining_secs + 86_399) / 86_400
+            (full_remaining_secs + 86_399) / 86_400
         } else {
             0
         };
@@ -249,6 +273,7 @@ pub fn build_database_chain_overview(
             worm_lock_expires_utc,
             worm_locked_remaining_days,
             is_worm_locked,
+            is_partially_worm_locked,
             has_lsn_gap,
             codec_summary,
         });
@@ -1658,5 +1683,95 @@ mod tests {
             .unwrap();
         assert_eq!(g_sql01.diff_count, 1);
         assert_eq!(g_sql02.diff_count, 0);
+
+        // Expired FULL (35d old) + fresh LOG (1d old) under 30d lock => partial lock, NOT fully locked!
+        let expired_full = mk_row(
+            BackupKind::Full,
+            now - chrono::Duration::days(35),
+            500,
+            false,
+            None,
+            None,
+            true,
+        );
+        let fresh_log = mk_row(
+            BackupKind::Log,
+            now - chrono::Duration::days(1),
+            100,
+            false,
+            None,
+            None,
+            true,
+        );
+        let partial = build_database_chain_overview(&[expired_full, fresh_log], 30, now);
+        assert_eq!(partial.len(), 1);
+        assert!(!partial[0].is_worm_locked);
+        assert!(partial[0].is_partially_worm_locked);
+        assert_eq!(partial[0].worm_locked_remaining_days, 0);
+
+        // COPY_ONLY FULL-only source still attaches subsequent LOGs (and excludes DIFFs) for continuity & bytes!
+        let co_full = mk_row(
+            BackupKind::Full,
+            hf_ts,
+            400,
+            true,
+            Some(MsSqlLsnMetadata {
+                backup_set_guid: "co-full".to_string(),
+                database_backup_lsn: "500".to_string(),
+                first_lsn: "500".to_string(),
+                last_lsn: "600".to_string(),
+                checkpoint_lsn: "500".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-co".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(hf_ts - chrono::Duration::minutes(1)),
+                backup_finish_utc: Some(hf_ts),
+                server_utc_offset_minutes: None,
+                has_backup_checksums: Some(true),
+                logical_files: vec![],
+            }),
+            None,
+            true,
+        );
+        let co_diff_ignored = mk_row(
+            BackupKind::Diff,
+            hf_ts + chrono::Duration::minutes(5),
+            999,
+            false,
+            None,
+            None,
+            true,
+        );
+        let co_log_gap = mk_row(
+            BackupKind::Log,
+            hf_ts + chrono::Duration::minutes(10),
+            120,
+            false,
+            Some(MsSqlLsnMetadata {
+                backup_set_guid: "co-log-gap".to_string(),
+                database_backup_lsn: "500".to_string(),
+                first_lsn: "750".to_string(),
+                last_lsn: "800".to_string(),
+                checkpoint_lsn: "750".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-co".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(hf_ts + chrono::Duration::minutes(9)),
+                backup_finish_utc: Some(hf_ts + chrono::Duration::minutes(10)),
+                server_utc_offset_minutes: None,
+                has_backup_checksums: Some(true),
+                logical_files: vec![],
+            }),
+            None,
+            true,
+        );
+        let co_chains =
+            build_database_chain_overview(&[co_full, co_diff_ignored, co_log_gap], 30, now);
+        assert_eq!(co_chains.len(), 1);
+        assert!(co_chains[0].is_copy_only);
+        assert_eq!(co_chains[0].diff_count, 0);
+        assert_eq!(co_chains[0].log_count, 1);
+        assert_eq!(co_chains[0].total_archive_bytes, 520);
+        assert!(co_chains[0].has_lsn_gap);
     }
 }
