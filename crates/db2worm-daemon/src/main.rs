@@ -12,10 +12,11 @@ use db2worm_daemon::{
     clear_admin_token_in_vault, collect_daemon_status, default_benchmark_profiles,
     execute_named_backup_job_with_override, execute_scheduled_action_with_job_options,
     execute_standby_mirror_task, generate_recovery_sheet, generate_secure_admin_token,
-    generate_support_bundle, parse_smb_transport_encryption_strict, render_benchmark_text,
-    render_recovery_sheet_html, render_recovery_sheet_markdown, render_status_text,
-    render_systemd_unit, render_upload_benchmark_text, render_windows_service_commands,
-    resolve_admin_token, resolve_secret, run_compression_benchmark, run_daemon_server, run_doctor,
+    generate_support_bundle, list_config_snapshots, parse_smb_transport_encryption_strict,
+    render_benchmark_text, render_recovery_sheet_html, render_recovery_sheet_markdown,
+    render_status_text, render_systemd_unit, render_upload_benchmark_text,
+    render_windows_service_commands, resolve_admin_token, resolve_secret,
+    rollback_config_to_snapshot, run_compression_benchmark, run_daemon_server, run_doctor,
     run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
     service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
     write_support_bundle_file,
@@ -164,6 +165,11 @@ enum Commands {
         #[command(subcommand)]
         action: AuthCommands,
     },
+    /// Inspects automatic `db2worm.toml` history snapshots and performs validated 1-step rollbacks.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommands,
+    },
     /// Prints a hardened Linux systemd unit file for `db2wormd`.
     PrintSystemd {
         #[arg(long, default_value = "/usr/local/bin/db2wormd")]
@@ -236,6 +242,33 @@ enum AuthCommands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ConfigCommands {
+    /// Lists rotated `db2worm.toml` snapshots stored in `<data_dir>/config_history/` (newest first).
+    History {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Optional explicit `data_dir` override (useful if `db2worm.toml` was damaged).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Validates and restores a previous `db2worm.toml` snapshot (saving current config first).
+    Rollback {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Optional explicit `data_dir` override (useful if `db2worm.toml` was damaged).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Snapshot ID to restore (defaults to the most recent snapshot).
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let op_id = OperationId::new();
@@ -280,6 +313,7 @@ fn main() -> ExitCode {
             output,
         } => run_recovery_sheet_cmd(config, &lang, &format, output),
         Commands::Auth { action } => run_auth_cmd(action),
+        Commands::Config { action } => run_config_cmd(action),
         Commands::PrintSystemd {
             binary,
             config,
@@ -635,6 +669,99 @@ fn run_auth_clear_cmd(cfg_path: PathBuf) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+fn resolve_data_dir_for_config_cmd(
+    cfg_path: &std::path::Path,
+    explicit_data_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = explicit_data_dir {
+        return dir;
+    }
+    if let Ok(mut cfg) = DaemonConfig::load_unvalidated(cfg_path) {
+        anchor_relative_data_dir(&mut cfg, cfg_path);
+        return cfg.data_dir;
+    }
+    cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("data"), |p| p.join("data"))
+}
+
+fn run_config_cmd(action: ConfigCommands) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        ConfigCommands::History {
+            config,
+            data_dir,
+            json,
+        } => {
+            let resolved_data = resolve_data_dir_for_config_cmd(&config, data_dir);
+            let snapshots = list_config_snapshots(&resolved_data)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "config_path": config.display().to_string(),
+                        "data_dir": resolved_data.display().to_string(),
+                        "snapshots": snapshots,
+                    }))?
+                );
+            } else if snapshots.is_empty() {
+                println!(
+                    "No configuration snapshots found in {}.",
+                    db2worm_daemon::config_history_dir(&resolved_data).display()
+                );
+            } else {
+                println!(
+                    "Configuration snapshots ({}, newest first):",
+                    snapshots.len()
+                );
+                for s in &snapshots {
+                    println!(
+                        "  {}  {}  reason={:<14}  size={} B  sha256={}",
+                        s.id,
+                        s.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC"),
+                        s.reason,
+                        s.size_bytes,
+                        s.sha256_prefix
+                    );
+                }
+            }
+            Ok(())
+        }
+        ConfigCommands::Rollback {
+            config,
+            data_dir,
+            id,
+            json,
+        } => {
+            let resolved_data = resolve_data_dir_for_config_cmd(&config, data_dir);
+            let (meta, _restored) =
+                rollback_config_to_snapshot(&resolved_data, &config, id.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "config_path": config.display().to_string(),
+                        "rolled_back_to": meta,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Rolled back {} to snapshot '{}' ({}, reason={}).",
+                    config.display(),
+                    meta.id,
+                    meta.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC"),
+                    meta.reason
+                );
+                println!(
+                    "Previous config was saved as a 'pre-rollback' snapshot. Restart db2wormd if running."
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::InitConfig { .. }
@@ -642,6 +769,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
         | Commands::Status { .. }
         | Commands::RecoverySheet { .. }
         | Commands::Auth { .. }
+        | Commands::Config { .. }
         | Commands::PrintSystemd { .. }
         | Commands::PrintWindowsService { .. } => {
             unreachable!("sync CLI commands are handled directly in main() before starting Tokio")
@@ -7146,5 +7274,43 @@ mod tests {
         assert!(worm_chk.detail.contains("7-day trial folder"));
 
         server.abort();
+    }
+
+    #[test]
+    fn cli_config_history_and_rollback_recovers_corrupt_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let data_dir = dir.path().join("data");
+        let mut v1 = DaemonConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        };
+        v1.server.server_name = "rescue-original".to_string();
+        v1.save(&cfg_path).unwrap();
+
+        let snap = db2worm_daemon::capture_config_snapshot(&data_dir, &cfg_path, "before-edit")
+            .unwrap()
+            .expect("snapshot captured");
+
+        // Simulate an operator breaking db2worm.toml syntax on disk!
+        std::fs::write(&cfg_path, "this is [broken toml").unwrap();
+
+        run_config_cmd(ConfigCommands::History {
+            config: cfg_path.clone(),
+            data_dir: None,
+            json: true,
+        })
+        .unwrap();
+
+        run_config_cmd(ConfigCommands::Rollback {
+            config: cfg_path.clone(),
+            data_dir: None,
+            id: Some(snap.id),
+            json: true,
+        })
+        .unwrap();
+
+        let recovered = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(recovered.server.server_name, "rescue-original");
     }
 }

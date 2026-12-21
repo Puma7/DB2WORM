@@ -631,16 +631,25 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <input id="s3_bucket" type="text" name="s3_bucket" value="{{ cfg_s3_bucket }}" placeholder="db2worm-immutable" />
         </div>
       </div>
-      <div class="field" style="margin-top:10px;">
-        <label class="field-label" for="s3_object_lock_mode">
-          {% if is_de %}S3 Object Lock Modus{% else %}S3 Object Lock Mode{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Compliance' schützt Objekte gegen jede vorzeitige Löschung (auch durch Root/Admins — Ransomware-sicher). 'Governance' erlaubt berechtigten Admins das vorzeitige Aufheben für Tests. 'Auto' setzt Compliance, sobald WORM-Sperrdauer > 0 Tage ist.{% else %}'Compliance' prevents premature deletion even by root/admins (ransomware-proof). 'Governance' allows privileged admins to shorten retention during trials. 'Auto' applies Compliance whenever WORM Lock Days > 0.{% endif %}">?</span>
-        </label>
-        <select id="s3_object_lock_mode" name="s3_object_lock_mode">
-          <option value=""{% if cfg_s3_object_lock_mode.is_empty() %} selected{% endif %}>{% if is_de %}Auto (Compliance bei WORM-Sperre &gt; 0 Tage){% else %}Auto (Compliance when WORM lock &gt; 0 days){% endif %}</option>
-          <option value="compliance"{% if cfg_s3_object_lock_mode == "compliance" %} selected{% endif %}>Compliance ({% if is_de %}Empfohlen — strikt unveränderlich{% else %}Recommended — strictly immutable{% endif %})</option>
-          <option value="governance"{% if cfg_s3_object_lock_mode == "governance" %} selected{% endif %}>Governance ({% if is_de %}Test / Admin-Override erlaubt{% else %}Trial / Admin bypass allowed{% endif %})</option>
-        </select>
+      <div class="field-grid-2" style="margin-top:10px;">
+        <div class="field">
+          <label class="field-label" for="s3_object_lock_mode">
+            {% if is_de %}S3 Object Lock Modus{% else %}S3 Object Lock Mode{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Compliance' schützt Objekte gegen jede vorzeitige Löschung (auch durch Root/Admins — Ransomware-sicher). 'Governance' erlaubt berechtigten Admins das vorzeitige Aufheben für Tests. 'Auto' setzt Compliance, sobald WORM-Sperrdauer > 0 Tage ist.{% else %}'Compliance' prevents premature deletion even by root/admins (ransomware-proof). 'Governance' allows privileged admins to shorten retention during trials. 'Auto' applies Compliance whenever WORM Lock Days > 0.{% endif %}">?</span>
+          </label>
+          <select id="s3_object_lock_mode" name="s3_object_lock_mode">
+            <option value=""{% if cfg_s3_object_lock_mode.is_empty() %} selected{% endif %}>{% if is_de %}Auto (Compliance bei WORM-Sperre &gt; 0 Tage){% else %}Auto (Compliance when WORM lock &gt; 0 days){% endif %}</option>
+            <option value="compliance"{% if cfg_s3_object_lock_mode == "compliance" %} selected{% endif %}>Compliance ({% if is_de %}Empfohlen — strikt unveränderlich{% else %}Recommended — strictly immutable{% endif %})</option>
+            <option value="governance"{% if cfg_s3_object_lock_mode == "governance" %} selected{% endif %}>Governance ({% if is_de %}Test / Admin-Override erlaubt{% else %}Trial / Admin bypass allowed{% endif %})</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="s3_ca_cert_path">
+            {% if is_de %}S3 CA-Zertifikat PEM (Optional · Self-Hosted PKI){% else %}S3 Custom CA Certificate PEM (Optional · Self-Hosted PKI){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler Pfad zu einem PEM-Root-CA-Zertifikat für eigene HTTPS-S3-Gateways (z. B. MinIO, VersityGW, Ceph RGW). Erhält strikte HTTPS-Zertifikatsprüfung ohne Klartext-HTTP.{% else %}Optional path to a PEM root CA bundle for self-hosted HTTPS S3 gateways (e.g. MinIO, VersityGW, Ceph RGW). Preserves strict TLS verification without weakening HTTPS-only transport.{% endif %}">?</span>
+          </label>
+          <input id="s3_ca_cert_path" type="text" name="s3_ca_cert_path" value="{{ cfg_s3_ca_cert_path }}" placeholder="/etc/db2worm/certs/s3-ca.crt" autocorrect="off" autocapitalize="none" spellcheck="false" />
+        </div>
       </div>
       <div class="vault-inline-box">
         <div class="field-grid-2">
@@ -963,9 +972,25 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div id="sz-vault-result" class="inline-result" role="status" aria-live="polite"></div>
 
+        <div class="btn-row" style="margin-top:8px; align-items:center;">
+          <button type="button" class="btn-secondary btn-sm" id="btn-open-verify-key-dialog">
+            🔑 {% if is_de %}Wiederherstellungsschlüssel gegenprüfen{% else %}Verify Off-Server Recovery Key{% endif %}
+          </button>
+          {% if !archive_key_fingerprint.is_empty() %}
+          <span class="small muted">
+            {% if is_de %}Aktive Key-Check-Prüfsumme:{% else %}Active Key-Check Fingerprint:{% endif %}
+            <code id="active-archive-key-fp">{{ archive_key_fingerprint }}</code>
+          </span>
+          {% else %}
+          <span class="small muted" id="active-archive-key-fp-wrap">
+            {% if is_de %}Noch kein Archiv-Passwort hinterlegt{% else %}No archive password configured yet{% endif %}
+          </span>
+          {% endif %}
+        </div>
+
         <label class="check-row" style="margin-top:10px;">
           <input type="hidden" name="recovery_key_confirmed_present" value="1" />
-          <input type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
+          <input id="recovery_key_confirmed" type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
           <span>
             {% if is_de %}Bestätigt: Ich habe mein oben gewähltes Archiv-Passwort (<code>DB2WORM_7Z_PASSWORD</code>) sicher außerhalb dieses Servers notiert/gespeichert (z. B. Passwortmanager / Tresor) — Pflicht für verschlüsselten Produktivbetrieb{% else %}Confirmed: I have saved my chosen archive password (<code>DB2WORM_7Z_PASSWORD</code>) safely off-server (e.g. password manager / safe) — required for encrypted Production mode{% endif %}
           </span>
@@ -1797,10 +1822,63 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   </div>
 </div>
 
-<!-- SECTION 10: COLLAPSIBLE SERVICE & CONFIG PANELS -->
+<!-- SECTION 10: CONFIG HISTORY & 1-CLICK ROLLBACK -->
+<div class="card" id="section-config-history">
+  <div class="card-header">
+    <div>
+      <h2>10. {% if is_de %}Konfigurationsverlauf &amp; 1-Klick-Rollback (<code>db2worm.toml</code>){% else %}Configuration History &amp; 1-Click Rollback (<code>db2worm.toml</code>){% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Vor jeder Änderung über die Weboberfläche sichert DB2WORM automatisch die letzten 10 gültigen Stände von <code>db2worm.toml</code> (ohne Klartext-Passwörter, restriktive Dateirechte). Ein Rollback sichert den aktuellen Stand zuvor erneut als <code>pre-rollback</code>.{% else %}Before every Web UI save, DB2WORM automatically keeps the last 10 validated snapshots of <code>db2worm.toml</code> (zero plaintext secrets, restricted file permissions). Every rollback snapshots the current config as <code>pre-rollback</code> first so even rollbacks are reversible.{% endif %}
+      </div>
+    </div>
+    <span class="badge badge-info">{{ config_snapshots.len() }} / 10</span>
+  </div>
+
+  {% if config_snapshots.is_empty() %}
+  <p class="small muted">
+    {% if is_de %}Noch keine automatischen Snapshots vorhanden — der erste Snapshot wird automatisch beim nächsten Speichern angelegt.{% else %}No automatic snapshots recorded yet — the first snapshot is captured automatically on your next configuration save.{% endif %}
+  </p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">{% if is_de %}Zeitpunkt (UTC){% else %}Timestamp (UTC){% endif %}</th>
+          <th scope="col">{% if is_de %}Anlass{% else %}Reason{% endif %}</th>
+          <th scope="col">SHA-256</th>
+          <th scope="col">{% if is_de %}Größe{% else %}Size{% endif %}</th>
+          <th scope="col">{% if is_de %}Aktion{% else %}Action{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for snap in config_snapshots %}
+        <tr>
+          <td class="cell-nowrap mono small">{{ snap.created_utc }}</td>
+          <td><span class="badge badge-info">{{ snap.reason }}</span></td>
+          <td class="cell-mono small">{{ snap.sha256_prefix }}</td>
+          <td class="cell-nowrap small">{{ snap.size_bytes }} B</td>
+          <td class="cell-nowrap">
+            <button type="button" class="btn-secondary btn-sm js-open-config-rollback" data-snapshot-id="{{ snap.id }}">
+              {% if is_de %}Diff &amp; Rollback{% else %}Preview Diff &amp; Rollback{% endif %}
+            </button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  <div id="config-rollback-result" class="inline-result" role="status" aria-live="polite"></div>
+  <div class="small muted" style="margin-top:10px;">
+    {% if is_de %}Auch per CLI im Notfall (selbst bei defekter <code>db2worm.toml</code>):{% else %}Also available via CLI (even to rescue a hand-broken <code>db2worm.toml</code>):{% endif %}
+    <code>db2wormd config history</code> · <code>db2wormd config rollback</code>
+  </div>
+</div>
+
+<!-- SECTION 11: COLLAPSIBLE SERVICE & CONFIG PANELS -->
 <div id="section-service">
   <details class="card-details">
-    <summary>{% if is_de %}10. Aktive Konfiguration (db2worm.toml, ohne Passwörter){% else %}10. Active Configuration (db2worm.toml, sanitized, no passwords){% endif %}</summary>
+    <summary>{% if is_de %}11. Aktive Konfiguration (db2worm.toml, ohne Passwörter){% else %}11. Active Configuration (db2worm.toml, sanitized, no passwords){% endif %}</summary>
     <div style="display:flex; justify-content:flex-end; margin:8px 0 6px;">
       <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="pre-config-toml">{% if is_de %}Kopieren{% else %}Copy{% endif %}</button>
     </div>
@@ -1821,6 +1899,37 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <pre id="pre-windows-cmds">{{ windows_cmds }}</pre>
   </details>
 </div>
+
+<dialog id="verify-recovery-key-dialog" class="confirm-dialog" aria-labelledby="verify-key-title" closedby="any">
+  <h1 id="verify-key-title">🔑 {% if is_de %}Wiederherstellungsschlüssel prüfen{% else %}Verify Off-Server Recovery Key{% endif %}</h1>
+  <p class="small muted">
+    {% if is_de %}Füge hier dein außerhalb dieses Servers gespeichertes Archiv-Passwort (<code>DB2WORM_7Z_PASSWORD</code>) aus deinem Passwortmanager ein. Der Vergleich erfolgt rein im Arbeitsspeicher in konstanter Zeit — das Passwort wird niemals geloggt oder gespeichert.{% else %}Paste your off-server archive password (<code>DB2WORM_7Z_PASSWORD</code>) from your password manager. Verification runs strictly in memory in constant time — never logged or persisted.{% endif %}
+  </p>
+  <form id="verify-recovery-key-form" style="margin-top:12px;">
+    <label class="field-label" for="verify_key_candidate">
+      {% if is_de %}Extern gespeichertes Archiv-Passwort{% else %}Off-server Archive Password{% endif %}
+    </label>
+    <div class="pw-input-row">
+      <input id="verify_key_candidate" type="password" autocomplete="off" autofocus required placeholder="{% if is_de %}Passwort aus Passwortmanager einfügen…{% else %}Paste passphrase from password manager…{% endif %}" />
+      <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="verify_key_candidate" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+    </div>
+    <div id="verify-key-result" class="inline-result" role="status" aria-live="polite" style="margin-top:10px;"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn-secondary btn-sm" id="btn-close-verify-key-dialog">{% if is_de %}Schließen{% else %}Close{% endif %}</button>
+      <button type="submit" class="btn-success btn-sm" id="btn-submit-verify-key">{% if is_de %}Jetzt prüfen{% else %}Verify Now{% endif %}</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="config-rollback-dialog" class="confirm-dialog confirm-dialog-wide" aria-labelledby="config-rollback-title">
+  <h1 id="config-rollback-title">{% if is_de %}Konfigurations-Diff &amp; Rollback bestätigen{% else %}Confirm Configuration Diff &amp; Rollback{% endif %}</h1>
+  <p id="config-rollback-meta" class="small muted"></p>
+  <div id="config-rollback-diff" class="config-diff-box" role="region" aria-label="{% if is_de %}Konfigurationsänderungen{% else %}Configuration diff preview{% endif %}"></div>
+  <form method="dialog" class="dialog-actions">
+    <button type="submit" value="cancel" class="btn-secondary btn-sm" autofocus>{% if is_de %}Abbrechen{% else %}Cancel{% endif %}</button>
+    <button type="submit" value="rollback" id="btn-confirm-config-rollback" class="btn-danger btn-sm">{% if is_de %}Auf diesen Stand zurücksetzen{% else %}Rollback to This Snapshot{% endif %}</button>
+  </form>
+</dialog>
 
 <script id="settings-env-data" data-s3-ak-env="{{ s3_ak_env }}" data-s3-sk-env="{{ s3_sk_env }}" data-telegram-token-env="{{ telegram_token_env }}">
   const SETTINGS_ENV_DATA = document.getElementById('settings-env-data')?.dataset || {};
@@ -2116,6 +2225,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         s3_endpoint: document.getElementById('s3_endpoint').value,
         s3_region: document.getElementById('s3_region').value,
         s3_bucket: document.getElementById('s3_bucket').value,
+        s3_ca_cert_path: document.getElementById('s3_ca_cert_path')?.value || '',
         s3_access_key_once: document.getElementById('vault_s3_ak')?.value || '',
         s3_secret_key_once: document.getElementById('vault_s3_sk')?.value || '',
         subdir: document.getElementById('subdir').value
@@ -3200,5 +3310,143 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       btn.disabled = false;
     }
   });
+
+  // Interactive in-memory Recovery-Key-Check verifier (<dialog> modal)
+  (function wireRecoveryKeyVerifierDialog() {
+    const openBtn = document.getElementById('btn-open-verify-key-dialog');
+    const closeBtn = document.getElementById('btn-close-verify-key-dialog');
+    const dlg = document.getElementById('verify-recovery-key-dialog');
+    const form = document.getElementById('verify-recovery-key-form');
+    const input = document.getElementById('verify_key_candidate');
+    const submitBtn = document.getElementById('btn-submit-verify-key');
+    if (!dlg || !form || !input) return;
+
+    openBtn?.addEventListener('click', function () {
+      input.value = '';
+      const res = document.getElementById('verify-key-result');
+      if (res) { res.textContent = ''; res.className = 'inline-result'; }
+      dlg.returnValue = '';
+      dlg.showModal();
+    });
+    closeBtn?.addEventListener('click', function () {
+      dlg.close('cancel');
+    });
+    dlg.addEventListener('close', function () {
+      input.value = '';
+      dlg.returnValue = '';
+    });
+    form.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      if (!input.value) return;
+      submitBtn.disabled = true;
+      showInlineResult('verify-key-result', null, IS_DE ? 'Prüfe Schlüssel im Arbeitsspeicher…' : 'Verifying passphrase in memory…', []);
+      try {
+        const resp = await fetch('/api/secrets/verify-fingerprint', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+          body: JSON.stringify({
+            csrf_token: CSRF_TOKEN,
+            key_name: 'DB2WORM_7Z_PASSWORD',
+            candidate_secret: input.value
+          })
+        });
+        const data = await parseJsonResponse(resp);
+        const extra = [];
+        if (data.expected_fingerprint) {
+          extra.push((IS_DE ? 'Aktive Prüfsumme: ' : 'Active fingerprint: ') + data.expected_fingerprint);
+        }
+        if (data.candidate_fingerprint && !data.matched) {
+          extra.push((IS_DE ? 'Eingegebene Prüfsumme: ' : 'Entered fingerprint: ') + data.candidate_fingerprint);
+        }
+        extra.push('op=' + (data.operation_id || ''));
+        showInlineResult('verify-key-result', !!(data.ok && data.matched), data.summary || 'Done', extra);
+        if (data.ok && data.matched) {
+          const chk = document.getElementById('recovery_key_confirmed');
+          if (chk) chk.checked = true;
+          const fpEl = document.getElementById('active-archive-key-fp');
+          if (fpEl && data.expected_fingerprint) fpEl.textContent = data.expected_fingerprint;
+        }
+      } catch (err) {
+        showInlineResult('verify-key-result', false, String(err), []);
+      } finally {
+        input.value = '';
+        submitBtn.disabled = false;
+      }
+    });
+  })();
+
+  // Config History Diff Preview & 1-Click Rollback (<dialog> modal)
+  (function wireConfigRollbackDialog() {
+    const dlg = document.getElementById('config-rollback-dialog');
+    const metaEl = document.getElementById('config-rollback-meta');
+    const diffEl = document.getElementById('config-rollback-diff');
+    const confirmBtn = document.getElementById('btn-confirm-config-rollback');
+    if (!dlg || !metaEl || !diffEl || !confirmBtn) return;
+
+    let selectedSnapshotId = null;
+
+    document.querySelectorAll('.js-open-config-rollback').forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        const snapId = btn.dataset.snapshotId || '';
+        if (!snapId) return;
+        selectedSnapshotId = snapId;
+        metaEl.textContent = (IS_DE ? 'Lade Diff für Snapshot ' : 'Loading diff for snapshot ') + snapId + '…';
+        diffEl.textContent = '';
+        confirmBtn.disabled = true;
+        dlg.returnValue = '';
+        dlg.showModal();
+        try {
+          const resp = await fetch('/api/config/history/' + encodeURIComponent(snapId) + '/diff');
+          const data = await parseJsonResponse(resp);
+          if (!data.ok) {
+            metaEl.textContent = data.error || 'Failed to load diff';
+            return;
+          }
+          metaEl.textContent =
+            data.created_at_utc + ' · ' + data.reason + ' · SHA-256 ' + data.sha256_prefix +
+            (data.has_changes
+              ? (IS_DE ? ' (Rot = wird entfernt, Grün = wird wiederhergestellt)' : ' (Red = removed from current, Green = restored from snapshot)')
+              : (IS_DE ? ' — Keine Unterschiede zur aktuellen Konfiguration.' : ' — No differences from active configuration.'));
+          diffEl.textContent = '';
+          const lines = Array.isArray(data.lines) ? data.lines : [];
+          const changedOnly = lines.filter(function (l) { return l.kind !== 'context'; });
+          const display = changedOnly.length ? lines : lines.slice(0, 60);
+          display.forEach(function (item) {
+            const span = document.createElement('span');
+            const prefix = item.kind === 'added' ? '+ ' : (item.kind === 'removed' ? '- ' : '  ');
+            span.className = 'config-diff-line is-' + item.kind;
+            span.textContent = prefix + item.line;
+            diffEl.appendChild(span);
+          });
+          confirmBtn.disabled = false;
+        } catch (err) {
+          metaEl.textContent = String(err);
+        }
+      });
+    });
+
+    dlg.addEventListener('close', async function () {
+      const choice = dlg.returnValue;
+      dlg.returnValue = '';
+      const targetId = selectedSnapshotId;
+      selectedSnapshotId = null;
+      if (choice !== 'rollback' || !targetId) return;
+      showInlineResult('config-rollback-result', null, IS_DE ? 'Führe validierten Rollback aus…' : 'Executing validated configuration rollback…', []);
+      try {
+        const resp = await fetch('/api/config/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+          body: JSON.stringify({ csrf_token: CSRF_TOKEN, id: targetId })
+        });
+        const data = await parseJsonResponse(resp);
+        showInlineResult('config-rollback-result', !!data.ok, data.summary || 'Done', ['op=' + (data.operation_id || '')]);
+        if (data.ok) {
+          setTimeout(function () { window.location.reload(); }, 900);
+        }
+      } catch (err) {
+        showInlineResult('config-rollback-result', false, String(err), []);
+      }
+    });
+  })();
 </script>
 {% endblock %}

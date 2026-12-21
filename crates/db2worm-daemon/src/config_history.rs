@@ -1,0 +1,726 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use db2worm_core::{OperationId, atomic_replace_file};
+use db2worm_notify::redact_url_for_log;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::config::{ConfigError, DaemonConfig};
+
+/// Subdirectory inside `data_dir` storing automatic timestamped `db2worm.toml` snapshots.
+pub const CONFIG_HISTORY_DIR_NAME: &str = "config_history";
+/// Maximum number of rotated `db2worm.toml` snapshots kept on disk.
+pub const MAX_CONFIG_HISTORY: usize = 10;
+/// Maximum allowed config snapshot file size (512 KiB) to guard against malformed inputs.
+pub const MAX_CONFIG_SNAPSHOT_BYTES: usize = 512 * 1024;
+const MAX_SNAPSHOT_ID_LEN: usize = 96;
+const MAX_LCS_DIFF_LINES: usize = 1_500;
+
+static CONFIG_HISTORY_IO_LOCK: Mutex<()> = Mutex::new(());
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Error)]
+pub enum ConfigHistoryError {
+    #[error("Invalid config snapshot ID: {0}")]
+    InvalidId(String),
+
+    #[error("Config snapshot not found: {0}")]
+    NotFound(String),
+
+    #[error("No config snapshots available for rollback")]
+    EmptyHistory,
+
+    #[error("Config snapshot exceeds maximum allowed size ({MAX_CONFIG_SNAPSHOT_BYTES} bytes)")]
+    TooLarge,
+
+    #[error("Config history I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Config snapshot failed validation: {0}")]
+    Config(#[from] ConfigError),
+
+    #[error("Config snapshot TOML parse failed: {0}")]
+    TomlParse(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigSnapshotMeta {
+    pub id: String,
+    pub created_at_utc: DateTime<Utc>,
+    pub reason: String,
+    pub size_bytes: u64,
+    pub sha256_prefix: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigDiffKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigDiffLine {
+    pub kind: ConfigDiffKind,
+    pub line: String,
+}
+
+#[must_use]
+pub fn config_history_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(CONFIG_HISTORY_DIR_NAME)
+}
+
+/// Renders a `DaemonConfig` as pretty TOML with webhook/DMS/S3/Telegram URLs redacted and
+/// in-memory secret fields cleared (Single Source of Truth for Web UI previews and diffs).
+#[must_use]
+pub fn redact_config_for_display(cfg: &DaemonConfig) -> String {
+    let mut redacted = cfg.clone();
+    redacted.storage.s3_endpoint = redacted
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .map(redact_url_for_log);
+    redacted.notify.webhook_urls = redacted
+        .notify
+        .webhook_urls
+        .iter()
+        .map(|u| redact_url_for_log(u))
+        .collect();
+    redacted.notify.dead_man_switch_url = redacted
+        .notify
+        .dead_man_switch_url
+        .as_deref()
+        .map(redact_url_for_log);
+    if let Some(ref mut smtp) = redacted.notify.smtp {
+        smtp.password = None;
+    }
+    if let Some(ref mut tg) = redacted.notify.telegram {
+        tg.bot_token = None;
+        tg.api_base_url = tg.api_base_url.as_deref().map(redact_url_for_log);
+    }
+    for job in &mut redacted.jobs {
+        job.notifications.dead_man_switch_url = job
+            .notifications
+            .dead_man_switch_url
+            .as_deref()
+            .map(redact_url_for_log);
+    }
+    redacted
+        .to_pretty_toml()
+        .unwrap_or_else(|e| format!("# error rendering config: {e}"))
+}
+
+/// Validates a snapshot identifier to guarantee strict path-traversal resistance.
+pub fn validate_snapshot_id(raw: &str) -> Result<String, ConfigHistoryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SNAPSHOT_ID_LEN
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ConfigHistoryError::InvalidId(trimmed.to_string()));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_reason_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(32));
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 28 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "save".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    hex::encode(digest)
+}
+
+fn parse_snapshot_meta_from_stem(
+    stem: &str,
+    size_bytes: u64,
+    bytes: &[u8],
+) -> Option<ConfigSnapshotMeta> {
+    // Expected format: `<YYYYMMDDTHHMMSSZ>_<ulid8>_<reason>`
+    let mut parts = stem.splitn(3, '_');
+    let ts_raw = parts.next()?;
+    let _nonce = parts.next()?;
+    let reason = parts.next().unwrap_or("save").to_string();
+    let naive = NaiveDateTime::parse_from_str(ts_raw, "%Y%m%dT%H%M%SZ").ok()?;
+    let created_at_utc = naive.and_utc();
+    let sha_full = sha256_hex_bytes(bytes);
+    Some(ConfigSnapshotMeta {
+        id: stem.to_string(),
+        created_at_utc,
+        reason,
+        size_bytes,
+        sha256_prefix: sha_full[..12].to_string(),
+    })
+}
+
+fn ensure_private_history_dir(dir: &Path) -> Result<(), ConfigHistoryError> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_snapshot_atomic(dest: &Path, data: &[u8]) -> Result<(), ConfigHistoryError> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_history_dir(parent)?;
+    let tmp = parent.join(format!(".cfg-snap-{}.tmp", OperationId::new()));
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ConfigHistoryError::Io(err));
+    }
+    #[cfg(windows)]
+    if let Err(err) = crate::secrets::restrict_windows_file_acl(&tmp) {
+        tracing::warn!(
+            path = %tmp.display(),
+            error = %err,
+            "Failed applying restricted Windows ACL to config history snapshot"
+        );
+    }
+    if let Err(err) = atomic_replace_file(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ConfigHistoryError::Io(err));
+    }
+    Ok(())
+}
+
+fn read_snapshot_file_bounded(path: &Path) -> Result<Vec<u8>, ConfigHistoryError> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_CONFIG_SNAPSHOT_BYTES as u64 {
+        return Err(ConfigHistoryError::TooLarge);
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.len() > MAX_CONFIG_SNAPSHOT_BYTES {
+        return Err(ConfigHistoryError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+fn list_snapshots_unlocked(data_dir: &Path) -> Result<Vec<ConfigSnapshotMeta>, ConfigHistoryError> {
+    let dir = config_history_dir(data_dir);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".toml") else {
+            continue;
+        };
+        if validate_snapshot_id(stem).is_err() {
+            continue;
+        }
+        entries.push((stem.to_string(), path));
+    }
+    // Sort newest-first by `<YYYYMMDDTHHMMSSZ>_<ulid>_<reason>` stem (chronological + monotonic ULID).
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut metas = Vec::with_capacity(entries.len());
+    for (stem, path) in entries {
+        if let Ok(bytes) = read_snapshot_file_bounded(&path)
+            && let Some(meta) = parse_snapshot_meta_from_stem(&stem, bytes.len() as u64, &bytes)
+        {
+            metas.push(meta);
+        }
+    }
+    Ok(metas)
+}
+
+/// Captures a snapshot of the existing on-disk `config_path` into `<data_dir>/config_history/`
+/// BEFORE overwriting it, rotating to keep at most [`MAX_CONFIG_HISTORY`] (10) snapshots.
+///
+/// Returns `Ok(None)` when `config_path` does not exist yet or when its exact bytes are already
+/// identical to the most recent snapshot (avoiding redundant duplicates).
+pub fn capture_config_snapshot(
+    data_dir: &Path,
+    config_path: &Path,
+    reason: &str,
+) -> Result<Option<ConfigSnapshotMeta>, ConfigHistoryError> {
+    let _guard = CONFIG_HISTORY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    capture_config_snapshot_unlocked(data_dir, config_path, reason, None)
+}
+
+/// Same as [`capture_config_snapshot`], additionally skipping snapshot creation when the current
+/// on-disk config already matches `next_toml_preview` byte-for-byte (no-op saves).
+pub fn capture_config_snapshot_if_changed(
+    data_dir: &Path,
+    config_path: &Path,
+    next_toml: &str,
+    reason: &str,
+) -> Result<Option<ConfigSnapshotMeta>, ConfigHistoryError> {
+    let _guard = CONFIG_HISTORY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    capture_config_snapshot_unlocked(data_dir, config_path, reason, Some(next_toml.as_bytes()))
+}
+
+fn capture_config_snapshot_unlocked(
+    data_dir: &Path,
+    config_path: &Path,
+    reason: &str,
+    next_bytes: Option<&[u8]>,
+) -> Result<Option<ConfigSnapshotMeta>, ConfigHistoryError> {
+    if !config_path.is_file() {
+        return Ok(None);
+    }
+    let current_bytes = read_snapshot_file_bounded(config_path)?;
+    if current_bytes.is_empty() {
+        return Ok(None);
+    }
+    if let Some(next) = next_bytes
+        && current_bytes == next
+    {
+        return Ok(None);
+    }
+    let current_text = String::from_utf8(current_bytes.clone())
+        .map_err(|e| ConfigHistoryError::TomlParse(format!("non-UTF-8 config: {e}")))?;
+    // Only archive syntactically valid `DaemonConfig` TOML so rollback targets are always parseable.
+    let _: DaemonConfig =
+        toml::from_str(&current_text).map_err(|e| ConfigHistoryError::TomlParse(e.to_string()))?;
+
+    let existing = list_snapshots_unlocked(data_dir)?;
+    let current_sha = sha256_hex_bytes(&current_bytes);
+    if let Some(latest) = existing.first() {
+        let latest_path = config_history_dir(data_dir).join(format!("{}.toml", latest.id));
+        if let Ok(latest_bytes) = read_snapshot_file_bounded(&latest_path)
+            && sha256_hex_bytes(&latest_bytes) == current_sha
+        {
+            return Ok(None);
+        }
+    }
+
+    let now = Utc::now();
+    let op = OperationId::new().to_string();
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000;
+    let ulid_ts = op.get(..10).unwrap_or(op.as_str());
+    let ulid_rand = op.get(10..16).unwrap_or("");
+    let nonce = format!("{ulid_ts}{seq:06}{ulid_rand}");
+    let reason_slug = sanitize_reason_slug(reason);
+    let id = format!("{}_{}_{}", now.format("%Y%m%dT%H%M%SZ"), nonce, reason_slug);
+    let dest = config_history_dir(data_dir).join(format!("{id}.toml"));
+    write_private_snapshot_atomic(&dest, &current_bytes)?;
+
+    // Prune oldest snapshots beyond `MAX_CONFIG_HISTORY`.
+    let after = list_snapshots_unlocked(data_dir)?;
+    for stale in after.iter().skip(MAX_CONFIG_HISTORY) {
+        let stale_path = config_history_dir(data_dir).join(format!("{}.toml", stale.id));
+        let _ = std::fs::remove_file(stale_path);
+    }
+
+    Ok(Some(ConfigSnapshotMeta {
+        id,
+        created_at_utc: now,
+        reason: reason_slug,
+        size_bytes: current_bytes.len() as u64,
+        sha256_prefix: current_sha[..12].to_string(),
+    }))
+}
+
+/// Lists all valid config snapshots in `<data_dir>/config_history/`, newest first.
+pub fn list_config_snapshots(
+    data_dir: &Path,
+) -> Result<Vec<ConfigSnapshotMeta>, ConfigHistoryError> {
+    let _guard = CONFIG_HISTORY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    list_snapshots_unlocked(data_dir)
+}
+
+/// Loads and parses a specific snapshot by ID, returning `(meta, raw_toml, parsed_config)`.
+pub fn load_config_snapshot(
+    data_dir: &Path,
+    id: &str,
+) -> Result<(ConfigSnapshotMeta, String, DaemonConfig), ConfigHistoryError> {
+    let _guard = CONFIG_HISTORY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    load_config_snapshot_unlocked(data_dir, id)
+}
+
+fn load_config_snapshot_unlocked(
+    data_dir: &Path,
+    id: &str,
+) -> Result<(ConfigSnapshotMeta, String, DaemonConfig), ConfigHistoryError> {
+    let clean_id = validate_snapshot_id(id)?;
+    let path = config_history_dir(data_dir).join(format!("{clean_id}.toml"));
+    if !path.is_file() {
+        return Err(ConfigHistoryError::NotFound(clean_id));
+    }
+    let bytes = read_snapshot_file_bounded(&path)?;
+    let raw = String::from_utf8(bytes.clone())
+        .map_err(|e| ConfigHistoryError::TomlParse(format!("non-UTF-8 snapshot: {e}")))?;
+    let parsed: DaemonConfig =
+        toml::from_str(&raw).map_err(|e| ConfigHistoryError::TomlParse(e.to_string()))?;
+    let meta =
+        parse_snapshot_meta_from_stem(&clean_id, bytes.len() as u64, &bytes).unwrap_or_else(|| {
+            ConfigSnapshotMeta {
+                id: clean_id.clone(),
+                created_at_utc: Utc::now(),
+                reason: "snapshot".to_string(),
+                size_bytes: bytes.len() as u64,
+                sha256_prefix: sha256_hex_bytes(&bytes)[..12].to_string(),
+            }
+        });
+    Ok((meta, raw, parsed))
+}
+
+/// Computes a concise line-by-line unified diff transforming `current_toml` into `target_toml`.
+/// Uses exact LCS dynamic programming for normal configs and falls back safely to a linear diff
+/// if either document exceeds [`MAX_LCS_DIFF_LINES`] lines.
+#[must_use]
+pub fn diff_toml_texts(current_toml: &str, target_toml: &str) -> Vec<ConfigDiffLine> {
+    let a: Vec<&str> = current_toml.lines().collect();
+    let b: Vec<&str> = target_toml.lines().collect();
+
+    if a.len() > MAX_LCS_DIFF_LINES || b.len() > MAX_LCS_DIFF_LINES {
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        for line in a {
+            out.push(ConfigDiffLine {
+                kind: ConfigDiffKind::Removed,
+                line: line.to_string(),
+            });
+        }
+        for line in b {
+            out.push(ConfigDiffLine {
+                kind: ConfigDiffKind::Added,
+                line: line.to_string(),
+            });
+        }
+        return out;
+    }
+
+    let n = a.len();
+    let m = b.len();
+    let cols = m + 1;
+    let mut dp = vec![0u32; (n + 1) * cols];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * cols + j] = if a[i] == b[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut full = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            full.push(ConfigDiffLine {
+                kind: ConfigDiffKind::Context,
+                line: a[i].to_string(),
+            });
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            full.push(ConfigDiffLine {
+                kind: ConfigDiffKind::Removed,
+                line: a[i].to_string(),
+            });
+            i += 1;
+        } else {
+            full.push(ConfigDiffLine {
+                kind: ConfigDiffKind::Added,
+                line: b[j].to_string(),
+            });
+            j += 1;
+        }
+    }
+    while i < n {
+        full.push(ConfigDiffLine {
+            kind: ConfigDiffKind::Removed,
+            line: a[i].to_string(),
+        });
+        i += 1;
+    }
+    while j < m {
+        full.push(ConfigDiffLine {
+            kind: ConfigDiffKind::Added,
+            line: b[j].to_string(),
+        });
+        j += 1;
+    }
+    full
+}
+
+/// Computes a redacted unified diff showing what rolling back from `current_cfg` to snapshot `id`
+/// will change (`-` lines removed from current config, `+` lines restored from snapshot).
+pub fn build_redacted_rollback_diff(
+    data_dir: &Path,
+    current_cfg: &DaemonConfig,
+    id: &str,
+) -> Result<(ConfigSnapshotMeta, Vec<ConfigDiffLine>, bool), ConfigHistoryError> {
+    let (meta, _raw, target_cfg) = load_config_snapshot(data_dir, id)?;
+    let current_redacted = redact_config_for_display(current_cfg);
+    let target_redacted = redact_config_for_display(&target_cfg);
+    let lines = diff_toml_texts(&current_redacted, &target_redacted);
+    let has_changes = lines.iter().any(|l| l.kind != ConfigDiffKind::Context);
+    Ok((meta, lines, has_changes))
+}
+
+/// Validates snapshot `id` (or the latest snapshot if `None`), saves the current on-disk
+/// `db2worm.toml` as a `"pre-rollback"` snapshot so even rollbacks are reversible, and atomically
+/// writes the restored `DaemonConfig` back to `config_path`.
+pub fn rollback_config_to_snapshot(
+    data_dir: &Path,
+    config_path: &Path,
+    id: Option<&str>,
+) -> Result<(ConfigSnapshotMeta, DaemonConfig), ConfigHistoryError> {
+    let _guard = CONFIG_HISTORY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let target_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => validate_snapshot_id(explicit)?,
+        None => {
+            let snapshots = list_snapshots_unlocked(data_dir)?;
+            snapshots
+                .into_iter()
+                .next()
+                .ok_or(ConfigHistoryError::EmptyHistory)?
+                .id
+        }
+    };
+
+    // Load & semantically validate the target snapshot BEFORE touching the live `db2worm.toml`.
+    let (meta, _raw, restored_cfg) = load_config_snapshot_unlocked(data_dir, &target_id)?;
+    restored_cfg.validate()?;
+
+    // Snapshot the current config as `pre-rollback` so the rollback itself can be undone.
+    let restored_toml = restored_cfg.to_pretty_toml()?;
+    let _ = capture_config_snapshot_unlocked(
+        data_dir,
+        config_path,
+        "pre-rollback",
+        Some(restored_toml.as_bytes()),
+    );
+
+    restored_cfg.save(config_path)?;
+    Ok((meta, restored_cfg))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn sample_cfg(data_dir: &Path, server_name: &str, worm_days: u32) -> DaemonConfig {
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.to_path_buf(),
+            ..Default::default()
+        };
+        cfg.server.server_name = server_name.to_string();
+        cfg.storage.worm_lock_days = worm_days;
+        cfg.storage.retention_days = worm_days.max(35);
+        cfg
+    }
+
+    #[test]
+    fn snapshot_capture_dedup_rotation_diff_and_reversible_rollback_work() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        // No file yet -> Ok(None)
+        assert!(
+            capture_config_snapshot(&data_dir, &cfg_path, "initial")
+                .unwrap()
+                .is_none()
+        );
+        assert!(list_config_snapshots(&data_dir).unwrap().is_empty());
+
+        // Write v1 and capture snapshot before saving v2
+        let v1 = sample_cfg(&data_dir, "sql-prod-01", 30);
+        v1.save(&cfg_path).unwrap();
+        let snap1 = capture_config_snapshot(&data_dir, &cfg_path, "settings save")
+            .unwrap()
+            .expect("first snapshot must be captured");
+        assert_eq!(snap1.reason, "settings-save");
+        assert_eq!(snap1.sha256_prefix.len(), 12);
+
+        // Identical config must NOT produce a duplicate snapshot
+        assert!(
+            capture_config_snapshot(&data_dir, &cfg_path, "dup-save")
+                .unwrap()
+                .is_none()
+        );
+        // No-op `capture_config_snapshot_if_changed` skips when target matches current bytes
+        let v1_toml = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            capture_config_snapshot_if_changed(&data_dir, &cfg_path, &v1_toml, "noop")
+                .unwrap()
+                .is_none()
+        );
+
+        // Mutate config 12 times to verify MAX_CONFIG_HISTORY = 10 rotation cap
+        for i in 2..=13u32 {
+            let next = sample_cfg(&data_dir, &format!("sql-prod-{i:02}"), 30 + i);
+            let next_toml = next.to_pretty_toml().unwrap();
+            let _ = capture_config_snapshot_if_changed(
+                &data_dir,
+                &cfg_path,
+                &next_toml,
+                &format!("change-{i}"),
+            )
+            .unwrap();
+            next.save(&cfg_path).unwrap();
+        }
+        let snaps = list_config_snapshots(&data_dir).unwrap();
+        assert_eq!(snaps.len(), MAX_CONFIG_HISTORY);
+        // Newest snapshot is change-13 (which captured v12 right before saving v13)
+        assert_eq!(snaps[0].reason, "change-13");
+
+        // Diff between current (v13) and oldest kept snapshot shows changes & redacts webhook URLs
+        let mut live_v13 = DaemonConfig::load(&cfg_path).unwrap();
+        live_v13.notify.webhook_urls = vec!["https://hooks.example.test/services/SECRET123".into()];
+        let (diff_meta, diff_lines, has_changes) =
+            build_redacted_rollback_diff(&data_dir, &live_v13, &snaps[0].id).unwrap();
+        assert_eq!(diff_meta.id, snaps[0].id);
+        assert!(has_changes);
+        assert!(diff_lines.iter().any(|l| l.kind == ConfigDiffKind::Removed));
+        assert!(diff_lines.iter().any(|l| l.kind == ConfigDiffKind::Added));
+        assert!(
+            !diff_lines.iter().any(|l| l.line.contains("SECRET123")),
+            "redacted diff preview must never leak webhook URL paths/tokens"
+        );
+
+        // Rollback to latest snapshot (v12) restores sql-prod-12 AND records a `pre-rollback` snapshot of v13
+        let (rolled_meta, restored) =
+            rollback_config_to_snapshot(&data_dir, &cfg_path, None).unwrap();
+        assert_eq!(rolled_meta.id, snaps[0].id);
+        assert_eq!(restored.server.server_name, "sql-prod-12");
+        assert_eq!(
+            DaemonConfig::load(&cfg_path).unwrap().server.server_name,
+            "sql-prod-12"
+        );
+        let after_rb = list_config_snapshots(&data_dir).unwrap();
+        assert_eq!(after_rb.len(), MAX_CONFIG_HISTORY);
+        assert_eq!(after_rb[0].reason, "pre-rollback");
+
+        // Rolling back again with None undoes the rollback back to sql-prod-13!
+        let (_, undone) = rollback_config_to_snapshot(&data_dir, &cfg_path, None).unwrap();
+        assert_eq!(undone.server.server_name, "sql-prod-13");
+    }
+
+    #[test]
+    fn snapshot_validation_blocks_path_traversal_and_corrupt_rollback_targets() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("db2worm.toml");
+        let live = sample_cfg(&data_dir, "intact-server", 30);
+        live.save(&cfg_path).unwrap();
+
+        for bad in [
+            "",
+            "   ",
+            "../secrets.enc.json",
+            "foo/bar",
+            r"foo\bar",
+            ".hidden",
+            "a..b",
+            "bad id with spaces",
+            &"x".repeat(MAX_SNAPSHOT_ID_LEN + 1),
+        ] {
+            assert!(
+                matches!(
+                    validate_snapshot_id(bad),
+                    Err(ConfigHistoryError::InvalidId(_))
+                ),
+                "expected InvalidId for {bad:?}"
+            );
+        }
+
+        assert!(matches!(
+            rollback_config_to_snapshot(&data_dir, &cfg_path, None),
+            Err(ConfigHistoryError::EmptyHistory)
+        ));
+        assert!(matches!(
+            load_config_snapshot(&data_dir, "20261221T000000Z_0123456789_missing"),
+            Err(ConfigHistoryError::NotFound(_))
+        ));
+
+        // Corrupt snapshot file must be rejected BEFORE touching live db2worm.toml
+        let hist_dir = config_history_dir(&data_dir);
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let bad_id = "20261221T010203Z_0123456789_corrupt";
+        std::fs::write(hist_dir.join(format!("{bad_id}.toml")), "not valid = [toml").unwrap();
+        assert!(matches!(
+            rollback_config_to_snapshot(&data_dir, &cfg_path, Some(bad_id)),
+            Err(ConfigHistoryError::TomlParse(_))
+        ));
+        // Live config remains completely untouched!
+        assert_eq!(
+            DaemonConfig::load(&cfg_path).unwrap().server.server_name,
+            "intact-server"
+        );
+    }
+}

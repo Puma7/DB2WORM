@@ -59,6 +59,8 @@ pub(super) struct SetupTemplate {
     pub(super) cfg_s3_endpoint: String,
     pub(super) cfg_s3_region: String,
     pub(super) cfg_s3_bucket: String,
+    pub(super) cfg_s3_ca_cert_path: String,
+    pub(super) archive_key_fingerprint: String,
     pub(super) s3_access_key_env: String,
     pub(super) s3_secret_key_env: String,
     pub(super) cfg_local_path: String,
@@ -269,6 +271,13 @@ pub(super) async fn setup_wizards_handler(
         std::env::consts::ARCH
     );
 
+    let (seven_zip_src, seven_zip_secret) =
+        vault_snap.resolve_with_source("DB2WORM_7Z_PASSWORD", |k| std::env::var(k).ok());
+    let archive_key_fingerprint = seven_zip_secret
+        .as_ref()
+        .map(compute_key_check_fingerprint)
+        .unwrap_or_default();
+
     let catalog_dbs_json = serde_json::to_string(&catalog_dbs).unwrap_or_else(|_| "[]".to_string());
     let tmpl = SetupTemplate {
         is_de: locale == Locale::De,
@@ -320,6 +329,13 @@ pub(super) async fn setup_wizards_handler(
             .clone()
             .unwrap_or_else(|| "us-east-1".to_string()),
         cfg_s3_bucket: cfg_for_bg.storage.s3_bucket.clone().unwrap_or_default(),
+        cfg_s3_ca_cert_path: cfg_for_bg
+            .storage
+            .s3_ca_cert_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        archive_key_fingerprint,
         s3_access_key_env: cfg_for_bg
             .storage
             .s3_access_key_env
@@ -358,7 +374,7 @@ pub(super) async fn setup_wizards_handler(
         smb_secret_ready: vault_snap
             .source_for("DB2WORM_SMB_PASSWORD")
             .is_configured(),
-        seven_zip_secret_ready: vault_snap.source_for("DB2WORM_7Z_PASSWORD").is_configured(),
+        seven_zip_secret_ready: seven_zip_src.is_configured(),
         telegram_secret_ready: vault_snap.source_for(&tg_env).is_configured(),
         db_secret_ready: vault_snap.source_for("DB2WORM_DB_PASSWORD").is_configured(),
         connections: build_connection_views_with_vault(&cfg_for_bg, &vault_snap),
@@ -397,6 +413,7 @@ pub(super) struct WizardDoctorRequest {
     pub(super) s3_endpoint: Option<String>,
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
+    pub(super) s3_ca_cert_path: Option<String>,
     pub(super) local_path: Option<String>,
     pub(super) subdir: Option<String>,
     pub(super) quota_gb: Option<u64>,
@@ -495,6 +512,7 @@ pub(super) async fn wizard_doctor_handler(
             s3_endpoint: req.s3_endpoint,
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
+            s3_ca_cert_path: req.s3_ca_cert_path,
             local_path: req.local_path,
             subdir: req.subdir,
             telegram_chat_id: req.telegram_chat_id,
@@ -558,7 +576,8 @@ pub(super) async fn wizard_doctor_handler(
             .as_deref()
             .map(str::trim)
             .zip(saved_cfg.storage.s3_bucket.as_deref().map(str::trim))
-            .is_some_and(|(a, b)| a == b);
+            .is_some_and(|(a, b)| a == b)
+        && draft.storage.s3_ca_cert_path == saved_cfg.storage.s3_ca_cert_path;
 
     let smb_once = req
         .smb_password_once
@@ -897,6 +916,7 @@ pub(super) struct WizardReconstructRequest {
     pub(super) s3_endpoint: Option<String>,
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
+    pub(super) s3_ca_cert_path: Option<String>,
     pub(super) s3_access_key_once: Option<String>,
     pub(super) s3_secret_key_once: Option<String>,
     pub(super) subdir: Option<String>,
@@ -922,6 +942,7 @@ pub(super) struct WizardStorageOverrideInput {
     pub(super) s3_endpoint: Option<String>,
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
+    pub(super) s3_ca_cert_path: Option<String>,
     pub(super) subdir: Option<String>,
 }
 
@@ -959,6 +980,9 @@ pub(super) fn apply_wizard_storage_override(
     if input.s3_bucket.is_some() {
         cfg.storage.s3_bucket = clean_opt(input.s3_bucket);
     }
+    if input.s3_ca_cert_path.is_some() {
+        cfg.storage.s3_ca_cert_path = clean_opt(input.s3_ca_cert_path).map(PathBuf::from);
+    }
     if let Some(st) = clean_opt(input.storage_type) {
         match st.as_str() {
             "smb" => {
@@ -966,6 +990,7 @@ pub(super) fn apply_wizard_storage_override(
                 cfg.storage.s3_endpoint = None;
                 cfg.storage.s3_region = None;
                 cfg.storage.s3_bucket = None;
+                cfg.storage.s3_ca_cert_path = None;
             }
             "s3" => {
                 cfg.storage.local_path = None;
@@ -978,6 +1003,7 @@ pub(super) fn apply_wizard_storage_override(
                 cfg.storage.s3_endpoint = None;
                 cfg.storage.s3_region = None;
                 cfg.storage.s3_bucket = None;
+                cfg.storage.s3_ca_cert_path = None;
             }
             _ => {}
         }
@@ -1037,7 +1063,8 @@ pub(super) fn wizard_storage_matches_saved(
             .as_deref()
             .map(str::trim)
             .zip(saved.storage.s3_bucket.as_deref().map(str::trim))
-            .is_some_and(|(a, b)| !a.is_empty() && a == b);
+            .is_some_and(|(a, b)| !a.is_empty() && a == b)
+        && candidate.storage.s3_ca_cert_path == saved.storage.s3_ca_cert_path;
     (same_smb, same_s3)
 }
 
@@ -1065,6 +1092,7 @@ pub(super) async fn wizard_reconstruct_handler(
             s3_endpoint: req.s3_endpoint,
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
+            s3_ca_cert_path: req.s3_ca_cert_path,
             subdir: req.subdir,
         },
     );
@@ -1302,6 +1330,7 @@ pub(super) struct WizardBackupApplyRequest {
     pub(super) s3_endpoint: Option<String>,
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
+    pub(super) s3_ca_cert_path: Option<String>,
     pub(super) local_path: Option<String>,
     pub(super) subdir: Option<String>,
     pub(super) encrypt_archives: Option<bool>,
@@ -1339,6 +1368,7 @@ pub(super) struct WizardStorageNotifyInput {
     pub(super) s3_endpoint: Option<String>,
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
+    pub(super) s3_ca_cert_path: Option<String>,
     pub(super) local_path: Option<String>,
     pub(super) subdir: Option<String>,
     pub(super) telegram_chat_id: Option<String>,
@@ -1375,6 +1405,9 @@ pub(super) fn apply_wizard_storage_and_notify(
     }
     if input.s3_bucket.is_some() {
         candidate.storage.s3_bucket = clean_opt(input.s3_bucket);
+    }
+    if input.s3_ca_cert_path.is_some() {
+        candidate.storage.s3_ca_cert_path = clean_opt(input.s3_ca_cert_path).map(PathBuf::from);
     }
     if input.local_path.is_some() {
         candidate.storage.local_path = clean_opt(input.local_path).map(PathBuf::from);
@@ -1647,6 +1680,7 @@ pub(super) async fn wizard_apply_backup_handler(
             s3_endpoint: req.s3_endpoint,
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
+            s3_ca_cert_path: req.s3_ca_cert_path,
             local_path: req.local_path,
             subdir: req.subdir,
             telegram_chat_id: req.telegram_chat_id,
@@ -1893,6 +1927,7 @@ pub(super) struct WizardHotspareApplyRequest {
     pub(super) s3_endpoint: Option<String>,
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
+    pub(super) s3_ca_cert_path: Option<String>,
     pub(super) local_path: Option<String>,
     pub(super) subdir: Option<String>,
     pub(super) engine: String,
@@ -2071,6 +2106,7 @@ pub(super) async fn wizard_apply_hotspare_handler(
             s3_endpoint: req.s3_endpoint,
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
+            s3_ca_cert_path: req.s3_ca_cert_path,
             local_path: req.local_path,
             subdir: req.subdir,
             telegram_chat_id: req.telegram_chat_id,
@@ -2226,6 +2262,7 @@ pub(super) struct WizardDisasterPlanRequest {
     pub(super) s3_endpoint: Option<String>,
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
+    pub(super) s3_ca_cert_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2314,6 +2351,7 @@ pub(super) async fn wizard_disaster_plan_handler(
             s3_endpoint: req.s3_endpoint,
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
+            s3_ca_cert_path: req.s3_ca_cert_path,
             subdir: None,
         },
     );
@@ -2835,6 +2873,7 @@ pub(super) struct WizardDisasterExecuteRequest {
     pub(super) s3_endpoint: Option<String>,
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
+    pub(super) s3_ca_cert_path: Option<String>,
     pub(super) smb_password_once: Option<String>,
     pub(super) s3_access_key_once: Option<String>,
     pub(super) s3_secret_key_once: Option<String>,
@@ -2961,7 +3000,8 @@ pub(super) async fn wizard_disaster_execute_handler(
         || req.local_path.is_some()
         || req.s3_endpoint.is_some()
         || req.s3_region.is_some()
-        || req.s3_bucket.is_some();
+        || req.s3_bucket.is_some()
+        || req.s3_ca_cert_path.is_some();
 
     let mut exec_cfg = cfg.clone();
     apply_wizard_storage_override(
@@ -2976,6 +3016,7 @@ pub(super) async fn wizard_disaster_execute_handler(
             s3_endpoint: req.s3_endpoint,
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
+            s3_ca_cert_path: req.s3_ca_cert_path,
             subdir: Some(subdir.clone()),
         },
     );

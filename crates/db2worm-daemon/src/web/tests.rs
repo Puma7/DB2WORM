@@ -912,6 +912,7 @@ async fn settings_ui_saves_and_validates_smb_encryption_remote_verify_and_test_u
             s3_endpoint: None,
             s3_region: None,
             s3_bucket: None,
+            s3_ca_cert_path: None,
             local_path: None,
             subdir: Some("DB2WORM".to_string()),
             telegram_chat_id: None,
@@ -1995,6 +1996,250 @@ async fn metrics_recovery_sheet_and_restore_chains_enforce_auth_and_redact_secre
     assert!(restore_html.contains("section-chains"));
     assert!(restore_html.contains("WORM Lock Expiry"));
     assert!(restore_html.contains("/export/recovery-sheet.html"));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let ca_file = dir.path().join("custom-s3-ca.crt");
+    std::fs::write(
+        &ca_file,
+        "-----BEGIN CERTIFICATE-----\nDUMMY\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::OfflineLan,
+        tailscale_target_ip: None,
+        ..Default::default()
+    };
+    cfg.server.server_name = "InitialServerName".to_string();
+    cfg.storage.local_path = None;
+    cfg.storage.smb_unc = None;
+    cfg.storage.s3_endpoint = Some("https://s3.internal.test:9000".to_string());
+    cfg.storage.s3_region = Some("eu-central-1".to_string());
+    cfg.storage.s3_bucket = Some("worm-bucket".to_string());
+    cfg.storage.s3_ca_cert_path = None;
+    cfg.notify.webhook_urls =
+        vec!["https://hooks.example.test/services/TOPSECRETTOKEN".to_string()];
+
+    let cfg_path = dir.path().join("db2worm.toml");
+    cfg.save(&cfg_path).unwrap();
+
+    let catalog = CatalogStore::open_in_memory().unwrap();
+    let token = "test-admin-token-config-rollback-012345";
+    let state = Arc::new(AppState::new_with_token(
+        cfg,
+        catalog,
+        cfg_path.clone(),
+        Some(token.to_string()),
+    ));
+    let csrf = state.csrf_token.clone();
+    let app = build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Save Settings with `s3_ca_cert_path` -> persists to db2worm.toml AND auto-captures snapshot of prior config!
+    let save_resp = client
+        .post(format!("{base}/settings/save"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("locale", "en"),
+            ("theme", "light"),
+            ("mode", "test"),
+            ("quota_gb", "2048"),
+            ("retention_days", "35"),
+            ("worm_lock_days", "30"),
+            ("full_hour_utc", "1"),
+            ("full_minute_utc", "5"),
+            ("log_interval_minutes", "10"),
+            ("network_profile", "offline_lan"),
+            ("storage_type", "s3"),
+            ("s3_endpoint", "https://s3.internal.test:9000"),
+            ("s3_region", "eu-central-1"),
+            ("s3_bucket", "worm-bucket"),
+            ("s3_ca_cert_path", ca_file.to_str().unwrap()),
+            ("subdir", "DB2WORM"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let saved_html = save_resp.text().await.unwrap();
+    assert!(saved_html.contains("s3_ca_cert_path"));
+    assert!(saved_html.contains("custom-s3-ca.crt"));
+    assert_eq!(
+        state.config_snapshot().storage.s3_ca_cert_path.as_deref(),
+        Some(ca_file.as_path())
+    );
+    let snaps = crate::config_history::list_config_snapshots(&data_dir).unwrap();
+    assert_eq!(
+        snaps.len(),
+        1,
+        "saving modified settings must auto-capture a db2worm.toml snapshot"
+    );
+
+    // 2. `/setup` renders `s3_ca_cert_path` inputs and Recovery-Key-Check verifier modal!
+    let setup_html = client
+        .get(format!("{base}/setup?lang=en"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(setup_html.contains("w1_s3_ca_cert_path"));
+    assert!(setup_html.contains("w2_s3_ca_cert_path"));
+    assert!(setup_html.contains("w3_s3_ca_cert_path"));
+    assert!(setup_html.contains("custom-s3-ca.crt"));
+    assert!(setup_html.contains("wiz-verify-key-dialog"));
+
+    // 3. Anti-exfiltration guard (#92): swapping `s3_ca_cert_path` without one-time S3 keys is rejected!
+    let other_ca = dir.path().join("attacker-ca.crt");
+    let test_exfil: serde_json::Value = client
+        .post(format!("{base}/api/storage/test"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "storage_type": "s3",
+            "network_profile": "offline_lan",
+            "s3_endpoint": "https://s3.internal.test:9000",
+            "s3_region": "eu-central-1",
+            "s3_bucket": "worm-bucket",
+            "s3_ca_cert_path": other_ca.to_str().unwrap(),
+            "subdir": "DB2WORM"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_exfil["ok"], serde_json::Value::Bool(false));
+    assert!(
+        test_exfil["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("differs from saved configuration")
+    );
+
+    // 4. Interactive in-memory Recovery-Key-Check Verifier (`/api/secrets/verify-fingerprint`)
+    let secret_pw = "SuperSecret-ArchiveKey!2026#XYZ";
+    crate::secrets::save_secret(&data_dir, "DB2WORM_7Z_PASSWORD", secret_pw).unwrap();
+
+    let mismatch_resp: serde_json::Value = client
+        .post(format!("{base}/api/secrets/verify-fingerprint"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "key_name": "DB2WORM_7Z_PASSWORD",
+            "candidate_secret": "WrongPassphrase!123"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mismatch_resp["ok"], serde_json::Value::Bool(true));
+    assert_eq!(mismatch_resp["configured"], serde_json::Value::Bool(true));
+    assert_eq!(mismatch_resp["matched"], serde_json::Value::Bool(false));
+    assert_ne!(
+        mismatch_resp["expected_fingerprint"],
+        mismatch_resp["candidate_fingerprint"]
+    );
+    let mismatch_str = serde_json::to_string(&mismatch_resp).unwrap();
+    assert!(!mismatch_str.contains("WrongPassphrase!123"));
+    assert!(!mismatch_str.contains(secret_pw));
+
+    let match_resp: serde_json::Value = client
+        .post(format!("{base}/api/secrets/verify-fingerprint"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "key_name": "DB2WORM_7Z_PASSWORD",
+            "candidate_secret": secret_pw
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(match_resp["ok"], serde_json::Value::Bool(true));
+    assert_eq!(match_resp["matched"], serde_json::Value::Bool(true));
+    assert_eq!(
+        match_resp["expected_fingerprint"],
+        match_resp["candidate_fingerprint"]
+    );
+    assert!(
+        !serde_json::to_string(&match_resp)
+            .unwrap()
+            .contains(secret_pw)
+    );
+
+    // 5. Config History redacted diff preview + 1-click Rollback restores prior config & updates live AppState!
+    let diff_resp: serde_json::Value = client
+        .get(format!("{base}/api/config/history/{}/diff", snaps[0].id))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_resp["ok"], serde_json::Value::Bool(true));
+    assert_eq!(diff_resp["has_changes"], serde_json::Value::Bool(true));
+    let diff_json_str = serde_json::to_string(&diff_resp).unwrap();
+    assert!(!diff_json_str.contains("TOPSECRETTOKEN"));
+
+    let rb_resp: serde_json::Value = client
+        .post(format!("{base}/api/config/rollback"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({
+            "csrf_token": csrf,
+            "id": snaps[0].id
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rb_resp["ok"], serde_json::Value::Bool(true));
+    assert_eq!(state.config_snapshot().storage.s3_ca_cert_path, None);
+    assert_eq!(state.config_snapshot().storage.quota_gb, 4096);
+    assert_eq!(
+        DaemonConfig::load(&cfg_path)
+            .unwrap()
+            .storage
+            .s3_ca_cert_path,
+        None
+    );
+    let snaps_after = crate::config_history::list_config_snapshots(&data_dir).unwrap();
+    assert_eq!(snaps_after.len(), 2);
+    assert_eq!(snaps_after[0].reason, "pre-rollback");
 
     handle.abort();
 }
