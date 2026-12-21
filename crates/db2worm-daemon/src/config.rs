@@ -786,6 +786,14 @@ impl DaemonConfig {
                     db.name
                 )));
             }
+            if db.engine != DatabaseEngine::PostgreSql
+                && db.pg_backup_mode == PostgreSqlBackupMode::PhysicalBaseAndWal
+            {
+                return Err(ConfigError::Validation(format!(
+                    "database '{}': pg_backup_mode = physical_base_and_wal is only valid for PostgreSQL",
+                    db.name
+                )));
+            }
         }
         if let Some(ref smtp) = self.notify.smtp {
             if smtp.host.trim().is_empty() {
@@ -1795,5 +1803,37 @@ trust_server_certificate = true\n"
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn legacy_database_rejects_physical_pg_mode_on_mssql() {
+        let mut cfg = DaemonConfig::default();
+        cfg.databases.push(DatabaseTargetConfig {
+            name: "erp".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            username: None,
+            password_env: None,
+            windows_auth: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            pg_backup_mode: PostgreSqlBackupMode::PhysicalBaseAndWal,
+            sql_compress: false,
+            enabled: true,
+        });
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("only valid for PostgreSQL")
+        );
+        cfg.databases[0].engine = DatabaseEngine::PostgreSql;
+        cfg.databases[0].username = Some("postgres".to_string());
+        assert!(cfg.validate().is_ok());
     }
 }

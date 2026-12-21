@@ -174,7 +174,7 @@
           <select id="job_connection_id" name="connection_id">
             <option value="">{% if is_de %}— Verbindung wählen —{% else %}— Select connection —{% endif %}</option>
             {% for c in connections %}
-            <option value="{{ c.id }}"{% if c.id == editing.connection_id %} selected{% endif %}>{{ c.name }} ({{ c.engine }})</option>
+            <option value="{{ c.id }}" data-engine="{{ c.engine }}"{% if c.id == editing.connection_id %} selected{% endif %}>{{ c.name }} ({{ c.engine }})</option>
             {% endfor %}
           </select>
         </div>
@@ -692,6 +692,39 @@
           <label class="check-row"><input type="checkbox" name="verify_after_backup" value="true"{% if editing.verify_after_backup %} checked{% endif %} /> <span>{% if is_de %}Zusätzliches MS SQL RESTORE VERIFYONLY nach Backup ausführen (optional — erfordert CREATE DATABASE in master; WITH CHECKSUM, 7-Zip-Test &amp; SHA-256 laufen immer){% else %}Run extra MS SQL RESTORE VERIFYONLY after backup (optional — requires CREATE DATABASE in master; WITH CHECKSUM, 7-Zip test &amp; SHA-256 always run){% endif %}</span></label>
           <label class="check-row"><input type="checkbox" name="copy_only" value="true"{% if editing.copy_only %} checked{% endif %} /> <span>COPY_ONLY {% if is_de %}(unterbricht bestehende Fremd-Ketten nicht){% else %}(never disrupts competing backup chains){% endif %}</span></label>
           <label class="check-row"><input type="checkbox" name="ignore_offline_databases" value="true"{% if editing.ignore_offline_databases %} checked{% endif %} /> <span>{% if is_de %}Offline-Datenbanken ignorieren (mit Warnung überspringen){% else %}Ignore Offline Databases (skip with warning){% endif %}</span></label>
+        </div>
+      </div>
+
+      <div id="job-pg-pitr-panel" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);" data-config-path="{{ pg_archive_config_path }}">
+        <div class="field-grid-2">
+          <div class="field">
+            <label class="field-label" for="pg_backup_mode">
+              {% if is_de %}PostgreSQL Backup-Modus{% else %}PostgreSQL Backup Mode{% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Logical pg_dump sichert einzelne Datenbanken direkt per pg_restore. Physical PITR (pg_basebackup + WAL) sichert den gesamten Cluster inkl. sekundengenauer Point-in-Time Recovery (erfordert genau 1 Cluster-Namen unter 'Ausgewählte Datenbanken', 7-Zip/ZIP und postgresql.conf archive_command).{% else %}Logical pg_dump backs up individual databases for direct pg_restore. Physical PITR (pg_basebackup + WAL) snapshots the entire cluster for second-accurate recovery (requires Selected mode with exactly 1 cluster label, 7-Zip/ZIP format, and postgresql.conf archive_command).{% endif %}">?</span>
+            </label>
+            <select id="pg_backup_mode" name="pg_backup_mode" aria-describedby="job-pg-mode-help">
+              <option value="logical_dump"{% if editing.pg_backup_mode == "logical_dump" %} selected{% endif %}>{% if is_de %}Logischer Dump — pg_dump (pro Datenbank, Standard){% else %}Logical Dump — pg_dump (per database, default){% endif %}</option>
+              <option value="physical_base_and_wal"{% if editing.pg_backup_mode == "physical_base_and_wal" %} selected{% endif %}>{% if is_de %}Physisches PITR — pg_basebackup + WAL-Archiv (Cluster, sekundengenau){% else %}Physical PITR — pg_basebackup + WAL Archive (whole cluster, second-accurate){% endif %}</option>
+            </select>
+            <div id="job-pg-mode-help" class="small muted" style="margin-top:4px;">
+              {% if is_de %}Nur relevant für PostgreSQL-Verbindungen. Bei MS SQL wird diese Option ignoriert.{% else %}Applies only to PostgreSQL connections. Ignored for SQL Server jobs.{% endif %}
+            </div>
+          </div>
+          <div class="field" id="job-pg-archive-cmd-box"{% if editing.pg_backup_mode != "physical_base_and_wal" %} style="display:none;"{% endif %}>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <label class="field-label" for="job-pg-archive-snippet" style="margin:0;">
+                {% if is_de %}postgresql.conf — Copy-Ready WAL-Archivierung{% else %}postgresql.conf — Copy-Ready WAL Archiving{% endif %}
+              </label>
+              <span style="display:inline-flex; align-items:center; gap:6px;">
+                <button type="button" class="btn-secondary btn-sm" command="--copy" commandfor="job-pg-archive-snippet" aria-label="{% if is_de %}postgresql.conf Snippet kopieren{% else %}Copy postgresql.conf snippet{% endif %}">{% if is_de %}Kopieren{% else %}Copy{% endif %}</button>
+                <span class="small muted" role="status" aria-live="polite"></span>
+              </span>
+            </div>
+            <pre id="job-pg-archive-snippet" tabindex="0" class="mono small" style="margin:6px 0 4px 0; padding:8px 10px; border:1px solid var(--border); border-radius:6px; background:var(--surface); overflow-x:auto; white-space:pre;"></pre>
+            <div class="small muted">
+              {% if is_de %}Voraussetzungen: Auswahlmodus <strong>Ausgewählte Datenbanken</strong> mit genau <strong>1 Cluster-Label</strong> (z. B. <code>pg_cluster</code>), Archivformat <strong>7-Zip</strong> oder <strong>ZIP</strong> und PostgreSQL-Rolle mit <code>REPLICATION</code> + <code>pg_read_all_stats</code>.{% else %}Requirements: Selection mode <strong>Selected</strong> with exactly <strong>1 cluster label</strong> (e.g. <code>pg_cluster</code>), archive format <strong>7-Zip</strong> or <strong>ZIP</strong>, and a PostgreSQL role with <code>REPLICATION</code> + <code>pg_read_all_stats</code>.{% endif %}
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1960,5 +1993,105 @@
     }
   });
   refreshLiveJobs(false);
+
+  // PostgreSQL Backup Mode selector & copy-ready postgresql.conf archive_command snippet
+  (function wireJobPgPitrUi() {
+    const connSel = document.getElementById('job_connection_id');
+    const modeSel = document.getElementById('pg_backup_mode');
+    const panel = document.getElementById('job-pg-pitr-panel');
+    const box = document.getElementById('job-pg-archive-cmd-box');
+    const pre = document.getElementById('job-pg-archive-snippet');
+    const dbCsv = document.getElementById('selected_databases_csv');
+    if (!modeSel || !panel) return;
+
+    function buildPgArchiveSnippet(cfgPath, dbLabel) {
+      const safeDb = (dbLabel || 'pg_cluster').replace(/['"\r\n]/g, '').trim() || 'pg_cluster';
+      const safeCfg = (cfgPath || '/etc/db2worm/db2worm.toml').replace(/\\/g, '/').replace(/['"\r\n]/g, '').trim() || '/etc/db2worm/db2worm.toml';
+      return [
+        'wal_level = replica',
+        'archive_mode = on',
+        "archive_command = 'db2wormd archive-wal --config \"" + safeCfg + "\" --wal-path \"%p\" --wal-file \"%f\" --database \"" + safeDb + "\"'"
+      ].join('\n');
+    }
+
+    function syncPgPitrPanel() {
+      const opt = connSel && connSel.selectedOptions ? connSel.selectedOptions[0] : null;
+      const eng = opt ? String(opt.dataset.engine || '').toLowerCase() : '';
+      const isPg = !eng || eng.includes('postgres');
+      panel.style.display = isPg ? '' : 'none';
+      if (!isPg && modeSel.value === 'physical_base_and_wal') {
+        modeSel.value = 'logical_dump';
+      }
+      const isPhys = isPg && modeSel.value === 'physical_base_and_wal';
+      if (box) box.style.display = isPhys ? '' : 'none';
+      if (pre && isPhys) {
+        const firstDb = (dbCsv ? dbCsv.value : '').split(',').map(function (s) { return s.trim(); }).filter(Boolean)[0] || 'pg_cluster';
+        pre.textContent = buildPgArchiveSnippet(panel.dataset.configPath || '', firstDb);
+      }
+    }
+
+    connSel?.addEventListener('change', syncPgPitrPanel);
+    modeSel.addEventListener('change', function () {
+      if (modeSel.value === 'physical_base_and_wal') {
+        const selMode = document.getElementById('selection_mode');
+        if (selMode && selMode.value !== 'selected') {
+          selMode.value = 'selected';
+          if (typeof toggleJobDbSelection === 'function') toggleJobDbSelection();
+        }
+        if (dbCsv && !dbCsv.value.trim()) {
+          dbCsv.value = 'pg_cluster';
+        }
+      }
+      syncPgPitrPanel();
+    });
+    dbCsv?.addEventListener('input', syncPgPitrPanel);
+    syncPgPitrPanel();
+
+    const copyTimers = new WeakMap();
+    let lastCopyMsg = '';
+    async function runCopyCommand(button, target) {
+      const text = target.matches('input, textarea') ? target.value : (target.innerText || target.textContent || '').trim();
+      if (!text) return;
+      let ok = false;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(text);
+          ok = true;
+        } else if (typeof window.db2wormCopyText === 'function') {
+          ok = await window.db2wormCopyText(text);
+        }
+      } catch (_) {
+        if (typeof window.db2wormCopyText === 'function') {
+          try { ok = await window.db2wormCopyText(text); } catch (__) { ok = false; }
+        }
+      }
+      const tip = button.nextElementSibling;
+      clearTimeout(copyTimers.get(button));
+      let msg = ok ? (JOB_IS_DE ? 'Kopiert' : 'Copied') : (JOB_IS_DE ? 'Kopieren fehlgeschlagen' : 'Copy failed');
+      if (msg === lastCopyMsg) msg += '\u00A0';
+      lastCopyMsg = msg;
+      if (tip) {
+        tip.textContent = '';
+        requestAnimationFrame(function () { tip.textContent = msg; });
+      }
+      copyTimers.set(button, setTimeout(function () { if (tip) tip.textContent = ''; }, 2000));
+    }
+
+    if ('CommandEvent' in window) {
+      document.addEventListener('command', function (ev) {
+        if (ev.command === '--copy' && ev.source && ev.target) {
+          runCopyCommand(ev.source, ev.target);
+        }
+      }, true);
+    } else {
+      document.addEventListener('click', function (ev) {
+        if (ev.defaultPrevented) return;
+        const btn = ev.target && ev.target.closest ? ev.target.closest('button[command="--copy"]') : null;
+        if (!btn) return;
+        const target = document.getElementById(btn.getAttribute('commandfor') || '');
+        if (target) runCopyCommand(btn, target);
+      });
+    }
+  })();
 </script>
 {% endblock %}

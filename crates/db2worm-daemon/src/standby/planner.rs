@@ -176,34 +176,54 @@ pub fn build_standby_restore_plan(
                 })?;
                 (plan.steps.len(), plan.covered_until_utc, script)
             }
-            DatabaseEngine::PostgreSql => {
-                let manifest = select_latest_postgres_manifest(&filtered, None).map_err(|e| {
-                    format!("Failed to select PostgreSQL backup for '{source_db}': {e}")
-                })?;
-                let safe_db = sanitize_identifier(&manifest.database_name);
-                let globals_name = format!("{safe_db}_globals.sql");
-                let has_globals = matches!(
-                    manifest.pg_globals_status,
-                    Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords)
-                );
-                let mut script = generate_postgres_restore_script_with_options(
-                    &target_db,
-                    task.overwrite_existing,
-                    true,
-                    &manifest.original_file_name,
-                    has_globals.then_some(globals_name.as_str()),
-                )
-                .map_err(|e| {
-                    format!("Failed to render PostgreSQL standby script for '{source_db}': {e}")
-                })?;
-                if task.restore_mode != RestoreMirrorMode::Recovery {
-                    script = format!(
-                        "# NOTE: PostgreSQL logical pg_dump restores always finish online (RECOVERY); {:?} applies to SQL Server log shipping.\n{script}",
-                        task.restore_mode
+            DatabaseEngine::PostgreSql => match select_postgres_restore_strategy(&filtered, None)
+                .map_err(|e| format!("Failed to select PostgreSQL backup for '{source_db}': {e}"))?
+            {
+                PgRestoreStrategy::PhysicalPitr(plan) => {
+                    let prep_cmd = format!(
+                        "db2worm-restore ... prepare --engine postgres --database {source_db} --output-dir ./restore-kit"
                     );
+                    let runbook = render_pg_pitr_prepare_runbook(
+                        &source_db,
+                        &prep_cmd,
+                        plan.base_backup.timeline_id,
+                        plan.wal_segments.len(),
+                        plan.covered_until_utc,
+                        plan.target_utc,
+                        "./restore-kit",
+                        cfg!(windows),
+                    );
+                    let script = format!(
+                        "# NOTE: '{source_db}' uses cluster-level PostgreSQL physical PITR (pg_basebackup + WAL) and cannot be mirrored via per-database Warm-Standby pg_restore.\n{runbook}"
+                    );
+                    (1 + plan.wal_segments.len(), plan.covered_until_utc, script)
                 }
-                (1, manifest.created_at_utc, script)
-            }
+                PgRestoreStrategy::LogicalDump(manifest) => {
+                    let safe_db = sanitize_identifier(&manifest.database_name);
+                    let globals_name = format!("{safe_db}_globals.sql");
+                    let has_globals = matches!(
+                        manifest.pg_globals_status,
+                        Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords)
+                    );
+                    let mut script = generate_postgres_restore_script_with_options(
+                        &target_db,
+                        task.overwrite_existing,
+                        true,
+                        &manifest.original_file_name,
+                        has_globals.then_some(globals_name.as_str()),
+                    )
+                    .map_err(|e| {
+                        format!("Failed to render PostgreSQL standby script for '{source_db}': {e}")
+                    })?;
+                    if task.restore_mode != RestoreMirrorMode::Recovery {
+                        script = format!(
+                            "# NOTE: PostgreSQL logical pg_dump restores always finish online (RECOVERY); {:?} applies to SQL Server log shipping.\n{script}",
+                            task.restore_mode
+                        );
+                    }
+                    (1, manifest.created_at_utc, script)
+                }
+            },
         };
 
         source_dbs.push(source_db);
@@ -616,6 +636,79 @@ fn normalize_physical_file_path(path: &str) -> String {
             s = s.trim_end_matches('/').to_string();
         }
         s
+    }
+}
+
+/// Renders a two-step PostgreSQL physical PITR recovery runbook for pre-staging previews
+/// (`/restore`, Wizard 3, and standby plan previews).
+///
+/// Pre-staging previews do not yet have a canonicalized `wal_archive` directory or the extracted
+/// `<oid>.tar` tablespace inventory from `base.tar`. Instead of emitting a standalone script with
+/// relative `restore_command` paths (which PostgreSQL resolves relative to `PGDATA`) or omitting
+/// user-defined tablespaces, this runbook directs operators to run `db2worm-restore prepare` and
+/// then execute the generated `restore-pitr.sh` / `restore-pitr.ps1` script inside the staged kit
+/// (which uses canonical absolute paths and preserves every discovered tablespace tar).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn render_pg_pitr_prepare_runbook(
+    database_label: &str,
+    prep_cmd: &str,
+    timeline_id: u32,
+    wal_segment_count: usize,
+    covered_until_utc: DateTime<Utc>,
+    target_utc: Option<DateTime<Utc>>,
+    output_dir: &str,
+    windows: bool,
+) -> String {
+    let target_desc = match target_utc {
+        Some(ts) => ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        None => format!(
+            "latest reachable ({})",
+            covered_until_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ),
+    };
+    let clean_dir = output_dir.trim_end_matches(['/', '\\']);
+    if windows {
+        let win_dir = clean_dir.replace('/', "\\");
+        format!(
+            "# PostgreSQL Physical PITR Recovery Runbook ({database_label})\n\
+             # Timeline: {timeline_id} | WAL segments: {wal_segment_count} | Target: {target_desc}\n\
+             #\n\
+             # IMPORTANT: Do NOT configure relative paths in postgresql.auto.conf (PostgreSQL\n\
+             # evaluates restore_command relative to PGDATA) and do NOT skip user-defined\n\
+             # <oid>.tar tablespaces. `db2worm-restore prepare` verifies the full chain,\n\
+             # resolves canonical absolute paths, discovers every tablespace tar, and writes\n\
+             # `{win_dir}\\restore-pitr.ps1` ready for offline cluster recovery.\n\
+             \n\
+             # Step 1: Download, decrypt & verify the physical PITR kit from WORM storage:\n\
+             {prep_cmd}\n\
+             \n\
+             # Step 2: Inspect and run the generated kit script (canonical wal_archive + tablespaces):\n\
+             #   Stop PostgreSQL, point $env:PGDATA to an empty target directory, then run:\n\
+             Get-Content \"{win_dir}\\restore-pitr.ps1\"\n\
+             # & \"{win_dir}\\restore-pitr.ps1\"\n"
+        )
+    } else {
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             # PostgreSQL Physical PITR Recovery Runbook ({database_label})\n\
+             # Timeline: {timeline_id} | WAL segments: {wal_segment_count} | Target: {target_desc}\n\
+             #\n\
+             # IMPORTANT: Do NOT configure relative paths in postgresql.auto.conf (PostgreSQL\n\
+             # evaluates restore_command relative to PGDATA) and do NOT skip user-defined\n\
+             # <oid>.tar tablespaces. `db2worm-restore prepare` verifies the full chain,\n\
+             # resolves canonical absolute paths, discovers every tablespace tar, and writes\n\
+             # `{clean_dir}/restore-pitr.sh` ready for offline cluster recovery.\n\
+             \n\
+             # Step 1: Download, decrypt & verify the physical PITR kit from WORM storage:\n\
+             {prep_cmd}\n\
+             \n\
+             # Step 2: Inspect and run the generated kit script (canonical wal_archive + tablespaces):\n\
+             #   Stop PostgreSQL, point PGDATA to an empty target directory, then run:\n\
+             cat \"{clean_dir}/restore-pitr.sh\"\n\
+             # sudo -u postgres PGDATA=/var/lib/postgresql/pitr_recovery bash \"{clean_dir}/restore-pitr.sh\"\n"
+        )
     }
 }
 

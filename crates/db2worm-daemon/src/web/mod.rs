@@ -32,11 +32,12 @@ use db2worm_notify::{
     SmtpTlsMode, TelegramConfig, validate_telegram_chat_id,
 };
 use db2worm_restore::{
-    MsSqlRestoreScriptOptions, build_mssql_best_reachable_from_manifests,
+    MsSqlRestoreScriptOptions, PgRestoreStrategy, build_mssql_best_reachable_from_manifests,
     build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
     generate_postgres_restore_script, generate_postgres_restore_script_with_options,
-    reconstruct_all_timelines, reconstruct_all_timelines_with_diagnostics,
-    select_latest_postgres_manifest,
+    has_postgres_pitr_manifests, reconstruct_all_timelines,
+    reconstruct_all_timelines_with_diagnostics, select_pg_timeline_history_manifests,
+    select_postgres_restore_strategy,
 };
 use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
 use serde::{Deserialize, Serialize};
@@ -95,7 +96,7 @@ use crate::service::{render_systemd_unit, render_windows_service_commands};
 use crate::standby::{
     DisasterRestoreRequest, HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan,
     StandbyStateStore, build_standby_restore_plan, collect_host_health_snapshot,
-    configured_scripts_dir, validate_script_path_in_root,
+    configured_scripts_dir, render_pg_pitr_prepare_runbook, validate_script_path_in_root,
 };
 use crate::status::{
     build_database_chain_overview, collect_daemon_status_from_store, compute_next_runs,
@@ -1270,6 +1271,7 @@ struct JobEditorView {
     ignore_offline_databases: bool,
     sql_compression: String,
     broken_chain_behavior: String,
+    pg_backup_mode: String,
 }
 
 struct RestoreTaskView {
@@ -1513,6 +1515,7 @@ struct BackupJobsTemplate {
     worm_lock_warn: bool,
     worm_lock_over_quota: bool,
     worm_confirm_required: bool,
+    pg_archive_config_path: String,
 }
 
 struct PlanStepView {
@@ -1530,6 +1533,7 @@ struct RestoreDbOption {
     selected: bool,
 }
 
+#[derive(Clone)]
 struct RecoveryPointOption {
     timestamp_rfc3339: String,
     timestamp_url_encoded: String,
@@ -1597,6 +1601,7 @@ struct RestoreTemplate {
     earliest_utc: String,
     latest_utc: String,
     is_postgres: bool,
+    has_pg_pitr: bool,
     has_backups: bool,
     worm_lock_days: u32,
     chain_generations: Vec<ChainGenerationView>,
@@ -2168,4 +2173,29 @@ fn parse_vendor_profile(raw: &str) -> NasVendorProfile {
         "local_usb_offline" => NasVendorProfile::LocalUsbOffline,
         _ => NasVendorProfile::SynologyWriteOnce,
     }
+}
+
+/// Resolves a daemon configuration path to an absolute display string for external invocations
+/// such as PostgreSQL `archive_command` (which PostgreSQL executes from `PGDATA`, not the
+/// daemon's working directory). Strips Windows `\\?\` verbatim prefixes when canonicalized so
+/// rendered `postgresql.conf` snippets stay clean and copy-ready.
+pub(super) fn resolve_absolute_config_path_display(path: &std::path::Path) -> String {
+    let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
+        canon
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let s = resolved.display().to_string();
+    #[cfg(windows)]
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = stripped.strip_prefix("UNC\\") {
+            return format!(r"\\{unc}");
+        }
+        return stripped.to_string();
+    }
+    s
 }

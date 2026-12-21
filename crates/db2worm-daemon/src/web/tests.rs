@@ -2246,3 +2246,22 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
 
     handle.abort();
 }
+
+#[test]
+fn resolve_absolute_config_path_display_resolves_relative_and_strips_win_verbatim() {
+    let rel = resolve_absolute_config_path_display(std::path::Path::new("db2worm.toml"));
+    assert!(
+        std::path::Path::new(&rel).is_absolute(),
+        "relative config path must resolve to absolute path for PostgreSQL archive_command, got '{rel}'"
+    );
+    assert!(rel.ends_with("db2worm.toml"));
+    assert!(!rel.starts_with(r"\\?\"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_cfg = dir.path().join("db2worm.toml");
+    std::fs::write(&real_cfg, "").unwrap();
+    let canon = resolve_absolute_config_path_display(&real_cfg);
+    assert!(std::path::Path::new(&canon).is_absolute());
+    assert!(canon.ends_with("db2worm.toml"));
+    assert!(!canon.starts_with(r"\\?\"));
+}

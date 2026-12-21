@@ -1064,13 +1064,13 @@ pub fn validate_multi_server_config_with_lzlab(
         return Err("server.server_name must not be empty".to_string());
     }
 
-    let mut conn_enabled = std::collections::HashMap::new();
+    let mut conn_info = std::collections::HashMap::new();
     for conn in connections {
         if conn.id.trim().is_empty() || conn.name.trim().is_empty() || conn.host.trim().is_empty() {
             return Err("DBMS connection id, name, and host must not be empty".to_string());
         }
         let cid = conn.id.trim().to_ascii_lowercase();
-        if conn_enabled.insert(cid, conn.enabled).is_some() {
+        if conn_info.insert(cid, (conn.enabled, conn.engine)).is_some() {
             return Err(format!("duplicate DBMS connection id '{}'", conn.id));
         }
         if let Some(pw_env) = conn.password_env.as_deref() {
@@ -1100,22 +1100,25 @@ pub fn validate_multi_server_config_with_lzlab(
                 job.name
             ));
         }
+        let mut job_conn_engine: Option<DatabaseEngine> = None;
         if !job.connection_id.trim().is_empty() {
             let key = job.connection_id.trim().to_ascii_lowercase();
-            match conn_enabled.get(&key) {
+            match conn_info.get(&key) {
                 None => {
                     return Err(format!(
                         "Backup job '{}' references unknown connection_id '{}'",
                         job.name, job.connection_id
                     ));
                 }
-                Some(false) if job.enabled => {
+                Some((false, _)) if job.enabled => {
                     return Err(format!(
                         "Enabled backup job '{}' references disabled connection_id '{}'",
                         job.name, job.connection_id
                     ));
                 }
-                _ => {}
+                Some((_, eng)) => {
+                    job_conn_engine = Some(*eng);
+                }
             }
         }
         if job.selected_databases.iter().any(|db| db.trim().is_empty()) {
@@ -1194,6 +1197,31 @@ pub fn validate_multi_server_config_with_lzlab(
                 ));
             }
         }
+        if job.options.pg_backup_mode == crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal {
+            if job_conn_engine.is_some_and(|eng| eng != DatabaseEngine::PostgreSql) {
+                return Err(format!(
+                    "Backup job '{}': pg_backup_mode = physical_base_and_wal is only valid for PostgreSQL connections",
+                    job.name
+                ));
+            }
+            if job.selection_mode == DatabaseSelectionMode::AllNonSystem
+                || job.selected_databases.len() != 1
+            {
+                return Err(format!(
+                    "Backup job '{}': PostgreSQL physical PITR (pg_basebackup + WAL) snapshots the whole cluster under one timeline label and requires selection_mode = 'selected' with exactly 1 database/cluster name (e.g. 'pg_cluster')",
+                    job.name
+                ));
+            }
+            if matches!(
+                job.compression.format,
+                ArchiveFormat::None | ArchiveFormat::LzLab
+            ) {
+                return Err(format!(
+                    "Backup job '{}': PostgreSQL physical PITR (pg_basebackup) bundles multi-file tarsets (base.tar, backup_manifest, tablespaces) and requires archive_format = 'seven_zip' or 'zip' (got {:?})",
+                    job.name, job.compression.format
+                ));
+            }
+        }
         if job.scripts.enabled && job.scripts.timeout_secs == 0 {
             return Err(format!(
                 "Backup job '{}': scripts.timeout_secs must be >= 1",
@@ -1227,14 +1255,14 @@ pub fn validate_multi_server_config_with_lzlab(
         }
         if !task.target_connection_id.trim().is_empty() {
             let key = task.target_connection_id.trim().to_ascii_lowercase();
-            match conn_enabled.get(&key) {
+            match conn_info.get(&key) {
                 None => {
                     return Err(format!(
                         "Restore task '{}' references unknown target_connection_id '{}'",
                         task.name, task.target_connection_id
                     ));
                 }
-                Some(false) if task.enabled => {
+                Some((false, _)) if task.enabled => {
                     return Err(format!(
                         "Enabled restore task '{}' references disabled target_connection_id '{}'",
                         task.name, task.target_connection_id
@@ -4764,6 +4792,127 @@ mod tests {
         assert_eq!(
             RestoreMirrorMode::parse_or_default(Some("unknown"), RestoreMirrorMode::Recovery),
             RestoreMirrorMode::Recovery
+        );
+    }
+
+    #[test]
+    fn physical_pg_pitr_job_validation_enforces_engine_single_bucket_and_container_format() {
+        let srv = ServerIdentityConfig::default();
+        let pg_conn = DbmsConnectionConfig {
+            id: "pg-1".to_string(),
+            name: "PG Primary".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let ms_conn = DbmsConnectionConfig {
+            id: "ms-1".to_string(),
+            name: "MS Primary".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let conns = vec![pg_conn, ms_conn];
+
+        let mut base_job = BackupJobConfig {
+            id: "pg-pitr".to_string(),
+            name: "PG PITR".to_string(),
+            enabled: true,
+            connection_id: "pg-1".to_string(),
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: vec!["pg_cluster".to_string()],
+            options: JobOptionsConfig {
+                pg_backup_mode: crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        base_job.compression.format = ArchiveFormat::SevenZip;
+        base_job.compression.encrypt = false;
+
+        // Valid SevenZip and Zip physical PITR jobs succeed.
+        assert!(
+            validate_multi_server_config_with_lzlab(
+                &srv,
+                &[],
+                &conns,
+                &[base_job.clone()],
+                &[],
+                true
+            )
+            .is_ok()
+        );
+        let mut zip_job = base_job.clone();
+        zip_job.compression.format = ArchiveFormat::Zip;
+        assert!(
+            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[zip_job], &[], true)
+                .is_ok()
+        );
+
+        // Reject PhysicalBaseAndWal on an MS SQL connection.
+        let mut ms_job = base_job.clone();
+        ms_job.connection_id = "ms-1".to_string();
+        assert!(
+            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[ms_job], &[], true)
+                .unwrap_err()
+                .contains("only valid for PostgreSQL")
+        );
+
+        // Reject AllNonSystem even when selected_databases has 1 entry.
+        let mut all_job = base_job.clone();
+        all_job.selection_mode = DatabaseSelectionMode::AllNonSystem;
+        assert!(
+            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[all_job], &[], true)
+                .unwrap_err()
+                .contains("exactly 1 database/cluster name")
+        );
+
+        // Reject 0 or 2 selected databases.
+        let mut empty_job = base_job.clone();
+        empty_job.selected_databases.clear();
+        assert!(
+            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[empty_job], &[], true)
+                .is_err()
+        );
+        let mut two_db_job = base_job.clone();
+        two_db_job.selected_databases.push("second_db".to_string());
+        assert!(
+            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[two_db_job], &[], true)
+                .is_err()
+        );
+
+        // Reject ArchiveFormat::None and ArchiveFormat::LzLab for multi-file pg_basebackup tarsets.
+        let mut none_fmt = base_job.clone();
+        none_fmt.compression.format = ArchiveFormat::None;
+        assert!(
+            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[none_fmt], &[], true)
+                .unwrap_err()
+                .contains("seven_zip")
+        );
+        let mut lzlab_fmt = base_job;
+        lzlab_fmt.compression.format = ArchiveFormat::LzLab;
+        assert!(
+            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[lzlab_fmt], &[], true)
+                .unwrap_err()
+                .contains("seven_zip")
         );
     }
 }

@@ -92,17 +92,17 @@
     </div>
     {% endif %}
 
-    {% if !is_postgres && has_backups %}
+    {% if (!is_postgres || has_pg_pitr) && has_backups %}
     <details style="margin-top:12px;"{% if has_custom_stop_at %} open{% endif %}>
       <summary class="small muted" style="cursor:pointer; font-weight:600;">
-        {% if is_de %}Erweitert: Sekundengenauer STOPAT-Zeitpunkt innerhalb des LOG-Fensters (optional){% else %}Advanced: Exact-second STOPAT timestamp within the LOG window (optional){% endif %}
+        {% if is_de %}Erweitert: Sekundengenauer STOPAT-/PITR-Zeitpunkt innerhalb des LOG-/WAL-Fensters (optional){% else %}Advanced: Exact-second STOPAT / PITR timestamp within the LOG / WAL window (optional){% endif %}
       </summary>
       <div class="sub-panel">
         <div class="field-grid-2">
           <div class="field">
             <label class="field-label" for="stop_at_custom">
               {% if is_de %}Genauer Zeitpunkt (UTC, RFC3339){% else %}Exact Point in Time (UTC, RFC3339){% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nur für MS SQL Point-in-Time Recovery zwischen zwei Transaktionsprotokollen nötig (z. B. 1 Minute vor versehentlichem DELETE).{% else %}Only needed for MS SQL second-accurate recovery between two transaction log backups (e.g., 1 minute before an accidental DELETE).{% endif %}">?</span>
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Für sekundengenaue Point-in-Time Recovery zwischen zwei MS-SQL-Transaktionsprotokollen oder PostgreSQL-WAL-Segmenten (z. B. 1 Minute vor versehentlichem DELETE).{% else %}For second-accurate Point-in-Time Recovery between two MS SQL transaction logs or PostgreSQL physical PITR WAL segments (e.g., 1 minute before an accidental DELETE).{% endif %}">?</span>
             </label>
             <input id="stop_at_custom" type="text" value="{{ stop_at }}" placeholder="2026-12-17T13:42:00Z" />
           </div>

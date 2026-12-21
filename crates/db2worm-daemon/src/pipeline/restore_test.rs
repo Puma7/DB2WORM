@@ -306,116 +306,199 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
         let is_pg = timeline.engine == DatabaseEngine::PostgreSql;
 
         if is_pg {
-            let manifest = select_latest_postgres_manifest(&timeline.manifests, None)?;
-            ensure_restore_test_local_disk_space(
-                &work_dir,
-                &[manifest],
-                cfg.server.min_free_disk_gb,
-            )?;
-            let (dump_path, globals_path) = match stage_and_decrypt_postgres_dump_with_hooks(
-                backend,
-                &cfg.storage.subdir,
-                manifest,
-                Some(&timeline.manifest_dirs),
-                archiver,
-                archive_password,
-                &work_dir,
-                &stage_hooks,
-            )
-            .await
-            {
-                Ok(pair) => pair,
-                Err(RestoreError::Cancelled) => return Err(PipelineError::Cancelled),
-                Err(err) => return Err(PipelineError::Restore(err)),
-            };
-            if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
-                return Err(PipelineError::Cancelled);
-            }
-            let test_db = crate::standby::build_safe_verification_db_name(
-                &manifest.database_name,
-                DatabaseEngine::PostgreSql,
-                "_RestoreTest",
-            );
-            let _script = generate_postgres_restore_script(
-                &test_db,
-                false,
-                &dump_path,
-                globals_path.as_deref(),
-            )?;
-            // Validate PostgreSQL Custom-format 5-byte magic header (`PGDMP`) without reading full dump into RAM (#4, #95).
-            let mut magic = [0u8; 5];
-            {
-                use std::io::Read;
-                let mut f = std::fs::File::open(&dump_path)?;
-                f.read_exact(&mut magic).map_err(|err| {
-                    PipelineError::Producer(format!(
-                        "Extracted PostgreSQL payload '{}' is too short or unreadable for PGDMP header check: {err}",
-                        dump_path
-                    ))
-                })?;
-            }
-            if &magic != b"PGDMP" {
-                return Err(PipelineError::Producer(format!(
-                    "Extracted PostgreSQL payload '{}' lacks valid PGDMP custom-format header",
-                    dump_path
-                )));
-            }
-            let files_restored = if globals_path.is_some() { 2 } else { 1 };
-            let (passed, checkdb_passed, summary) = if let Some(live) = verifier {
-                // POINT OF NO RETURN: atomically lock out cancellation before pg_restore touches the DB!
-                if let Some(p) = progress {
-                    if !p.try_enter_protected_phase(crate::ProtectedCancelPhase::RestoreCommitting)
+            match select_postgres_restore_strategy(&timeline.manifests, None)? {
+                PgRestoreStrategy::PhysicalPitr(plan) => {
+                    let history_manifests =
+                        select_pg_timeline_history_manifests(&timeline.manifests);
+                    let mut selected_manifests: Vec<&BackupManifest> = timeline
+                        .manifests
+                        .iter()
+                        .filter(|m| {
+                            m.archive_file_name == plan.base_backup.path
+                                || plan
+                                    .wal_segments
+                                    .iter()
+                                    .any(|w| w.path == m.archive_file_name)
+                        })
+                        .collect();
+                    for (_, hm) in &history_manifests {
+                        selected_manifests.push(*hm);
+                    }
+                    ensure_restore_test_local_disk_space(
+                        &work_dir,
+                        &selected_manifests,
+                        cfg.server.min_free_disk_gb,
+                    )?;
+                    let kit = match stage_and_decrypt_postgres_pitr_chain_with_hooks(
+                        backend,
+                        &cfg.storage.subdir,
+                        &timeline.manifests,
+                        Some(&timeline.manifest_dirs),
+                        &plan,
+                        archiver,
+                        archive_password,
+                        &work_dir,
+                        &stage_hooks,
+                    )
+                    .await
                     {
+                        Ok(k) => k,
+                        Err(RestoreError::Cancelled) => return Err(PipelineError::Cancelled),
+                        Err(err) => return Err(PipelineError::Restore(err)),
+                    };
+                    if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
                         return Err(PipelineError::Cancelled);
                     }
-                    p.set_phase("restoring_db", Some(test_db.clone()));
+                    let base_size = std::fs::metadata(&kit.base_tar_path)?.len();
+                    if base_size == 0
+                        || !Path::new(&kit.recovery_signal_path).is_file()
+                        || !Path::new(&kit.auto_conf_path).is_file()
+                    {
+                        return Err(PipelineError::Producer(format!(
+                            "Staged PostgreSQL physical PITR kit for '{}' is incomplete (base.tar={base_size} B)",
+                            timeline.database_name
+                        )));
+                    }
+                    let _script = generate_postgres_pitr_restore_script(
+                        &kit.base_tar_path,
+                        &kit.wal_archive_dir,
+                        plan.base_backup.timeline_id,
+                        plan.target_utc,
+                        &kit.tablespace_tars,
+                        cfg!(windows),
+                    )?;
+                    let files_restored = 1 + kit.wal_files_staged + kit.history_files_staged;
+                    let duration_secs = started.elapsed().as_secs();
+                    Ok(RestoreTestRecord {
+                        operation_id: op_id,
+                        database_name: timeline.database_name.clone(),
+                        tested_at_utc: Utc::now(),
+                        target_point_in_time_utc: plan.covered_until_utc,
+                        duration_secs,
+                        files_restored,
+                        checkdb_passed: false,
+                        passed: false,
+                        summary: format!(
+                            "Archive verified & decrypted PostgreSQL physical PITR kit ({files_restored} file(s): base.tar, {} WAL segment(s), {} history file(s), {} tablespace(s)) in {duration_secs}s; offline cluster PGDATA replay not executed automatically",
+                            kit.wal_files_staged,
+                            kit.history_files_staged,
+                            kit.tablespace_tars.len(),
+                        ),
+                    })
                 }
-                let live_detail = live
-                    .verify_postgres_restore(&test_db, &dump_path, globals_path.as_deref())
-                    .await?;
-                let duration_secs = started.elapsed().as_secs();
-                (
-                    true,
-                    true,
-                    format!(
-                        "Live PostgreSQL restore verified{} for '{}' in {}s: {live_detail}",
-                        if globals_path.is_some() {
-                            " (+ globals.sql)"
-                        } else {
-                            ""
-                        },
-                        test_db,
-                        duration_secs
-                    ),
-                )
-            } else {
-                let duration_secs = started.elapsed().as_secs();
-                (
-                    false,
-                    false,
-                    format!(
-                        "Archive verified & decrypted ({files_restored} file(s){}) in {}s; live PostgreSQL restore NOT executed (no restore verifier configured)",
-                        if globals_path.is_some() {
-                            ", globals.sql"
-                        } else {
-                            ""
-                        },
-                        duration_secs
-                    ),
-                )
-            };
-            let duration_secs = started.elapsed().as_secs();
-            Ok(RestoreTestRecord {
-                operation_id: op_id,
-                database_name: manifest.database_name.clone(),
-                tested_at_utc: Utc::now(),
-                target_point_in_time_utc: manifest.created_at_utc,
-                duration_secs,
-                files_restored,
-                checkdb_passed,
-                passed,
-                summary,
-            })
+                PgRestoreStrategy::LogicalDump(manifest) => {
+                    ensure_restore_test_local_disk_space(
+                        &work_dir,
+                        &[manifest],
+                        cfg.server.min_free_disk_gb,
+                    )?;
+                    let (dump_path, globals_path) = match stage_and_decrypt_postgres_dump_with_hooks(
+                        backend,
+                        &cfg.storage.subdir,
+                        manifest,
+                        Some(&timeline.manifest_dirs),
+                        archiver,
+                        archive_password,
+                        &work_dir,
+                        &stage_hooks,
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(RestoreError::Cancelled) => return Err(PipelineError::Cancelled),
+                        Err(err) => return Err(PipelineError::Restore(err)),
+                    };
+                    if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+                        return Err(PipelineError::Cancelled);
+                    }
+                    let test_db = crate::standby::build_safe_verification_db_name(
+                        &manifest.database_name,
+                        DatabaseEngine::PostgreSql,
+                        "_RestoreTest",
+                    );
+                    let _script = generate_postgres_restore_script(
+                        &test_db,
+                        false,
+                        &dump_path,
+                        globals_path.as_deref(),
+                    )?;
+                    // Validate PostgreSQL Custom-format 5-byte magic header (`PGDMP`) without reading full dump into RAM (#4, #95).
+                    let mut magic = [0u8; 5];
+                    {
+                        use std::io::Read;
+                        let mut f = std::fs::File::open(&dump_path)?;
+                        f.read_exact(&mut magic).map_err(|err| {
+                            PipelineError::Producer(format!(
+                                "Extracted PostgreSQL payload '{}' is too short or unreadable for PGDMP header check: {err}",
+                                dump_path
+                            ))
+                        })?;
+                    }
+                    if &magic != b"PGDMP" {
+                        return Err(PipelineError::Producer(format!(
+                            "Extracted PostgreSQL payload '{}' lacks valid PGDMP custom-format header",
+                            dump_path
+                        )));
+                    }
+                    let files_restored = if globals_path.is_some() { 2 } else { 1 };
+                    let (passed, checkdb_passed, summary) = if let Some(live) = verifier {
+                        // POINT OF NO RETURN: atomically lock out cancellation before pg_restore touches the DB!
+                        if let Some(p) = progress {
+                            if !p.try_enter_protected_phase(
+                                crate::ProtectedCancelPhase::RestoreCommitting,
+                            ) {
+                                return Err(PipelineError::Cancelled);
+                            }
+                            p.set_phase("restoring_db", Some(test_db.clone()));
+                        }
+                        let live_detail = live
+                            .verify_postgres_restore(&test_db, &dump_path, globals_path.as_deref())
+                            .await?;
+                        let duration_secs = started.elapsed().as_secs();
+                        (
+                            true,
+                            true,
+                            format!(
+                                "Live PostgreSQL restore verified{} for '{}' in {}s: {live_detail}",
+                                if globals_path.is_some() {
+                                    " (+ globals.sql)"
+                                } else {
+                                    ""
+                                },
+                                test_db,
+                                duration_secs
+                            ),
+                        )
+                    } else {
+                        let duration_secs = started.elapsed().as_secs();
+                        (
+                            false,
+                            false,
+                            format!(
+                                "Archive verified & decrypted ({files_restored} file(s){}) in {}s; live PostgreSQL restore NOT executed (no restore verifier configured)",
+                                if globals_path.is_some() {
+                                    ", globals.sql"
+                                } else {
+                                    ""
+                                },
+                                duration_secs
+                            ),
+                        )
+                    };
+                    let duration_secs = started.elapsed().as_secs();
+                    Ok(RestoreTestRecord {
+                        operation_id: op_id,
+                        database_name: manifest.database_name.clone(),
+                        tested_at_utc: Utc::now(),
+                        target_point_in_time_utc: manifest.created_at_utc,
+                        duration_secs,
+                        files_restored,
+                        checkdb_passed,
+                        passed,
+                        summary,
+                    })
+                }
+            }
         } else {
             let plan = build_mssql_plan_from_manifests(&timeline.manifests, None)?;
             let plan_manifests: Vec<&BackupManifest> = plan

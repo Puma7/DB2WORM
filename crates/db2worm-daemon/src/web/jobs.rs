@@ -532,6 +532,9 @@ pub(super) fn build_job_summary_views(
             if j.options.copy_only {
                 flags.push("COPY_ONLY");
             }
+            if j.options.pg_backup_mode == crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal {
+                flags.push("PG PITR (Base+WAL)");
+            }
             BackupJobSummaryView {
                 id_url: percent_encode_query_value(&j.id),
                 id: j.id.clone(),
@@ -679,6 +682,11 @@ pub(super) fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
             BrokenChainBehavior::GenerateWarning => "generate_warning",
             BrokenChainBehavior::GenerateError => "generate_error",
             BrokenChainBehavior::MakeFullBackup => "make_full_backup",
+        }
+        .to_string(),
+        pg_backup_mode: match job.options.pg_backup_mode {
+            crate::config::PostgreSqlBackupMode::LogicalDump => "logical_dump",
+            crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal => "physical_base_and_wal",
         }
         .to_string(),
     }
@@ -850,6 +858,7 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         worm_lock_warn,
         worm_lock_over_quota,
         worm_confirm_required: worm_lock_warn,
+        pg_archive_config_path: resolve_absolute_config_path_display(&state.config_path),
     })
 }
 

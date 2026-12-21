@@ -20,11 +20,11 @@ use db2worm_db_mssql::{
 };
 use db2worm_db_postgres::PgTargetDbOwnership;
 use db2worm_restore::{
-    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError, RestorePhaseCallback,
-    RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
+    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy, RestoreError,
+    RestorePhaseCallback, RestorePidCallback, RestoreStageHooks, RestoreWarningCallback,
     build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script_with_options,
-    reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
+    reconstruct_all_timelines_with_diagnostics, select_postgres_restore_strategy,
     stage_and_decrypt_chain_with_hooks, stage_and_decrypt_postgres_dump_with_hooks,
 };
 use db2worm_storage::{StorageBackend, TransferProgressCallback, normalize_rel_path};
@@ -228,8 +228,9 @@ pub use self::host_health::{
 };
 pub use self::planner::{
     StandbyRestorePlan, StandbySyncDecision, build_standby_restore_plan, build_standby_undo_path,
-    plan_incremental_standby_sync, should_run_checkdb, standby_task_is_due,
-    validate_mssql_restore_volume_space, validate_mssql_restore_volume_space_with_existing,
+    plan_incremental_standby_sync, render_pg_pitr_prepare_runbook, should_run_checkdb,
+    standby_task_is_due, validate_mssql_restore_volume_space,
+    validate_mssql_restore_volume_space_with_existing,
 };
 pub use self::state::{
     OWNED_RESTORE_TEST_DBS_FILE, RestoreTestOwnershipStore, STANDBY_STATE_FILE, StandbyDbState,

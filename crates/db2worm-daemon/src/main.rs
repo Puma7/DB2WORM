@@ -980,22 +980,10 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
         } => {
             let mut cfg = DaemonConfig::load(&cfg_path)?;
             anchor_relative_data_dir(&mut cfg, &cfg_path);
-            let db_name = database
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| {
-                    cfg.databases
-                        .iter()
-                        .find(|d| {
-                            d.engine == db2worm_core::DatabaseEngine::PostgreSql
-                                && d.pg_backup_mode
-                                    == db2worm_daemon::PostgreSqlBackupMode::PhysicalBaseAndWal
-                        })
-                        .map(|d| d.name.clone())
-                })
-                .unwrap_or_else(|| "pg_cluster".to_string());
+            let db_name =
+                resolve_archive_wal_database_name(&cfg, database.as_deref()).map_err(|msg| {
+                    db2worm_daemon::PipelineError::Producer(format!("{msg} (operation_id={op_id})"))
+                })?;
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
@@ -1164,6 +1152,73 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Resolves the target database/cluster bucket name for `db2wormd archive-wal`:
+/// 1. Explicit `--database <name>` always wins.
+/// 2. Otherwise searches modern enabled `[[jobs]]` with `pg_backup_mode = physical_base_and_wal`
+///    (falling back to disabled jobs if none enabled) plus legacy `[[databases]]` with
+///    `pg_backup_mode = physical_base_and_wal`.
+/// 3. Fails closed when multiple distinct physical clusters are configured so WAL segments are
+///    never silently archived into the wrong cluster's folder.
+fn resolve_archive_wal_database_name(
+    cfg: &DaemonConfig,
+    explicit: Option<&str>,
+) -> Result<String, String> {
+    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(name.to_string());
+    }
+    let collect_job_names = |only_enabled: bool| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for job in &cfg.jobs {
+            if only_enabled && !job.enabled {
+                continue;
+            }
+            if job.options.pg_backup_mode
+                != db2worm_daemon::PostgreSqlBackupMode::PhysicalBaseAndWal
+            {
+                continue;
+            }
+            let is_pg_conn = cfg.connections.iter().any(|c| {
+                c.id == job.connection_id && c.engine == db2worm_core::DatabaseEngine::PostgreSql
+            });
+            if !is_pg_conn {
+                continue;
+            }
+            for db in &job.selected_databases {
+                let clean = db.trim();
+                if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+                    out.push(clean.to_string());
+                }
+            }
+        }
+        out
+    };
+    let mut candidates = collect_job_names(true);
+    if candidates.is_empty() {
+        candidates = collect_job_names(false);
+    }
+    for d in &cfg.databases {
+        if d.engine == db2worm_core::DatabaseEngine::PostgreSql
+            && d.pg_backup_mode == db2worm_daemon::PostgreSqlBackupMode::PhysicalBaseAndWal
+        {
+            let clean = d.name.trim();
+            if !clean.is_empty() && !candidates.iter().any(|existing| existing == clean) {
+                candidates.push(clean.to_string());
+            }
+        }
+    }
+    match candidates.len() {
+        0 => Ok("pg_cluster".to_string()),
+        1 => Ok(candidates
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "pg_cluster".to_string())),
+        _ => Err(format!(
+            "Multiple PostgreSQL physical PITR clusters are configured ({}). Pass `--database <name>` explicitly in PostgreSQL `archive_command` so WAL segments are archived to the intended cluster.",
+            candidates.join(", ")
+        )),
     }
 }
 
@@ -7409,6 +7464,66 @@ mod tests {
         assert_eq!(
             resolve_data_dir_for_config_cmd(bare, None),
             DaemonConfig::for_config_path(bare, None).data_dir
+        );
+    }
+
+    #[test]
+    fn resolve_archive_wal_database_name_scans_jobs_and_fails_closed_when_ambiguous() {
+        let mut cfg = DaemonConfig::default();
+        assert_eq!(
+            resolve_archive_wal_database_name(&cfg, None).unwrap(),
+            "pg_cluster"
+        );
+        assert_eq!(
+            resolve_archive_wal_database_name(&cfg, Some(" explicit_db ")).unwrap(),
+            "explicit_db"
+        );
+
+        cfg.connections.push(db2worm_daemon::DbmsConnectionConfig {
+            id: "pg-1".to_string(),
+            name: "PG 1".to_string(),
+            engine: db2worm_core::DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        let mut job_a = db2worm_daemon::BackupJobConfig {
+            id: "job-a".to_string(),
+            name: "Job A".to_string(),
+            enabled: true,
+            connection_id: "pg-1".to_string(),
+            selection_mode: db2worm_daemon::DatabaseSelectionMode::Selected,
+            selected_databases: vec!["erp_pg_cluster".to_string()],
+            ..Default::default()
+        };
+        job_a.options.pg_backup_mode = db2worm_daemon::PostgreSqlBackupMode::PhysicalBaseAndWal;
+        cfg.jobs.push(job_a.clone());
+        assert_eq!(
+            resolve_archive_wal_database_name(&cfg, None).unwrap(),
+            "erp_pg_cluster"
+        );
+
+        // Second enabled physical cluster without `--database` must fail closed!
+        let mut job_b = job_a;
+        job_b.id = "job-b".to_string();
+        job_b.selected_databases = vec!["analytics_pg_cluster".to_string()];
+        cfg.jobs.push(job_b);
+        assert!(
+            resolve_archive_wal_database_name(&cfg, None)
+                .unwrap_err()
+                .contains("--database")
+        );
+        assert_eq!(
+            resolve_archive_wal_database_name(&cfg, Some("analytics_pg_cluster")).unwrap(),
+            "analytics_pg_cluster"
         );
     }
 }

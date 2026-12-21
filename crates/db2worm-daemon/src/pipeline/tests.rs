@@ -3327,6 +3327,8 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
     let mut job_b = mk_pg_job("job-pg-2", "pg-conn-2", vec!["pg_cluster_b".to_string()]);
     job_b.compression.password_env = "PG_CUSTOM_7Z_PW".to_string();
     job_b.compression.format = ArchiveFormat::Zip;
+    job_b.compression.recovery_parity_k = Some(16);
+    job_b.options.subfolder_per_database = false;
     multi_cfg.jobs.push(job_b);
 
     let ctx_a = resolve_pg_wal_job_context(&multi_cfg, "pg_cluster").unwrap();
@@ -3337,6 +3339,8 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
     assert!(ctx_a.encrypt);
     assert_eq!(ctx_a.password_env, "DB2WORM_7Z_PASSWORD");
     assert_eq!(ctx_a.archive_format, ArchiveFormat::SevenZip);
+    assert_eq!(ctx_a.recovery_parity_k, None);
+    assert!(ctx_a.subfolder_per_database);
 
     let ctx_b = resolve_pg_wal_job_context(&multi_cfg, "pg_cluster_b").unwrap();
     assert_eq!(
@@ -3346,6 +3350,8 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
     assert!(ctx_b.encrypt);
     assert_eq!(ctx_b.password_env, "PG_CUSTOM_7Z_PW");
     assert_eq!(ctx_b.archive_format, ArchiveFormat::Zip);
+    assert_eq!(ctx_b.recovery_parity_k, Some(16));
+    assert!(!ctx_b.subfolder_per_database);
 
     // Ambiguous same-name across two hosts or conflicting password_env fails closed!
     multi_cfg.jobs[1].selected_databases = vec!["pg_cluster".to_string()];
