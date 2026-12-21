@@ -350,6 +350,10 @@ pub(super) fn follow_seeded_chain(
         .ok()?
         .iter()
         .filter(|h| h.backup_kind != BackupKind::Log && !h.is_damaged)
+        .filter(|h| {
+            h.recovery_fork_id
+                .eq_ignore_ascii_case(&last.recovery_fork_id)
+        })
         .filter(|h| h.last_lsn > last.last_lsn)
         .map(|h| h.backup_finish_utc)
         .min()

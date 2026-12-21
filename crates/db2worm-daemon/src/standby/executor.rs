@@ -2482,14 +2482,15 @@ pub async fn promote_standby_task_with_executor(
     let promoted_now = Utc::now();
     for db in targets {
         let mut mark_promoted = false;
-        // PostgreSQL mirrors are already online. Promotion sets the fence that stops further syncs.
+        // PostgreSQL mirrors are already online. Promotion sets the fence that stops further syncs, so
+        // it only needs the database to exist, not its write mark, which can be unreadable.
         let db_state = if target_conn.engine == DatabaseEngine::PostgreSql {
             executor
-                .query_postgres_hotspare(&db)
+                .query_postgres_db_ownership(&db)
                 .await
-                .map(|status| match status {
-                    PgHotspareStatus::NotFound => TargetDbState::NotFound,
-                    PgHotspareStatus::Managed { .. } | PgHotspareStatus::Foreign => {
+                .map(|ownership| match ownership {
+                    PgTargetDbOwnership::NotFound => TargetDbState::NotFound,
+                    PgTargetDbOwnership::ManagedRestoreTest | PgTargetDbOwnership::Foreign => {
                         TargetDbState::Online
                     }
                 })

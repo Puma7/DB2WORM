@@ -570,6 +570,16 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
         Ok(())
     }
 
+    async fn query_postgres_db_ownership(
+        &self,
+        _db_name: &str,
+    ) -> Result<PgTargetDbOwnership, String> {
+        Ok(match *self.pg_hotspare.lock().unwrap() {
+            Ok(PgHotspareStatus::NotFound) => PgTargetDbOwnership::NotFound,
+            _ => PgTargetDbOwnership::Foreign,
+        })
+    }
+
     async fn query_postgres_hotspare(&self, _db_name: &str) -> Result<PgHotspareStatus, String> {
         self.pg_hotspare.lock().unwrap().clone()
     }
@@ -6543,6 +6553,12 @@ async fn disaster_restore_error_paths_and_rollback_safety() {
         async fn promote_mssql_database(&self, _db: &str) -> Result<(), String> {
             Ok(())
         }
+        async fn query_postgres_db_ownership(
+            &self,
+            _db: &str,
+        ) -> Result<PgTargetDbOwnership, String> {
+            Ok(PgTargetDbOwnership::NotFound)
+        }
         async fn query_postgres_hotspare(&self, _db: &str) -> Result<PgHotspareStatus, String> {
             Ok(PgHotspareStatus::NotFound)
         }
@@ -7006,6 +7022,12 @@ async fn postgres_standby_and_promote_edge_branches() {
         }
         async fn promote_mssql_database(&self, _db: &str) -> Result<(), String> {
             self.promote.lock().unwrap().clone()
+        }
+        async fn query_postgres_db_ownership(
+            &self,
+            _db: &str,
+        ) -> Result<PgTargetDbOwnership, String> {
+            Ok(PgTargetDbOwnership::NotFound)
         }
         async fn query_postgres_hotspare(&self, _db: &str) -> Result<PgHotspareStatus, String> {
             Ok(PgHotspareStatus::NotFound)
@@ -7633,7 +7655,8 @@ async fn postgres_hotspare_is_never_overwritten_after_failover_or_when_foreign()
     assert!(written.failed_dbs[0].1.contains("Emergency Failover"));
     assert_eq!(restores(), 2);
 
-    // Promotion sets the fence and removes the mark.
+    // Promotion sets the fence and removes the mark, also when the write mark cannot be read.
+    set(Err("track_counts is off".to_string()));
     let promo = promote_standby_task_with_executor(
         &task,
         &conn,
@@ -7764,6 +7787,16 @@ async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
     assert!(follow(&daily, &cursor, 23).is_some());
     assert!(follow(&daily, &cursor, 24).is_none());
     assert!(follow(&manifests, &cursor, 100).is_some());
+    // An old backup of an abandoned fork with higher LSNs does not end the wait.
+    let mut abandoned = manifests[2].clone();
+    abandoned.created_at_utc -= chrono::Duration::hours(48);
+    let lsn = abandoned.mssql_lsn.as_mut().unwrap();
+    lsn.last_lsn = "9000".to_string();
+    lsn.backup_set_guid = "guid-abandoned".to_string();
+    lsn.recovery_fork_id = "fork-0".to_string();
+    let with_abandoned = [&[abandoned], &manifests[..3]].concat();
+    assert!(follow(&with_abandoned, &cursor, 23).is_some());
+    assert!(follow(&with_abandoned, &cursor, 24).is_none());
     // LOGs stop after one of them passed the FULL, but DIFFs continue.
     let mut later_diff = manifests[3].clone();
     later_diff.created_at_utc += chrono::Duration::hours(20) - chrono::Duration::minutes(5);
