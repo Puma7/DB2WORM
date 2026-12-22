@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::PlannedWatchAudit;
 use crate::audit::{
     AuditCounters, AuditedBucket, MAX_MANIFEST_BYTES, MAX_SCAN_DEPTH, SKIPPED_NAS_DIRS,
-    WatchAuditReport, WatchConfig, WatchError, build_active_checks, evaluate_inventory_and_plan,
-    is_backup_archive_filename, manifest_bucket_key, manifest_server_key, write_file_atomic,
+    ScrubBudget, WatchAuditReport, WatchConfig, WatchError, build_active_checks,
+    evaluate_inventory_and_plan, is_backup_archive_filename, manifest_bucket_key,
+    write_file_atomic,
 };
 
 /// Read-only S3 Object Lock target parameters for independent remote auditing in `db2worm-watch`.
@@ -322,7 +323,9 @@ pub async fn run_remote_audit_planned_with_cancel(
         active_checks.push("s3_skip_sha256_scrub".to_string());
     }
 
-    let files = collect_remote_files(backend, &root_prefix, cancel).await?;
+    let mut files = collect_remote_files(backend, &root_prefix, cancel).await?;
+    // Never checked first, then the oldest check, so that a time limit reaches every archive.
+    files.sort_by_cached_key(|(rel, _)| cache.entries.get(rel).map(|e| e.verified_at_epoch));
     let file_index: HashMap<&str, &RemoteEntry> = files
         .iter()
         .map(|(rel, entry)| (rel.as_str(), entry))
@@ -334,7 +337,7 @@ pub async fn run_remote_audit_planned_with_cancel(
     let mut manifest_referenced_archives: HashSet<String> = HashSet::new();
     let mut discovered_archives: Vec<(String, DateTime<Utc>)> = Vec::new();
     let mut by_db: BTreeMap<String, AuditedBucket> = BTreeMap::new();
-    let mut latest_server_free_by_server: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
+    let mut scrub_budget = ScrubBudget::new(cfg);
 
     let scrub_ttl_secs = cfg.verify_scrub_ttl_hours.saturating_mul(3600);
     let now_epoch = now_utc.timestamp();
@@ -542,6 +545,12 @@ pub async fn run_remote_audit_planned_with_cancel(
         }
 
         let arch_mod_ms = arch_entry.modified_at_utc.map(|t| t.timestamp_millis());
+        let is_fresh = |c: &CachedRemoteDigest| {
+            scrub_ttl_secs > 0
+                && now_epoch >= c.verified_at_epoch
+                && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
+        };
+        let scrub_allowed = scrub_budget.allows_next();
         // Extract owned cached digest BEFORE any mutable cache invalidation below so borrows stay disjoint.
         let cached_digest = if arch_entry.size_bytes == manifest.archive_size_bytes {
             cache
@@ -551,11 +560,9 @@ pub async fn run_remote_audit_planned_with_cancel(
                     c.archive_file_name == manifest.archive_file_name
                         && c.size_bytes == arch_entry.size_bytes
                         && c.modified_epoch_ms == arch_mod_ms
-                        && scrub_ttl_secs > 0
-                        && now_epoch >= c.verified_at_epoch
-                        && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
+                        && (!scrub_allowed || is_fresh(c))
                 })
-                .map(|c| c.computed_sha256.clone())
+                .map(|c| (c.computed_sha256.clone(), is_fresh(c)))
         } else {
             None
         };
@@ -573,9 +580,16 @@ pub async fn run_remote_audit_planned_with_cancel(
 
         let actual_sha = if archive_corrupt_reason.is_some() || skip_sha256_scrub {
             None
-        } else if let Some(sha) = cached_digest {
+        } else if let Some((sha, fresh)) = cached_digest {
+            counters.scrub_pending += usize::from(!fresh);
             Some(sha)
+        } else if !scrub_allowed {
+            // New or changed: without a cache entry it comes first in the next audit.
+            counters.scrub_pending += 1;
+            cache_dirty |= cache.entries.remove(rel_key).is_some();
+            None
         } else {
+            let started = std::time::Instant::now();
             match await_cancellable(cancel, backend.compute_remote_sha256(&archive_rel)).await {
                 Ok(Ok((sha, streamed_len))) => {
                     if streamed_len != manifest.archive_size_bytes {
@@ -597,6 +611,9 @@ pub async fn run_remote_audit_planned_with_cancel(
                             },
                         );
                         cache_dirty = true;
+                        if scrub_budget.hashed(started) {
+                            persist_cache_if_dirty(&cache_path, &cache, true);
+                        }
                         Some(sha)
                     }
                 }
@@ -727,14 +744,18 @@ pub async fn run_remote_audit_planned_with_cancel(
                                 c.archive_file_name == sc.file_name
                                     && c.size_bytes == sc_entry.size_bytes
                                     && c.modified_epoch_ms == sc_mod_ms
-                                    && scrub_ttl_secs > 0
-                                    && now_epoch >= c.verified_at_epoch
-                                    && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
+                                    && (!scrub_allowed || is_fresh(c))
                             })
-                            .map(|c| c.computed_sha256.clone());
-                        let sc_sha_opt = if let Some(sha) = sc_cached_digest {
+                            .map(|c| (c.computed_sha256.clone(), is_fresh(c)));
+                        // Checked together with its archive, so that it cannot fall behind.
+                        let sc_sha_opt = if let Some((sha, fresh)) = sc_cached_digest {
+                            counters.scrub_pending += usize::from(!fresh);
                             Some(sha)
+                        } else if !scrub_allowed {
+                            counters.scrub_pending += 1;
+                            None
                         } else {
+                            let started = std::time::Instant::now();
                             match await_cancellable(
                                 cancel,
                                 backend.compute_remote_sha256(&sidecar_rel),
@@ -753,6 +774,9 @@ pub async fn run_remote_audit_planned_with_cancel(
                                         },
                                     );
                                     cache_dirty = true;
+                                    if scrub_budget.hashed(started) {
+                                        persist_cache_if_dirty(&cache_path, &cache, true);
+                                    }
                                     Some(sha)
                                 }
                                 Ok(Err(err)) => {
@@ -810,17 +834,6 @@ pub async fn run_remote_audit_planned_with_cancel(
             continue;
         }
 
-        let server_key = manifest_server_key(&manifest);
-        match latest_server_free_by_server.get(&server_key) {
-            Some((ts, _)) if *ts >= manifest.created_at_utc => {}
-            _ => {
-                latest_server_free_by_server.insert(
-                    server_key,
-                    (manifest.created_at_utc, manifest.server_free_bytes),
-                );
-            }
-        }
-
         let (bucket_key, display_name) = manifest_bucket_key(&manifest);
         let engine = manifest.engine;
         by_db
@@ -867,7 +880,6 @@ pub async fn run_remote_audit_planned_with_cancel(
         active_checks,
         problems,
         &by_db,
-        &latest_server_free_by_server,
     )
 }
 
@@ -1244,6 +1256,52 @@ mod tests {
                 .contains(&"s3_skip_sha256_scrub".to_string())
         );
         assert_eq!(backend.sha_call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn s3_scrub_limit_leaves_the_rest_for_the_next_audit() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now();
+        let backend = MockS3Backend::default();
+        for db in ["a", "b"] {
+            let archive = format!("payload-{db}").into_bytes();
+            let sidecar = b"sidecar".to_vec();
+            let created = now - Duration::minutes(5);
+            let manifest = make_manifest(
+                db,
+                "x.7z",
+                &archive,
+                created,
+                None,
+                Some(make_sidecar("x.7z.lzf", &sidecar)),
+            );
+            let json = manifest.to_pretty_json().unwrap().into_bytes();
+            backend.put(&format!("{db}/FULL/x.7z"), archive, created, None);
+            backend.put(&format!("{db}/FULL/x.7z.lzf"), sidecar, created, None);
+            backend.put(
+                &format!("{db}/FULL/x.7z.manifest.json"),
+                json,
+                created,
+                None,
+            );
+        }
+        let cfg = WatchConfig {
+            state_dir: dir.path().to_path_buf(),
+            max_full_age_hours: 10_000,
+            // Used up by the first archive; its sidecar belongs to it.
+            scrub_time_limit: Some(std::time::Duration::from_nanos(1)),
+            ..WatchConfig::default()
+        };
+        let later = now + Duration::hours(200);
+        for (at, pending, sha_calls) in [(now, 2, 2), (now, 0, 4), (later, 2, 6), (later, 0, 8)] {
+            let audit = run_remote_audit_planned_with_cancel(
+                &cfg, &backend, TEST_SCOPE, "", false, at, None,
+            );
+            let report = audit.await.unwrap().report;
+            assert!(report.healthy, "{:?}", report.problems);
+            assert_eq!(report.scrub_pending, pending);
+            assert_eq!(backend.sha_call_count(), sha_calls);
+        }
     }
 
     #[tokio::test]
