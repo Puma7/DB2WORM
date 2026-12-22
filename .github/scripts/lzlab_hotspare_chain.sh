@@ -157,6 +157,7 @@ source_database = "${TASK_DB}"
 source_worm_subdir = "DB2WORM"
 target_connection_id = "sql"
 restore_mode = "no_recovery"
+poll_interval_minutes = 1
 relocate_data_dir = "/var/opt/mssql/data"
 verify_checkdb = true
 EOF
@@ -260,11 +261,31 @@ sql primary -Q "INSERT INTO ${TASK_DB}.dbo.Items VALUES (3, N'log 2');"
 backup log
 sync_hotspare incremental
 
+echo "== The hotspare service fetches the next LOG on its own"
+sql primary -Q "INSERT INTO ${TASK_DB}.dbo.Items VALUES (4, N'log 3');"
+backup log
+applied_lsn() {
+  sudo python3 - "${WORKDIR}/hotspare/standby_state.json" <<'PY'
+import json, sys
+print(next(iter(json.load(open(sys.argv[1]))["entries"].values()))["applied_last_lsn"])
+PY
+}
+before="$(applied_lsn)"
+as_service "${WORKDIR}/bin/db2wormd" serve --config "${WORKDIR}/hotspare.toml" > "${WORKDIR}/service.log" 2>&1 &
+service=$!
+for attempt in $(seq 1 90); do
+  [[ "$(applied_lsn)" != "${before}" ]] && break
+  [[ "${attempt}" -lt 90 ]] || { tail -40 "${WORKDIR}/service.log"; fail "the hotspare service did not fetch the new LOG"; }
+  sleep 2
+done
+sudo pkill -TERM -f "${WORKDIR}/bin/db2wormd serve "
+wait "${service}" || true
+
 echo "== Failover: the hotspare opens with all rows and passes DBCC CHECKDB"
 sql hotspare -Q "RESTORE DATABASE ${TASK_DB} WITH RECOVERY;"
 sql hotspare -Q "DBCC CHECKDB (${TASK_DB}) WITH NO_INFOMSGS, ALL_ERRORMSGS;"
 rows="$(sql hotspare -Q "SET NOCOUNT ON; SELECT CONCAT((SELECT COUNT(*) FROM ${TASK_DB}.dbo.Items), '/', (SELECT COUNT(*) FROM ${TASK_DB}.dbo.Payload));" | tr -d '[:space:]')"
-[[ "${rows}" == "3/2048" ]] || fail "expected 3/2048 rows on the hotspare, got ${rows}"
+[[ "${rows}" == "4/2048" ]] || fail "expected 4/2048 rows on the hotspare, got ${rows}"
 
 echo "== Recovery without the service: db2worm-restore unpacks the same .lzl files"
 as_service "${WORKDIR}/bin/db2worm-restore" prepare \
@@ -273,6 +294,6 @@ as_service "${WORKDIR}/bin/db2worm-restore" prepare \
   --output-dir "${WORKDIR}/hotspare/manual" --relocate-data-dir /var/opt/mssql/data
 sql hotspare -i "${WORKDIR}/hotspare/manual/restore.sql"
 rows="$(sql hotspare -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM ${TASK_DB}_Manual.dbo.Items;" | tr -d '[:space:]')"
-[[ "${rows}" == "3" ]] || fail "expected 3 rows after the manual restore, got ${rows}"
+[[ "${rows}" == "4" ]] || fail "expected 4 rows after the manual restore, got ${rows}"
 
 echo "LZL HOTSPARE CHAIN PASSED on ${MSSQL_IMAGE}"

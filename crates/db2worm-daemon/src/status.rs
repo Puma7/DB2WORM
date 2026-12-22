@@ -1408,6 +1408,8 @@ mod tests {
                 applied_restore_mode: None,
                 applied_logical_files: Vec::new(),
                 pg_write_protected: false,
+                newer_backup_expected_by_utc: None,
+                seed_failure: None,
             },
         );
         sb.save(&data_dir).unwrap();
@@ -1565,6 +1567,8 @@ mod tests {
             applied_restore_mode: None,
             applied_logical_files: Vec::new(),
             pg_write_protected: false,
+            newer_backup_expected_by_utc: None,
+            seed_failure: None,
         });
         sb.save(&test_mode_cfg.data_dir).unwrap();
         let sb_rep =

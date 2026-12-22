@@ -3,6 +3,17 @@ use super::*;
 /// Persistent warm-standby cursor & verification state file under `<data_dir>/standby_state.json`.
 pub const STANDBY_STATE_FILE: &str = "standby_state.json";
 
+/// After this time without backups, one database of a `*` task counts as removed from its server.
+const RETIRED_SOURCE_DAYS: i64 = 14;
+
+/// Failed attempts to rebuild a mirror from the same FULL backup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeedFailure {
+    pub full_guid: String,
+    pub count: u32,
+    pub last_failed_utc: DateTime<Utc>,
+}
+
 /// Persisted cursor and verification state for one `(task_id, source_key)` warm-standby database.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StandbyDbState {
@@ -41,6 +52,12 @@ pub struct StandbyDbState {
     /// The PostgreSQL mirror was created with a write mark. Without the mark it is not ours anymore.
     #[serde(default)]
     pub pg_write_protected: bool,
+    /// Judging by the rhythm of the stored backups, a newer one should have arrived by this time.
+    #[serde(default)]
+    pub newer_backup_expected_by_utc: Option<DateTime<Utc>>,
+    /// Spaces out rebuilds that keep failing, because each one downloads the whole FULL again.
+    #[serde(default)]
+    pub seed_failure: Option<SeedFailure>,
 }
 
 impl StandbyDbState {
@@ -76,8 +93,43 @@ impl StandbyDbState {
             applied_restore_mode: None,
             applied_logical_files: Vec::new(),
             pg_write_protected: false,
+            newer_backup_expected_by_utc: None,
+            seed_failure: None,
         }
     }
+
+    /// Whether the last look at the storage found no newer backup although one was due.
+    #[must_use]
+    pub fn source_is_silent(&self) -> bool {
+        self.promoted_at_utc.is_none()
+            && matches!(
+                (self.last_sync_utc, self.newer_backup_expected_by_utc),
+                (Some(looked), Some(expected)) if looked > expected
+            )
+    }
+
+    /// Whether the last look at the storage proves that backups still arrive. A promoted mirror is
+    /// no longer updated, so it proves nothing.
+    fn source_delivers(&self) -> bool {
+        self.promoted_at_utc.is_none()
+            && matches!(
+                (self.last_sync_utc, self.newer_backup_expected_by_utc),
+                (Some(looked), Some(expected)) if looked <= expected
+            )
+    }
+}
+
+/// Tasks whose next run skips the pause after failed rebuilds, by data directory and task ID.
+static SEED_RETRY_REQUESTS: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+
+fn seed_retry_requests() -> MutexGuard<'static, BTreeSet<(PathBuf, String)>> {
+    SEED_RETRY_REQUESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn seed_retry_key(data_dir: &Path, task_id: &str) -> (PathBuf, String) {
+    (data_dir.to_path_buf(), task_id.trim().to_ascii_lowercase())
 }
 
 /// Atomic JSON store tracking incremental warm-standby restore progress and `DBCC CHECKDB` results.
@@ -234,6 +286,76 @@ impl StandbyStateStore {
             }
         }
         self.entries.insert(key, state);
+    }
+
+    /// Lets the next run of `task_id` rebuild its mirrors at once, for an operator who fixed the cause.
+    ///
+    /// The run applies this itself under [`super::STANDBY_LOCK`], so the request also survives
+    /// waiting behind another standby task.
+    pub fn request_seed_retry(data_dir: &Path, task_id: &str) {
+        seed_retry_requests().insert(seed_retry_key(data_dir, task_id));
+    }
+
+    /// Ends the pause after failed rebuilds if an operator asked for it. Needs [`super::STANDBY_LOCK`].
+    pub(crate) fn apply_seed_retry_request(data_dir: &Path, task_id: &str) -> Result<(), String> {
+        if !seed_retry_requests().remove(&seed_retry_key(data_dir, task_id)) {
+            return Ok(());
+        }
+        let mut store = Self::load_checked(data_dir)?;
+        let prefix = format!("{}::", task_id.trim().to_ascii_lowercase());
+        let mut changed = false;
+        for (key, entry) in &mut store.entries {
+            if key.starts_with(&prefix) && entry.seed_failure.take().is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            store.save(data_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Mirrors of `task` whose main server stopped delivering backups.
+    ///
+    /// A `*` task skips a database that has been silent for weeks while others still get backups:
+    /// it was removed from the main server, but its locked backups remain.
+    #[must_use]
+    pub fn silent_sources(&self, task: &RestoreMirrorTaskConfig) -> Vec<&StandbyDbState> {
+        let mirrors = self.mirrors_of(task);
+        let others_deliver = mirrors.iter().any(|e| e.source_delivers());
+        mirrors
+            .into_iter()
+            .filter(|e| e.source_is_silent())
+            .filter(|e| {
+                let retired = e
+                    .last_sync_utc
+                    .zip(e.newer_backup_expected_by_utc)
+                    .is_some_and(|(looked, expected)| {
+                        looked - expected > chrono::Duration::days(RETIRED_SOURCE_DAYS)
+                    });
+                !(others_deliver && retired)
+            })
+            .collect()
+    }
+
+    /// Mirrors of `task` that get backups, and those that do not (promoted, or silent).
+    pub(crate) fn mirrors_by_delivery(
+        &self,
+        task: &RestoreMirrorTaskConfig,
+    ) -> (Vec<&StandbyDbState>, Vec<&StandbyDbState>) {
+        self.mirrors_of(task)
+            .into_iter()
+            .partition(|e| e.source_delivers())
+    }
+
+    fn mirrors_of(&self, task: &RestoreMirrorTaskConfig) -> Vec<&StandbyDbState> {
+        let source = task.source_database.trim();
+        self.entries_for_task(&task.id)
+            .into_iter()
+            .filter(|e| {
+                source == "*" || db2worm_core::db_names_match(e.engine, &e.source_database, source)
+            })
+            .collect()
     }
 
     #[must_use]
