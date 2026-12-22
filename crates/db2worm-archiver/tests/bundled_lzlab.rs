@@ -298,6 +298,16 @@ async fn a_pair_is_verified_once_with_the_automatic_thread_count() {
     assert!(calls(&log, "audit").is_empty());
     assert!(calls(&log, "plan").is_empty());
 
+    // A chosen pack count also applies to the verification.
+    std::fs::remove_file(&log).unwrap();
+    pack(config.clone().with_max_threads(6), &source, dir.path())
+        .await
+        .unwrap();
+    assert!(
+        calls(&log, "pack-verified")[0]
+            .starts_with("pack-verified --audit-threads 6 -- compact 2 6 ")
+    );
+
     // Configured counts are passed on unchanged and do not alter the archive.
     std::fs::remove_file(&log).unwrap();
     let explicit = config.with_max_threads(1).with_audit_threads(3);

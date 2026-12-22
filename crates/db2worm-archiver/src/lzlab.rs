@@ -2216,7 +2216,7 @@ impl LzLabArchiver {
     }
 
     /// Verification threads for this program: the configured count (rejected if the program cannot
-    /// use it) or the automatic one. With a memory limit the automatic count is 1, the smallest
+    /// use it) or as many as for packing. With a memory limit the automatic count is 1, the smallest
     /// working set; [`Self::fit_pack_threads`] raises it where `lzlab plan` can prove that more fits.
     fn audit_threads_for_caps(&self, caps: &LzLabCapabilities) -> Result<u8, LzLabError> {
         let max = caps.effective_max_audit_threads();
@@ -2227,7 +2227,7 @@ impl LzLabArchiver {
             ))),
             Some(t) => Ok(t),
             None if self.config.max_memory_mib.is_some() => Ok(1),
-            None => Ok(recommended_auto_threads().min(max)),
+            None => Ok(self.pack_threads().min(max)),
         }
     }
 
@@ -2246,7 +2246,7 @@ impl LzLabArchiver {
         let mut pack = self.pack_threads();
         let mut audit = self.audit_threads_for_caps(caps)?;
         if self.config.audit_threads.is_none() {
-            audit = recommended_auto_threads().min(caps.effective_max_audit_threads());
+            audit = pack.min(caps.effective_max_audit_threads());
         }
         loop {
             let mut cmd = self.build_base_command();

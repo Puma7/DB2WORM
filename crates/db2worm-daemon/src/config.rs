@@ -182,7 +182,7 @@ pub struct StorageTargetConfig {
     /// deadlock-free warmup probe (falls back to `64 KiB` on low-credit NAS servers).
     #[serde(default = "default_true")]
     pub smb_adaptive_large_mtu: bool,
-    /// Number of parallel SMB3 TCP streams (`1..=4`, default `2`) used for uploads `>= 8 MiB`.
+    /// Number of parallel SMB3 TCP streams (`1..=4`, default `2`) used for transfers `>= 8 MiB`.
     #[serde(default = "default_smb_parallel_streams")]
     pub smb_parallel_streams: u8,
     #[serde(default)]

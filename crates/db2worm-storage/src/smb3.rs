@@ -59,6 +59,8 @@ pub const SMB_DEFAULT_PARALLEL_STREAMS: u8 = 2;
 pub const SMB_MAX_PARALLEL_STREAMS: u8 = 4;
 /// Minimum file size (`8 MiB`) before opening auxiliary SMB3 TCP connections for multi-stream striping.
 const SMB_MULTISTREAM_MIN_BYTES: u64 = 8 * 1024 * 1024;
+/// A parallel read that fails before it delivered this much falls back to one connection.
+const SMB_MULTISTREAM_READ_MIN_PROGRESS_BYTES: u64 = 16 * 1024 * 1024;
 /// Bounded channel depth for the dedicated blocking disk prefetch reader (`<= 4 MiB` queued RAM).
 const SMB_PREFETCH_CHANNEL_CAPACITY: usize = 4;
 /// Byte-exact tail verification window (`64 KiB`) checked before resuming an interrupted `.part` file.
@@ -94,7 +96,7 @@ pub struct Smb3Config {
     /// Automatically promote from `64 KiB` to `256 KiB–1 MiB` Large-MTU writes/reads after a
     /// deadlock-free warmup probe (falls back to `64 KiB` automatically on low-credit servers).
     pub adaptive_large_mtu: bool,
-    /// Number of parallel SMB3 TCP streams (`1..=4`, default `2`) used for uploads `>= 8 MiB`.
+    /// Number of parallel SMB3 TCP streams (`1..=4`, default `2`) used for transfers `>= 8 MiB`.
     pub parallel_streams: u8,
     /// Wall-clock outage tolerance (seconds, default `600` = 10 minutes, `0` = fail-fast) for
     /// riding out transient Internet/Tailscale/NAS disconnects inline without aborting transfers.
@@ -546,6 +548,49 @@ impl Smb3StorageBackend {
             .close()
             .await
             .map_err(|err| StorageError::Smb(err.to_string()))
+    }
+
+    /// Opens `rel_path` for reading on extra connections, so that a long read is not limited by the
+    /// throughput of one TCP connection. Returns fewer streams, or none, when the server refuses.
+    async fn open_auxiliary_readers(
+        &self,
+        target: &UncPath,
+        win_rel: &str,
+        remaining_bytes: u64,
+    ) -> Vec<(Client, Arc<smb::File>)> {
+        let wanted = auxiliary_read_streams(self.config.parallel_streams, remaining_bytes);
+        let mut opens: FuturesUnordered<_> = (0..wanted)
+            .map(|_| async {
+                let (client, _) = Self::connect_raw_client(&self.config, &self.share_root).await?;
+                match client.create_file(target, &make_open_read()).await {
+                    Ok(Resource::File(file)) => Ok((client, Arc::new(file))),
+                    Ok(other) => {
+                        close_resource(other).await;
+                        let _ = client.close().await;
+                        Err(StorageError::InvalidPath(format!(
+                            "'{win_rel}' is not a file"
+                        )))
+                    }
+                    Err(err) => {
+                        let mapped = map_smb_error(win_rel, err);
+                        let _ = client.close().await;
+                        Err(mapped)
+                    }
+                }
+            })
+            .collect();
+        let mut readers = Vec::new();
+        while let Some(opened) = opens.next().await {
+            match opened {
+                Ok(reader) => readers.push(reader),
+                Err(err) => warn!(
+                    path = %win_rel,
+                    error = %err,
+                    "Auxiliary SMB3 read stream unavailable; continuing with the open streams"
+                ),
+            }
+        }
+        readers
     }
 
     fn unc_for(&self, rel_path: &str) -> Result<(String, UncPath), StorageError> {
@@ -1593,12 +1638,7 @@ impl StorageBackend for Smb3StorageBackend {
     ) -> Result<u64, StorageError> {
         let (win_rel, target) = self.unc_for(rel_path)?;
         let io_timeout = self.chunk_io_timeout();
-        let args = FileCreateArgs::make_open_existing(
-            FileAccessMask::new()
-                .with_file_read_data(true)
-                .with_file_read_attributes(true)
-                .with_synchronize(true),
-        );
+        let args = make_open_read();
 
         let tmp_dest = temp_download_path(local_dest);
         if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1612,6 +1652,7 @@ impl StorageBackend for Smb3StorageBackend {
                 .open(&tmp_dest)
                 .await?;
             let mut written_offset: u64 = 0;
+            let mut parallel_reads = true;
             let mut last_progress_offset: u64 = 0;
             let mut known_len: Option<u64> = None;
             let mut throttle: Option<ProgressThrottle> = None;
@@ -1715,6 +1756,16 @@ impl StorageBackend for Smb3StorageBackend {
                 );
                 let mut local_write_failed = false;
                 let start_offset = written_offset;
+                let auxiliary = if parallel_reads {
+                    self.open_auxiliary_readers(
+                        &target,
+                        &win_rel,
+                        known_len.unwrap_or(0).saturating_sub(start_offset),
+                    )
+                    .await
+                } else {
+                    Vec::new()
+                };
                 let attempt_res = {
                     let mut sink = AsyncWriteProgressSink {
                         writer: &mut writer,
@@ -1724,6 +1775,7 @@ impl StorageBackend for Smb3StorageBackend {
                     };
                     stream_smb_file_adaptive_reads_from(
                         &file,
+                        &auxiliary,
                         start_offset,
                         known_len,
                         self.config.adaptive_large_mtu,
@@ -1734,6 +1786,13 @@ impl StorageBackend for Smb3StorageBackend {
                     )
                     .await
                 };
+                if attempt_res.is_err()
+                    && !auxiliary.is_empty()
+                    && written_offset - start_offset < SMB_MULTISTREAM_READ_MIN_PROGRESS_BYTES
+                {
+                    parallel_reads = false;
+                }
+                close_auxiliary_readers(auxiliary).await;
                 if written_offset > last_progress_offset {
                     last_progress_offset = written_offset;
                     budget.record_progress();
@@ -1795,15 +1854,11 @@ impl StorageBackend for Smb3StorageBackend {
     ) -> Result<(String, u64), StorageError> {
         let (win_rel, target) = self.unc_for(rel_path)?;
         let io_timeout = self.chunk_io_timeout();
-        let args = FileCreateArgs::make_open_existing(
-            FileAccessMask::new()
-                .with_file_read_data(true)
-                .with_file_read_attributes(true)
-                .with_synchronize(true),
-        );
+        let args = make_open_read();
 
         let mut hasher = Sha256::new();
         let mut hashed_bytes: u64 = 0;
+        let mut parallel_reads = true;
         let mut last_progress_offset: u64 = 0;
         let mut known_len: Option<u64> = None;
         let mut throttle: Option<ProgressThrottle> = None;
@@ -1898,6 +1953,16 @@ impl StorageBackend for Smb3StorageBackend {
             }
             let negotiated = self.negotiated.read().await.clone();
             let start_offset = hashed_bytes;
+            let auxiliary = if parallel_reads {
+                self.open_auxiliary_readers(
+                    &target,
+                    &win_rel,
+                    known_len.unwrap_or(0).saturating_sub(start_offset),
+                )
+                .await
+            } else {
+                Vec::new()
+            };
             let attempt_res = {
                 let mut sink = Sha256ProgressSink {
                     hasher: &mut hasher,
@@ -1906,6 +1971,7 @@ impl StorageBackend for Smb3StorageBackend {
                 };
                 stream_smb_file_adaptive_reads_from(
                     &file,
+                    &auxiliary,
                     start_offset,
                     known_len,
                     self.config.adaptive_large_mtu,
@@ -1916,6 +1982,13 @@ impl StorageBackend for Smb3StorageBackend {
                 )
                 .await
             };
+            if attempt_res.is_err()
+                && !auxiliary.is_empty()
+                && hashed_bytes - start_offset < SMB_MULTISTREAM_READ_MIN_PROGRESS_BYTES
+            {
+                parallel_reads = false;
+            }
+            close_auxiliary_readers(auxiliary).await;
             if hashed_bytes > last_progress_offset {
                 last_progress_offset = hashed_bytes;
                 budget.record_progress();
@@ -2229,6 +2302,23 @@ fn select_adaptive_chunk_bytes(
     let capped = server_max.min(SMB_LARGE_MTU_MAX_CHUNK_BYTES);
     let aligned = (capped / SMB_IO_CHUNK_BYTES) * SMB_IO_CHUNK_BYTES;
     aligned.max(SMB_IO_CHUNK_BYTES)
+}
+
+/// Number of extra connections for reading `remaining_bytes` with `parallel_streams` in total.
+#[must_use]
+fn auxiliary_read_streams(parallel_streams: u8, remaining_bytes: u64) -> u8 {
+    if remaining_bytes < SMB_MULTISTREAM_MIN_BYTES {
+        return 0;
+    }
+    parallel_streams.clamp(1, SMB_MAX_PARALLEL_STREAMS) - 1
+}
+
+async fn close_auxiliary_readers(readers: Vec<(Client, Arc<smb::File>)>) {
+    join_all(readers.into_iter().map(|(client, file)| async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), file.close()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+    }))
+    .await;
 }
 
 /// Computes bounded per-stream in-flight request depth so aggregate memory across all parallel
@@ -3015,13 +3105,21 @@ async fn read_full_chunk_smb_timed(
     })?
 }
 
+/// Spreads consecutive chunks evenly over all open streams.
+#[must_use]
+fn stream_index(offset: u64, chunk_bytes: usize, streams: usize) -> usize {
+    usize::try_from(offset / chunk_bytes.max(1) as u64 % streams.max(1) as u64).unwrap_or(0)
+}
+
 /// Adaptive Large-MTU ordered reader (used by both `read_file_to_local_with_progress` and
 /// `compute_remote_sha256_with_progress`): performs a 1-credit `64 KiB` warmup read + bounded
 /// timeout-guarded Large-MTU probe starting at `initial_offset`, then pipelines ordered reads
-/// across an up-to-16 MiB window with automatic fallback to `64 KiB`.
+/// across an up-to-16 MiB window, spread over `file` and all `auxiliary` streams, with automatic
+/// fallback to `64 KiB`.
 #[allow(clippy::too_many_arguments)]
 async fn stream_smb_file_adaptive_reads_from<S: OrderedChunkSink>(
     file: &Arc<smb::File>,
+    auxiliary: &[(Client, Arc<smb::File>)],
     initial_offset: u64,
     known_len: Option<u64>,
     adaptive_large_mtu: bool,
@@ -3101,15 +3199,27 @@ async fn stream_smb_file_adaptive_reads_from<S: OrderedChunkSink>(
         }
     }
 
-    let effective_depth = per_stream_pipeline_depth(effective_chunk, 1);
-    let file_ref = file;
+    let streams: Vec<&Arc<smb::File>> = std::iter::once(file)
+        .chain(auxiliary.iter().map(|(_, aux_file)| aux_file))
+        .collect();
+    let per_stream_depth =
+        per_stream_pipeline_depth(effective_chunk, u8::try_from(streams.len()).unwrap_or(1));
+    let effective_depth = per_stream_depth * streams.len();
+    debug!(
+        path = %win_rel,
+        effective_chunk_bytes = effective_chunk,
+        active_streams = streams.len(),
+        per_stream_depth,
+        start_offset,
+        "Streaming SMB3 read"
+    );
     run_pipelined_ordered_reads_from(
         start_offset,
         known_len,
         effective_chunk,
         effective_depth,
         |offset, len| {
-            let f = Arc::clone(file_ref);
+            let f = Arc::clone(streams[stream_index(offset, effective_chunk, streams.len())]);
             async move { read_full_chunk_smb_timed(f, offset, len, win_rel, io_timeout).await }
         },
         sink,
@@ -3424,6 +3534,15 @@ fn make_create_new_write_shared() -> FileCreateArgs {
                 .with_synchronize(true),
         )
         .with_share_access(ShareAccessFlags::new().with_read(true).with_write(true))
+}
+
+fn make_open_read() -> FileCreateArgs {
+    FileCreateArgs::make_open_existing(
+        FileAccessMask::new()
+            .with_file_read_data(true)
+            .with_file_read_attributes(true)
+            .with_synchronize(true),
+    )
 }
 
 /// Opens an already-created upload target from an auxiliary parallel SMB3 connection for striping.
@@ -4580,5 +4699,21 @@ mod smb3_tests {
         assert_eq!(r3_gen, 2);
         assert_eq!(*slot.get().await, 201);
         assert_eq!(*closed_ids.lock().unwrap(), vec![100, 200]);
+    }
+
+    #[test]
+    fn parallel_reads_use_all_streams_from_eight_mebibytes() {
+        assert_eq!(auxiliary_read_streams(2, SMB_MULTISTREAM_MIN_BYTES - 1), 0);
+        assert_eq!(auxiliary_read_streams(2, SMB_MULTISTREAM_MIN_BYTES), 1);
+        assert_eq!(auxiliary_read_streams(0, u64::MAX), 0);
+        assert_eq!(auxiliary_read_streams(1, u64::MAX), 0);
+        assert_eq!(auxiliary_read_streams(9, u64::MAX), 3);
+
+        let mib = 1024 * 1024;
+        let order: Vec<usize> = (0..5_u64)
+            .map(|chunk| stream_index(chunk * mib + 7, 1024 * 1024, 2))
+            .collect();
+        assert_eq!(order, [0, 1, 0, 1, 0]);
+        assert_eq!(stream_index(5 * mib, 1024 * 1024, 1), 0);
     }
 }

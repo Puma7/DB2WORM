@@ -3578,18 +3578,18 @@ fn observed_tailscale_link_state_roundtrips_and_handles_missing_or_corrupt() {
 
     let state = ObservedTailscaleLinkState {
         checked_at_utc: Utc::now(),
-        target_ip: "100.65.162.80".to_string(),
-        target_peer_hostname: Some("DiskstationSKL".to_string()),
-        link_mode_label: "Direct (94.134.156.254:41641)".to_string(),
+        target_ip: "100.64.0.10".to_string(),
+        target_peer_hostname: Some("backup-nas".to_string()),
+        link_mode_label: "Direct (203.0.113.25:41641)".to_string(),
         is_direct: true,
         is_relayed: false,
         derp_region: None,
-        direct_endpoint: Some("94.134.156.254:41641".to_string()),
+        direct_endpoint: Some("203.0.113.25:41641".to_string()),
         require_direct_link: true,
     };
     save_observed_tailscale_link_state(dir.path(), &state);
     let loaded = load_observed_tailscale_link_state(dir.path()).expect("state loaded");
-    assert_eq!(loaded.target_ip, "100.65.162.80");
+    assert_eq!(loaded.target_ip, "100.64.0.10");
     assert!(loaded.is_direct);
     assert!(!loaded.is_relayed);
     assert!(loaded.require_direct_link);
@@ -3598,10 +3598,10 @@ fn observed_tailscale_link_state_roundtrips_and_handles_missing_or_corrupt() {
     let mut matching_cfg = DaemonConfig {
         data_dir: dir.path().to_path_buf(),
         network_profile: NetworkProfile::TailscaleStrict,
-        tailscale_target_ip: Some("100.65.162.80".to_string()),
+        tailscale_target_ip: Some("100.64.0.10".to_string()),
         ..Default::default()
     };
-    matching_cfg.storage.smb_unc = Some(r"\\100.65.162.80\sqlbackup".to_string());
+    matching_cfg.storage.smb_unc = Some(r"\\100.64.0.10\sqlbackup".to_string());
     assert!(load_observed_tailscale_link_state_for_config(&matching_cfg).is_some());
 
     let mut other_ip_cfg = matching_cfg.clone();
@@ -3712,4 +3712,47 @@ async fn transport_badge_follows_a_running_upload() {
         with_live_transport_badge(&backend, None, async { 8 }).await,
         8
     );
+}
+
+#[tokio::test]
+async fn network_path_follows_the_link_during_an_upload() {
+    let coord = crate::JobCoordinator::new();
+    let op = OperationId::new();
+    coord.record_job_entry(
+        op,
+        crate::BackgroundJobStatus::new_queued(
+            op,
+            crate::ScheduledAction::FullRegular,
+            None,
+            None,
+            true,
+        ),
+    );
+    let progress = coord.make_progress_handle(op, crate::JobCancelHandle::new());
+    progress.set_network_path(Some("DERP Relay (fra)".to_string()), true);
+    let status = || coord.job_status_with_live_stats(&op.to_string()).unwrap();
+    let direct = AtomicBool::new(false);
+    let observe = || async {
+        direct
+            .load(Ordering::SeqCst)
+            .then(|| TailscaleLinkMode::Direct {
+                endpoint: "203.0.113.25:41641".to_string(),
+            })
+    };
+    let upload = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(status().network_relayed);
+        direct.store(true, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!status().network_relayed);
+        7
+    };
+    let interval = std::time::Duration::from_millis(50);
+    let (out, label) = with_live_network_path(Some(&progress), interval, observe, upload).await;
+    assert_eq!(out, 7);
+    assert_eq!(label.as_deref(), Some("Direct (203.0.113.25:41641)"));
+
+    // Without an observation the caller keeps the path of the check before the job.
+    let (_, label) = with_live_network_path(None, interval, || async { None }, async {}).await;
+    assert_eq!(label, None);
 }

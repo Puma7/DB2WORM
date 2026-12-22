@@ -1440,16 +1440,21 @@ pub async fn replay_pending_uploads_filtered(
             }
             let upload_started = Instant::now();
             let progress_cb = make_transfer_progress_callback(progress, replay_label);
-            let upload_res = with_live_transport_badge(
-                backend,
+            let (upload_res, _) = with_live_network_path(
                 progress,
-                upload_backup_atomic_with_progress(
+                NETWORK_PATH_INTERVAL,
+                || observe_network_path(cfg),
+                with_live_transport_badge(
                     backend,
-                    &cfg.storage.subdir,
-                    &local_archive_path,
-                    &manifest,
-                    &upload_opts,
-                    progress_cb,
+                    progress,
+                    upload_backup_atomic_with_progress(
+                        backend,
+                        &cfg.storage.subdir,
+                        &local_archive_path,
+                        &manifest,
+                        &upload_opts,
+                        progress_cb,
+                    ),
                 ),
             )
             .await;

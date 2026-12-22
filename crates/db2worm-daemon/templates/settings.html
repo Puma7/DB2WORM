@@ -1152,7 +1152,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div class="field">
             <label class="field-label" for="lzlab_audit_threads">
               {% if is_de %}Audit-Threads <code>--audit-threads</code> (optional){% else %}Audit Threads <code>--audit-threads</code> (optional){% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl paralleler Threads für LZLab-Prüfungen. Auto richtet sich nach den CPU-Kernen und der RAM-Obergrenze.{% else %}Parallel threads used during LZLab audit verification passes. Auto follows the CPU cores and the RAM ceiling.{% endif %}">?</span>
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl paralleler Threads für LZLab-Prüfungen. Auto nimmt so viele wie beim Packen, begrenzt durch die RAM-Obergrenze.{% else %}Parallel threads used during LZLab audit verification passes. Auto uses as many as for packing, limited by the RAM ceiling.{% endif %}">?</span>
             </label>
             <select id="lzlab_audit_threads" name="lzlab_audit_threads">
               <option value=""{% if cfg_lzlab_audit_threads.is_empty() %} selected{% endif %}>{% if is_de %}Auto (Empfohlen · {% if !cfg_lzlab_max_memory_mib.is_empty() %}bis zu {% endif %}{{ lzlab_auto_threads }} Threads){% else %}Auto (Recommended · {% if !cfg_lzlab_max_memory_mib.is_empty() %}up to {% endif %}{{ lzlab_auto_threads }} threads){% endif %}</option>

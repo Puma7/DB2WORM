@@ -2362,6 +2362,12 @@ pub async fn generate_support_bundle(
 
     let mut redactor = SupportRedactor::new();
     redactor.seed_from_config(cfg);
+    // Tailscale messages name the storage peer by its own host name, which no setting contains.
+    if let Some(peer) = crate::pipeline::load_observed_tailscale_link_state(&cfg.data_dir)
+        .and_then(|state| state.target_peer_hostname)
+    {
+        let _ = redactor.alias_host(&peer);
+    }
 
     // Pre-seed catalog DB names, standby DB names, live-job discovered DBs (e.g. first-ever
     // `AllNonSystem` run), pending uploads, and restore tests BEFORE redacting any diagnostic text!
@@ -4100,5 +4106,46 @@ mod tests {
             "unexpected sanitized watcher problem: {}",
             ws.problems[0]
         );
+    }
+
+    #[tokio::test]
+    async fn bundle_replaces_the_tailscale_name_of_the_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        crate::pipeline::save_observed_tailscale_link_state(
+            dir.path(),
+            &crate::pipeline::ObservedTailscaleLinkState {
+                checked_at_utc: Utc::now(),
+                target_ip: "100.64.0.10".to_string(),
+                target_peer_hostname: Some("SecretVaultNas".to_string()),
+                link_mode_label: "DERP Relay (fra)".to_string(),
+                is_direct: false,
+                is_relayed: true,
+                derp_region: Some("fra".to_string()),
+                direct_endpoint: None,
+                require_direct_link: false,
+            },
+        );
+        CatalogStore::open(&dir.path().join("catalog.db"))
+            .unwrap()
+            .record_audit_event(&db2worm_core::AuditEvent::success(
+                OperationId::new(),
+                "network_gate.warning",
+                "Tailscale target peer 'SecretVaultNas' (100.64.0.10) is relayed",
+            ))
+            .unwrap();
+        let bundle = generate_support_bundle(
+            &cfg,
+            &dir.path().join("db2worm.toml"),
+            None,
+            &SupportBundleOptions::default(),
+        )
+        .await;
+        let bundle = serde_json::to_string(&bundle).unwrap();
+        assert!(bundle.contains("Tailscale target peer 'HOST_"), "{bundle}");
+        assert!(!bundle.to_lowercase().contains("secretvaultnas"));
     }
 }
