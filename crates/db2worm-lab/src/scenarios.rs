@@ -499,6 +499,7 @@ impl LabSandbox {
                 sb.entries.insert(
                     "nightly-hotspare::eazybusiness".to_string(),
                     StandbyDbState {
+                        requires_absent_target: false,
                         task_id: "nightly-hotspare".to_string(),
                         source_key: "eazybusiness".to_string(),
                         source_database: "eazybusiness".to_string(),
@@ -532,6 +533,7 @@ impl LabSandbox {
                 sb.entries.insert(
                     "nightly-hotspare::ERP_Finance".to_string(),
                     StandbyDbState {
+                        requires_absent_target: false,
                         task_id: "nightly-hotspare".to_string(),
                         source_key: "ERP_Finance".to_string(),
                         source_database: "ERP_Finance".to_string(),
@@ -1575,6 +1577,7 @@ impl LabSandbox {
         store.entries.insert(
             key,
             StandbyDbState {
+                requires_absent_target: false,
                 task_id,
                 source_key: db_name.clone(),
                 source_database: db_name.clone(),

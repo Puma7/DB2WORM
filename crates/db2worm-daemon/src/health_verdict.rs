@@ -937,6 +937,11 @@ fn judge_incidents(
     }
 }
 
+/// Whether the last watcher report is too old to say anything.
+pub(crate) fn is_watcher_silent(checked_at_utc: DateTime<Utc>, now_utc: DateTime<Utc>) -> bool {
+    now_utc - checked_at_utc > Duration::days(WATCHER_SILENT_DAYS)
+}
+
 fn judge_storage(
     facts: &HealthFacts<'_>,
     now_utc: DateTime<Utc>,
@@ -944,9 +949,10 @@ fn judge_storage(
     found: &mut Findings,
 ) {
     // An old report says nothing about the backups of today, whether it was good or bad.
-    let is_silent =
-        |checked: DateTime<Utc>| now_utc - checked > Duration::days(WATCHER_SILENT_DAYS);
-    if let Some(watch) = facts.watcher.filter(|w| is_silent(w.checked_at_utc)) {
+    if let Some(watch) = facts
+        .watcher
+        .filter(|w| is_watcher_silent(w.checked_at_utc, now_utc))
+    {
         let day = clock.day(watch.checked_at_utc);
         found.add(
             HealthLevel::Warning,

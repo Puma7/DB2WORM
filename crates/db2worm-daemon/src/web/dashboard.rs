@@ -430,6 +430,9 @@ pub(super) async fn dashboard_handler(
         ),
     };
 
+    let watcher_silent = watcher_snap.as_ref().is_some_and(|ws| {
+        crate::health_verdict::is_watcher_silent(ws.checked_at_utc, chrono::Utc::now())
+    });
     let (
         watcher_present,
         watcher_healthy,
@@ -520,6 +523,7 @@ pub(super) async fn dashboard_handler(
         hotspare_checkdb_state,
         watcher_present,
         watcher_healthy,
+        watcher_silent,
         watcher_checked_at,
         watcher_manifests_total,
         watcher_problems_count,

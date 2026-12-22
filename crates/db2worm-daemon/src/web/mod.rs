@@ -1566,6 +1566,7 @@ struct DashboardTemplate {
     hotspare_checkdb_state: String,
     watcher_present: bool,
     watcher_healthy: bool,
+    watcher_silent: bool,
     watcher_checked_at: String,
     watcher_manifests_total: usize,
     watcher_problems_count: usize,

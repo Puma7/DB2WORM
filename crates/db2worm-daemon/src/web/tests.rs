@@ -3461,3 +3461,27 @@ async fn a_database_can_stay_without_a_backup_on_purpose() {
     .await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn an_old_watcher_report_is_not_shown_as_ok() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let data_dir = state.config_snapshot().data_dir;
+    std::fs::create_dir_all(&data_dir).unwrap();
+    for (days_ago, badge) in [(0, "OK"), (4, "Old report")] {
+        let report = serde_json::json!({
+            "checked_at_utc": Utc::now() - chrono::Duration::days(days_ago),
+            "healthy": true,
+        });
+        std::fs::write(data_dir.join("watcher_status.json"), report.to_string()).unwrap();
+        let page = reqwest::get(format!("{base}/?lang=en"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let details = page.split("id=\"watcher-details\"").nth(1).unwrap();
+        let shown = details.split("class=\"badge").nth(1).unwrap();
+        assert!(shown.split("</span>").next().unwrap().contains(badge));
+    }
+    handle.abort();
+}
