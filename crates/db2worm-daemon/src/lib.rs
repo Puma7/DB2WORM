@@ -6,6 +6,7 @@ pub mod discovery;
 pub mod doctor;
 pub mod executor;
 pub mod jobs;
+pub mod lanes;
 pub mod metrics;
 pub mod pipeline;
 pub mod producers;
@@ -96,6 +97,7 @@ pub use jobs::{
     render_backup_filename, slugify_id, validate_db_password_env_name,
     validate_multi_server_config, validate_multi_server_config_with_lzlab,
 };
+pub use lanes::{ExclusiveGuard, ExecutionLanes, Lane, LogDeferral};
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, escape_prometheus_label, render_prometheus_metrics};
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY,
@@ -636,9 +638,20 @@ pub struct JobProgressHandle {
     op_id: OperationId,
     jobs: Arc<Mutex<HashMap<String, BackgroundJobStatus>>>,
     cancel: JobCancelHandle,
+    log_deferral: Option<LogDeferral>,
 }
 
 impl JobProgressHandle {
+    fn with_log_deferral(mut self, deferral: Option<LogDeferral>) -> Self {
+        self.log_deferral = deferral;
+        self
+    }
+
+    /// Set for LOG backups in their own lane: busy databases are left out and repeated later.
+    pub(crate) fn log_deferral(&self) -> Option<&LogDeferral> {
+        self.log_deferral.as_ref()
+    }
+
     #[must_use]
     pub fn cancel_handle(&self) -> &JobCancelHandle {
         &self.cancel
@@ -1019,7 +1032,7 @@ pub struct DisasterStorageOverride {
 /// Daemon-owned background job coordinator (#13, #60, #61, #62, #88, #104, #124):
 /// - Owns manual & scheduled backup jobs (legacy & named `[[jobs]]`), standby syncs, and operator
 ///   tasks so closing a browser tab never aborts an active run.
-/// - Serializes execution on `execution_lock`, atomically coalesces duplicate queued `(scope, action)`
+/// - Runs jobs in the [`ExecutionLanes`] (heavy work one by one, LOG backups beside it), atomically coalesces duplicate queued `(scope, action)`
 ///   dispatches, and prevents overlapping FULL/DIFF/RestoreTest jobs from stacking behind an active run.
 /// - Tracks live phases, active DBs, subprocess PIDs, staging byte progress, and safe operator cancellation.
 /// - Caps retained job statuses (256) with O(1) lookup, panic-safe RAII `running_count`/key release,
@@ -1027,7 +1040,9 @@ pub struct DisasterStorageOverride {
 /// - Exposes last scheduler tick timestamp and running job count to `/health`.
 /// - Drains in-flight jobs cleanly on `SIGINT`/`SIGTERM` shutdown.
 pub struct JobCoordinator {
-    execution_lock: Arc<tokio::sync::Mutex<()>>,
+    lanes: ExecutionLanes,
+    /// LOG runs that already have a repetition waiting for a busy database.
+    pending_log_repeats: Arc<Mutex<HashSet<String>>>,
     jobs: Arc<Mutex<HashMap<String, BackgroundJobStatus>>>,
     job_order: Mutex<VecDeque<String>>,
     queued_keys: Arc<Mutex<HashMap<String, OperationId>>>,
@@ -1064,7 +1079,8 @@ impl JobCoordinator {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            execution_lock: Arc::new(tokio::sync::Mutex::new(())),
+            lanes: ExecutionLanes::default(),
+            pending_log_repeats: Arc::new(Mutex::new(HashSet::new())),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             job_order: Mutex::new(VecDeque::new()),
             queued_keys: Arc::new(Mutex::new(HashMap::new())),
@@ -1080,8 +1096,8 @@ impl JobCoordinator {
     }
 
     #[must_use]
-    pub fn execution_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(&self.execution_lock)
+    pub fn lanes(&self) -> &ExecutionLanes {
+        &self.lanes
     }
 
     pub fn mark_shutting_down(&self) {
@@ -1223,7 +1239,7 @@ impl JobCoordinator {
     /// Requests safe cancellation of a queued or running job.
     ///
     /// Refuses cancellation when an irreplaceable non-copy-only `BACKUP LOG` is in flight so LSN
-    /// chains are never broken. Queued jobs cancel immediately without acquiring `execution_lock`.
+    /// chains are never broken. Queued jobs cancel immediately without entering a lane.
     pub fn cancel_job(&self, id: &str, catalog: &Mutex<CatalogStore>) -> CancelJobOutcome {
         let key = id.trim();
         let cancel_opt = self
@@ -1389,6 +1405,7 @@ impl JobCoordinator {
             op_id,
             jobs: Arc::clone(&self.jobs),
             cancel,
+            log_deferral: None,
         }
     }
 
@@ -1593,7 +1610,10 @@ impl JobCoordinator {
             None,
             cancel_handle.clone(),
         );
-        let exec_lock = Arc::clone(&self.execution_lock);
+        let lanes = self.lanes.clone();
+        let lane = backup_lane(action, false);
+        let deferral = (lane == Lane::Log).then(|| LogDeferral::new(lanes.clone()));
+        let progress = progress.with_log_deferral(deferral.clone());
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
@@ -1609,7 +1629,7 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
-                g = exec_lock.lock() => g,
+                g = lanes.enter(lane) => g,
             };
             if cancel_handle.is_cancelled() {
                 state.coordinator.mark_cancelled_before_start(op_id, action);
@@ -1645,6 +1665,9 @@ impl JobCoordinator {
             run_guard.mark_completed();
             drop(_guard);
             drop(run_guard);
+            if let Some(deferral) = deferral {
+                repeat_log_when_free(Arc::clone(&state), None, deferral);
+            }
             if trigger_standby && !state.coordinator.is_shutting_down() {
                 let fresh_cfg = state.config_snapshot();
                 for rt in fresh_cfg.restore_tasks.iter().filter(|t| {
@@ -1668,7 +1691,7 @@ impl JobCoordinator {
         op_id
     }
 
-    /// Spawns a daemon-owned named `[[jobs]]` execution serialized on `execution_lock`, tracked in
+    /// Spawns a daemon-owned named `[[jobs]]` execution in its [`Lane`], tracked in
     /// `/jobs/{id}`, `/api/jobs`, & `/health`, and drained cleanly on shutdown (#88).
     pub fn spawn_named_job(
         &self,
@@ -1721,7 +1744,10 @@ impl JobCoordinator {
             None,
             cancel_handle.clone(),
         );
-        let exec_lock = Arc::clone(&self.execution_lock);
+        let lanes = self.lanes.clone();
+        let lane = named_job_lane(&state.config_snapshot(), &job_id, action);
+        let deferral = (lane == Lane::Log).then(|| LogDeferral::new(lanes.clone()));
+        let progress = progress.with_log_deferral(deferral.clone());
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
@@ -1737,7 +1763,7 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
-                g = exec_lock.lock() => g,
+                g = lanes.enter(lane) => g,
             };
             if cancel_handle.is_cancelled() {
                 state.coordinator.mark_cancelled_before_start(op_id, action);
@@ -1770,6 +1796,9 @@ impl JobCoordinator {
             run_guard.mark_completed();
             drop(_guard);
             drop(run_guard);
+            if let Some(deferral) = deferral {
+                repeat_log_when_free(Arc::clone(&state), Some(job_id.clone()), deferral);
+            }
             if trigger_standby && !state.coordinator.is_shutting_down() {
                 let fresh_cfg = state.config_snapshot();
                 for rt in fresh_cfg.restore_tasks.iter().filter(|t| {
@@ -1797,8 +1826,8 @@ impl JobCoordinator {
         op_id
     }
 
-    /// Spawns a daemon-owned one-time Disaster Recovery restore (Wizard 3) serialized on
-    /// `execution_lock`, tracked in `/jobs/{id}` & `/health`, and drained cleanly on shutdown.
+    /// Spawns a daemon-owned one-time Disaster Recovery restore (Wizard 3) in the
+    /// emergency lane, tracked in `/jobs/{id}` & `/health`, and drained cleanly on shutdown.
     pub fn spawn_disaster_restore(
         &self,
         state: Arc<AppState>,
@@ -1852,7 +1881,8 @@ impl JobCoordinator {
         let progress = self.make_progress_handle(op_id, cancel_handle.clone());
         let mut run_guard =
             self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
-        let exec_lock = Arc::clone(&self.execution_lock);
+        let lanes = self.lanes.clone();
+        let lane = Lane::Emergency;
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
@@ -1872,7 +1902,7 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
-                g = exec_lock.lock() => g,
+                g = lanes.enter(lane) => g,
             };
             if cancel_handle.is_cancelled() {
                 state
@@ -1993,7 +2023,7 @@ impl JobCoordinator {
     }
 
     /// Spawns a daemon-owned Warm-Standby incremental sync & isolated `DBCC CHECKDB` task
-    /// serialized on `execution_lock`, tracked in `/jobs/{id}` & `/health`, and drained on shutdown.
+    /// serialized in the heavy lane, tracked in `/jobs/{id}` & `/health`, and drained on shutdown.
     pub fn spawn_standby_task(
         &self,
         state: Arc<AppState>,
@@ -2033,7 +2063,8 @@ impl JobCoordinator {
             Some(task_norm),
             cancel_handle.clone(),
         );
-        let exec_lock = Arc::clone(&self.execution_lock);
+        let lanes = self.lanes.clone();
+        let lane = Lane::Heavy;
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
@@ -2053,7 +2084,7 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
-                g = exec_lock.lock() => g,
+                g = lanes.enter(lane) => g,
             };
             if cancel_handle.is_cancelled() {
                 state
@@ -2107,7 +2138,7 @@ impl JobCoordinator {
     }
 
     /// Spawns a custom daemon-owned operation (e.g., emergency failover promote, WORM catalog
-    /// reconstruction, or Guided Cutover) serialized on `execution_lock`, tracked in `/jobs/{id}`
+    /// reconstruction, or Guided Cutover) that needs all lanes, tracked in `/jobs/{id}`
     /// & `/health`, and drained cleanly on shutdown (#124, #126).
     pub fn spawn_serialized_task<F, Fut>(
         &self,
@@ -2120,8 +2151,8 @@ impl JobCoordinator {
         F: FnOnce(Arc<AppState>, OperationId) -> Fut + Send + 'static,
         Fut: Future<Output = ActionRunSummary> + Send + 'static,
     {
-        let lock = Some(Arc::clone(&self.execution_lock));
-        self.spawn_control_task(state, action, dedup_key, lock, task_fn)
+        let lanes = Some(self.lanes.clone());
+        self.spawn_control_task(state, action, dedup_key, lanes, task_fn)
     }
 
     /// Like [`Self::spawn_serialized_task`], but starts at once instead of queueing behind running
@@ -2145,7 +2176,7 @@ impl JobCoordinator {
         state: Arc<AppState>,
         action: ScheduledAction,
         dedup_key: String,
-        lock: Option<Arc<tokio::sync::Mutex<()>>>,
+        exclusive_lanes: Option<ExecutionLanes>,
         task_fn: F,
     ) -> OperationId
     where
@@ -2176,8 +2207,8 @@ impl JobCoordinator {
                     return;
                 }
                 g = async {
-                    match lock {
-                        Some(lock) => Some(lock.lock_owned().await),
+                    match exclusive_lanes {
+                        Some(lanes) => Some(lanes.exclusive().await),
                         None => None,
                     }
                 } => g,
@@ -2228,7 +2259,8 @@ impl JobCoordinator {
         let progress = self.make_progress_handle(op_id, cancel_handle.clone());
         let mut run_guard =
             self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
-        let exec_lock = Arc::clone(&self.execution_lock);
+        let lanes = self.lanes.clone();
+        let lane = Lane::Heavy;
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {
@@ -2244,7 +2276,7 @@ impl JobCoordinator {
                     run_guard.mark_completed();
                     return;
                 }
-                g = exec_lock.lock() => g,
+                g = lanes.enter(lane) => g,
             };
             if cancellable && cancel_handle.is_cancelled() {
                 state.coordinator.mark_cancelled_before_start(op_id, action);
@@ -2372,6 +2404,83 @@ async fn persist_scheduled_runs(state: &Arc<AppState>, runs: &Arc<Mutex<Schedule
 }
 
 /// Dispatches one scheduled backup and notes it in the journal of unfinished runs.
+/// LOG backups run beside heavy work. A job with OS scripts keeps the old order, because its scripts
+/// may mount or stop something that a running FULL of the same job needs.
+fn backup_lane(action: ScheduledAction, has_os_scripts: bool) -> Lane {
+    if action == ScheduledAction::Log && !has_os_scripts {
+        Lane::Log
+    } else {
+        Lane::Heavy
+    }
+}
+
+fn named_job_lane(cfg: &DaemonConfig, job_id: &str, action: ScheduledAction) -> Lane {
+    let is_set = |script: &Option<String>| script.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_os_scripts = cfg
+        .jobs
+        .iter()
+        .find(|j| j.id.eq_ignore_ascii_case(job_id.trim()))
+        .is_some_and(|j| {
+            j.scripts.enabled
+                && (is_set(&j.scripts.before_backup_script)
+                    || is_set(&j.scripts.after_backup_script))
+        });
+    backup_lane(action, has_os_scripts)
+}
+
+/// Repeats a LOG run for the databases that a longer job was using, as soon as they are free.
+fn repeat_log_when_free(state: Arc<AppState>, job_id: Option<String>, deferral: LogDeferral) {
+    if deferral.is_empty() {
+        return;
+    }
+    let key = job_id
+        .as_deref()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !state
+        .coordinator
+        .pending_log_repeats
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key.clone())
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let coordinator = &state.coordinator;
+        tokio::select! {
+            () = deferral.wait_until_free() => {}
+            () = wait_for_shutdown_flag(&coordinator.shutting_down, &coordinator.shutdown_notify) => {}
+        }
+        coordinator
+            .pending_log_repeats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        if coordinator.is_shutting_down()
+            || validate_action_for_mode(state.config_snapshot().mode, ScheduledAction::Log).is_err()
+        {
+            return;
+        }
+        match job_id {
+            // A job that was deleted or paused meanwhile stays quiet.
+            Some(id) => {
+                if state
+                    .config_snapshot()
+                    .jobs
+                    .iter()
+                    .any(|j| j.enabled && j.id.eq_ignore_ascii_case(id.trim()))
+                {
+                    coordinator.spawn_named_job(Arc::clone(&state), id, ScheduledAction::Log);
+                }
+            }
+            None => {
+                coordinator.spawn_action(Arc::clone(&state), ScheduledAction::Log);
+            }
+        }
+    });
+}
+
 fn dispatch_scheduled_run(
     state: &Arc<AppState>,
     runs: &Mutex<ScheduledRuns>,
@@ -2544,7 +2653,7 @@ pub async fn run_daemon_server_with_ready(
     }
 
     // Run stale restore-test/standby_work & orphaned FULL/DIFF staging cleanup & old catalog pruning
-    // off the startup path, serialized under `execution_lock` so cleanup NEVER races with an active job (#102, #104, #124).
+    // off the startup path, holding all lanes so cleanup NEVER races with an active job (#102, #104, #124).
     let custom_staging_roots: Vec<PathBuf> = state
         .config_snapshot()
         .jobs
@@ -2553,7 +2662,7 @@ pub async fn run_daemon_server_with_ready(
         .collect();
     let prune_state = Arc::clone(&state);
     tokio::spawn(async move {
-        let _exec_guard = prune_state.coordinator.execution_lock().lock_owned().await;
+        let _exec_guard = prune_state.coordinator.lanes().exclusive().await;
         let prune_state_blocking = Arc::clone(&prune_state);
         let _ = tokio::task::spawn_blocking(move || {
             let cleaned = cleanup_stale_staging_dirs(&cleanup_data_dir, &custom_staging_roots);
@@ -2741,8 +2850,14 @@ pub async fn run_daemon_server_with_ready(
                         let maint_state = Arc::clone(&sched_state);
                         let maint_dir = cfg_snap.data_dir.clone();
                         tokio::spawn(async move {
-                            let _exec_guard =
-                                maint_state.coordinator.execution_lock().lock_owned().await;
+                            // Waits for an idle moment instead of queueing in front of backups.
+                            let _exec_guard = loop {
+                                if let Some(guard) = maint_state.coordinator.lanes().try_exclusive()
+                                {
+                                    break guard;
+                                }
+                                tokio::time::sleep(Duration::from_secs(20)).await;
+                            };
                             let maint_blocking = Arc::clone(&maint_state);
                             let _ = tokio::task::spawn_blocking(move || {
                                 crate::updater::cleanup_stale_update_downloads(&maint_dir);
@@ -2887,8 +3002,7 @@ mod watermark_tests {
             CatalogStore::open_in_memory().unwrap(),
             dir.path().join("db2worm.toml"),
         ));
-        let exec_lock = state.coordinator.execution_lock();
-        let busy = exec_lock.lock().await;
+        let busy = state.coordinator.lanes().exclusive().await;
         let runs = Arc::new(Mutex::new(ScheduledRuns::default()));
         let now = Utc::now();
         dispatch_scheduled_run(

@@ -1501,7 +1501,7 @@ pub(super) async fn run_backup_job_handler(
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
-    // Route through JobCoordinator so execution_lock, /jobs/{id}, /health running_jobs,
+    // Route through JobCoordinator so lanes, /jobs/{id}, /health running_jobs,
     // graceful shutdown drain, and OperationId stay unified (#88).
     let op_id =
         state

@@ -9,7 +9,8 @@ use crate::config::DaemonConfig;
 
 /// Persists the pruned `daemon_alert_state.json`. Call with the full configuration, not with the
 /// per-job copy that carries synthetic `databases`.
-pub(crate) fn prune_orphaned_alert_scopes(cfg: &DaemonConfig) {
+pub(crate) async fn prune_orphaned_alert_scopes(cfg: &DaemonConfig) {
+    let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let path = cfg.data_dir.join("daemon_alert_state.json");
     if !path.is_file() {
         return;
@@ -68,7 +69,7 @@ mod tests {
         }
     }
 
-    fn remaining(cfg: &DaemonConfig, scopes: &[&str]) -> Vec<String> {
+    async fn remaining(cfg: &DaemonConfig, scopes: &[&str]) -> Vec<String> {
         let path = cfg.data_dir.join("daemon_alert_state.json");
         let mut state = AlertState::default();
         for scope in scopes {
@@ -77,7 +78,7 @@ mod tests {
                 .insert((*scope).to_string(), ScopedIncident::default());
         }
         state.save(&path).unwrap();
-        prune_orphaned_alert_scopes(cfg);
+        prune_orphaned_alert_scopes(cfg).await;
         AlertState::load(&path)
             .unwrap()
             .scoped
@@ -85,8 +86,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn only_incidents_of_active_jobs_survive() {
+    #[tokio::test]
+    async fn only_incidents_of_active_jobs_survive() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = DaemonConfig {
             data_dir: dir.path().to_path_buf(),
@@ -94,11 +95,11 @@ mod tests {
             ..Default::default()
         };
         // No state file: nothing is created.
-        prune_orphaned_alert_scopes(&cfg);
+        prune_orphaned_alert_scopes(&cfg).await;
         assert!(!dir.path().join("daemon_alert_state.json").exists());
 
         // Pure legacy configuration keeps its bare action scopes.
-        assert_eq!(remaining(&cfg, &["Log"]), ["Log"]);
+        assert_eq!(remaining(&cfg, &["Log"]).await, ["Log"]);
 
         cfg.jobs = vec![job("Shop", true), job("off", false)];
         assert_eq!(
@@ -113,11 +114,15 @@ mod tests {
                     "standby:gone:sync",
                     "tailscale.derp",
                 ],
-            ),
+            )
+            .await,
             ["job:shop:Log"]
         );
         cfg.network_profile = NetworkProfile::TailscaleStrict;
-        assert_eq!(remaining(&cfg, &["tailscale.derp"]), ["tailscale.derp"]);
+        assert_eq!(
+            remaining(&cfg, &["tailscale.derp"]).await,
+            ["tailscale.derp"]
+        );
 
         cfg.jobs.clear();
         cfg.restore_tasks = vec![crate::jobs::RestoreMirrorTaskConfig {
@@ -127,10 +132,10 @@ mod tests {
         }];
         let scopes = ["Log", "standby:mirror", "standby:mirror:sync", "standby:x"];
         assert_eq!(
-            remaining(&cfg, &scopes),
+            remaining(&cfg, &scopes).await,
             ["standby:mirror", "standby:mirror:sync"]
         );
         cfg.restore_tasks[0].enabled = false;
-        assert!(remaining(&cfg, &scopes).is_empty());
+        assert!(remaining(&cfg, &scopes).await.is_empty());
     }
 }

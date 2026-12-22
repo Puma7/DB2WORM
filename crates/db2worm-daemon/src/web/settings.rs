@@ -1238,8 +1238,7 @@ pub(super) async fn apply_update_handler(
         }))
         .into_response();
     };
-    let exec_lock = state.coordinator.execution_lock();
-    let Ok(_exec_guard) = exec_lock.try_lock_owned() else {
+    let Some(_exec_guard) = state.coordinator.lanes().try_exclusive() else {
         return Json(serde_json::json!({
             "ok": false,
             "error": format!(
@@ -4488,7 +4487,7 @@ pub(super) async fn cutover_action_handler(
 
     // Dispatch Guided 3-Step Cutover (Option B) onto the daemon-owned JobCoordinator so:
     // - Closing the browser tab never aborts a multi-GB FULL/LOG cutover,
-    // - `running_count` and `execution_lock` protect against shutdown & concurrent updates,
+    // - `running_count` and the exclusive lanes protect against shutdown & concurrent updates,
     // - Named `[[jobs]]` run with `allow_cutover_override = true` in Test mode (#126).
     let cutover_op_id = state.coordinator.spawn_serialized_task(
         Arc::clone(&state),
@@ -6148,7 +6147,7 @@ pub(super) async fn recommend_lzlab_handler(
     let upload_mbps = req.upload_mbps.unwrap_or(0);
 
     // Serialize LZLab calibration against active backups, restores, compression benchmarks,
-    // software updates, and concurrent browser tabs using the shared coordinator execution lock.
+    // software updates, and concurrent browser tabs by taking all coordinator lanes.
     if state.coordinator.is_shutting_down() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -6160,8 +6159,7 @@ pub(super) async fn recommend_lzlab_handler(
         )
             .into_response();
     }
-    let exec_lock = state.coordinator.execution_lock();
-    let Ok(_exec_guard) = exec_lock.try_lock_owned() else {
+    let Some(_exec_guard) = state.coordinator.lanes().try_exclusive() else {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
