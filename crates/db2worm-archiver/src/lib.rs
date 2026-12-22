@@ -1277,6 +1277,26 @@ fn build_temp_archive_path(output_archive: &Path, ext: &str) -> PathBuf {
     parent.join(format!(".db2worm_tmp_{}.{ext}", OperationId::new()))
 }
 
+/// Deletes the temporary files that a killed 7-Zip or LZLab leaves in `dir`. Call it only for a
+/// directory that belongs to a single backup, while nothing is packing there.
+pub fn remove_pack_temp_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            [".lzlab-", ".db2worm_lzlab_", ".db2worm_tmp_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+                && e.file_type().is_ok_and(|t| t.is_file())
+                && std::fs::remove_file(e.path()).is_ok()
+        })
+        .count()
+}
+
 /// Reads a subprocess output pipe up to `max_bytes`, failing with `InvalidData` instead of
 /// buffering unbounded metadata into RAM (#34).
 pub(crate) async fn read_stream_capped<R>(
@@ -1631,6 +1651,26 @@ pub fn find_seven_zip_binary() -> Option<PathBuf> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn only_temporary_pack_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str| std::fs::write(dir.path().join(name), b"x").unwrap();
+        for name in [
+            ".lzlab-17-0.tmp",
+            ".db2worm_lzlab_1.lzl",
+            ".db2worm_tmp_1.7z",
+            ".db2worm_staging.json",
+            "shop_LOG.trn",
+            "shop.lzl",
+        ] {
+            write(name);
+        }
+        std::fs::create_dir(dir.path().join(".lzlab-dir")).unwrap();
+        assert_eq!(super::remove_pack_temp_files(dir.path()), 3);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+        assert_eq!(super::remove_pack_temp_files(&dir.path().join("gone")), 0);
+    }
+
     use db2worm_core::verify_file_sha256;
     use tempfile::tempdir;
 
