@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.27] - 2026-12-22
+
 ### Added
 - **LZLab Profiles `plain` and `utf16` (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, #153):** Both can be chosen in the job form and are part of the compression benchmark. In one SQL Server test they made archives about 5 % smaller than `compact`, which stays the default. They need LZLab 0.9.0, and a hotspare or restore server needs this DB2WORM version or newer. Update it before the first backup with one of them.
 
