@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Installed Version and End of an Update (`db2worm-daemon`):** The header shows the installed version on every page. After "Download, Verify & Install" the page waits for the new version, reloads and says which version runs now and which one ran before. If the old version still answers after five minutes, it says so and names the log.
+- **Check Deletion Protection From the Overview (`db2worm-daemon`):** The hint on the overview starts the check directly. While the NAS has not locked the test file yet, the overview says that the check is running. If the test file can still be deleted afterwards, the hint becomes a warning.
+- **Switch to Production on the Setup Page (`db2worm-daemon`):** The setup page names the switch from test to production as the next step. In the settings it has its own section.
+
+### Changed
+- **Job Form (`db2worm-daemon`):** The form opens at the top of the page and asks for server, databases, time and destination. Everything optional follows below. The database size is labelled as the size before compression, and the form says that DIFF and LOG backups only run in production.
+- **Reserve on the Local Drive (`db2worm-daemon`):** The field "Min Free Local Drive" is now called a reserve and explains that DB2WORM adds the space for the backup itself. The value and its effect are unchanged.
+
+### Fixed
+- **Overview Stayed Yellow After the Tailscale Link Was Direct Again (`db2worm-daemon`):** The relay alert stayed until the next backup. A direct link found by the diagnosis or the storage test now counts at once.
+- **Checkboxes Beside Input Fields (`db2worm-daemon`):** They sat at the height of the labels. They are now on the same line as the inputs.
+
 ## [1.0.0-rc.28] - 2026-12-22
 
 ### Added

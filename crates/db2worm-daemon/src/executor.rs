@@ -168,6 +168,13 @@ pub struct WormProbeState {
     pub target_id: String,
     pub observed_level: WormProtectionLevel,
     pub probed_at_utc: chrono::DateTime<Utc>,
+    /// Some NAS lock a file only minutes after the upload. `false` means the probe came too early
+    /// to say that the target is unprotected. Older files lack the field.
+    #[serde(default)]
+    pub is_conclusive: bool,
+    /// When the follow-up probe after that delay is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_at_utc: Option<chrono::DateTime<Utc>>,
 }
 
 fn load_worm_probe_map(
@@ -193,33 +200,66 @@ pub fn load_observed_worm_level(
     data_dir: &std::path::Path,
     target_id: &str,
 ) -> WormProtectionLevel {
-    let path = data_dir.join("worm_probe_state.json");
-    load_worm_probe_map(&path)
-        .get(target_id)
+    load_worm_probe_state(data_dir, target_id)
         .map_or(WormProtectionLevel::Standard, |s| s.observed_level)
+}
+
+/// The last deletion-protection probe of a target, if there was one.
+#[must_use]
+pub fn load_worm_probe_state(
+    data_dir: &std::path::Path,
+    target_id: &str,
+) -> Option<WormProbeState> {
+    load_worm_probe_map(&data_dir.join("worm_probe_state.json")).remove(target_id)
 }
 
 static WORM_PROBE_STATE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Saves the final result of a probe.
 pub fn save_observed_worm_level(
     data_dir: &std::path::Path,
     target_id: &str,
     level: WormProtectionLevel,
 ) {
+    save_worm_probe_state(
+        data_dir,
+        WormProbeState {
+            target_id: target_id.to_string(),
+            observed_level: level,
+            probed_at_utc: Utc::now(),
+            is_conclusive: true,
+            recheck_at_utc: None,
+        },
+    );
+}
+
+/// Saves that the NAS has not locked the test file yet but may still do so. `recheck_at_utc` is the
+/// time of the scheduled follow-up probe.
+pub(crate) fn save_early_worm_probe(
+    data_dir: &std::path::Path,
+    target_id: &str,
+    recheck_at_utc: Option<chrono::DateTime<Utc>>,
+) {
+    save_worm_probe_state(
+        data_dir,
+        WormProbeState {
+            target_id: target_id.to_string(),
+            observed_level: WormProtectionLevel::Standard,
+            probed_at_utc: Utc::now(),
+            is_conclusive: false,
+            recheck_at_utc,
+        },
+    );
+}
+
+fn save_worm_probe_state(data_dir: &std::path::Path, state: WormProbeState) {
     let _guard = WORM_PROBE_STATE_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let _ = std::fs::create_dir_all(data_dir);
     let path = data_dir.join("worm_probe_state.json");
     let mut map = load_worm_probe_map(&path);
-    map.insert(
-        target_id.to_string(),
-        WormProbeState {
-            target_id: target_id.to_string(),
-            observed_level: level,
-            probed_at_utc: Utc::now(),
-        },
-    );
+    map.insert(state.target_id.clone(), state);
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let tmp = data_dir.join(format!(".worm_probe_state.{}.tmp", OperationId::new()));
         let write_ok = (|| -> std::io::Result<()> {

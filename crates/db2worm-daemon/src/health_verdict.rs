@@ -11,6 +11,7 @@ use db2worm_storage::NasVendorProfile;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
+use crate::executor::WormProbeState;
 use crate::jobs::{DatabaseSelectionMode, ServerRole};
 use crate::local_time::DisplayClock;
 use crate::pipeline::ObservedTailscaleLinkState;
@@ -65,26 +66,64 @@ pub struct HealthFacts<'a> {
     /// Free and required gigabytes when the local drive is too full.
     pub low_disk_gb: Option<(u64, u64)>,
     pub worm_over_quota: bool,
-    pub relayed_nas_link: bool,
-    pub worm_probe_missing: bool,
+    /// Whether the last look at the Tailscale link found a relay. `None` when nobody looked yet.
+    pub nas_link_relayed: Option<bool>,
+    pub worm_check: WormCheck,
     /// `None` when the caller cannot see running jobs.
     pub job_running: Option<bool>,
 }
 
-/// Whether backups take the slow detour over a Tailscale relay.
+/// Whether backups take the slow detour over a Tailscale relay, as far as known.
 #[must_use]
-pub fn relays_nas_traffic(cfg: &DaemonConfig, link: Option<&ObservedTailscaleLinkState>) -> bool {
-    cfg.network_profile == NetworkProfile::TailscaleStrict && link.is_some_and(|l| l.is_relayed)
+pub fn nas_link_relayed(
+    cfg: &DaemonConfig,
+    link: Option<&ObservedTailscaleLinkState>,
+) -> Option<bool> {
+    let link = link.filter(|_| cfg.network_profile == NetworkProfile::TailscaleStrict)?;
+    (link.is_relayed || link.is_direct).then_some(link.is_relayed)
 }
 
-/// Whether the NAS claims to lock files but nobody has checked it yet.
+/// What is known about the deletion protection of a NAS that claims to lock files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WormCheck {
+    /// Confirmed, or the target makes no such claim.
+    Fine,
+    Missing,
+    /// The follow-up check after the lock delay of the NAS is still due.
+    Running,
+    /// The check deleted or overwrote its own test file.
+    Unprotected,
+}
+
+/// Time for the follow-up check itself after the lock delay.
+const WORM_RECHECK_GRACE_MINUTES: i64 = 5;
+
 #[must_use]
-pub fn worm_probe_missing(cfg: &DaemonConfig, observed: WormProtectionLevel) -> bool {
-    matches!(
+pub fn worm_check(
+    cfg: &DaemonConfig,
+    probe: Option<&WormProbeState>,
+    now_utc: DateTime<Utc>,
+) -> WormCheck {
+    let claims_lock = matches!(
         cfg.storage.vendor_profile,
         NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UbiquitiUniFiEnas
-    ) && observed == WormProtectionLevel::Standard
-        && !cfg.is_unused()
+    );
+    if !claims_lock || cfg.is_unused() {
+        return WormCheck::Fine;
+    }
+    match probe {
+        Some(p) if p.observed_level != WormProtectionLevel::Standard => WormCheck::Fine,
+        Some(p) if p.is_conclusive => WormCheck::Unprotected,
+        Some(p)
+            if p.recheck_at_utc.is_some_and(|due| {
+                now_utc < due + Duration::minutes(WORM_RECHECK_GRACE_MINUTES)
+            }) =>
+        {
+            WormCheck::Running
+        }
+        // Never checked, or the follow-up check got lost in a restart.
+        _ => WormCheck::Missing,
+    }
 }
 
 struct Findings {
@@ -111,6 +150,8 @@ impl Findings {
 }
 
 const SHOW_CAUSE: (&str, &str) = ("Ursache ansehen", "Show the cause");
+/// Where the deletion protection of the storage is checked.
+pub(crate) const WORM_TEST_PAGE: &str = "/settings#section-worm-test";
 const FAILURES: &str = "/history?outcome=failure";
 
 /// Judges the whole server.
@@ -710,17 +751,26 @@ fn judge_incidents(
     let test_reported = found.list.iter().any(|f| f.path == FAILURES);
     for scope in facts.alerts.scoped.keys() {
         if scope.starts_with("tailscale.") {
-            if !facts.relayed_nas_link {
-                found.add(
-                    HealthLevel::Warning,
-                    (
-                        "Die Tailscale-Verbindung zum NAS braucht Aufmerksamkeit (Relay oder ablaufende Anmeldung).".to_string(),
-                        "The Tailscale connection to the NAS needs attention (relay or expiring login).".to_string(),
-                    ),
-                    ("Verbindung prüfen", "Check the connection"),
-                    "/settings#tailscale-direct-panel",
-                );
-            }
+            // Only the next job closes the relay alert. A later look at the link knows better.
+            let text = if scope != "tailscale.derp" {
+                (
+                    "Die Tailscale-Anmeldung dieses Servers läuft bald ab.",
+                    "The Tailscale login of this server expires soon.",
+                )
+            } else if facts.nas_link_relayed.is_none() {
+                (
+                    "Die Verbindung zum NAS lief zuletzt über einen Umweg (DERP-Relay).",
+                    "The connection to the NAS last took a detour (DERP relay).",
+                )
+            } else {
+                continue;
+            };
+            found.add(
+                HealthLevel::Warning,
+                (text.0.to_string(), text.1.to_string()),
+                ("Verbindung prüfen", "Check the connection"),
+                "/settings#tailscale-direct-panel",
+            );
             continue;
         }
         // Scopes are `job:<id>:<action>` or a bare action of the plain schedule. Mirrored databases
@@ -815,7 +865,7 @@ fn judge_storage(facts: &HealthFacts<'_>, clock: &DisplayClock, found: &mut Find
             "/settings#section-retention",
         );
     }
-    if facts.relayed_nas_link {
+    if facts.nas_link_relayed == Some(true) {
         found.add(
             HealthLevel::Warning,
             (
@@ -826,17 +876,33 @@ fn judge_storage(facts: &HealthFacts<'_>, clock: &DisplayClock, found: &mut Find
             "/settings#tailscale-direct-panel",
         );
     }
-    if facts.worm_probe_missing {
-        found.add(
+    let protection = match facts.worm_check {
+        WormCheck::Fine => None,
+        WormCheck::Missing => Some((
             HealthLevel::Hint,
-            (
-                "Noch nicht geprüft, ob das NAS die Sicherungen wirklich vor Löschen schützt."
-                    .to_string(),
-                "Not checked yet whether the NAS really protects the backups from deletion."
-                    .to_string(),
-            ),
+            "Noch nicht geprüft, ob das NAS die Sicherungen wirklich vor Löschen schützt.",
+            "Not checked yet whether the NAS really protects the backups from deletion.",
             ("Schutz jetzt prüfen", "Check protection now"),
-            "/settings#section-worm-test",
+        )),
+        WormCheck::Running => Some((
+            HealthLevel::Hint,
+            "Der Löschschutz wird gerade geprüft. Das NAS sperrt Dateien erst nach einigen Minuten, danach steht hier das Ergebnis.",
+            "The deletion protection is being checked. The NAS locks files only after some minutes; the result appears here afterwards.",
+            ("Details ansehen", "Show details"),
+        )),
+        WormCheck::Unprotected => Some((
+            HealthLevel::Warning,
+            "Das NAS schützt die Sicherungen nicht vor Löschen: Die Testdatei ließ sich löschen oder überschreiben.",
+            "The NAS does not protect the backups from deletion: the test file could be deleted or overwritten.",
+            ("Einstellung prüfen", "Check the setting"),
+        )),
+    };
+    if let Some((level, de, en, action)) = protection {
+        found.add(
+            level,
+            (de.to_string(), en.to_string()),
+            action,
+            WORM_TEST_PAGE,
         );
     }
 }
@@ -956,8 +1022,8 @@ mod tests {
                 pending_uploads: 0,
                 low_disk_gb: None,
                 worm_over_quota: false,
-                relayed_nas_link: false,
-                worm_probe_missing: false,
+                nas_link_relayed: None,
+                worm_check: WormCheck::Fine,
                 job_running: Some(false),
             }
         }
@@ -1150,6 +1216,18 @@ mod tests {
             .alert("tailscale.preflight")
             .judge(&cfg);
         assert_eq!(link.level, HealthLevel::Warning);
+        assert!(link.findings[0].text.contains("Anmeldung"));
+
+        // A relay alert stays until the next job, but a direct link seen since then outweighs it.
+        let relayed = Fixture::healthy(&["shop"]).alert("tailscale.derp");
+        for (seen, findings) in [(None, 1), (Some(true), 1), (Some(false), 0)] {
+            let facts = HealthFacts {
+                nas_link_relayed: seen,
+                ..relayed.facts()
+            };
+            let verdict = judge_health(&cfg, &facts, noon(), Locale::De);
+            assert_eq!(verdict.findings.len(), findings, "{seen:?}");
+        }
         let mirror = Fixture::healthy(&["shop"])
             .alert("standby:x:sync")
             .judge(&cfg);
@@ -1183,6 +1261,75 @@ mod tests {
     }
 
     #[test]
+    fn the_link_counts_only_when_its_path_is_known() {
+        let mut cfg = config(&["shop"]);
+        let mut link: ObservedTailscaleLinkState = serde_json::from_value(serde_json::json!({
+            "checked_at_utc": "2026-06-10T11:00:00Z",
+            "target_ip": "100.64.0.10",
+            "link_mode_label": "Idle",
+            "is_direct": false,
+            "is_relayed": false,
+        }))
+        .unwrap();
+        cfg.network_profile = NetworkProfile::TailscaleStrict;
+        assert_eq!(nas_link_relayed(&cfg, None), None);
+        assert_eq!(nas_link_relayed(&cfg, Some(&link)), None);
+        link.is_direct = true;
+        assert_eq!(nas_link_relayed(&cfg, Some(&link)), Some(false));
+        (link.is_direct, link.is_relayed) = (false, true);
+        assert_eq!(nas_link_relayed(&cfg, Some(&link)), Some(true));
+        cfg.network_profile = NetworkProfile::OfflineLan;
+        assert_eq!(nas_link_relayed(&cfg, Some(&link)), None);
+    }
+
+    #[test]
+    fn the_protection_check_tells_early_from_final_results() {
+        let mut cfg = config(&["shop"]);
+        cfg.storage.vendor_profile = NasVendorProfile::SynologyWriteOnce;
+        let probe = |level, is_conclusive, recheck_at_utc| WormProbeState {
+            target_id: "nas".to_string(),
+            observed_level: level,
+            probed_at_utc: at(10, 11, 50),
+            is_conclusive,
+            recheck_at_utc,
+        };
+        let open = WormProtectionLevel::Standard;
+        for (state, expected) in [
+            (None, WormCheck::Missing),
+            // Written by an older version.
+            (Some(probe(open, false, None)), WormCheck::Missing),
+            (
+                Some(probe(open, false, Some(at(10, 11, 56)))),
+                WormCheck::Running,
+            ),
+            // The service was restarted before the follow-up check.
+            (
+                Some(probe(open, false, Some(at(10, 11, 55)))),
+                WormCheck::Missing,
+            ),
+            (Some(probe(open, true, None)), WormCheck::Unprotected),
+            (
+                Some(probe(WormProtectionLevel::Verified, true, None)),
+                WormCheck::Fine,
+            ),
+        ] {
+            assert_eq!(
+                worm_check(&cfg, state.as_ref(), noon()),
+                expected,
+                "{state:?}"
+            );
+        }
+        cfg.storage.vendor_profile = NasVendorProfile::GenericSmb;
+        assert_eq!(worm_check(&cfg, None, noon()), WormCheck::Fine);
+        cfg.storage.vendor_profile = NasVendorProfile::UbiquitiUniFiEnas;
+        assert_eq!(worm_check(&cfg, None, noon()), WormCheck::Missing);
+        assert_eq!(
+            worm_check(&DaemonConfig::default(), None, noon()),
+            WormCheck::Fine
+        );
+    }
+
+    #[test]
     fn storage_and_server_findings_have_their_own_weight() {
         let cfg = config(&["shop"]);
         let mut fx = Fixture::healthy(&["shop"]);
@@ -1209,7 +1356,7 @@ mod tests {
         );
         assert_eq!(
             level(HealthFacts {
-                relayed_nas_link: true,
+                nas_link_relayed: Some(true),
                 ..ok
             }),
             warning
@@ -1223,10 +1370,24 @@ mod tests {
         );
         assert_eq!(
             level(HealthFacts {
-                worm_probe_missing: true,
+                worm_check: WormCheck::Missing,
                 ..ok
             }),
             HealthLevel::Hint
+        );
+        assert_eq!(
+            level(HealthFacts {
+                worm_check: WormCheck::Running,
+                ..ok
+            }),
+            HealthLevel::Hint
+        );
+        assert_eq!(
+            level(HealthFacts {
+                worm_check: WormCheck::Unprotected,
+                ..ok
+            }),
+            warning
         );
         fx.watcher = serde_json::from_value(serde_json::json!({
             "checked_at_utc": "2026-06-10T11:00:00Z",

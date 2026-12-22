@@ -16,7 +16,14 @@
     <li>
       <span class="badge {% if f.is_hint %}badge-info{% else %}badge-warn{% endif %}">{% if f.is_hint %}{% if is_de %}Hinweis{% else %}Note{% endif %}{% else %}{% if is_de %}Achtung{% else %}Attention{% endif %}{% endif %}</span>
       <span class="health-finding-text">{{ f.text }}</span>
+      {% if f.runs_worm_test %}
+      <form method="post" action="/actions/worm-probe?lang={{ lang }}&theme={{ theme }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <button type="submit" class="btn btn-secondary btn-sm" id="run-worm-test" data-tip="{% if is_de %}DB2WORM legt eine kleine Testdatei ab und versucht, sie zu löschen. Vorhandene Sicherungen bleiben unberührt.{% else %}DB2WORM stores a small test file and tries to delete it. Existing backups are not touched.{% endif %}">{{ f.action }}</button>
+      </form>
+      {% else %}
       <a href="{{ f.href }}">{{ f.action }}</a>
+      {% endif %}
     </li>
     {% endfor %}
   </ul>

@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
 use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopback_bind};
 use crate::config_history::list_config_snapshots;
-use crate::executor::load_observed_worm_level;
+use crate::executor::load_worm_probe_state;
 use crate::health_verdict::{
-    HealthFacts, HealthLevel, HealthVerdict, judge_health, relays_nas_traffic, worm_probe_missing,
+    HealthFacts, HealthLevel, HealthVerdict, judge_health, nas_link_relayed, worm_check,
 };
 use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space};
 use crate::local_time::DisplayClock;
@@ -753,10 +753,11 @@ where
             pending_uploads,
             low_disk_gb: host.low_disk_gb(),
             worm_over_quota: worm_proj.estimate.exceeds_total_quota,
-            relayed_nas_link: relays_nas_traffic(cfg, tailscale_link.as_ref()),
-            worm_probe_missing: worm_probe_missing(
+            nas_link_relayed: nas_link_relayed(cfg, tailscale_link.as_ref()),
+            worm_check: worm_check(
                 cfg,
-                load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id),
+                load_worm_probe_state(&cfg.data_dir, &cfg.storage.target_id).as_ref(),
+                now_utc,
             ),
             job_running: None,
         },

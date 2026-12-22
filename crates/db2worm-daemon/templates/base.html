@@ -30,16 +30,20 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%231d4ed8' d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpath fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' d='m9 12 2 2 4-4'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/assets/app.css?v={{ css_version }}" />
 </head>
-<body data-path="{{ current_path }}" data-time-zone="{{ time_zone }}">
+<body data-path="{{ current_path }}" data-time-zone="{{ time_zone }}" data-version="{{ crate::web::APP_VERSION }}">
   <header>
     <div class="header-inner">
       <div class="brand-group">
-        <a class="brand" href="/?lang={{ lang }}&theme={{ theme }}">
+        <a class="brand" aria-hidden="true" tabindex="-1" href="/?lang={{ lang }}&theme={{ theme }}">
           <span class="brand-icon" aria-hidden="true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
           </span>
-          <span>DB2WORM</span>
         </a>
+        <span class="brand-text">
+          <a class="brand" href="/?lang={{ lang }}&theme={{ theme }}">DB2WORM</a>
+          <a class="version-link" id="app-version" href="/settings?lang={{ lang }}&theme={{ theme }}#section-updates"
+             data-tip="{% if is_de %}Installierte Version. Klicken, um nach Updates zu suchen.{% else %}Installed version. Click to check for updates.{% endif %}">v{{ crate::web::APP_VERSION }}</a>
+        </span>
         {% if mode_label != "PRODUCTION" %}
         <a class="badge mode-pill badge-warn"
            href="/settings?lang={{ lang }}&theme={{ theme }}#section-cutover"
@@ -81,6 +85,7 @@
     </div>
   </header>
   <main>
+    <div id="update-done-notice" class="hidden" role="status"></div>
     {% block content %}{% endblock %}
   </main>
   <footer class="page-foot">{% if is_de %}Alle Uhrzeiten: {{ time_zone }}{% else %}All times: {{ time_zone }}{% endif %}</footer>

@@ -26,7 +26,7 @@ pub(super) async fn dashboard_handler(
         connections,
         watcher_snap,
         ts_link_state,
-        observed_worm_level,
+        worm_probe,
         alerts,
         pending_uploads,
     ) = tokio::task::spawn_blocking(move || {
@@ -63,8 +63,7 @@ pub(super) async fn dashboard_handler(
         let connections = build_connection_views(&cfg_bg);
         let watcher_snap = load_watcher_status_snapshot(&cfg_bg);
         let ts_link_state = load_observed_tailscale_link_state_for_config(&cfg_bg);
-        let observed_worm_level =
-            load_observed_worm_level(&cfg_bg.data_dir, &cfg_bg.storage.target_id);
+        let worm_probe = load_worm_probe_state(&cfg_bg.data_dir, &cfg_bg.storage.target_id);
         let alerts =
             AlertState::load(&cfg_bg.data_dir.join("daemon_alert_state.json")).unwrap_or_default();
         let pending_uploads = list_pending_uploads(&cfg_bg.data_dir, None).len();
@@ -79,7 +78,7 @@ pub(super) async fn dashboard_handler(
             connections,
             watcher_snap,
             ts_link_state,
-            observed_worm_level,
+            worm_probe,
             alerts,
             pending_uploads,
         )
@@ -97,7 +96,7 @@ pub(super) async fn dashboard_handler(
             Vec::new(),
             None,
             None,
-            WormProtectionLevel::Standard,
+            None,
             AlertState::default(),
             0,
         )
@@ -112,6 +111,7 @@ pub(super) async fn dashboard_handler(
         now_utc,
     );
 
+    let deletion_check = worm_check(&cfg, worm_probe.as_ref(), now_utc);
     let verdict = judge_health(
         &cfg,
         &HealthFacts {
@@ -125,8 +125,8 @@ pub(super) async fn dashboard_handler(
             // Locked archives that already lie on the NAS are part of this estimate, so it is
             // compared with the whole quota.
             worm_over_quota: worm_proj.estimate.exceeds_total_quota,
-            relayed_nas_link: relays_nas_traffic(&cfg, ts_link_state.as_ref()),
-            worm_probe_missing: worm_probe_missing(&cfg, observed_worm_level),
+            nas_link_relayed: nas_link_relayed(&cfg, ts_link_state.as_ref()),
+            worm_check: deletion_check,
             job_running: Some(state.coordinator.running_jobs_count() > 0),
         },
         now_utc,
@@ -503,7 +503,7 @@ pub(super) async fn dashboard_handler(
         jobs: build_job_summary_views(&cfg, locale),
         server_role: cfg.server.role.as_str().to_string(),
         is_hotspare,
-        health: HealthView::new(verdict, &lang, &theme),
+        health: HealthView::new(verdict, deletion_check == WormCheck::Running, &lang, &theme),
         start_steps: start_steps(&cfg, has_backup, locale),
         is_unused: cfg.is_unused() && !has_backup,
         hotspare_task_count: enabled_restore_tasks,

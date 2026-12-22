@@ -6,134 +6,6 @@
 </div>
 {% endif %}
 
-<!-- BACKUP JOBS LIST -->
-<div class="card">
-  <div class="card-header">
-    <div>
-      <h2>{% if is_de %}Backup-Jobs{% else %}Backup Jobs{% endif %}</h2>
-      <div class="card-subtitle">
-        {% if is_de %}Konfiguriere beliebig viele Backup-Jobs mit eigenen DBMS-Verbindungen, Datenbank-Checklisten, Zeitplänen, Kompression, Skripten und Job-Optionen.{% else %}Configure multiple named backup jobs with dedicated DBMS connections, database checklists, schedules, compression, scripts, and job options.{% endif %}
-      </div>
-    </div>
-    <div style="display:flex; gap:8px; flex-wrap:wrap;">
-      <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
-        {% if is_de %}DBMS-Verbindungen verwalten{% else %}Manage DBMS Connections{% endif %}
-      </a>
-      <a class="btn btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}#job-editor">
-        {% if is_de %}+ Neuer Backup-Job{% else %}+ New Backup Job{% endif %}
-      </a>
-    </div>
-  </div>
-
-  {% if !jobs.is_empty() && schedule_clock == "UTC" %}
-  {% include "utc_schedule_hint.html" %}
-  {% endif %}
-  {% if jobs.is_empty() %}
-    <p class="muted">
-      {% if is_de %}Noch keine Backup-Jobs vorhanden. Erstelle unten deinen ersten Backup-Job.{% else %}No backup jobs configured yet. Create your first backup job below.{% endif %}
-    </p>
-  {% else %}
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Job &amp; DBMS</th>
-          <th>{% if is_de %}Datenbanken &amp; Ziele{% else %}Databases &amp; Destinations{% endif %}</th>
-          <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
-          <th>{% if is_de %}Kompression &amp; Optionen{% else %}Compression &amp; Options{% endif %}</th>
-          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for j in jobs %}
-        <tr>
-          <td class="cell-wrap">
-            <strong>{{ j.name }}</strong>
-            <div class="small muted">{{ j.connection_name }} · <span class="mono">{{ j.id }}</span></div>
-            <div style="margin-top:3px;"><span class="badge {% if j.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if j.enabled %}{% if is_de %}Aktiv{% else %}Enabled{% endif %}{% else %}{% if is_de %}Deaktiviert{% else %}Disabled{% endif %}{% endif %}</span></div>
-          </td>
-          <td class="cell-wrap">
-            <div>{{ j.databases_label }}</div>
-            <div class="small muted">→ {{ j.destination_label }}</div>
-          </td>
-          <td class="cell-wrap">
-            <div class="small">{{ j.schedule_label }}</div>
-            <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
-          </td>
-          <td class="cell-wrap">
-            <span class="badge badge-info">{{ j.compression_label }}</span>
-            <div class="small muted" style="margin-top:4px;">{{ j.options_label }}</div>
-          </td>
-          <td class="cell-nowrap">
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <form method="post" action="/backup-jobs/run" style="margin:0;">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                <input type="hidden" name="id" value="{{ j.id }}" />
-                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Job sofort im Hintergrund starten{% else %}Start this job immediately in background{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
-              </form>
-              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
-              <form method="post" action="/backup-jobs/delete" style="margin:0;"
-                    data-confirm-title="{% if is_de %}Backup-Job löschen?{% else %}Delete Backup Job?{% endif %}"
-                    data-confirm-message="{% if is_de %}Backup-Job „{{ j.name }}“ dauerhaft aus der Konfiguration entfernen? Bereits gesicherte WORM-Archive auf dem NAS bleiben unberührt.{% else %}Permanently remove backup job '{{ j.name }}' from configuration? Existing WORM archives on storage stay untouched.{% endif %}">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                <input type="hidden" name="id" value="{{ j.id }}" />
-                <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Löschen{% else %}Delete{% endif %}</button>
-              </form>
-            </div>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% endif %}
-</div>
-
-<!-- LIVE ACTIVITY & RECENT RUNS -->
-<div class="card" id="live-activity">
-  <div class="card-header">
-    <div>
-      <h2 id="live-jobs-heading">
-        {% if is_de %}Laufende &amp; Letzte Jobs{% else %}Live Activity &amp; Recent Runs{% endif %}
-        <span id="live-jobs-active-badge" class="badge badge-info hidden" style="margin-left:8px;"></span>
-      </h2>
-      <div class="card-subtitle">
-        {% if is_de %}Live-Fortschritt aktiver Backups (Phase, Datenbank, PID, geschriebene Staging-Bytes) und sicheres Abbrechen. Läuft ein 7-Zip- oder SQL-Backup, siehst du hier sofort, ob die Staging-Datei noch wächst.{% else %}Live status of running, queued, and recent background jobs (phase, active DB, subprocess PID, live staging bytes written) plus safe cancellation.{% endif %}
-      </div>
-    </div>
-    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-      <label class="check-row" style="margin:0; font-size:0.84rem;">
-        <input type="checkbox" id="live-jobs-only-active" onchange="renderLiveJobsCache()" />
-        <span>{% if is_de %}Nur aktive Jobs{% else %}Active only{% endif %}</span>
-      </label>
-      <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-live-jobs" onclick="refreshLiveJobs(true)">
-        {% if is_de %}Aktualisieren{% else %}Refresh{% endif %}
-      </button>
-    </div>
-  </div>
-
-  <div id="live-jobs-feedback" class="inline-result" role="status" aria-live="polite" style="margin-bottom:10px;"></div>
-
-  <div id="live-jobs-container" tabindex="0" role="region" aria-labelledby="live-jobs-heading" class="table-wrap">
-    <p class="muted small" id="live-jobs-placeholder">
-      {% if is_de %}Lade aktuellen Job-Status…{% else %}Loading live job status…{% endif %}
-    </p>
-  </div>
-</div>
-
-<!-- Native accessible confirmation modal for safe job cancellation -->
-<dialog id="cancel-job-dialog" class="confirm-dialog" aria-labelledby="cancel-job-title">
-  <h1 id="cancel-job-title">{% if is_de %}Laufenden Job sicher abbrechen?{% else %}Cancel background job?{% endif %}</h1>
-  <p id="cancel-job-desc" class="small muted"></p>
-  <p class="small" style="margin-top:8px;">
-    {% if is_de %}DB2WORM beendet laufende COPY_ONLY-/DIFF-/PG-Backups, 7-Zip-Prozesse sowie Restore-/Hotspare-Downloads und -Entpackvorgänge (vor dem Point of No Return) und räumt temporäre Staging-Dateien sofort auf. Reguläre Transaction-Log-Commits, bereits abgeschlossene reguläre MS-SQL-FULL-Basen, aktive WORM-Uploads sowie bereits laufende SQL-RESTORE-/CHECKDB-Schritte bleiben geschützt.{% else %}DB2WORM terminates active COPY_ONLY/DIFF/PG backups, 7-Zip processes, and pre-commit restore/hotspare downloads &amp; extractions (up to the Point of No Return) and removes temporary staging files immediately. Committed regular Transaction Logs, committed regular MS SQL FULL bases, active WORM uploads, and running SQL RESTORE / CHECKDB commits remain protected.{% endif %}
-  </p>
-  <form method="dialog" class="dialog-actions">
-    <button type="submit" value="keep" class="btn btn-secondary btn-sm" autofocus>{% if is_de %}Weiterlaufen lassen{% else %}Keep Running{% endif %}</button>
-    <button type="submit" value="confirm" class="btn btn-danger btn-sm">{% if is_de %}Job abbrechen{% else %}Cancel Job{% endif %}</button>
-  </form>
-</dialog>
-
 <!-- BACKUP JOB EDITOR -->
 {% if show_editor %}
 <div class="card" id="job-editor">
@@ -171,7 +43,7 @@
         </div>
         <div class="field">
           <label class="field-label" for="job_connection_id">
-            {% if is_de %}Datenbank-Server (DBMS-Verbindung){% else %}DBMS Server Connection{% endif %}
+            {% if is_de %}Datenbank-Server{% else %}Database Server{% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle den SQL-Server oder PostgreSQL-Server, von dem dieser Job sichert. Neue Verbindungen kannst du unter Einstellungen anlegen.{% else %}Select which SQL Server or PostgreSQL connection this job backs up from. Add more connections under Settings.{% endif %}">?</span>
           </label>
           <select id="job_connection_id" name="connection_id">
@@ -181,10 +53,10 @@
             {% endfor %}
           </select>
         </div>
-        <div class="field" style="justify-content:flex-end;">
+        <div class="field field-check">
           <label class="check-row">
             <input type="checkbox" name="enabled" value="true"{% if editing.enabled %} checked{% endif %} />
-            <span>{% if is_de %}Job aktiv (läuft nach Zeitplan){% else %}Job Enabled (runs on schedule){% endif %}</span>
+            <span>{% if is_de %}Job läuft nach Zeitplan{% else %}Job runs on schedule{% endif %}</span>
           </label>
         </div>
       </div>
@@ -202,15 +74,15 @@
       <div class="field-grid-2">
         <div class="field">
           <label class="field-label" for="selection_mode">
-            {% if is_de %}Auswahlmodus{% else %}Selection Mode{% endif %}
+            {% if is_de %}Umfang{% else %}Scope{% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Alle Nicht-System-Datenbanken' erkennt automatisch neue Benutzerdatenbanken bei jedem Lauf; 'Ausgewählte Datenbanken' sichert gezielt deine Checkbox-Auswahl.{% else %}'Backup All Non-System Databases' automatically picks up new user DBs at run time; 'Selected Databases' backs up your exact checklist.{% endif %}">?</span>
           </label>
           <select id="selection_mode" name="selection_mode" onchange="toggleJobDbSelection()">
-            <option value="all_non_system"{% if editing.selection_mode == "all_non_system" %} selected{% endif %}>{% if is_de %}Alle Nicht-System-Datenbanken sichern (Backup All Non-System){% else %}Backup All Non-System Databases{% endif %}</option>
-            <option value="selected"{% if editing.selection_mode == "selected" %} selected{% endif %}>{% if is_de %}Ausgewählte Datenbanken (Checkliste){% else %}Selected Databases (Checklist){% endif %}</option>
+            <option value="all_non_system"{% if editing.selection_mode == "all_non_system" %} selected{% endif %}>{% if is_de %}Alle Datenbanken, auch künftige (ohne Systemdatenbanken){% else %}All databases, including future ones (without system databases){% endif %}</option>
+            <option value="selected"{% if editing.selection_mode == "selected" %} selected{% endif %}>{% if is_de %}Nur ausgewählte Datenbanken{% else %}Only selected databases{% endif %}</option>
           </select>
         </div>
-        <div class="field" style="justify-content:flex-end;">
+        <div class="field field-check">
           <label class="check-row">
             <input id="show_system_databases" type="checkbox" name="show_system_databases" value="true"{% if editing.show_system_databases %} checked{% endif %} onchange="refreshJobDbChecklistVisibility()" />
             <span>{% if is_de %}Systemdatenbanken anzeigen (master, model, msdb, postgres){% else %}Show System Databases (master, model, msdb, postgres){% endif %}</span>
@@ -232,40 +104,19 @@
         </label>
         <input id="selected_databases_csv" type="text" name="selected_databases_csv" value="{{ editing.selected_databases_csv }}" placeholder="eazybusiness, Mandant_1, Mandant_2" />
       </div>
-    </div>
-
-    <!-- DESTINATIONS -->
-    <details class="sub-panel">
-      <summary class="sub-panel-title"><span>{% if is_de %}Speicherziele{% else %}Storage destinations{% endif %}</span></summary>
-      <div class="field-grid-2">
-        <div class="field">
-          <label class="field-label" for="destination_label">
-            {% if is_de %}Primäres WORM-Ziel{% else %}Primary WORM Destination{% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nutzt das unter Einstellungen konfigurierte WORM-Ziel (Synology WriteOnce, S3 Object Lock, UniFi ENAS oder SMB/Lokal).{% else %}Uses your configured primary WORM storage target (Synology WriteOnce, S3 Object Lock, UniFi ENAS, or SMB/Local).{% endif %}">?</span>
-          </label>
-          <input id="destination_label" type="text" name="destination_label" value="{{ editing.destination_label }}" placeholder="primary-nas" />
-        </div>
-        <div class="field">
-          <label class="field-label" for="local_backup_copy_dir">
-            {% if is_de %}Zusätzlicher lokaler Backup-Ordner (optional){% else %}Additional Local Backup Folder (optional){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler zweiter lokaler Ordner auf dem PC/Server für eine zusätzliche schnelle lokale Kopie neben dem WORM-Speicher.{% else %}Optional secondary local directory on the server to keep a fast local copy alongside immutable WORM storage.{% endif %}">?</span>
-          </label>
-          <input id="local_backup_copy_dir" type="text" name="local_backup_copy_dir" value="{{ editing.local_backup_copy_dir }}" placeholder="D:\LocalBackups" />
-        </div>
+      <div class="field" style="margin-top:12px; max-width:460px;">
+        <label class="field-label" for="estimated_db_size_gb">
+          {% if is_de %}Größe der Datenbanken vor der Komprimierung (GiB){% else %}Size of the databases before compression (GiB){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}So groß sind alle gewählten Datenbanken zusammen auf dem Server. „Datenbanken vom Server laden“ trägt den Wert ein. DB2WORM schätzt damit den Platz auf dem NAS, bis es echte Sicherungen gibt.{% else %}How large all selected databases are together on the server. "Load Databases from Server" fills this in. DB2WORM uses it to estimate the space on the NAS until real backups exist.{% endif %}">?</span>
+        </label>
+        <input id="estimated_db_size_gb" type="number" name="estimated_db_size_gb" min="0" max="1000000" value="{{ editing.estimated_db_size_gb }}" placeholder="{% if is_de %}z. B. 100{% else %}e.g. 100{% endif %}" oninput="updateJobWormLockEstimate()" />
       </div>
-    </details>
+    </div>
 
     <!-- SCHEDULE BACKUPS -->
     <div class="sub-panel">
       <div class="sub-panel-title"><span>{% if is_de %}Wann?{% else %}When?{% endif %}</span></div>
       <div class="field-grid-4">
-        <div class="field">
-          <label class="field-label" for="estimated_db_size_gb">
-            {% if is_de %}Geschätzte DB-Größe gesamt (GiB){% else %}Estimated Total DB Size (GiB){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionale Rohgröße aller gewählten Datenbanken vor dem ersten Upload (wird beim Klick auf 'Datenbanken vom Server laden' automatisch summiert). Dient der WORM-Sperrprognose vor dem ersten Lauf.{% else %}Optional total raw size of selected databases before the first upload (auto-summed when clicking 'Load Databases from Server'). Used to project WORM locked space before the first run.{% endif %}">?</span>
-          </label>
-          <input id="estimated_db_size_gb" type="number" name="estimated_db_size_gb" min="0" max="1000000" value="{{ editing.estimated_db_size_gb }}" placeholder="e.g. 100" oninput="updateJobWormLockEstimate()" />
-        </div>
         <div class="field">
           <label class="field-label" for="full_interval_hours">
             {% if is_de %}Vollsicherung alle (Std.){% else %}Full backup every (hours){% endif %}
@@ -284,30 +135,11 @@
         </div>
       </div>
 
-      <div id="job-worm-estimate-box" class="alert {% if worm_lock_over_quota %}alert-err{% else if worm_lock_warn %}alert-warn{% else %}alert-ok{% endif %}" style="margin-top:12px; display:block;"
-           data-mode="{{ cfg_mode }}"
-           data-quota-gb="{{ cfg_quota_gb }}"
-           data-free-quota-gb="{{ cfg_free_quota_gb }}"
-           data-worm-days="{{ cfg_worm_lock_days }}">
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-          <strong>{% if is_de %}WORM-Sperrspeicher-Prognose vor Upload ({{ cfg_worm_lock_days }} Tage Sperre vs. {{ cfg_quota_gb }} GiB NAS-Kontingent){% else %}Pre-Upload WORM Locked-Space Estimate ({{ cfg_worm_lock_days }}d lock vs. {{ cfg_quota_gb }} GiB NAS quota){% endif %}</strong>
-          <span id="job-worm-pct-badge" class="badge {% if worm_lock_over_quota %}badge-err{% else if worm_lock_warn %}badge-warn{% else %}badge-ok{% endif %}">{{ cfg_mode }}</span>
-        </div>
-        <div id="job-worm-estimate-text" class="small" style="margin-top:6px;">{{ worm_lock_summary }}</div>
-        <div class="small muted" style="margin-top:4px;">
-          {% if is_de %}Auf WORM-Speichern bleibt jedes hochgeladene Archiv während der gesamten Sperrfrist unlöschbar. Empfehlung für den Ersttest: einen <strong>separaten Test-Ordner mit kurzer Sperre (z. B. 7 Tage)</strong> nutzen, bevor du auf den finalen 30-Tage-Ordner wechselst.{% else %}On WORM targets every uploaded archive remains undeletable until its lock expires. Onboarding recommendation: start with a <strong>dedicated trial folder using a short lock period (e.g. 7 days)</strong> before switching to your final 30-day target.{% endif %}
-        </div>
-        <label id="job-worm-confirm-wrap" class="check-row {% if !worm_confirm_required %}hidden{% endif %}" style="margin-top:8px;">
-          <input id="confirm_worm_locked_space" type="checkbox" name="confirm_worm_locked_space" value="true" />
-          <span><strong>{% if is_de %}Bestätigt: Dieser Zeitplan belegt &ge;50 % des freien NAS-Kontingents dauerhaft bis zum Ablauf der WORM-Sperre — trotzdem speichern{% else %}Confirmed: This schedule locks &ge;50% of free NAS quota until WORM expiration — save anyway{% endif %}</strong></span>
-        </label>
-      </div>
-
       <div class="field-grid-4" style="margin-top:12px;">
-        <div class="field" style="justify-content:flex-end;">
+        <div class="field field-check">
           <label class="check-row">
             <input type="checkbox" name="diff_enabled" value="true"{% if editing.diff_enabled %} checked{% endif %} />
-            <span>{% if is_de %}Zwischensicherung (DIFF) aktiv{% else %}Differential Backup Enabled{% endif %}</span>
+            <span>{% if is_de %}Zwischensicherung (DIFF){% else %}Changes in between (DIFF){% endif %}</span>
           </label>
         </div>
         <div class="field">
@@ -317,10 +149,10 @@
       </div>
 
       <div class="field-grid-4" style="margin-top:12px;">
-        <div class="field" style="justify-content:flex-end;">
+        <div class="field field-check">
           <label class="check-row">
             <input type="checkbox" name="log_enabled" value="true"{% if editing.log_enabled %} checked{% endif %} />
-            <span>{% if is_de %}Protokollsicherung (LOG) aktiv{% else %}Transaction Log Backup Enabled{% endif %}</span>
+            <span>{% if is_de %}Protokollsicherung (LOG){% else %}Transaction log (LOG){% endif %}</span>
           </label>
         </div>
         <div class="field">
@@ -329,6 +161,27 @@
         </div>
       </div>
 
+      {% if cfg_mode == "test" %}
+      <p class="field-hint" id="job-test-mode-hint" style="margin-top:10px;">{% if is_de %}Im Testbetrieb laufen nur Vollsicherungen. DIFF und LOG starten, sobald du{% else %}In test mode only full backups run. DIFF and LOG start once you{% endif %} <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-cutover">{% if is_de %}zum Produktivbetrieb wechselst{% else %}switch to production{% endif %}</a>.</p>
+      {% endif %}
+      <div id="job-worm-estimate-box" class="alert {% if worm_lock_over_quota %}alert-err{% else if worm_lock_warn %}alert-warn{% else %}alert-ok{% endif %}" style="margin-top:12px; display:block;"
+           data-mode="{{ cfg_mode }}"
+           data-quota-gb="{{ cfg_quota_gb }}"
+           data-free-quota-gb="{{ cfg_free_quota_gb }}"
+           data-worm-days="{{ cfg_worm_lock_days }}">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <strong>{% if is_de %}Platzbedarf auf dem Speicherziel ({{ cfg_worm_lock_days }} Tage gesperrt, {{ cfg_quota_gb }} GiB vorgesehen){% else %}Space needed on the storage ({{ cfg_worm_lock_days }} days locked, {{ cfg_quota_gb }} GiB planned){% endif %}</strong>
+          <span id="job-worm-pct-badge" class="badge {% if worm_lock_over_quota %}badge-err{% else if worm_lock_warn %}badge-warn{% else %}badge-ok{% endif %}">{{ cfg_mode }}</span>
+        </div>
+        <div id="job-worm-estimate-text" class="small" style="margin-top:6px;">{{ worm_lock_summary }}</div>
+        <div class="small muted" style="margin-top:4px;">
+          {% if is_de %}Hochgeladene Sicherungen lassen sich bis zum Ablauf der Sperre nicht löschen. Zum Ausprobieren eignet sich ein eigener Ordner mit kurzer Sperre, etwa 7 Tage.{% else %}Uploaded backups cannot be deleted until the lock expires. To try things out, use a separate folder with a short lock, such as 7 days.{% endif %}
+        </div>
+        <label id="job-worm-confirm-wrap" class="check-row {% if !worm_confirm_required %}hidden{% endif %}" style="margin-top:8px;">
+          <input id="confirm_worm_locked_space" type="checkbox" name="confirm_worm_locked_space" value="true" />
+          <span><strong>{% if is_de %}Verstanden: Dieser Zeitplan belegt mindestens die Hälfte des freien Platzes, bis die Löschsperre abläuft. Trotzdem speichern{% else %}Understood: this schedule takes at least half of the free space until the deletion lock expires. Save anyway{% endif %}</strong></span>
+        </label>
+      </div>
       <details class="advanced">
         <summary>{% if is_de %}Erweitert: Wochentage, Zeitfenster, Restore-Test{% else %}Advanced: weekdays, time window, restore test{% endif %}</summary>
       <div class="field-grid-3">
@@ -373,13 +226,13 @@
       </div>
 
       <div class="field-grid-4" style="margin-top:12px;">
-        <div class="field" style="justify-content:flex-end;">
+        <div class="field field-check">
           <label class="check-row">
             <input type="checkbox" name="run_missed_backups" value="true"{% if editing.run_missed_backups %} checked{% endif %} />
             <span>{% if is_de %}Verpasste Sicherungen nachholen{% else %}Run Missed Backups{% endif %}</span>
           </label>
         </div>
-        <div class="field" style="justify-content:flex-end;">
+        <div class="field field-check">
           <label class="check-row">
             <input type="checkbox" name="restore_test_enabled" value="true"{% if editing.restore_test_enabled %} checked{% endif %} />
             <span>{% if is_de %}Wöchentlicher Restore-Test aktiv (Opt-in){% else %}Weekly Restore Test Enabled (Opt-in){% endif %}</span>
@@ -415,6 +268,32 @@
         </div>
       </div>
       </details>
+    </div>
+
+    <!-- DESTINATIONS -->
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>{% if is_de %}Wohin?{% else %}Where to?{% endif %}</span></div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label" for="destination_label">
+            {% if is_de %}Name des Speicherziels (NAS oder S3){% else %}Name of the storage target (NAS or S3){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nutzt das unter Einstellungen konfigurierte WORM-Ziel (Synology WriteOnce, S3 Object Lock, UniFi ENAS oder SMB/Lokal).{% else %}Uses your configured primary WORM storage target (Synology WriteOnce, S3 Object Lock, UniFi ENAS, or SMB/Local).{% endif %}">?</span>
+          </label>
+          <input id="destination_label" type="text" name="destination_label" value="{{ editing.destination_label }}" placeholder="primary-nas" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="local_backup_copy_dir">
+            {% if is_de %}Zusätzliche Kopie in diesen Ordner (optional){% else %}Extra copy in this folder (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler zweiter lokaler Ordner auf dem PC/Server für eine zusätzliche schnelle lokale Kopie neben dem WORM-Speicher.{% else %}Optional secondary local directory on the server to keep a fast local copy alongside immutable WORM storage.{% endif %}">?</span>
+          </label>
+          <input id="local_backup_copy_dir" type="text" name="local_backup_copy_dir" value="{{ editing.local_backup_copy_dir }}" placeholder="D:\LocalBackups" />
+        </div>
+      </div>
+    </div>
+
+    <div class="form-divider">
+      <h3>{% if is_de %}Optional{% else %}Optional{% endif %}</h3>
+      <p class="small muted">{% if is_de %}Hier passen die Voreinstellungen meistens. Zum Ändern aufklappen.{% else %}The defaults usually fit. Open a section to change it.{% endif %}</p>
     </div>
 
     <!-- NOTIFICATIONS -->
@@ -737,6 +616,135 @@
   </form>
 </div>
 {% endif %}
+
+<!-- BACKUP JOBS LIST -->
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Backup-Jobs{% else %}Backup Jobs{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Was wann wohin gesichert wird.{% else %}What is backed up, when and where to.{% endif %}
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
+        {% if is_de %}DBMS-Verbindungen verwalten{% else %}Manage DBMS Connections{% endif %}
+      </a>
+      <a class="btn btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}#job-editor">
+        {% if is_de %}+ Neuer Backup-Job{% else %}+ New Backup Job{% endif %}
+      </a>
+    </div>
+  </div>
+
+  {% if !jobs.is_empty() && schedule_clock == "UTC" %}
+  {% include "utc_schedule_hint.html" %}
+  {% endif %}
+  {% if jobs.is_empty() %}
+    <p class="muted">
+      {% if is_de %}Noch keine Backup-Jobs vorhanden. Lege oben deinen ersten Backup-Job an.{% else %}No backup jobs configured yet. Create your first backup job above.{% endif %}
+    </p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Job &amp; DBMS</th>
+          <th>{% if is_de %}Datenbanken &amp; Ziele{% else %}Databases &amp; Destinations{% endif %}</th>
+          <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
+          <th>{% if is_de %}Kompression &amp; Optionen{% else %}Compression &amp; Options{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr>
+          <td class="cell-wrap">
+            <strong>{{ j.name }}</strong>
+            <div class="small muted">{{ j.connection_name }} · <span class="mono">{{ j.id }}</span></div>
+            <div style="margin-top:3px;"><span class="badge {% if j.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if j.enabled %}{% if is_de %}Aktiv{% else %}Enabled{% endif %}{% else %}{% if is_de %}Deaktiviert{% else %}Disabled{% endif %}{% endif %}</span></div>
+          </td>
+          <td class="cell-wrap">
+            <div>{{ j.databases_label }}</div>
+            <div class="small muted">→ {{ j.destination_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <div class="small">{{ j.schedule_label }}</div>
+            <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <span class="badge badge-info">{{ j.compression_label }}</span>
+            <div class="small muted" style="margin-top:4px;">{{ j.options_label }}</div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <form method="post" action="/backup-jobs/run" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Job sofort im Hintergrund starten{% else %}Start this job immediately in background{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
+              </form>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
+              <form method="post" action="/backup-jobs/delete" style="margin:0;"
+                    data-confirm-title="{% if is_de %}Backup-Job löschen?{% else %}Delete Backup Job?{% endif %}"
+                    data-confirm-message="{% if is_de %}Backup-Job „{{ j.name }}“ dauerhaft aus der Konfiguration entfernen? Bereits gesicherte WORM-Archive auf dem NAS bleiben unberührt.{% else %}Permanently remove backup job '{{ j.name }}' from configuration? Existing WORM archives on storage stay untouched.{% endif %}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Löschen{% else %}Delete{% endif %}</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<!-- LIVE ACTIVITY & RECENT RUNS -->
+<div class="card" id="live-activity">
+  <div class="card-header">
+    <div>
+      <h2 id="live-jobs-heading">
+        {% if is_de %}Laufende &amp; Letzte Jobs{% else %}Live Activity &amp; Recent Runs{% endif %}
+        <span id="live-jobs-active-badge" class="badge badge-info hidden" style="margin-left:8px;"></span>
+      </h2>
+      <div class="card-subtitle">
+        {% if is_de %}Live-Fortschritt aktiver Backups (Phase, Datenbank, PID, geschriebene Staging-Bytes) und sicheres Abbrechen. Läuft ein 7-Zip- oder SQL-Backup, siehst du hier sofort, ob die Staging-Datei noch wächst.{% else %}Live status of running, queued, and recent background jobs (phase, active DB, subprocess PID, live staging bytes written) plus safe cancellation.{% endif %}
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <label class="check-row" style="margin:0; font-size:0.84rem;">
+        <input type="checkbox" id="live-jobs-only-active" onchange="renderLiveJobsCache()" />
+        <span>{% if is_de %}Nur aktive Jobs{% else %}Active only{% endif %}</span>
+      </label>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-live-jobs" onclick="refreshLiveJobs(true)">
+        {% if is_de %}Aktualisieren{% else %}Refresh{% endif %}
+      </button>
+    </div>
+  </div>
+
+  <div id="live-jobs-feedback" class="inline-result" role="status" aria-live="polite" style="margin-bottom:10px;"></div>
+
+  <div id="live-jobs-container" tabindex="0" role="region" aria-labelledby="live-jobs-heading" class="table-wrap">
+    <p class="muted small" id="live-jobs-placeholder">
+      {% if is_de %}Lade aktuellen Job-Status…{% else %}Loading live job status…{% endif %}
+    </p>
+  </div>
+</div>
+
+<!-- Native accessible confirmation modal for safe job cancellation -->
+<dialog id="cancel-job-dialog" class="confirm-dialog" aria-labelledby="cancel-job-title">
+  <h1 id="cancel-job-title">{% if is_de %}Laufenden Job sicher abbrechen?{% else %}Cancel background job?{% endif %}</h1>
+  <p id="cancel-job-desc" class="small muted"></p>
+  <p class="small" style="margin-top:8px;">
+    {% if is_de %}DB2WORM beendet laufende COPY_ONLY-/DIFF-/PG-Backups, 7-Zip-Prozesse sowie Restore-/Hotspare-Downloads und -Entpackvorgänge (vor dem Point of No Return) und räumt temporäre Staging-Dateien sofort auf. Reguläre Transaction-Log-Commits, bereits abgeschlossene reguläre MS-SQL-FULL-Basen, aktive WORM-Uploads sowie bereits laufende SQL-RESTORE-/CHECKDB-Schritte bleiben geschützt.{% else %}DB2WORM terminates active COPY_ONLY/DIFF/PG backups, 7-Zip processes, and pre-commit restore/hotspare downloads &amp; extractions (up to the Point of No Return) and removes temporary staging files immediately. Committed regular Transaction Logs, committed regular MS SQL FULL bases, active WORM uploads, and running SQL RESTORE / CHECKDB commits remain protected.{% endif %}
+  </p>
+  <form method="dialog" class="dialog-actions">
+    <button type="submit" value="keep" class="btn btn-secondary btn-sm" autofocus>{% if is_de %}Weiterlaufen lassen{% else %}Keep Running{% endif %}</button>
+    <button type="submit" value="confirm" class="btn btn-danger btn-sm">{% if is_de %}Job abbrechen{% else %}Cancel Job{% endif %}</button>
+  </form>
+</dialog>
+
 
 <!-- COMPRESSION BENCHMARK & PERSISTENT HISTORY -->
 <details class="card-details" id="compression-benchmark-card">
