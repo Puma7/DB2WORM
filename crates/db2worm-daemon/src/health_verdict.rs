@@ -764,7 +764,7 @@ fn judge_storage(facts: &HealthFacts<'_>, clock: &DisplayClock, found: &mut Find
                 "The locked backups will need more space than the NAS has for them.".to_string(),
             ),
             ("Aufbewahrung anpassen", "Adjust retention"),
-            "/settings#section-schedule",
+            "/settings#section-retention",
         );
     }
     if facts.relayed_nas_link {

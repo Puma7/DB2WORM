@@ -4995,7 +4995,7 @@ pub(super) fn render_settings_page(
         btn_cutover,
     ) = match locale {
         Locale::En => (
-            "Settings & Service Setup",
+            "Settings",
             "Configured Database Targets",
             "Maintenance & Manual Actions",
             "Quick Storage & WORM Test (No Database Required)",
@@ -5012,7 +5012,7 @@ pub(super) fn render_settings_page(
             "Activate Production Mode",
         ),
         Locale::De => (
-            "Einstellungen & Dienst-Einrichtung",
+            "Einstellungen",
             "Konfigurierte Datenbankziele",
             "Wartung & Manuelle Aktionen",
             "Schnelltest: WORM-Testdatei & Probe (ohne Datenbank)",
@@ -5523,6 +5523,9 @@ pub(super) async fn save_server_and_smtp_handler(
             .as_deref()
             .is_some_and(|v| v == "true" || v == "on" || v == "1")
     };
+    // The page saves server and email in two forms; without `form_part` the request holds both.
+    let form_part = get_s("form_part");
+    let saves_server = form_part.as_deref() != Some("smtp");
 
     if let Some(name) = get_s("server_name") {
         candidate.server.server_name = name;
@@ -5544,7 +5547,11 @@ pub(super) async fn save_server_and_smtp_handler(
         .await
         .into_response();
     }
-    candidate.server.health_check_enabled = get_b("health_check_enabled");
+    if saves_server {
+        candidate.server.health_check_enabled = get_b("health_check_enabled");
+        candidate.server.alert_on_server_down = get_b("alert_on_server_down");
+        candidate.server.alert_on_db_health_error = get_b("alert_on_db_health_error");
+    }
     if let Some(raw_min) = get_s("min_free_disk_gb") {
         match raw_min.parse::<u64>() {
             Ok(min_gb) => candidate.server.min_free_disk_gb = min_gb,
@@ -5564,8 +5571,6 @@ pub(super) async fn save_server_and_smtp_handler(
             }
         }
     }
-    candidate.server.alert_on_server_down = get_b("alert_on_server_down");
-    candidate.server.alert_on_db_health_error = get_b("alert_on_db_health_error");
 
     if let Some(smtp_host) = get_s("smtp_host") {
         let port = match get_s("smtp_port") {

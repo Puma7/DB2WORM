@@ -743,7 +743,10 @@ fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: 
         let shown: Vec<String> = upcoming
             .iter()
             .take(3)
-            .map(|r| format!("{}: {}", r.label, clock.minute(r.next_run_utc)))
+            .map(|r| {
+                let name = r.label.strip_prefix("job:").unwrap_or(&r.label);
+                format!("{name}: {}", clock.minute(r.next_run_utc))
+            })
             .collect();
         let extra = if upcoming.len() > 3 {
             format!(" (+{})", upcoming.len() - 3)

@@ -1506,7 +1506,7 @@ fn format_next_runs_summary_respects_hotspare_and_modern_jobs() {
     });
     let modern_en = format_next_runs_summary(&modern, now, Locale::En);
     assert!(
-        modern_en.contains("job:Nightly"),
+        modern_en.contains("Nightly") && !modern_en.contains("job:"),
         "modern jobs summary should name scheduled jobs: {modern_en}"
     );
 
@@ -2336,7 +2336,7 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
     let saved_html = save_resp.text().await.unwrap();
     assert!(saved_html.contains("s3_ca_cert_path"));
     assert!(saved_html.contains("custom-s3-ca.crt"));
-    assert!(saved_html.contains("href=\"#section-config-history\""));
+    assert!(saved_html.contains("id=\"section-config-history\""));
     assert!(saved_html.contains("id=\"active-archive-key-fp-wrap\""));
     assert_eq!(
         state.config_snapshot().storage.s3_ca_cert_path.as_deref(),

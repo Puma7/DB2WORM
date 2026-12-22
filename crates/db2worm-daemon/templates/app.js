@@ -546,16 +546,57 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
     window.location.replace('/standby' + window.location.search);
   }
 
-  // Opens the collapsed parts around the element that the address names, then scrolls to it.
+  // Splits a long page into areas and shows one at a time. Without JavaScript all of them show.
+  const areaRoots = Array.from(document.querySelectorAll('[data-areas]'));
+  function showArea(root, name) {
+    root.querySelectorAll('[data-area]').forEach(function (part) {
+      part.classList.toggle('area-off', part.dataset.area !== name);
+    });
+    root.querySelectorAll('[data-area-tab]').forEach(function (tab) {
+      if (tab.dataset.areaTab === name) tab.setAttribute('aria-current', 'true');
+      else tab.removeAttribute('aria-current');
+    });
+    try { sessionStorage.setItem('db2worm_area_' + root.dataset.areas, name); } catch (_) {}
+  }
+  areaRoots.forEach(function (root) {
+    const tabs = Array.from(root.querySelectorAll('[data-area-tab]'));
+    if (!tabs.length) return;
+    let last = null;
+    try { last = sessionStorage.getItem('db2worm_area_' + root.dataset.areas); } catch (_) {}
+    const known = tabs.some(function (tab) { return tab.dataset.areaTab === last; });
+    showArea(root, known ? last : tabs[0].dataset.areaTab);
+    tabs.forEach(function (tab) {
+      tab.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        showArea(root, tab.dataset.areaTab);
+        if (tab.hash) history.replaceState(null, '', tab.hash);
+      });
+    });
+  });
+
+  // Shows an element that sits in another area or in a collapsed part of the page.
+  function revealElement(target) {
+    for (let el = target; el; el = el.parentElement) {
+      if (el.tagName === 'DETAILS') el.open = true;
+      if (el.dataset.area) {
+        const root = el.closest('[data-areas]');
+        if (root) showArea(root, el.dataset.area);
+      }
+    }
+  }
+  // The browser cannot point at a missing or wrong entry while its field is hidden.
+  document.addEventListener('invalid', function (e) {
+    if (e.target.checkVisibility && !e.target.checkVisibility()) revealElement(e.target);
+  }, true);
+
+  // Opens the parts around the element that the address names, then scrolls to it.
   function revealHashTarget() {
     const target = SAFE_HASH_RE.test(window.location.hash)
       ? document.getElementById(window.location.hash.slice(1))
       : null;
     if (!target) return;
-    document.dispatchEvent(new CustomEvent('db2worm:reveal', { detail: target }));
-    for (let el = target; el; el = el.parentElement) {
-      if (el.tagName === 'DETAILS') el.open = true;
-    }
+    revealElement(target);
     target.scrollIntoView({ block: 'start' });
   }
   window.addEventListener('hashchange', revealHashTarget);

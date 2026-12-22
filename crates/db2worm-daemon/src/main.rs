@@ -3140,6 +3140,32 @@ mod tests {
             "smtp.example.com"
         );
 
+        // Each of the two forms on the page leaves the settings of the other alone.
+        for (part, field, value) in [
+            ("smtp", "smtp_host", "mail.example.com"),
+            ("server", "server_name", "ERP-PROD-01"),
+        ] {
+            let mut form = vec![("csrf_token", csrf.as_str()), ("form_part", part)];
+            form.push((field, value));
+            if part == "server" {
+                form.push(("alert_on_server_down", "true"));
+            } else {
+                form.push(("smtp_from", "db2worm@example.com"));
+                form.push(("smtp_to", "ops@example.com"));
+            }
+            let saved = client
+                .post(format!("{base}/settings/server/save"))
+                .form(&form)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(saved.status(), reqwest::StatusCode::OK);
+            let cfg = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+            assert!(cfg.server.alert_on_server_down, "after saving {part}");
+            assert_eq!(cfg.server.health_check_enabled, part == "smtp");
+            assert_eq!(cfg.notify.smtp.unwrap().host, "mail.example.com");
+        }
+
         // Multi-DBMS Connections (MS SQL + PostgreSQL)
         let conn1 = client
             .post(format!("{base}/settings/connections/save"))
