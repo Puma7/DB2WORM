@@ -73,10 +73,11 @@
       </div>
       <div class="field">
         <label class="field-label" for="min_free_disk_gb">
-          {% if is_de %}Health-Check: Min. freier Speicher (GB){% else %}Health Check: Min Free Local Drive (GB){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Warnt auf der Server-Übersicht und im Health-Check, wenn der freie Speicher auf dem lokalen Daten-Laufwerk unter diesen Wert fällt.{% else %}Flags a warning on Server Overview &amp; Health Checks when free space on the local data drive drops below this threshold.{% endif %}">?</span>
+          {% if is_de %}Reserve auf dem lokalen Laufwerk (GB){% else %}Reserve on the Local Drive (GB){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}So viel Platz bleibt immer frei, auch während einer Sicherung. Fällt der freie Platz darunter, warnt die Übersicht.{% else %}This much space always stays free, even during a backup. The overview warns when less is free.{% endif %}">?</span>
         </label>
         <input id="min_free_disk_gb" type="number" name="min_free_disk_gb" min="0" value="{{ cfg_min_free_disk_gb }}" />
+        <div class="field-hint">{% if is_de %}Nicht die Größe der Datenbank eintragen: Den Platz für die Sicherung rechnet DB2WORM vor jedem Lauf selbst dazu. 20 GB passen meist.{% else %}Do not enter the database size: DB2WORM adds the space for the backup itself before every run. 20 GB is usually right.{% endif %}</div>
       </div>
     </div>
     <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
@@ -527,9 +528,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <option value="4"{% if cfg_smb_parallel_streams == 4 %} selected{% endif %}>{% if is_de %}4 Streams — Maximaler Durchsatz (1 Gbit/s+){% else %}4 Streams — Maximum throughput (1 Gbit/s+){% endif %}</option>
           </select>
         </div>
-        <div class="field" style="display:flex; flex-direction:column; justify-content:center;">
+        <div class="field field-check">
           <input type="hidden" name="smb_adaptive_large_mtu_present" value="1" />
-          <label class="check-row" for="smb_adaptive_large_mtu" style="margin-top:18px;">
+          <label class="check-row" for="smb_adaptive_large_mtu">
             <input id="smb_adaptive_large_mtu" type="checkbox" name="smb_adaptive_large_mtu" value="true"{% if cfg_smb_adaptive_large_mtu %} checked{% endif %} />
             <span>
               {% if is_de %}Adaptives SMB3 Large-MTU (bis 1 MiB) + Resume{% else %}Adaptive SMB3 Large-MTU (up to 1 MiB) + Resume{% endif %}
@@ -654,9 +655,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </label>
         <input id="upload_outage_tolerance_secs" type="number" name="upload_outage_tolerance_secs" min="0" max="3600" value="{{ cfg_upload_outage_tolerance_secs }}" />
       </div>
-      <div class="field" style="display:flex; flex-direction:column; justify-content:center;">
+      <div class="field field-check">
         <input type="hidden" name="override_stuck_part_breaker_present" value="1" />
-        <label class="check-row" for="override_stuck_part_breaker" style="margin-top:18px;">
+        <label class="check-row" for="override_stuck_part_breaker">
           <input id="override_stuck_part_breaker" type="checkbox" name="override_stuck_part_breaker" value="1"{% if cfg_override_stuck_part_breaker %} checked{% endif %} />
           <span>
             {% if is_de %}Stuck-<code>.part</code>-Schutzschalter übersteuern (nur temporär){% else %}Override Stuck-<code>.part</code> Circuit Breaker (temporary only){% endif %}
@@ -870,7 +871,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="field">
         <label class="field-label" for="mode">
           {% if is_de %}Betriebsmodus{% else %}Operating Mode{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Test-Modus macht nur tägliche COPY_ONLY-Vollsicherungen und stört keine bestehende Backup-Lösung (z. B. SqlBak). Produktion aktiviert FULL + DIFF + LOG. Wechsel erfolgt über Schritt 6 (Umstellung).{% else %}Test mode runs COPY_ONLY FULL backups only so it never interferes with an existing tool. Production runs full FULL + DIFF + LOG chains. Switch via Guided Cutover below.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Test-Modus macht nur tägliche COPY_ONLY-Vollsicherungen und stört keine bestehende Backup-Lösung (z. B. SqlBak). Produktion aktiviert FULL + DIFF + LOG. Der Wechsel läuft über „Vom Testbetrieb zum Produktivbetrieb“ unter Datenbanken.{% else %}Test mode runs COPY_ONLY FULL backups only so it never interferes with an existing tool. Production runs full FULL + DIFF + LOG chains. Switch with “From Test to Production” under Databases.{% endif %}">?</span>
         </label>
         <select id="mode" name="mode" onchange="updateLiveSchedulePreview()">
           <option value="test"{% if cfg_mode == "test" %} selected{% endif %}>{% if is_de %}Testbetrieb (nur Vollsicherung){% else %}Test (full backups only){% endif %}</option>
@@ -1345,8 +1346,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
     <div class="btn-row">
-      <button type="submit" formaction="/actions/test-upload" data-tip="{% if is_de %}Lädt eine kleine Testdatei atomar (.part -> Rename) in _worm_probes/ hoch und prüft sie per SHA-256-Rücklesetest{% else %}Uploads a small probe file atomically (.part -> rename) into _worm_probes/ and verifies SHA-256 read-back{% endif %}">{{ btn_test_upload }}</button>
-      <button type="submit" class="btn-secondary" formaction="/actions/worm-probe" data-tip="{% if is_de %}Prüft aktiv, ob das Ziel Überschreiben/Löschen blockiert (bei Synology WriteOnce inkl. verzögerter Nachprüfung nach der Auto-Lock-Frist){% else %}Actively tests whether the target blocks overwrite/delete (for Synology WriteOnce also schedules a delayed follow-up after auto-lock grace){% endif %}">{{ btn_worm_probe }}</button>
+      <button type="submit" formaction="/actions/worm-probe" data-tip="{% if is_de %}Prüft aktiv, ob das Ziel Überschreiben/Löschen blockiert (bei Synology WriteOnce inkl. verzögerter Nachprüfung nach der Auto-Lock-Frist){% else %}Actively tests whether the target blocks overwrite/delete (for Synology WriteOnce also schedules a delayed follow-up after auto-lock grace){% endif %}">{{ btn_worm_probe }}</button>
+      <button type="submit" class="btn-secondary" formaction="/actions/test-upload" data-tip="{% if is_de %}Lädt eine kleine Testdatei atomar (.part -> Rename) in _worm_probes/ hoch und prüft sie per SHA-256-Rücklesetest{% else %}Uploads a small probe file atomically (.part -> rename) into _worm_probes/ and verifies SHA-256 read-back{% endif %}">{{ btn_test_upload }}</button>
     </div>
   </form>
 </div>
@@ -1596,7 +1597,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   </div>
 </div>
 
-<!-- MANUAL ACTIONS & GUIDED CUTOVER -->
+<!-- MANUAL ACTIONS -->
 <div class="card" id="section-actions" data-area="databases">
   <div class="card-header">
     <div>
@@ -1642,126 +1643,127 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </form>
     </div>
   </div>
+</div>
 
-  <div class="sub-panel" id="section-cutover" style="margin-top:18px;">
-    <div class="sub-panel-title">
-      <span>{{ heading_cutover }}</span>
-      <span class="badge {% if cfg_mode == "production" %}badge-ok{% else %}badge-warn{% endif %}">{{ mode_label }}</span>
-    </div>
-    <p class="small muted" style="margin-bottom:8px;">
-      {% if is_de %}
-        Im <strong>TEST</strong>-Modus erstellt DB2WORM ausschließlich <code>COPY_ONLY FULL</code>-Sicherungen (keine LOG-Ketten-Konflikte mit vorhandenen Tools). Im <strong>PRODUCTION</strong>-Modus laufen vollständige <code>FULL + DIFF + LOG</code>-Ketten sowie automatische Wiederherstellungstests.
-      {% else %}
-        In <strong>TEST</strong> mode, DB2WORM only takes <code>COPY_ONLY FULL</code> backups so it never interferes with an existing tool. In <strong>PRODUCTION</strong> mode, full <code>FULL + DIFF + LOG</code> chains and scheduled restore tests run automatically.
-      {% endif %}
-    </p>
-
-    <div class="checklist-grid">
-      <div class="checklist-item">
-        <span class="badge {% if has_enabled_targets %}badge-ok{% else %}badge-warn{% endif %}">{% if has_enabled_targets %}✓{% else %}!{% endif %}</span>
-        <span>{% if is_de %}Mind. 1 aktive DB oder Backup-Job{% else %}At least 1 enabled DB or Job{% endif %}</span>
-      </div>
-      <div class="checklist-item">
-        <span class="badge {% if storage_secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if storage_secret_ready %}✓{% else %}!{% endif %}</span>
-        <span>{% if is_de %}Zielspeicher-Zugangsdaten bereit{% else %}Storage credentials ready{% endif %}</span>
-      </div>
-      <div class="checklist-item">
-        <span class="badge {% if !cutover_encryption_enabled || cutover_archive_passwords_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if !cutover_encryption_enabled || cutover_archive_passwords_ready %}✓{% else %}!{% endif %}</span>
-        <span>{% if is_de %}Archiv-Passwort gesetzt (oder Verschl. aus){% else %}Archive password set (or encryption off){% endif %}</span>
-      </div>
-      <div class="checklist-item">
-        <span class="badge {% if !cutover_encryption_enabled || cfg_recovery_key_confirmed %}badge-ok{% else %}badge-warn{% endif %}">{% if !cutover_encryption_enabled || cfg_recovery_key_confirmed %}✓{% else %}!{% endif %}</span>
-        <span>{% if is_de %}Passwort außerhalb des Servers gesichert{% else %}Password stored outside this server{% endif %}</span>
-      </div>
-    </div>
-
-    {% if !worm_lock_summary_prod.is_empty() %}
-    <div class="alert {% if worm_lock_over_quota_prod %}alert-err{% else if worm_lock_warn_prod %}alert-warn{% else %}alert-ok{% endif %}" id="cutover-worm-lock-estimate" style="margin-bottom:12px; display:block;">
-      <strong>{% if is_de %}WORM-Sperrspeicher-Prognose für PRODUCTION (FULL + DIFF + LOG){% else %}Projected WORM Locked Space in PRODUCTION (FULL + DIFF + LOG){% endif %}:</strong>
-      <div class="small" style="margin-top:4px;">{{ worm_lock_summary_prod }}</div>
-    </div>
-    {% endif %}
-
-    {% if cfg_mode == "production" %}
-    <div class="alert alert-ok" style="margin-bottom:12px;">
-      <strong>{% if is_de %}Produktivbetrieb ist aktiv (PRODUCTION).{% else %}Production mode is active (PRODUCTION).{% endif %}</strong>
-    </div>
-    <form method="post" action="/actions/cutover">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-      <input type="hidden" name="switch_to_test" value="true" />
-      <div class="btn-row">
-        <button type="submit" class="btn-secondary">
-          {% if is_de %}Zurück in den TEST-Modus wechseln{% else %}Switch back to TEST Mode{% endif %}
-        </button>
-      </div>
-    </form>
-    {% else %}
-    <div class="field-grid-2" style="align-items:start;">
-      <div class="vault-inline-box" style="margin-top:0;">
-        <h4 style="margin-top:0;">{% if is_de %}Option A: Neuer Server / Direkt in Produktion{% else %}Option A: Fresh Server / Direct Production{% endif %}</h4>
-        <p class="small muted" style="margin-bottom:10px;">
-          {% if is_de %}Wähle diese Option, wenn auf diesem Server kein anderes Backup-Tool (wie SqlBak) parallel läuft und du direkt produktiv testen bzw. sichern möchtest.{% else %}Choose this when no other backup tool (such as SqlBak) is running on this server and you want to activate Production immediately.{% endif %}
-        </p>
-        <form method="post" action="/actions/cutover">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-          <input type="hidden" name="direct_fresh_server" value="true" />
-          <label class="check-row">
-            <input type="checkbox" name="fresh_server_confirmed" value="true" required />
-            <span>{% if is_de %}Bestätigt: Kein konkurrierendes Backup-Tool läuft auf diesem Server{% else %}Confirmed: No competing backup tool is active on this server{% endif %}</span>
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zwei parallele LOG-Backup-Tools auf demselben SQL Server zerreißen die Transaktionsprotokoll-Kette (LSN). Deshalb nur aktivieren, wenn kein anderes Tool LOGs sichert.{% else %}Two concurrent LOG backup tools on the same SQL Server split the transaction log chain (LSN). Only confirm if no other tool takes LOG backups here.{% endif %}">?</span>
-          </label>
-          {% if worm_lock_warn_prod %}
-          <label class="check-row" style="margin-top:6px;">
-            <input type="checkbox" name="confirm_worm_locked_space" value="true" required />
-            <span><strong>{% if is_de %}Bestätigt: Produktions-Zeitplan belegt &ge;50 % des freien NAS-Kontingents während der WORM-Sperre — trotzdem umschalten{% else %}Confirmed: Production schedule locks &ge;50% of free NAS quota during WORM lock — activate anyway{% endif %}</strong></span>
-          </label>
-          {% endif %}
-          <div class="btn-row">
-            <button type="submit" class="btn-success">
-              {% if is_de %}Direkt in Produktivbetrieb wechseln{% else %}Activate Production Directly{% endif %}
-            </button>
-          </div>
-        </form>
-      </div>
-
-      <div class="vault-inline-box" style="margin-top:0;">
-        <h4 style="margin-top:0;">{% if is_de %}Option B: Geführte 3-Schritt-Umstellung (Migration){% else %}Option B: Guided 3-Step Cutover (Migration){% endif %}</h4>
-        <p class="small muted" style="margin-bottom:10px;">
-          {% if is_de %}Für die Umstellung von SqlBak oder einem anderen Backup-Tool: Führt sofort reguläres FULL + erstes LOG aus und schaltet erst bei Erfolg um (automatisches Rollback bei Fehler).{% else %}For migrating off SqlBak or another tool: runs a live regular FULL and first LOG immediately and activates Production only if both succeed (auto-rollback on error).{% endif %}
-        </p>
-        <form method="post" action="/actions/cutover">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-          <label class="check-row">
-            <input type="checkbox" name="nas_restore_verified" value="true" />
-            <span>{% if is_de %}Wiederherstellungstest vom NAS wurde erfolgreich durchgeführt{% else %}NAS restore test verified{% endif %}</span>
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Bestätigt, dass mindestens ein isolierter Restore-Test vom NAS erfolgreich durchgelaufen ist, bevor das alte Tool abgelöst wird.{% else %}Confirms at least one isolated NAS restore verification succeeded before replacing the old backup tool.{% endif %}">?</span>
-          </label>
-          <label class="check-row">
-            <input type="checkbox" name="foreign_tool_disabled" value="true" />
-            <span>{% if is_de %}Konkurrierendes Backup-Tool (z. B. SqlBak) wurde deaktiviert{% else %}Competing backup tool (e.g., SqlBak) disabled{% endif %}</span>
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Das bisherige Backup-Tool (insbesondere dessen LOG-Backup-Jobs) muss gestoppt sein, damit DB2WORM die einzige lückenlose LSN-Kette führt.{% else %}Disable the previous tool's backup jobs (especially LOG backups) so DB2WORM owns one uninterrupted LSN chain.{% endif %}">?</span>
-          </label>
-          <div class="field" style="max-width:260px; margin-top:8px;">
-            <label class="field-label" for="minutes_since_foreign">
-              {% if is_de %}Minuten seit letztem Fremd-Backup{% else %}Minutes since last foreign backup{% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Sicherheitsabstand (mind. 15 Min.), damit keine parallelen Log-Backups zweier Tools die LSN-Kette zerreißen.{% else %}Safety buffer (min 15 min) ensuring no concurrent foreign LOG backup breaks the SQL Server LSN chain.{% endif %}">?</span>
-            </label>
-            <input id="minutes_since_foreign" type="number" name="minutes_since_foreign" min="0" value="15" />
-          </div>
-          {% if worm_lock_warn_prod %}
-          <label class="check-row" style="margin-top:8px;">
-            <input type="checkbox" name="confirm_worm_locked_space" value="true" required />
-            <span><strong>{% if is_de %}Bestätigt: Produktions-Zeitplan belegt &ge;50 % des freien NAS-Kontingents während der WORM-Sperre — trotzdem umstellen{% else %}Confirmed: Production schedule locks &ge;50% of free NAS quota during WORM lock — proceed anyway{% endif %}</strong></span>
-          </label>
-          {% endif %}
-          <div class="btn-row">
-            <button type="submit" class="btn-secondary">{{ btn_cutover }}</button>
-          </div>
-        </form>
-      </div>
-    </div>
-    {% endif %}
+<!-- GUIDED CUTOVER -->
+<div class="card" id="section-cutover" data-area="databases">
+  <div class="card-header">
+    <h2>{{ heading_cutover }}</h2>
+    <span class="badge {% if cfg_mode == "production" %}badge-ok{% else %}badge-warn{% endif %}">{{ mode_label }}</span>
   </div>
+  <p class="small muted" style="margin-bottom:8px;">
+    {% if is_de %}
+      Im <strong>TEST</strong>-Modus erstellt DB2WORM ausschließlich <code>COPY_ONLY FULL</code>-Sicherungen (keine LOG-Ketten-Konflikte mit vorhandenen Tools). Im <strong>PRODUCTION</strong>-Modus laufen vollständige <code>FULL + DIFF + LOG</code>-Ketten sowie automatische Wiederherstellungstests.
+    {% else %}
+      In <strong>TEST</strong> mode, DB2WORM only takes <code>COPY_ONLY FULL</code> backups so it never interferes with an existing tool. In <strong>PRODUCTION</strong> mode, full <code>FULL + DIFF + LOG</code> chains and scheduled restore tests run automatically.
+    {% endif %}
+  </p>
+
+  <div class="checklist-grid">
+    <div class="checklist-item">
+      <span class="badge {% if has_enabled_targets %}badge-ok{% else %}badge-warn{% endif %}">{% if has_enabled_targets %}✓{% else %}!{% endif %}</span>
+      <span>{% if is_de %}Mind. 1 aktive DB oder Backup-Job{% else %}At least 1 enabled DB or Job{% endif %}</span>
+    </div>
+    <div class="checklist-item">
+      <span class="badge {% if storage_secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if storage_secret_ready %}✓{% else %}!{% endif %}</span>
+      <span>{% if is_de %}Zielspeicher-Zugangsdaten bereit{% else %}Storage credentials ready{% endif %}</span>
+    </div>
+    <div class="checklist-item">
+      <span class="badge {% if !cutover_encryption_enabled || cutover_archive_passwords_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if !cutover_encryption_enabled || cutover_archive_passwords_ready %}✓{% else %}!{% endif %}</span>
+      <span>{% if is_de %}Archiv-Passwort gesetzt (oder Verschl. aus){% else %}Archive password set (or encryption off){% endif %}</span>
+    </div>
+    <div class="checklist-item">
+      <span class="badge {% if !cutover_encryption_enabled || cfg_recovery_key_confirmed %}badge-ok{% else %}badge-warn{% endif %}">{% if !cutover_encryption_enabled || cfg_recovery_key_confirmed %}✓{% else %}!{% endif %}</span>
+      <span>{% if is_de %}Passwort außerhalb des Servers gesichert{% else %}Password stored outside this server{% endif %}</span>
+    </div>
+  </div>
+
+  {% if !worm_lock_summary_prod.is_empty() %}
+  <div class="alert {% if worm_lock_over_quota_prod %}alert-err{% else if worm_lock_warn_prod %}alert-warn{% else %}alert-ok{% endif %}" id="cutover-worm-lock-estimate" style="margin-bottom:12px; display:block;">
+    <strong>{% if is_de %}WORM-Sperrspeicher-Prognose für PRODUCTION (FULL + DIFF + LOG){% else %}Projected WORM Locked Space in PRODUCTION (FULL + DIFF + LOG){% endif %}:</strong>
+    <div class="small" style="margin-top:4px;">{{ worm_lock_summary_prod }}</div>
+  </div>
+  {% endif %}
+
+  {% if cfg_mode == "production" %}
+  <div class="alert alert-ok" style="margin-bottom:12px;">
+    <strong>{% if is_de %}Produktivbetrieb ist aktiv (PRODUCTION).{% else %}Production mode is active (PRODUCTION).{% endif %}</strong>
+  </div>
+  <form method="post" action="/actions/cutover">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="hidden" name="switch_to_test" value="true" />
+    <div class="btn-row">
+      <button type="submit" class="btn-secondary">
+        {% if is_de %}Zurück in den TEST-Modus wechseln{% else %}Switch back to TEST Mode{% endif %}
+      </button>
+    </div>
+  </form>
+  {% else %}
+  <div class="field-grid-2" style="align-items:start;">
+    <div class="vault-inline-box" style="margin-top:0;">
+      <h4 style="margin-top:0;">{% if is_de %}Option A: Neuer Server / Direkt in Produktion{% else %}Option A: Fresh Server / Direct Production{% endif %}</h4>
+      <p class="small muted" style="margin-bottom:10px;">
+        {% if is_de %}Wähle diese Option, wenn auf diesem Server kein anderes Backup-Tool (wie SqlBak) parallel läuft und du direkt produktiv testen bzw. sichern möchtest.{% else %}Choose this when no other backup tool (such as SqlBak) is running on this server and you want to activate Production immediately.{% endif %}
+      </p>
+      <form method="post" action="/actions/cutover">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <input type="hidden" name="direct_fresh_server" value="true" />
+        <label class="check-row">
+          <input type="checkbox" name="fresh_server_confirmed" value="true" required />
+          <span>{% if is_de %}Bestätigt: Kein konkurrierendes Backup-Tool läuft auf diesem Server{% else %}Confirmed: No competing backup tool is active on this server{% endif %}</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zwei parallele LOG-Backup-Tools auf demselben SQL Server zerreißen die Transaktionsprotokoll-Kette (LSN). Deshalb nur aktivieren, wenn kein anderes Tool LOGs sichert.{% else %}Two concurrent LOG backup tools on the same SQL Server split the transaction log chain (LSN). Only confirm if no other tool takes LOG backups here.{% endif %}">?</span>
+        </label>
+        {% if worm_lock_warn_prod %}
+        <label class="check-row" style="margin-top:6px;">
+          <input type="checkbox" name="confirm_worm_locked_space" value="true" required />
+          <span><strong>{% if is_de %}Bestätigt: Produktions-Zeitplan belegt &ge;50 % des freien NAS-Kontingents während der WORM-Sperre — trotzdem umschalten{% else %}Confirmed: Production schedule locks &ge;50% of free NAS quota during WORM lock — activate anyway{% endif %}</strong></span>
+        </label>
+        {% endif %}
+        <div class="btn-row">
+          <button type="submit" class="btn-success">
+            {% if is_de %}Direkt in Produktivbetrieb wechseln{% else %}Activate Production Directly{% endif %}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div class="vault-inline-box" style="margin-top:0;">
+      <h4 style="margin-top:0;">{% if is_de %}Option B: Geführte 3-Schritt-Umstellung (Migration){% else %}Option B: Guided 3-Step Cutover (Migration){% endif %}</h4>
+      <p class="small muted" style="margin-bottom:10px;">
+        {% if is_de %}Für die Umstellung von SqlBak oder einem anderen Backup-Tool: Führt sofort reguläres FULL + erstes LOG aus und schaltet erst bei Erfolg um (automatisches Rollback bei Fehler).{% else %}For migrating off SqlBak or another tool: runs a live regular FULL and first LOG immediately and activates Production only if both succeed (auto-rollback on error).{% endif %}
+      </p>
+      <form method="post" action="/actions/cutover">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <label class="check-row">
+          <input type="checkbox" name="nas_restore_verified" value="true" />
+          <span>{% if is_de %}Wiederherstellungstest vom NAS wurde erfolgreich durchgeführt{% else %}NAS restore test verified{% endif %}</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Bestätigt, dass mindestens ein isolierter Restore-Test vom NAS erfolgreich durchgelaufen ist, bevor das alte Tool abgelöst wird.{% else %}Confirms at least one isolated NAS restore verification succeeded before replacing the old backup tool.{% endif %}">?</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" name="foreign_tool_disabled" value="true" />
+          <span>{% if is_de %}Konkurrierendes Backup-Tool (z. B. SqlBak) wurde deaktiviert{% else %}Competing backup tool (e.g., SqlBak) disabled{% endif %}</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Das bisherige Backup-Tool (insbesondere dessen LOG-Backup-Jobs) muss gestoppt sein, damit DB2WORM die einzige lückenlose LSN-Kette führt.{% else %}Disable the previous tool's backup jobs (especially LOG backups) so DB2WORM owns one uninterrupted LSN chain.{% endif %}">?</span>
+        </label>
+        <div class="field" style="max-width:260px; margin-top:8px;">
+          <label class="field-label" for="minutes_since_foreign">
+            {% if is_de %}Minuten seit letztem Fremd-Backup{% else %}Minutes since last foreign backup{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Sicherheitsabstand (mind. 15 Min.), damit keine parallelen Log-Backups zweier Tools die LSN-Kette zerreißen.{% else %}Safety buffer (min 15 min) ensuring no concurrent foreign LOG backup breaks the SQL Server LSN chain.{% endif %}">?</span>
+          </label>
+          <input id="minutes_since_foreign" type="number" name="minutes_since_foreign" min="0" value="15" />
+        </div>
+        {% if worm_lock_warn_prod %}
+        <label class="check-row" style="margin-top:8px;">
+          <input type="checkbox" name="confirm_worm_locked_space" value="true" required />
+          <span><strong>{% if is_de %}Bestätigt: Produktions-Zeitplan belegt &ge;50 % des freien NAS-Kontingents während der WORM-Sperre — trotzdem umstellen{% else %}Confirmed: Production schedule locks &ge;50% of free NAS quota during WORM lock — proceed anyway{% endif %}</strong></span>
+        </label>
+        {% endif %}
+        <div class="btn-row">
+          <button type="submit" class="btn-secondary">{{ btn_cutover }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  {% endif %}
 </div>
 
 <!-- ENCRYPTED LOCAL SECRET VAULT -->
@@ -1847,13 +1849,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 <div class="card" id="section-updates" data-area="system">
   <div class="card-header">
     <div>
-      <h2>{% if is_de %}Software-Updates (Manuell, Ed25519- &amp; SHA-256-verifiziert){% else %}Software Updates (Manual, Ed25519 &amp; SHA-256 Verified){% endif %}</h2>
+      <h2>{% if is_de %}Software-Updates{% else %}Software Updates{% endif %}</h2>
       <div class="card-subtitle">
         {% if is_de %}Kein stilles Nach-Hause-Telefonieren: DB2WORM prüft GitHub Releases (<code>{{ cfg_update_repo }}</code>) ausschließlich auf deinen Klick und verifiziert sowohl die detached Ed25519-Signatur (<code>SHA256SUMS.txt.sig</code>) gegen den gepinnten Public Key als auch die SHA-256-Prüfsumme.{% else %}No silent phoning home: DB2WORM checks GitHub Releases (<code>{{ cfg_update_repo }}</code>) only when you click Check, and verifies both the detached Ed25519 signature (<code>SHA256SUMS.txt.sig</code>) against the pinned public key and the SHA-256 checksum.{% endif %}
       </div>
     </div>
     <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-      <span class="badge badge-info">v{{ current_version }}</span>
+      <span class="badge badge-info" id="installed-version">{% if is_de %}Installiert{% else %}Installed{% endif %}: v{{ current_version }}</span>
       <span class="badge badge-ok">{{ install_mode_label }}</span>
     </div>
   </div>
@@ -1895,7 +1897,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <pre id="update-notes-box" class="update-notes-pre hidden"></pre>
     <div class="btn-row">
       <button type="button" class="btn-success hidden" id="btn-apply-update">
-        {% if is_de %}Herunterladen, Ed25519 &amp; SHA-256 prüfen &amp; installieren{% else %}Download, Verify Ed25519 &amp; SHA-256 &amp; Install{% endif %}
+        {% if is_de %}Herunterladen, prüfen &amp; installieren{% else %}Download, Verify &amp; Install{% endif %}
       </button>
       <a id="update-release-link" class="btn btn-secondary btn-sm hidden" href="#" target="_blank" rel="noopener noreferrer">GitHub Release →</a>
     </div>
@@ -1930,8 +1932,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <option value="30">{% if is_de %}Letzte 30 Tage{% else %}Last 30 days{% endif %}</option>
         </select>
       </div>
-      <div class="field">
-        <label class="check-row" style="margin-bottom:8px;">
+      <div class="field field-check">
+        <label class="check-row">
           <input type="checkbox" name="include_doctor" value="true" checked />
           <span>{% if is_de %}Systemprüfung einschließen (Speicher, DB, Tailscale, ACLs){% else %}Include the system check (storage, DB, Tailscale, ACLs){% endif %}</span>
         </label>
@@ -3782,6 +3784,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   document.getElementById('btn-apply-update')?.addEventListener('click', async function () {
     const btn = this;
     const ch = selectedUpdateChannel();
+    let isInstalling = false;
     btn.disabled = true;
     showInlineResult('update-apply-result', null, IS_DE ? 'Lade Release herunter & prüfe Ed25519-Signatur + SHA-256…' : 'Downloading release & verifying Ed25519 signature + SHA-256…', []);
     try {
@@ -3800,15 +3803,29 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         return;
       }
       const r = data.result;
-      showInlineResult('update-apply-result', true, r.next_step, [
-        'Tag: ' + r.tag + ' (' + r.asset_name + ')',
-        'SHA-256: ' + r.sha256,
-        'op=' + data.operation_id
-      ]);
+      const details = ['SHA-256: ' + r.sha256, 'op=' + data.operation_id];
+      window.db2wormWatchUpdate(r.tag, r.installer_launched, function (state, seconds) {
+        const version = r.tag;
+        if (state === 'failed') {
+          showInlineResult('update-apply-result', false, IS_DE
+            ? 'Nach ' + Math.round(seconds / 60) + ' Minuten läuft noch die alte Version v' + document.body.dataset.version + '. Lade die Seite neu und versuche es noch einmal. Hinweise stehen im Protokoll msi-update.log im Ordner „updates“ des Datenverzeichnisses.'
+            : 'After ' + Math.round(seconds / 60) + ' minutes the old version v' + document.body.dataset.version + ' is still running. Reload the page and try again. The log msi-update.log in the "updates" folder of the data directory has details.', details);
+          btn.disabled = false;
+        } else if (r.installer_launched) {
+          showInlineResult('update-apply-result', null, IS_DE
+            ? version + ' ist geprüft und wird installiert (' + seconds + ' s). DB2WORM startet dabei neu. Diese Seite meldet sich, sobald die neue Version läuft.'
+            : version + ' is verified and being installed (' + seconds + ' s). DB2WORM restarts on the way. This page tells you as soon as the new version runs.', details);
+        } else if (seconds === 0) {
+          showInlineResult('update-apply-result', null, r.next_step + ' ' + (IS_DE
+            ? 'Diese Seite meldet sich, sobald die neue Version läuft.'
+            : 'This page tells you as soon as the new version runs.'), details);
+        }
+      });
+      isInstalling = r.installer_launched;
     } catch (e) {
       showInlineResult('update-apply-result', false, String(e), []);
     } finally {
-      btn.disabled = false;
+      btn.disabled = isInstalling;
     }
   });
 

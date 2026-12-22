@@ -2652,7 +2652,8 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         .unwrap();
     assert!(dash_de.contains("Umweg (DERP-Relay)"));
     assert!(dash_de.contains("#tailscale-direct-panel"));
-    assert!(dash_de.contains("#section-worm-test"));
+    assert!(dash_de.contains("run-worm-test"));
+    assert!(dash_de.contains("/actions/worm-probe"));
 
     // 2. Settings renders Direct-UDP guard panel, observed DERP badge, and WORM Probe notice!
     let settings_en = client
@@ -2829,6 +2830,7 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         .await
         .unwrap();
     assert!(!dash_after.contains("#section-worm-test"));
+    assert!(!dash_after.contains("run-worm-test"));
     assert!(!dash_after.contains("detour (DERP relay)"));
 
     handle.abort();

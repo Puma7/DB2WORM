@@ -2591,7 +2591,7 @@ mod tests {
             .await
             .unwrap();
         assert!(rejected.contains("Rejected:"));
-        assert!(rejected.contains("Guided Cutover"));
+        assert!(rejected.contains("From Test to Production"));
 
         // Saving unrelated locale/theme with legacy single `webhook_url` MUST preserve webhook #2 (#32)!
         let saved = client
@@ -5186,7 +5186,7 @@ mod tests {
             w1_bypass_cutover["summary"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Guided Test-to-Production Cutover")
+                .contains("From Test to Production")
         );
         let after_w1 = DaemonConfig::load(&cfg_path).unwrap();
         assert_eq!(after_w1.server.role, db2worm_daemon::ServerRole::Backup);
