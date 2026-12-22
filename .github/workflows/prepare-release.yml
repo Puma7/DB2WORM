@@ -124,8 +124,8 @@ jobs:
 
           ### Next steps (zero-mismatch automated release)
           1. Review the diff and \`CHANGELOG.md\` entries.
-          2. Click **Ready for review** — this automatically triggers cross-OS CI, Coverage Gate, CodeQL, and Codex review on this PR.
-          3. Once all checks pass, click **Squash and merge**. Merging to \`main\` automatically runs Windows MSI/ZIP + Linux TAR.GZ builds alongside the 4-job **Native Integration Gate**, signs \`SHA256SUMS.txt.sig\` with Ed25519, and publishes \`${RELEASE_TAG}\` atomically (never creating empty 0-asset releases).
+          2. Click **Ready for review** — this starts a short version-bump check and Codex review on this PR.
+          3. Once all checks pass, click **Squash and merge**. Merging to \`main\` automatically runs Windows MSI/ZIP + Linux TAR.GZ builds alongside the **Native Integration Gate** and the full CI run, signs \`SHA256SUMS.txt.sig\` with Ed25519, and publishes \`${RELEASE_TAG}\` atomically only if all of them are green (never creating empty 0-asset releases).
           EOF
 
           PR_URL="$(gh pr create \

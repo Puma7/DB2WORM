@@ -38,8 +38,8 @@ Do **not** create releases manually via GitHub's *Draft a new release* UI (that 
 
 1. Go to **Actions → `Prepare Release` → Run workflow**, choose the bump (`rc`, `stable`, `patch`, `minor`, `major`, or `custom`), and run it.
 2. The workflow runs `.github/scripts/bump_version.py`, updates `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` atomically, and opens a **Draft PR** (`chore/release-v<version>`).
-3. Review the diff and click **Ready for review** (triggers CI, Coverage Gate, CodeQL, and Codex review automatically).
-4. Click **Squash and merge** once green — merging to `main` automatically triggers **Release**, runs Windows MSI/ZIP + Linux TAR.GZ packaging **and** the 4-job **Native Integration Gate** in parallel, signs `SHA256SUMS.txt.sig` with Ed25519, and publishes the tag and GitHub Release atomically (`Pre-release` with `make_latest: false` for `-rc.x`; `Latest` only for stable `vX.Y.Z`).
+3. Review the diff and click **Ready for review** (triggers a short version-bump check and Codex review; the code itself was tested on `main` before).
+4. Click **Squash and merge** once green — merging to `main` automatically triggers **Release**, runs Windows MSI/ZIP + Linux TAR.GZ packaging **and** the **Native Integration Gate** and full CI in parallel, signs `SHA256SUMS.txt.sig` with Ed25519, and, only if all of them are green, publishes the tag and GitHub Release atomically (`Pre-release` with `make_latest: false` for `-rc.x`; `Latest` only for stable `vX.Y.Z`).
 
 ---
 

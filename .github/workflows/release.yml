@@ -126,10 +126,48 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
           } >> "${GITHUB_OUTPUT}"
 
+  # One job per package: this prevents Cargo feature unification from pulling daemon-only
+  # features (e.g. db2worm-db-mssql/client, tokio/rt-multi-thread) into the lightweight
+  # restore and watch binaries, and the slow fat-LTO builds run at the same time.
   build-windows:
-    name: Package Windows MSI & ZIP
+    name: Build Windows ${{ matrix.package }}
     needs: detect-release
     if: needs.detect-release.outputs.should_release == 'true'
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - package: db2worm-daemon
+            binary: db2wormd
+          - package: db2worm-restore
+            binary: db2worm-restore
+          - package: db2worm-watch
+            binary: db2worm-watch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry and release build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: workspace-release-${{ matrix.package }}
+
+      - name: Build release binary
+        run: cargo build --release --locked -p ${{ matrix.package }}
+
+      # Not named *-dist: publish-release must only pick up finished packages.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-bin-${{ matrix.package }}
+          path: target/release/${{ matrix.binary }}.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  package-windows:
+    name: Package Windows MSI & ZIP
+    needs: [detect-release, build-windows]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -148,23 +186,11 @@ jobs:
           }
           Write-Host "Packaging Windows release '$($env:RELEASE_TAG)' (workspace '$($env:WORKSPACE_VERSION)') -> MSI ProductVersion '$($env:MSI_VERSION)'"
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Cache Cargo registry and release build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          shared-key: workspace-release
-
-      - name: Build release binaries
-        shell: pwsh
-        run: |
-          # Build each package separately to prevent Cargo feature unification from pulling
-          # daemon-only features (e.g. db2worm-db-mssql/client, tokio/rt-multi-thread) into
-          # the lightweight restore and watch binaries.
-          cargo build --release --locked -p db2worm-daemon
-          cargo build --release --locked -p db2worm-restore
-          cargo build --release --locked -p db2worm-watch
+          pattern: windows-bin-*
+          path: target/release
+          merge-multiple: true
 
       - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }}
         shell: pwsh
@@ -373,9 +399,25 @@ jobs:
     permissions:
       contents: read
 
+  ci-gate:
+    name: Wait For Green CI On This Commit
+    needs: detect-release
+    if: needs.detect-release.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Wait for the full CI run of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/wait_for_ci.py
+
   publish-release:
     name: Publish GitHub Release & SHA256SUMS
-    needs: [detect-release, build-windows, build-linux, integration-gate]
+    needs: [detect-release, package-windows, build-linux, integration-gate, ci-gate]
     if: needs.detect-release.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -395,6 +437,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: "*-dist"
           path: release-files
           merge-multiple: true
 

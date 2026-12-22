@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust_changed: ${{ steps.filter.outputs.rust_changed }}
+      version_bump_only: ${{ steps.filter.outputs.version_bump_only }}
       full_mutations: ${{ steps.filter.outputs.full_mutations }}
       has_mutations: ${{ steps.filter.outputs.has_mutations }}
       mutation_matrix: ${{ steps.filter.outputs.mutation_matrix }}
@@ -167,6 +168,7 @@ jobs:
           }
 
           rust_changed=false
+          version_bump_only=false
           full_mutations=false
           if [[ "$full_run" == "true" ]]; then
             rust_changed=true
@@ -205,7 +207,18 @@ jobs:
             fi
           fi
 
-          # Define all 11 critical mutation suites across 17 CI shards (slowest crates sharded via `cargo-mutants --shard k/N` for ~3.5x faster wall time).
+          # A release PR changes only the version and the changelog. The code was tested on main before,
+          # and release.yml publishes only after the full CI run of the merged commit is green.
+          if [[ "$EVENT_NAME" == "pull_request" && "$full_run" != "true" ]] \
+            && grep -qx 'Cargo.toml' <<< "$changed_files" \
+            && grep -qx 'Cargo.lock' <<< "$changed_files" \
+            && ! grep -qvxE 'Cargo\.toml|Cargo\.lock|CHANGELOG\.md' <<< "$changed_files" \
+            && is_pure_workspace_version_bump "$diff_base" 1 1; then
+            version_bump_only=true
+            rust_changed=false
+          fi
+
+          # Define all 11 critical mutation suites across 20 CI shards (slowest crates sharded via `cargo-mutants --shard k/N` for ~3.5x faster wall time).
           # Each watch_regex covers BOTH the mutated production files AND every test file that exercises them so
           # weakened test assertions always trigger that crate's full mutation suite (AGENTS.md zero-surviving-mutants).
           read -r -d '' ALL_TARGETS <<'JSON' || true
@@ -319,48 +332,75 @@ jobs:
               "watch_regex": "^crates/db2worm-watch/(src|tests)/"
             },
             {
-              "label": "db2worm-daemon (scheduler 1/2)",
+              "label": "db2worm-daemon (scheduler 1/3)",
               "cache_key": "daemon-scheduler",
               "crate": "db2worm-daemon",
               "files": "--file crates/db2worm-daemon/src/scheduler.rs",
               "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-arg=--test --cargo-arg=e2e_chaos --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
-              "shard": "0/2",
-              "watch_regex": "^crates/db2worm-daemon/(src/(scheduler|main)\\.rs|tests/e2e_chaos\\.rs)$"
-            },
-            {
-              "label": "db2worm-daemon (scheduler 2/2)",
-              "cache_key": "daemon-scheduler",
-              "crate": "db2worm-daemon",
-              "files": "--file crates/db2worm-daemon/src/scheduler.rs",
-              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-arg=--test --cargo-arg=e2e_chaos --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
-              "shard": "1/2",
-              "watch_regex": "^crates/db2worm-daemon/(src/(scheduler|main)\\.rs|tests/e2e_chaos\\.rs)$"
-            },
-            {
-              "label": "db2worm-daemon (config 1/3)",
-              "cache_key": "daemon-config",
-              "crate": "db2worm-daemon",
-              "files": "--file crates/db2worm-daemon/src/config.rs",
-              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
               "shard": "0/3",
-              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+              "watch_regex": "^crates/db2worm-daemon/(src/(scheduler|main)\\.rs|tests/e2e_chaos\\.rs)$"
             },
             {
-              "label": "db2worm-daemon (config 2/3)",
-              "cache_key": "daemon-config",
+              "label": "db2worm-daemon (scheduler 2/3)",
+              "cache_key": "daemon-scheduler",
               "crate": "db2worm-daemon",
-              "files": "--file crates/db2worm-daemon/src/config.rs",
-              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "files": "--file crates/db2worm-daemon/src/scheduler.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-arg=--test --cargo-arg=e2e_chaos --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
               "shard": "1/3",
-              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+              "watch_regex": "^crates/db2worm-daemon/(src/(scheduler|main)\\.rs|tests/e2e_chaos\\.rs)$"
             },
             {
-              "label": "db2worm-daemon (config 3/3)",
+              "label": "db2worm-daemon (scheduler 3/3)",
+              "cache_key": "daemon-scheduler",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/scheduler.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-arg=--test --cargo-arg=e2e_chaos --cargo-test-arg=-E --cargo-test-arg=test(/scheduler|cutover/)",
+              "shard": "2/3",
+              "watch_regex": "^crates/db2worm-daemon/(src/(scheduler|main)\\.rs|tests/e2e_chaos\\.rs)$"
+            },
+            {
+              "label": "db2worm-daemon (config 1/5)",
               "cache_key": "daemon-config",
               "crate": "db2worm-daemon",
               "files": "--file crates/db2worm-daemon/src/config.rs",
               "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
-              "shard": "2/3",
+              "shard": "0/5",
+              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+            },
+            {
+              "label": "db2worm-daemon (config 2/5)",
+              "cache_key": "daemon-config",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/config.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "shard": "1/5",
+              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+            },
+            {
+              "label": "db2worm-daemon (config 3/5)",
+              "cache_key": "daemon-config",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/config.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "shard": "2/5",
+              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+            },
+            {
+              "label": "db2worm-daemon (config 4/5)",
+              "cache_key": "daemon-config",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/config.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "shard": "3/5",
+              "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
+            },
+            {
+              "label": "db2worm-daemon (config 5/5)",
+              "cache_key": "daemon-config",
+              "crate": "db2worm-daemon",
+              "files": "--file crates/db2worm-daemon/src/config.rs",
+              "extra_mutants_args": "--cargo-arg=--lib --cargo-arg=--bin --cargo-arg=db2wormd --cargo-test-arg=-E --cargo-test-arg=test(/config|jobs::tests|run_daemon_server_with_ready/)",
+              "shard": "4/5",
               "watch_regex": "^crates/db2worm-daemon/src/(config|jobs|service|main)\\.rs$"
             }
           ]
@@ -388,21 +428,33 @@ jobs:
 
           {
             echo "rust_changed=${rust_changed}"
+            echo "version_bump_only=${version_bump_only}"
             echo "full_mutations=${full_mutations}"
             echo "has_mutations=${has_mutations}"
             echo "mutation_matrix=${selected_matrix}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "rust_changed=${rust_changed} full_mutations=${full_mutations} has_mutations=${has_mutations} selected_targets=${selected_count}"
+          echo "rust_changed=${rust_changed} version_bump_only=${version_bump_only} full_mutations=${full_mutations} has_mutations=${has_mutations} selected_targets=${selected_count}"
 
   docs-only-check:
     name: Docs / Metadata Only (Rust CI Skipped)
     needs: detect-changes
-    if: needs.detect-changes.outputs.rust_changed == 'false'
+    if: needs.detect-changes.outputs.rust_changed == 'false' && needs.detect-changes.outputs.version_bump_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Confirm no Rust, Cargo, CI, or packaging files changed
         run: echo "Only documentation or metadata files changed — Rust builds, coverage, and mutation suites skipped."
+
+  version-bump-check:
+    name: Version Bump Only (Full CI Runs After Merge)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.version_bump_only == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check that Cargo.lock matches the new version
+        run: cargo metadata --locked --format-version 1 > /dev/null
 
   check-and-test:
     name: Build, Lint & Test (${{ matrix.os }})
@@ -444,7 +496,9 @@ jobs:
       - name: Run full workspace unit, integration & E2E chaos tests
         run: cargo nextest run --workspace --no-fail-fast
 
+      # On Windows the integration gate and the release build each binary on its own.
       - name: Smoke-test all 3 DB2WORM binaries
+        if: runner.os == 'Linux'
         run: |
           cargo check --locked -p db2worm-daemon
           cargo check --locked -p db2worm-restore

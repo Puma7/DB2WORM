@@ -1352,13 +1352,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install SQL Server 2019 on Windows runner
-        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
-        with:
-          sqlserver-version: "2019"
-          sa-password: ${{ env.DB2WORM_MSSQL_PASSWORD }}
-          wait-for-ready: "true"
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
@@ -1368,7 +1361,10 @@ jobs:
           shared-key: workspace-debug
           save-if: false
 
+      # Runs while SQL Server installs; both take about four minutes.
       - name: Build Windows binaries & package real WiX v4 MSI
+        id: build-msi
+        background: true
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1420,6 +1416,16 @@ jobs:
             -d DistDir=dist-win `
             -d LicenseRtf=installer\wix\LICENSE.rtf `
             -o "db2worm-ci-windows-x64.msi"
+
+      - name: Install SQL Server 2019 on Windows runner
+        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
+        with:
+          sqlserver-version: "2019"
+          sa-password: ${{ env.DB2WORM_MSSQL_PASSWORD }}
+          wait-for-ready: "true"
+
+      - name: Wait for the MSI build
+        wait: build-msi
 
       - name: Install MSI, verify Windows Service (run-service), run SQL Server 2019 E2E backup + LiveDbRestoreVerifier & clean uninstall
         shell: pwsh
