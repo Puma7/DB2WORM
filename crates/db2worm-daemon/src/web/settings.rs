@@ -5829,7 +5829,8 @@ pub(super) async fn switch_to_local_time_handler(
     let current = state.config_snapshot();
     let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let mut candidate = current.clone();
-    if let Err(job) = switch_schedules_to_local_time(&mut candidate, Utc::now()) {
+    let switched = switch_schedules_to_local_time(&mut candidate, Utc::now());
+    if let Err(job) = &switched {
         let msg = say!(
             ui_locale,
             "Nicht umgestellt: Der Job „{job}“ läuft an festen Tagen. In Ortszeit fielen Vollsicherungen auf den Nachbartag, und die Tage ließen sich nicht genau beibehalten. Wähle bei diesem Job eine andere Startzeit oder andere Tage und stelle dann erneut um (op={op_id}).",
@@ -5860,12 +5861,22 @@ pub(super) async fn switch_to_local_time_handler(
                     format!("Schedules now follow local time ({zone})"),
                 ));
             }
+            let earlier_checks = switched.unwrap_or_default().join(", ");
+            let note = if earlier_checks.is_empty() {
+                String::new()
+            } else {
+                say!(
+                    ui_locale,
+                    " Ausnahme: Die Integritätsprüfung von {earlier_checks} beginnt bis zu einer Stunde früher, weil sie nur volle Stunden kennt. Du kannst die Stunde unter „Ersatzserver“ ändern.",
+                    " One exception: the integrity check of {earlier_checks} starts up to an hour earlier, because it only knows full hours. You can change the hour under 'Standby server'."
+                )
+            };
             let msg = match ui_locale {
                 Locale::De => format!(
-                    "Alle Zeitpläne laufen jetzt in Ortszeit ({zone}). Die nächsten Läufe bleiben gleich, künftige Zeitumstellungen gehen automatisch mit (op={op_id})."
+                    "Alle Zeitpläne laufen jetzt in Ortszeit ({zone}). Die nächsten Läufe bleiben gleich, künftige Zeitumstellungen gehen automatisch mit (op={op_id}).{note}"
                 ),
                 Locale::En => format!(
-                    "All schedules now follow local time ({zone}). The next runs stay the same, and future clock changes are followed automatically (op={op_id})."
+                    "All schedules now follow local time ({zone}). The next runs stay the same, and future clock changes are followed automatically (op={op_id}).{note}"
                 ),
             };
             (candidate, msg, false)

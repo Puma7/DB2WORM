@@ -327,8 +327,9 @@ pub struct AppState {
     /// Short-lived (20s) cache for `collect_host_health_snapshot` (`sysinfo::Disks` + IP probe, #104).
     host_health_cache: Mutex<Option<(Instant, String, HostHealthSnapshot)>>,
     /// Stamp-validated cache for `CatalogStore::database_summaries()` so `/` and `/restore` do not
-    /// re-deserialize every active `manifest_json` on every page load.
-    summaries_cache: Mutex<Option<SummariesCacheSlot>>,
+    /// re-deserialize every active `manifest_json` on every page load. One slot per storage target
+    /// asked for; `None` counts all targets.
+    summaries_cache: Mutex<HashMap<Option<String>, SummariesCacheSlot>>,
     /// Short-lived (60s) cache for `7z` binary discovery + version banner on `/setup`.
     seven_zip_cache: Mutex<Option<(Instant, (bool, String))>>,
     /// Short-lived (15s) cache for loopback-only local database server auto-discovery.
@@ -370,7 +371,7 @@ impl AppState {
             last_auth_alert_at: Mutex::new(None),
             active_worm_probes: Arc::new(Mutex::new(HashSet::new())),
             host_health_cache: Mutex::new(None),
-            summaries_cache: Mutex::new(None),
+            summaries_cache: Mutex::new(HashMap::new()),
             seven_zip_cache: Mutex::new(None),
             local_discovery_cache: Mutex::new(None),
             simulated_local_servers: None,
@@ -419,18 +420,26 @@ impl AppState {
         self
     }
 
-    fn cached_database_summaries(&self, cat: &CatalogStore) -> Vec<DatabaseSummary> {
+    fn cached_database_summaries(
+        &self,
+        cat: &CatalogStore,
+        target_id: Option<&str>,
+    ) -> Vec<DatabaseSummary> {
+        let key = target_id.map(str::to_string);
         let stamp = cat.active_catalog_stamp_with_worm().unwrap_or((0, 0, 0, 0));
         if let Ok(guard) = self.summaries_cache.lock()
-            && let Some((captured_at, cached_stamp, summaries)) = guard.as_ref()
+            && let Some((captured_at, cached_stamp, summaries)) = guard.get(&key)
             && *cached_stamp == stamp
             && captured_at.elapsed() < SUMMARIES_CACHE_TTL
         {
             return summaries.clone();
         }
-        let fresh = cat.database_summaries().unwrap_or_default();
+        let fresh = cat
+            .database_summaries_for_target(target_id)
+            .unwrap_or_default();
         if let Ok(mut guard) = self.summaries_cache.lock() {
-            *guard = Some((Instant::now(), stamp, fresh.clone()));
+            guard.retain(|_, (captured_at, ..)| captured_at.elapsed() < SUMMARIES_CACHE_TTL);
+            guard.insert(key, (Instant::now(), stamp, fresh.clone()));
         }
         fresh
     }

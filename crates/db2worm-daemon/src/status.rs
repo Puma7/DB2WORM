@@ -642,14 +642,16 @@ pub fn collect_daemon_status_from_store<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let (summaries, active_backup_count, storage_used_bytes, last_restore_test) =
+    let (summaries, on_target, active_backup_count, storage_used_bytes, last_restore_test) =
         if let Some(store) = catalog_store {
             let summaries = store.database_summaries()?;
+            // Backups on an earlier target do not protect the databases on this one.
+            let on_target = store.database_summaries_for_target(Some(&cfg.storage.target_id))?;
             let (cnt, used) = store.active_storage_totals()?;
             let last_rt = store.list_restore_tests(1)?.into_iter().next();
-            (summaries, cnt, used, last_rt)
+            (summaries, on_target, cnt, used, last_rt)
         } else {
-            (Vec::new(), 0, 0, None)
+            (Vec::new(), Vec::new(), 0, 0, None)
         };
 
     let (sb_state, standby_state_error) = match StandbyStateStore::load_checked(&cfg.data_dir) {
@@ -742,7 +744,7 @@ where
     let health = judge_health(
         cfg,
         &HealthFacts {
-            summaries: &summaries,
+            summaries: &on_target,
             alerts: &AlertState::load(&cfg.data_dir.join("daemon_alert_state.json"))
                 .unwrap_or_default(),
             standby: &sb_state,
@@ -1457,6 +1459,18 @@ mod tests {
         assert_eq!(report.standby_synced_count, 1);
         assert_eq!(report.storage_usage_percent, 2);
         assert!(!report.next_runs.is_empty());
+
+        // The verdict counts only backups on the storage target in use.
+        let verdict_on = |target: &str| {
+            let mut cfg = cfg.clone();
+            cfg.storage.target_id = target.to_string();
+            cfg.databases[0].host = "sql01".to_string();
+            let report = collect_daemon_status_with_env(&cfg, now, Locale::En, |_| None).unwrap();
+            assert_eq!(report.databases.len(), 1);
+            report.health.headline
+        };
+        assert!(!verdict_on("nas").contains("No backup yet"));
+        assert!(verdict_on("new-nas").contains("No backup yet of 'erp_prod'"));
 
         let en_text = render_status_text(&report, &dir.path().join("db2worm.toml"), Locale::En);
         assert!(en_text.contains("DB2WORM Status"));

@@ -36,7 +36,9 @@ pub(super) async fn dashboard_handler(
         let (summaries, samples, totals, last_test, worm_proj) =
             if let Ok(cat) = st_bg.catalog.lock() {
                 (
-                    st_bg.cached_database_summaries(&cat),
+                    // Backups on an earlier target do not protect the databases on this one. The
+                    // restore page still lists them.
+                    st_bg.cached_database_summaries(&cat, target_scope),
                     cat.list_forecast_samples_since(since_epoch)
                         .unwrap_or_default(),
                     cat.active_storage_totals_for_target(target_scope)

@@ -217,15 +217,18 @@ fn scheduled_full(mode: OperatingMode) -> ScheduledAction {
 /// Later clock changes then move the runs with the local time, which is what `Local` means. LOG
 /// schedules and `first_full_start_utc` are real moments and stay as they are.
 ///
+/// Returns the names of standby tasks whose integrity check starts less than an hour earlier: it is
+/// set in whole hours, which zones like Asia/Kolkata (+5:30) cannot keep.
+///
 /// # Errors
 /// Returns the name of a job whose FULL days cannot be kept: not every month has the new day, or
 /// only some of its runs on a day move across midnight. `cfg` is unusable then.
 pub fn switch_schedules_to_local_time(
     cfg: &mut DaemonConfig,
     now_utc: DateTime<Utc>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     if cfg.server.schedule_time_basis == ScheduleTimeBasis::Local {
-        return Ok(());
+        return Ok(Vec::new());
     }
     cfg.server.schedule_time_basis = ScheduleTimeBasis::Local;
     let mode = cfg.mode;
@@ -279,12 +282,17 @@ pub fn switch_schedules_to_local_time(
         }
     }
 
+    let mut earlier_checks = Vec::new();
     for task in &mut cfg.restore_tasks {
         if let Some(hour) = &mut task.checkdb_hour_utc {
-            shift_time(offset, hour, &mut 0);
+            let mut minute = 0;
+            shift_time(offset, hour, &mut minute);
+            if minute != 0 && task.verify_checkdb {
+                earlier_checks.push(task.name.clone());
+            }
         }
     }
-    Ok(())
+    Ok(earlier_checks)
 }
 
 /// Whether `after` starts the same FULLs on the wall clock as `before` on the UTC clock. The
@@ -574,7 +582,7 @@ mod tests {
             let before = next(&cfg);
             let switched = switch_schedules_to_local_time(&mut cfg, now);
             if works {
-                assert_eq!((switched, next(&cfg)), (Ok(()), before));
+                assert_eq!((switched, next(&cfg)), (Ok(Vec::new()), before));
             } else {
                 assert_eq!(switched, Err("Monthly".to_string()));
             }
@@ -607,6 +615,27 @@ mod tests {
                 works,
                 "{interval} h, {hour}:00, {weekdays:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_check_that_cannot_keep_its_minutes_is_named() {
+        for (zone, hour, named) in [("Asia/Kolkata", 8, true), ("Europe/Berlin", 5, false)] {
+            let mut cfg = DaemonConfig::default();
+            cfg.server.timezone = zone.to_string();
+            for (name, verify_checkdb) in [("ERP mirror", true), ("No check", false)] {
+                cfg.restore_tasks
+                    .push(crate::jobs::RestoreMirrorTaskConfig {
+                        name: name.to_string(),
+                        verify_checkdb,
+                        checkdb_hour_utc: Some(3),
+                        ..Default::default()
+                    });
+            }
+            let moved = switch_schedules_to_local_time(&mut cfg, utc("2026-07-08T12:00:00Z"));
+            let expected: &[&str] = if named { &["ERP mirror"] } else { &[] };
+            assert_eq!(moved.unwrap(), expected, "{zone}");
+            assert_eq!(cfg.restore_tasks[0].checkdb_hour_utc, Some(hour));
         }
     }
 

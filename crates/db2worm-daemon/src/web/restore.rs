@@ -27,7 +27,7 @@ pub(super) fn render_restore_page(
     let summaries = state
         .catalog
         .lock()
-        .map(|c| state.cached_database_summaries(&c))
+        .map(|c| state.cached_database_summaries(&c, None))
         .unwrap_or_default();
 
     let mut db_map: std::collections::BTreeMap<(String, String), RestoreDbOption> =
