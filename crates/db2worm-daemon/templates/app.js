@@ -1,3 +1,28 @@
+// Shows a stored UTC time like the server does: `2026-12-20 14:30` in the server's time zone.
+window.db2wormFormatTime = function (iso) {
+  const time = new Date(iso || '');
+  if (isNaN(time)) return '—';
+  // The Swedish format is ISO-like, so tables stay sortable in both UI languages.
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: document.body.dataset.timeZone || 'UTC',
+    dateStyle: 'short',
+    timeStyle: 'short'
+  }).format(time);
+};
+
+// One time picker instead of separate hour and minute numbers; the form still sends both numbers.
+document.querySelectorAll('input.js-time').forEach(function (picker) {
+  const hour = document.getElementById(picker.dataset.hour);
+  const minute = document.getElementById(picker.dataset.minute);
+  picker.addEventListener('input', function () {
+    if (!picker.value) return;
+    const parts = picker.value.split(':');
+    hour.value = Number(parts[0]);
+    minute.value = Number(parts[1]);
+    hour.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+});
+
 (function () {
   const tip = document.getElementById('floating-tip');
   if (tip) {
@@ -378,6 +403,7 @@
     '/': '/',
     '/backup-jobs': '/backup-jobs',
     '/restore': '/restore',
+    '/standby': '/standby',
     '/history': '/history',
     '/settings': '/settings',
     '/setup': '/setup'
@@ -511,6 +537,74 @@
       if (themeSelect) themeSelect.value = ev.newValue;
       syncThemeControls(ev.newValue);
     }
+  });
+
+  document.querySelector('nav a.active')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+
+  // The standby section moved from /restore to its own page; keep old links working.
+  if (window.location.pathname === '/restore' && window.location.hash === '#section-standby') {
+    window.location.replace('/standby' + window.location.search);
+  }
+
+  // Splits a long page into areas and shows one at a time. Without JavaScript all of them show.
+  const areaRoots = Array.from(document.querySelectorAll('[data-areas]'));
+  function showArea(root, name) {
+    root.querySelectorAll('[data-area]').forEach(function (part) {
+      part.classList.toggle('area-off', part.dataset.area !== name);
+    });
+    root.querySelectorAll('[data-area-tab]').forEach(function (tab) {
+      if (tab.dataset.areaTab === name) tab.setAttribute('aria-current', 'true');
+      else tab.removeAttribute('aria-current');
+    });
+    try { sessionStorage.setItem('db2worm_area_' + root.dataset.areas, name); } catch (_) {}
+  }
+  areaRoots.forEach(function (root) {
+    const tabs = Array.from(root.querySelectorAll('[data-area-tab]'));
+    if (!tabs.length) return;
+    let last = null;
+    try { last = sessionStorage.getItem('db2worm_area_' + root.dataset.areas); } catch (_) {}
+    const known = tabs.some(function (tab) { return tab.dataset.areaTab === last; });
+    showArea(root, known ? last : tabs[0].dataset.areaTab);
+    tabs.forEach(function (tab) {
+      tab.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        showArea(root, tab.dataset.areaTab);
+        if (tab.hash) history.replaceState(null, '', tab.hash);
+      });
+    });
+  });
+
+  // Shows an element that sits in another area or in a collapsed part of the page.
+  function revealElement(target) {
+    for (let el = target; el; el = el.parentElement) {
+      if (el.tagName === 'DETAILS') el.open = true;
+      if (el.dataset.area) {
+        const root = el.closest('[data-areas]');
+        if (root) showArea(root, el.dataset.area);
+      }
+    }
+  }
+  // The browser cannot point at a missing or wrong entry while its field is hidden.
+  document.addEventListener('invalid', function (e) {
+    if (e.target.checkVisibility && !e.target.checkVisibility()) revealElement(e.target);
+  }, true);
+
+  // Opens the parts around the element that the address names, then scrolls to it.
+  function revealHashTarget() {
+    const target = SAFE_HASH_RE.test(window.location.hash)
+      ? document.getElementById(window.location.hash.slice(1))
+      : null;
+    if (!target) return;
+    revealElement(target);
+    target.scrollIntoView({ block: 'start' });
+  }
+  window.addEventListener('hashchange', revealHashTarget);
+  revealHashTarget();
+  // A second click on the same link does not change the hash.
+  document.addEventListener('click', function (e) {
+    const link = e.target.closest && e.target.closest('a[href*="#"]');
+    if (link && window.location.href === link.href) setTimeout(revealHashTarget, 0);
   });
 
   // Lightweight global running-job header indicator (polls /health, pauses when tab is hidden)

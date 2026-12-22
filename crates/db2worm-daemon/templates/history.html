@@ -31,7 +31,7 @@
       <option value="failure"{% if outcome_filter == "failure" %} selected{% endif %}>{% if is_de %}Fehler{% else %}Failure{% endif %}</option>
     </select>
     <select name="sort" class="toolbar-select" aria-label="{% if is_de %}Sortieren nach{% else %}Sort by{% endif %}">
-      <option value="time"{% if sort_field == "time" %} selected{% endif %}>{% if is_de %}Zeitpunkt (UTC){% else %}Time (UTC){% endif %}</option>
+      <option value="time"{% if sort_field == "time" %} selected{% endif %}>{% if is_de %}Zeitpunkt{% else %}Time{% endif %}</option>
       <option value="action"{% if sort_field == "action" %} selected{% endif %}>{% if is_de %}Aktion{% else %}Action{% endif %}</option>
       <option value="outcome"{% if sort_field == "outcome" %} selected{% endif %}>{% if is_de %}Status{% else %}Outcome{% endif %}</option>
       <option value="operation_id"{% if sort_field == "operation_id" %} selected{% endif %}>Operation ID</option>
@@ -56,7 +56,7 @@
     <table>
       <thead>
         <tr>
-          <th><a class="th-sort" href="{{ sort_url_time }}">{% if is_de %}Zeitpunkt (UTC){% else %}Time (UTC){% endif %}{{ sort_indicator_time }}</a></th>
+          <th><a class="th-sort" href="{{ sort_url_time }}">{% if is_de %}Zeitpunkt{% else %}Time{% endif %}{{ sort_indicator_time }}</a></th>
           <th><a class="th-sort" href="{{ sort_url_op_id }}">Operation ID{{ sort_indicator_op_id }}</a></th>
           <th><a class="th-sort" href="{{ sort_url_action }}">{% if is_de %}Aktion{% else %}Action{% endif %}{{ sort_indicator_action }}</a></th>
           <th><a class="th-sort" href="{{ sort_url_outcome }}">{% if is_de %}Status{% else %}Outcome{% endif %}{{ sort_indicator_outcome }}</a></th>

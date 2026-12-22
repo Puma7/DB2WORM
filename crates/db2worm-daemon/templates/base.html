@@ -27,9 +27,10 @@
     })();
   </script>
   <title>DB2WORM — {{ page_title }}</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%231d4ed8' d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpath fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' d='m9 12 2 2 4-4'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/assets/app.css?v={{ css_version }}" />
 </head>
-<body data-path="{{ current_path }}">
+<body data-path="{{ current_path }}" data-time-zone="{{ time_zone }}">
   <header>
     <div class="header-inner">
       <div class="brand-group">
@@ -39,11 +40,13 @@
           </span>
           <span>DB2WORM</span>
         </a>
-        <a class="badge mode-pill {% if mode_label == "PRODUCTION" %}badge-ok{% else %}badge-warn{% endif %}"
+        {% if mode_label != "PRODUCTION" %}
+        <a class="badge mode-pill badge-warn"
            href="/settings?lang={{ lang }}&theme={{ theme }}#section-cutover"
-           data-tip="{% if is_de %}{% if mode_label == "PRODUCTION" %}Produktivbetrieb aktiv (FULL + DIFF + LOG). Klicken, um Umstellung / Modus zu öffnen.{% else %}Sicherer Testmodus (nur COPY_ONLY FULL, keine LOG-Ketten-Konflikte). Klicken, um auf Produktivbetrieb umzuschalten.{% endif %}{% else %}{% if mode_label == "PRODUCTION" %}Production mode active (FULL + DIFF + LOG). Click to manage operating mode.{% else %}Safe Test mode (COPY_ONLY FULL only, no LOG chain conflicts). Click to switch to Production mode.{% endif %}{% endif %}">
-          {{ mode_label }}
+           data-tip="{% if is_de %}Sicherer Testbetrieb: nur Vollsicherungen, keine Störung anderer Backup-Programme. Klicken, um auf Produktivbetrieb umzuschalten.{% else %}Safe test mode: full backups only, no interference with other backup tools. Click to switch to production.{% endif %}">
+          {% if is_de %}Testbetrieb{% else %}Test mode{% endif %}
         </a>
+        {% endif %}
         <a id="header-live-jobs-pill"
            class="badge badge-info live-pill hidden"
            href="/backup-jobs?lang={{ lang }}&theme={{ theme }}#live-activity"
@@ -55,11 +58,12 @@
       </div>
       <nav aria-label="Primary">
         <a href="/?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/" %}active{% endif %}">{{ nav_overview }}</a>
-        <a href="/setup?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/setup" %}active{% endif %}">{% if is_de %}Assistenten{% else %}Setup Wizards{% endif %}</a>
         <a href="/backup-jobs?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/backup-jobs" %}active{% endif %}">{{ nav_jobs }}</a>
         <a href="/restore?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/restore" %}active{% endif %}">{{ nav_restore }}</a>
+        <a href="/standby?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/standby" %}active{% endif %}">{{ nav_standby }}</a>
         <a href="/history?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/history" %}active{% endif %}">{{ nav_history }}</a>
         <a href="/settings?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/settings" %}active{% endif %}">{{ nav_settings }}</a>
+        <a href="/setup?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/setup" %}active{% endif %}">{% if is_de %}Assistenten{% else %}Setup Wizards{% endif %}</a>
       </nav>
       <div class="controls">
         <div class="seg-group" role="group" aria-label="Language">
@@ -79,6 +83,7 @@
   <main>
     {% block content %}{% endblock %}
   </main>
+  <footer class="page-foot">{% if is_de %}Alle Uhrzeiten: {{ time_zone }}{% else %}All times: {{ time_zone }}{% endif %}</footer>
   <dialog id="db2worm-confirm-dialog" class="confirm-dialog" aria-labelledby="db2worm-confirm-title" aria-describedby="db2worm-confirm-msg">
     <h1 id="db2worm-confirm-title">{% if is_de %}Aktion bestätigen{% else %}Confirm Action{% endif %}</h1>
     <p id="db2worm-confirm-msg" class="small muted"></p>

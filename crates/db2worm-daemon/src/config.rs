@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use chrono_tz::Tz;
 use db2worm_core::{
     DatabaseEngine, Locale, NetworkProfile, validate_smb_transport_encryption_policy,
 };
@@ -12,6 +13,8 @@ use thiserror::Error;
 use crate::jobs::{
     BackupJobConfig, DbmsConnectionConfig, RestoreMirrorTaskConfig, ServerIdentityConfig,
 };
+use crate::local_time::{DisplayClock, parse_time_zone};
+use crate::schedule_clock::{ScheduleClock, ScheduleTimeBasis};
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8742";
 pub const DEFAULT_UPDATE_REPO: &str = "Puma7/DB2WORM";
@@ -582,6 +585,49 @@ impl DaemonConfig {
             || (self.jobs.is_empty() && self.restore_tasks.is_empty())
     }
 
+    /// Time zone of this server; an unknown name counts as UTC and is reported by `doctor`.
+    #[must_use]
+    pub fn time_zone(&self) -> Tz {
+        parse_time_zone(&self.server.timezone).unwrap_or(Tz::UTC)
+    }
+
+    /// Shows and reads times in the server's time zone.
+    #[must_use]
+    pub fn display_clock(&self, locale: Locale) -> DisplayClock {
+        DisplayClock::new(self.time_zone(), locale)
+    }
+
+    /// Clock that the hours in all schedules refer to.
+    #[must_use]
+    pub fn schedule_clock(&self) -> ScheduleClock {
+        match self.server.schedule_time_basis {
+            ScheduleTimeBasis::Utc => ScheduleClock::Utc,
+            ScheduleTimeBasis::Local => ScheduleClock::Local(self.time_zone()),
+        }
+    }
+
+    /// Zone that the hours in all schedules refer to, e.g. `UTC` or `Europe/Berlin`.
+    #[must_use]
+    pub fn schedule_zone_name(&self) -> &'static str {
+        match self.schedule_clock() {
+            ScheduleClock::Utc => "UTC",
+            ScheduleClock::Local(tz) => tz.name(),
+        }
+    }
+
+    /// Whether nothing is backed up or mirrored yet.
+    #[must_use]
+    pub fn is_unused(&self) -> bool {
+        self.jobs.is_empty() && self.databases.is_empty() && self.restore_tasks.is_empty()
+    }
+
+    /// A server without any configured backup plans in local time from the start.
+    pub fn use_local_schedules_if_unused(&mut self) {
+        if self.is_unused() {
+            self.server.schedule_time_basis = ScheduleTimeBasis::Local;
+        }
+    }
+
     /// Whether the vault entry `key` encrypts archives (the default key or one chosen in a job).
     #[must_use]
     pub fn is_archive_password_key(&self, key: &str) -> bool {
@@ -1042,6 +1088,53 @@ mod tests {
     use db2worm_notify::{SmtpConfig, SmtpTlsMode};
 
     use super::*;
+
+    #[test]
+    fn an_unused_server_schedules_in_its_own_time_zone() {
+        let zoned = || {
+            let mut cfg = DaemonConfig::default();
+            cfg.server.timezone = "Europe/Berlin".to_string();
+            cfg
+        };
+        let mut unused = zoned();
+        assert_eq!(unused.time_zone(), Tz::Europe__Berlin);
+        assert!(unused.is_unused());
+        assert_eq!(unused.schedule_zone_name(), "UTC");
+        unused.use_local_schedules_if_unused();
+        assert_eq!(unused.schedule_zone_name(), "Europe/Berlin");
+
+        // Any existing job, database or mirror keeps the schedules as they are.
+        let mut with_job = zoned();
+        with_job.jobs.push(BackupJobConfig::default());
+        let mut with_mirror = zoned();
+        with_mirror
+            .restore_tasks
+            .push(RestoreMirrorTaskConfig::default());
+        let mut with_database = zoned();
+        with_database.databases.push(DatabaseTargetConfig {
+            name: "shop".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: None,
+            instance_name: None,
+            username: None,
+            password_env: None,
+            windows_auth: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            pg_backup_mode: Default::default(),
+            sql_compress: true,
+            enabled: true,
+        });
+        for mut used in [with_job, with_mirror, with_database] {
+            assert!(!used.is_unused());
+            used.use_local_schedules_if_unused();
+            assert_eq!(used.schedule_zone_name(), "UTC");
+        }
+    }
 
     fn valid_smtp() -> SmtpConfig {
         SmtpConfig {

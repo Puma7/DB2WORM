@@ -1,0 +1,12 @@
+<div class="alert alert-info">
+  {% if time_zone == "UTC" %}
+  <span>{% if is_de %}Alle Zeiten sind in UTC. Wähle die Zeitzone dieses Servers, damit DB2WORM deine Ortszeit zeigt.{% else %}All times are in UTC. Choose this server's time zone to see your local time.{% endif %}</span>
+  <a class="btn btn-sm btn-secondary" href="/settings?lang={{ lang }}&theme={{ theme }}#server_timezone">{% if is_de %}Zeitzone wählen{% else %}Choose time zone{% endif %}</a>
+  {% else %}
+  <span>{% if is_de %}Die Startzeiten deiner Zeitpläne sind noch in UTC angegeben und verschieben sich bei jeder Zeitumstellung um eine Stunde.{% else %}Your schedules still use UTC start times, so they move by one hour at every daylight-saving change.{% endif %}</span>
+  <form method="post" action="/settings/schedules/local-time">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <button type="submit" class="btn btn-sm">{% if is_de %}Auf Ortszeit umstellen{% else %}Switch to local time{% endif %}</button>
+  </form>
+  {% endif %}
+</div>

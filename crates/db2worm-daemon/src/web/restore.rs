@@ -7,13 +7,10 @@ pub(super) async fn restore_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    let (flash_msg, flash_err) = state.take_flash(params.flash_id.as_deref());
     let st = Arc::clone(&state);
-    tokio::task::spawn_blocking(move || {
-        render_restore_page(&st, &cfg, &params, locale, theme, flash_msg, flash_err)
-    })
-    .await
-    .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
+    tokio::task::spawn_blocking(move || render_restore_page(&st, &cfg, &params, locale, theme))
+        .await
+        .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
 }
 
 pub(super) fn render_restore_page(
@@ -22,16 +19,15 @@ pub(super) fn render_restore_page(
     params: &UiParams,
     locale: Locale,
     theme: Theme,
-    status_message: String,
-    status_is_error: bool,
 ) -> Html<String> {
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
 
     // Gather all real databases from cached catalog summaries + configured targets.
     let summaries = state
         .catalog
         .lock()
-        .map(|c| state.cached_database_summaries(&c))
+        .map(|c| state.cached_database_summaries(&c, None))
         .unwrap_or_default();
 
     let mut db_map: std::collections::BTreeMap<(String, String), RestoreDbOption> =
@@ -49,7 +45,7 @@ pub(super) fn render_restore_page(
                 name: s.database_name,
                 engine: eng,
                 backup_count: s.backup_count,
-                recoverable_until: fmt_opt_time(s.recoverable_until_utc),
+                recoverable_until: fmt_opt_time(&clock, s.recoverable_until_utc),
                 selected: false,
             },
         );
@@ -120,6 +116,7 @@ pub(super) fn render_restore_page(
         .collect();
 
     let stop_at = params.stop_at.clone().unwrap_or_default();
+    let typed_stop = clock.parse(&stop_at).ok();
 
     let mut plan_error = String::new();
     let mut plan_steps = Vec::new();
@@ -156,16 +153,9 @@ pub(super) fn render_restore_page(
         if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
             let first_ts = first.manifest.created_at_utc;
             let last_ts = last.manifest.created_at_utc;
-            earliest_utc = first_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
-            latest_utc = last_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+            earliest_utc = clock.second(first_ts);
+            latest_utc = clock.second(last_ts);
         }
-        let parsed_stop_for_match = if stop_at.trim().is_empty() {
-            None
-        } else {
-            DateTime::parse_from_rfc3339(stop_at.trim())
-                .ok()
-                .map(|d| d.with_timezone(&Utc))
-        };
         let make_point = |r: &db2worm_catalog::CatalogBackupRow| -> Option<RecoveryPointOption> {
             // Skip PostgreSQL `.backup` / `.history` auxiliary archive files as clickable recovery
             // points — they carry no transaction commit boundary.
@@ -202,10 +192,10 @@ pub(super) fn render_restore_page(
                 ""
             };
             let is_selected = (!stop_at.trim().is_empty() && stop_at.trim() == rfc)
-                || parsed_stop_for_match.is_some_and(|p| p == ts);
+                || typed_stop.is_some_and(|p| p == ts);
             Some(RecoveryPointOption {
-                display_label: format!("[{kind}{copy_tag}] {} UTC", ts.format("%Y-%m-%d %H:%M:%S")),
-                short_time: ts.format("%m-%d %H:%M").to_string(),
+                display_label: format!("[{kind}{copy_tag}] {}", clock.second(ts)),
+                short_time: clock.format(ts, "%m-%d %H:%M"),
                 selected: is_selected,
                 timestamp_url_encoded: percent_encode_query_value(&rfc),
                 timestamp_rfc3339: rfc,
@@ -315,25 +305,19 @@ pub(super) fn render_restore_page(
                         ("badge-ok", lbl)
                     };
                     ChainGenerationView {
-                        full_created_utc: g
-                            .full_created_utc
-                            .format("%Y-%m-%d %H:%M UTC")
-                            .to_string(),
+                        full_created_utc: clock.minute(g.full_created_utc),
                         source_id: g.source_id.unwrap_or_default(),
                         is_copy_only: g.is_copy_only,
                         diff_count: g.diff_count,
                         log_count: g.log_count,
-                        covered_until_utc: g
-                            .covered_until_utc
-                            .format("%Y-%m-%d %H:%M UTC")
-                            .to_string(),
+                        covered_until_utc: clock.minute(g.covered_until_utc),
                         size_label: format_bytes_human(g.total_archive_bytes),
                         storage_share_pct: g.storage_share_pct,
                         worm_lock_expires_utc: if matches!(
                             g.worm_level,
                             WormProtectionLevel::Configured | WormProtectionLevel::Verified
                         ) {
-                            let date_str = g.worm_lock_expires_utc.format("%Y-%m-%d").to_string();
+                            let date_str = clock.day(g.worm_lock_expires_utc);
                             if g.worm_lock_is_estimated {
                                 format!("~{date_str}")
                             } else {
@@ -354,9 +338,10 @@ pub(super) fn render_restore_page(
         let parsed_stop: Result<Option<DateTime<Utc>>, String> = if stop_at.trim().is_empty() {
             Ok(None)
         } else {
-            DateTime::parse_from_rfc3339(stop_at.trim())
-                .map(|d| Some(d.with_timezone(&Utc)))
-                .map_err(|e| format!("Invalid RFC3339 UTC timestamp: {e}"))
+            clock
+                .parse(&stop_at)
+                .map(Some)
+                .map_err(|e| clock.explain(stop_at.trim(), e))
         };
 
         let manifests: Vec<_> = rows.into_iter().map(|r| r.manifest).collect();
@@ -367,17 +352,14 @@ pub(super) fn render_restore_page(
                 if is_postgres {
                     match select_postgres_restore_strategy(&manifests, target_utc) {
                         Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
-                            covered_until = plan.covered_until_utc.to_rfc3339();
+                            covered_until = clock.second(plan.covered_until_utc);
                             let base_matched = manifests
                                 .iter()
                                 .find(|m| m.archive_file_name == plan.base_backup.path);
                             plan_steps.push(PlanStepView {
                                 kind: "FULL (pg_basebackup)".to_string(),
-                                finished_utc: plan
-                                    .base_backup
-                                    .finished_at_utc
-                                    .format("%Y-%m-%d %H:%M:%S")
-                                    .to_string(),
+                                finished_utc: clock
+                                    .format(plan.base_backup.finished_at_utc, "%Y-%m-%d %H:%M:%S"),
                                 archive: plan.base_backup.path.clone(),
                                 codec_badge: format_manifest_codec_badge(base_matched),
                             });
@@ -397,7 +379,7 @@ pub(super) fn render_restore_page(
                                 let seg_ts = seg.last_commit_utc.unwrap_or(seg.archived_at_utc);
                                 plan_steps.push(PlanStepView {
                                     kind: "WAL".to_string(),
-                                    finished_utc: seg_ts.format("%Y-%m-%d %H:%M:%S").to_string(),
+                                    finished_utc: clock.format(seg_ts, "%Y-%m-%d %H:%M:%S"),
                                     archive: seg.path.clone(),
                                     codec_badge: format_manifest_codec_badge(matched),
                                 });
@@ -413,10 +395,8 @@ pub(super) fn render_restore_page(
                                 }
                                 plan_steps.push(PlanStepView {
                                     kind: "HISTORY".to_string(),
-                                    finished_utc: hm
-                                        .created_at_utc
-                                        .format("%Y-%m-%d %H:%M:%S")
-                                        .to_string(),
+                                    finished_utc: clock
+                                        .format(hm.created_at_utc, "%Y-%m-%d %H:%M:%S"),
                                     archive: hm.archive_file_name.clone(),
                                     codec_badge: format_manifest_codec_badge(Some(hm)),
                                 });
@@ -449,13 +429,11 @@ pub(super) fn render_restore_page(
                             );
                         }
                         Ok(PgRestoreStrategy::LogicalDump(manifest)) => {
-                            covered_until = manifest.created_at_utc.to_rfc3339();
+                            covered_until = clock.second(manifest.created_at_utc);
                             plan_steps.push(PlanStepView {
                                 kind: manifest.backup_kind.as_str().to_string(),
-                                finished_utc: manifest
-                                    .created_at_utc
-                                    .format("%Y-%m-%d %H:%M:%S")
-                                    .to_string(),
+                                finished_utc: clock
+                                    .format(manifest.created_at_utc, "%Y-%m-%d %H:%M:%S"),
                                 archive: manifest.archive_file_name.clone(),
                                 codec_badge: format_manifest_codec_badge(Some(manifest)),
                             });
@@ -513,7 +491,7 @@ pub(super) fn render_restore_page(
                     // local-TZ STOPAT, WITH MOVE, and db2worm-restore prepare instructions — never `.7z` paths, #21)!
                     match build_mssql_plan_from_manifests(&manifests, target_utc) {
                         Ok(plan) => {
-                            covered_until = plan.covered_until_utc.to_rfc3339();
+                            covered_until = clock.second(plan.covered_until_utc);
                             let test_db = format!("{}_RestoreTest", plan.database_name);
                             let mut native_steps = Vec::with_capacity(plan.steps.len());
                             let mut chain_uses_lzlab = false;
@@ -534,10 +512,8 @@ pub(super) fn render_restore_page(
                                 }
                                 plan_steps.push(PlanStepView {
                                     kind: step.backup_kind.as_str().to_string(),
-                                    finished_utc: step
-                                        .backup_finish_utc
-                                        .format("%Y-%m-%d %H:%M:%S")
-                                        .to_string(),
+                                    finished_utc: clock
+                                        .format(step.backup_finish_utc, "%Y-%m-%d %H:%M:%S"),
                                     archive: step.file_path.clone(),
                                     codec_badge: format_manifest_codec_badge(matched),
                                 });
@@ -623,19 +599,14 @@ pub(super) fn render_restore_page(
     let (heading_restore, btn_calculate, heading_chain) = match locale {
         Locale::En => (
             "Point-in-Time Restore Assistant",
-            "Calculate Chain",
+            "Check This Point",
             "Verified Chain",
         ),
-        Locale::De => (
-            "Zeitpunkt-Wiederherstellung",
-            "Kette berechnen",
-            "Geprüfte Kette",
-        ),
+        Locale::De => ("Wiederherstellen", "Stand prüfen", "Geprüfte Kette"),
     };
 
     let has_custom_stop_at =
         !stop_at.trim().is_empty() && !recovery_points.iter().any(|pt| pt.selected);
-    let vault_snap = SecretVault::load(&cfg.data_dir).unwrap_or_default();
 
     render_template(RestoreTemplate {
         is_de: locale == Locale::De,
@@ -644,9 +615,11 @@ pub(super) fn render_restore_page(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
+        nav_standby: chrome.nav_standby,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         css_version: chrome.css_version,
@@ -662,9 +635,12 @@ pub(super) fn render_restore_page(
         heading_chain: heading_chain.to_string(),
         selected_db_url: percent_encode_query_value(&selected_db),
         selected_engine: selected_engine.unwrap_or_default(),
-        stop_at,
+        stop_at_input: typed_stop
+            .map(|t| clock.picker_value(t))
+            .unwrap_or_default(),
+        stop_at_label: typed_stop.map_or_else(|| stop_at.clone(), |t| clock.second(t)),
         has_custom_stop_at,
-        default_worm_subdir: cfg.storage.subdir.clone(),
+        stop_at,
         covered_until,
         plan_error,
         plan_steps,
@@ -679,45 +655,71 @@ pub(super) fn render_restore_page(
         has_backups,
         worm_lock_days: cfg.storage.worm_lock_days,
         chain_generations,
-        restore_tasks: build_restore_task_views(cfg, locale),
-        connections: build_connection_views_with_vault(cfg, &vault_snap),
-        jobs: cfg
-            .jobs
-            .iter()
-            .map(|j| JobOptionView {
-                id: j.id.clone(),
-                name: j.name.clone(),
-            })
-            .collect(),
         csrf_token: state.csrf_token.clone(),
         auth_active: state.admin_token.is_some(),
-        status_message,
-        status_is_error,
     })
 }
 
-pub(super) async fn render_restore_page_async(
+pub(super) async fn standby_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let (message, is_error) = state.take_flash(params.flash_id.as_deref());
+    render_standby_page(state, cfg, locale, theme, message, is_error).await
+}
+
+/// Page of the mirrored databases on this server, with an optional result message.
+pub(super) async fn render_standby_page(
     state: Arc<AppState>,
     cfg: DaemonConfig,
-    params: UiParams,
     locale: Locale,
     theme: Theme,
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
     tokio::task::spawn_blocking(move || {
-        render_restore_page(
-            &state,
-            &cfg,
-            &params,
-            locale,
-            theme,
+        let chrome = UiChrome::build(&cfg, locale, theme);
+        let vault_snap = SecretVault::load(&cfg.data_dir).unwrap_or_default();
+        render_template(StandbyTemplate {
+            is_de: locale == Locale::De,
+            lang: chrome.lang,
+            theme: chrome.theme,
+            alt_theme: chrome.alt_theme,
+            theme_toggle_label: chrome.theme_toggle_label,
+            mode_label: chrome.mode_label,
+            time_zone: chrome.time_zone,
+            schedule_clock: chrome.schedule_clock,
+            nav_overview: chrome.nav_overview,
+            nav_jobs: chrome.nav_jobs,
+            nav_restore: chrome.nav_restore,
+            page_title: chrome.nav_standby.clone(),
+            nav_standby: chrome.nav_standby,
+            nav_history: chrome.nav_history,
+            nav_settings: chrome.nav_settings,
+            css_version: chrome.css_version,
+            current_path: "/standby".to_string(),
+            default_worm_subdir: cfg.storage.subdir.clone(),
+            restore_tasks: build_restore_task_views(&cfg, locale),
+            connections: build_connection_views_with_vault(&cfg, &vault_snap),
+            jobs: cfg
+                .jobs
+                .iter()
+                .map(|j| JobOptionView {
+                    id: j.id.clone(),
+                    name: j.name.clone(),
+                })
+                .collect(),
+            csrf_token: state.csrf_token.clone(),
+            auth_active: state.admin_token.is_some(),
             status_message,
             status_is_error,
-        )
+        })
     })
     .await
-    .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
+    .unwrap_or_else(|e| Html(format!("Standby render error: {e}")))
 }
 
 pub(super) async fn restore_test_action_handler(
@@ -764,7 +766,9 @@ pub(super) async fn restore_test_action_handler(
     let first_op = op_ids.first().cloned().unwrap_or_default();
     let msg = if has_targets {
         if op_ids.len() == 1 {
-            format!(
+            say!(
+                ui_locale,
+                "Der Restore-Test läuft im Hintergrund. Den Fortschritt siehst du unter Backup-Jobs (op={first_op}).",
                 "Restore test started in background (op={first_op}). Track live progress at /jobs/{first_op}."
             )
         } else {
@@ -775,7 +779,9 @@ pub(super) async fn restore_test_action_handler(
             )
         }
     } else {
-        format!(
+        say!(
+            ui_locale,
+            "Es gibt nichts zu testen: Keine Datenbank und kein Backup-Job ist aktiv. Richte zuerst einen Backup-Job ein (op={first_op}).",
             "Restore test dispatched in background (op={first_op}, status: /jobs/{first_op}) — Warning: No enabled databases or backup jobs configured."
         )
     };
@@ -956,6 +962,7 @@ pub(super) async fn reconstruct_action_handler(
 }
 
 pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTaskView> {
+    let clock = cfg.display_clock(locale);
     let sb_state = StandbyStateStore::load(&cfg.data_dir);
     cfg.restore_tasks
         .iter()
@@ -985,7 +992,7 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                     Locale::En => "Off".to_string(),
                 }
             } else if let Some(h) = t.checkdb_hour_utc {
-                format!("{h:02}:00 UTC")
+                format!("{h:02}:00 {}", schedule_clock_label(cfg, locale))
             } else {
                 match locale {
                     Locale::De => "Nach jedem FULL".to_string(),
@@ -994,9 +1001,11 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
             };
             let entries = sb_state.entries_for_task(&t.id);
             let last_sync_label =
-                fmt_opt_time(entries.iter().filter_map(|e| e.last_sync_utc).max());
-            let covered_until_label =
-                fmt_opt_time(entries.iter().filter_map(|e| e.covered_until_utc).min());
+                fmt_opt_time(&clock, entries.iter().filter_map(|e| e.last_sync_utc).max());
+            let covered_until_label = fmt_opt_time(
+                &clock,
+                entries.iter().filter_map(|e| e.covered_until_utc).min(),
+            );
             let total_entries = entries.len();
             let passed_count = entries
                 .iter()
@@ -1018,17 +1027,23 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                     "badge-err".to_string(),
                     match locale {
                         Locale::De => {
-                            format!("CHECKDB FEHLER ({})", fmt_opt_time(last_checkdb_time))
+                            format!(
+                                "CHECKDB FEHLER ({})",
+                                fmt_opt_time(&clock, last_checkdb_time)
+                            )
                         }
                         Locale::En => {
-                            format!("CHECKDB FAILED ({})", fmt_opt_time(last_checkdb_time))
+                            format!(
+                                "CHECKDB FAILED ({})",
+                                fmt_opt_time(&clock, last_checkdb_time)
+                            )
                         }
                     },
                 )
             } else if all_checkdb_passed {
                 (
                     "badge-ok".to_string(),
-                    format!("CHECKDB OK ({})", fmt_opt_time(last_checkdb_time)),
+                    format!("CHECKDB OK ({})", fmt_opt_time(&clock, last_checkdb_time)),
                 )
             } else if passed_count > 0 {
                 (
@@ -1153,14 +1168,12 @@ pub(super) async fn save_restore_task_handler(
             .iter()
             .any(|t| t.id.eq_ignore_ascii_case(&id))
     {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!(
-                "Rejected restore task: a task with id '{id}' already exists. Edit it or choose a distinct name (op={op_id})."
+            say!(ui_locale, "Nicht gespeichert: '{id}' gibt es schon. Bearbeite den vorhandenen Eintrag oder wähle einen anderen Namen (op={op_id}).", "Rejected restore task: a task with id '{id}' already exists. Edit it or choose a distinct name (op={op_id})."
             ),
             true,
         )
@@ -1172,14 +1185,12 @@ pub(super) async fn save_restore_task_handler(
         Some(raw) => match raw.parse::<u32>() {
             Ok(h) => Some(h),
             Err(_) => {
-                return render_restore_page_async(
+                return render_standby_page(
                     Arc::clone(&state),
                     current,
-                    UiParams::default(),
                     ui_locale,
                     ui_theme,
-                    format!(
-                        "Rejected restore task: checkdb_hour_utc must be an integer 0..23 or blank (op={op_id})."
+                    say!(ui_locale, "Nicht gespeichert: Die Stunde der nächtlichen Prüfung muss zwischen 0 und 23 liegen oder leer sein (op={op_id}).", "Rejected restore task: checkdb_hour_utc must be an integer 0..23 or blank (op={op_id})."
                     ),
                     true,
                 )
@@ -1193,14 +1204,12 @@ pub(super) async fn save_restore_task_handler(
         Some(raw) => match raw.parse::<u32>() {
             Ok(m) => m,
             Err(_) => {
-                return render_restore_page_async(
+                return render_standby_page(
                     Arc::clone(&state),
                     current,
-                    UiParams::default(),
                     ui_locale,
                     ui_theme,
-                    format!(
-                        "Rejected restore task: poll_interval_minutes must be a non-negative integer (op={op_id})."
+                    say!(ui_locale, "Nicht gespeichert: Das Abgleich-Intervall muss eine ganze Zahl ab 0 sein (op={op_id}).", "Rejected restore task: poll_interval_minutes must be a non-negative integer (op={op_id})."
                     ),
                     true,
                 )
@@ -1244,13 +1253,16 @@ pub(super) async fn save_restore_task_handler(
             task.target_database_name.as_deref(),
         )
     {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!("Rejected restore task: {reason} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Nicht gespeichert: {reason} (op={op_id})",
+                "Rejected restore task: {reason} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1263,7 +1275,7 @@ pub(super) async fn save_restore_task_handler(
     candidate.restore_tasks.push(task);
 
     let redirect_loc = format!(
-        "/restore?lang={}&theme={}#section-standby",
+        "/standby?lang={}&theme={}",
         ui_locale.code(),
         ui_theme.as_str()
     );
@@ -1280,13 +1292,16 @@ pub(super) async fn save_restore_task_handler(
             }
             (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
         }
-        Err(err) => render_restore_page_async(
+        Err(err) => render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!("Rejected restore task: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Nicht gespeichert: {err} (op={op_id})",
+                "Rejected restore task: {err} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1315,13 +1330,16 @@ pub(super) async fn toggle_restore_task_handler(
         .iter_mut()
         .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
     else {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!("Standby restore task '{id}' not found (op={op_id})."),
+            say!(
+                ui_locale,
+                "Den Eintrag '{id}' gibt es nicht mehr (op={op_id}).",
+                "Standby restore task '{id}' not found (op={op_id})."
+            ),
             true,
         )
         .await
@@ -1330,7 +1348,7 @@ pub(super) async fn toggle_restore_task_handler(
     task.enabled = !task.enabled;
     let new_enabled = task.enabled;
     let redirect_loc = format!(
-        "/restore?lang={}&theme={}#section-standby",
+        "/standby?lang={}&theme={}",
         ui_locale.code(),
         ui_theme.as_str()
     );
@@ -1346,13 +1364,16 @@ pub(super) async fn toggle_restore_task_handler(
             }
             (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
         }
-        Err(err) => render_restore_page_async(
+        Err(err) => render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!("Failed to update restore task '{id}': {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "'{id}' wurde nicht geändert: {err} (op={op_id})",
+                "Failed to update restore task '{id}': {err} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1380,7 +1401,7 @@ pub(super) async fn delete_restore_task_handler(
         .restore_tasks
         .retain(|t| !t.id.eq_ignore_ascii_case(id.trim()));
     let redirect_loc = format!(
-        "/restore?lang={}&theme={}#section-standby",
+        "/standby?lang={}&theme={}",
         ui_locale.code(),
         ui_theme.as_str()
     );
@@ -1395,13 +1416,16 @@ pub(super) async fn delete_restore_task_handler(
             ));
             (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
         }
-        Err(err) => render_restore_page_async(
+        Err(err) => render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!("Failed to delete restore task '{id}': {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "'{id}' wurde nicht gelöscht: {err} (op={op_id})",
+                "Failed to delete restore task '{id}': {err} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1447,13 +1471,16 @@ pub(super) async fn dispatch_restore_task_action(
         .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
         .cloned()
     else {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             cfg,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!("Standby restore task '{id}' not found."),
+            say!(
+                ui_locale,
+                "Den Eintrag '{id}' gibt es nicht mehr.",
+                "Standby restore task '{id}' not found."
+            ),
             true,
         )
         .await
@@ -1470,13 +1497,17 @@ pub(super) async fn dispatch_restore_task_action(
             task.target_database_name.as_deref(),
         )
     {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             cfg,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!("Refused running restore task '{}': {reason}", task.name),
+            say!(
+                ui_locale,
+                "'{}' kann nicht gestartet werden: {reason}",
+                "Refused running restore task '{}': {reason}",
+                task.name
+            ),
             true,
         )
         .await
@@ -1505,7 +1536,7 @@ pub(super) async fn dispatch_restore_task_action(
         ),
     };
     let flash_id = state.push_flash(msg, false);
-    build_prg_redirect("/restore", ui_locale, ui_theme, &flash_id, None)
+    build_prg_redirect("/standby", ui_locale, ui_theme, &flash_id, None)
 }
 
 pub(super) async fn promote_restore_task_handler(
@@ -1538,17 +1569,9 @@ pub(super) async fn promote_restore_task_handler(
                 "Emergency Failover cancelled: check the confirmation box before promoting the warm-standby database ONLINE (op={op_id})."
             ),
         };
-        return render_restore_page_async(
-            Arc::clone(&state),
-            cfg,
-            UiParams::default(),
-            ui_locale,
-            ui_theme,
-            msg,
-            true,
-        )
-        .await
-        .into_response();
+        return render_standby_page(Arc::clone(&state), cfg, ui_locale, ui_theme, msg, true)
+            .await
+            .into_response();
     }
 
     if !cfg
@@ -1556,13 +1579,16 @@ pub(super) async fn promote_restore_task_handler(
         .iter()
         .any(|t| t.id.eq_ignore_ascii_case(id.trim()))
     {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             cfg,
-            UiParams::default(),
             ui_locale,
             ui_theme,
-            format!("Standby restore task '{id}' not found (op={op_id})."),
+            say!(
+                ui_locale,
+                "Den Eintrag '{id}' gibt es nicht mehr (op={op_id}).",
+                "Standby restore task '{id}' not found (op={op_id})."
+            ),
             true,
         )
         .await
@@ -1668,7 +1694,7 @@ pub(super) async fn promote_restore_task_handler(
         ),
     };
     let flash_id = state.push_flash(msg, false);
-    build_prg_redirect("/restore", ui_locale, ui_theme, &flash_id, None)
+    build_prg_redirect("/standby", ui_locale, ui_theme, &flash_id, None)
 }
 
 pub(super) async fn preview_restore_task_handler(
@@ -1681,6 +1707,7 @@ pub(super) async fn preview_restore_task_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
     let Some(task) = cfg
         .restore_tasks
         .iter()
@@ -1690,7 +1717,12 @@ pub(super) async fn preview_restore_task_handler(
         return Json(PreviewRestoreTaskResponse {
             ok: false,
             plan: None,
-            error: Some(format!("Restore task '{}' not found.", req.task_id)),
+            error: Some(say!(
+                ui_locale,
+                "Den Eintrag '{}' gibt es nicht mehr.",
+                "Restore task '{}' not found.",
+                req.task_id
+            )),
             operation_id: op_id.to_string(),
         })
         .into_response();
@@ -1704,7 +1736,9 @@ pub(super) async fn preview_restore_task_handler(
         return Json(PreviewRestoreTaskResponse {
             ok: false,
             plan: None,
-            error: Some(format!(
+            error: Some(say!(
+                ui_locale,
+                "Die Verbindung '{}' gibt es nicht.",
                 "Target DBMS connection '{}' not found.",
                 task.target_connection_id
             )),
@@ -1778,7 +1812,11 @@ pub(super) async fn preview_restore_task_handler(
         return Json(PreviewRestoreTaskResponse {
             ok: false,
             plan: None,
-            error: Some(format!("WORM scan failed: {err_msg}")),
+            error: Some(say!(
+                ui_locale,
+                "Die Suche nach Sicherungen ist fehlgeschlagen: {err_msg}",
+                "WORM scan failed: {err_msg}"
+            )),
             operation_id: op_id.to_string(),
         })
         .into_response();

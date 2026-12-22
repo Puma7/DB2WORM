@@ -675,7 +675,7 @@ pub(crate) fn format_vault_access_hint_for_platform(
             );
         }
         return format!(
-            "Encrypted Secret Vault at '{}' could not be read due to file permissions ({io_err}). Re-run this command as the DB2WORM service user (e.g. `sudo -u db2worm ...`), or trigger the check inside the Web UI.",
+            "Encrypted Secret Vault at '{}' could not be read due to file permissions ({io_err}). Re-run this command as the DB2WORM service user (on Linux: `sudo db2worm check`), or trigger the check inside the Web UI.",
             vault_path.display()
         );
     }
@@ -1485,7 +1485,7 @@ mod tests {
         assert!(win_hint.contains("Administrator PowerShell"));
         assert!(win_hint.contains("NTFS"));
         let unix_hint = format_vault_access_hint_for_platform(data_dir, &perm_err, false);
-        assert!(unix_hint.contains("sudo -u db2worm"));
+        assert!(unix_hint.contains("sudo db2worm"));
         let crypto_hint = format_vault_access_hint(data_dir, &VaultError::Crypto);
         assert!(crypto_hint.contains("db2wormd doctor"));
     }

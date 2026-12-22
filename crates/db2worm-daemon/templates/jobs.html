@@ -25,6 +25,9 @@
     </div>
   </div>
 
+  {% if !jobs.is_empty() && schedule_clock == "UTC" %}
+  {% include "utc_schedule_hint.html" %}
+  {% endif %}
   {% if jobs.is_empty() %}
     <p class="muted">
       {% if is_de %}Noch keine Backup-Jobs vorhanden. Erstelle unten deinen ersten Backup-Job.{% else %}No backup jobs configured yet. Create your first backup job below.{% endif %}
@@ -144,7 +147,7 @@
         {% endif %}
       </h2>
       <div class="card-subtitle">
-        {% if is_de %}Wähle Server-Verbindung, Datenbanken, Ziele, Zeitplan, Kompression, optionale Skripte und Job-Optionen.{% else %}Choose DBMS connection, databases, destinations, schedule, compression, optional scripts, and job options.{% endif %}
+        {% if is_de %}Name, Datenbanken und Uhrzeit genügen. Alles Weitere ist sinnvoll voreingestellt und lässt sich bei Bedarf aufklappen.{% else %}A name, the databases and a time are enough. Everything else has sensible defaults and opens on demand.{% endif %}
       </div>
     </div>
     <a class="btn btn-secondary btn-sm" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Schließen{% else %}Close{% endif %}</a>
@@ -155,9 +158,9 @@
     <input type="hidden" name="id" value="{{ editing.id }}" />
     <input type="hidden" name="editing_id" value="{{ editing.id }}" />
 
-    <!-- 1. BASICS & CONNECTION -->
+    <!-- BASICS & CONNECTION -->
     <div class="sub-panel" style="margin-top:0;">
-      <div class="sub-panel-title"><span>1. {% if is_de %}Grunddaten &amp; Datenbank-Server-Verbindung{% else %}Job Basics &amp; DBMS Server Connection{% endif %}</span></div>
+      <div class="sub-panel-title"><span>{% if is_de %}Name &amp; Datenbank-Server{% else %}Name &amp; database server{% endif %}</span></div>
       <div class="field-grid-3">
         <div class="field">
           <label class="field-label" for="job_name">
@@ -193,9 +196,9 @@
       {% endif %}
     </div>
 
-    <!-- 2. SELECT DATABASES -->
+    <!-- SELECT DATABASES -->
     <div class="sub-panel">
-      <div class="sub-panel-title"><span>2. {% if is_de %}Datenbanken auswählen{% else %}Select Databases to Backup{% endif %}</span></div>
+      <div class="sub-panel-title"><span>{% if is_de %}Welche Datenbanken?{% else %}Which databases?{% endif %}</span></div>
       <div class="field-grid-2">
         <div class="field">
           <label class="field-label" for="selection_mode">
@@ -231,9 +234,9 @@
       </div>
     </div>
 
-    <!-- 3. DESTINATIONS -->
-    <div class="sub-panel">
-      <div class="sub-panel-title"><span>3. {% if is_de %}Speicherziele (Store Backups in Destinations){% else %}Store Backups in Destinations{% endif %}</span></div>
+    <!-- DESTINATIONS -->
+    <details class="sub-panel">
+      <summary class="sub-panel-title"><span>{% if is_de %}Speicherziele{% else %}Storage destinations{% endif %}</span></summary>
       <div class="field-grid-2">
         <div class="field">
           <label class="field-label" for="destination_label">
@@ -250,11 +253,11 @@
           <input id="local_backup_copy_dir" type="text" name="local_backup_copy_dir" value="{{ editing.local_backup_copy_dir }}" placeholder="D:\LocalBackups" />
         </div>
       </div>
-    </div>
+    </details>
 
-    <!-- 4. SCHEDULE BACKUPS -->
+    <!-- SCHEDULE BACKUPS -->
     <div class="sub-panel">
-      <div class="sub-panel-title"><span>4. {% if is_de %}Zeitplan &amp; WORM-Sperrspeicher-Prognose{% else %}Schedule Backups &amp; WORM Locked-Space Estimate{% endif %}</span></div>
+      <div class="sub-panel-title"><span>{% if is_de %}Wann?{% else %}When?{% endif %}</span></div>
       <div class="field-grid-4">
         <div class="field">
           <label class="field-label" for="estimated_db_size_gb">
@@ -265,26 +268,20 @@
         </div>
         <div class="field">
           <label class="field-label" for="full_interval_hours">
-            {% if is_de %}FULL alle (Std.){% else %}FULL every (hours){% endif %}
+            {% if is_de %}Vollsicherung alle (Std.){% else %}Full backup every (hours){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Rhythmus für Vollsicherungen in Stunden (z. B. 24 = täglich, 12 = zweimal täglich, 168 = wöchentlich).{% else %}Full backup recurrence in hours (e.g. 24 = daily, 12 = twice daily, 168 = weekly).{% endif %}">?</span>
           </label>
           <input id="full_interval_hours" type="number" name="full_interval_hours" min="1" max="744" value="{{ editing.full_interval_hours }}" oninput="updateJobWormLockEstimate()" />
         </div>
         <div class="field">
-          <label class="field-label" for="full_hour_utc">{% if is_de %}FULL Stunde (UTC){% else %}FULL Hour (UTC){% endif %}</label>
-          <input id="full_hour_utc" type="number" name="full_hour_utc" min="0" max="23" value="{{ editing.full_hour_utc }}" />
+          <label class="field-label" for="full_time">
+            {% if is_de %}Vollsicherung um{% else %}Full backup at{% endif %} ({{ schedule_clock }})
+            
+          </label>
+          <input id="full_time" type="time" class="js-time" data-hour="full_hour_utc" data-minute="full_minute_utc" value="{{ "{:02}:{:02}"|format(editing.full_hour_utc, editing.full_minute_utc) }}" required />
+          <input id="full_hour_utc" type="hidden" name="full_hour_utc" value="{{ editing.full_hour_utc }}" />
+          <input id="full_minute_utc" type="hidden" name="full_minute_utc" value="{{ editing.full_minute_utc }}" />
         </div>
-        <div class="field">
-          <label class="field-label" for="full_minute_utc">{% if is_de %}FULL Minute (UTC){% else %}FULL Minute (UTC){% endif %}</label>
-          <input id="full_minute_utc" type="number" name="full_minute_utc" min="0" max="59" value="{{ editing.full_minute_utc }}" />
-        </div>
-      </div>
-      <div class="field" style="max-width:320px; margin-top:10px;">
-        <label class="field-label" for="first_full_start_iso">
-          {% if is_de %}Erster FULL-Start (optional, UTC){% else %}First Full Backup Start (optional, UTC){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionales Startdatum/-uhrzeit im ISO-UTC-Format (z. B. 2026-12-20T01:05:00Z). Vor diesem Zeitpunkt startet der Job nicht.{% else %}Optional earliest start timestamp in RFC3339 UTC (e.g. 2026-12-20T01:05:00Z).{% endif %}">?</span>
-        </label>
-        <input id="first_full_start_iso" type="text" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" placeholder="2026-12-20T01:05:00Z" />
       </div>
 
       <div id="job-worm-estimate-box" class="alert {% if worm_lock_over_quota %}alert-err{% else if worm_lock_warn %}alert-warn{% else %}alert-ok{% endif %}" style="margin-top:12px; display:block;"
@@ -310,20 +307,12 @@
         <div class="field" style="justify-content:flex-end;">
           <label class="check-row">
             <input type="checkbox" name="diff_enabled" value="true"{% if editing.diff_enabled %} checked{% endif %} />
-            <span>{% if is_de %}Differential-Backup aktiv{% else %}Differential Backup Enabled{% endif %}</span>
+            <span>{% if is_de %}Zwischensicherung (DIFF) aktiv{% else %}Differential Backup Enabled{% endif %}</span>
           </label>
         </div>
         <div class="field">
           <label class="field-label" for="diff_interval_hours">{% if is_de %}DIFF alle (Std.){% else %}DIFF every (hours){% endif %}</label>
           <input id="diff_interval_hours" type="number" name="diff_interval_hours" min="1" max="24" value="{{ editing.diff_interval_hours }}" />
-        </div>
-        <div class="field">
-          <label class="field-label" for="diff_start_hour_utc">{% if is_de %}Run Between: Von (Std. UTC){% else %}Run Between: Start (UTC){% endif %}</label>
-          <input id="diff_start_hour_utc" type="number" name="diff_start_hour_utc" min="0" max="23" value="{{ editing.diff_start_hour_utc }}" />
-        </div>
-        <div class="field">
-          <label class="field-label" for="diff_end_hour_utc">{% if is_de %}Run Between: Bis (Std. UTC){% else %}Run Between: End (UTC){% endif %}</label>
-          <input id="diff_end_hour_utc" type="number" name="diff_end_hour_utc" min="0" max="23" value="{{ editing.diff_end_hour_utc }}" />
         </div>
       </div>
 
@@ -331,12 +320,32 @@
         <div class="field" style="justify-content:flex-end;">
           <label class="check-row">
             <input type="checkbox" name="log_enabled" value="true"{% if editing.log_enabled %} checked{% endif %} />
-            <span>{% if is_de %}Transaction-Log-Backup aktiv{% else %}Transaction Log Backup Enabled{% endif %}</span>
+            <span>{% if is_de %}Protokollsicherung (LOG) aktiv{% else %}Transaction Log Backup Enabled{% endif %}</span>
           </label>
         </div>
         <div class="field">
           <label class="field-label" for="log_interval_minutes">{% if is_de %}LOG alle (Min.){% else %}LOG every (min){% endif %}</label>
           <input id="log_interval_minutes" type="number" name="log_interval_minutes" min="1" max="1440" value="{{ editing.log_interval_minutes }}" />
+        </div>
+      </div>
+
+      <details class="advanced">
+        <summary>{% if is_de %}Erweitert: Wochentage, Zeitfenster, Restore-Test{% else %}Advanced: weekdays, time window, restore test{% endif %}</summary>
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="first_full_start_iso">
+            {% if is_de %}Erster FULL-Start (optional){% else %}First Full Backup Start (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Vor diesem Zeitpunkt startet der Job nicht (Zeitzone {{ time_zone }}).{% else %}The job does not start before this time (time zone {{ time_zone }}).{% endif %}">?</span>
+          </label>
+          <input id="first_full_start_iso" type="{% if crate::local_time::is_picker_value(editing.first_full_start_iso.as_str()) %}datetime-local{% else %}text{% endif %}" step="any" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="diff_start_hour_utc">{% if is_de %}DIFF frühestens (Stunde, {{ schedule_clock }}){% else %}DIFF not before (hour, {{ schedule_clock }}){% endif %}</label>
+          <input id="diff_start_hour_utc" type="number" name="diff_start_hour_utc" min="0" max="23" value="{{ editing.diff_start_hour_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="diff_end_hour_utc">{% if is_de %}DIFF spätestens (Stunde, {{ schedule_clock }}){% else %}DIFF not after (hour, {{ schedule_clock }}){% endif %}</label>
+          <input id="diff_end_hour_utc" type="number" name="diff_end_hour_utc" min="0" max="23" value="{{ editing.diff_end_hour_utc }}" />
         </div>
         <div class="field">
           <label class="field-label" for="log_offset_minute">{% if is_de %}LOG Versatz (Min.){% else %}LOG Offset (min){% endif %}</label>
@@ -350,7 +359,6 @@
           <input id="days_of_month_csv" type="text" name="days_of_month_csv" value="{{ editing.days_of_month_csv }}" placeholder="1, 15" />
         </div>
       </div>
-
       <div style="margin-top:12px;">
         <div class="field-label">{% if is_de %}FULL-Backup an Wochentagen (DIFF und LOG laufen täglich){% else %}FULL Backup on Weekdays (DIFF and LOG run every day){% endif %}</div>
         <div class="weekday-bar">
@@ -368,7 +376,7 @@
         <div class="field" style="justify-content:flex-end;">
           <label class="check-row">
             <input type="checkbox" name="run_missed_backups" value="true"{% if editing.run_missed_backups %} checked{% endif %} />
-            <span>{% if is_de %}Verpasste Backups nachholen (Run Missed){% else %}Run Missed Backups{% endif %}</span>
+            <span>{% if is_de %}Verpasste Sicherungen nachholen{% else %}Run Missed Backups{% endif %}</span>
           </label>
         </div>
         <div class="field" style="justify-content:flex-end;">
@@ -390,9 +398,10 @@
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="job_rt_hour">{% if is_de %}Restore-Test Stunde (UTC){% else %}Restore Test Hour (UTC){% endif %}</label>
-          <input id="job_rt_hour" type="number" name="restore_test_hour_utc" min="0" max="23" value="{{ editing.restore_test_hour_utc }}" />
-          <input type="hidden" name="restore_test_minute_utc" value="{{ editing.restore_test_minute_utc }}" />
+          <label class="field-label" for="job_rt_time">{% if is_de %}Restore-Test um{% else %}Restore Test at{% endif %} ({{ schedule_clock }})</label>
+          <input id="job_rt_time" type="time" class="js-time" data-hour="job_rt_hour" data-minute="job_rt_minute" value="{{ "{:02}:{:02}"|format(editing.restore_test_hour_utc, editing.restore_test_minute_utc) }}" required />
+          <input id="job_rt_hour" type="hidden" name="restore_test_hour_utc" value="{{ editing.restore_test_hour_utc }}" />
+          <input id="job_rt_minute" type="hidden" name="restore_test_minute_utc" value="{{ editing.restore_test_minute_utc }}" />
           <input type="hidden" name="diff_minute_utc" value="{{ editing.diff_minute_utc }}" />
         </div>
       </div>
@@ -402,19 +411,20 @@
           <span><strong>{% if is_de %}Live-Restore-Test direkt auf dem Quell-/Produktionsserver erlauben (nur wenn kein dedizierter Standby-Server existiert){% else %}Allow live restore test directly on source/production database server (only if no dedicated standby exists){% endif %}</strong></span>
         </label>
         <div class="small muted" style="margin-top:4px;">
-          {% if is_de %}Ohne dedizierten Standby-Server (unter <em>Restore &amp; Mirror</em>) und ohne diesen Haken führt DB2WORM <strong>niemals</strong> ein Live-<code>RESTORE</code> auf dem Produktivserver aus (nur Archiv-/SHA-256-Prüfung). Bei Aktivierung stellt DB2WORM eine temporäre Kopie <code>&lt;db&gt;_RestoreTest</code> in voller allokierter Daten-+Log-Größe wieder her (mit vorherigem Speicherplatz- und Ownership-Check) und führt <code>DBCC CHECKDB</code> aus — dies erzeugt spürbare Platten-, I/O- und <code>tempdb</code>-Last.{% else %}Without a dedicated standby server (under <em>Restore &amp; Mirror</em>) and without this checkbox, DB2WORM <strong>never</strong> runs a live <code>RESTORE</code> on the production server (archive/SHA-256 verification only). When enabled, DB2WORM restores a temporary <code>&lt;db&gt;_RestoreTest</code> copy at full allocated data+log size (guarded by pre-restore volume space &amp; ownership checks) and runs <code>DBCC CHECKDB</code> — incurring significant disk, I/O, and <code>tempdb</code> load.{% endif %}
+          {% if is_de %}Ohne dedizierten Standby-Server (Seite <em>Ersatzserver</em>) und ohne diesen Haken führt DB2WORM <strong>niemals</strong> ein Live-<code>RESTORE</code> auf dem Produktivserver aus (nur Archiv-/SHA-256-Prüfung). Bei Aktivierung stellt DB2WORM eine temporäre Kopie <code>&lt;db&gt;_RestoreTest</code> in voller allokierter Daten-+Log-Größe wieder her (mit vorherigem Speicherplatz- und Ownership-Check) und führt <code>DBCC CHECKDB</code> aus — dies erzeugt spürbare Platten-, I/O- und <code>tempdb</code>-Last.{% else %}Without a dedicated standby server (under <em>Restore &amp; Mirror</em>) and without this checkbox, DB2WORM <strong>never</strong> runs a live <code>RESTORE</code> on the production server (archive/SHA-256 verification only). When enabled, DB2WORM restores a temporary <code>&lt;db&gt;_RestoreTest</code> copy at full allocated data+log size (guarded by pre-restore volume space &amp; ownership checks) and runs <code>DBCC CHECKDB</code> — incurring significant disk, I/O, and <code>tempdb</code> load.{% endif %}
         </div>
       </div>
+      </details>
     </div>
 
-    <!-- 5. NOTIFICATIONS -->
-    <div class="sub-panel">
-      <div class="sub-panel-title">
-        <span>5. {% if is_de %}Benachrichtigungen &amp; Totmann-Schalter{% else %}Notifications &amp; Dead-Man's-Switch{% endif %}</span>
+    <!-- NOTIFICATIONS -->
+    <details class="sub-panel">
+      <summary class="sub-panel-title">
+        <span>{% if is_de %}Benachrichtigungen{% else %}Notifications{% endif %}</span>
         <span class="badge {% if smtp_configured %}badge-ok{% else %}badge-warn{% endif %}">
           {% if smtp_configured %}✓ SMTP OK{% else %}{% if is_de %}SMTP optional unter Einstellungen{% else %}SMTP optional under Settings{% endif %}{% endif %}
         </span>
-      </div>
+      </summary>
       <div class="field-grid-2">
         <div>
           <label class="check-row"><input type="checkbox" name="notify_on_failure" value="true"{% if editing.notify_on_failure %} checked{% endif %} /> <span>{% if is_de %}Bei Fehler benachrichtigen (empfohlen){% else %}Send alert on failure (recommended){% endif %}</span></label>
@@ -429,18 +439,20 @@
           <input id="job_dms" type="text" name="dead_man_switch_url" value="{{ editing.dead_man_switch_url }}" placeholder="https://hc-ping.com/..." />
         </div>
       </div>
-    </div>
+    </details>
 
-    <!-- 6. COMPRESSION & ENCRYPTION -->
-    <div class="sub-panel">
-      <div class="sub-panel-title">
-        <span>6. {% if is_de %}Kompression &amp; Verschlüsselung{% else %}Compression &amp; Encryption{% endif %}</span>
+    <!-- COMPRESSION & ENCRYPTION -->
+    <details class="sub-panel">
+      <summary class="sub-panel-title">
+        <span>{% if is_de %}Kompression &amp; Verschlüsselung{% else %}Compression &amp; encryption{% endif %}</span>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-          <button type="button" class="btn btn-secondary btn-sm" onclick="jumpToCompressionBenchmark()">{% if is_de %}Kompression benchmarken{% else %}Benchmark Compression{% endif %}</button>
           <span class="badge {% if archive_pw_set %}badge-ok{% else %}badge-warn{% endif %}">
             {% if archive_pw_set %}✓ {{ editing.password_env }} OK{% else %}{{ editing.password_env }} {% if is_de %}nicht gesetzt{% else %}not set{% endif %}{% endif %}
           </span>
         </div>
+      </summary>
+      <div class="btn-row" style="margin:0 0 10px;">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="jumpToCompressionBenchmark()">{% if is_de %}Kompression benchmarken{% else %}Benchmark Compression{% endif %}</button>
       </div>
       <div class="small muted" style="margin-bottom:10px;">
         {% if is_de %}
@@ -504,9 +516,9 @@
 
       <div class="turbo-tip">
         {% if is_de %}
-          <strong>100 GiB+ Turbo-Tipp:</strong> <code>.7z</code> nutzt automatisch <strong>LZMA2</strong>. Bei großen Datenbanken auf <strong>SQL Server Standard/Enterprise</strong> aktiviere unten in Abschnitt 8 <strong>SQL Server Backup-Kompression (<code>WITH COMPRESSION</code>)</strong> und wähle hier <strong>Level 0 — Store</strong> (für AES-256) oder <strong>Keine Kompression</strong> — das verkürzt 100+ GiB FULLs von &gt;1 Std. auf wenige Minuten und spart ~70–80 % lokalen Staging-Platz! Auf SQL Server Express wähle <strong>Level 1 — Fastest</strong> + <strong>Auto / 4 Threads</strong> und prüfe vorab mit dem <strong>Kompressions-Benchmark</strong>.
+          <strong>100 GiB+ Turbo-Tipp:</strong> <code>.7z</code> nutzt automatisch <strong>LZMA2</strong>. Bei großen Datenbanken auf <strong>SQL Server Standard/Enterprise</strong> aktiviere unten unter „Weitere Optionen“ <strong>SQL Server Backup-Kompression (<code>WITH COMPRESSION</code>)</strong> und wähle hier <strong>Level 0 — Store</strong> (für AES-256) oder <strong>Keine Kompression</strong> — das verkürzt 100+ GiB FULLs von &gt;1 Std. auf wenige Minuten und spart ~70–80 % lokalen Staging-Platz! Auf SQL Server Express wähle <strong>Level 1 — Fastest</strong> + <strong>Auto / 4 Threads</strong> und prüfe vorab mit dem <strong>Kompressions-Benchmark</strong>.
         {% else %}
-          <strong>100 GiB+ Performance Tip:</strong> <code>.7z</code> already uses <strong>LZMA2</strong>. On <strong>SQL Server Standard/Enterprise</strong>, enable <strong>SQL Server Backup Compression (<code>WITH COMPRESSION</code>)</strong> in Section 8 below combined with <strong>Level 0 — Store</strong> (for AES-256) or <strong>None</strong> — shrinking 100+ GiB FULLs from &gt;1 hour to minutes while cutting local staging disk peak by ~70–80%. On SQL Server Express, use <strong>Level 1 — Fastest</strong> + <strong>Auto / 4 threads</strong> and measure with the <strong>Compression Benchmark</strong>.
+          <strong>100 GiB+ Performance Tip:</strong> <code>.7z</code> already uses <strong>LZMA2</strong>. On <strong>SQL Server Standard/Enterprise</strong>, enable <strong>SQL Server Backup Compression (<code>WITH COMPRESSION</code>)</strong> under "More options" below combined with <strong>Level 0 — Store</strong> (for AES-256) or <strong>None</strong> — shrinking 100+ GiB FULLs from &gt;1 hour to minutes while cutting local staging disk peak by ~70–80%. On SQL Server Express, use <strong>Level 1 — Fastest</strong> + <strong>Auto / 4 threads</strong> and measure with the <strong>Compression Benchmark</strong>.
         {% endif %}
       </div>
 
@@ -607,11 +619,11 @@
         <input id="job_encrypt" type="checkbox" name="encrypt" value="true"{% if editing.encrypt %} checked{% endif %} onchange="syncCompressionFormatUi()" />
         <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen · für 7-Zip/ZIP; bei LZLab 0.7.2–0.7.5 .lzl nicht verfügbar){% else %}Encrypt compressed archive with AES-256 (recommended · for 7-Zip/ZIP; unavailable on LZLab 0.7.2–0.7.5 .lzl){% endif %}</span>
       </label>
-    </div>
+    </details>
 
-    <!-- 7. CUSTOM SCRIPTS -->
-    <div class="sub-panel">
-      <div class="sub-panel-title"><span>7. {% if is_de %}Custom Scripts (Vor &amp; Nach dem Backup, optional){% else %}Custom Scripts (Before &amp; After Backup, optional){% endif %}</span></div>
+    <!-- CUSTOM SCRIPTS -->
+    <details class="sub-panel">
+      <summary class="sub-panel-title"><span>{% if is_de %}Eigene Skripte vor und nach der Sicherung{% else %}Custom scripts before and after the backup{% endif %}</span></summary>
       <div class="field-grid-2">
         <label class="check-row">
           <input type="checkbox" name="scripts_enabled" value="true"{% if editing.scripts_enabled %} checked{% endif %} />
@@ -640,11 +652,11 @@
           <input id="after_backup_script" type="text" name="after_backup_script" value="{{ editing.after_backup_script }}" placeholder="C:\Scripts\post-backup.cmd" />
         </div>
       </div>
-    </div>
+    </details>
 
-    <!-- 8. JOB OPTIONS -->
-    <div class="sub-panel">
-      <div class="sub-panel-title"><span>8. {% if is_de %}Job-Optionen (Staging, Reihenfolge, Prüfsummen, Ketten-Verhalten){% else %}Job Options (Staging, Order, Verification, Chain Behavior){% endif %}</span></div>
+    <!-- JOB OPTIONS -->
+    <details class="sub-panel">
+      <summary class="sub-panel-title"><span>{% if is_de %}Weitere Optionen: Zwischenordner, Reihenfolge, Prüfung, PostgreSQL{% else %}More options: staging folder, order, checks, PostgreSQL{% endif %}</span></summary>
       <div class="field-grid-3">
         <div class="field">
           <label class="field-label" for="temp_staging_dir">
@@ -729,7 +741,7 @@
           </div>
         </div>
       </div>
-    </div>
+    </details>
 
     <div class="btn-row">
       <button type="submit" class="btn-success">{% if is_de %}Backup-Job speichern{% else %}Save Backup Job{% endif %}</button>
@@ -740,15 +752,9 @@
 {% endif %}
 
 <!-- COMPRESSION BENCHMARK & PERSISTENT HISTORY -->
-<div class="card" id="compression-benchmark-card">
-  <div class="card-header">
-    <div>
-      <h2>{% if is_de %}Kompressions-Benchmark &amp; Historie{% else %}Compression Benchmark &amp; History{% endif %}</h2>
-      <div class="card-subtitle">
-        {% if is_de %}Vergleiche 7-Zip (Stufen 0, 1, 3, 5), ZIP (Stufen 1, 3) und optional LZLab 0.7.2–0.7.5 Beta (<code>.lzf</code> Parität &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) auf synthetischen SQL-Pages auf diesem Host, rechne Größe &amp; Laufzeit auf deine Ziel-DB hoch und vergleiche frühere Messungen inkl. Tool-Versionen.{% else %}Compare 7-Zip (levels 0, 1, 3, 5), ZIP (levels 1, 3), and optionally LZLab 0.7.2–0.7.5 Beta (<code>.lzf</code> parity &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) on synthetic SQL pages on this host, project size &amp; duration for your target DB, and compare historical runs including tool versions.{% endif %}
-      </div>
-    </div>
-  </div>
+<details class="card-details" id="compression-benchmark-card">
+  <summary>{% if is_de %}Erweitert: Kompression messen{% else %}Advanced: measure compression{% endif %}</summary>
+  <p class="small muted">{% if is_de %}Vergleiche 7-Zip (Stufen 0, 1, 3, 5), ZIP (Stufen 1, 3) und optional LZLab 0.7.2–0.7.5 Beta (<code>.lzf</code> Parität &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) auf synthetischen SQL-Pages auf diesem Host, rechne Größe &amp; Laufzeit auf deine Ziel-DB hoch und vergleiche frühere Messungen inkl. Tool-Versionen.{% else %}Compare 7-Zip (levels 0, 1, 3, 5), ZIP (levels 1, 3), and optionally LZLab 0.7.2–0.7.5 Beta (<code>.lzf</code> parity &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) on synthetic SQL pages on this host, project size &amp; duration for your target DB, and compare historical runs including tool versions.{% endif %}</p>
 
   <input type="hidden" id="bench_job_id" value="{% if show_editor %}{{ editing.id }}{% endif %}" />
   <div class="field-grid-4">
@@ -817,7 +823,7 @@
         <table>
           <thead>
             <tr>
-              <th>{% if is_de %}Zeitpunkt (UTC){% else %}Timestamp (UTC){% endif %}</th>
+              <th>{% if is_de %}Zeitpunkt{% else %}Time{% endif %}</th>
               <th>7-Zip</th>
               <th>{% if is_de %}Stichprobe / Ziel-DB{% else %}Sample / Target DB{% endif %}</th>
               <th>{% if is_de %}Empfehlung{% else %}Recommended{% endif %}</th>
@@ -890,7 +896,7 @@
       {% endif %}
     </div>
   </div>
-</div>
+</details>
 
 <script>
   const JOB_CSRF = "{{ csrf_token }}";
@@ -976,7 +982,7 @@
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
         box.className = 'inline-result show err';
-        box.textContent = data.error || 'Discovery failed';
+        box.textContent = data.error || (JOB_IS_DE ? 'Die Datenbanken konnten nicht geladen werden.' : 'Discovery failed');
         return;
       }
       box.className = 'inline-result show ok';
@@ -1029,7 +1035,11 @@
     if (be && enc) be.checked = enc.checked;
     const bj = document.getElementById('bench_job_id');
     if (bj) bj.value = jobId;
-    document.getElementById('compression-benchmark-card')?.scrollIntoView({ behavior: 'smooth' });
+    const card = document.getElementById('compression-benchmark-card');
+    if (card) {
+      card.open = true;
+      card.scrollIntoView({ behavior: 'smooth' });
+    }
   }
 
   function syncCompressionFormatUi() {
@@ -1077,8 +1087,7 @@
   }
 
   function fmtBenchDate(iso) {
-    if (!iso) return '';
-    return String(iso).slice(0, 16).replace('T', ' ') + ' UTC';
+    return window.db2wormFormatTime(iso);
   }
 
   function renderBenchBadge(cls, text) {
@@ -1212,8 +1221,8 @@
     const thead = document.createElement('thead');
     const hr = document.createElement('tr');
     (JOB_IS_DE
-      ? ['Zeitpunkt (UTC)', '7-Zip', 'Stichprobe / Ziel-DB', 'Empfehlung', 'Gewählt', 'Details']
-      : ['Timestamp (UTC)', '7-Zip', 'Sample / Target DB', 'Recommended', 'Chosen', 'Details']
+      ? ['Zeitpunkt', '7-Zip', 'Stichprobe / Ziel-DB', 'Empfehlung', 'Gewählt', 'Details']
+      : ['Time', '7-Zip', 'Sample / Target DB', 'Recommended', 'Chosen', 'Details']
     ).forEach(function (h) {
       const th = document.createElement('th');
       th.textContent = h;
@@ -1367,7 +1376,7 @@
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
         status.className = 'inline-result show err';
-        status.textContent = data.error || 'Failed to save selection';
+        status.textContent = data.error || (JOB_IS_DE ? 'Die Auswahl wurde nicht gespeichert.' : 'Failed to save selection');
         return;
       }
       const encHint = (fmt === 'lz_lab' || fmt === 'lzlab') && document.getElementById('job_encrypt')?.checked
@@ -1409,7 +1418,7 @@
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
         status.className = 'inline-result show err';
-        status.textContent = data.error || 'Benchmark rejected';
+        status.textContent = data.error || (JOB_IS_DE ? 'Die Messung wurde nicht gestartet.' : 'Benchmark rejected');
         btn.disabled = false;
         return;
       }

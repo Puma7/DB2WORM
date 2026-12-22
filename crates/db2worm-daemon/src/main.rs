@@ -19,8 +19,8 @@ use db2worm_daemon::{
     render_windows_service_commands, resolve_admin_token, resolve_secret_checked,
     rollback_config_to_snapshot, run_compression_benchmark, run_daemon_server, run_doctor,
     run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
-    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
-    write_support_bundle_file,
+    service::start_windows_service, system_time_zone_name, upload_worm_test_file,
+    validate_action_for_mode, write_support_bundle_file,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -557,7 +557,9 @@ fn run_init_config(
         )
         .into());
     }
-    let cfg = DaemonConfig::for_config_path(&output, data_dir);
+    let mut cfg = DaemonConfig::for_config_path(&output, data_dir);
+    cfg.server.timezone = system_time_zone_name();
+    cfg.use_local_schedules_if_unused();
     cfg.save(&output)?;
     info!(
         operation_id = %op_id,
@@ -2355,8 +2357,9 @@ mod tests {
         assert!(en_html.contains(r#"lang="en" data-theme="light""#));
         assert!(en_html.contains("Recoverable Until"));
         assert!(en_html.contains("eazybusiness"));
-        // Zero enabled databases warning banner & next-run summary (#63, #68)
-        assert!(en_html.contains("Zero enabled databases configured"));
+        // Backups exist but nothing is planned: the page offers the setup, not a green light (#63, #68)
+        assert!(en_html.contains("health-err"));
+        assert!(en_html.contains("No backup is set up"));
         assert!(en_html.contains("Next runs"));
 
         let de_html = client
@@ -2444,8 +2447,8 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(bad_stop.contains("Invalid RFC3339"));
-        assert!(bad_stop.contains("Zeitpunkt-Wiederherstellung"));
+        assert!(bad_stop.contains("nicht lesbar"));
+        assert!(bad_stop.contains("Wiederherstellen"));
 
         let missing_db_restore = client
             .get(format!("{base}/restore?db=nonexistent"))
@@ -2684,7 +2687,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(probe.contains("WORM Probe Result:"));
+        assert!(probe.contains("Ergebnis der Löschschutz-Prüfung:"));
 
         // POST /actions/test-upload sends a verified test file into _worm_probes without any DB & never persists the one-time password!
         let test_upload = client
@@ -2736,7 +2739,7 @@ mod tests {
                 .text()
                 .await
                 .unwrap();
-            assert!(probe_with_pw.contains("WORM probe failed:"));
+            assert!(probe_with_pw.contains("Die Löschschutz-Prüfung ist fehlgeschlagen:"));
             assert!(!probe_with_pw.contains("SMB password missing"));
             assert!(!probe_with_pw.contains(secret));
 
@@ -2753,7 +2756,7 @@ mod tests {
                 .text()
                 .await
                 .unwrap();
-            assert!(upload_err.contains("WORM test file upload failed"));
+            assert!(upload_err.contains("Die Testdatei konnte nicht hochgeladen werden"));
             assert!(!upload_err.contains("SMB password missing"));
             assert!(!upload_err.contains(secret));
 
@@ -2786,8 +2789,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(backup_now.contains("/jobs/"));
-        assert!(backup_now.contains("No enabled databases or backup jobs configured"));
+        assert!(backup_now.contains("Es gibt nichts zu sichern"));
 
         let restore_test = client
             .post(format!("{base}/actions/restore-test"))
@@ -2798,7 +2800,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(restore_test.contains("/jobs/"));
+        assert!(restore_test.contains("Es gibt nichts zu testen"));
 
         // Unknown job ID returns 404
         let missing_job = client
@@ -2839,7 +2841,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(cutover_no_dbs.contains("Cutover blocked"));
+        assert!(cutover_no_dbs.contains("Umstellung nicht möglich"));
         assert_eq!(
             DaemonConfig::load(&dir.path().join("db2worm.toml"))
                 .unwrap()
@@ -2863,7 +2865,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(add_bad_pg.contains("Rejected database target"));
+        assert!(add_bad_pg.contains("Datenbank nicht gespeichert"));
 
         let add_ok = client
             .post(format!("{base}/settings/databases/add"))
@@ -2881,7 +2883,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(add_ok.contains("Saved database target"));
+        assert!(add_ok.contains("gespeichert (op="));
         assert!(add_ok.contains("eazybusiness"));
         assert!(add_ok.contains(r"127.0.0.1\WAWI"));
 
@@ -2894,7 +2896,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(removed.contains("Removed database target"));
+        assert!(removed.contains("entfernt (op="));
 
         // Default GET /restore auto-selects first DB with backups and renders dropdown + interactive timeline!
         let auto_restore = client
@@ -3136,6 +3138,32 @@ mod tests {
             reloaded_srv.notify.smtp.as_ref().unwrap().host,
             "smtp.example.com"
         );
+
+        // Each of the two forms on the page leaves the settings of the other alone.
+        for (part, field, value) in [
+            ("smtp", "smtp_host", "mail.example.com"),
+            ("server", "server_name", "ERP-PROD-01"),
+        ] {
+            let mut form = vec![("csrf_token", csrf.as_str()), ("form_part", part)];
+            form.push((field, value));
+            if part == "server" {
+                form.push(("alert_on_server_down", "true"));
+            } else {
+                form.push(("smtp_from", "db2worm@example.com"));
+                form.push(("smtp_to", "ops@example.com"));
+            }
+            let saved = client
+                .post(format!("{base}/settings/server/save"))
+                .form(&form)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(saved.status(), reqwest::StatusCode::OK);
+            let cfg = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+            assert!(cfg.server.alert_on_server_down, "after saving {part}");
+            assert_eq!(cfg.server.health_check_enabled, part == "smtp");
+            assert_eq!(cfg.notify.smtp.unwrap().host, "mail.example.com");
+        }
 
         // Multi-DBMS Connections (MS SQL + PostgreSQL)
         let conn1 = client
@@ -3459,7 +3487,14 @@ mod tests {
         assert_eq!(css_304.status(), reqwest::StatusCode::NOT_MODIFIED);
 
         // 2. ALL HTML GET routes require auth when DB2WORM_ADMIN_TOKEN is set (#91)
-        for path in ["/", "/settings", "/backup-jobs", "/restore", "/history"] {
+        for path in [
+            "/",
+            "/settings",
+            "/backup-jobs",
+            "/restore",
+            "/standby",
+            "/history",
+        ] {
             let resp = client.get(format!("{base}{path}")).send().await.unwrap();
             assert_eq!(
                 resp.status(),
@@ -4237,7 +4272,7 @@ mod tests {
         sb.save(&data_dir).unwrap();
 
         let restore_html = client
-            .get(format!("{base}/restore?lang=en"))
+            .get(format!("{base}/standby?lang=en"))
             .send()
             .await
             .unwrap()
@@ -4247,7 +4282,7 @@ mod tests {
         assert!(restore_html.contains("CHECKDB OK"));
         assert!(restore_html.contains("03:00 UTC"));
         assert!(restore_html.contains("Sync Now"));
-        assert!(restore_html.contains("Verify + CHECKDB"));
+        assert!(restore_html.contains("Verify now"));
         assert!(restore_html.contains("Emergency Failover (Promote ONLINE)"));
 
         // 4) Sync Now & Verify + CHECKDB enqueue background jobs cleanly via 303 PRG redirects
@@ -4755,7 +4790,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(dash_first.contains("first-run-wizard-banner"));
+        assert!(dash_first.contains(r#"id="start-card""#));
         assert!(dash_first.contains("/setup?wizard=backup"));
         assert!(dash_first.contains("/setup?wizard=hotspare"));
         assert!(dash_first.contains("/setup?wizard=disaster"));
@@ -4786,9 +4821,9 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(setup_de.contains("Backup-Server einrichten"));
-        assert!(setup_de.contains("Permanenten Hotspare-Server einrichten"));
-        assert!(setup_de.contains("Einmalige Disaster-Recovery-Wiederherstellung"));
+        assert!(setup_de.contains("Datenbanken sichern"));
+        assert!(setup_de.contains("Ersatzserver einrichten"));
+        assert!(setup_de.contains("Daten nach einem Ausfall zurückholen"));
         assert!(setup_de.contains("Benutzerzuordnung"));
         assert!(setup_de.contains("Serverrollen auf <code>public</code> belassen"));
 
@@ -5363,10 +5398,10 @@ mod tests {
             .unwrap();
         assert!(dash_hs.contains("hotspare-kpi-grid"));
         assert!(dash_hs.contains("Role: Hotspare Server"));
-        assert!(!dash_hs.contains("Zero enabled databases configured"));
+        assert!(!dash_hs.contains("No backup is set up"));
         // Fresh Hotspare with zero recorded CHECKDB runs MUST NOT show false-positive "DATA_PURITY OK"!
         assert!(dash_hs.contains("Not yet verified"));
-        assert!(!dash_hs.contains("DATA_PURITY OK"));
+        assert!(!dash_hs.contains("Passed"));
 
         // Wizard doctor in Hotspare mode runs Read-Only storage check & pauses backup schedule cleanly
         let doc_json: serde_json::Value = client
@@ -7244,7 +7279,7 @@ mod tests {
             .await
             .unwrap();
         assert!(dash_de.contains("Übersicht"));
-        assert!(dash_de.contains("Nächste Läufe"));
+        assert!(dash_de.contains("Noch keine Sicherung von"));
         assert!(dash_de.contains("ShopUncovered"));
 
         // 6. #40: Omitting recovery_key_confirmed in save_settings preserves existing `true`.

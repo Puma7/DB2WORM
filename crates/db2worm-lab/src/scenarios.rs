@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
 use db2worm_catalog::{CatalogStore, RestoreTestRecord};
 use db2worm_core::{
     AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, GIB, Locale,
@@ -287,9 +287,20 @@ impl LabSandbox {
                 cfg.server.role = ServerRole::Backup;
                 cfg.mode = OperatingMode::Production;
                 cfg.recovery_key_confirmed = true;
+                cfg.storage.quota_gb = 4096;
                 seed_demo_vault(&data_dir)?;
                 archive_password_hint = Some(LAB_DEMO_ARCHIVE_PASSWORD.to_string());
                 seed_standard_connections_and_jobs(&mut cfg);
+                cfg.jobs.push(BackupJobConfig {
+                    id: "shop-nightly".to_string(),
+                    name: "Online-Shop".to_string(),
+                    enabled: true,
+                    connection_id: "primary-pg".to_string(),
+                    selection_mode: DatabaseSelectionMode::Selected,
+                    selected_databases: vec!["shop_pg".to_string()],
+                    destination_label: "Synology WriteOnce (Lab)".to_string(),
+                    ..Default::default()
+                });
                 save_observed_worm_level(
                     &data_dir,
                     &cfg.storage.target_id,
@@ -328,7 +339,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "shop_pg",
-                    "postgresql:127.0.0.1:5432:-:shop_pg",
+                    "postgres:127.0.0.1:5432:-:shop_pg",
                     now - Duration::hours(3),
                     PgGlobalsStatus::Included,
                 )?;
@@ -593,7 +604,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     None,
                     "shop_pg",
-                    "postgresql:lost-pg-01:5432:-:shop_pg",
+                    "postgres:lost-pg-01:5432:-:shop_pg",
                     now - Duration::hours(2),
                     PgGlobalsStatus::Included,
                 )?;
@@ -624,7 +635,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "shop_pg",
-                    "postgresql:127.0.0.1:5432:-:shop_pg",
+                    "postgres:127.0.0.1:5432:-:shop_pg",
                     now - Duration::hours(1),
                     PgGlobalsStatus::Included,
                 )?;
@@ -752,7 +763,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "shop_pg",
-                    "postgresql:203.0.113.30:5432:-:shop_pg",
+                    "postgres:203.0.113.30:5432:-:shop_pg",
                     now - Duration::hours(1),
                     PgGlobalsStatus::Included,
                 )?;
@@ -1026,7 +1037,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "pg_cluster",
-                    "postgresql:127.0.0.1:5432:-:pg_cluster",
+                    "postgres:127.0.0.1:5432:-:pg_cluster",
                     now,
                 )?;
                 seed_lab_config_history(&data_dir, &cfg_path, &cfg)?;
@@ -1048,6 +1059,7 @@ impl LabSandbox {
             }
         }
 
+        align_full_schedules(&mut cfg, now - SEEDED_FULL_AGE);
         cfg.save(&cfg_path)
             .map_err(|e| format!("save lab db2worm.toml: {e}"))?;
 
@@ -1208,7 +1220,7 @@ impl LabSandbox {
                 &db_name,
                 latest_row
                     .and_then(|r| r.manifest.source_id.as_deref())
-                    .unwrap_or("postgresql:127.0.0.1:5432:-:shop_pg"),
+                    .unwrap_or("postgres:127.0.0.1:5432:-:shop_pg"),
                 ts,
                 PgGlobalsStatus::Included,
             )?
@@ -1973,6 +1985,21 @@ fn make_pg_conn(id: &str, name: &str, host: &str, port: Option<u16>) -> DbmsConn
     }
 }
 
+/// Age of the newest seeded FULL backup.
+const SEEDED_FULL_AGE: Duration = Duration::hours(8);
+
+/// Plans FULL backups for the time of the seeded one, so that a healthy lab looks healthy at every
+/// hour of the day.
+fn align_full_schedules(cfg: &mut DaemonConfig, last_full: DateTime<Utc>) {
+    let (hour, minute) = (last_full.hour(), last_full.minute());
+    cfg.schedule.full_hour_utc = hour;
+    cfg.schedule.full_minute_utc = minute;
+    for job in &mut cfg.jobs {
+        job.schedule.full_hour_utc = hour;
+        job.schedule.full_minute_utc = minute;
+    }
+}
+
 fn seed_standard_connections_and_jobs(cfg: &mut DaemonConfig) {
     cfg.connections.push(make_mssql_conn(
         "primary-mssql",
@@ -2057,7 +2084,7 @@ fn seed_mssql_chain(
     let steps = [
         (
             BackupKind::Full,
-            now - Duration::hours(8),
+            now - SEEDED_FULL_AGE,
             "20000000001000001",
             "20000000001500001",
             full_guid.clone(),

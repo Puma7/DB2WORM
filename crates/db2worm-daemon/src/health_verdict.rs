@@ -1,0 +1,1296 @@
+//! One honest answer to "are my databases backed up?" for the overview page and `status`.
+//!
+//! The verdict is only green when nothing speaks against it: every database of an enabled job has a
+//! recent backup, no incident is open and the last checks passed.
+
+use chrono::{DateTime, Duration, Utc};
+use db2worm_catalog::{DatabaseSummary, RestoreTestRecord};
+use db2worm_core::{DatabaseEngine, Locale, NetworkProfile, WormProtectionLevel};
+use db2worm_notify::{AlertState, Notifier};
+use db2worm_storage::NasVendorProfile;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
+use crate::jobs::{DatabaseSelectionMode, ServerRole};
+use crate::local_time::DisplayClock;
+use crate::pipeline::ObservedTailscaleLinkState;
+use crate::producers::build_source_id;
+use crate::schedule_clock::{next_job_run, next_run};
+use crate::scheduler::ScheduledAction;
+use crate::standby::StandbyStateStore;
+use crate::status::{WatcherStatusSnapshot, compute_next_runs};
+
+/// A planned backup counts as missed when nothing arrived this long after its start time.
+const FULL_GRACE_HOURS: i64 = 3;
+const LOG_GRACE_MINUTES: i64 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthLevel {
+    Ok,
+    /// Worth knowing; the backups are fine.
+    Hint,
+    Warning,
+    Problem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthFinding {
+    pub level: HealthLevel,
+    pub text: String,
+    /// Button text and web page that lead to the solution.
+    pub action: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthVerdict {
+    pub level: HealthLevel,
+    pub headline: String,
+    /// What the headline leaves open: the next run, or how far the backups reach despite a problem.
+    pub detail: String,
+    /// Everything found, most urgent first.
+    pub findings: Vec<HealthFinding>,
+}
+
+/// What the verdict is based on besides the configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct HealthFacts<'a> {
+    pub summaries: &'a [DatabaseSummary],
+    pub alerts: &'a AlertState,
+    pub standby: &'a StandbyStateStore,
+    pub last_restore_test: Option<&'a RestoreTestRecord>,
+    pub watcher: Option<&'a WatcherStatusSnapshot>,
+    pub pending_uploads: usize,
+    /// Free and required gigabytes when the local drive is too full.
+    pub low_disk_gb: Option<(u64, u64)>,
+    pub worm_over_quota: bool,
+    pub relayed_nas_link: bool,
+    pub worm_probe_missing: bool,
+    /// `None` when the caller cannot see running jobs.
+    pub job_running: Option<bool>,
+}
+
+/// Whether backups take the slow detour over a Tailscale relay.
+#[must_use]
+pub fn relays_nas_traffic(cfg: &DaemonConfig, link: Option<&ObservedTailscaleLinkState>) -> bool {
+    cfg.network_profile == NetworkProfile::TailscaleStrict && link.is_some_and(|l| l.is_relayed)
+}
+
+/// Whether the NAS claims to lock files but nobody has checked it yet.
+#[must_use]
+pub fn worm_probe_missing(cfg: &DaemonConfig, observed: WormProtectionLevel) -> bool {
+    matches!(
+        cfg.storage.vendor_profile,
+        NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UbiquitiUniFiEnas
+    ) && observed == WormProtectionLevel::Standard
+        && !cfg.is_unused()
+}
+
+struct Findings {
+    is_de: bool,
+    list: Vec<HealthFinding>,
+}
+
+impl Findings {
+    fn add(
+        &mut self,
+        level: HealthLevel,
+        text: (String, String),
+        action: (&str, &str),
+        path: &str,
+    ) {
+        let (de, en) = text;
+        self.list.push(HealthFinding {
+            level,
+            text: if self.is_de { de } else { en },
+            action: if self.is_de { action.0 } else { action.1 }.to_string(),
+            path: path.to_string(),
+        });
+    }
+}
+
+const SHOW_CAUSE: (&str, &str) = ("Ursache ansehen", "Show the cause");
+const FAILURES: &str = "/history?outcome=failure";
+
+/// Judges the whole server.
+#[must_use]
+pub fn judge_health(
+    cfg: &DaemonConfig,
+    facts: &HealthFacts<'_>,
+    now_utc: DateTime<Utc>,
+    locale: Locale,
+) -> HealthVerdict {
+    let clock = cfg.display_clock(locale);
+    let mut found = Findings {
+        is_de: locale == Locale::De,
+        list: Vec::new(),
+    };
+    let backs_up = cfg.server.role != ServerRole::Hotspare;
+    let mirrors = cfg.restore_tasks.iter().any(|t| t.enabled);
+
+    let covered_until = if backs_up {
+        judge_databases(cfg, facts, now_utc, &clock, &mut found)
+    } else {
+        None
+    };
+    let mirrored_until = judge_standby(cfg, facts, &mut found);
+    judge_incidents(cfg, facts, &clock, &mut found);
+    judge_storage(facts, &clock, &mut found);
+    if !cfg.is_unused()
+        && !Notifier::new(cfg.notify.clone()).is_ok_and(|notifier| notifier.has_alert_channels())
+    {
+        found.add(
+            HealthLevel::Hint,
+            (
+                "Bei Problemen wird niemand benachrichtigt.".to_string(),
+                "Nobody is notified when something goes wrong.".to_string(),
+            ),
+            ("Benachrichtigung einrichten", "Set up notifications"),
+            "/settings#section-alerts",
+        );
+    }
+    if backs_up && cfg.mode == OperatingMode::Test && !cfg.is_unused() {
+        found.add(
+            HealthLevel::Hint,
+            (
+                "Testbetrieb: DB2WORM macht nur Vollsicherungen und stört kein anderes Backup-Programm."
+                    .to_string(),
+                "Test mode: DB2WORM only makes full backups and does not disturb another backup tool."
+                    .to_string(),
+            ),
+            ("Zum Produktivbetrieb wechseln", "Switch to production"),
+            "/settings#section-cutover",
+        );
+    }
+    if (backs_up
+        && !cfg.jobs.iter().any(|j| j.enabled)
+        && !cfg.databases.iter().any(|d| d.enabled)
+        && !mirrors)
+        || (!backs_up && !mirrors)
+    {
+        found.add(
+            HealthLevel::Problem,
+            (
+                "Es ist keine Sicherung eingerichtet oder alle Jobs sind ausgeschaltet."
+                    .to_string(),
+                "No backup is set up, or all jobs are switched off.".to_string(),
+            ),
+            ("Einrichtung starten", "Start setup"),
+            "/setup",
+        );
+    }
+
+    let mut findings = found.list;
+    findings.sort_by_key(|f| std::cmp::Reverse(f.level));
+    let level = findings.first().map_or(HealthLevel::Ok, |f| f.level);
+    let reach = covered_until
+        .map(|t| (true, t))
+        .or(mirrored_until.map(|t| (false, t)));
+    let (headline, detail) = phrase(cfg, level, &findings, reach, now_utc, &clock, locale);
+    HealthVerdict {
+        level,
+        headline,
+        detail,
+        findings,
+    }
+}
+
+fn phrase(
+    cfg: &DaemonConfig,
+    level: HealthLevel,
+    findings: &[HealthFinding],
+    reach: Option<(bool, DateTime<Utc>)>,
+    now_utc: DateTime<Utc>,
+    clock: &DisplayClock,
+    locale: Locale,
+) -> (String, String) {
+    let is_de = locale == Locale::De;
+    let reach_text = reach.map(|(is_backup, t)| {
+        let when = spoken_time(clock, t, now_utc, locale);
+        match (is_backup, is_de) {
+            (true, true) => format!("Alles gesichert bis {when}"),
+            (true, false) => format!("Everything is backed up until {when}"),
+            (false, true) => format!("Ersatzserver ist auf dem Stand von {when}"),
+            (false, false) => format!("The standby server is up to date as of {when}"),
+        }
+    });
+    if level >= HealthLevel::Warning {
+        let first = findings.first().map_or("", |f| f.text.as_str());
+        let headline = if is_de {
+            format!("Achtung: {first}")
+        } else {
+            format!("Attention: {first}")
+        };
+        let detail = match reach {
+            Some((true, t)) => {
+                let when = spoken_time(clock, t, now_utc, locale);
+                if is_de {
+                    format!("Wiederherstellen ist möglich bis {when}.")
+                } else {
+                    format!("You can restore up to {when}.")
+                }
+            }
+            _ => String::new(),
+        };
+        return (headline, detail);
+    }
+    let headline = reach_text.unwrap_or_else(|| {
+        if is_de {
+            "Eingerichtet, die erste Sicherung steht noch aus".to_string()
+        } else {
+            "Set up, waiting for the first backup".to_string()
+        }
+    });
+    let detail = compute_next_runs(cfg, now_utc)
+        .first()
+        .map(|run| {
+            let when = spoken_time(clock, run.next_run_utc, now_utc, locale);
+            if is_de {
+                format!("Nächste Sicherung: {when}.")
+            } else {
+                format!("Next backup: {when}.")
+            }
+        })
+        .unwrap_or_default();
+    (headline, detail)
+}
+
+/// `06:12 Uhr`, `gestern, 22:05 Uhr` or `18.12.2026, 22:05 Uhr`.
+fn spoken_time(
+    clock: &DisplayClock,
+    t: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+    locale: Locale,
+) -> String {
+    let day = clock.day(t);
+    let is_day = |offset: i64| day == clock.day(now_utc + Duration::days(offset));
+    match locale {
+        Locale::De => {
+            let time = clock.format(t, "%H:%M Uhr");
+            if is_day(0) {
+                time
+            } else if is_day(-1) {
+                format!("gestern, {time}")
+            } else if is_day(1) {
+                format!("morgen, {time}")
+            } else {
+                format!("{}, {time}", clock.format(t, "%d.%m.%Y"))
+            }
+        }
+        Locale::En => {
+            let time = clock.format(t, "%H:%M");
+            if is_day(0) {
+                format!("{time} today")
+            } else if is_day(-1) {
+                format!("{time} yesterday")
+            } else if is_day(1) {
+                format!("{time} tomorrow")
+            } else {
+                format!("{time} on {day}")
+            }
+        }
+    }
+}
+
+/// A database that an enabled job (or the plain schedule) is responsible for.
+struct Covered<'a> {
+    name: String,
+    summary: Option<&'a DatabaseSummary>,
+    next_full: Box<dyn Fn(DateTime<Utc>) -> Option<DateTime<Utc>> + 'a>,
+    next_log: Box<dyn Fn(DateTime<Utc>) -> Option<DateTime<Utc>> + 'a>,
+    log_interval_minutes: u32,
+}
+
+/// Checks every database for missing or late backups and returns how far all of them reach.
+fn judge_databases(
+    cfg: &DaemonConfig,
+    facts: &HealthFacts<'_>,
+    now_utc: DateTime<Utc>,
+    clock: &DisplayClock,
+    found: &mut Findings,
+) -> Option<DateTime<Utc>> {
+    let mut reach: Option<DateTime<Utc>> = None;
+    let mut without_backup = Vec::new();
+    let mut unrecoverable = Vec::new();
+    // Databases with an overdue FULL or LOG, with the oldest backup of each group.
+    let mut late_full = LateGroup::default();
+    let mut late_log = LateGroup::default();
+    let covered = covered_databases(cfg, facts, clock, found);
+    note_uncovered(cfg, facts, &covered, found);
+    for db in covered {
+        let Some(last_full) = db.summary.and_then(|s| s.latest_full_utc) else {
+            without_backup.push(db.name);
+            continue;
+        };
+        // There are backups, but none of them forms a chain that can be restored.
+        let Some(until) = db.summary.and_then(|s| s.recoverable_until_utc) else {
+            unrecoverable.push(db.name);
+            continue;
+        };
+        reach = Some(reach.map_or(until, |r| r.min(until)));
+
+        let full_grace = Duration::hours(FULL_GRACE_HOURS);
+        if (db.next_full)(last_full).is_some_and(|due| due + full_grace < now_utc) {
+            late_full.add(db.name, last_full);
+            continue;
+        }
+        // Databases without a log chain (SIMPLE recovery, logical dumps) never have a LOG backup.
+        if let Some(log) = db.summary.and_then(|s| s.latest_log_utc) {
+            let last = log.max(last_full);
+            let log_grace =
+                Duration::minutes((i64::from(db.log_interval_minutes) * 3).max(LOG_GRACE_MINUTES));
+            if (db.next_log)(last).is_some_and(|due| due + log_grace < now_utc) {
+                late_log.add(db.name, last);
+            }
+        }
+    }
+
+    let is_running = facts.job_running == Some(true);
+    let (running_de, running_en) = if is_running {
+        (" Gerade läuft ein Job.", " A job is running right now.")
+    } else {
+        ("", "")
+    };
+    let link = |idle: (&'static str, &'static str)| {
+        if is_running {
+            (
+                ("Fortschritt ansehen", "Show progress"),
+                "/backup-jobs#live-activity",
+            )
+        } else {
+            (idle, "/backup-jobs")
+        }
+    };
+    let all_covered = without_backup.is_empty() && unrecoverable.is_empty();
+    if !unrecoverable.is_empty() {
+        let (action, path) = link(("Vollsicherung starten", "Run a full backup"));
+        let (names_de, names_en) = name_list(&unrecoverable);
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("Aus den Sicherungen von {names_de} lässt sich nichts wiederherstellen, weil sie nicht zusammenpassen.{running_de}"),
+                format!("The backups of {names_en} do not fit together, so nothing can be restored from them.{running_en}"),
+            ),
+            action,
+            path,
+        );
+    }
+    if !without_backup.is_empty() {
+        let (action, path) = link(("Jetzt sichern", "Back up now"));
+        let (names_de, names_en) = name_list(&without_backup);
+        found.add(
+            HealthLevel::Warning,
+            (
+                format!("Noch keine Sicherung von {names_de}.{running_de}"),
+                format!("No backup yet of {names_en}.{running_en}"),
+            ),
+            action,
+            path,
+        );
+    }
+    let locale = if found.is_de { Locale::De } else { Locale::En };
+    for (group, kind_de, kind_en) in [
+        (late_full, "Die Vollsicherung", "The full backup"),
+        (late_log, "Die LOG-Sicherung", "The LOG backup"),
+    ] {
+        let Some(oldest) = group.oldest else {
+            continue;
+        };
+        let when = spoken_time(clock, oldest, now_utc, locale);
+        let (action, path) = link(("Job ansehen", "Show the job"));
+        let (names_de, names_en) = name_list(&group.names);
+        found.add(
+            // A running job may be about to catch up, and `status` cannot see running jobs.
+            if facts.job_running == Some(false) {
+                HealthLevel::Problem
+            } else {
+                HealthLevel::Warning
+            },
+            (
+                format!("{kind_de} von {names_de} ist überfällig (zuletzt {when}).{running_de}"),
+                format!("{kind_en} of {names_en} is overdue (last one {when}).{running_en}"),
+            ),
+            action,
+            path,
+        );
+    }
+    reach.filter(|_| all_covered)
+}
+
+/// Points out databases with old backups that no enabled job covers anymore.
+fn note_uncovered(
+    cfg: &DaemonConfig,
+    facts: &HealthFacts<'_>,
+    covered: &[Covered<'_>],
+    found: &mut Findings,
+) {
+    let takes_all = |engine: DatabaseEngine| {
+        cfg.jobs.iter().any(|j| {
+            j.enabled
+                && j.selection_mode == DatabaseSelectionMode::AllNonSystem
+                && cfg
+                    .connections
+                    .iter()
+                    .any(|c| c.engine == engine && c.id.eq_ignore_ascii_case(&j.connection_id))
+        })
+    };
+    let names: Vec<String> = facts
+        .summaries
+        .iter()
+        .filter(|s| {
+            !takes_all(s.engine)
+                && !covered.iter().any(|c| {
+                    db2worm_core::db_names_match(s.engine, &c.name, &s.database_name)
+                        && c.summary.is_none_or(|known| known.engine == s.engine)
+                })
+        })
+        .map(|s| s.database_name.clone())
+        .collect();
+    // Without any job the missing backup plan is reported as a whole.
+    if covered.is_empty() || names.is_empty() {
+        return;
+    }
+    let (names_de, names_en) = name_list(&names);
+    found.add(
+        HealthLevel::Hint,
+        (
+            format!("Kein aktiver Job sichert {names_de}, obwohl es ältere Sicherungen gibt."),
+            format!("No enabled job backs up {names_en}, although older backups exist."),
+        ),
+        ("Jobs ansehen", "Show the jobs"),
+        "/backup-jobs",
+    );
+}
+
+#[derive(Default)]
+struct LateGroup {
+    names: Vec<String>,
+    oldest: Option<DateTime<Utc>>,
+}
+
+impl LateGroup {
+    fn add(&mut self, name: String, last: DateTime<Utc>) {
+        self.names.push(name);
+        self.oldest = Some(self.oldest.map_or(last, |o| o.min(last)));
+    }
+}
+
+/// `„a“, „b“ und 3 weiteren` in German and English. Several jobs may cover the same database.
+fn name_list(names: &[String]) -> (String, String) {
+    let mut unique: Vec<&str> = Vec::new();
+    for name in names {
+        if !unique.contains(&name.as_str()) {
+            unique.push(name);
+        }
+    }
+    // One name more is not worth hiding.
+    let shown = if unique.len() <= 3 { unique.len() } else { 2 };
+    let list = |open: &str, close: &str| {
+        let quoted: Vec<String> = unique[..shown]
+            .iter()
+            .map(|n| format!("{open}{n}{close}"))
+            .collect();
+        quoted.join(", ")
+    };
+    let (mut de, mut en) = (list("„", "“"), list("'", "'"));
+    let rest = unique.len() - shown;
+    if rest > 0 {
+        de.push_str(&format!(" und {rest} weiteren"));
+        en.push_str(&format!(" and {rest} more"));
+    }
+    (de, en)
+}
+
+fn covered_databases<'a>(
+    cfg: &'a DaemonConfig,
+    facts: &HealthFacts<'a>,
+    clock: &DisplayClock,
+    found: &mut Findings,
+) -> Vec<Covered<'a>> {
+    let mode = cfg.mode;
+    let schedule_clock = cfg.schedule_clock();
+    let full = match mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    // Another server may back up a database of the same name. Only old backups have no source.
+    let from_source = |s: &DatabaseSummary, target: &DatabaseTargetConfig| {
+        s.engine == target.engine
+            && s.source_id.as_deref().is_none_or(|source| {
+                source
+                    .trim()
+                    .eq_ignore_ascii_case(&build_source_id(target, &s.database_name))
+            })
+    };
+    let find = |target: &DatabaseTargetConfig| {
+        facts
+            .summaries
+            .iter()
+            .filter(|s| {
+                db2worm_core::db_names_match(target.engine, &s.database_name, &target.name)
+                    && from_source(s, target)
+            })
+            .max_by_key(|s| s.latest_full_utc)
+    };
+    let mut out: Vec<Covered<'a>> = Vec::new();
+
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        let Some(conn) = cfg
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id))
+        else {
+            continue;
+        };
+        let sched = &job.schedule;
+        let mut cover = |name: &str, summary: Option<&'a DatabaseSummary>| {
+            out.push(Covered {
+                name: name.to_string(),
+                summary,
+                next_full: Box::new(move |after| {
+                    next_job_run(sched, mode, full, schedule_clock, after)
+                }),
+                next_log: Box::new(move |after| {
+                    next_job_run(sched, mode, ScheduledAction::Log, schedule_clock, after)
+                }),
+                log_interval_minutes: sched.log_interval_minutes,
+            });
+        };
+        match job.selection_mode {
+            DatabaseSelectionMode::Selected => {
+                for name in job.selected_databases.iter().map(|n| n.trim()) {
+                    if !name.is_empty() {
+                        cover(name, find(&conn.to_database_target(name, &job.options)));
+                    }
+                }
+            }
+            DatabaseSelectionMode::AllNonSystem => {
+                let server = conn.to_database_target("", &job.options);
+                let of_server = || facts.summaries.iter().filter(|s| from_source(s, &server));
+                let Some(newest) = of_server().filter_map(|s| s.latest_full_utc).max() else {
+                    cover(&job.name, None);
+                    continue;
+                };
+                // The job itself decides which databases exist. One that later runs left out was
+                // most likely dropped or renamed, so it must not keep the light red.
+                let left_out = |last: DateTime<Utc>| {
+                    next_job_run(sched, mode, full, schedule_clock, last)
+                        .is_some_and(|due| due + Duration::hours(24) < newest)
+                };
+                for s in of_server() {
+                    match s.latest_full_utc {
+                        Some(last) if left_out(last) => found.add(
+                            HealthLevel::Hint,
+                            (
+                                format!(
+                                    "„{}“ wird seit {} nicht mehr mitgesichert. Gibt es die Datenbank noch?",
+                                    s.database_name,
+                                    clock.day(last)
+                                ),
+                                format!(
+                                    "'{}' has not been included since {}. Does the database still exist?",
+                                    s.database_name,
+                                    clock.day(last)
+                                ),
+                            ),
+                            ("Job ansehen", "Show the job"),
+                            "/backup-jobs",
+                        ),
+                        _ => cover(&s.database_name, Some(s)),
+                    }
+                }
+            }
+        }
+    }
+
+    if cfg.runs_legacy_schedule() {
+        let sched = &cfg.schedule;
+        for db in cfg.databases.iter().filter(|d| d.enabled) {
+            out.push(Covered {
+                name: db.name.clone(),
+                summary: find(db),
+                next_full: Box::new(move |after| {
+                    next_run(sched, mode, full, schedule_clock, after)
+                }),
+                next_log: Box::new(move |after| {
+                    next_run(sched, mode, ScheduledAction::Log, schedule_clock, after)
+                }),
+                log_interval_minutes: sched.log_interval_minutes,
+            });
+        }
+    }
+    out
+}
+
+/// Checks the mirrored databases and returns how far the furthest-behind one reaches.
+fn judge_standby(
+    cfg: &DaemonConfig,
+    facts: &HealthFacts<'_>,
+    found: &mut Findings,
+) -> Option<DateTime<Utc>> {
+    let mut reach: Option<DateTime<Utc>> = None;
+    for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+        let found_before = found.list.len();
+        for db in facts.standby.entries_for_task(&task.id) {
+            if db.promoted_at_utc.is_some() {
+                continue;
+            }
+            if let Some(until) = db.covered_until_utc {
+                reach = Some(reach.map_or(until, |r| r.min(until)));
+            }
+            let name = &db.target_database;
+            if db.last_checkdb_passed == Some(false) {
+                found.add(
+                    HealthLevel::Problem,
+                    (
+                        format!("Die Integritätsprüfung von „{name}“ auf dem Ersatzserver ist fehlgeschlagen."),
+                        format!("The integrity check of '{name}' on the standby server failed."),
+                    ),
+                    SHOW_CAUSE,
+                    "/standby",
+                );
+            } else if db.last_error.is_some() {
+                found.add(
+                    HealthLevel::Problem,
+                    (
+                        format!("„{name}“ wird nicht mehr auf den Ersatzserver übertragen."),
+                        format!("'{name}' is no longer copied to the standby server."),
+                    ),
+                    SHOW_CAUSE,
+                    "/standby",
+                );
+            }
+        }
+        // A run that fails before its first database (network, storage) leaves only an alert.
+        let scope = format!("standby:{}:sync", task.id.trim());
+        let alert_open = facts
+            .alerts
+            .scoped
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(&scope));
+        if alert_open && found.list.len() == found_before {
+            let name = &task.name;
+            found.add(
+                HealthLevel::Problem,
+                (
+                    format!("Die Übertragung „{name}“ auf den Ersatzserver ist fehlgeschlagen."),
+                    format!("The copy '{name}' to the standby server failed."),
+                ),
+                SHOW_CAUSE,
+                "/standby",
+            );
+        }
+    }
+    reach
+}
+
+/// Open alerts and the last restore test.
+fn judge_incidents(
+    cfg: &DaemonConfig,
+    facts: &HealthFacts<'_>,
+    clock: &DisplayClock,
+    found: &mut Findings,
+) {
+    if let Some(test) = facts.last_restore_test
+        && !(test.passed && test.checkdb_passed)
+        && !test.is_archive_only()
+    {
+        let (name, day) = (&test.database_name, clock.day(test.tested_at_utc));
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("Der Restore-Test von „{name}“ ist am {day} fehlgeschlagen."),
+                format!("The restore test of '{name}' failed on {day}."),
+            ),
+            SHOW_CAUSE,
+            FAILURES,
+        );
+    }
+    let test_reported = found.list.iter().any(|f| f.path == FAILURES);
+    for scope in facts.alerts.scoped.keys() {
+        if scope.starts_with("tailscale.") {
+            if !facts.relayed_nas_link {
+                found.add(
+                    HealthLevel::Warning,
+                    (
+                        "Die Tailscale-Verbindung zum NAS braucht Aufmerksamkeit (Relay oder ablaufende Anmeldung).".to_string(),
+                        "The Tailscale connection to the NAS needs attention (relay or expiring login).".to_string(),
+                    ),
+                    ("Verbindung prüfen", "Check the connection"),
+                    "/settings#tailscale-direct-panel",
+                );
+            }
+            continue;
+        }
+        // Scopes are `job:<id>:<action>` or a bare action of the plain schedule. Mirrored databases
+        // (`standby:…`) are judged in `judge_standby`.
+        let (job, action) = match scope.strip_prefix("job:") {
+            Some(rest) => {
+                let (id, action) = rest.rsplit_once(':').unwrap_or((rest, ""));
+                (
+                    cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(id)),
+                    action,
+                )
+            }
+            None if scope.starts_with("standby:") => continue,
+            None => (None, scope.as_str()),
+        };
+        let (what_de, what_en) = match action.to_ascii_lowercase().as_str() {
+            // The failed test itself already says more than its alert.
+            "restoretest" if test_reported => continue,
+            "restoretest" => ("Der letzte Restore-Test", "The last restore test"),
+            "fullcopyonly" | "fullregular" => ("Die letzte Vollsicherung", "The last full backup"),
+            "diff" => ("Die letzte DIFF-Sicherung", "The last DIFF backup"),
+            "log" => ("Die letzte LOG-Sicherung", "The last LOG backup"),
+            "post_script" => (
+                "Das Skript nach der Sicherung",
+                "The script after the backup",
+            ),
+            _ => ("Der letzte Lauf", "The last run"),
+        };
+        let (of_de, of_en) = job.map_or_else(Default::default, |j| {
+            (
+                format!(" von Job „{}“", j.name),
+                format!(" of job '{}'", j.name),
+            )
+        });
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("{what_de}{of_de} ist fehlgeschlagen."),
+                format!("{what_en}{of_en} failed."),
+            ),
+            SHOW_CAUSE,
+            FAILURES,
+        );
+    }
+}
+
+fn judge_storage(facts: &HealthFacts<'_>, clock: &DisplayClock, found: &mut Findings) {
+    if let Some(watch) = facts.watcher.filter(|w| !w.healthy) {
+        let n = watch.problems.len();
+        let day = clock.day(watch.checked_at_utc);
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("Der NAS-Wächter meldet am {day} {n} Problem(e) mit den gespeicherten Sicherungen."),
+                format!("The NAS watcher reported {n} problem(s) with the stored backups on {day}."),
+            ),
+            ("Details ansehen", "Show details"),
+            "#watcher-details",
+        );
+    }
+    if let Some((free, needed)) = facts.low_disk_gb {
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("Auf dem Server sind nur noch {free} GB frei, nötig sind {needed} GB. Bitte Platz schaffen."),
+                format!("Only {free} GB are free on this server, {needed} GB are needed. Please free up space."),
+            ),
+            ("Grenzwert ansehen", "Show the limit"),
+            "/settings#section-server",
+        );
+    }
+    if facts.pending_uploads > 0 {
+        let n = facts.pending_uploads;
+        found.add(
+            HealthLevel::Warning,
+            (
+                format!("{n} Sicherung(en) liegen nur auf diesem Server und warten auf das NAS."),
+                format!("{n} backup(s) are only on this server and wait for the NAS."),
+            ),
+            ("Speicherziel prüfen", "Check the storage"),
+            "/settings#section-storage",
+        );
+    }
+    if facts.worm_over_quota {
+        found.add(
+            HealthLevel::Warning,
+            (
+                "Die gesperrten Sicherungen werden mehr Platz brauchen, als auf dem NAS vorgesehen ist.".to_string(),
+                "The locked backups will need more space than the NAS has for them.".to_string(),
+            ),
+            ("Aufbewahrung anpassen", "Adjust retention"),
+            "/settings#section-retention",
+        );
+    }
+    if facts.relayed_nas_link {
+        found.add(
+            HealthLevel::Warning,
+            (
+                "Die Verbindung zum NAS läuft über einen Umweg (DERP-Relay) und ist deshalb sehr langsam.".to_string(),
+                "The connection to the NAS takes a detour (DERP relay) and is therefore very slow.".to_string(),
+            ),
+            ("Verbindung beheben", "Fix the connection"),
+            "/settings#tailscale-direct-panel",
+        );
+    }
+    if facts.worm_probe_missing {
+        found.add(
+            HealthLevel::Hint,
+            (
+                "Noch nicht geprüft, ob das NAS die Sicherungen wirklich vor Löschen schützt."
+                    .to_string(),
+                "Not checked yet whether the NAS really protects the backups from deletion."
+                    .to_string(),
+            ),
+            ("Schutz jetzt prüfen", "Check protection now"),
+            "/settings#section-worm-test",
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::config::DatabaseTargetConfig;
+    use crate::jobs::{
+        BackupJobConfig, DbmsConnectionConfig, JobScheduleConfig, RestoreMirrorTaskConfig,
+    };
+    use crate::standby::StandbyDbState;
+    use chrono::TimeZone;
+    use db2worm_core::OperationId;
+    use db2worm_notify::ScopedIncident;
+
+    fn at(day: u32, hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, day, hour, minute, 0).unwrap()
+    }
+
+    /// 10 June, noon in UTC. The jobs start their FULL at 01:05 UTC.
+    fn noon() -> DateTime<Utc> {
+        at(10, 12, 0)
+    }
+
+    fn summary(
+        name: &str,
+        full: Option<DateTime<Utc>>,
+        log: Option<DateTime<Utc>>,
+    ) -> DatabaseSummary {
+        DatabaseSummary {
+            database_name: name.to_string(),
+            engine: DatabaseEngine::MsSql,
+            source_id: None,
+            latest_full_utc: full,
+            latest_diff_utc: None,
+            latest_log_utc: log,
+            latest_uploaded_utc: full,
+            recoverable_until_utc: log.or(full),
+            backup_count: 1,
+            total_archive_bytes: 1,
+            worm_level: WormProtectionLevel::Verified,
+            worm_lock_until_utc: None,
+            pg_physical_pitr: false,
+        }
+    }
+
+    fn config(selected: &[&str]) -> DaemonConfig {
+        let mut cfg = DaemonConfig {
+            mode: OperatingMode::Production,
+            ..DaemonConfig::default()
+        };
+        cfg.server.timezone = "UTC".to_string();
+        cfg.notify.webhook_urls = vec!["https://hooks.example.com/a".to_string()];
+        cfg.connections.push(DbmsConnectionConfig {
+            id: "main".to_string(),
+            name: "Main".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: None,
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.jobs.push(BackupJobConfig {
+            id: "nightly".to_string(),
+            name: "Nachts".to_string(),
+            enabled: true,
+            connection_id: "main".to_string(),
+            selection_mode: if selected.is_empty() {
+                DatabaseSelectionMode::AllNonSystem
+            } else {
+                DatabaseSelectionMode::Selected
+            },
+            selected_databases: selected.iter().map(|s| (*s).to_string()).collect(),
+            schedule: JobScheduleConfig::default(),
+            ..Default::default()
+        });
+        cfg
+    }
+
+    /// Everything about the server that is not a database, all in order.
+    #[derive(Default)]
+    struct Fixture {
+        summaries: Vec<DatabaseSummary>,
+        alerts: AlertState,
+        standby: StandbyStateStore,
+        test: Option<RestoreTestRecord>,
+        watcher: Option<WatcherStatusSnapshot>,
+    }
+
+    impl Fixture {
+        fn healthy(names: &[&str]) -> Self {
+            Self {
+                summaries: names
+                    .iter()
+                    .map(|n| summary(n, Some(at(10, 1, 9)), Some(at(10, 11, 55))))
+                    .collect(),
+                ..Self::default()
+            }
+        }
+
+        fn facts(&self) -> HealthFacts<'_> {
+            HealthFacts {
+                summaries: &self.summaries,
+                alerts: &self.alerts,
+                standby: &self.standby,
+                last_restore_test: self.test.as_ref(),
+                watcher: self.watcher.as_ref(),
+                pending_uploads: 0,
+                low_disk_gb: None,
+                worm_over_quota: false,
+                relayed_nas_link: false,
+                worm_probe_missing: false,
+                job_running: Some(false),
+            }
+        }
+
+        fn judge(&self, cfg: &DaemonConfig) -> HealthVerdict {
+            judge_health(cfg, &self.facts(), noon(), Locale::De)
+        }
+
+        fn alert(mut self, scope: &str) -> Self {
+            self.alerts
+                .scoped
+                .insert(scope.to_string(), ScopedIncident::default());
+            self
+        }
+    }
+
+    #[test]
+    fn green_names_the_time_that_all_databases_reach_and_the_next_run() {
+        let mut fx = Fixture::healthy(&["shop", "erp"]);
+        fx.summaries[1].recoverable_until_utc = Some(at(10, 11, 45));
+        let verdict = fx.judge(&config(&["shop", "erp"]));
+        assert_eq!(verdict.level, HealthLevel::Ok, "{verdict:?}");
+        assert_eq!(verdict.headline, "Alles gesichert bis 11:45 Uhr");
+        assert!(verdict.detail.starts_with("Nächste Sicherung: "));
+        assert!(verdict.findings.is_empty());
+        let en = judge_health(&config(&["shop", "erp"]), &fx.facts(), noon(), Locale::En);
+        assert_eq!(en.headline, "Everything is backed up until 11:45 today");
+    }
+
+    #[test]
+    fn overdue_backups_are_one_finding_per_kind() {
+        let names = ["a", "b", "c", "d", "e"];
+        let mut fx = Fixture::healthy(&names);
+        for s in &mut fx.summaries[..4] {
+            s.latest_full_utc = Some(at(8, 1, 9));
+        }
+        fx.summaries[4].latest_log_utc = Some(at(10, 9, 0));
+        let cfg = config(&names);
+        let verdict = fx.judge(&cfg);
+        assert_eq!(verdict.level, HealthLevel::Problem);
+        let texts: Vec<&str> = verdict.findings.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Die Vollsicherung von „a“, „b“ und 2 weiteren ist überfällig (zuletzt 08.06.2026, 01:09 Uhr).",
+                "Die LOG-Sicherung von „e“ ist überfällig (zuletzt 09:00 Uhr).",
+            ]
+        );
+        assert_eq!(verdict.headline, format!("Achtung: {}", texts[0]));
+        assert!(
+            verdict
+                .detail
+                .starts_with("Wiederherstellen ist möglich bis")
+        );
+
+        // A running job may be catching up, so this is not an alarm yet.
+        let facts = HealthFacts {
+            job_running: Some(true),
+            ..fx.facts()
+        };
+        let running = judge_health(&cfg, &facts, noon(), Locale::De);
+        assert_eq!(running.level, HealthLevel::Warning);
+        assert!(running.headline.ends_with("Gerade läuft ein Job."));
+        assert_eq!(running.findings[0].path, "/backup-jobs#live-activity");
+    }
+
+    #[test]
+    fn a_late_backup_gets_a_grace_period() {
+        let mut fx = Fixture::healthy(&["shop"]);
+        fx.summaries[0].latest_full_utc = Some(at(9, 1, 9));
+        let judge = |now| judge_health(&config(&["shop"]), &fx.facts(), now, Locale::De).level;
+        assert_eq!(judge(at(10, 4, 4)), HealthLevel::Ok);
+        assert_eq!(judge(at(10, 4, 6)), HealthLevel::Problem);
+    }
+
+    #[test]
+    fn a_database_without_a_backup_is_never_green() {
+        let fx = Fixture::healthy(&["shop"]);
+        let verdict = fx.judge(&config(&["shop", "neu"]));
+        assert_eq!(verdict.level, HealthLevel::Warning);
+        assert_eq!(verdict.headline, "Achtung: Noch keine Sicherung von „neu“.");
+        // Without a common point in time nothing is promised.
+        assert!(verdict.detail.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_database_becomes_a_hint_when_the_job_takes_all_databases() {
+        let mut fx = Fixture::healthy(&["shop", "alt"]);
+        fx.summaries[1].latest_full_utc = Some(at(1, 1, 9));
+        let verdict = fx.judge(&config(&[]));
+        assert_eq!(verdict.level, HealthLevel::Hint, "{verdict:?}");
+        assert_eq!(verdict.headline, "Alles gesichert bis 11:55 Uhr");
+        assert!(verdict.findings[0].text.contains("„alt“ wird seit"));
+
+        let empty = Fixture::default().judge(&config(&[]));
+        assert_eq!(empty.level, HealthLevel::Warning);
+        assert!(empty.headline.contains("„Nachts“"));
+    }
+
+    #[test]
+    fn backups_that_cannot_be_restored_turn_the_light_red() {
+        let mut fx = Fixture::healthy(&["shop", "crm"]);
+        fx.summaries[1].recoverable_until_utc = None;
+        let verdict = fx.judge(&config(&["shop", "crm"]));
+        assert_eq!(verdict.level, HealthLevel::Problem);
+        assert!(
+            verdict
+                .headline
+                .contains("„crm“ lässt sich nichts wiederherstellen")
+        );
+        // No promise for all databases.
+        assert!(verdict.detail.is_empty(), "{}", verdict.detail);
+    }
+
+    #[test]
+    fn a_backup_from_another_server_does_not_count() {
+        let mut other = Fixture::healthy(&["shop"]);
+        other.summaries[0].source_id = Some("mssql:10.0.0.9:default:-:shop".to_string());
+        let mut own = Fixture::healthy(&["shop"]);
+        own.summaries[0].source_id = Some("MSSQL:127.0.0.1:default:-:SHOP".to_string());
+        for selected in [&["shop"][..], &[]] {
+            let verdict = other.judge(&config(selected));
+            assert_eq!(verdict.level, HealthLevel::Warning, "{verdict:?}");
+            assert!(verdict.headline.contains("Noch keine Sicherung"));
+            assert_eq!(own.judge(&config(selected)).level, HealthLevel::Ok);
+        }
+    }
+
+    #[test]
+    fn a_database_that_left_the_job_is_a_hint() {
+        let fx = Fixture::healthy(&["shop", "alt"]);
+        let verdict = fx.judge(&config(&["shop"]));
+        assert_eq!(verdict.level, HealthLevel::Hint);
+        assert!(verdict.findings[0].text.contains("sichert „alt“"));
+    }
+
+    #[test]
+    fn the_plain_schedule_is_judged_too() {
+        let mut cfg = config(&["shop"]);
+        cfg.jobs.clear();
+        cfg.databases.push(DatabaseTargetConfig {
+            name: "shop".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: None,
+            instance_name: None,
+            username: None,
+            password_env: None,
+            windows_auth: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            pg_backup_mode: Default::default(),
+            sql_compress: true,
+            enabled: true,
+        });
+        let mut fx = Fixture::healthy(&["SHOP"]);
+        assert_eq!(fx.judge(&cfg).level, HealthLevel::Ok);
+        fx.summaries[0].latest_full_utc = Some(at(5, 1, 9));
+        assert_eq!(fx.judge(&cfg).level, HealthLevel::Problem);
+    }
+
+    #[test]
+    fn open_alerts_turn_the_light_red_and_name_the_job() {
+        let cfg = config(&["shop"]);
+        for (scope, expected) in [
+            (
+                "job:nightly:Diff",
+                "Die letzte DIFF-Sicherung von Job „Nachts“ ist fehlgeschlagen.",
+            ),
+            (
+                "job:nightly:post_script",
+                "Das Skript nach der Sicherung von Job „Nachts“ ist fehlgeschlagen.",
+            ),
+            (
+                "FullRegular",
+                "Die letzte Vollsicherung ist fehlgeschlagen.",
+            ),
+            ("Log", "Die letzte LOG-Sicherung ist fehlgeschlagen."),
+            ("RestoreTest", "Der letzte Restore-Test ist fehlgeschlagen."),
+            ("anything", "Der letzte Lauf ist fehlgeschlagen."),
+        ] {
+            let verdict = Fixture::healthy(&["shop"]).alert(scope).judge(&cfg);
+            assert_eq!(verdict.level, HealthLevel::Problem, "{scope}");
+            assert_eq!(verdict.findings[0].text, expected, "{scope}");
+        }
+        let link = Fixture::healthy(&["shop"])
+            .alert("tailscale.preflight")
+            .judge(&cfg);
+        assert_eq!(link.level, HealthLevel::Warning);
+        let mirror = Fixture::healthy(&["shop"])
+            .alert("standby:x:sync")
+            .judge(&cfg);
+        assert_eq!(mirror.level, HealthLevel::Ok);
+    }
+
+    #[test]
+    fn a_failed_restore_test_is_reported_once() {
+        let mut fx = Fixture::healthy(&["shop"]).alert("job:nightly:RestoreTest");
+        let mut test = RestoreTestRecord {
+            operation_id: OperationId::new(),
+            database_name: "shop".to_string(),
+            tested_at_utc: at(10, 3, 0),
+            target_point_in_time_utc: at(10, 1, 9),
+            duration_secs: 5,
+            files_restored: 1,
+            checkdb_passed: false,
+            passed: false,
+            summary: "Msg 8921".to_string(),
+        };
+        fx.test = Some(test.clone());
+        let verdict = fx.judge(&config(&["shop"]));
+        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
+        assert!(verdict.headline.contains("Restore-Test von „shop“"));
+
+        // An archive-only check is not a failure.
+        test.summary = "Archive verified, no target server".to_string();
+        fx.test = Some(test);
+        fx.alerts = AlertState::default();
+        assert_eq!(fx.judge(&config(&["shop"])).level, HealthLevel::Ok);
+    }
+
+    #[test]
+    fn storage_and_server_findings_have_their_own_weight() {
+        let cfg = config(&["shop"]);
+        let mut fx = Fixture::healthy(&["shop"]);
+        let level = |facts: HealthFacts<'_>| {
+            let v = judge_health(&cfg, &facts, noon(), Locale::En);
+            assert_eq!(v.findings.len(), 1);
+            v.level
+        };
+        let ok = fx.facts();
+        let warning = HealthLevel::Warning;
+        assert_eq!(
+            level(HealthFacts {
+                pending_uploads: 2,
+                ..ok
+            }),
+            warning
+        );
+        assert_eq!(
+            level(HealthFacts {
+                worm_over_quota: true,
+                ..ok
+            }),
+            warning
+        );
+        assert_eq!(
+            level(HealthFacts {
+                relayed_nas_link: true,
+                ..ok
+            }),
+            warning
+        );
+        assert_eq!(
+            level(HealthFacts {
+                low_disk_gb: Some((3, 20)),
+                ..ok
+            }),
+            HealthLevel::Problem
+        );
+        assert_eq!(
+            level(HealthFacts {
+                worm_probe_missing: true,
+                ..ok
+            }),
+            HealthLevel::Hint
+        );
+        fx.watcher = serde_json::from_value(serde_json::json!({
+            "checked_at_utc": "2026-06-10T11:00:00Z",
+            "healthy": false,
+            "problems": ["hash mismatch"],
+        }))
+        .unwrap();
+        assert_eq!(level(fx.facts()), HealthLevel::Problem);
+    }
+
+    #[test]
+    fn a_hotspare_is_judged_by_its_mirrors() {
+        let mut cfg = config(&["shop"]);
+        cfg.jobs.clear();
+        cfg.server.role = ServerRole::Hotspare;
+        assert_eq!(
+            Fixture::default().judge(&cfg).level,
+            HealthLevel::Problem,
+            "a standby server without mirrors protects nothing"
+        );
+        cfg.restore_tasks.push(RestoreMirrorTaskConfig {
+            id: "mirror".to_string(),
+            enabled: true,
+            ..Default::default()
+        });
+        let mut fx = Fixture::default();
+        let mut db = StandbyDbState::empty("mirror", "shop", "shop", "shop", DatabaseEngine::MsSql);
+        db.covered_until_utc = Some(at(9, 22, 5));
+        fx.standby.upsert(db.clone());
+        assert_eq!(
+            fx.judge(&cfg).headline,
+            "Ersatzserver ist auf dem Stand von gestern, 22:05 Uhr"
+        );
+        // The run failed before it reached a database, so only the alert knows.
+        fx = fx.alert("standby:mirror:sync");
+        assert!(fx.judge(&cfg).headline.contains("ist fehlgeschlagen"));
+        db.last_error = Some("offline".to_string());
+        fx.standby.upsert(db.clone());
+        let verdict = fx.judge(&cfg);
+        assert!(verdict.headline.contains("nicht mehr"));
+        assert_eq!(verdict.findings.len(), 1, "one cause, one line");
+        fx.alerts.scoped.clear();
+        db.last_checkdb_passed = Some(false);
+        fx.standby.upsert(db.clone());
+        assert!(fx.judge(&cfg).headline.contains("Integritätsprüfung"));
+        // After a failover the database is live and no longer mirrored.
+        db.promoted_at_utc = Some(at(10, 8, 0));
+        fx.standby.upsert(db);
+        assert_eq!(fx.judge(&cfg).level, HealthLevel::Ok);
+    }
+
+    #[test]
+    fn missing_notifications_and_test_mode_are_hints() {
+        let mut cfg = config(&["shop"]);
+        cfg.mode = OperatingMode::Test;
+        cfg.notify = Default::default();
+        let verdict = Fixture::healthy(&["shop"]).judge(&cfg);
+        assert_eq!(verdict.level, HealthLevel::Hint);
+        assert_eq!(verdict.findings.len(), 2);
+        assert!(verdict.headline.starts_with("Alles gesichert"));
+
+        cfg.jobs[0].enabled = false;
+        let off = Fixture::healthy(&["shop"]).judge(&cfg);
+        assert_eq!(off.level, HealthLevel::Problem);
+        assert!(off.headline.contains("keine Sicherung eingerichtet"));
+    }
+}

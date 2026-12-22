@@ -1483,7 +1483,11 @@ pub async fn execute_backup_pipeline_with_options(
     let mut retention_deleted = 0usize;
     let mut retention_aborted_no_fresh_full = false;
     let should_run_retention = backup_kind != BackupKind::Log || !pending_rows.is_empty();
-    if should_run_retention {
+    // Another sweep or an emergency restore is active: the next backup sweeps again.
+    let retention_gate = should_run_retention
+        .then(|| crate::lanes::RETENTION_GATE.try_write().ok())
+        .flatten();
+    if retention_gate.is_some() {
         let policy = RetentionPolicy {
             retention_days: cfg.storage.retention_days,
             worm_lock_days: cfg.storage.worm_lock_days,

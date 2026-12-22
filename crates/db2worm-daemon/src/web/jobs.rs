@@ -342,9 +342,7 @@ pub(super) async fn worm_estimate_api_handler(
                 job.schedule.first_full_start_utc = if trimmed.is_empty() {
                     None
                 } else {
-                    DateTime::parse_from_rfc3339(trimmed)
-                        .ok()
-                        .map(|dt| dt.with_timezone(&Utc))
+                    candidate.display_clock(Locale::En).parse(trimmed).ok()
                 };
             }
             if let Some(v) = req.diff_enabled {
@@ -425,11 +423,63 @@ pub(super) async fn worm_estimate_api_handler(
     .into_response()
 }
 
+/// The schedule of a job in plain words, e.g. `Vollsicherung täglich um 01:05 Uhr · Änderungen alle
+/// 4 Stunden · Protokoll alle 10 Minuten`.
+pub(super) fn describe_job_schedule(
+    cfg: &DaemonConfig,
+    schedule: &JobScheduleConfig,
+    locale: Locale,
+) -> String {
+    let is_de = locale == Locale::De;
+    let time = format!(
+        "{:02}:{:02}",
+        schedule.full_hour_utc, schedule.full_minute_utc
+    );
+    // Times without a zone are local, as the page footer says.
+    let time = match (cfg.server.schedule_time_basis, is_de) {
+        (ScheduleTimeBasis::Utc, _) => format!("{time} UTC"),
+        (ScheduleTimeBasis::Local, true) => format!("{time} Uhr"),
+        (ScheduleTimeBasis::Local, false) => time,
+    };
+    let every_day = (1..=7).all(|d| schedule.run_weekdays.contains(&d));
+    let limited_days =
+        !schedule.days_of_month.is_empty() || !(schedule.run_weekdays.is_empty() || every_day);
+    let mut parts = vec![match (schedule.full_interval_hours, limited_days, is_de) {
+        (24, false, true) => format!("Vollsicherung täglich um {time}"),
+        (24, false, false) => format!("Full backup daily at {time}"),
+        (24, true, true) => format!("Vollsicherung an ausgewählten Tagen um {time}"),
+        (24, true, false) => format!("Full backup on selected days at {time}"),
+        (h, _, true) => format!("Vollsicherung alle {h} Stunden ab {time}"),
+        (h, _, false) => format!("Full backup every {h} hours from {time}"),
+    }];
+    if cfg.mode == OperatingMode::Test {
+        return parts.remove(0);
+    }
+    if schedule.diff_enabled {
+        let h = schedule.diff_interval_hours;
+        parts.push(if is_de {
+            format!("Änderungen (DIFF) alle {h} Std.")
+        } else {
+            format!("changes (DIFF) every {h} h")
+        });
+    }
+    if schedule.log_enabled {
+        let m = schedule.log_interval_minutes;
+        parts.push(if is_de {
+            format!("Protokoll (LOG) alle {m} Min.")
+        } else {
+            format!("log every {m} min")
+        });
+    }
+    parts.join(" · ")
+}
+
 pub(super) fn build_job_summary_views(
     cfg: &DaemonConfig,
     locale: Locale,
 ) -> Vec<BackupJobSummaryView> {
     let now = Utc::now();
+    let clock = cfg.display_clock(locale);
     let full_act = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
@@ -451,8 +501,8 @@ pub(super) fn build_job_summary_views(
                 });
             let databases_label = match j.selection_mode {
                 DatabaseSelectionMode::AllNonSystem => match locale {
-                    Locale::De => "Alle Nicht-System-DBs".to_string(),
-                    Locale::En => "All Non-System DBs".to_string(),
+                    Locale::De => "Alle Datenbanken".to_string(),
+                    Locale::En => "All databases".to_string(),
                 },
                 DatabaseSelectionMode::Selected => {
                     if j.selected_databases.is_empty() {
@@ -472,27 +522,10 @@ pub(super) fn build_job_summary_views(
             if let Some(ref local_cp) = j.options.local_backup_copy_dir {
                 dest.push_str(&format!(" + {}", local_cp.display()));
             }
-            let schedule_label = format!(
-                "FULL /{}h ({:02}:{:02} UTC) · DIFF {} · LOG {}",
-                j.schedule.full_interval_hours,
-                j.schedule.full_hour_utc,
-                j.schedule.full_minute_utc,
-                if j.schedule.diff_enabled {
-                    format!("/{}h", j.schedule.diff_interval_hours)
-                } else {
-                    "off".to_string()
-                },
-                if j.schedule.log_enabled {
-                    format!("/{}m", j.schedule.log_interval_minutes)
-                } else {
-                    "off".to_string()
-                }
-            );
-            let next_run_label = next_job_action_after(&j.schedule, cfg.mode, full_act, now)
-                .map_or_else(
-                    || "—".to_string(),
-                    |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-                );
+            let schedule_label = describe_job_schedule(cfg, &j.schedule, locale);
+            let next_run_label =
+                next_job_run(&j.schedule, cfg.mode, full_act, cfg.schedule_clock(), now)
+                    .map_or_else(|| "—".to_string(), |t| clock.minute(t));
             let thread_tag = match j.compression.threads {
                 Some(t) => format!("{t}T"),
                 None => "Auto".to_string(),
@@ -567,7 +600,7 @@ pub(super) fn build_job_summary_views(
         .collect()
 }
 
-pub(super) fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
+pub(super) fn build_job_editor_view(job: &BackupJobConfig, clock: &DisplayClock) -> JobEditorView {
     let has_wd =
         |d: u32| job.schedule.run_weekdays.is_empty() || job.schedule.run_weekdays.contains(&d);
     JobEditorView {
@@ -621,7 +654,7 @@ pub(super) fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
         first_full_start_iso: job
             .schedule
             .first_full_start_utc
-            .map(|t| t.to_rfc3339())
+            .map(|t| clock.input_value(t))
             .unwrap_or_default(),
         run_missed_backups: job.schedule.run_missed_backups,
         restore_test_enabled: job.schedule.restore_test_enabled,
@@ -788,7 +821,8 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
     let mut default_job = BackupJobConfig::default();
     if let Some(first_conn) = cfg.connections.first() {
         default_job.connection_id = first_conn.id.clone();
@@ -834,9 +868,12 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
+        schedule_clock: chrome.schedule_clock,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
+        nav_standby: chrome.nav_standby,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         css_version: chrome.css_version,
@@ -853,12 +890,12 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         status_is_error,
         jobs: build_job_summary_views(cfg, locale),
         connections: build_connection_views_with_vault(cfg, &vault_snap),
-        editing: build_job_editor_view(&editing_job),
+        editing: build_job_editor_view(&editing_job, &clock),
         show_editor,
         smtp_configured: cfg.notify.smtp.is_some(),
         archive_pw_set,
         lzlab_enabled_beta: cfg.lzlab.enabled_beta,
-        benchmark_history: build_benchmark_record_views(&bench_records, locale),
+        benchmark_history: build_benchmark_record_views(&clock, &bench_records, locale),
         default_projected_db_gb,
         auto_threads: db2worm_archiver::recommended_auto_threads(),
         cfg_mode: match cfg.mode {
@@ -914,6 +951,7 @@ pub(super) async fn save_backup_job_handler(
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
+    let clock = current.display_clock(ui_locale);
     let get_s = |k: &str| {
         extract_urlencoded_field(&body, k)
             .map(|s| s.trim().to_string())
@@ -932,8 +970,11 @@ pub(super) async fn save_backup_job_handler(
                 Ok(v) => v,
                 Err(_) => {
                     if err_slot.is_none() {
-                        *err_slot =
-                            Some(format!("Invalid integer for '{k}': '{raw}' (op={op_id})"));
+                        *err_slot = Some(say!(
+                            ui_locale,
+                            "Nicht gespeichert: '{raw}' ist für '{k}' keine gültige ganze Zahl (op={op_id})",
+                            "Invalid integer for '{k}': '{raw}' (op={op_id})"
+                        ));
                     }
                     default
                 }
@@ -1001,7 +1042,9 @@ pub(super) async fn save_backup_job_handler(
             Ok(w) => run_weekdays.push(w),
             Err(_) => {
                 if numeric_err.is_none() {
-                    numeric_err = Some(format!(
+                    numeric_err = Some(say!(
+                        ui_locale,
+                        "Nicht gespeichert: Der Wochentag '{trimmed}' ist ungültig, erlaubt sind 1 bis 7 (op={op_id})",
                         "Invalid weekday value '{trimmed}' (expected 1..=7, op={op_id})"
                     ));
                 }
@@ -1019,7 +1062,9 @@ pub(super) async fn save_backup_job_handler(
                 Ok(d) => days_of_month.push(d),
                 Err(_) => {
                     if numeric_err.is_none() {
-                        numeric_err = Some(format!(
+                        numeric_err = Some(say!(
+                            ui_locale,
+                            "Nicht gespeichert: Der Monatstag '{trimmed}' ist ungültig, erlaubt sind 1 bis 31 (op={op_id})",
                             "Invalid day-of-month value '{trimmed}' (expected 1..=31, op={op_id})"
                         ));
                     }
@@ -1029,14 +1074,9 @@ pub(super) async fn save_backup_job_handler(
     }
 
     let (first_full_start_utc, first_full_err) = match get_s("first_full_start_iso") {
-        Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
-            Ok(dt) => (Some(dt.with_timezone(&Utc)), None),
-            Err(e) => (
-                None,
-                Some(format!(
-                    "Invalid First Full Start timestamp (use RFC3339 UTC, e.g. 2026-12-20T01:05:00Z): {e}"
-                )),
-            ),
+        Some(raw) => match clock.parse(&raw) {
+            Ok(first) => (Some(first), None),
+            Err(err) => (None, Some(clock.explain(&raw, err))),
         },
         None => (None, None),
     };
@@ -1044,7 +1084,14 @@ pub(super) async fn save_backup_job_handler(
     let (custom_7z_switches, switches_err) = match get_s("custom_7z_switches") {
         Some(raw) => match parse_and_validate_7z_switches(&raw) {
             Ok(v) => (v, None),
-            Err(e) => (Vec::new(), Some(format!("Rejected 7-Zip switches: {e}"))),
+            Err(e) => (
+                Vec::new(),
+                Some(say!(
+                    ui_locale,
+                    "Die 7-Zip-Parameter sind nicht erlaubt: {e}",
+                    "Rejected 7-Zip switches: {e}"
+                )),
+            ),
         },
         None => (Vec::new(), None),
     };
@@ -1055,7 +1102,9 @@ pub(super) async fn save_backup_job_handler(
             Ok(v) => Some(v),
             Err(_) => {
                 if numeric_err.is_none() {
-                    numeric_err = Some(format!(
+                    numeric_err = Some(say!(
+                        ui_locale,
+                        "Nicht gespeichert: Die Teilgröße '{raw}' ist keine ganze Zahl (op={op_id})",
                         "Invalid integer for 'split_volume_mb': '{raw}' (op={op_id})"
                     ));
                 }
@@ -1071,7 +1120,9 @@ pub(super) async fn save_backup_job_handler(
             Ok(v) => Some(v),
             Err(_) => {
                 if numeric_err.is_none() {
-                    numeric_err = Some(format!(
+                    numeric_err = Some(say!(
+                        ui_locale,
+                        "Nicht gespeichert: Die geschätzte Größe '{raw}' ist keine ganze Zahl (op={op_id})",
                         "Invalid integer for 'estimated_db_size_gb': '{raw}' (op={op_id})"
                     ));
                 }
@@ -1260,8 +1311,7 @@ pub(super) async fn save_backup_job_handler(
             None,
             true,
             Some(draft_for_retry(job)),
-            format!(
-                "Rejected backup job: a job with id '{id}' already exists. Edit the existing job or choose a distinct name (op={op_id})."
+            say!(ui_locale, "Backup-Job nicht gespeichert: '{id}' gibt es schon. Bearbeite den vorhandenen Job oder wähle einen anderen Namen (op={op_id}).", "Rejected backup job: a job with id '{id}' already exists. Edit the existing job or choose a distinct name (op={op_id})."
             ),
             true,
         )
@@ -1312,7 +1362,7 @@ pub(super) async fn save_backup_job_handler(
                     Some(&id),
                     false,
                     Some(draft_for_retry(job)),
-                    format!("Rejected custom OS script: {reason} (op={op_id})"),
+                    say!(ui_locale, "Backup-Job nicht gespeichert, das Skript ist nicht erlaubt: {reason} (op={op_id})", "Rejected custom OS script: {reason} (op={op_id})"),
                     true,
                 )
                 .into_response();
@@ -1344,7 +1394,11 @@ pub(super) async fn save_backup_job_handler(
                     Some(&id),
                     false,
                     Some(draft_for_retry(job)),
-                    format!("Rejected backup job: {reason} (op={op_id})"),
+                    say!(
+                        ui_locale,
+                        "Backup-Job nicht gespeichert: {reason} (op={op_id})",
+                        "Rejected backup job: {reason} (op={op_id})"
+                    ),
                     true,
                 )
                 .into_response();
@@ -1410,7 +1464,11 @@ pub(super) async fn save_backup_job_handler(
             Some(&id),
             false,
             Some(draft_for_retry(job)),
-            format!("Rejected backup job: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Backup-Job nicht gespeichert: {err} (op={op_id})",
+                "Rejected backup job: {err} (op={op_id})"
+            ),
             true,
         )
         .into_response(),
@@ -1453,7 +1511,11 @@ pub(super) async fn delete_backup_job_handler(
                 ui_theme,
                 None,
                 false,
-                format!("Deleted backup job '{id}' (op={op_id})."),
+                say!(
+                    ui_locale,
+                    "Backup-Job '{id}' gelöscht (op={op_id}).",
+                    "Deleted backup job '{id}' (op={op_id})."
+                ),
                 false,
             )
             .into_response()
@@ -1465,7 +1527,11 @@ pub(super) async fn delete_backup_job_handler(
             ui_theme,
             None,
             false,
-            format!("Failed to delete backup job: {err}"),
+            say!(
+                ui_locale,
+                "Der Backup-Job wurde nicht gelöscht: {err}",
+                "Failed to delete backup job: {err}"
+            ),
             true,
         )
         .into_response(),
@@ -1501,7 +1567,7 @@ pub(super) async fn run_backup_job_handler(
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
-    // Route through JobCoordinator so execution_lock, /jobs/{id}, /health running_jobs,
+    // Route through JobCoordinator so lanes, /jobs/{id}, /health running_jobs,
     // graceful shutdown drain, and OperationId stay unified (#88).
     let op_id =
         state

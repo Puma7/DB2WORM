@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode};
 use crate::jobs::DatabaseSelectionMode;
+use crate::local_time::DisplayClock;
 use crate::secrets::{SecretSource, SecretVault};
 
 /// Domain separator for offline key verification fingerprints (never reveals plaintext).
@@ -670,11 +671,8 @@ where
     }
 }
 
-fn fmt_opt_ts(ts: Option<DateTime<Utc>>) -> String {
-    ts.map_or_else(
-        || "-".to_string(),
-        |d| d.format("%Y-%m-%d %H:%M UTC").to_string(),
-    )
+fn fmt_opt_ts(clock: &DisplayClock, ts: Option<DateTime<Utc>>) -> String {
+    ts.map_or_else(|| "-".to_string(), |d| clock.minute(d))
 }
 
 fn html_escape(input: &str) -> String {
@@ -689,6 +687,7 @@ fn html_escape(input: &str) -> String {
 /// Renders the Offline Disaster Recovery Sheet as clean, self-contained Markdown.
 #[must_use]
 pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Locale) -> String {
+    let clock = DisplayClock::for_zone(&doc.timezone, locale);
     let is_de = locale == Locale::De;
     let mut out = String::with_capacity(4096);
 
@@ -756,12 +755,8 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
     let _ = writeln!(
         out,
         "| {} | `{}` |",
-        if is_de {
-            "Erstellt (UTC)"
-        } else {
-            "Generated (UTC)"
-        },
-        doc.generated_at_utc.format("%Y-%m-%d %H:%M:%S UTC")
+        if is_de { "Erstellt" } else { "Generated" },
+        clock.second(doc.generated_at_utc)
     );
     let _ = writeln!(out, "| DB2WORM Version | `v{}` |", doc.tool_version);
     let _ = writeln!(
@@ -947,10 +942,10 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
                 db.database_name,
                 engine_label,
                 db.backup_count,
-                fmt_opt_ts(db.latest_full_utc),
-                fmt_opt_ts(db.recoverable_until_utc),
+                fmt_opt_ts(&clock, db.latest_full_utc),
+                fmt_opt_ts(&clock, db.recoverable_until_utc),
                 db.worm_level,
-                fmt_opt_ts(db.worm_lock_until_utc)
+                fmt_opt_ts(&clock, db.worm_lock_until_utc)
             );
         }
         let _ = writeln!(out);
@@ -1065,6 +1060,7 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
 /// document (zero inline JavaScript, WCAG AA contrast, print-ready `@media print` stylesheet).
 #[must_use]
 pub fn render_recovery_sheet_html(doc: &RecoverySheetDocument, locale: Locale) -> String {
+    let clock = DisplayClock::for_zone(&doc.timezone, locale);
     let is_de = locale == Locale::De;
     let lang = locale.code();
     let title = if is_de {
@@ -1171,11 +1167,7 @@ li {{ margin-bottom: 6px; }}
   <strong>{}</strong> {}
 </div>
 "#,
-        html_escape(
-            &doc.generated_at_utc
-                .format("%Y-%m-%d %H:%M:%S UTC")
-                .to_string()
-        ),
+        html_escape(&clock.second(doc.generated_at_utc)),
         html_escape(&doc.tool_version),
         html_escape(&doc.server_name),
         html_escape(&doc.server_role),
@@ -1424,10 +1416,10 @@ li {{ margin-bottom: 6px; }}
                 html_escape(&db.database_name),
                 html_escape(&engine_label),
                 db.backup_count,
-                html_escape(&fmt_opt_ts(db.latest_full_utc)),
-                html_escape(&fmt_opt_ts(db.recoverable_until_utc)),
+                html_escape(&fmt_opt_ts(&clock, db.latest_full_utc)),
+                html_escape(&fmt_opt_ts(&clock, db.recoverable_until_utc)),
                 html_escape(&db.worm_level),
-                html_escape(&fmt_opt_ts(db.worm_lock_until_utc)),
+                html_escape(&fmt_opt_ts(&clock, db.worm_lock_until_utc)),
             );
         }
         let _ = writeln!(out, "</tbody></table></div>");

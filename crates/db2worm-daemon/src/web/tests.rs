@@ -217,8 +217,8 @@ async fn live_jobs_api_cancel_no_overlap_and_compression_controls() {
     assert_eq!(count, 2);
     assert!(last_mod.is_some());
 
-    // 2. Hold execution_lock so queued jobs & no-overlap coalescing can be tested deterministically
-    let lock_guard = state.coordinator.execution_lock().lock_owned().await;
+    // 2. Hold all lanes so queued jobs & no-overlap coalescing can be tested deterministically
+    let lock_guard = state.coordinator.lanes().exclusive().await;
     let full_id_1 = state.coordinator.spawn_named_job(
         Arc::clone(&state),
         "erp-nightly".to_string(),
@@ -306,7 +306,7 @@ async fn live_jobs_api_cancel_no_overlap_and_compression_controls() {
             .contains("operation_id=")
     );
 
-    // Cancel remaining queued log_id before releasing execution_lock
+    // Cancel remaining queued log_id before releasing the lanes
     let _ = client
         .post(format!("{base}/api/jobs/{log_id}/cancel"))
         .header(header::ORIGIN, &base)
@@ -412,7 +412,7 @@ async fn live_jobs_api_cancel_no_overlap_and_compression_controls() {
             .contains("[E_CANCEL_POINT_OF_NO_RETURN]")
     );
     assert!(ponr_json["error"].as_str().unwrap().contains("Next step:"));
-    // Clear protected phase & cancel cleanly before releasing execution_lock
+    // Clear protected phase & cancel cleanly before releasing the lanes
     state.coordinator.clear_test_protected_phase(ponr_id);
     let _ = client
         .post(format!("{base}/api/jobs/{ponr_id}/cancel"))
@@ -1401,7 +1401,7 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
     assert_eq!(jobs[0].compression.lzlab_codec, LzLabCodec::Zstd);
     assert_eq!(jobs[0].compression.lzlab_zstd_level, 2);
 
-    // 4. `/api/lzlab/recommend` enforces CSRF, serializes on `execution_lock` (409 when busy),
+    // 4. `/api/lzlab/recommend` enforces CSRF, needs all lanes (409 when busy),
     //    and returns schema-2 recommendation for 0.7.5 once idle
     let no_csrf = client
         .post(format!("{base}/api/lzlab/recommend"))
@@ -1411,7 +1411,7 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
         .unwrap();
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
 
-    let busy_guard = state.coordinator.execution_lock().lock_owned().await;
+    let busy_guard = state.coordinator.lanes().exclusive().await;
     let busy_resp = client
         .post(format!("{base}/api/lzlab/recommend"))
         .header(header::ORIGIN, &base)
@@ -1506,7 +1506,7 @@ fn format_next_runs_summary_respects_hotspare_and_modern_jobs() {
     });
     let modern_en = format_next_runs_summary(&modern, now, Locale::En);
     assert!(
-        modern_en.contains("job:Nightly"),
+        modern_en.contains("Nightly") && !modern_en.contains("job:"),
         "modern jobs summary should name scheduled jobs: {modern_en}"
     );
 
@@ -2246,7 +2246,7 @@ async fn metrics_recovery_sheet_and_restore_chains_enforce_auth_and_redact_secre
     assert_eq!(restore_resp.status(), StatusCode::OK);
     let restore_html = restore_resp.text().await.unwrap();
     assert!(restore_html.contains("section-chains"));
-    assert!(restore_html.contains("WORM Lock Expiry"));
+    assert!(restore_html.contains("All Backups and Their Deletion Lock"));
     assert!(restore_html.contains("/export/recovery-sheet.html"));
 
     handle.abort();
@@ -2336,7 +2336,7 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
     let saved_html = save_resp.text().await.unwrap();
     assert!(saved_html.contains("s3_ca_cert_path"));
     assert!(saved_html.contains("custom-s3-ca.crt"));
-    assert!(saved_html.contains("href=\"#section-config-history\""));
+    assert!(saved_html.contains("id=\"section-config-history\""));
     assert!(saved_html.contains("id=\"active-archive-key-fp-wrap\""));
     assert_eq!(
         state.config_snapshot().storage.s3_ca_cert_path.as_deref(),
@@ -2349,9 +2349,9 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
         "saving modified settings must auto-capture a db2worm.toml snapshot"
     );
 
-    // 1b. `/restore?lang=en` must not leak German placeholder wording.
+    // 1b. `/standby?lang=en` must not leak German placeholder wording.
     let restore_en = client
-        .get(format!("{base}/restore?lang=en"))
+        .get(format!("{base}/standby?lang=en"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .send()
         .await
@@ -2599,6 +2599,10 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
     cfg.storage.smb_parallel_streams = 4;
     cfg.storage.smb_adaptive_large_mtu = true;
     cfg.storage.smb_transport_encryption = SmbTransportEncryption::Required;
+    cfg.jobs.push(BackupJobConfig {
+        enabled: false,
+        ..Default::default()
+    });
     cfg.save(&cfg_path).unwrap();
 
     // Persist an observed DERP relay snapshot so Dashboard and Settings render the DERP warning banners!
@@ -2651,10 +2655,9 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         .text()
         .await
         .unwrap();
-    assert!(dash_de.contains("id=\"dashboard-derp-warning-banner\""));
-    assert!(dash_de.contains("DERP Relay (fra)"));
-    assert!(dash_de.contains("id=\"dashboard-worm-probe-banner\""));
-    assert!(dash_de.contains("Synology WriteOnce"));
+    assert!(dash_de.contains("Umweg (DERP-Relay)"));
+    assert!(dash_de.contains("#tailscale-direct-panel"));
+    assert!(dash_de.contains("#section-worm-test"));
 
     // 2. Settings renders Direct-UDP guard panel, observed DERP badge, and WORM Probe notice!
     let settings_en = client
@@ -2830,8 +2833,8 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         .text()
         .await
         .unwrap();
-    assert!(!dash_after.contains("id=\"dashboard-worm-probe-banner\""));
-    assert!(!dash_after.contains("id=\"dashboard-derp-warning-banner\""));
+    assert!(!dash_after.contains("#section-worm-test"));
+    assert!(!dash_after.contains("detour (DERP relay)"));
 
     handle.abort();
 }
@@ -3106,7 +3109,7 @@ async fn failover_promotion_does_not_wait_for_running_backups() {
     };
     let catalog = CatalogStore::open(&dir.path().join("catalog.db")).unwrap();
     let state = Arc::new(AppState::new(cfg, catalog, dir.path().join("db2worm.toml")));
-    let _running_backup = state.coordinator.execution_lock().lock_owned().await;
+    let _running_backup = state.coordinator.lanes().exclusive().await;
 
     let (urgent_tx, urgent_rx) = tokio::sync::oneshot::channel();
     let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
@@ -3144,6 +3147,107 @@ async fn failover_promotion_does_not_wait_for_running_backups() {
     assert!(queued_rx.try_recv().is_err());
 }
 
+/// Production daemon with one MS SQL job whose server does not answer.
+fn state_with_mssql_job(dir: &std::path::Path) -> Arc<AppState> {
+    let mut job = crate::jobs::BackupJobConfig {
+        id: "erp".to_string(),
+        name: "ERP".to_string(),
+        connection_id: "sql".to_string(),
+        selected_databases: vec!["shop".to_string()],
+        ..Default::default()
+    };
+    job.selection_mode = crate::jobs::DatabaseSelectionMode::Selected;
+    job.compression.format = crate::jobs::ArchiveFormat::None;
+    job.compression.encrypt = false;
+    let worm = dir.join("worm");
+    std::fs::create_dir_all(&worm).unwrap();
+    let mut cfg = DaemonConfig {
+        data_dir: dir.to_path_buf(),
+        mode: OperatingMode::Production,
+        network_profile: db2worm_core::NetworkProfile::OfflineLan,
+        encrypt_archives: false,
+        connections: vec![
+            toml::from_str(
+                "id = \"sql\"\nname = \"SQL\"\nengine = \"mssql\"\nhost = \"127.0.0.1\"\nport = 1\nusername = \"sa\"",
+            )
+            .unwrap(),
+        ],
+        jobs: vec![job],
+        ..Default::default()
+    };
+    cfg.storage.local_path = Some(worm);
+    let catalog = CatalogStore::open(&dir.join("catalog.db")).unwrap();
+    Arc::new(AppState::new(cfg, catalog, dir.join("db2worm.toml")))
+}
+
+async fn wait_for_jobs(state: &AppState, finished: usize) -> Vec<crate::BackgroundJobStatus> {
+    for _ in 0..200 {
+        let jobs = state.coordinator.list_jobs_snapshot(20).jobs;
+        if jobs.iter().filter(|j| j.finished_at_utc.is_some()).count() >= finished {
+            return jobs;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!(
+        "jobs did not finish: {:?}",
+        state.coordinator.list_jobs_snapshot(20).jobs
+    );
+}
+
+#[tokio::test]
+async fn log_backup_runs_beside_a_full_and_is_repeated_for_busy_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let running_full = state.coordinator.lanes().enter(crate::Lane::Heavy).await;
+
+    // The first FULL of this database may still be running: no error, no alert, a repetition.
+    let log = state.coordinator.spawn_named_job(
+        Arc::clone(&state),
+        "erp".to_string(),
+        ScheduledAction::Log,
+    );
+    wait_for_jobs(&state, 1).await;
+    let summary = state.coordinator.job_status(log).unwrap().summary.unwrap();
+    assert_eq!(summary.alert_decision, "postponed", "{summary:?}");
+    assert!(summary.failed_dbs.is_empty());
+    assert!(
+        summary
+            .preflight_warnings
+            .iter()
+            .any(|w| w.contains("shop"))
+    );
+    assert!(!dir.path().join("daemon_alert_state.json").exists());
+
+    // The repetition starts by itself, and without a running FULL the real error shows up.
+    drop(running_full);
+    let jobs = wait_for_jobs(&state, 2).await;
+    let repeated = jobs.iter().find(|j| j.operation_id != log).unwrap();
+    assert_eq!(repeated.action, ScheduledAction::Log);
+    assert_eq!(repeated.state, "failed");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(state.coordinator.list_jobs_snapshot(20).jobs.len(), 2);
+}
+
+#[tokio::test]
+async fn log_backup_of_a_job_with_os_scripts_keeps_waiting_for_the_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let mut cfg = state.config_snapshot();
+    cfg.jobs[0].scripts.enabled = true;
+    cfg.jobs[0].scripts.before_backup_script = Some("/opt/mount.sh".to_string());
+    state.replace_config(cfg);
+    let running_full = state.coordinator.lanes().enter(crate::Lane::Heavy).await;
+    let log = state.coordinator.spawn_named_job(
+        Arc::clone(&state),
+        "erp".to_string(),
+        ScheduledAction::Log,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(state.coordinator.job_status(log).unwrap().state, "queued");
+    drop(running_full);
+    wait_for_jobs(&state, 1).await;
+}
+
 #[test]
 fn reconstruction_reports_manifests_it_could_not_import() {
     let diag = |path: &str, is_storage_error| db2worm_restore::ManifestDiagnostic {
@@ -3162,4 +3266,85 @@ fn reconstruction_reports_manifests_it_could_not_import() {
     let text = super::restore::describe_skipped_manifests(&many).unwrap();
     assert!(text.contains("root/4.json") && !text.contains("root/5.json"));
     assert!(text.contains("and 2 more") && text.contains("run the reconstruction again"));
+}
+
+async fn body_text(resp: Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn csrf_headers(state: &AppState) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-db2worm-csrf", state.csrf_token.parse().unwrap());
+    headers
+}
+
+fn german() -> Query<UiParams> {
+    Query(UiParams {
+        lang: Some("de".to_string()),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn utc_schedules_switch_to_local_time_on_request() {
+    let dir = tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let mut cfg = state.config_snapshot();
+    cfg.server.timezone = "Asia/Tokyo".to_string();
+    state.replace_config(cfg);
+
+    let jobs_page = |state: &Arc<AppState>| {
+        backup_jobs_handler(State(Arc::clone(state)), HeaderMap::new(), german())
+    };
+    let before = body_text(jobs_page(&state).await.into_response()).await;
+    assert!(before.contains("Auf Ortszeit umstellen"));
+    assert!(before.contains("Alle Uhrzeiten: Asia/Tokyo"));
+
+    let form = format!("csrf_token={}", state.csrf_token);
+    let resp = switch_to_local_time_handler(
+        State(Arc::clone(&state)),
+        csrf_headers(&state),
+        german(),
+        form,
+    )
+    .await;
+    assert!(
+        body_text(resp)
+            .await
+            .contains("laufen jetzt in Ortszeit (Asia/Tokyo)")
+    );
+    // 01:05 UTC is 10:05 in Tokyo.
+    let saved = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+    assert_eq!(saved.jobs[0].schedule.full_hour_utc, 10);
+    assert_eq!(saved.schedule_zone_name(), "Asia/Tokyo");
+    let after = body_text(jobs_page(&state).await.into_response()).await;
+    assert!(!after.contains("Auf Ortszeit umstellen"));
+    assert!(after.contains("täglich um 10:05 Uhr"));
+}
+
+#[test]
+fn a_chosen_time_zone_is_checked_and_starts_new_servers_in_local_time() {
+    let mut cfg = DaemonConfig::default();
+    assert!(
+        apply_time_zone(&mut cfg, "Mars/Base", Locale::En)
+            .unwrap_err()
+            .contains("Europe/Berlin")
+    );
+    apply_time_zone(&mut cfg, "europe/berlin", Locale::En).unwrap();
+    assert_eq!(cfg.server.timezone, "Europe/Berlin");
+    assert_eq!(schedule_clock_label(&cfg, Locale::De), "Ortszeit");
+
+    // Existing backups keep running when they did until their owner switches them.
+    let mut in_use = DaemonConfig {
+        jobs: vec![crate::jobs::BackupJobConfig::default()],
+        ..Default::default()
+    };
+    apply_time_zone(&mut in_use, "Europe/Berlin", Locale::En).unwrap();
+    assert_eq!(schedule_clock_label(&in_use, Locale::De), "UTC");
+
+    cfg.server.timezone = "Pacific/Auckland".to_string();
+    assert_eq!(time_zone_options(&cfg)[0], "Pacific/Auckland");
 }

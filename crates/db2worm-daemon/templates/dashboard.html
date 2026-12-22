@@ -1,88 +1,51 @@
 {% extends "base.html" %}
 {% block content %}
-{% if is_first_run %}
-<div class="wiz-hero-banner" id="first-run-wizard-banner">
-  <div>
-    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-      <span class="badge badge-ok">{% if is_de %}Erststart-Assistent{% else %}First-Run Setup{% endif %}</span>
-      <h2 style="margin:0;">{% if is_de %}Willkommen bei DB2WORM — wähle deinen geführten Assistenten{% else %}Welcome to DB2WORM — launch a Guided Setup Wizard{% endif %}</h2>
-    </div>
-    <div class="small muted" style="margin-top:5px;">
-      {% if is_de %}Richte in wenigen Minuten einen Backup-Server (Server A), einen permanenten Hotspare-Server (Server B + nächtliches DBCC CHECKDB / PostgreSQL amcheck) oder eine einmalige Disaster-Recovery-Wiederherstellung ein — mit Live-Test an jedem Schritt.{% else %}Configure a Backup Server (Server A), a permanent Hotspare / Warm-Standby Server (Server B + nightly DBCC CHECKDB / PostgreSQL amcheck), or a one-time Disaster Recovery restore in minutes — with live tests at every step.{% endif %}
-    </div>
+{% if !is_unused %}
+<section class="health-card health-{{ health.tone }}" id="health-verdict" role="status">
+  <span class="health-light" aria-hidden="true">{% if health.tone == "ok" %}✓{% else %}!{% endif %}</span>
+  <div class="health-body">
+    <h1>{{ health.headline }}</h1>
+    {% if !health.detail.is_empty() %}<p>{{ health.detail }}</p>{% endif %}
   </div>
-  <div style="display:flex; gap:8px; flex-wrap:wrap;">
-    <a class="btn btn-sm" href="/setup?wizard=backup&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Backup-Server einrichten →{% else %}Backup Server Wizard →{% endif %}</a>
-    <a class="btn btn-success btn-sm" href="/setup?wizard=hotspare&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Hotspare-Server einrichten →{% else %}Hotspare Wizard →{% endif %}</a>
-    <a class="btn btn-secondary btn-sm" href="/setup?wizard=disaster&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Notfall-Restore →{% else %}Disaster Recovery →{% endif %}</a>
-  </div>
-</div>
+  {% if let Some(f) = health.solve %}
+  <a class="btn" id="health-solve" href="{{ f.href }}">{{ f.action }}</a>
+  {% endif %}
+  {% if !health.others.is_empty() %}
+  <ul class="health-findings">
+    {% for f in health.others %}
+    <li>
+      <span class="badge {% if f.is_hint %}badge-info{% else %}badge-warn{% endif %}">{% if f.is_hint %}{% if is_de %}Hinweis{% else %}Note{% endif %}{% else %}{% if is_de %}Achtung{% else %}Attention{% endif %}{% endif %}</span>
+      <span class="health-finding-text">{{ f.text }}</span>
+      <a href="{{ f.href }}">{{ f.action }}</a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
 {% endif %}
-{% if !zero_db_warning.is_empty() %}
-<div class="alert alert-warn">
-  <div><strong>{{ zero_db_warning }}</strong></div>
-  <div style="display:flex; gap:8px; flex-wrap:wrap;">
-    <a class="btn btn-sm" href="/setup?lang={{ lang }}&theme={{ theme }}">
-      {% if is_de %}Einrichtungs-Assistent starten →{% else %}Launch Setup Wizard →{% endif %}
-    </a>
-    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
-      {% if is_de %}DBMS-Verbindung anlegen{% else %}Add DBMS Connection{% endif %}
-    </a>
-    <a class="btn btn-secondary btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">
-      {% if is_de %}+ Backup-Job anlegen{% else %}+ New Backup Job{% endif %}
-    </a>
-  </div>
-</div>
-{% endif %}
-{% if tailscale_derp_active %}
-<div class="alert alert-err" id="dashboard-derp-warning-banner" role="alert">
-  <div>
-    <strong>
-      {% if is_de %}
-        ⚠ Tailscale-Datenverkehr läuft über DERP-Ersatzserver ({{ tailscale_link_label }}) — Uploads stark gedrosselt (~1–5 MB/s)!
-      {% else %}
-        ⚠ Tailscale traffic is routed via a DERP relay ({{ tailscale_link_label }}) — uploads are severely throttled (~1–5 MB/s)!
-      {% endif %}
-    </strong>
-    <div class="small" style="margin-top:4px;">
-      {% if is_de %}
-        Statt einer direkten WireGuard-UDP-Verbindung laufen Sicherungen über den Tailscale-Relay-Server{% if !tailscale_derp_region.is_empty() %} (<code>{{ tailscale_derp_region }}</code>){% endif %}. Öffne UDP Port <code>41641</code> in Server-/Hoster-Firewall (z. B. Hetzner Robot) oder NAS-Router und aktiviere optional den DERP-Blocker{% if tailscale_require_direct %} (bereits aktiv){% endif %}.
-      {% else %}
-        Backups are currently relayed through a Tailscale DERP server{% if !tailscale_derp_region.is_empty() %} (<code>{{ tailscale_derp_region }}</code>){% endif %} instead of a direct WireGuard UDP link. Open UDP port <code>41641</code> on your server/provider firewall (e.g. Hetzner Robot) or NAS router and optionally enable the Direct-UDP guard{% if tailscale_require_direct %} (already active){% endif %}.
-      {% endif %}
-    </div>
-  </div>
-  <div style="display:flex; gap:8px; flex-wrap:wrap;">
-    <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#tailscale-direct-panel">
-      {% if is_de %}Direktverbindung &amp; Firewall prüfen →{% else %}Fix Direct Link &amp; Firewall →{% endif %}
-    </a>
-  </div>
-</div>
-{% endif %}
-{% if worm_probe_unconfirmed %}
-<div class="alert alert-info" id="dashboard-worm-probe-banner">
-  <div>
-    <strong>
-      {% if is_de %}
-        WORM-Schutz für {{ worm_vendor_label }} noch nicht per WORM-Probe bestätigt (aktuell: <code>Standard</code>)
-      {% else %}
-        WORM protection for {{ worm_vendor_label }} is not yet confirmed via WORM Probe (currently: <code>Standard</code>)
-      {% endif %}
-    </strong>
-    <div class="small" style="margin-top:4px;">
-      {% if is_de %}
-        DB2WORM kennzeichnet Archive ehrlich als <code>Standard</code>, bis die einmalige WORM-Probe bestätigt hat, dass dein NAS Überschreiben und Löschen aktiv blockiert.
-      {% else %}
-        DB2WORM honestly marks archives as <code>Standard</code> until the one-time WORM Probe verifies that your NAS actively blocks overwrite and delete operations.
-      {% endif %}
-    </div>
-  </div>
-  <div style="display:flex; gap:8px; flex-wrap:wrap;">
-    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-worm-test">
-      {% if is_de %}WORM-Probe jetzt ausführen →{% else %}Run WORM Probe Now →{% endif %}
-    </a>
-  </div>
-</div>
+
+{% if !start_steps.is_empty() %}
+<section class="card start-card" id="start-card">
+  {% if is_unused %}
+  <h1>{% if is_de %}Willkommen bei DB2WORM{% else %}Welcome to DB2WORM{% endif %}</h1>
+  <p class="muted">{% if is_de %}Der Assistent führt dich in wenigen Minuten zur ersten Sicherung und testet jeden Schritt.{% else %}The wizard takes you to your first backup in a few minutes and tests every step.{% endif %}</p>
+  {% else %}
+  <h2>{% if is_de %}Fast fertig{% else %}Almost done{% endif %}</h2>
+  {% endif %}
+  <ol class="start-steps">
+    {% for step in start_steps %}
+    <li class="{% if step.done %}done{% endif %}"><span class="start-mark" aria-hidden="true">{% if step.done %}✓{% else %}{{ loop.index }}{% endif %}</span> {{ step.label }}{% if step.done %} <span class="sr-only">{% if is_de %}(erledigt){% else %}(done){% endif %}</span>{% endif %}</li>
+    {% endfor %}
+  </ol>
+  {% if is_unused %}
+  <a class="btn btn-lg" id="start-setup" href="/setup?wizard=backup&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Sicherung einrichten{% else %}Set up backup{% endif %}</a>
+  <p class="small muted">
+    {% if is_de %}Etwas anderes vor?{% else %}Something else?{% endif %}
+    <a href="/setup?wizard=hotspare&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Ersatzserver einrichten{% else %}Set up a standby server{% endif %}</a> ·
+    <a href="/setup?wizard=disaster&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Datenbanken nach einem Ausfall wiederherstellen{% else %}Restore databases after an outage{% endif %}</a>
+  </p>
+  {% endif %}
+</section>
 {% endif %}
 
 <!-- LIVE ACTIVE BACKUP / UPLOAD PROGRESS BANNER (auto-hidden when idle) -->
@@ -102,30 +65,222 @@
   <div id="dash-live-banner-items" class="live-transfer-banner-items"></div>
 </section>
 
-<!-- SERVER OVERVIEW & HEALTH CHECK CARD -->
+{% if !is_unused %}
+<!-- KPI GRID (ROLE-AWARE) -->
+{% if is_hotspare %}
+<div class="kpi-grid" id="hotspare-kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {% if is_de %}Letzte Übertragung{% else %}Last sync{% endif %}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zeitpunkt der letzten erfolgreichen inkrementellen FULL/DIFF/LOG-Synchronisierung vom WORM-Speicher auf diesen Hotspare-Server.{% else %}Timestamp of the latest successful incremental FULL/DIFF/LOG sync from WORM storage onto this hotspare server.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ hotspare_last_sync }}</div>
+    <div class="kpi-sub">{% if is_de %}Dieser Server sichert selbst nicht{% else %}This server makes no backups itself{% endif %}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {% if is_de %}Letzte Integritätsprüfung{% else %}Latest integrity check{% endif %}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis der nächtlichen physischen &amp; logischen Integritätsprüfung: MS SQL DBCC CHECKDB (DATA_PURITY) in isolierter *_DB2WORM_Check-DB bzw. PostgreSQL pg_restore + optionales amcheck.{% else %}Outcome of the isolated nightly physical &amp; logical integrity verification: MS SQL DBCC CHECKDB (DATA_PURITY) via *_DB2WORM_Check or PostgreSQL pg_restore + optional amcheck.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">
+      {% if hotspare_checkdb_state == "ok" %}{% if is_de %}Bestanden{% else %}Passed{% endif %}
+      {% else if hotspare_checkdb_state == "failed" %}{% if is_de %}Fehlgeschlagen{% else %}Failed{% endif %}
+      {% else %}{% if is_de %}Noch nicht geprüft{% else %}Not yet verified{% endif %}{% endif %}
+    </div>
+    <div class="kpi-sub">{{ hotspare_last_checkdb }}
+    </div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {% if is_de %}Aktive Spiegelungen{% else %}Active mirrors{% endif %}
+    </div>
+    <div class="kpi-value">{{ hotspare_task_count }}</div>
+    <div class="kpi-sub">{{ hotspare_synced_count }} {% if is_de %}Datenbank(en) aktuell{% else %}database(s) up to date{% endif %}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {% if is_de %}Hauptserver ausgefallen?{% else %}Main server down?{% endif %}
+    </div>
+    <div class="kpi-value" style="font-size:1.05rem;">
+      <a class="btn btn-sm" href="/standby?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Ersatzserver übernehmen{% else %}Take over here{% endif %}</a>
+    </div>
+    <div class="kpi-sub">{% if is_de %}Du bestätigst jede Datenbank einzeln{% else %}You confirm each database{% endif %}</div>
+  </div>
+</div>
+{% else %}
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {{ kpi_databases }}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl der aktiv überwachten und gesicherten Datenbanken.{% else %}Number of actively protected and tracked databases.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ databases.len() }}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {{ kpi_storage }}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aktuelle Belegung des konfigurierten NAS-Kontingents inklusive geschätzter Restlaufzeit.{% else %}Current usage of the configured NAS quota including estimated days remaining.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ storage_usage_pct }}%</div>
+    <div class="kpi-sub">{{ days_remaining }}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {{ kpi_restore_test }}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis des letzten automatischen oder manuellen Wiederherstellungstests.{% else %}Outcome of the most recent automated or manual restore verification test.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ last_restore_test }}</div>
+    {% if !last_restore_test_day.is_empty() %}<div class="kpi-sub">{{ last_restore_test_day }}</div>{% endif %}
+  </div>
+</div>
+{% endif %}
+
+{% if !is_hotspare %}
+<!-- PROTECTED DATABASES & WORM STATUS -->
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{{ heading_databases }}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Letzte Sicherungen und Löschschutz je Datenbank.{% else %}Latest backups and deletion protection per database.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-databases">
+      {% if is_de %}Datenbanken verwalten{% else %}Manage Databases{% endif %}
+    </a>
+  </div>
+  {% if databases.is_empty() %}
+    <p class="muted">{{ empty_databases }}</p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th>
+          <th>{{ kpi_recoverable }}</th>
+          <th>{% if is_de %}Voll (FULL){% else %}Full{% endif %}</th>
+          <th>{% if is_de %}Änderung (DIFF){% else %}Diff{% endif %}</th>
+          <th>{% if is_de %}Protokoll (LOG){% else %}Log{% endif %}</th>
+          <th>{% if is_de %}Löschschutz{% else %}Protection{% endif %}</th>
+          <th>{% if is_de %}Aktion{% else %}Action{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for db in databases %}
+        <tr>
+          <td class="cell-wrap"><strong>{{ db.name }}</strong></td>
+          <td class="cell-time"><strong>{{ db.recoverable_until }}</strong></td>
+          <td class="cell-time">{{ db.latest_full }}</td>
+          <td class="cell-time">{{ db.latest_diff }}</td>
+          <td class="cell-time">{{ db.latest_log }}</td>
+          <td><span class="badge {{ db.worm_badge_class }}" tabindex="0" data-tip="{{ db.worm_detail }}">{{ db.worm_label }}</span></td>
+          <td class="cell-nowrap">
+            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name_url }}&engine={{ db.engine_url }}&lang={{ lang }}&theme={{ theme }}">
+              {% if is_de %}Wiederherstellen{% else %}Restore{% endif %}
+            </a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<!-- BACKUP JOBS SUMMARY -->
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Backup-Jobs{% else %}Backup Jobs{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Was wann gesichert wird.{% else %}What is backed up and when.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">
+      {% if is_de %}+ Neuer Backup-Job{% else %}+ New Backup Job{% endif %}
+    </a>
+  </div>
+  {% if jobs.is_empty() %}
+    <p class="muted">
+      {% if is_de %}Noch kein Backup-Job angelegt.{% else %}No backup jobs yet.{% endif %}
+    </p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Job</th>
+          <th>{% if is_de %}Datenbanken &amp; Ziel{% else %}Databases &amp; Destination{% endif %}</th>
+          <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr>
+          <td class="cell-wrap">
+            <strong>{{ j.name }}</strong>
+            <div class="small muted">{{ j.connection_name }}</div>
+            <div style="margin-top:3px;"><span class="badge {% if j.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if j.enabled %}{% if is_de %}Aktiv{% else %}Active{% endif %}{% else %}{% if is_de %}Pausiert{% else %}Paused{% endif %}{% endif %}</span></div>
+          </td>
+          <td class="cell-wrap">
+            <div>{{ j.databases_label }}</div>
+            <div class="small muted">→ {{ j.destination_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <div class="small">{{ j.schedule_label }}</div>
+            <div class="small muted">{% if is_de %}Nächste Vollsicherung:{% else %}Next full backup:{% endif %} {{ j.next_run_label }}</div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <form method="post" action="/backup-jobs/run" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Diesen Backup-Job sofort im Hintergrund starten{% else %}Run this backup job immediately in the background{% endif %}">{% if is_de %}Starten{% else %}Run{% endif %}</button>
+              </form>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if jobs.is_empty() && !next_runs_summary.is_empty() %}
+  <p class="small">{{ next_runs_summary }}</p>
+  {% endif %}
+  {% if !next_restore_test_summary.is_empty() %}
+  <p class="small muted">{% if is_de %}Nächster Restore-Test:{% else %}Next restore test:{% endif %} {{ next_restore_test_summary }}</p>
+  {% endif %}
+</div>
+
+{% endif %}
+{% endif %}
+<details class="card-details" id="server-details">
+  <summary>{% if is_de %}Server und Technik{% else %}Server and technical details{% endif %}</summary>
+  <div class="details-body">
+<!-- SERVER DETAILS -->
 <div class="card">
   <div class="card-header">
     <div>
       <h2>{{ host.server_name }}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Server-Status, Systemdetails und lokaler Health-Check (Laufwerk, DBMS-Verbindungen, Backup-Jobs).{% else %}Server status, host details, and live health checks (local drive headroom, DBMS connections, backup jobs).{% endif %}
+        {% if is_de %}Angaben zu diesem Server.{% else %}Details of this server.{% endif %}
       </div>
     </div>
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
       <span class="badge {% if server_role == "hotspare" %}badge-ok{% else %}badge-info{% endif %}" id="dashboard-role-badge">
         {% if server_role == "hotspare" %}
-          {% if is_de %}Rolle: Hotspare-Server{% else %}Role: Hotspare Server{% endif %}
+          {% if is_de %}Rolle: Ersatzserver (Hotspare){% else %}Role: Hotspare Server{% endif %}
         {% else if server_role == "combined" %}
-          {% if is_de %}Rolle: Kombiniert{% else %}Role: Combined{% endif %}
+          {% if is_de %}Rolle: Sicherung und Ersatzserver{% else %}Role: Combined{% endif %}
         {% else %}
-          {% if is_de %}Rolle: Backup-Server{% else %}Role: Backup Server{% endif %}
+          {% if is_de %}Rolle: Sicherungsserver{% else %}Role: Backup Server{% endif %}
         {% endif %}
       </span>
-      <span class="badge {% if host.healthy %}badge-ok{% else %}badge-err{% endif %}">
-        {% if host.healthy %}{% if is_de %}● Server Online &amp; Gesund{% else %}● Server Online &amp; Healthy{% endif %}{% else %}{% if is_de %}● Health-Check Warnung{% else %}● Health Check Warning{% endif %}{% endif %}
-      </span>
       <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-server">
-        {% if is_de %}Health-Check &amp; Server bearbeiten{% else %}Edit Server &amp; Health{% endif %}
+        {% if is_de %}Server bearbeiten{% else %}Edit Server{% endif %}
       </a>
     </div>
   </div>
@@ -153,121 +308,22 @@
       </div>
     </div>
     <div class="meta-box">
-      <div class="meta-k">DBMS / Jobs / Mirror</div>
+      <div class="meta-k">{% if is_de %}Verbindungen · Jobs · Spiegel{% else %}Connections · Jobs · Mirrors{% endif %}</div>
       <div class="meta-v">{{ host.connections_enabled }}/{{ host.connections_total }} · {{ host.jobs_enabled }}/{{ host.jobs_total }} · {{ host.restore_tasks_total }}</div>
     </div>
   </div>
-  {% if !host.warnings.is_empty() %}
-  <div class="alert alert-warn" style="margin-top:14px; margin-bottom:0;">
-    <ul style="margin:0 0 0 18px; padding:0;">
-      {% for w in host.warnings %}
-      <li>{{ w }}</li>
-      {% endfor %}
-    </ul>
-  </div>
-  {% endif %}
 </div>
-
-<!-- KPI GRID (ROLE-AWARE) -->
-{% if is_hotspare %}
-<div class="kpi-grid" id="hotspare-kpi-grid">
-  <div class="kpi-card">
-    <div class="kpi-label">
-      {% if is_de %}Hotspare-Stand (Letzter Sync){% else %}Hotspare Sync Freshness{% endif %}
-      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zeitpunkt der letzten erfolgreichen inkrementellen FULL/DIFF/LOG-Synchronisierung vom WORM-Speicher auf diesen Hotspare-Server.{% else %}Timestamp of the latest successful incremental FULL/DIFF/LOG sync from WORM storage onto this hotspare server.{% endif %}">?</span>
-    </div>
-    <div class="kpi-value">{{ hotspare_last_sync }}</div>
-    <div class="kpi-sub">{% if is_de %}Backup-Zeitpläne pausiert (Hotspare-Rolle){% else %}Backup schedules paused (Hotspare role){% endif %}</div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-label">
-      {% if is_de %}Letzte Integritätsprüfung (CHECKDB / amcheck){% else %}Latest Integrity Check (CHECKDB / amcheck){% endif %}
-      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis der nächtlichen physischen &amp; logischen Integritätsprüfung: MS SQL DBCC CHECKDB (DATA_PURITY) in isolierter *_DB2WORM_Check-DB bzw. PostgreSQL pg_restore + optionales amcheck.{% else %}Outcome of the isolated nightly physical &amp; logical integrity verification: MS SQL DBCC CHECKDB (DATA_PURITY) via *_DB2WORM_Check or PostgreSQL pg_restore + optional amcheck.{% endif %}">?</span>
-    </div>
-    <div class="kpi-value">{{ hotspare_last_checkdb }}</div>
-    <div class="kpi-sub">
-      {% if hotspare_checkdb_state == "ok" %}
-        <span class="badge badge-ok">DATA_PURITY OK</span>
-      {% else if hotspare_checkdb_state == "failed" %}
-        <span class="badge badge-err">{% if is_de %}Prüfung fehlgeschlagen{% else %}Check Failed{% endif %}</span>
-      {% else %}
-        <span class="badge badge-warn">{% if is_de %}Noch nicht geprüft{% else %}Not yet verified{% endif %}</span>
-      {% endif %}
-    </div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-label">
-      {% if is_de %}Aktive Warm-Standby-Tasks{% else %}Active Warm-Standby Tasks{% endif %}
-    </div>
-    <div class="kpi-value">{{ hotspare_task_count }}</div>
-    <div class="kpi-sub">{{ hotspare_synced_count }} {% if is_de %}DB(s) synchron{% else %}DB(s) synced{% endif %}</div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-label">
-      {% if is_de %}Notfall-Failover{% else %}Emergency Failover{% endif %}
-    </div>
-    <div class="kpi-value" style="font-size:1.05rem;">
-      <a class="btn btn-sm" href="/restore?lang={{ lang }}&theme={{ theme }}#section-standby">{% if is_de %}Standby &amp; Failover öffnen →{% else %}Open Standby &amp; Failover →{% endif %}</a>
-    </div>
-    <div class="kpi-sub">WITH RECOVERY · {% if is_de %}1-Klick-Umschaltung{% else %}1-click promote{% endif %}</div>
-  </div>
-</div>
-{% else %}
-<div class="kpi-grid">
-  <div class="kpi-card">
-    <div class="kpi-label">
-      {{ kpi_recoverable }}
-      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Spätester sicher wiederherstellbarer Zeitpunkt über alle geschützten Datenbanken (konservatives Minimum).{% else %}Latest verified point-in-time across all protected databases (conservative minimum).{% endif %}">?</span>
-    </div>
-    <div class="kpi-value">{{ latest_recoverable }}</div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-label">
-      {{ kpi_databases }}
-      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl der aktiv überwachten und gesicherten Datenbanken.{% else %}Number of actively protected and tracked databases.{% endif %}">?</span>
-    </div>
-    <div class="kpi-value">{{ databases.len() }}</div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-label">
-      {{ kpi_storage }}
-      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aktuelle Belegung des konfigurierten NAS-Kontingents inklusive geschätzter Restlaufzeit.{% else %}Current usage of the configured NAS quota including estimated days remaining.{% endif %}">?</span>
-    </div>
-    <div class="kpi-value">{{ storage_usage_pct }}%</div>
-    <div class="kpi-sub">{{ days_remaining }}</div>
-    {% if !worm_lock_summary.is_empty() %}
-    <div class="kpi-sub" id="dashboard-worm-lock-estimate" style="margin-top:6px;">
-      {% if worm_lock_over_quota %}
-        <span class="badge badge-err">{% if is_de %}WORM &gt; Kontingent{% else %}WORM &gt; Quota{% endif %}</span>
-      {% else if worm_lock_warn %}
-        <span class="badge badge-warn">{% if is_de %}WORM &ge; 50 %{% else %}WORM &ge; 50%{% endif %}</span>
-      {% else %}
-        <span class="badge badge-info">WORM</span>
-      {% endif %}
-      <span class="small">{{ worm_lock_summary }}</span>
-    </div>
-    {% endif %}
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-label">
-      {{ kpi_restore_test }}
-      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis des letzten automatischen oder manuellen Wiederherstellungstests.{% else %}Outcome of the most recent automated or manual restore verification test.{% endif %}">?</span>
-    </div>
-    <div class="kpi-value">{{ last_restore_test }}</div>
-  </div>
-</div>
-{% endif %}
 
 {% if watcher_present %}
-<div class="alert {% if watcher_healthy %}alert-ok{% else %}alert-err{% endif %}" style="margin-bottom:16px;">
+<div class="alert {% if watcher_healthy %}alert-ok{% else %}alert-err{% endif %}" id="watcher-details" style="margin-bottom:16px;">
   <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
     <div>
-      <strong>{% if is_de %}Optionaler NAS-/S3-Wächter (<code>db2worm-watch</code>):{% else %}Optional NAS / S3 Watcher (<code>db2worm-watch</code>):{% endif %}</strong>
+      <strong>{% if is_de %}NAS-Wächter (<code>db2worm-watch</code>):{% else %}NAS watcher (<code>db2worm-watch</code>):{% endif %}</strong>
       <span class="badge {% if watcher_healthy %}badge-ok{% else %}badge-err{% endif %}" style="margin-left:6px;">
         {% if watcher_healthy %}OK{% else %}{% if is_de %}ALARM ({{ watcher_problems_count }}){% else %}ALERT ({{ watcher_problems_count }}){% endif %}{% endif %}
       </span>
       {% if watcher_degraded_sidecars > 0 %}
-      <span class="badge badge-warn" style="margin-left:4px;">{{ watcher_degraded_sidecars }} {% if is_de %}Sidecar-Warn.{% else %}degraded sidecar(s){% endif %}</span>
+      <span class="badge badge-warn" style="margin-left:4px;">{{ watcher_degraded_sidecars }} {% if is_de %}beschädigte Begleitdatei(en){% else %}degraded sidecar(s){% endif %}</span>
       {% endif %}
       <div class="small" style="margin-top:4px;">{{ watcher_summary_detail }}</div>
     </div>
@@ -280,13 +336,13 @@
 <div class="card">
   <div class="card-header">
     <div>
-      <h2>{% if is_de %}Datenbank-Server-Verbindungen (DBMS){% else %}Database Server Connections (DBMS){% endif %}</h2>
+      <h2>{% if is_de %}Datenbank-Server{% else %}Database servers{% endif %}</h2>
       <div class="card-subtitle">
         {% if is_de %}Mehrere SQL-Server- oder PostgreSQL-Instanzen auf diesem oder entfernten Servern verwalten und testen.{% else %}Manage and live-test multiple MS SQL Server or PostgreSQL instances from one console.{% endif %}
       </div>
     </div>
-    <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
-      {% if is_de %}+ DBMS-Verbindung hinzufügen{% else %}+ Add DBMS Connection{% endif %}
+    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
+      {% if is_de %}+ Datenbank-Server{% else %}+ Database server{% endif %}
     </a>
   </div>
   {% if connections.is_empty() %}
@@ -333,144 +389,21 @@
   {% endif %}
 </div>
 
-<!-- BACKUP JOBS SUMMARY -->
-<div class="card">
-  <div class="card-header">
-    <div>
-      <h2>{% if is_de %}Backup-Jobs{% else %}Backup Jobs{% endif %}</h2>
-      <div class="card-subtitle">
-        {% if is_de %}Übersicht aller konfigurierten Backup-Jobs inkl. gewählter Datenbanken, Zeitplan, Kompression und nächstem Start.{% else %}Overview of all configured backup jobs with selected databases, schedule, compression, and next scheduled run.{% endif %}
-      </div>
-    </div>
-    <a class="btn btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">
-      {% if is_de %}+ Neuer Backup-Job{% else %}+ New Backup Job{% endif %}
-    </a>
-  </div>
-  {% if jobs.is_empty() %}
-    <p class="muted">
-      {% if is_de %}Noch kein dedizierter Backup-Job angelegt. Klicke auf „+ Neuer Backup-Job“, um Datenbanken, Zeitplan, Kompression, Skripte und Job-Optionen individuell festzulegen.{% else %}No dedicated backup jobs created yet. Click "+ New Backup Job" to configure databases, schedule, compression, scripts, and options.{% endif %}
-    </p>
-  {% else %}
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Job &amp; DBMS</th>
-          <th>{% if is_de %}Datenbanken &amp; Ziel{% else %}Databases &amp; Destination{% endif %}</th>
-          <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
-          <th>{% if is_de %}Kompression &amp; Optionen{% else %}Compression &amp; Options{% endif %}</th>
-          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for j in jobs %}
-        <tr>
-          <td class="cell-wrap">
-            <strong>{{ j.name }}</strong>
-            <div class="small muted">{{ j.connection_name }}</div>
-            <div style="margin-top:3px;"><span class="badge {% if j.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if j.enabled %}{% if is_de %}Aktiv{% else %}Active{% endif %}{% else %}{% if is_de %}Pausiert{% else %}Paused{% endif %}{% endif %}</span></div>
-          </td>
-          <td class="cell-wrap">
-            <div>{{ j.databases_label }}</div>
-            <div class="small muted">→ {{ j.destination_label }}</div>
-          </td>
-          <td class="cell-wrap">
-            <div class="small">{{ j.schedule_label }}</div>
-            <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
-          </td>
-          <td class="cell-wrap">
-            <span class="badge badge-info">{{ j.compression_label }}</span>
-            <div class="small muted" style="margin-top:3px;">{{ j.options_label }}</div>
-          </td>
-          <td class="cell-nowrap">
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <form method="post" action="/backup-jobs/run" style="margin:0;">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                <input type="hidden" name="id" value="{{ j.id }}" />
-                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Diesen Backup-Job sofort im Hintergrund starten{% else %}Run this backup job immediately in the background{% endif %}">{% if is_de %}Starten{% else %}Run{% endif %}</button>
-              </form>
-              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
-            </div>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% endif %}
-</div>
-
-<!-- PROTECTED DATABASES & WORM STATUS -->
-<div class="card">
-  <div class="card-header">
-    <div>
-      <h2>{{ heading_databases }}</h2>
-      <div class="card-subtitle">
-        {% if is_de %}Aktueller Sicherungs- und WORM-Schutzstatus pro Datenbank.{% else %}Current backup chain and WORM immutability status per database.{% endif %}
-      </div>
-    </div>
-    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-databases">
-      {% if is_de %}+ Datenbanken verwalten{% else %}+ Manage Databases{% endif %}
-    </a>
-  </div>
-  {% if databases.is_empty() %}
-    <p class="muted">{{ empty_databases }}</p>
-  {% else %}
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th>
-          <th>FULL</th>
-          <th>DIFF</th>
-          <th>LOG</th>
-          <th>{{ kpi_recoverable }}</th>
-          <th>WORM</th>
-          <th>{% if is_de %}Aktion{% else %}Action{% endif %}</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for db in databases %}
-        <tr>
-          <td><strong>{{ db.name }}</strong></td>
-          <td class="cell-nowrap">{{ db.latest_full }}</td>
-          <td class="cell-nowrap">{{ db.latest_diff }}</td>
-          <td class="cell-nowrap">{{ db.latest_log }}</td>
-          <td class="cell-nowrap">{{ db.recoverable_until }}</td>
-          <td class="cell-nowrap"><span class="badge {{ db.worm_badge_class }}">{{ db.worm_label }}</span></td>
-          <td class="cell-nowrap">
-            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name_url }}&engine={{ db.engine_url }}&lang={{ lang }}&theme={{ theme }}">
-              {% if is_de %}Wiederherstellen{% else %}Restore{% endif %}
-            </a>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% endif %}
-</div>
-
 <div class="card">
   <div class="card-header">
     <div><h3>{{ heading_nas_guidance }}</h3></div>
-    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-schedule">
-      {% if is_de %}Zeitplan anpassen{% else %}Edit Schedule{% endif %}
-    </a>
   </div>
   <p>{{ nas_guidance }}</p>
+  {% if !worm_lock_summary.is_empty() %}
+  <p class="small" id="dashboard-worm-lock-estimate">{{ worm_lock_summary }}</p>
+  {% endif %}
   <p class="small muted" style="margin-top:6px;">
     {% if is_de %}<strong>Hinweis zum NAS-Wächter (<code>db2worm-watch</code>):</strong> Der unabhängige Auditor ist vollständig <strong>optional</strong> — <code>db2wormd</code> sichert, prüft und alarmiert bereits eigenständig. Installiere <code>db2worm-watch</code> nur dann zusätzlich auf deinem NAS oder einem Zweitgerät, wenn du eine unabhängige Ausfall- und Bit-Rot-Überwachung wünschst.{% else %}<strong>Note on the NAS Watcher (<code>db2worm-watch</code>):</strong> The independent auditor is completely <strong>optional</strong> — <code>db2wormd</code> backs up, verifies, and alerts fully standalone. Install <code>db2worm-watch</code> on your NAS or a second host only if you want independent out-of-band outage &amp; bit-rot auditing.{% endif %}
   </p>
-  {% if !next_runs_summary.is_empty() %}
-  <div class="sub-panel">
-    <div class="small"><strong>{% if is_de %}Geplante Läufe:{% else %}Planned Schedule:{% endif %}</strong> {{ next_runs_summary }}</div>
-    {% if !next_restore_test_summary.is_empty() %}
-    <div class="small muted" style="margin-top:4px;"><strong>{% if is_de %}Nächster Restore-Test &amp; Ziel:{% else %}Next Restore Test &amp; Target:{% endif %}</strong> {{ next_restore_test_summary }}</div>
-    {% endif %}
-  </div>
-  {% endif %}
 </div>
+
+  </div>
+</details>
 
 <script>
   async function testOverviewConn(btn) {

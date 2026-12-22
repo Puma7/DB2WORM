@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, SevenZipConfig};
@@ -20,7 +20,7 @@ use tracing::{error, info, warn};
 use crate::config::{DaemonConfig, resolve_lzlab_archiver};
 use crate::jobs::{
     ArchiveFormat, BrokenChainBehavior, CompressionPriority, DbmsConnectionConfig,
-    SqlServerCompressionMode,
+    JobOptionsConfig, SqlServerCompressionMode,
 };
 use crate::pipeline::{
     LiveRestoreVerifier, PendingReplayKindFilter, PipelineError, PipelineExecutionOptions,
@@ -323,7 +323,7 @@ pub async fn execute_scheduled_action_with_job_options(
     let mut problem_keys: Vec<ProblemKey> = Vec::new();
     let mut preflight_warnings: Vec<String> = Vec::new();
     if job_opts.alert_scope_prefix.is_none() {
-        crate::alert_scopes::prune_orphaned_alert_scopes(cfg);
+        crate::alert_scopes::prune_orphaned_alert_scopes(cfg).await;
     }
     let action_scope = match job_opts.alert_scope_prefix.as_deref() {
         Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}:{action:?}"),
@@ -836,6 +836,7 @@ pub async fn execute_scheduled_action_with_job_options(
         Option<String>,
     )> = std::collections::HashSet::new();
     let mut skipped_offline_count = 0usize;
+    let mut deferred_dbs: Vec<String> = Vec::new();
     let mut cancelled_by_operator = false;
     let total_dbs = applicable_dbs.len();
     if let Some(ref p) = job_opts.progress {
@@ -940,6 +941,40 @@ pub async fn execute_scheduled_action_with_job_options(
             p.set_current_db(Some(db.name.clone()), db_idx, total_dbs);
         }
         let source_id = build_source_id(db, &db.name);
+        // A LOG run in its own lane leaves out a database that a longer job is using; the coordinator
+        // repeats the run for it. Everything else waits for its turn.
+        let log_deferral = job_opts
+            .progress
+            .as_ref()
+            .and_then(crate::JobProgressHandle::log_deferral)
+            .filter(|_| action == ScheduledAction::Log);
+        let database_lock = crate::lanes::database_lock(&cfg.data_dir, &source_id);
+        let _database_guard = if action == ScheduledAction::RestoreTest {
+            None
+        } else if let Ok(guard) = Arc::clone(&database_lock).try_lock_owned() {
+            Some(guard)
+        } else if let Some(deferral) = log_deferral {
+            deferral.wait_for_database(database_lock);
+            deferred_dbs.push(db.name.clone());
+            continue;
+        } else {
+            tokio::select! {
+                biased;
+                () = wait_for_operator_cancel(job_opts.progress.as_ref()) => {
+                    cancelled_by_operator = true;
+                    break;
+                }
+                guard = database_lock.lock_owned() => Some(guard),
+            }
+        };
+        if let Some(deferral) = log_deferral
+            && deferral.is_full_possibly_running()
+            && !has_stored_full(catalog, &db.name, &source_id, &cfg.storage.target_id)
+        {
+            deferral.wait_for_heavy_lane();
+            deferred_dbs.push(db.name.clone());
+            continue;
+        }
         match action {
             ScheduledAction::RestoreTest => {
                 if let Some(ref p) = job_opts.progress {
@@ -1161,6 +1196,11 @@ pub async fn execute_scheduled_action_with_job_options(
                         missing_base_full(cfg, catalog, backend.as_ref(), &db.name, &source_id)
                             .await
                 {
+                    if let Some(deferral) = log_deferral.filter(|d| d.is_full_possibly_running()) {
+                        deferral.wait_for_heavy_lane();
+                        deferred_dbs.push(db.name.clone());
+                        continue;
+                    }
                     // The backup itself still runs: the log must not grow without limit, and the
                     // segment is needed if the missing FULL turns up again.
                     error!(operation_id = %op_id, db = %db.name, "{detail}");
@@ -1386,6 +1426,28 @@ pub async fn execute_scheduled_action_with_job_options(
         return summary;
     }
 
+    if !deferred_dbs.is_empty() {
+        info!(operation_id = %op_id, dbs = %deferred_dbs.join(", "), "Postponed LOG backups until the running job is done");
+        preflight_warnings.push(format!(
+            "Postponed until the running job is done with them: {}",
+            deferred_dbs.join(", ")
+        ));
+        // An open incident may belong to a postponed database, so this run cannot clear it.
+        let has_open_incident = AlertState::load(&cfg.data_dir.join("daemon_alert_state.json"))
+            .is_ok_and(|st| st.scoped.contains_key(&action_scope));
+        if failed_dbs.is_empty() && (succeeded_dbs.is_empty() || has_open_incident) {
+            return ActionRunSummary {
+                operation_id: op_id,
+                action,
+                succeeded_dbs,
+                failed_dbs,
+                preflight_warnings,
+                alert_decision: "postponed".to_string(),
+                dead_man_pinged: false,
+            };
+        }
+    }
+
     // If every applicable database was skipped offline, do NOT emit a false ALL CLEAR recovery or ping DMS (#118)!
     if succeeded_dbs.is_empty() && failed_dbs.is_empty() && skipped_offline_count > 0 {
         return ActionRunSummary {
@@ -1440,6 +1502,7 @@ async fn dispatch_preflight_warning_alert(
     op_id: OperationId,
     warnings: &[String],
 ) {
+    let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let cur = AlertState::load(&state_path).unwrap_or_default();
     let keys = vec![ProblemKey::new("tailscale", "preflight", "W_KEY_EXPIRING")];
@@ -1471,6 +1534,7 @@ async fn dispatch_preflight_warning_alert(
 
 /// Clears any previously active `tailscale.preflight` key-expiry incident once preflight is healthy (#118).
 async fn clear_preflight_warning_alert(cfg: &DaemonConfig, op_id: OperationId) {
+    let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let cur = AlertState::load(&state_path).unwrap_or_default();
     if !cur.scoped.contains_key("tailscale.preflight") {
@@ -1509,6 +1573,7 @@ async fn dispatch_derp_relay_warning_alert(
     op_id: OperationId,
     warnings: &[String],
 ) {
+    let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let cur = AlertState::load(&state_path).unwrap_or_default();
     let keys = vec![ProblemKey::new("tailscale", "derp", "W_DERP_RELAY")];
@@ -1542,6 +1607,7 @@ async fn dispatch_derp_relay_warning_alert(
 }
 
 async fn clear_derp_relay_warning_alert(cfg: &DaemonConfig, op_id: OperationId) {
+    let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let cur = AlertState::load(&state_path).unwrap_or_default();
     if !cur.scoped.contains_key("tailscale.derp") {
@@ -1621,6 +1687,7 @@ async fn finalize_with_notify_opts(
         .map(|(db, err)| format!("[{db}] {err}"))
         .collect();
 
+    let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let current_state = AlertState::load(&state_path).unwrap_or_default();
     // Scope incidents per action using structured `ProblemKey`s (#17, #69) and commit ONLY after delivery (#34)!
@@ -1793,7 +1860,7 @@ pub async fn execute_named_backup_job_with_override(
     override_stuck_part_breaker: bool,
     progress: Option<crate::JobProgressHandle>,
 ) -> ActionRunSummary {
-    crate::alert_scopes::prune_orphaned_alert_scopes(cfg);
+    crate::alert_scopes::prune_orphaned_alert_scopes(cfg).await;
     let scope_prefix = format!("job:{}", job_id.trim().to_ascii_lowercase());
     let fallback_scope = format!("{scope_prefix}:{action:?}");
 
@@ -1907,6 +1974,7 @@ pub async fn execute_named_backup_job_with_override(
             ScheduledAction::Diff | ScheduledAction::Log
         )
     {
+        let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
         let state_path = cfg.data_dir.join("daemon_alert_state.json");
         if state_path.exists()
             && let Ok(mut st) = AlertState::load(&state_path)
@@ -2821,6 +2889,7 @@ async fn finalize_standby_alerts(
         }
     }
 
+    let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let loaded_state = AlertState::load(&state_path).unwrap_or_default();
     let mut current_state = loaded_state.clone();
@@ -3086,7 +3155,7 @@ pub async fn execute_standby_mirror_task_with_progress(
         cancelled: false,
     };
 
-    crate::alert_scopes::prune_orphaned_alert_scopes(cfg);
+    crate::alert_scopes::prune_orphaned_alert_scopes(cfg).await;
 
     let Some(task) = cfg
         .restore_tasks
@@ -3248,6 +3317,7 @@ pub async fn execute_standby_mirror_task_with_progress(
         archive_pw.as_ref(),
         &executor,
         force_verify,
+        cfg.schedule_clock(),
         op_id,
         progress.as_ref(),
     ))
@@ -3491,6 +3561,20 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         return make_err(format!(
             "Target DBMS connection '{target_connection_id}' not found in configuration."
         ));
+    };
+
+    // Runs beside backups: wait for a backup of the target database, and keep retention away from
+    // the archives that this restore reads.
+    let target_lock = {
+        let target =
+            target_conn.to_database_target(&req.target_database, &JobOptionsConfig::default());
+        let source_id = build_source_id(&target, &req.target_database);
+        crate::lanes::database_lock(&cfg.data_dir, &source_id)
+    };
+    let _isolation = tokio::select! {
+        biased;
+        () = wait_for_operator_cancel(progress.as_ref()) => return make_cancelled(),
+        guards = async { (crate::lanes::RETENTION_GATE.read().await, target_lock.lock_owned().await) } => guards,
     };
 
     match check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id).await {
@@ -3741,6 +3825,25 @@ fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
             | PipelineError::InsufficientStagingDisk { .. }
             | PipelineError::Cancelled
     )
+}
+
+pub(crate) async fn wait_for_operator_cancel(progress: Option<&crate::JobProgressHandle>) {
+    match progress {
+        Some(p) => p.wait_cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn has_stored_full(
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    source_id: &str,
+    target_id: &str,
+) -> bool {
+    catalog.lock().is_ok_and(|cat| {
+        cat.latest_full_rel_path(database_name, source_id, target_id)
+            .is_ok_and(|path| path.is_some())
+    })
 }
 
 /// Checks that the FULL which the next DIFF or LOG builds on exists on the storage target. It is

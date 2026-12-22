@@ -1,3 +1,13 @@
+/// Formats a message for the web UI in the reader's language: German text first, then English.
+macro_rules! say {
+    ($locale:expr, $de:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        match $locale {
+            Locale::De => format!($de $(, $arg)*),
+            Locale::En => format!($en $(, $arg)*),
+        }
+    };
+}
+
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -28,8 +38,8 @@ use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version, discover_postgres_databases,
 };
 use db2worm_notify::{
-    DEFAULT_TELEGRAM_BOT_TOKEN_ENV, NotificationMessage, Notifier, NotifyConfig, SmtpConfig,
-    SmtpTlsMode, TelegramConfig, validate_telegram_chat_id,
+    AlertState, DEFAULT_TELEGRAM_BOT_TOKEN_ENV, NotificationMessage, Notifier, NotifyConfig,
+    SmtpConfig, SmtpTlsMode, TelegramConfig, validate_telegram_chat_id,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, PgRestoreStrategy, build_mssql_best_reachable_from_manifests,
@@ -67,18 +77,22 @@ use crate::executor::{
     format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
     save_observed_worm_level,
 };
+use crate::health_verdict::{
+    HealthFacts, HealthLevel, HealthVerdict, judge_health, relays_nas_traffic, worm_probe_missing,
+};
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
     ConfigWormLockProjection, CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig,
     JobNotificationConfig, JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode,
     RestoreMirrorTaskConfig, ServerRole, SqlServerCompressionMode,
-    estimate_daemon_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
+    estimate_daemon_worm_locked_space, format_worm_locked_space_summary,
     parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
+use crate::local_time::{DisplayClock, parse_time_zone};
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
-    check_network_gate, diagnose_configured_tailscale,
+    check_network_gate, diagnose_configured_tailscale, list_pending_uploads,
     load_observed_tailscale_link_state_for_config, open_configured_storage,
     open_configured_storage_interactive, parse_smb_transport_encryption_strict,
     run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
@@ -88,9 +102,10 @@ use crate::recovery_sheet::{
     default_recovery_sheet_filename, generate_recovery_sheet, render_recovery_sheet_html,
     render_recovery_sheet_markdown,
 };
-use crate::scheduler::{
-    CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
+use crate::schedule_clock::{
+    ScheduleTimeBasis, next_job_run, next_run, switch_schedules_to_local_time,
 };
+use crate::scheduler::{CutoverPreconditions, CutoverStateMachine, ScheduledAction};
 use crate::secrets::{
     SecretVault, delete_secret, replace_archive_password, resolve_secret, save_secret,
     validate_secret_key, vault_file_path,
@@ -312,8 +327,9 @@ pub struct AppState {
     /// Short-lived (20s) cache for `collect_host_health_snapshot` (`sysinfo::Disks` + IP probe, #104).
     host_health_cache: Mutex<Option<(Instant, String, HostHealthSnapshot)>>,
     /// Stamp-validated cache for `CatalogStore::database_summaries()` so `/` and `/restore` do not
-    /// re-deserialize every active `manifest_json` on every page load.
-    summaries_cache: Mutex<Option<SummariesCacheSlot>>,
+    /// re-deserialize every active `manifest_json` on every page load. One slot per storage target
+    /// asked for; `None` counts all targets.
+    summaries_cache: Mutex<HashMap<Option<String>, SummariesCacheSlot>>,
     /// Short-lived (60s) cache for `7z` binary discovery + version banner on `/setup`.
     seven_zip_cache: Mutex<Option<(Instant, (bool, String))>>,
     /// Short-lived (15s) cache for loopback-only local database server auto-discovery.
@@ -355,7 +371,7 @@ impl AppState {
             last_auth_alert_at: Mutex::new(None),
             active_worm_probes: Arc::new(Mutex::new(HashSet::new())),
             host_health_cache: Mutex::new(None),
-            summaries_cache: Mutex::new(None),
+            summaries_cache: Mutex::new(HashMap::new()),
             seven_zip_cache: Mutex::new(None),
             local_discovery_cache: Mutex::new(None),
             simulated_local_servers: None,
@@ -404,18 +420,26 @@ impl AppState {
         self
     }
 
-    fn cached_database_summaries(&self, cat: &CatalogStore) -> Vec<DatabaseSummary> {
+    fn cached_database_summaries(
+        &self,
+        cat: &CatalogStore,
+        target_id: Option<&str>,
+    ) -> Vec<DatabaseSummary> {
+        let key = target_id.map(str::to_string);
         let stamp = cat.active_catalog_stamp_with_worm().unwrap_or((0, 0, 0, 0));
         if let Ok(guard) = self.summaries_cache.lock()
-            && let Some((captured_at, cached_stamp, summaries)) = guard.as_ref()
+            && let Some((captured_at, cached_stamp, summaries)) = guard.get(&key)
             && *cached_stamp == stamp
             && captured_at.elapsed() < SUMMARIES_CACHE_TTL
         {
             return summaries.clone();
         }
-        let fresh = cat.database_summaries().unwrap_or_default();
+        let fresh = cat
+            .database_summaries_for_target(target_id)
+            .unwrap_or_default();
         if let Ok(mut guard) = self.summaries_cache.lock() {
-            *guard = Some((Instant::now(), stamp, fresh.clone()));
+            guard.retain(|_, (captured_at, ..)| captured_at.elapsed() < SUMMARIES_CACHE_TTL);
+            guard.insert(key, (Instant::now(), stamp, fresh.clone()));
         }
         fresh
     }
@@ -709,6 +733,7 @@ fn build_prg_redirect(
 /// Formats upcoming scheduled runs for both Dashboard and Settings, respecting `server.role`
 /// (`Hotspare`) and enabled `[[jobs]]` instead of showing legacy schedules when modern jobs rule.
 fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: Locale) -> String {
+    let clock = cfg.display_clock(locale);
     if cfg.server.role == ServerRole::Hotspare {
         return match locale {
             Locale::De => {
@@ -738,11 +763,8 @@ fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: 
             .iter()
             .take(3)
             .map(|r| {
-                format!(
-                    "{}: {}",
-                    r.label,
-                    r.next_run_utc.format("%Y-%m-%d %H:%M UTC")
-                )
+                let name = r.label.strip_prefix("job:").unwrap_or(&r.label);
+                format!("{name}: {}", clock.minute(r.next_run_utc))
             })
             .collect();
         let extra = if upcoming.len() > 3 {
@@ -757,9 +779,9 @@ fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: 
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
     let fmt_next = |act: ScheduledAction| {
-        next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
+        next_run(&cfg.schedule, cfg.mode, act, cfg.schedule_clock(), now_utc).map_or_else(
             || if locale == Locale::De { "aus" } else { "off" }.to_string(),
-            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+            |t| clock.minute(t),
         )
     };
     match (cfg.mode, locale) {
@@ -1319,48 +1341,71 @@ struct UiChrome {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
 }
 
+/// Name of the clock that schedule hours refer to, as shown next to schedule fields.
+fn schedule_clock_label(cfg: &DaemonConfig, locale: Locale) -> &'static str {
+    match (cfg.server.schedule_time_basis, locale) {
+        (ScheduleTimeBasis::Utc, _) => "UTC",
+        (ScheduleTimeBasis::Local, Locale::De) => "Ortszeit",
+        (ScheduleTimeBasis::Local, Locale::En) => "local time",
+    }
+}
+
 impl UiChrome {
-    fn build(locale: Locale, theme: Theme, mode: OperatingMode) -> Self {
+    fn build(cfg: &DaemonConfig, locale: Locale, theme: Theme) -> Self {
         let alt_theme = match theme {
             Theme::Light => "dark",
             Theme::Dark => "light",
         };
-        let (theme_toggle, nav_overview, nav_jobs, nav_restore, nav_history, nav_settings) =
-            match locale {
-                Locale::En => (
-                    if theme == Theme::Light {
-                        "Dark Mode"
-                    } else {
-                        "Light Mode"
-                    },
-                    "Servers & Overview",
-                    "Backup Jobs",
-                    "Restore & Mirror",
-                    "History",
-                    "Settings",
-                ),
-                Locale::De => (
-                    if theme == Theme::Light {
-                        "Dunkel"
-                    } else {
-                        "Hell"
-                    },
-                    "Server & Übersicht",
-                    "Backup-Jobs",
-                    "Restore & Mirror",
-                    "Verlauf",
-                    "Einstellungen",
-                ),
-            };
-        let mode_label = match mode {
+        let (
+            theme_toggle,
+            nav_overview,
+            nav_jobs,
+            nav_restore,
+            nav_standby,
+            nav_history,
+            nav_settings,
+        ) = match locale {
+            Locale::En => (
+                if theme == Theme::Light {
+                    "Dark Mode"
+                } else {
+                    "Light Mode"
+                },
+                "Overview",
+                "Backup Jobs",
+                "Restore",
+                "Standby Server",
+                "History",
+                "Settings",
+            ),
+            Locale::De => (
+                if theme == Theme::Light {
+                    "Dunkel"
+                } else {
+                    "Hell"
+                },
+                "Übersicht",
+                "Backup-Jobs",
+                "Wiederherstellen",
+                "Ersatzserver",
+                "Verlauf",
+                "Einstellungen",
+            ),
+        };
+        let mode_label = match cfg.mode {
             OperatingMode::Test => "TEST",
             OperatingMode::Production => "PRODUCTION",
         };
@@ -1370,9 +1415,12 @@ impl UiChrome {
             alt_theme: alt_theme.to_string(),
             theme_toggle_label: theme_toggle.to_string(),
             mode_label: mode_label.to_string(),
+            time_zone: cfg.time_zone().name().to_string(),
+            schedule_clock: schedule_clock_label(cfg, locale),
             nav_overview: nav_overview.to_string(),
             nav_jobs: nav_jobs.to_string(),
             nav_restore: nav_restore.to_string(),
+            nav_standby: nav_standby.to_string(),
             nav_history: nav_history.to_string(),
             nav_settings: nav_settings.to_string(),
             css_version: app_css_version(),
@@ -1389,7 +1437,70 @@ struct DbRowView {
     latest_log: String,
     recoverable_until: String,
     worm_label: String,
+    worm_detail: String,
     worm_badge_class: String,
+}
+
+/// The status light on top of the overview.
+struct HealthView {
+    /// `ok`, `warn` or `err`.
+    tone: &'static str,
+    headline: String,
+    detail: String,
+    /// The button that leads to the solution of the most urgent finding.
+    solve: Option<HealthFindingView>,
+    /// The findings that the headline does not mention.
+    others: Vec<HealthFindingView>,
+}
+
+struct HealthFindingView {
+    is_hint: bool,
+    text: String,
+    action: String,
+    href: String,
+}
+
+impl HealthView {
+    fn new(verdict: HealthVerdict, lang: &str, theme: &str) -> Self {
+        let mut others: Vec<HealthFindingView> = verdict
+            .findings
+            .into_iter()
+            .map(|f| HealthFindingView {
+                is_hint: f.level == HealthLevel::Hint,
+                text: f.text,
+                action: f.action,
+                href: page_link(&f.path, lang, theme),
+            })
+            .collect();
+        let needs_action = verdict.level >= HealthLevel::Warning && !others.is_empty();
+        Self {
+            tone: match verdict.level {
+                HealthLevel::Ok | HealthLevel::Hint => "ok",
+                HealthLevel::Warning => "warn",
+                HealthLevel::Problem => "err",
+            },
+            headline: verdict.headline,
+            detail: verdict.detail,
+            solve: needs_action.then(|| others.remove(0)),
+            others,
+        }
+    }
+}
+
+/// Adds the language and theme to a page path such as `/settings#section-storage`.
+fn page_link(path: &str, lang: &str, theme: &str) -> String {
+    let (page, anchor) = path.split_once('#').unwrap_or((path, ""));
+    if page.is_empty() {
+        return format!("#{anchor}");
+    }
+    let join = if page.contains('?') { '&' } else { '?' };
+    let hash = if anchor.is_empty() { "" } else { "#" };
+    format!("{page}{join}lang={lang}&theme={theme}{hash}{anchor}")
+}
+
+struct StartStepView {
+    done: bool,
+    label: String,
 }
 
 #[derive(Template)]
@@ -1401,9 +1512,12 @@ struct DashboardTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1413,18 +1527,15 @@ struct DashboardTemplate {
     kpi_databases: String,
     kpi_storage: String,
     kpi_restore_test: String,
-    latest_recoverable: String,
     storage_usage_pct: u8,
     days_remaining: String,
     worm_lock_summary: String,
-    worm_lock_warn: bool,
-    worm_lock_over_quota: bool,
     last_restore_test: String,
+    last_restore_test_day: String,
     heading_databases: String,
     empty_databases: String,
     heading_nas_guidance: String,
     nas_guidance: String,
-    zero_db_warning: String,
     next_runs_summary: String,
     next_restore_test_summary: String,
     databases: Vec<DbRowView>,
@@ -1433,7 +1544,9 @@ struct DashboardTemplate {
     jobs: Vec<BackupJobSummaryView>,
     server_role: String,
     is_hotspare: bool,
-    is_first_run: bool,
+    health: HealthView,
+    start_steps: Vec<StartStepView>,
+    is_unused: bool,
     hotspare_task_count: usize,
     hotspare_synced_count: usize,
     hotspare_last_sync: String,
@@ -1446,12 +1559,6 @@ struct DashboardTemplate {
     watcher_problems_count: usize,
     watcher_degraded_sidecars: usize,
     watcher_summary_detail: String,
-    tailscale_derp_active: bool,
-    tailscale_derp_region: String,
-    tailscale_link_label: String,
-    tailscale_require_direct: bool,
-    worm_probe_unconfirmed: bool,
-    worm_vendor_label: String,
     csrf_token: String,
     auth_active: bool,
 }
@@ -1504,9 +1611,14 @@ struct BackupJobsTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1594,9 +1706,12 @@ struct RestoreTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1608,8 +1723,10 @@ struct RestoreTemplate {
     selected_db_url: String,
     selected_engine: String,
     stop_at: String,
+    /// `stop_at` for the date and time picker; empty when the picker cannot show it.
+    stop_at_input: String,
+    stop_at_label: String,
     has_custom_stop_at: bool,
-    default_worm_subdir: String,
     covered_until: String,
     plan_error: String,
     plan_steps: Vec<PlanStepView>,
@@ -1624,6 +1741,33 @@ struct RestoreTemplate {
     has_backups: bool,
     worm_lock_days: u32,
     chain_generations: Vec<ChainGenerationView>,
+    csrf_token: String,
+    auth_active: bool,
+}
+
+#[derive(Template)]
+#[template(path = "standby.html")]
+struct StandbyTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_standby: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    default_worm_subdir: String,
     restore_tasks: Vec<RestoreTaskView>,
     connections: Vec<DbmsConnectionView>,
     jobs: Vec<JobOptionView>,
@@ -1656,9 +1800,12 @@ struct HistoryTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1697,9 +1844,14 @@ struct SettingsTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1753,8 +1905,7 @@ struct SettingsTemplate {
     next_runs_summary: String,
     cfg_server_name: String,
     cfg_server_role: String,
-    cfg_timezone: String,
-    cfg_timezone_is_preset: bool,
+    time_zone_options: Vec<&'static str>,
     backup_now_tier_label: String,
     cfg_health_check_enabled: bool,
     cfg_min_free_disk_gb: u64,
@@ -1888,6 +2039,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(benchmark_choose_handler),
         )
         .route("/restore", get(restore_handler))
+        .route("/standby", get(standby_handler))
         .route("/restore/tasks/save", post(save_restore_task_handler))
         .route("/restore/tasks/toggle", post(toggle_restore_task_handler))
         .route("/restore/tasks/delete", post(delete_restore_task_handler))
@@ -1903,6 +2055,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/settings/save", post(save_settings_handler))
         .route("/settings/updates/save", post(save_update_settings_handler))
         .route("/settings/server/save", post(save_server_and_smtp_handler))
+        .route(
+            "/settings/schedules/local-time",
+            post(switch_to_local_time_handler),
+        )
         .route("/settings/connections/save", post(save_connection_handler))
         .route(
             "/settings/connections/remove",
@@ -2181,11 +2337,35 @@ fn render_template<T: Template>(tmpl: T) -> Html<String> {
     }
 }
 
-fn fmt_opt_time(t: Option<DateTime<Utc>>) -> String {
-    t.map_or_else(
-        || "—".to_string(),
-        |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
-    )
+/// Common zones for the picker, led by the current one if it is not among them.
+fn time_zone_options(cfg: &DaemonConfig) -> Vec<&'static str> {
+    let current = cfg.time_zone().name();
+    let extra = (!PRESET_TIMEZONES.contains(&current)).then_some(current);
+    extra
+        .into_iter()
+        .chain(PRESET_TIMEZONES.iter().copied())
+        .collect()
+}
+
+/// Applies a time zone chosen in a form. A server without backups also starts planning in local time.
+fn apply_time_zone(cfg: &mut DaemonConfig, raw: &str, locale: Locale) -> Result<(), String> {
+    let Some(tz) = parse_time_zone(raw) else {
+        return Err(match locale {
+            Locale::De => format!(
+                "Zeitzone '{raw}' ist unbekannt. Bitte einen Namen wie Europe/Berlin aus der Liste wählen."
+            ),
+            Locale::En => format!(
+                "Unknown time zone '{raw}'. Choose a name such as Europe/Berlin from the list."
+            ),
+        });
+    };
+    cfg.server.timezone = tz.name().to_string();
+    cfg.use_local_schedules_if_unused();
+    Ok(())
+}
+
+fn fmt_opt_time(clock: &DisplayClock, t: Option<DateTime<Utc>>) -> String {
+    t.map_or_else(|| "—".to_string(), |dt| clock.format(dt, "%Y-%m-%d %H:%M"))
 }
 
 fn vendor_profile_slug(profile: NasVendorProfile) -> &'static str {

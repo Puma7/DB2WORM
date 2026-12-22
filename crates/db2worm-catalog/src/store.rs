@@ -1202,13 +1202,24 @@ impl CatalogStore {
     /// Streams active backups row-by-row without keeping full manifests or `logical_files` in RAM (#36),
     /// groups strictly by `(engine, catalog_identity_key)` (#36, #103), and computes honest chain recovery (#9).
     pub fn database_summaries(&self) -> Result<Vec<DatabaseSummary>, CatalogError> {
+        self.database_summaries_for_target(None)
+    }
+
+    /// Like [`Self::database_summaries`], but counts only backups on one storage target. An empty
+    /// `target_id` means all targets.
+    pub fn database_summaries_for_target(
+        &self,
+        target_id: Option<&str>,
+    ) -> Result<Vec<DatabaseSummary>, CatalogError> {
+        let target_id = target_id.map(str::trim).filter(|s| !s.is_empty());
         let mut stmt = self.conn.prepare(
             "SELECT verified_worm_level, manifest_json
              FROM backups
              WHERE lifecycle_state = 'active'
+               AND (?1 IS NULL OR LOWER(target_id) = LOWER(?1))
              ORDER BY created_at_epoch DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![target_id], |row| {
             let worm_str: String = row.get(0)?;
             let manifest_str: String = row.get(1)?;
             let worm: WormProtectionLevel = serde_json::from_str(&worm_str).map_err(|e| {

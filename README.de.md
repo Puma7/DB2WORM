@@ -53,7 +53,7 @@ Er läuft als leichtgewichtiger Windows-Dienst oder Linux-`systemd`-Service mit 
 
 Alle folgenden Screenshots stammen direkt aus der echten, eingebetteten `db2wormd`-Weboberfläche (`Askama + vanilla JS`, ohne Node.js-Runtime, Englisch & Deutsch, Hell- & Dunkelmodus).
 
-### 1. Geführter 3-Assistenten-Hub (`/setup`)
+### 1. Geführte Einrichtung (`/setup`)
 
 Wähle die Aufgabe des Servers und teste Zugangsdaten, WORM-Speicher und Push-Alarme Schritt für Schritt live — alle drei Assistenten nutzen exakt dieselbe `db2worm.toml` und denselben AES-256-GCM-Geheimnistresor:
 
@@ -62,16 +62,16 @@ Wähle die Aufgabe des Servers und teste Zugangsdaten, WORM-Speicher und Push-Al
 - **Einmaliger Disaster-Recovery-Assistent (4 Schritte):** Scannt WORM-Manifeste ohne alten Katalog, verifiziert die exakte `FULL`/`DIFF`/`LOG`-`STOPAT`-Kette, erkennt passende OS-verifizierte lokale Ziel-Server samt direkter Inline-Anmeldung & Speicherung (TLS-Zertifikatsprüfung standardmäßig aktiv) und bietet **sowohl** eine geführte **Live-Wiederherstellung (+ `DBCC CHECKDB` & gemessene RTO)** mit sicherem `<db>_Recovered`-Standard und direktem Vorab-Abbruch **als auch** fertige T-SQL-/PostgreSQL-Skripte + `db2worm-restore`-Befehle.
 
 <p align="center">
-  <img src="docs/assets/ui-setup-wizards.png" alt="DB2WORM Geführter 3-Assistenten-Hub" width="100%" />
+  <img src="docs/assets/ui-setup-wizards.png" alt="DB2WORM Geführte Einrichtung" width="100%" />
 </p>
 
 <p align="center">
   <img src="docs/assets/ui-auto-discovery.png" alt="DB2WORM Automatische lokale Datenbankserver-Erkennung im Backup-Assistenten" width="100%" />
 </p>
 
-### 2. Übersichts-Dashboard & ehrliche WORM-Badges (`/`)
+### 2. Übersicht mit einer klaren Antwort (`/`)
 
-Passt sich automatisch an `server.role` (`backup`, `hotspare` oder `combined`) an — zeigt *„Wiederherstellbar bis“*, aktive Backup-Jobs, `FULL`/`DIFF`/`LOG`-Zeitstempel je Datenbank, ehrliche Hardware-WORM-Verifikations-Badges und die Speicher-Resttage-Prognose.
+Die Ampel ganz oben beantwortet eine Frage: *Ist alles gesichert, und bis wann?* Grün nennt den Zeitpunkt, bis zu dem sich jede Datenbank wiederherstellen lässt, und die nächste Sicherung. Gelb und Rot nennen das wichtigste Problem und bieten eine Schaltfläche, die zur Lösung führt. Darunter stehen die Datenbanken, laufende Jobs, die Speicherprognose und der geprüfte WORM-Status. Die Seite passt sich an `server.role` an (`backup`, `hotspare` oder `combined`).
 
 <p align="center">
   <img src="docs/assets/ui-dashboard-overview.png" alt="DB2WORM Übersichts-Dashboard mit geschützten Datenbanken und verifizierten WORM-Badges" width="100%" />
@@ -85,17 +85,25 @@ Verwalte mehrere MS SQL Server (2019/2022/2025) und PostgreSQL (14+)-Instanzen s
   <img src="docs/assets/ui-backup-jobs.png" alt="DB2WORM Multi-Server Backup-Jobs Übersicht" width="100%" />
 </p>
 
-### 4. Interaktive Zeitpunktwiederherstellung, Warm-Standby & nächtliches `DBCC CHECKDB` (`/restore`)
+### 4. Wiederherstellung auf einen Zeitpunkt (`/restore`)
 
-Wähle per Klick jeden realen Wiederherstellungspunkt (`FULL`, `DIFF`, `LOG` oder sekundengenaues `STOPAT`), prüfe die vollständige Kette, kopiere das sichere `_RestoreTest`-Skript oder überwache autonome Warm-Standby-Spiegelung, nächtliche `DBCC CHECKDB (DATA_PURITY)`-Ergebnisse, Korruptions-Alarme und das doppelt bestätigte **Notfall-Failover (`WITH RECOVERY`)**.
-
-<p align="center">
-  <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Interaktive Zeitpunktwiederherstellung und geprüfte Kette" width="100%" />
-</p>
+Klicke einen echten Sicherungspunkt an (`FULL`, `DIFF`, `LOG` oder sekundengenau per `STOPAT`), DB2WORM prüft die vollständige Kette, und du startest die geführte Wiederherstellung in eine neue Datenbank. Das fertige Skript zum Selbstausführen ist einen Klick entfernt.
 
 <p align="center">
-  <img src="docs/assets/ui-standby-checkdb.png" alt="DB2WORM Restore-Skript-Vorschau und automatischer Warm-Standby mit nächtlichem DBCC CHECKDB" width="100%" />
+  <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Zeitstrahl und geprüfte Kette der Wiederherstellung" width="100%" />
 </p>
+
+### 5. Ersatzserver mit nächtlichem `DBCC CHECKDB` (`/standby`)
+
+Zeigt für jede Spiegelung, wie aktuell sie ist und ob die letzte Prüfung bestanden wurde. Fällt der Hauptserver aus, liegt die Übernahme (**Notfall-Failover, `WITH RECOVERY`**) hinter einem bewussten zweiten Schritt mit Bestätigung.
+
+<p align="center">
+  <img src="docs/assets/ui-standby-checkdb.png" alt="DB2WORM Ersatzserver mit nächtlichem DBCC CHECKDB" width="100%" />
+</p>
+
+### 6. Einstellungen in vier Bereichen (`/settings`)
+
+**Datenbanken**, **Speicherziel**, **Benachrichtigungen** und **System**. Selten Gebrauchtes ist unter *Erweitert* eingeklappt, und Links aus Alarmen öffnen direkt den richtigen Bereich. Alle Uhrzeiten in der Weboberfläche, Anzeige wie Eingabe, gelten in der Zeitzone des Servers (**System -> Zeitzone**).
 
 ---
 
@@ -182,36 +190,51 @@ Die Release-Dateien brauchen glibc 2.31 oder neuer (Debian 11+, Ubuntu 20.04+, R
 - **Große Datenbanken:** Ein einzelner Backup-, Restore-, `CHECKDB`- oder 7-Zip-Befehl darf 4 Stunden laufen. Mit `DB2WORM_LONG_COMMAND_TIMEOUT_HOURS` (1–168) in `/etc/db2worm/db2worm.env` hebst du die Grenze an. Unter Windows setzt du sie als Systemumgebungsvariable. Starte danach den Dienst neu.
 
 ```bash
-# Kompakte Terminal-Übersicht ohne Runtime-Overhead (--lang de oder --json)
-sudo -u db2worm db2wormd status --config /etc/db2worm/db2worm.toml --lang de
-
-# Nicht-destruktive 6-Barrieren-Vorprüfung (gibt niemals Geheimnisse aus)
-sudo -u db2worm db2wormd doctor --config /etc/db2worm/db2worm.toml --lang de
-
-# Kompressions-Benchmark (7-Zip vs ZIP) mit Ziel-DB-Prognose & Historie inkl. 7-Zip-Version
-sudo -u db2worm db2wormd benchmark-compression --config /etc/db2worm/db2worm.toml --projected-db-gb 120 --lang de
-
-# Live-Upload-Speed-Benchmark (64 KiB × 1 vs. Adaptive Large-MTU × N Streams) inkl. Engpass-Diagnose & Historie
-sudo -u db2worm db2wormd benchmark-upload --config /etc/db2worm/db2worm.toml --mib 32 --streams 4 --lang de
-
-# Admin-Token ausschließlich per CLI verschlüsselt im Tresor setzen (mind. 16 Zeichen, nie via argv)
-sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
-# Oder eigenes Token über stdin übergeben:
-printf '%s\n' "$TOKEN" | sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --stdin
-sudo -u db2worm db2wormd auth status --config /etc/db2worm/db2worm.toml   # zeigt Quelle: env / vault / none
-sudo -u db2worm db2wormd auth clear  --config /etc/db2worm/db2worm.toml   # entfernt Tresor-Token
-
-# Dienst nach jeder Token-Änderung neu starten, damit die Änderung greift:
-sudo systemctl restart db2worm
+sudo db2worm              # Menü für alles Folgende
+sudo db2worm status       # Ist alles gesichert? (--json für Skripte)
+sudo db2worm check        # Systemprüfung: Speicher, Datenbanken, Verschlüsselung
+sudo db2worm web          # So öffnest du die Weboberfläche auf deinem Computer
+sudo db2worm password     # Neues Passwort für die Weboberfläche, danach Neustart
+sudo db2worm support      # Support-Paket ohne Passwörter speichern
+sudo db2worm sheet        # Notfallblatt zum Ausdrucken speichern
+sudo db2worm logs         # Letzte Meldungen des Dienstes
+sudo db2worm restart      # Dienst neu starten
 ```
 
-> **Warnung — `sudo db2wormd auth set` niemals als `root` ausführen:** Nutze immer `sudo -u db2worm`. Ein Lauf als `root` erzeugt `0600 root:root`-Tresordateien (`.vault.key`, `.vault.lock`, `secrets.enc.json`) unter `/var/lib/db2worm`, wodurch `db2worm.service` (`User=db2worm`) beim Neustart Fail-Closed verweigert.
+Der Befehl spricht Deutsch oder Englisch je nach Systemsprache und Einstellung in der Weboberfläche; `--lang en` direkt nach `db2worm` wählt die Sprache fest. Alle Aufrufe laufen als Dienstbenutzer `db2worm` mit `/etc/db2worm/db2worm.toml` und den Geheimnissen aus `/etc/db2worm/db2worm.env`.
+
+<details>
+<summary>Befehle für Fortgeschrittene</summary>
+
+Diese Befehle nehmen alle Optionen von `db2wormd` an; `--config` ergänzt `db2worm` selbst.
+
+```bash
+# Kompressions-Benchmark (7-Zip vs ZIP) mit Ziel-DB-Prognose
+sudo db2worm benchmark-compression --projected-db-gb 120
+
+# Upload-Benchmark (64 KiB × 1 vs. Adaptive Large-MTU × N Streams)
+sudo db2worm benchmark-upload --mib 32 --streams 4
+
+# Eigenes Admin-Token über stdin setzen (mind. 16 Zeichen), Quelle anzeigen, entfernen
+printf '%s\n' "$TOKEN" | sudo db2worm auth set --stdin
+sudo db2worm auth status
+sudo db2worm auth clear
+sudo db2worm restart
+
+# Frühere Konfigurationen anzeigen und die letzte zurückholen
+sudo db2worm config history
+sudo db2worm config rollback
+```
+
+</details>
+
+> **`db2wormd` nicht direkt als `root` ausführen:** `root` legt Tresordateien an, die der Dienst nicht lesen kann, und der Dienst startet dann nicht mehr. `sudo db2worm …` wechselt selbst zum Dienstbenutzer.
 
 **Drei sichere Wege zur Linux-Web-UI aus der Ferne:**
 
 1. **SSH-Portweiterleitung (null offene Ports):** `ssh -L 8742:127.0.0.1:8742 user@db-server` -> lokal `http://127.0.0.1:8742` öffnen.
-2. **Tailscale Serve (automatisches Tailnet-HTTPS + Tresor-Login):** `bind_addr = "127.0.0.1:8742"` belassen, per `sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate` + Neustart schützen, dann `tailscale serve --bg 8742` ausführen (`db2wormd` erzwingt das Login auch auf Loopback sobald ein Token aktiv ist und setzt bei `X-Forwarded-Proto: https` automatisch `; Secure` auf Session-Cookies).
-3. **Direkte Tailscale-IP:** `bind_addr = "100.x.y.z:8742"` zusammen mit `sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate` (jeder Nicht-Loopback-Bind verweigert den Start ohne Admin-Token, und `tailscale_strict` blockiert `0.0.0.0`/LAN-Binds).
+2. **Tailscale Serve (automatisches Tailnet-HTTPS + Tresor-Login):** `bind_addr = "127.0.0.1:8742"` belassen, per `sudo db2worm password` schützen, dann `tailscale serve --bg 8742` ausführen (`db2wormd` erzwingt das Login auch auf Loopback sobald ein Token aktiv ist und setzt bei `X-Forwarded-Proto: https` automatisch `; Secure` auf Session-Cookies).
+3. **Direkte Tailscale-IP:** `bind_addr = "100.x.y.z:8742"` zusammen mit `sudo db2worm password` (jeder Nicht-Loopback-Bind verweigert den Start ohne Admin-Token, und `tailscale_strict` blockiert `0.0.0.0`/LAN-Binds).
 
 > **Fail-Closed-Auth & Brute-Force-Alarmierung:** `DB2WORM_ADMIN_TOKEN` (Env-Variable) hat Vorrang vor dem Tresor. Ist eine vorhandene `secrets.enc.json` unlesbar oder korrupt, verweigert `db2wormd` den Start statt die Anmeldung stillschweigend abzuschalten. `/api/secrets/*` kann `DB2WORM_ADMIN_TOKEN` niemals lesen, ändern oder löschen. Sowohl `/login` als auch API-`Authorization: Bearer`-Header erzwingen Brute-Force-Rate-Limiting (`429`), Audit-Logging und gethrottelte `CRITICAL`-Sicherheitsalarme (Webhook / Telegram / SMTP). `db2wormd doctor` prüft zusätzlich den Web-UI-Bind-Schutz (`web_ui_bind_guard`) und die Remote-Auth-Bereitschaft.
 
@@ -266,17 +289,18 @@ GRANT pg_read_all_stats TO db2worm_backup;
 
 ### Wichtige Betriebsregeln kompakt erklärt
 
-- **UTC-Zeitpläne & Versatz:** Standardmäßig laufen tägliche `FULL`-Backups um `01:05 UTC`, `LOG`-Backups alle `10` Min. um `+5` Min. versetzt (`:05, :15, :25, :35, :45, :55` — vermeidet `:00`-Lastspitzen) und `DIFF`-Backups alle `4` Std. zwischen `05:00–21:00` zur Minute `:05`. Die Web-UI zeigt beim Bearbeiten live die exakten Uhrzeiten.
+- **Zeitpläne, Versatz & Zeitzone:** Standardmäßig laufen tägliche `FULL`-Backups um `01:05`, `LOG`-Backups alle `10` Min. um `+5` Min. versetzt (`:05, :15, :25, :35, :45, :55`, vermeidet `:00`-Lastspitzen) und `DIFF`-Backups alle `4` Std. zwischen `05:00–21:00` zur Minute `:05`. Neue Installationen planen in der Zeitzone des Servers (`schedule_time_basis = "local"`), sodass eine nächtliche Sicherung auch nach der Zeitumstellung zur gleichen Ortszeit läuft. Bestehende Installationen behalten ihre UTC-Zeitpläne (`"utc"`), bis du auf der Seite **Backup-Jobs** auf **Auf Ortszeit umstellen** klickst; die heutigen Laufzeiten bleiben dabei gleich. Felder mit der Endung `_utc` in `db2worm.toml` richten sich nach `schedule_time_basis`. Logs und Dateinamen nutzen immer UTC.
+- **LOG-Sicherungen neben langen Jobs:** Große Jobs (`FULL`, `DIFF`, Restore-Tests) laufen nacheinander. `LOG`-Sicherungen und Notfall-Wiederherstellungen haben eigene Spuren und warten nicht mehr darauf. Nur das `LOG` der Datenbank, deren `FULL` gerade läuft, wartet und folgt direkt danach.
 - **Verankerung mehrwöchiger Zeitpläne (`full_interval_hours > 168`):** Wenn `days_of_month` leer und `first_full_start_utc` nicht gesetzt ist, verankert DB2WORM mehrwöchige Vielfache von 7 Tagen (z. B. `336h` alle 2 Wochen) mit eingeschränkten `run_weekdays` (z. B. `[Di]`) automatisch am **ersten erlaubten Wochentag** der Epochenwoche `1970-01-05` (Montag = Tag 4, Dienstag = Tag 5 usw.) statt pauschal am Montag — so läuft `336h` + `[Di]` zuverlässig jeden zweiten Dienstag. Setze **`first_full_start_utc`** explizit, um eine bestimmte Startwoche bzw. Gerade/Ungerade-Wochenphase festzulegen.
 - **WORM-Sperre vs. Aufbewahrung vs. Kontingent (mit 7-Tage-Testordner starten!):** Dein **NAS (Synology WriteOnce) bzw. S3 Object Lock** setzt die Unveränderlichkeit physisch durch (`worm_lock_days` spiegelt diese Frist). `retention_days` (`>= worm_lock_days`) bereinigt **entsperrte, abgelaufene** Ketten erst nach einer neueren intakten Kette. `quota_gb` steuert Resttage-Prognose und Kapazitätswarnungen. Da jedes hochgeladene Archiv bis zum Ablauf der WORM-Sperre unlöschbar bleibt (z. B. `60 GiB` komprimiert × `30` Tage = `~1,8 TiB`), **starte den Ersttest unbedingt in einem separaten Test-Ordner mit kurzer Sperrfrist (z. B. 7 Tage)**, bevor du auf den finalen 30-Tage-Ordner wechselst. DB2WORM berechnet den voraussichtlich gesperrten WORM-Speicher bereits vor dem Speichern von Backup-Jobs, beim Verschärfen von Sperrfrist/Kontingent und beim Moduswechsel (sowie im Dashboard und in `db2wormd doctor`) und verlangt ab `>= 50 %` des freien Kontingents eine ausdrückliche Bestätigung.
-- **Opt-in-Restore-Tests schützen Produktivserver, Plattenplatz & Fremd-DBs:** Wöchentliche Restore-Tests sind standardmäßig **deaktiviert (`restore_test_enabled = false`)**, damit Neuinstallationen niemals unangekündigt `RESTORE` + `DBCC CHECKDB`-Last auf dem Produktivserver auslösen. Ohne dedizierten Standby-Server unter *Restore & Mirror* (und ohne ausdrückliches Opt-in über `allow_restore_test_on_source_server = true` unter *Backup-Jobs* / *Einstellungen*) erfolgt ausschließlich eine **Archiv-/SHA-256- und Entschlüsselungsprüfung** — es gibt keinen stillen Fallback auf den Produktivserver. Vor jedem Download und vor `RESTORE` prüft DB2WORM sowohl den benötigten lokalen Staging-Platz als auch die freien SQL-Server-Daten-/Log-Volumes (`RESTORE FILELISTONLY` `Size` + `sys.dm_os_volume_stats` + konfigurierte Reserve), spielt isoliert als **`<db>_RestoreTest`** (bzw. **`*_DB2WORM_Check`** auf dem Warm-Standby) ein, löscht bestehende `<db>_RestoreTest`-DBs nur bei nachgewiesener DB2WORM-Eigentümerschaft (`owned_restore_test_dbs.json` + `DB2WORM_MANAGED_RESTORE_TEST`-Marker) und räumt die temporäre Test-DB direkt danach wieder auf.
+- **Opt-in-Restore-Tests schützen Produktivserver, Plattenplatz & Fremd-DBs:** Wöchentliche Restore-Tests sind standardmäßig **deaktiviert (`restore_test_enabled = false`)**, damit Neuinstallationen niemals unangekündigt `RESTORE` + `DBCC CHECKDB`-Last auf dem Produktivserver auslösen. Ohne dedizierten Standby-Server unter *Ersatzserver* (und ohne ausdrückliches Opt-in über `allow_restore_test_on_source_server = true` unter *Backup-Jobs* / *Einstellungen*) erfolgt ausschließlich eine **Archiv-/SHA-256- und Entschlüsselungsprüfung** — es gibt keinen stillen Fallback auf den Produktivserver. Vor jedem Download und vor `RESTORE` prüft DB2WORM sowohl den benötigten lokalen Staging-Platz als auch die freien SQL-Server-Daten-/Log-Volumes (`RESTORE FILELISTONLY` `Size` + `sys.dm_os_volume_stats` + konfigurierte Reserve), spielt isoliert als **`<db>_RestoreTest`** (bzw. **`*_DB2WORM_Check`** auf dem Warm-Standby) ein, löscht bestehende `<db>_RestoreTest`-DBs nur bei nachgewiesener DB2WORM-Eigentümerschaft (`owned_restore_test_dbs.json` + `DB2WORM_MANAGED_RESTORE_TEST`-Marker) und räumt die temporäre Test-DB direkt danach wieder auf.
 - **Optionale Verschlüsselung & Push-Alarme:** `encrypt_archives = true` als Standard (optional abwählbar; 7-Zip AES-256 `-mhe=on` oder ZIP AES-256). **Dein `DB2WORM_7Z_PASSWORD` selbst ist dein Wiederherstellungsschlüssel** — unbedingt außerhalb des Servers sichern. Unterstützt natives **Telegram-Bot-Push** (`[notify.telegram]` + `DB2WORM_TELEGRAM_BOT_TOKEN` im Tresor), **Webhooks**, **Dead-Man's-Switch (`PING_URL`)** und optionales **SMTP** inkl. Live-Test-Buttons. Wenn du das Passwort änderst, bleibt das bisherige als `<KEY>_PREVIOUS_<n>` für vorhandene Backups im Tresor; bewahre beide auch außerhalb des Servers auf.
 - **Wiederherstellung erhaltener LOG-Staging-Ordner (`ATTENTION_REQUIRED_LOG_COMMITTED.txt`):** Schlägt `RESTORE VERIFYONLY`, das Lesen von Header/Dateiliste oder `fs::metadata` **nach** einem regulären MS-SQL-`BACKUP LOG` (oder einem Timeout nach Versand) fehl, hat SQL Server den Protokollbereich bereits zur Wiederverwendung freigegeben. DB2WORM bewahrt `<data_dir>/staging/<op>_<db>_<id>/` samt `ATTENTION_REQUIRED_LOG_COMMITTED.txt` und Audit-Ereignis `backup.log_preserved_after_post_backup_failure` bewusst auf und reiht ihn **nicht** automatisch in `pending_uploads` ein (Prüf- oder LSN-Metadaten fehlen). **Vorgehen:** (1) `ATTENTION_REQUIRED_LOG_COMMITTED.txt` und Audit-Log auf Pfad und Fehlerursache prüfen, (2) die `.trn`-Datei manuell mit `RESTORE HEADERONLY` / `RESTORE VERIFYONLY` testen — ist sie intakt, extern sichern oder behalten, bis ein neues `FULL`-Backup erfolgreich ist (Löschen erzeugt sonst eine LSN-Lücke), (3) den Staging-Ordner erst löschen, wenn die `.trn`-Datei extern gesichert oder durch ein verifiziertes `FULL`-Backup abgelöst wurde.
 - **Wiederherstellung nach blockiertem `.part`-Schutzschalter (`--override-stuck-part-breaker`):** Um zu verhindern, dass eine zu kurze NAS-WORM-Karenzzeit oder eine Fehlerschleife den unveränderlichen Speicher mit nicht umbenennbaren `.part`-Dateien füllt, stoppt DB2WORM `FULL`- und `DIFF`-Uploads in einen Zielordner ab `>= 3` verbliebenen `.part`-Dateien mit zusammen mindestens `10 GiB` (`CircuitBreakerTripped`); `LOG`-Uploads werden nie blockiert, damit die Log-Kette vollständig bleibt. Sind diese `.part`-Dateien bis zum Ablauf der Sperrfrist physisch WORM-gesperrt und die Ursache wurde behoben (ausreichend freies NAS-Kontingent, stabile Verbindung, WORM-Karenzzeit geprüft), lässt sich ein manueller Lauf gezielt per CLI freigeben: `db2wormd run-once --config db2worm.toml --action <full|diff|log> --override-stuck-part-breaker` (gilt sowohl für `pending_uploads`-Replays als auch für das neue Backup). Vorab immer den freien NAS-Speicher prüfen.
 - **Fail-Closed-Schutz beim Warm-Standby (`standby_state.json` & `ONLINE`-Sperre):** Im Modus `no_recovery` / `standby` verweigert DB2WORM automatische `WITH REPLACE`-Neuaufbauten auf **jeder** `ONLINE`-Zieldatenbank (auch ohne gespeicherten Zustand) und bricht ohne Änderung an Datenbank oder Datei ab, sobald `standby_state.json` existiert, aber nicht lesbar oder ungültig ist (z. B. Sperre, fehlende Rechte oder defektes JSON). **Vorgehen:** Rechte prüfen bzw. `<data_dir>/standby_state.json` reparieren/wiederherstellen (inkl. `promoted_at_utc`-Markierungen hochgestufter Datenbanken), erst danach Sync oder Promote erneut starten.
 - **Sicherer Live-Job-Abbruch & Point-of-No-Return-Schutz:** Wartende oder laufende Backup-, Restore-Test-, Warm-Standby- und Disaster-Recovery-Jobs lassen sich unter **Backup-Jobs -> Live-Aktivität** (`/backup-jobs`), direkt in der Live-Statusbox der `/setup`-Assistenten oder per `POST /api/jobs/{operation_id}/cancel` sauber abbrechen. Während **Warteschlange (`queued`)**, **WORM-Scan (`reconstructing`)**, **Download (`downloading`)**, **SHA-256-Prüfung (`verifying`)**, **7-Zip-Entpacken (`extracting`)** sowie vorab abbrechbaren `COPY_ONLY`/`DIFF`/PostgreSQL-Backup-Phasen beendet DB2WORM laufende `7z`-Kindprozesse sofort und räumt alle temporären Download-/Staging-Ordner rückstandsfrei auf, ohne Fehlalarme oder `standby_state.json` zu verfälschen. Sobald ein atomarer **Point of No Return** beginnt — reguläres MS-SQL-`BACKUP LOG` (`active_log`), abgeschlossenes reguläres MS-SQL-`FULL` (`committed_regular_full`), WORM-Upload (`uploading`) oder Datenbank-Commit (`restore_committing`: Session-Trennung, `RESTORE DATABASE`, `pg_restore` bzw. `DBCC CHECKDB` + Test-DB-Bereinigung) — wechselt die Oberfläche auf das **Point of No Return**-Badge und `POST /api/jobs/{operation_id}/cancel` antwortet mit `409 Conflict` (`[E_CANCEL_POINT_OF_NO_RETURN]`), damit weder LSN-Ketten noch Zieldatenbanken in einem inkonsistenten Zustand (`RESTORING`) zurückbleiben. Bei Warm-Standby-Tasks wird die Sperre direkt nach dem Commit von **Spur 1** (Standby-Synchronisation) wieder aufgehoben, sodass sich das Staging von **Spur 2** (`DBCC CHECKDB`) vor dem Start der isolierten Prüf-Wiederherstellung (sowie Wildcard-`*`-Tasks zwischen zwei Datenbanken) weiterhin sicher abbrechen lässt, ohne den bereits gespeicherten Standby-Cursor zu beschädigen.
 - **Sequenzielle Abarbeitung, sofortige Freigabe der Original-Backup-Datei, Multi-Stream-SMB3, Resume & Live-A/B-Benchmark:** Mehrdatenbank-Jobs sichern immer **eine Datenbank vollständig nach der anderen** (Backup → 7-Zip/ZIP/LZLab → Integritätsprüfung + SHA-256 → WORM-Upload → Remote-Prüfung → Aufräumen → nächste DB). Sobald Archivierung, Integritätsprüfung, SHA-256-Hashing und (bei geschützten Commits) das `pending_uploads`-Journal gesichert sind, **löscht DB2WORM die rohe Originaldatei (`.bak`/`.trn`/`.dump` + Sidecars) sofort noch vor dem WORM-Upload**, sodass während langsamer Netzwerk-Uploads nur das kompakte Archiv lokalen Plattenplatz belegt. SMB3-Uploads nutzen **Adaptives Large-MTU (`64 KiB`-Warmup → 5-s-Credit-Probe → `256 KiB–1 MiB`, `<= 16 MiB`-Fenster, `credits_backlog = 256`, `120 s` Timeout)**, **Multi-Core-Write-Worker**, **Multi-Stream-SMB3 (`storage.smb_parallel_streams = 1..=4`, Standard `2` ab `8 MiB`)**, Leaf-First-`ensure_dir` sowie **automatisches `.part`-Resume** (`3×` Reconnect mit byte-exakter 64-KiB-Tail-Prüfung). Während Uploads oder Remote-Prüfungen laufen (inklusive `pending_uploads`-Replays), zeigen **Dashboard** und **Backup-Jobs -> Live-Aktivität** eine barrierefreie `<progress>`-Leiste mit übertragenen Bytes, Prozentwert, rollendem Durchsatz (`MB/s` + `Mbit/s`), ETA, **Tailscale `Direct`- vs. `DERP-Relay`-Erkennung** (auch in `db2wormd doctor`) sowie einem automatischen **Stockend (`>= 30 s`)**-Hinweis. Unter **Einstellungen -> Zielspeicher & Netzwerk** lassen sich `storage.smb_parallel_streams`, `storage.smb_adaptive_large_mtu`, `storage.smb_transport_encryption = "auto_in_tailscale"` (abgesichert durch `tailscale_strict` + direkte Tailscale-IP) und `storage.remote_verify_mode = "size_and_manifest_only"` (empfohlen mit lokalem NAS-`db2worm-watch`; S3 prüft SHA-256 stets serverseitig) konfigurieren sowie ein integrierter **A/B-Upload-Speed-Benchmark** (`16 / 32 / 64 MiB` nicht-komprimierbare `.part`-Testdateien mit sofortiger Löschung ohne WORM-Lock) starten, der `64 KiB × 1` direkt gegen `Large-MTU × N` Streams auf dem gespeicherten Ziel vergleicht.
-- **Bereinigtes Support- & Diagnose-Paket (Web-UI & CLI):** Lade eine lesbare JSON-Diagnosedatei (`1–30` Tage, Standard `7` Tage) unter **Einstellungen -> Diagnose- & Support-Paket**, über die Toolbar im **Verlauf** (`GET /api/diagnostics/support-bundle?days=7`) oder headless via `db2wormd support-bundle --config db2worm.toml --days 7 --output db2worm-support.json` herunter. Enthält Systeminfos, bereinigte Konfiguration, Secret-Präsenzliste (niemals Werte), Live-`doctor`-Prüfungen, Daemon-Status, Backup-/Restore-/Standby-/Benchmark-Historie, Audit-Events und Service-/Ringbuffer-Logs — Passwörter, Tresor-Werte, Bot-Tokens, Auth-Header und Webhook-URLs werden entfernt, echte IPs (`IP_1`, `TS_IP_1`), Hostnamen (`HOST_1`), UNC-Freigaben (`SHARE_1`), Benutzer (`USER_1`), E-Mails (`EMAIL_1`) und Datenbanknamen (`DB_1`) konsistent pseudonymisiert.
+- **Bereinigtes Support- & Diagnose-Paket (Web-UI & CLI):** Lade eine lesbare JSON-Diagnosedatei (`1–30` Tage, Standard `7` Tage) unter **Einstellungen -> Diagnose- & Support-Paket**, über die Toolbar im **Verlauf** (`GET /api/diagnostics/support-bundle?days=7`) oder per Konsole mit `sudo db2worm support` (Linux) oder `db2wormd support-bundle --config db2worm.toml --days 7 --output db2worm-support.json` herunter. Enthält Systeminfos, bereinigte Konfiguration, Secret-Präsenzliste (niemals Werte), Live-`doctor`-Prüfungen, Daemon-Status, Backup-/Restore-/Standby-/Benchmark-Historie, Audit-Events und Service-/Ringbuffer-Logs — Passwörter, Tresor-Werte, Bot-Tokens, Auth-Header und Webhook-URLs werden entfernt, echte IPs (`IP_1`, `TS_IP_1`), Hostnamen (`HOST_1`), UNC-Freigaben (`SHARE_1`), Benutzer (`USER_1`), E-Mails (`EMAIL_1`) und Datenbanknamen (`DB_1`) konsistent pseudonymisiert.
 - **Offline-Notfallblatt, Recovery-Key-Verifier, Prometheus `/metrics` & Backup-Ketten-/WORM-Sperrfrist-Übersicht:** Exportiere ein druckbares HTML5- oder Markdown-Notfallblatt ohne Klartext-Passwörter (mit 12-stelligen SHA-256-Key-Check-Fingerprints, exakten WORM-Sperrfristen je Datenbank, S3-CA-Zertifikats-Hinweisen, PostgreSQL-PITR-Anleitung für `restore-pitr.{sh,ps1}` und fertigen `db2worm-restore prepare`-Befehlen) per `db2wormd recovery-sheet --config db2worm.toml --lang de --format html --output notfallblatt.html` oder direkt auf `/restore` & `/history` (`/export/recovery-sheet.{html,md}`). Prüfe dein extern im Passwortmanager gesichertes Archiv-Passwort (`DB2WORM_7Z_PASSWORD`) direkt in **Einstellungen** oder **Assistent 1** rein im Arbeitsspeicher gegen den aktiven Tresorschlüssel (`POST /api/secrets/verify-fingerprint`, ohne Logging/Persistenz). Über `GET /metrics` (geschützt durch den bestehenden Loopback-/`DB2WORM_ADMIN_TOKEN`-Schutz) liefert `db2wormd` schreibgeschützte Prometheus-/OpenMetrics-Metriken (`db2worm_up`, Speicherbelegung/Quota, RPO-Lag, `db2worm_database_worm_lock_until_timestamp_seconds`, Restore-Tests, Standby-CHECKDB sowie optionalen NAS-/S3-Watcher-Status inkl. Problem- und WORM-Archiv-Zähler). Auf `/restore` zeigt die Ketten-Übersicht alle FULL-Generationen mit DIFF/LOG-Anzahl, Speicheranteil, LSN-Lückenprüfung und exaktem objektbezogenem Ablaufdatum der WORM-Sperrfrist.
 - **Automatischer `db2worm.toml`-Konfigurationsverlauf & 1-Klick-Rollback:** Vor jeder Speicherung über die Weboberfläche sichert DB2WORM automatisch bis zu 10 validierte Stände von `db2worm.toml` unter `<data_dir>/config_history/` (restriktive Dateirechte, ohne Klartext-Passwörter) mit bereinigter Diff-Vorschau und umkehrbarem 1-Klick-Rollback unter **Einstellungen -> Konfigurationsverlauf** sowie Notfall-CLI-Befehlen (`db2wormd config history`, `db2wormd config rollback [--id <id>]`), die selbst bei einer manuell beschädigten `db2worm.toml` funktionieren.
 - **PostgreSQL Atomarer Hotspare-Swap (`amcheck`) & Opt-in Physisches `pg_basebackup` + WAL-PITR:** PostgreSQL-Hotspare-Aufgaben spielen logische `pg_dump`-Backups zuerst in eine isolierte Staging-DB (`<target>_db2worm_stage`) ein, prüfen Integrität (`pg_restore --exit-on-error` + `pg_class` + optionales `amcheck` `bt_index_check`) und schalten erst danach per atomarem `ALTER DATABASE RENAME` um — schlägt ein Restore fehl, bleibt der aktive Hotspare unterbrechungsfrei online. Wer kontinuierliche, sekundengenaue Cluster-Wiederherstellung benötigt (neben dem Standard `pg_backup_mode = "logical_dump"`), wählt direkt in **Backup-Jobs** (`/backup-jobs`) oder **Setup-Assistent 1** (`/setup`) **Physisches PITR (`pg_backup_mode = "physical_base_and_wal"`)**: Nach einem Failover beim Task **Notfall-Failover** drücken: Danach fasst keine Synchronisation die Datenbank mehr an. Eine Synchronisation weigert sich außerdem, einen beschriebenen Mirror oder eine nicht von DB2WORM angelegte Datenbank zu ersetzen.
@@ -308,6 +332,7 @@ cargo run -p db2worm-lab -- --scenario healthy-backup --lang de
   <img src="docs/assets/ui-dev-lab.png" alt="DB2WORM Interaktives Dev- und QA-Labor Steuerpult mit Live-Notification-Sink" width="100%" />
 </p>
 
+- **Browsertests:** `tests/ui/test_web_ui.py` startet diese Szenarien und prüft Ampel, Assistenten, Einstellungen und Anmeldung in Chrome, in beiden Sprachen und in Handybreite. Die CI führt sie bei jeder Änderung aus.
 - **9 Ein-Klick-Szenario-Presets:** `fresh-install`, `healthy-backup` (inkl. vorbereiteter `config_history/`, S3-/NAS-`watcher_status.json`, exakter + Legacy-`~`-WORM-Sperrketten sowie Demo-Archivpasswort-Hinweis für den Recovery-Key-Verifier), `broken-chain-alert`, `hotspare-standby`, `disaster-recovery`, `remote-auth-login`, `multi-server-enterprise`, `windows-prod-safe-onboarding` (sicherer `TEST`-Modus mit `COPY_ONLY FULL` für einen produktiven Windows SQL Server auf schreibgeschütztem WORM-Speicher) und `pg-physical-pitr` (clusterweites PostgreSQL-17-`pg_basebackup` + lückenlose WAL-Segmente + `.backup`-History zum Live-Testen von `STOPAT`, `archive_command`, Notfallblatt & `/metrics`; live in isolierten Temp-Sandboxen ohne Neustart umschaltbar).
 - **Live-Event-Simulatoren & Sink:** Injiziert konsistente `FULL`/`DIFF`/`LOG`-Archive, LSN-Sprünge, schreibgeschützte WORM-`.7z.part`-Dateien, `CHECKDB`-PASS/FAIL-Tests, Warm-Standby-Zustände, simulierte Live-Übertragungen (`direct` / `derp` / `stalled` / `download` mit echtem Fortschrittsbalken, Transport-Badges & Abbruch) und echte `db2worm-notify`-Alarme in einen Live-Webhook-/Telegram-/DMS-Inspektor samt live gerenderter `db2wormd status`-Ausgabe (`en`/`de`) und vorbelegter Upload-Benchmark-Historie.
 

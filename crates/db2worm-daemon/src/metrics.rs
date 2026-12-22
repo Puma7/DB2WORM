@@ -586,6 +586,12 @@ mod tests {
                 alert_decision: "send_new_alert".to_string(),
             }),
             next_runs: vec![],
+            health: crate::health_verdict::HealthVerdict {
+                level: crate::health_verdict::HealthLevel::Ok,
+                headline: String::new(),
+                detail: String::new(),
+                findings: vec![],
+            },
         };
 
         let mut sb = StandbyStateStore::default();

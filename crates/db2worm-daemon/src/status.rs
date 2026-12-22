@@ -13,15 +13,22 @@ use serde::{Deserialize, Serialize};
 use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
 use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopback_bind};
 use crate::config_history::list_config_snapshots;
-use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space, next_job_action_after};
+use crate::executor::load_observed_worm_level;
+use crate::health_verdict::{
+    HealthFacts, HealthLevel, HealthVerdict, judge_health, relays_nas_traffic, worm_probe_missing,
+};
+use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space};
+use crate::local_time::DisplayClock;
 use crate::pipeline::{
     ObservedTailscaleLinkState, UploadBenchmarkStore, list_pending_uploads,
     load_observed_tailscale_link_state_for_config,
 };
-use crate::scheduler::{ScheduledAction, next_due_action_after};
+use crate::schedule_clock::{next_job_run, next_run};
+use crate::scheduler::ScheduledAction;
 use crate::secrets::{SecretSource, resolve_admin_token_with};
-use crate::standby::StandbyStateStore;
+use crate::standby::{StandbyStateStore, collect_host_health_snapshot};
 use crate::{is_tailscale_bind, validate_bind_addr_for_profile};
+use db2worm_notify::AlertState;
 
 /// Default filename written by the optional `db2worm-watch` auditor (`--state-dir`).
 pub const WATCHER_STATUS_FILENAME: &str = "watcher_status.json";
@@ -514,7 +521,8 @@ pub fn compute_next_runs(cfg: &DaemonConfig, now_utc: DateTime<Utc>) -> Vec<Stat
             if let Some((ts, act)) = candidate_actions
                 .iter()
                 .filter_map(|&a| {
-                    next_job_action_after(&job.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
+                    next_job_run(&job.schedule, cfg.mode, a, cfg.schedule_clock(), now_utc)
+                        .map(|t| (t, a))
                 })
                 .min_by_key(|(t, _)| *t)
             {
@@ -530,7 +538,8 @@ pub fn compute_next_runs(cfg: &DaemonConfig, now_utc: DateTime<Utc>) -> Vec<Stat
             && let Some((ts, act)) = candidate_actions
                 .iter()
                 .filter_map(|&a| {
-                    next_due_action_after(&cfg.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
+                    next_run(&cfg.schedule, cfg.mode, a, cfg.schedule_clock(), now_utc)
+                        .map(|t| (t, a))
                 })
                 .min_by_key(|(t, _)| *t)
         {
@@ -589,6 +598,8 @@ pub struct DaemonStatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher_status: Option<WatcherStatusSnapshot>,
     pub next_runs: Vec<StatusNextRun>,
+    /// The same verdict as the status light in the web UI.
+    pub health: HealthVerdict,
 }
 
 /// Collects a complete headless operational status snapshot from `cfg`, `catalog.db`,
@@ -631,14 +642,16 @@ pub fn collect_daemon_status_from_store<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let (summaries, active_backup_count, storage_used_bytes, last_restore_test) =
+    let (summaries, on_target, active_backup_count, storage_used_bytes, last_restore_test) =
         if let Some(store) = catalog_store {
             let summaries = store.database_summaries()?;
+            // Backups on an earlier target do not protect the databases on this one.
+            let on_target = store.database_summaries_for_target(Some(&cfg.storage.target_id))?;
             let (cnt, used) = store.active_storage_totals()?;
             let last_rt = store.list_restore_tests(1)?.into_iter().next();
-            (summaries, cnt, used, last_rt)
+            (summaries, on_target, cnt, used, last_rt)
         } else {
-            (Vec::new(), 0, 0, None)
+            (Vec::new(), Vec::new(), 0, 0, None)
         };
 
     let (sb_state, standby_state_error) = match StandbyStateStore::load_checked(&cfg.data_dir) {
@@ -723,13 +736,37 @@ where
         .unwrap_or(0)
         .min(100) as u8;
 
+    let comp_benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
+    let worm_proj = estimate_daemon_worm_locked_space(cfg, None, catalog_store, &comp_benchmarks);
+    let watcher_status = load_watcher_status_snapshot(cfg);
+    let tailscale_link = load_observed_tailscale_link_state_for_config(cfg);
+    let host = collect_host_health_snapshot(cfg);
+    let health = judge_health(
+        cfg,
+        &HealthFacts {
+            summaries: &on_target,
+            alerts: &AlertState::load(&cfg.data_dir.join("daemon_alert_state.json"))
+                .unwrap_or_default(),
+            standby: &sb_state,
+            last_restore_test: last_restore_test.as_ref(),
+            watcher: watcher_status.as_ref(),
+            pending_uploads,
+            low_disk_gb: host.low_disk_gb(),
+            worm_over_quota: worm_proj.estimate.exceeds_total_quota,
+            relayed_nas_link: relays_nas_traffic(cfg, tailscale_link.as_ref()),
+            worm_probe_missing: worm_probe_missing(
+                cfg,
+                load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id),
+            ),
+            job_running: None,
+        },
+        now_utc,
+        locale,
+    );
     let databases = summaries
         .into_iter()
         .map(|s| summary_to_status_row(s, locale))
         .collect();
-
-    let comp_benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
-    let worm_proj = estimate_daemon_worm_locked_space(cfg, None, catalog_store, &comp_benchmarks);
     let worm_locked_estimate_bytes = worm_proj.estimate.estimated_locked_bytes;
     let smb_streaming = if cfg.storage.local_path.is_none()
         && cfg
@@ -825,7 +862,7 @@ where
         }
         .to_string(),
         tailscale_require_direct: cfg.tailscale_require_direct,
-        tailscale_link: load_observed_tailscale_link_state_for_config(cfg),
+        tailscale_link,
         admin_auth_source,
         storage_target,
         storage_used_bytes,
@@ -849,8 +886,9 @@ where
         s3_ca_cert_path,
         pg_physical_pitr_jobs,
         config_history_snapshots,
-        watcher_status: load_watcher_status_snapshot(cfg),
+        watcher_status,
         next_runs,
+        health,
     })
 }
 
@@ -876,11 +914,8 @@ fn summary_to_status_row(s: DatabaseSummary, locale: Locale) -> StatusDbRow {
     }
 }
 
-fn fmt_opt_ts(ts: Option<DateTime<Utc>>) -> String {
-    ts.map_or_else(
-        || "-".to_string(),
-        |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-    )
+fn fmt_opt_ts(clock: &DisplayClock, ts: Option<DateTime<Utc>>) -> String {
+    ts.map_or_else(|| "-".to_string(), |t| clock.minute(t))
 }
 
 /// Formats a byte count into a compact human-readable binary unit (`B`, `KiB`, `MiB`, `GiB`).
@@ -909,6 +944,7 @@ pub fn render_status_text(
     config_path: &Path,
     locale: Locale,
 ) -> String {
+    let clock = DisplayClock::for_zone(&report.timezone, locale);
     let is_de = locale == Locale::De;
     let mut out = String::with_capacity(1024);
     let _ = writeln!(
@@ -917,6 +953,21 @@ pub fn render_status_text(
         report.server_name, report.server_role, report.mode
     );
     let _ = writeln!(out, "{}", "=".repeat(72));
+    let sign = match report.health.level {
+        HealthLevel::Ok | HealthLevel::Hint => "OK",
+        HealthLevel::Warning => "!",
+        HealthLevel::Problem => "!!",
+    };
+    let _ = writeln!(out, "[{sign}] {}", report.health.headline);
+    if !report.health.detail.is_empty() {
+        let _ = writeln!(out, "     {}", report.health.detail);
+    }
+    // The headline already names the most urgent warning.
+    let named = usize::from(report.health.level >= HealthLevel::Warning);
+    for finding in report.health.findings.iter().skip(named) {
+        let _ = writeln!(out, "     - {}", finding.text);
+    }
+    let _ = writeln!(out);
     let _ = writeln!(
         out,
         "{:<18} {}",
@@ -999,7 +1050,7 @@ pub fn render_status_text(
             } else {
                 "FAIL"
             },
-            rt.tested_at_utc.format("%Y-%m-%d %H:%M UTC")
+            clock.minute(rt.tested_at_utc)
         );
     }
     if report.worm_locked_estimate_bytes > 0 {
@@ -1100,7 +1151,7 @@ pub fn render_status_text(
             ub.profile_b_mbit_per_sec,
             ub.speedup_factor,
             ub.diagnosis_code.as_deref().unwrap_or("ok"),
-            ub.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+            clock.minute(ub.created_at_utc)
         );
     }
     if let Some(ref cb) = report.latest_compression_benchmark {
@@ -1113,7 +1164,7 @@ pub fn render_status_text(
                 "Pack Benchmark:"
             },
             cb.recommended_label,
-            cb.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+            clock.minute(cb.created_at_utc)
         );
     }
     if let Some(ref ws) = report.watcher_status {
@@ -1139,7 +1190,7 @@ pub fn render_status_text(
             } else {
                 "degraded sidecars"
             },
-            ws.checked_at_utc.format("%Y-%m-%d %H:%M UTC")
+            clock.minute(ws.checked_at_utc)
         );
     }
     if report.enabled_standby_tasks > 0
@@ -1201,7 +1252,7 @@ pub fn render_status_text(
                     } else {
                         "locked until"
                     },
-                    until.format("%Y-%m-%d")
+                    clock.day(until)
                 ),
                 None => db.worm_level.clone(),
             };
@@ -1210,8 +1261,8 @@ pub fn render_status_text(
                 "{:<22} {:<10} {:<18} {:<18} {}",
                 display_name,
                 engine_col,
-                fmt_opt_ts(db.latest_full_utc),
-                fmt_opt_ts(db.recoverable_until_utc),
+                fmt_opt_ts(&clock, db.latest_full_utc),
+                fmt_opt_ts(&clock, db.recoverable_until_utc),
                 worm_col
             );
         }
@@ -1223,18 +1274,13 @@ pub fn render_status_text(
             out,
             "{}",
             if is_de {
-                "Nächste geplante Läufe (UTC):"
+                "Nächste geplante Läufe:"
             } else {
-                "Next Scheduled Runs (UTC):"
+                "Next Scheduled Runs:"
             }
         );
         for nr in report.next_runs.iter().take(5) {
-            let _ = writeln!(
-                out,
-                "  - {} -> {}",
-                nr.next_run_utc.format("%Y-%m-%d %H:%M UTC"),
-                nr.label
-            );
+            let _ = writeln!(out, "  - {} -> {}", clock.minute(nr.next_run_utc), nr.label);
         }
     }
 
@@ -1414,6 +1460,18 @@ mod tests {
         assert_eq!(report.storage_usage_percent, 2);
         assert!(!report.next_runs.is_empty());
 
+        // The verdict counts only backups on the storage target in use.
+        let verdict_on = |target: &str| {
+            let mut cfg = cfg.clone();
+            cfg.storage.target_id = target.to_string();
+            cfg.databases[0].host = "sql01".to_string();
+            let report = collect_daemon_status_with_env(&cfg, now, Locale::En, |_| None).unwrap();
+            assert_eq!(report.databases.len(), 1);
+            report.health.headline
+        };
+        assert!(!verdict_on("nas").contains("No backup yet"));
+        assert!(verdict_on("new-nas").contains("No backup yet of 'erp_prod'"));
+
         let en_text = render_status_text(&report, &dir.path().join("db2worm.toml"), Locale::En);
         assert!(en_text.contains("DB2WORM Status"));
         assert!(en_text.contains("erp_prod (mssql:sql01:1433:-:erp_prod)"));
@@ -1422,7 +1480,7 @@ mod tests {
 
         let de_text = render_status_text(&report, &dir.path().join("db2worm.toml"), Locale::De);
         assert!(de_text.contains("Konfiguration:"));
-        assert!(de_text.contains("Nächste geplante Läufe (UTC):"));
+        assert!(de_text.contains("Nächste geplante Läufe:"));
         assert!(de_text.contains("1 synchronisiert | 0 Fehler"));
         assert!(en_text.contains("1 synced | 0 errors"));
 
@@ -1526,7 +1584,10 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(4096), "4.0 KiB");
         assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.0 MiB");
-        assert_eq!(fmt_opt_ts(None), "-");
+        assert_eq!(
+            fmt_opt_ts(&DisplayClock::new(chrono_tz::Tz::UTC, Locale::En), None),
+            "-"
+        );
 
         bad_cfg.bind_addr = "100.64.0.5:8742".to_string();
         bad_cfg.storage.s3_endpoint = None;

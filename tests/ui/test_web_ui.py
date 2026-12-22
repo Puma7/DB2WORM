@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Browser tests of the real web UI, served with test data by db2worm-lab.
+
+    pip install -r tests/ui/requirements.txt
+    cargo build -p db2worm-lab
+    python3 tests/ui/test_web_ui.py
+
+Uses the installed Google Chrome; DB2WORM_UI_BROWSER names another Chromium binary.
+"""
+
+import os
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[2]
+LAB = Path(os.environ.get("DB2WORM_LAB_BIN", ROOT / "target" / "debug" / "db2worm-lab"))
+PAGES = ["/", "/backup-jobs", "/restore", "/standby", "/history", "/settings", "/setup"]
+LANGUAGES = ["en", "de"]
+DESKTOP = {"width": 1366, "height": 900}
+PHONE = {"width": 320, "height": 640}
+
+
+def free_ports():
+    with socket.socket() as a, socket.socket() as b:
+        a.bind(("127.0.0.1", 0))
+        b.bind(("127.0.0.1", 0))
+        return a.getsockname()[1], b.getsockname()[1]
+
+
+class LabTestCase(unittest.TestCase):
+    """Starts one lab scenario and one browser per test class."""
+
+    scenario = ""
+
+    @classmethod
+    def setUpClass(cls):
+        ui_port, lab_port = free_ports()
+        cls.base = f"http://127.0.0.1:{ui_port}"
+        log = tempfile.TemporaryFile()
+        cls.addClassCleanup(log.close)
+        lab = subprocess.Popen(
+            [LAB, "--scenario", cls.scenario, "--ui-port", str(ui_port), "--lab-port", str(lab_port)],
+            stdout=log,
+            stderr=log,
+        )
+        cls.addClassCleanup(lab.wait)
+        cls.addClassCleanup(lab.terminate)
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                urllib.request.urlopen(f"{cls.base}/health", timeout=2).close()
+                break
+            except OSError:
+                if lab.poll() is not None or time.monotonic() > deadline:
+                    log.seek(0)
+                    raise RuntimeError(f"db2worm-lab did not start:\n{log.read().decode()}") from None
+                time.sleep(0.1)
+
+        playwright = sync_playwright().start()
+        cls.addClassCleanup(playwright.stop)
+        binary = os.environ.get("DB2WORM_UI_BROWSER")
+        target = {"executable_path": binary} if binary else {"channel": "chrome"}
+        cls.browser = playwright.chromium.launch(**target)
+        cls.addClassCleanup(cls.browser.close)
+
+    def open(self, path, lang="en", viewport=DESKTOP, theme="light", status=200):
+        """Opens a page in a fresh browser session; any script error fails the test."""
+        context = self.browser.new_context(viewport=viewport)
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.set_default_timeout(10_000)
+        self.errors = []
+        page.on("pageerror", lambda e: self.errors.append(f"script error: {e}"))
+        page.on("console", lambda m: self.errors.append(m.text) if m.type == "error" else None)
+        path, _, anchor = path.partition("#")
+        query = "&" if "?" in path else "?"
+        url = f"{self.base}{path}{query}lang={lang}&theme={theme}" + (f"#{anchor}" if anchor else "")
+        response = page.goto(url)
+        self.assertEqual(response.status, status, url)
+        return page
+
+    def assert_clean(self, page):
+        # Background requests of the page start on load; give their handlers time to fail.
+        page.wait_for_load_state("load")
+        page.wait_for_timeout(300)
+        self.assertEqual(self.errors, [], page.url)
+
+
+class PageChecks:
+    """Checks that hold for every page, whatever the state of the installation."""
+
+    def test_every_page_loads_without_errors_and_fits_the_screen(self):
+        for path in PAGES:
+            for lang, theme, viewport in [
+                ("en", "light", DESKTOP),
+                ("de", "dark", DESKTOP),
+                ("de", "light", PHONE),
+            ]:
+                with self.subTest(path=path, lang=lang, width=viewport["width"]):
+                    page = self.open(path, lang, viewport, theme)
+                    self.assert_clean(page)
+                    html = page.locator("html")
+                    expect(html).to_have_attribute("lang", lang)
+                    expect(html).to_have_attribute("data-theme", theme)
+                    overflow = page.evaluate(
+                        "document.documentElement.scrollWidth - document.documentElement.clientWidth"
+                    )
+                    self.assertLessEqual(overflow, 0, "the page scrolls sideways")
+                    page.context.close()
+
+
+class HealthyBackupTests(PageChecks, LabTestCase):
+    scenario = "healthy-backup"
+
+    def test_status_light_is_green(self):
+        for lang, headline in {"en": "Everything is backed up until", "de": "Alles gesichert bis"}.items():
+            page = self.open("/", lang)
+            card = page.locator("#health-verdict")
+            expect(card).to_contain_text(headline)
+            expect(card).to_have_class("health-card health-ok")
+
+    def test_settings_show_one_area_and_links_open_the_right_one(self):
+        page = self.open("/settings")
+        areas = page.locator("[data-area]")
+        self.assertGreaterEqual(areas.count(), 4)
+        for name in ["databases", "storage", "alerts", "system"]:
+            page.locator(f"[data-area-tab={name}]").click()
+            shown = page.evaluate(
+                "[...document.querySelectorAll('[data-area]')]"
+                ".filter(e => e.checkVisibility()).map(e => e.dataset.area)"
+            )
+            self.assertEqual(set(shown), {name})
+        for anchor in ["section-retention", "section-cutover", "server_timezone"]:
+            with self.subTest(anchor=anchor):
+                expect(self.open(f"/settings#{anchor}").locator(f"#{anchor}")).to_be_in_viewport()
+
+    def test_hidden_invalid_field_is_brought_to_the_front(self):
+        page = self.open("/settings")
+        page.locator("[data-area-tab=storage]").click()
+        page.locator("#quota_gb").evaluate("e => { e.required = true; e.value = ''; }")
+        page.locator("[data-area-tab=system]").click()
+        page.locator("#section-appearance button[type=submit]").click()
+        expect(page.locator("#quota_gb")).to_be_focused()
+
+    def test_saved_settings_stay_and_confirm_in_the_chosen_language(self):
+        page = self.open("/settings", "de")
+        page.locator("[data-area-tab=storage]").click()
+        page.locator("#retention_days").fill("77")
+        page.locator("#section-retention button[type=submit]").click()
+        expect(page.locator(".alert-ok").first).to_contain_text("gespeichert")
+        expect(self.open("/settings", "de").locator("#retention_days")).to_have_value("77")
+
+    def test_job_can_be_renamed_in_the_short_form(self):
+        page = self.open("/backup-jobs", "de")
+        page.locator("a[href*='edit=']").first.click()
+        page.locator("#job_name").fill("Nachtsicherung")
+        page.locator("#job-editor-form button[type=submit]").first.click()
+        page.wait_for_load_state()
+        expect(page.get_by_text("Nachtsicherung").first).to_be_visible()
+        self.assert_clean(page)
+
+    def test_restore_page_leads_to_the_guided_restore(self):
+        page = self.open("/restore", "de")
+        page.locator("#restore-guided").click()
+        expect(page.locator("#wizard-disaster")).to_be_visible()
+        expect(page.locator("#setup-hub")).to_be_hidden()
+        self.assert_clean(page)
+
+
+class FreshInstallTests(PageChecks, LabTestCase):
+    scenario = "fresh-install"
+
+    def test_first_visit_shows_one_button_that_opens_the_setup(self):
+        for lang in LANGUAGES:
+            page = self.open("/", lang)
+            expect(page.locator("#health-verdict")).to_have_count(0)
+            page.locator("#start-setup").click()
+            expect(page.locator("#wizard-backup")).to_be_visible()
+            self.assert_clean(page)
+
+    def test_every_wizard_can_be_walked_forward_and_back(self):
+        for lang in LANGUAGES:
+            for name, prefix, steps in [("backup", "w1", 5), ("hotspare", "w2", 5), ("disaster", "w3", 4)]:
+                with self.subTest(wizard=name, lang=lang):
+                    page = self.open("/setup", lang)
+                    page.locator(f"#btn-launch-{name}-wizard").click()
+                    wizard = page.locator(f"#wizard-{name}")
+                    visible = wizard.locator(f".{prefix}-step:visible")
+                    for step in range(1, steps + 1):
+                        wizard.locator(f".wiz-step-chip[data-step='{step}']").click()
+                        expect(visible).to_have_count(1)
+                        expect(visible).to_have_attribute("data-step", str(step))
+                        expect(wizard.locator("[aria-current=step]")).to_have_attribute("data-step", str(step))
+                    for step in range(steps - 1, 0, -1):
+                        wizard.locator(f"[onclick='step{prefix.upper()}(-1)']:visible").first.click()
+                        expect(visible).to_have_attribute("data-step", str(step))
+                    self.assert_clean(page)
+                    page.context.close()
+
+
+class BrokenChainTests(PageChecks, LabTestCase):
+    scenario = "broken-chain-alert"
+
+    def test_status_light_is_red_and_offers_one_way_out(self):
+        for lang in LANGUAGES:
+            page = self.open("/", lang)
+            expect(page.locator("#health-verdict")).to_have_class("health-card health-err")
+            page.locator("#health-solve").click()
+            page.wait_for_load_state()
+            self.assert_clean(page)
+
+
+class StandbyTests(PageChecks, LabTestCase):
+    scenario = "hotspare-standby"
+
+    def test_takeover_needs_a_deliberate_second_step(self):
+        page = self.open("/standby", "de")
+        takeover = page.locator("details", has_text="Hauptserver ausgefallen").first
+        expect(takeover).to_be_visible()
+        self.assertIsNone(takeover.get_attribute("open"))
+
+
+class LoginTests(LabTestCase):
+    scenario = "remote-auth-login"
+
+    def test_login_is_required_and_leads_back_to_the_requested_page(self):
+        page = self.open("/history", "de", status=401)
+        page.locator("#token").fill("wrong-token-for-the-lab")
+        page.locator("button[type=submit]").click()
+        expect(page.locator("#token")).to_be_visible()
+        # The browser itself logs refused requests as console errors.
+        self.errors.clear()
+        page.locator("#token").fill("db2worm-lab-demo-token-2026")
+        page.locator("button[type=submit]").click()
+        expect(page.locator("header nav")).to_be_visible()
+        self.assertIn("/history", page.url)
+        self.assert_clean(page)
+
+
+# PageChecks has no lab of its own and LabTestCase no tests, so only the classes above run.
+
+if __name__ == "__main__":
+    unittest.main()

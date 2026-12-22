@@ -7,7 +7,8 @@ pub(super) async fn dashboard_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(&cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
 
     let now_utc = Utc::now();
     let since_epoch = (now_utc - chrono::Duration::days(FORECAST_WINDOW_DAYS)).timestamp();
@@ -26,6 +27,8 @@ pub(super) async fn dashboard_handler(
         watcher_snap,
         ts_link_state,
         observed_worm_level,
+        alerts,
+        pending_uploads,
     ) = tokio::task::spawn_blocking(move || {
         let benchmarks = CompressionBenchmarkStore::load(&cfg_bg.data_dir).unwrap_or_default();
         let target_scope = (!cfg_bg.storage.target_id.trim().is_empty())
@@ -33,7 +36,9 @@ pub(super) async fn dashboard_handler(
         let (summaries, samples, totals, last_test, worm_proj) =
             if let Ok(cat) = st_bg.catalog.lock() {
                 (
-                    st_bg.cached_database_summaries(&cat),
+                    // Backups on an earlier target do not protect the databases on this one. The
+                    // restore page still lists them.
+                    st_bg.cached_database_summaries(&cat, target_scope),
                     cat.list_forecast_samples_since(since_epoch)
                         .unwrap_or_default(),
                     cat.active_storage_totals_for_target(target_scope)
@@ -60,6 +65,9 @@ pub(super) async fn dashboard_handler(
         let ts_link_state = load_observed_tailscale_link_state_for_config(&cfg_bg);
         let observed_worm_level =
             load_observed_worm_level(&cfg_bg.data_dir, &cfg_bg.storage.target_id);
+        let alerts =
+            AlertState::load(&cfg_bg.data_dir.join("daemon_alert_state.json")).unwrap_or_default();
+        let pending_uploads = list_pending_uploads(&cfg_bg.data_dir, None).len();
         (
             summaries,
             samples,
@@ -72,6 +80,8 @@ pub(super) async fn dashboard_handler(
             watcher_snap,
             ts_link_state,
             observed_worm_level,
+            alerts,
+            pending_uploads,
         )
     })
     .await
@@ -88,6 +98,8 @@ pub(super) async fn dashboard_handler(
             None,
             None,
             WormProtectionLevel::Standard,
+            AlertState::default(),
+            0,
         )
     });
 
@@ -99,6 +111,28 @@ pub(super) async fn dashboard_handler(
         cfg.storage.retention_days,
         now_utc,
     );
+
+    let verdict = judge_health(
+        &cfg,
+        &HealthFacts {
+            summaries: &summaries,
+            alerts: &alerts,
+            standby: &sb_state,
+            last_restore_test: last_test.as_ref(),
+            watcher: watcher_snap.as_ref(),
+            pending_uploads,
+            low_disk_gb: host.low_disk_gb(),
+            // Locked archives that already lie on the NAS are part of this estimate, so it is
+            // compared with the whole quota.
+            worm_over_quota: worm_proj.estimate.exceeds_total_quota,
+            relayed_nas_link: relays_nas_traffic(&cfg, ts_link_state.as_ref()),
+            worm_probe_missing: worm_probe_missing(&cfg, observed_worm_level),
+            job_running: Some(state.coordinator.running_jobs_count() > 0),
+        },
+        now_utc,
+        locale,
+    );
+    let has_backup = summaries.iter().any(|s| s.latest_full_utc.is_some());
 
     // Include enabled configured databases that have zero backups yet so dashboard never hides uncovered sources (#9, #65, #103).
     let mut name_counts: std::collections::HashMap<(String, String), usize> =
@@ -150,7 +184,7 @@ pub(super) async fn dashboard_handler(
         }
     }
     // Also surface explicitly selected databases from enabled `[[jobs]]` so uncovered job DBs
-    // are never hidden from `latest_recoverable` (#40).
+    // are never hidden from the table (#40).
     for job in cfg.jobs.iter().filter(|j| j.enabled) {
         if job.selection_mode != DatabaseSelectionMode::Selected {
             continue;
@@ -196,37 +230,17 @@ pub(super) async fn dashboard_handler(
     }
     let all_summaries: Vec<_> = summary_by_key.into_values().collect();
 
-    // Report conservative minimum recoverable timestamp across all tracked DBs (never hide an uncovered DB behind max, #9)!
-    let latest_recoverable = if all_summaries.is_empty()
-        || all_summaries
-            .iter()
-            .any(|s| s.recoverable_until_utc.is_none())
-    {
-        "—".to_string()
+    // The forecast knows only the first backups; the retention estimate below it knows better.
+    let days_remaining = if worm_proj.estimate.exceeds_total_quota {
+        String::new()
     } else {
-        all_summaries
-            .iter()
-            .filter_map(|s| s.recoverable_until_utc)
-            .min()
-            .map_or_else(
-                || "—".to_string(),
-                |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-            )
+        forecast_label(forecast.estimated_days_remaining, locale)
     };
-
-    let days_remaining = match (forecast.estimated_days_remaining, locale) {
-        (Some(d), Locale::En) => format!("~{d} days left"),
-        (Some(d), Locale::De) => format!("~{d} Tage frei"),
-        (None, Locale::En) => "calculating".to_string(),
-        (None, Locale::De) => "wird berechnet".to_string(),
-    };
-
-    let last_restore_test = match last_test {
-        Some(t) if t.passed && t.checkdb_passed => format!("OK ({}s)", t.duration_secs),
-        Some(t) if t.is_archive_only() => t.result_label().to_string(),
-        Some(_) => "FAILED".to_string(),
-        None => "—".to_string(),
-    };
+    let last_restore_test_day = last_test
+        .as_ref()
+        .map(|t| clock.minute(t.tested_at_utc))
+        .unwrap_or_default();
+    let last_restore_test = restore_test_label(last_test.as_ref(), locale).to_string();
 
     let databases: Vec<DbRowView> = all_summaries
         .into_iter()
@@ -256,11 +270,22 @@ pub(super) async fn dashboard_handler(
                 name_url: percent_encode_query_value(&s.database_name),
                 engine_url: eng_str,
                 name: display_name,
-                latest_full: fmt_opt_time(s.latest_full_utc),
-                latest_diff: fmt_opt_time(s.latest_diff_utc),
-                latest_log: fmt_opt_time(s.latest_log_utc),
-                recoverable_until: fmt_opt_time(s.recoverable_until_utc),
-                worm_label: s.worm_level.label(locale).to_string(),
+                latest_full: fmt_opt_time(&clock, s.latest_full_utc),
+                latest_diff: fmt_opt_time(&clock, s.latest_diff_utc),
+                latest_log: fmt_opt_time(&clock, s.latest_log_utc),
+                recoverable_until: fmt_opt_time(&clock, s.recoverable_until_utc),
+                worm_label: match (s.worm_level, locale) {
+                    (WormProtectionLevel::Verified, Locale::De) => "Bestätigt",
+                    (WormProtectionLevel::Verified, Locale::En) => "Verified",
+                    (WormProtectionLevel::Configured, Locale::De) => "Eingerichtet",
+                    (WormProtectionLevel::Configured, Locale::En) => "Configured",
+                    (WormProtectionLevel::SnapshotProtected, Locale::De) => "Nur Snapshots",
+                    (WormProtectionLevel::SnapshotProtected, Locale::En) => "Snapshots only",
+                    (WormProtectionLevel::Standard, Locale::De) => "Nicht bestätigt",
+                    (WormProtectionLevel::Standard, Locale::En) => "Unconfirmed",
+                }
+                .to_string(),
+                worm_detail: s.worm_level.label(locale).to_string(),
                 worm_badge_class,
             }
         })
@@ -268,8 +293,6 @@ pub(super) async fn dashboard_handler(
 
     let nas_assessment = cfg.storage.vendor_profile.assess(locale);
     let is_hotspare = cfg.server.role == ServerRole::Hotspare;
-    let is_first_run =
-        cfg.databases.is_empty() && cfg.jobs.is_empty() && cfg.restore_tasks.is_empty();
     let enabled_restore_tasks = cfg.restore_tasks.iter().filter(|t| t.enabled).count();
     let enabled_task_ids: HashSet<String> = cfg
         .restore_tasks
@@ -288,6 +311,7 @@ pub(super) async fn dashboard_handler(
         })
         .count();
     let hotspare_last_sync = fmt_opt_time(
+        &clock,
         sb_state
             .entries
             .values()
@@ -313,35 +337,17 @@ pub(super) async fn dashboard_handler(
                 })
                 .max_by_key(|e| e.last_checkdb_utc)
         });
-    let (hotspare_last_checkdb, hotspare_checkdb_state) = match latest_checkdb_entry {
-        Some(e) if e.last_checkdb_passed == Some(true) => (
-            format!("OK ({})", fmt_opt_time(e.last_checkdb_utc)),
-            "ok".to_string(),
-        ),
-        Some(e) if e.last_checkdb_passed == Some(false) => (
-            format!("FAILED ({})", fmt_opt_time(e.last_checkdb_utc)),
-            "failed".to_string(),
-        ),
-        _ => ("—".to_string(), "unknown".to_string()),
-    };
+    let hotspare_last_checkdb = latest_checkdb_entry.map_or_else(
+        || "—".to_string(),
+        |e| fmt_opt_time(&clock, e.last_checkdb_utc),
+    );
+    let hotspare_checkdb_state = match latest_checkdb_entry.and_then(|e| e.last_checkdb_passed) {
+        Some(true) => "ok",
+        Some(false) => "failed",
+        None => "unknown",
+    }
+    .to_string();
 
-    let zero_db_warning = if is_hotspare {
-        if enabled_restore_tasks == 0 {
-            match locale {
-                Locale::En => "Hotspare Server role active, but 0 enabled Warm-Standby tasks are configured yet. Launch the Hotspare Wizard under Setup Wizards.".to_string(),
-                Locale::De => "Hotspare-Server-Rolle aktiv, aber noch kein aktiver Warm-Standby-Task konfiguriert. Starte den Hotspare-Assistenten unter Assistenten.".to_string(),
-            }
-        } else {
-            String::new()
-        }
-    } else if !cfg.databases.iter().any(|d| d.enabled) && !cfg.jobs.iter().any(|j| j.enabled) {
-        match locale {
-            Locale::En => "WARNING: Zero enabled databases configured (and no enabled backup jobs) — no scheduled backups are running. Add a target under Setup Wizards, Settings, or Backup Jobs.".to_string(),
-            Locale::De => "WARNUNG: Keine aktivierten Datenbanken konfiguriert (und keine aktiven Backup-Jobs) — es laufen keine geplanten Backups. Starte den Backup-Assistenten oder füge ein Ziel unter Einstellungen / Backup-Jobs hinzu.".to_string(),
-        }
-    } else {
-        String::new()
-    };
     let now_utc = Utc::now();
     let next_runs_summary = format_next_runs_summary(&cfg, now_utc, locale);
     let next_restore_test_summary = if cfg.server.role == ServerRole::Hotspare {
@@ -349,10 +355,11 @@ pub(super) async fn dashboard_handler(
     } else if cfg.jobs.iter().any(|j| j.enabled) {
         let mut earliest: Option<(chrono::DateTime<Utc>, String, RestoreTestTargetKind)> = None;
         for job in cfg.jobs.iter().filter(|j| j.enabled) {
-            if let Some(ts) = next_job_action_after(
+            if let Some(ts) = next_job_run(
                 &job.schedule,
                 cfg.mode,
                 ScheduledAction::RestoreTest,
+                cfg.schedule_clock(),
                 now_utc,
             ) {
                 let target_kind = describe_restore_test_target(&cfg, Some(job));
@@ -364,22 +371,23 @@ pub(super) async fn dashboard_handler(
         match earliest {
             Some((ts, job_name, kind)) => format!(
                 "{} ({job_name}) → {}",
-                ts.format("%Y-%m-%d %H:%M UTC"),
+                clock.minute(ts),
                 format_restore_test_target_label(&kind, locale),
             ),
             None => format_restore_test_target_label(&RestoreTestTargetKind::Disabled, locale),
         }
     } else {
         let target_kind = describe_restore_test_target(&cfg, None);
-        match next_due_action_after(
+        match next_run(
             &cfg.schedule,
             cfg.mode,
             ScheduledAction::RestoreTest,
+            cfg.schedule_clock(),
             now_utc,
         ) {
             Some(ts) => format!(
                 "{} → {}",
-                ts.format("%Y-%m-%d %H:%M UTC"),
+                clock.minute(ts),
                 format_restore_test_target_label(&target_kind, locale),
             ),
             None => format_restore_test_target_label(&target_kind, locale),
@@ -441,7 +449,7 @@ pub(super) async fn dashboard_handler(
             (
                 true,
                 ws.healthy,
-                ws.checked_at_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
+                clock.minute(ws.checked_at_utc),
                 ws.manifests_total,
                 ws.problems.len(),
                 ws.degraded_sidecars,
@@ -451,27 +459,7 @@ pub(super) async fn dashboard_handler(
         None => (false, true, String::new(), 0, 0, 0, String::new()),
     };
 
-    let tailscale_derp_active = cfg.network_profile == NetworkProfile::TailscaleStrict
-        && ts_link_state.as_ref().is_some_and(|s| s.is_relayed);
-    let tailscale_derp_region = ts_link_state
-        .as_ref()
-        .and_then(|s| s.derp_region.clone())
-        .unwrap_or_default();
-    let tailscale_link_label = ts_link_state
-        .as_ref()
-        .map(|s| s.link_mode_label.clone())
-        .unwrap_or_default();
-    let worm_probe_unconfirmed = matches!(
-        cfg.storage.vendor_profile,
-        NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UbiquitiUniFiEnas
-    ) && observed_worm_level == WormProtectionLevel::Standard;
-    let worm_vendor_label = match cfg.storage.vendor_profile {
-        NasVendorProfile::SynologyWriteOnce => "Synology WriteOnce",
-        NasVendorProfile::UbiquitiUniFiEnas => "UniFi ENAS WORM",
-        _ => "",
-    }
-    .to_string();
-
+    let (lang, theme) = (chrome.lang.clone(), chrome.theme.clone());
     let tmpl = DashboardTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -479,9 +467,11 @@ pub(super) async fn dashboard_handler(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
+        nav_standby: chrome.nav_standby,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         css_version: chrome.css_version,
@@ -496,18 +486,15 @@ pub(super) async fn dashboard_handler(
         kpi_databases: kpi_databases.to_string(),
         kpi_storage: kpi_storage.to_string(),
         kpi_restore_test: kpi_restore_test.to_string(),
-        latest_recoverable,
         storage_usage_pct: forecast.usage_percent,
         days_remaining,
         worm_lock_summary: format_worm_locked_space_summary(&worm_proj, locale),
-        worm_lock_warn: worm_proj.estimate.exceeds_warn_threshold,
-        worm_lock_over_quota: worm_proj.estimate.exceeds_free_quota,
         last_restore_test,
+        last_restore_test_day,
         heading_databases: heading_databases.to_string(),
         empty_databases: empty_databases.to_string(),
         heading_nas_guidance: heading_nas_guidance.to_string(),
         nas_guidance: nas_assessment.guidance,
-        zero_db_warning,
         next_runs_summary,
         next_restore_test_summary,
         databases,
@@ -516,7 +503,9 @@ pub(super) async fn dashboard_handler(
         jobs: build_job_summary_views(&cfg, locale),
         server_role: cfg.server.role.as_str().to_string(),
         is_hotspare,
-        is_first_run,
+        health: HealthView::new(verdict, &lang, &theme),
+        start_steps: start_steps(&cfg, has_backup, locale),
+        is_unused: cfg.is_unused() && !has_backup,
         hotspare_task_count: enabled_restore_tasks,
         hotspare_synced_count,
         hotspare_last_sync,
@@ -529,17 +518,71 @@ pub(super) async fn dashboard_handler(
         watcher_problems_count,
         watcher_degraded_sidecars,
         watcher_summary_detail,
-        tailscale_derp_active,
-        tailscale_derp_region,
-        tailscale_link_label,
-        tailscale_require_direct: cfg.tailscale_require_direct,
-        worm_probe_unconfirmed,
-        worm_vendor_label,
         csrf_token: state.csrf_token.clone(),
         auth_active: state.admin_token.is_some(),
     };
 
     render_template(tmpl)
+}
+
+/// Steps from an empty server to the first backup. Empty once a backup exists or on a server that
+/// only mirrors.
+fn start_steps(cfg: &DaemonConfig, has_backup: bool, locale: Locale) -> Vec<StartStepView> {
+    if has_backup || !cfg.restore_tasks.is_empty() || cfg.server.role == ServerRole::Hotspare {
+        return Vec::new();
+    }
+    let storage = &cfg.storage;
+    // A fresh configuration names an example share, which does not count.
+    let has_storage = storage.local_path.is_some()
+        || storage.s3_bucket.is_some()
+        || (storage.smb_unc.is_some()
+            && storage.smb_unc != crate::config::StorageTargetConfig::default().smb_unc);
+    let step = |done: bool, de: &str, en: &str| StartStepView {
+        done,
+        label: if locale == Locale::De { de } else { en }.to_string(),
+    };
+    vec![
+        step(
+            !cfg.connections.is_empty() || !cfg.databases.is_empty(),
+            "Datenbank-Server verbunden",
+            "Database server connected",
+        ),
+        step(has_storage, "Speicherziel festgelegt", "Storage chosen"),
+        step(
+            cfg.jobs.iter().any(|j| j.enabled) || cfg.databases.iter().any(|d| d.enabled),
+            "Sicherung geplant",
+            "Backup scheduled",
+        ),
+        step(false, "Erste Sicherung gelaufen", "First backup completed"),
+    ]
+}
+
+/// How long the storage quota lasts. Far-away dates are a rough guess, so they stay vague.
+fn forecast_label(days: Option<u64>, locale: Locale) -> String {
+    match (days, locale) {
+        (Some(d), Locale::En) if d > 3650 => "enough for more than 10 years".to_string(),
+        (Some(d), Locale::De) if d > 3650 => "reicht mehr als 10 Jahre".to_string(),
+        (Some(d), Locale::En) => format!("enough for about {d} days"),
+        (Some(d), Locale::De) => format!("reicht noch etwa {d} Tage"),
+        (None, Locale::En) => "forecast after the first backups".to_string(),
+        (None, Locale::De) => "Prognose nach den ersten Sicherungen".to_string(),
+    }
+}
+
+fn restore_test_label(
+    test: Option<&db2worm_catalog::RestoreTestRecord>,
+    locale: Locale,
+) -> &'static str {
+    match (test, locale) {
+        (None, Locale::En) => "Not run yet",
+        (None, Locale::De) => "Noch keiner",
+        (Some(t), Locale::En) if t.passed && t.checkdb_passed => "Passed",
+        (Some(t), Locale::De) if t.passed && t.checkdb_passed => "Bestanden",
+        (Some(t), Locale::En) if t.is_archive_only() => "Archive checked only",
+        (Some(t), Locale::De) if t.is_archive_only() => "Nur Archiv geprüft",
+        (Some(_), Locale::En) => "Failed",
+        (Some(_), Locale::De) => "Fehlgeschlagen",
+    }
 }
 
 pub(super) fn build_history_url(
@@ -630,7 +673,8 @@ pub(super) async fn history_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(&cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
     let search_query = params.q.clone().unwrap_or_default().trim().to_string();
     let parsed_outcome = parse_audit_outcome_filter(params.outcome.as_deref());
     let outcome_filter = parsed_outcome
@@ -695,7 +739,7 @@ pub(super) async fn history_handler(
                 ),
             };
             EventRowView {
-                time_utc: ev.timestamp_utc.format("%Y-%m-%d %H:%M:%S").to_string(),
+                time_utc: clock.format(ev.timestamp_utc, "%Y-%m-%d %H:%M:%S"),
                 operation_id: ev.operation_id.to_string(),
                 action: ev.action,
                 outcome: outcome.to_string(),
@@ -780,9 +824,11 @@ pub(super) async fn history_handler(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
+        nav_standby: chrome.nav_standby,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         css_version: chrome.css_version,
@@ -1256,5 +1302,43 @@ pub(super) async fn metrics_handler(
             );
             (StatusCode::INTERNAL_SERVER_ERROR, actionable.to_string()).into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forecast_stays_readable_for_tiny_backups() {
+        assert_eq!(
+            forecast_label(Some(178_956_969), Locale::De),
+            "reicht mehr als 10 Jahre"
+        );
+        assert_eq!(
+            forecast_label(Some(3650), Locale::En),
+            "enough for about 3650 days"
+        );
+    }
+
+    #[test]
+    fn start_steps_ignore_the_example_share_and_vanish_with_the_first_backup() {
+        let mut cfg = DaemonConfig::default();
+        let done = |cfg: &DaemonConfig| -> Vec<bool> {
+            start_steps(cfg, false, Locale::En)
+                .iter()
+                .map(|s| s.done)
+                .collect()
+        };
+        assert_eq!(done(&cfg), [false; 4]);
+        cfg.storage.smb_unc = Some(r"\\nas\backup".to_string());
+        cfg.jobs.push(BackupJobConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(done(&cfg), [false, true, true, false]);
+        assert!(start_steps(&cfg, true, Locale::En).is_empty());
+        cfg.server.role = ServerRole::Hotspare;
+        assert!(start_steps(&cfg, false, Locale::En).is_empty());
     }
 }

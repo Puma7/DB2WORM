@@ -10,6 +10,7 @@ pub(super) fn archive_format_slug(fmt: ArchiveFormat) -> &'static str {
 }
 
 pub(super) fn build_benchmark_record_views(
+    clock: &DisplayClock,
     records: &[CompressionBenchmarkRecord],
     locale: Locale,
 ) -> Vec<BenchmarkRecordView> {
@@ -89,7 +90,7 @@ pub(super) fn build_benchmark_record_views(
                 .collect();
             BenchmarkRecordView {
                 id: rec.id.to_string(),
-                created_utc: rec.created_at_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
+                created_utc: clock.minute(rec.created_at_utc),
                 server_name: rec.server_name.clone(),
                 seven_zip_version: rec.seven_zip_version.clone(),
                 seven_zip_sha256_prefix: rec.seven_zip_sha256_prefix.clone(),

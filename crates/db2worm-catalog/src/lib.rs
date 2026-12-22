@@ -1611,6 +1611,14 @@ mod tests {
             1
         );
 
+        for (target, found) in [
+            (Some("Synology-1"), 1),
+            (Some("new-nas"), 0),
+            (Some(" "), 1),
+        ] {
+            let scoped = store.database_summaries_for_target(target).unwrap();
+            assert_eq!(scoped.len(), found, "{target:?}");
+        }
         let summaries = store.database_summaries().unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].database_name, "eazybusiness");
