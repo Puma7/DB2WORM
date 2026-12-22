@@ -93,7 +93,9 @@ Click any real recovery point (`FULL`, `DIFF`, `LOG`, or exact-second `STOPAT`) 
   <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Point-in-Time Restore Timeline and Verified Chain" width="100%" />
 </p>
 
-### 5. Standby Server With Nightly `DBCC CHECKDB` (`/standby`)
+### 5. Standby Server With Automatic `DBCC CHECKDB` (`/standby`)
+
+Set it up on the second server (**Setup Wizards -> Set Up a Standby Server**), not on the main server. It looks into the storage by itself (every 10 minutes by default), fetches new backups with a read-only account, restores them and checks every new full backup. The two servers never connect to each other. If the main server stops delivering backups, the standby server raises an alert. The **Restore** page is for bringing back one state, once.
 
 Shows for every mirror how current it is and whether the last check passed. If the main server fails, the takeover (**Emergency Failover, `WITH RECOVERY`**) is behind a deliberate second step with a confirmation.
 
@@ -177,8 +179,8 @@ Designed to run 24/7 on busy production database servers without competing with 
 1. Download **`db2worm-*-windows-x64.msi`** (production Windows Service) or **`db2worm-*-windows-x64.zip`** (portable quick test) from [GitHub Releases](https://github.com/Puma7/DB2WORM/releases).
    - The **MSI** installs and starts the `DB2WORM` Windows Service (`DelayedAutoStart`), bundles build-time SHA-256 verified official 7-Zip `26.06`, creates Start Menu shortcuts, and opens `http://127.0.0.1:8742` at the end of interactive installs (silent `/qn` skips launching a browser).
    - The **Portable ZIP** requires no database to test your WORM NAS: extract and double-click **`Start-DB2WORM.cmd`**.
-2. Open **`http://127.0.0.1:8742/setup`** to follow one of the 3 guided wizards — or jump straight to **`/settings`** to store your NAS credentials in the encrypted Secret Vault and click **Send WORM Test File** + **Run WORM Probe**.
-3. Switch from `TEST` (`COPY_ONLY FULL`) to `PRODUCTION` (`FULL`/`DIFF`/`LOG`) via the top-bar badge, optionally opt in to scheduled weekly restore verification (recommended on a dedicated standby server), and check for SHA-256-verified updates anytime in **Settings -> Software Updates** (`Stable` or `Release Candidate` channel).
+2. Open **`http://127.0.0.1:8742/setup`** to follow one of the 3 guided wizards — or jump straight to **`/settings`** to store your NAS credentials in the encrypted Secret Vault and click **Check Protection Now**.
+3. Switch from `TEST` (`COPY_ONLY FULL`) to `PRODUCTION` (`FULL`/`DIFF`/`LOG`) via the top-bar badge or the setup page, optionally opt in to scheduled weekly restore verification (recommended on a dedicated standby server), and check for SHA-256-verified updates anytime in **Settings -> Software Updates** (`Stable` or `Release Candidate` channel).
 
 ### Option B — Headless Linux Server (`systemd`, Terminal `status` & Secure Remote Access)
 

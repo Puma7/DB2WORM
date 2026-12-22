@@ -55,8 +55,8 @@ pub(super) async fn save_settings_handler(
     if current.mode == OperatingMode::Test && candidate.mode == OperatingMode::Production {
         let msg = say!(
             ui_locale,
-            "Nicht gespeichert: Der Wechsel vom Test- in den Produktivbetrieb läuft über „Geführte Umstellung“ unter Datenbanken. Dort prüft DB2WORM zuerst eine Vollsicherung und das erste Protokoll (op={op_id}).",
-            "Rejected: Direct switch from Test to Production is blocked. Use the Guided Cutover workflow below so a verified regular FULL and first LOG succeed first (op={op_id})."
+            "Nicht gespeichert: Der Wechsel vom Test- in den Produktivbetrieb läuft über „Vom Testbetrieb zum Produktivbetrieb“ unter Datenbanken. Dort prüft DB2WORM zuerst eine Vollsicherung und das erste Protokoll (op={op_id}).",
+            "Rejected: Direct switch from Test to Production is blocked. Use “From Test to Production” under Databases, so that a verified regular FULL and first LOG succeed first (op={op_id})."
         );
         let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
         let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -4882,9 +4882,6 @@ pub(super) async fn worm_probe_action_handler(
         let _ = backend.close().await;
         let probe = probe_res?;
         let clamped = cfg.storage.vendor_profile.clamp_level(probe.detected_level);
-        // Persist observed WORM level for this target so subsequent backups reflect real probe state (#29).
-        save_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id, clamped);
-
         // If the vendor profile has a delayed auto-lock grace period (e.g. Synology 600s) and immediate
         // probe has not locked yet, schedule an asynchronous follow-up probe honoring the grace period (#29).
         let grace_secs = cfg
@@ -4893,15 +4890,22 @@ pub(super) async fn worm_probe_action_handler(
             .assess(cfg.locale)
             .recommended_autolock_secs
             .unwrap_or(0);
+        // Persist observed WORM level for this target so subsequent backups reflect real probe state (#29).
+        let may_lock_later = grace_secs > 0 && clamped == WormProtectionLevel::Standard;
+        if may_lock_later {
+            let recheck_at_utc = cfg.storage.local_path.is_none().then(|| {
+                Utc::now() + chrono::Duration::seconds(i64::try_from(grace_secs).unwrap_or(0))
+            });
+            save_early_worm_probe(&cfg.data_dir, &cfg.storage.target_id, recheck_at_utc);
+        } else {
+            save_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id, clamped);
+        }
         let probe_key = format!(
             "{}::{}",
             cfg.storage.target_id.trim().to_ascii_lowercase(),
             cfg.storage.subdir.trim().to_ascii_lowercase()
         );
-        let pending_grace = if grace_secs > 0
-            && cfg.storage.local_path.is_none()
-            && clamped == WormProtectionLevel::Standard
-        {
+        let pending_grace = if may_lock_later && cfg.storage.local_path.is_none() {
             let inserted = state
                 .active_worm_probes
                 .lock()
@@ -4971,9 +4975,22 @@ pub(super) async fn worm_probe_action_handler(
                     format!("Active WORM probe completed: {level:?}"),
                 ));
             }
-            let suffix = pending_grace
-                .map(|s| format!(" (delayed confirmation scheduled after {s}s auto-lock grace)"))
-                .unwrap_or_default();
+            let result_text = match pending_grace {
+                Some(secs) => {
+                    let minutes = secs.div_ceil(60);
+                    say!(
+                        ui_locale,
+                        "Löschschutz-Prüfung gestartet: Das NAS sperrt Dateien erst nach etwa {minutes} Minuten. DB2WORM prüft dann von selbst noch einmal und zeigt das Ergebnis in der Übersicht",
+                        "Deletion protection check started: the NAS locks files only after about {minutes} minutes. DB2WORM then checks again on its own and shows the result on the overview"
+                    )
+                }
+                None => say!(
+                    ui_locale,
+                    "Ergebnis der Löschschutz-Prüfung: {}",
+                    "WORM Probe Result: {}",
+                    level.label(ui_locale)
+                ),
+            };
             let warn_suffix = if warnings.is_empty() {
                 String::new()
             } else {
@@ -4984,12 +5001,7 @@ pub(super) async fn worm_probe_action_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                say!(
-                    ui_locale,
-                    "Ergebnis der Löschschutz-Prüfung: {}{suffix}{warn_suffix} (op={op_id}).",
-                    "WORM Probe Result: {}{suffix}{warn_suffix} (op={op_id}).",
-                    level.label(ui_locale)
-                ),
+                format!("{result_text}{warn_suffix} (op={op_id})."),
                 false,
             )
             .into_response()
@@ -5160,34 +5172,34 @@ pub(super) fn render_settings_page(
             "Settings",
             "Configured Database Targets",
             "Maintenance & Manual Actions",
-            "Quick Storage & WORM Test (No Database Required)",
-            "Select 'Air-Gapped Offline LAN' above if not using Tailscale, or set the matching Tailscale Target IP. For S3 Object Lock, set DB2WORM_S3_ACCESS_KEY and DB2WORM_S3_SECRET_KEY in your environment. Both buttons below share the optional one-time SMB password (kept in RAM only, never saved).",
-            "Guided Test -> Production Cutover",
+            "Check Deletion Protection",
+            "\"Test Storage Connection\" only shows that the storage is reachable. This check stores a small test file and tries to delete and overwrite it. If that fails, your backups are protected. Your backups are not touched.",
+            "From Test to Production",
             "Save Settings",
             "Add / Update Database",
             "Remove",
             "Run Backup Now",
             "Run Restore Test",
             "Reconstruct Catalog from NAS",
-            "Run WORM Probe",
-            "Send WORM Test File",
+            "Check Protection Now",
+            "Only Upload a Test File",
             "Activate Production Mode",
         ),
         Locale::De => (
             "Einstellungen",
             "Konfigurierte Datenbankziele",
             "Wartung & Manuelle Aktionen",
-            "Schnelltest: WORM-Testdatei & Probe (ohne Datenbank)",
-            "Ohne Tailscale oben 'Air-Gapped Offline LAN' wählen, sonst passende Tailscale Target IP eintragen. Für S3 Object Lock bitte DB2WORM_S3_ACCESS_KEY und DB2WORM_S3_SECRET_KEY als Umgebungsvariablen setzen. Beide Buttons unten nutzen das optionale Einmal-SMB-Passwort (nur im RAM, nie gespeichert).",
-            "Geführte Test -> Produktion-Umstellung",
+            "Löschschutz prüfen",
+            "Der Verbindungstest zeigt nur, dass der Speicher erreichbar ist. Diese Prüfung legt eine kleine Testdatei ab und versucht, sie zu löschen und zu überschreiben. Klappt das nicht, sind deine Sicherungen geschützt. Vorhandene Sicherungen bleiben unberührt.",
+            "Vom Testbetrieb zum Produktivbetrieb",
             "Einstellungen speichern",
             "Datenbank hinzufügen / aktualisieren",
             "Entfernen",
             "Backup jetzt starten",
             "Restore-Test starten",
             "Katalog vom NAS rekonstruieren",
-            "WORM-Probe ausführen",
-            "WORM-Testdatei senden",
+            "Schutz jetzt prüfen",
+            "Nur Testdatei hochladen",
             "Produktionsbetrieb aktivieren",
         ),
     };

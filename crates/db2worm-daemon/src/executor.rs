@@ -168,6 +168,13 @@ pub struct WormProbeState {
     pub target_id: String,
     pub observed_level: WormProtectionLevel,
     pub probed_at_utc: chrono::DateTime<Utc>,
+    /// Some NAS lock a file only minutes after the upload. `false` means the probe came too early
+    /// to say that the target is unprotected. Older files lack the field.
+    #[serde(default)]
+    pub is_conclusive: bool,
+    /// When the follow-up probe after that delay is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_at_utc: Option<chrono::DateTime<Utc>>,
 }
 
 fn load_worm_probe_map(
@@ -193,33 +200,66 @@ pub fn load_observed_worm_level(
     data_dir: &std::path::Path,
     target_id: &str,
 ) -> WormProtectionLevel {
-    let path = data_dir.join("worm_probe_state.json");
-    load_worm_probe_map(&path)
-        .get(target_id)
+    load_worm_probe_state(data_dir, target_id)
         .map_or(WormProtectionLevel::Standard, |s| s.observed_level)
+}
+
+/// The last deletion-protection probe of a target, if there was one.
+#[must_use]
+pub fn load_worm_probe_state(
+    data_dir: &std::path::Path,
+    target_id: &str,
+) -> Option<WormProbeState> {
+    load_worm_probe_map(&data_dir.join("worm_probe_state.json")).remove(target_id)
 }
 
 static WORM_PROBE_STATE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Saves the final result of a probe.
 pub fn save_observed_worm_level(
     data_dir: &std::path::Path,
     target_id: &str,
     level: WormProtectionLevel,
 ) {
+    save_worm_probe_state(
+        data_dir,
+        WormProbeState {
+            target_id: target_id.to_string(),
+            observed_level: level,
+            probed_at_utc: Utc::now(),
+            is_conclusive: true,
+            recheck_at_utc: None,
+        },
+    );
+}
+
+/// Saves that the NAS has not locked the test file yet but may still do so. `recheck_at_utc` is the
+/// time of the scheduled follow-up probe.
+pub(crate) fn save_early_worm_probe(
+    data_dir: &std::path::Path,
+    target_id: &str,
+    recheck_at_utc: Option<chrono::DateTime<Utc>>,
+) {
+    save_worm_probe_state(
+        data_dir,
+        WormProbeState {
+            target_id: target_id.to_string(),
+            observed_level: WormProtectionLevel::Standard,
+            probed_at_utc: Utc::now(),
+            is_conclusive: false,
+            recheck_at_utc,
+        },
+    );
+}
+
+fn save_worm_probe_state(data_dir: &std::path::Path, state: WormProbeState) {
     let _guard = WORM_PROBE_STATE_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let _ = std::fs::create_dir_all(data_dir);
     let path = data_dir.join("worm_probe_state.json");
     let mut map = load_worm_probe_map(&path);
-    map.insert(
-        target_id.to_string(),
-        WormProbeState {
-            target_id: target_id.to_string(),
-            observed_level: level,
-            probed_at_utc: Utc::now(),
-        },
-    );
+    map.insert(state.target_id.clone(), state);
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let tmp = data_dir.join(format!(".worm_probe_state.{}.tmp", OperationId::new()));
         let write_ok = (|| -> std::io::Result<()> {
@@ -2913,6 +2953,51 @@ async fn finalize_standby_alerts(
         AlertDecision::SuppressDuplicate => 1,
         AlertDecision::HealthyNoOp => 0,
     };
+    // Without results the storage was not read, so an open incident stays as it is.
+    let silent_scope = format!("{base_scope}:silent");
+    let mut silent_decision = AlertDecision::HealthyNoOp;
+    let mut silent_body = String::new();
+    if !summary.results.is_empty()
+        && let Some(task) = cfg
+            .restore_tasks
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(summary.task_id.trim()))
+        && let Ok(store) = crate::standby::StandbyStateStore::load_checked(&cfg.data_dir)
+    {
+        let clock = cfg.display_clock(db2worm_core::Locale::En);
+        let silent = store.silent_sources(task);
+        let keys: Vec<ProblemKey> = silent
+            .iter()
+            .map(|e| {
+                ProblemKey::new(
+                    &e.source_database,
+                    &silent_scope,
+                    "E_STANDBY_NO_NEW_BACKUPS",
+                )
+            })
+            .collect();
+        silent_body = silent
+            .iter()
+            .map(|e| {
+                let reached = e.covered_until_utc.map_or_else(
+                    || "unknown".to_string(),
+                    |t| clock.format(t, "%Y-%m-%d %H:%M"),
+                );
+                format!("[{}] last backup: {reached}", e.source_database)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if silent.is_empty() {
+            silent_body = silence_ended_body(&store, task);
+        }
+        (silent_decision, next_state) = plan_scoped_alert_transition(
+            &next_state,
+            &silent_scope,
+            &keys,
+            cfg.notify.reminder_hours,
+            now,
+        );
+    }
     let mut checkdb_decision = AlertDecision::HealthyNoOp;
     let mut checkdb_send_alert = false;
     let mut checkdb_recovered_dbs: Vec<String> = Vec::new();
@@ -2948,11 +3033,12 @@ async fn finalize_standby_alerts(
             checkdb_decision = db_dec;
         }
     }
-    let primary_decision = if decision_rank(&checkdb_decision) >= decision_rank(&sync_decision) {
-        &checkdb_decision
-    } else {
-        &sync_decision
-    };
+    let mut primary_decision = &sync_decision;
+    for other in [&silent_decision, &checkdb_decision] {
+        if decision_rank(other) >= decision_rank(primary_decision) {
+            primary_decision = other;
+        }
+    }
     summary.alert_decision = match primary_decision {
         AlertDecision::SendNewAlert { .. } => "send_new_alert",
         AlertDecision::SendReminder { .. } => "send_reminder",
@@ -3054,6 +3140,37 @@ async fn finalize_standby_alerts(
             }
             AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
         }
+        match silent_decision {
+            AlertDecision::SendRecovery => messages.push((
+                "Silent source",
+                NotificationMessage {
+                    operation_id: summary.operation_id,
+                    severity: "RECOVERY".to_string(),
+                    title: format!(
+                        "ALL CLEAR: no mirror of '{}' misses new backups any more",
+                        summary.task_name
+                    ),
+                    body: silent_body,
+                },
+            )),
+            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
+                messages.push((
+                    "Silent source",
+                    NotificationMessage {
+                        operation_id: summary.operation_id,
+                        severity: "CRITICAL".to_string(),
+                        title: format!(
+                            "DB2WORM: no new backups from the main server for '{}'",
+                            summary.task_name
+                        ),
+                        body: format!(
+                            "{silent_body}\nNext step: check on the main server whether DB2WORM is running and its backups succeed."
+                        ),
+                    },
+                ));
+            }
+            AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
+        }
         if checkdb_send_alert {
             messages.push((
                 "CHECKDB",
@@ -3105,6 +3222,29 @@ async fn finalize_standby_alerts(
         let _ = next_state.save(&state_path);
     }
     summary
+}
+
+/// Says why no mirror misses backups any more. A promotion also ends the alert, without new backups.
+fn silence_ended_body(
+    store: &crate::standby::StandbyStateStore,
+    task: &crate::jobs::RestoreMirrorTaskConfig,
+) -> String {
+    let (delivering, unwatched) = store.mirrors_by_delivery(task);
+    [
+        ("New backups arrive for", delivering),
+        (
+            "No longer watched (promoted, or without backups for weeks)",
+            unwatched,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, mirrors)| !mirrors.is_empty())
+    .map(|(label, mirrors)| {
+        let names: Vec<_> = mirrors.iter().map(|e| e.source_database.as_str()).collect();
+        format!("{label}: {}", names.join(", "))
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 /// Executes a configured Warm-Standby Mirror & isolated `DBCC CHECKDB` task end-to-end
@@ -3177,6 +3317,12 @@ pub async fn execute_standby_mirror_task_with_progress(
     }
 
     let _standby_guard = crate::standby::STANDBY_LOCK.lock().await;
+    if let Err(err) =
+        crate::standby::StandbyStateStore::apply_seed_retry_request(&cfg.data_dir, &task.id)
+    {
+        // The sync itself refuses to run with an unreadable state and reports it.
+        warn!(error = %err, "Could not end the pause after failed standby rebuilds");
+    }
 
     let Some(target_conn) = cfg
         .connections
@@ -4041,6 +4187,92 @@ mod tests {
         filter_notify_config_for_success_confirmation(&mut push_only, true, false);
         assert_eq!(push_only.webhook_urls.len(), 1);
         assert!(push_only.telegram.is_some());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_silent_main_server_raises_and_clears_its_own_alert() {
+        use super::{
+            CatalogStore, DaemonConfig, Mutex, OperationId, StandbyTaskRunSummary,
+            finalize_standby_alerts,
+        };
+        use crate::standby::{StandbyDbRunResult, StandbyDbState, StandbyStateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            restore_tasks: vec![crate::jobs::RestoreMirrorTaskConfig {
+                id: "Mirror".to_string(),
+                source_database: "*".to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..DaemonConfig::default()
+        };
+        let cat = Mutex::new(CatalogStore::open(&dir.path().join("catalog.db")).unwrap());
+        let summary = |scanned: bool| StandbyTaskRunSummary {
+            operation_id: OperationId::new(),
+            task_id: "Mirror".to_string(),
+            task_name: "Mirror".to_string(),
+            results: scanned
+                .then(|| StandbyDbRunResult {
+                    source_database: "erp".to_string(),
+                    target_database: "erp".to_string(),
+                    sync_action: "up_to_date".to_string(),
+                    applied_steps: 0,
+                    covered_until_utc: None,
+                    checkdb_ran: false,
+                    checkdb_passed: None,
+                    checkdb_summary: None,
+                    error: None,
+                })
+                .into_iter()
+                .collect(),
+            succeeded_dbs: Vec::new(),
+            failed_dbs: Vec::new(),
+            alert_decision: String::new(),
+            cancelled: false,
+        };
+        let next_backup_due = |in_hours: i64| {
+            let now = chrono::Utc::now();
+            let engine = db2worm_core::DatabaseEngine::MsSql;
+            let mut entry = StandbyDbState::empty("Mirror", "erp", "erp", "erp", engine);
+            entry.last_sync_utc = Some(now);
+            entry.newer_backup_expected_by_utc = Some(now + chrono::Duration::hours(in_hours));
+            let mut store = StandbyStateStore::default();
+            store.upsert(entry);
+            store.save(dir.path()).unwrap();
+        };
+        let is_open = || {
+            db2worm_notify::AlertState::load(&dir.path().join("daemon_alert_state.json"))
+                .unwrap()
+                .scoped
+                .contains_key("standby:mirror:silent")
+        };
+        next_backup_due(-1);
+        let first = finalize_standby_alerts(&cfg, &cat, summary(true)).await;
+        assert_eq!(first.alert_decision, "send_new_alert");
+        assert!(is_open());
+        let again = finalize_standby_alerts(&cfg, &cat, summary(true)).await;
+        assert_eq!(again.alert_decision, "suppress_duplicate");
+        // A run that never read the storage says nothing about the main server.
+        next_backup_due(1);
+        finalize_standby_alerts(&cfg, &cat, summary(false)).await;
+        assert!(is_open());
+        let recovered = finalize_standby_alerts(&cfg, &cat, summary(true)).await;
+        assert_eq!(recovered.alert_decision, "send_recovery");
+        assert!(!is_open());
+
+        let mut store = StandbyStateStore::load(dir.path());
+        let body =
+            |store: &StandbyStateStore| super::silence_ended_body(store, &cfg.restore_tasks[0]);
+        assert_eq!(body(&store), "New backups arrive for: erp");
+        let mut promoted = store.entries_for_task("mirror")[0].clone();
+        promoted.promoted_at_utc = Some(chrono::Utc::now());
+        store.upsert(promoted);
+        assert_eq!(
+            body(&store),
+            "No longer watched (promoted, or without backups for weeks): erp"
+        );
     }
 
     #[tokio::test]

@@ -491,6 +491,85 @@ pub fn plan_incremental_standby_sync(
     }
 }
 
+/// Time by which a newer backup should have arrived, judging by the rhythm of the stored ones.
+///
+/// The hotspare does not know the schedule of the main server. The longest gap between two backups
+/// of the last week also covers a weekend without backups.
+#[must_use]
+pub(super) fn newer_backup_expected_by(manifests: &[BackupManifest]) -> Option<DateTime<Utc>> {
+    let mut times: Vec<DateTime<Utc>> = manifests.iter().map(|m| m.created_at_utc).collect();
+    times.sort_unstable();
+    let newest = *times.last()?;
+    let gaps: Vec<_> = times.windows(2).map(|w| (w[1], w[1] - w[0])).collect();
+    let longest = gaps
+        .iter()
+        .filter(|(end, _)| newest - *end < chrono::Duration::days(7))
+        .map(|(_, gap)| *gap)
+        .max()
+        // A single backup says nothing about the rhythm, so assume one per day.
+        .unwrap_or(chrono::Duration::hours(24));
+    Some(newest + (longest * 3 / 2).max(chrono::Duration::hours(MIN_SILENCE_HOURS)))
+}
+
+/// A large FULL can hold up the LOG backups behind it for hours. That is not an outage yet.
+const MIN_SILENCE_HOURS: i64 = 6;
+
+/// Time before which a rebuild from the FULL `full_guid` is not tried again automatically.
+#[must_use]
+pub(super) fn seed_retry_not_before(
+    failure: Option<&SeedFailure>,
+    full_guid: &str,
+) -> Option<DateTime<Utc>> {
+    let failure = failure.filter(|f| f.full_guid.eq_ignore_ascii_case(full_guid))?;
+    // 10, 20, 40 minutes and so on, up to 6 hours.
+    let minutes = 10_i64
+        .saturating_mul(1 << failure.count.saturating_sub(1).min(10))
+        .min(6 * 60);
+    Some(failure.last_failed_utc + chrono::Duration::minutes(minutes))
+}
+
+/// Compares the file sizes from the manifests with the free space on the SQL Server volumes, so that
+/// a full disk is noticed before the download. Without sizes only the check after the download runs.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_volume_space_before_download(
+    executor: &dyn StandbyTargetExecutor,
+    steps: &[BackupHeaderInfo],
+    restored_db: &str,
+    overwrite_target_db: Option<&str>,
+    data_dir: &str,
+    log_dir: &str,
+    work_dir: &Path,
+) -> Result<(), String> {
+    if steps.is_empty() || steps.iter().any(|s| s.logical_files.is_empty()) {
+        return Ok(());
+    }
+    let files: Vec<(BackupKind, String)> = steps
+        .iter()
+        .map(|s| (s.backup_kind, s.file_path.clone()))
+        .collect();
+    let (logical_files, dests, _) = super::discover_added_step_files(
+        restored_db,
+        &files,
+        steps,
+        steps[0].logical_files.clone(),
+        1,
+        data_dir,
+        log_dir,
+        work_dir,
+        executor,
+    )
+    .await?;
+    check_mssql_target_volume_space(
+        executor,
+        &logical_files,
+        &dests,
+        data_dir,
+        log_dir,
+        overwrite_target_db,
+    )
+    .await
+}
+
 /// How long a nightly check that could not start in its hour (another job was running) is caught up.
 const CHECKDB_CATCH_UP_HOURS: i64 = 4;
 

@@ -1891,7 +1891,7 @@ pub(super) async fn wizard_apply_backup_handler(
             if existing_targets {
                 return Json(WizardApplyResponse {
                     ok: false,
-                    summary: say!(ui_locale, "Eine Installation im Testbetrieb wechselt nicht über den Assistenten in den Produktivbetrieb. Nutze Einstellungen, Datenbanken, „Geführte Umstellung“, damit ein anderes Backup-Programm (z. B. SqlBak) seine Kette nicht verliert.", "Cutover safeguard: an existing TEST installation cannot switch directly to PRODUCTION from the wizard. Use Settings -> Guided Test-to-Production Cutover so competing backup tools (e.g. SqlBak) cannot lose their differential/log chain."),
+                    summary: say!(ui_locale, "Eine Installation im Testbetrieb wechselt nicht über den Assistenten in den Produktivbetrieb. Nutze Einstellungen, Datenbanken, „Vom Testbetrieb zum Produktivbetrieb“, damit ein anderes Backup-Programm (z. B. SqlBak) seine Kette nicht verliert.", "Cutover safeguard: an existing TEST installation cannot switch directly to PRODUCTION from the wizard. Use Settings, Databases, \"From Test to Production\" so competing backup tools (e.g. SqlBak) cannot lose their differential/log chain."),
                     operation_id: op_id.to_string(),
                     job_ids: Vec::new(),
                     server_role: candidate.server.role.as_str().to_string(),
@@ -2434,7 +2434,7 @@ pub(super) async fn wizard_apply_hotspare_handler(
     Json(WizardApplyResponse {
         ok: true,
         summary: if dispatched.is_empty() {
-            say!(ui_locale, "Ersatzserver gespeichert (Rolle {}): {sched_note}, laufender Abgleich und nächtliche Prüfung ({verify_label}) sind aktiv.", "Hotspare Server saved (server_role={}) — {sched_note}, continuous sync & nightly {verify_label} active.",
+            say!(ui_locale, "Ersatzserver gespeichert (Rolle {}): {sched_note}, laufender Abgleich und regelmäßige Prüfung ({verify_label}) sind aktiv.", "Hotspare Server saved (server_role={}) — {sched_note}, continuous sync & regular {verify_label} active.",
                 candidate.server.role.as_str()
             )
         } else {

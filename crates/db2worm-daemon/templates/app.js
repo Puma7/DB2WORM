@@ -625,6 +625,63 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
     if (link && window.location.href === link.href) setTimeout(revealHashTarget, 0);
   });
 
+  // An update restarts the service and may require a new login, so the browser remembers what it waits
+  // for. Whichever page loads first on the new version reports the success.
+  const UPDATE_KEY = 'db2worm_pending_update';
+  const runningVersion = document.body.dataset.version || '';
+  function pendingUpdate() {
+    try {
+      return JSON.parse(localStorage.getItem(UPDATE_KEY) || 'null');
+    } catch (_) {
+      return null;
+    }
+  }
+  function forgetUpdate() {
+    try { localStorage.removeItem(UPDATE_KEY); } catch (_) {}
+  }
+  const updateNotice = document.getElementById('update-done-notice');
+  const waitingFor = pendingUpdate();
+  if (updateNotice && waitingFor && waitingFor.from !== runningVersion) {
+    forgetUpdate();
+    updateNotice.textContent = isDe
+      ? 'Update abgeschlossen: Version ' + runningVersion + ' läuft jetzt (vorher ' + waitingFor.from + ').'
+      : 'Update finished: version ' + runningVersion + ' is running now (before: ' + waitingFor.from + ').';
+    updateNotice.className = 'alert alert-ok';
+  }
+
+  // Calls `report(state, seconds)` with `waiting` or `failed` until another version answers, then
+  // reloads the page.
+  window.db2wormWatchUpdate = function (tag, isInstalling, report) {
+    try {
+      localStorage.setItem(UPDATE_KEY, JSON.stringify({ from: runningVersion, to: tag }));
+    } catch (_) {}
+    const started = Date.now();
+    // A person has to run the installer by hand on Linux and with the portable ZIP.
+    const limitSecs = isInstalling ? 300 : 3600;
+    async function look() {
+      const seconds = Math.round((Date.now() - started) / 1000);
+      try {
+        const resp = await fetch('/health', { cache: 'no-store' });
+        const data = await resp.json();
+        if (data.version && data.version !== runningVersion) {
+          // Not a reload: the page may be the answer to a saved form.
+          window.location.href = '/settings?lang=' + currentLang + '&version=' + encodeURIComponent(data.version) + '#section-updates';
+          return;
+        }
+      } catch (_) {
+        // The service is restarting.
+      }
+      if (seconds >= limitSecs) {
+        forgetUpdate();
+        if (isInstalling) report('failed', seconds);
+        return;
+      }
+      report('waiting', seconds);
+      setTimeout(look, 2000);
+    }
+    look();
+  };
+
   // Lightweight global running-job header indicator (polls /health, pauses when tab is hidden)
   const livePill = document.getElementById('header-live-jobs-pill');
   const livePillText = document.getElementById('header-live-jobs-text');

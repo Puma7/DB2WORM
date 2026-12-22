@@ -74,11 +74,12 @@ use crate::doctor::{
 use crate::executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
     execute_named_backup_job_with_options, execute_scheduled_action_with_job_options,
-    format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
-    save_observed_worm_level,
+    format_restore_test_target_label, load_observed_worm_level, load_worm_probe_state,
+    promote_standby_mirror_task, save_early_worm_probe, save_observed_worm_level,
 };
 use crate::health_verdict::{
-    HealthFacts, HealthLevel, HealthVerdict, judge_health, relays_nas_traffic, worm_probe_missing,
+    HealthFacts, HealthLevel, HealthVerdict, WORM_TEST_PAGE, WormCheck, judge_health,
+    nas_link_relayed, worm_check,
 };
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -1333,6 +1334,9 @@ struct RestoreTaskView {
     is_mssql: bool,
 }
 
+/// Shown in the header of every page.
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 struct UiChrome {
     lang: String,
     theme: String,
@@ -1453,18 +1457,21 @@ struct HealthView {
 
 struct HealthFindingView {
     is_hint: bool,
+    /// The button checks the deletion protection right away instead of only opening the settings.
+    runs_worm_test: bool,
     text: String,
     action: String,
     href: String,
 }
 
 impl HealthView {
-    fn new(verdict: HealthVerdict, lang: &str, theme: &str) -> Self {
+    fn new(verdict: HealthVerdict, is_worm_check_running: bool, lang: &str, theme: &str) -> Self {
         let mut others: Vec<HealthFindingView> = verdict
             .findings
             .into_iter()
             .map(|f| HealthFindingView {
                 is_hint: f.level == HealthLevel::Hint,
+                runs_worm_test: f.path == WORM_TEST_PAGE && !is_worm_check_running,
                 text: f.text,
                 action: f.action,
                 href: page_link(&f.path, lang, theme),
@@ -1768,6 +1775,8 @@ struct StandbyTemplate {
     current_path: String,
     page_title: String,
     default_worm_subdir: String,
+    /// Values to enter on the second server. Empty unless this is a backup server without mirrors.
+    setup_facts: Vec<(&'static str, String)>,
     restore_tasks: Vec<RestoreTaskView>,
     connections: Vec<DbmsConnectionView>,
     jobs: Vec<JobOptionView>,

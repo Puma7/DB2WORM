@@ -93,7 +93,9 @@ Klicke einen echten Sicherungspunkt an (`FULL`, `DIFF`, `LOG` oder sekundengenau
   <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Zeitstrahl und geprüfte Kette der Wiederherstellung" width="100%" />
 </p>
 
-### 5. Ersatzserver mit nächtlichem `DBCC CHECKDB` (`/standby`)
+### 5. Ersatzserver mit automatischem `DBCC CHECKDB` (`/standby`)
+
+Eingerichtet wird er auf dem zweiten Server (**Assistenten -> Ersatzserver einrichten**), nicht auf dem Hauptserver. Er sieht selbst im Speicher nach (standardmäßig alle 10 Minuten), holt neue Sicherungen mit einem reinen Lesezugang, spielt sie ein und prüft jede neue Vollsicherung. Die beiden Server verbinden sich nie direkt. Liefert der Hauptserver keine Sicherungen mehr, schlägt der Ersatzserver Alarm. Die Seite **Wiederherstellen** ist dafür da, einen Stand einmalig zurückzuholen.
 
 Zeigt für jede Spiegelung, wie aktuell sie ist und ob die letzte Prüfung bestanden wurde. Fällt der Hauptserver aus, liegt die Übernahme (**Notfall-Failover, `WITH RECOVERY`**) hinter einem bewussten zweiten Schritt mit Bestätigung.
 
@@ -177,8 +179,8 @@ Ausgelegt für den 24/7-Dauerbetrieb auf produktiven Datenbankservern ohne merkl
 1. Lade **`db2worm-*-windows-x64.msi`** (produktiver Windows-Dienst) oder **`db2worm-*-windows-x64.zip`** (portabler Schnelltest) von [GitHub Releases](https://github.com/Puma7/DB2WORM/releases).
    - Das **MSI** installiert & startet den Dienst `DB2WORM` (`DelayedAutoStart`), bringt beim Build SHA-256-verifiziertes offizielles 7-Zip `26.06` mit, legt Startmenü-Einträge an und öffnet bei interaktiver Installation direkt `http://127.0.0.1:8742` (bei `/qn` komplett still).
    - Das **Portable ZIP** funktioniert ohne Datenbank zum sofortigen WORM-NAS-Test: entpacken und **`Start-DB2WORM.cmd`** doppelklicken.
-2. Öffne **`http://127.0.0.1:8742/setup?lang=de`** für die 3 geführten Assistenten — oder speichere unter **`/settings`** deine NAS-Zugangsdaten verschlüsselt im Tresor und teste direkt mit **WORM-Testdatei senden** + **WORM-Probe starten**.
-3. Wechsle über den `TEST`-Badge in der Kopfzeile in den `PRODUCTION`-Modus (`FULL`/`DIFF`/`LOG`), aktiviere bei Bedarf wöchentliche Restore-Tests gezielt per Opt-in (empfohlen auf einem separaten Standby-Server) und prüfe unter **Einstellungen -> Software-Updates** jederzeit auf SHA-256-verifizierte Updates (`Stable` oder `Release Candidate`).
+2. Öffne **`http://127.0.0.1:8742/setup?lang=de`** für die 3 geführten Assistenten — oder speichere unter **`/settings`** deine NAS-Zugangsdaten verschlüsselt im Tresor und klicke auf **Schutz jetzt prüfen**.
+3. Wechsle über den `TEST`-Badge in der Kopfzeile oder die Seite „Assistenten“ in den `PRODUCTION`-Modus (`FULL`/`DIFF`/`LOG`), aktiviere bei Bedarf wöchentliche Restore-Tests gezielt per Opt-in (empfohlen auf einem separaten Standby-Server) und prüfe unter **Einstellungen -> Software-Updates** jederzeit auf SHA-256-verifizierte Updates (`Stable` oder `Release Candidate`).
 
 ### Option B — Headless-Linux-Server (`systemd`, Terminal-`status` & sicherer Fernzugriff)
 

@@ -166,6 +166,76 @@ class HealthyBackupTests(PageChecks, LabTestCase):
         expect(page.get_by_text("Nachtsicherung").first).to_be_visible()
         self.assert_clean(page)
 
+    def test_checkboxes_beside_inputs_sit_on_the_line_of_the_inputs(self):
+        page = self.open("/backup-jobs", "de")
+        page.locator("a[href*='edit=']").first.click()
+
+        def middle(selector):
+            box = page.locator(selector).bounding_box()
+            return box["y"] + box["height"] / 2
+
+        for checkbox, field in [
+            ("[name=enabled]", "#job_name"),
+            ("[name=diff_enabled]", "#diff_interval_hours"),
+            ("[name=log_enabled]", "#log_interval_minutes"),
+        ]:
+            with self.subTest(checkbox=checkbox):
+                self.assertAlmostEqual(
+                    middle(f"#job-editor-form {checkbox}"), middle(f"#job-editor-form {field}"), delta=2
+                )
+
+    def start_update(self, lang):
+        """Runs an update whose release, installer and restarted service are simulated."""
+        page = self.open("/settings#section-updates", lang)
+        page.clock.install()
+        old = page.locator("body").get_attribute("data-version")
+        expect(page.locator("#app-version")).to_have_text(f"v{old}")
+        reply = {"ok": True, "operation_id": "test"}
+        page.route(
+            "**/api/updates/check",
+            lambda r: r.fulfill(
+                json=reply
+                | {"result": {"summary": "-", "latest_tag": "v9.9.9", "update_available": True, "can_auto_install": True}}
+            ),
+        )
+        page.route(
+            "**/api/updates/apply",
+            lambda r: r.fulfill(json=reply | {"result": {"tag": "v9.9.9", "sha256": "0", "installer_launched": True}}),
+        )
+        page.route("**/health", lambda r: r.fulfill(json={"version": old, "running_jobs": 0}))
+        page.locator("#btn-check-updates").click()
+        page.locator("#btn-apply-update").click()
+        return page, old
+
+    def test_update_reports_the_new_version_once(self):
+        for lang, text in {"en": "is running now", "de": "läuft jetzt"}.items():
+            with self.subTest(lang=lang):
+                page, old = self.start_update(lang)
+                expect(page.locator("#update-apply-result")).to_contain_text("v9.9.9")
+                expect(page.locator("#btn-apply-update")).to_be_disabled()
+
+                def new_version(route):
+                    answer = route.fetch()
+                    route.fulfill(response=answer, body=answer.text().replace(old, "9.9.9"))
+
+                page.route("**/settings?*", new_version)
+                page.unroute("**/health")
+                page.route("**/health", lambda r: r.fulfill(json={"version": "9.9.9", "running_jobs": 0}))
+                page.clock.run_for(3000)
+                notice = page.locator("#update-done-notice")
+                expect(notice).to_contain_text(f"9.9.9 {text}")
+                expect(notice).to_contain_text(old)
+                page.goto(f"{self.base}/settings?lang={lang}")
+                expect(notice).to_be_hidden()
+                self.assert_clean(page)
+
+    def test_update_that_never_arrives_is_reported_as_failed(self):
+        page, old = self.start_update("en")
+        expect(page.locator("#update-apply-result")).to_contain_text("being installed")
+        page.clock.fast_forward(301_000)
+        expect(page.locator("#update-apply-result")).to_contain_text(f"v{old} is still running")
+        expect(page.locator("#btn-apply-update")).to_be_enabled()
+
     def test_restore_page_leads_to_the_guided_restore(self):
         page = self.open("/restore", "de")
         page.locator("#restore-guided").click()
@@ -225,6 +295,34 @@ class StandbyTests(PageChecks, LabTestCase):
         takeover = page.locator("details", has_text="Hauptserver ausgefallen").first
         expect(takeover).to_be_visible()
         self.assertIsNone(takeover.get_attribute("open"))
+
+    def test_wizard_checks_every_new_full_backup_unless_an_hour_is_given(self):
+        page = self.open("/setup?wizard=hotspare", "en")
+        sent = []
+
+        def answer(route):
+            sent.append(route.request.post_data_json)
+            route.fulfill(json={"ok": False, "summary": "", "job_ids": []})
+
+        page.route("**/api/wizard/hotspare/apply", answer)
+        page.evaluate("applyHotspareWizard()")
+        page.evaluate("document.getElementById('w2_checkdb_hour').value = '0'")
+        page.evaluate("applyHotspareWizard()")
+        self.assertEqual([body["checkdb_hour_utc"] for body in sent], [None, 0])
+
+
+class SecondServerGuideTests(LabTestCase):
+    scenario = "windows-prod-safe-onboarding"
+
+    def test_backup_server_explains_the_setup_on_the_second_server(self):
+        for lang, title in [("en", "on the second server, not here"), ("de", "nicht hier")]:
+            for viewport in [DESKTOP, PHONE]:
+                page = self.open("/standby", lang, viewport)
+                guide = page.locator("#second-server-guide")
+                expect(guide).to_contain_text(title)
+                expect(guide.locator("code").first).not_to_be_empty()
+                self.assertIsNone(page.locator("#standby-editor").get_attribute("open"))
+                self.assert_clean(page)
 
 
 class BenchmarkTests(LabTestCase):

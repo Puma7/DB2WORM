@@ -7,9 +7,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Encrypted LZLab Archives (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, `db2worm-restore`):** A job with the format `LZLab (.lzl)` can now be encrypted, with the password it would use for 7-Zip. LZLab encrypts every 4 MiB block with AES-256-GCM under a random key per archive and derives the wrapping key with Argon2id. Recovery key check, recovery sheet, previous passwords, restore test, hotspare and `db2worm-restore` work as with 7-Zip, and repair needs no password. **Update hotspare, restore and watcher machines first:** older versions reject the manifest of an encrypted `.lzl` backup. 7-Zip stays the default. The LZLab format has not had an external cryptographic review yet.
+- **Alert When the Main Server Goes Silent (`db2worm-daemon`):** A standby server stayed green when no new backups arrived. It now learns the usual rhythm from the stored backups. If the longest gap of the last week is exceeded by half (at least 6 hours), the overview turns red and a notification goes out. In a `*` mirror, one database that stays silent for two weeks while others still get backups counts as removed.
+- **Setup Guide on the Standby Page (`db2worm-daemon`):** On a backup server, `/standby` explains that the standby server is set up on the second server, and lists the storage values to enter there. The restore page says how it differs from the standby server.
+- **Installed Version and End of an Update (`db2worm-daemon`):** The header shows the installed version on every page. After "Download, Verify & Install" the page waits for the new version, reloads and says which version runs now and which one ran before. If the old version still answers after five minutes, it says so and names the log.
+- **Check Deletion Protection From the Overview (`db2worm-daemon`):** The hint on the overview starts the check directly. While the NAS has not locked the test file yet, the overview says that the check is running. If the test file can still be deleted afterwards, the hint becomes a warning.
+- **Switch to Production on the Setup Page (`db2worm-daemon`):** The setup page names the switch from test to production as the next step. In the settings it has its own section.
 
 ### Changed
 - **Compression Benchmark Encrypts LZLab Too (`db2worm-daemon`):** With encryption on, the LZLab rows are now measured encrypted, like the 7-Zip rows.
+- **Integrity Check After Every New Full Backup (`db2worm-daemon`):** The standby wizard always entered 03:00 for `DBCC CHECKDB`, even with the field cleared. A full backup that arrived later was checked a night late, and the old one was downloaded again. Blank now means "after every new full backup" and is the default. Existing mirrors keep their hour.
+- **Job Form (`db2worm-daemon`):** The form opens at the top of the page and asks for server, databases, time and destination. Everything optional follows below. The database size is labelled as the size before compression, and the form says that DIFF and LOG backups only run in production.
+- **Reserve on the Local Drive (`db2worm-daemon`):** The field "Min Free Local Drive" is now called a reserve and explains that DB2WORM adds the space for the backup itself. The value and its effect are unchanged.
+
+### Fixed
+- **Failed Rebuilds No Longer Download in a Loop (`db2worm-daemon`):** When a SQL Server mirror could not be rebuilt, every poll downloaded the whole full backup again. The pause now grows from 10 minutes to 6 hours. A new full backup or **Sync Now** tries at once. Free space on the SQL Server volumes is checked before the download if the manifest contains the file sizes.
+- **Overview Stayed Yellow After the Tailscale Link Was Direct Again (`db2worm-daemon`):** The relay alert stayed until the next backup. A direct link found by the diagnosis or the storage test now counts at once.
+- **Checkboxes Beside Input Fields (`db2worm-daemon`):** They sat at the height of the labels. They are now on the same line as the inputs.
 
 ## [1.0.0-rc.28] - 2026-12-22
 

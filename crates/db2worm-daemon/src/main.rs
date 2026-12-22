@@ -994,6 +994,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
+            // An operator started this run, so it does not wait after earlier failures.
+            db2worm_daemon::StandbyStateStore::request_seed_retry(&cfg.data_dir, &task);
             let summary = Box::pin(execute_standby_mirror_task(
                 &cfg, &cat, &task, verify_now, op_id,
             ))
@@ -2589,7 +2591,7 @@ mod tests {
             .await
             .unwrap();
         assert!(rejected.contains("Rejected:"));
-        assert!(rejected.contains("Guided Cutover"));
+        assert!(rejected.contains("From Test to Production"));
 
         // Saving unrelated locale/theme with legacy single `webhook_url` MUST preserve webhook #2 (#32)!
         let saved = client
@@ -4266,6 +4268,8 @@ mod tests {
             applied_restore_mode: None,
             applied_logical_files: Vec::new(),
             pg_write_protected: false,
+            newer_backup_expected_by_utc: None,
+            seed_failure: None,
         });
         sb.save(&data_dir).unwrap();
 
@@ -5182,7 +5186,7 @@ mod tests {
             w1_bypass_cutover["summary"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Guided Test-to-Production Cutover")
+                .contains("From Test to Production")
         );
         let after_w1 = DaemonConfig::load(&cfg_path).unwrap();
         assert_eq!(after_w1.server.role, db2worm_daemon::ServerRole::Backup);
@@ -7147,6 +7151,8 @@ mod tests {
                 applied_restore_mode: None,
                 applied_logical_files: Vec::new(),
                 pg_write_protected: false,
+                newer_backup_expected_by_utc: None,
+                seed_failure: None,
             },
         );
         sb.save(&cfg.data_dir).unwrap();
