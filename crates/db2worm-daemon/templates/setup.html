@@ -95,6 +95,15 @@
       </div>
     </div>
   </div>
+  {% if mode_label != "PRODUCTION" %}
+  <div class="card next-step" id="hub-cutover">
+    <div>
+      <h2>{% if is_de %}Danach: vom Testbetrieb zum Produktivbetrieb{% else %}Next: from test to production{% endif %}</h2>
+      <p class="small muted">{% if is_de %}Im Testbetrieb macht DB2WORM nur Vollsicherungen, du verlierst im Ernstfall also bis zu einem Tag. Im Produktivbetrieb kommen Zwischensicherungen dazu, dann sind es nur noch Minuten. Wechsle, sobald die ersten Sicherungen gelaufen sind und kein anderes Backup-Programm mehr sichert.{% else %}In test mode DB2WORM only makes full backups, so an outage can cost you up to a day of data. Production adds backups in between, which cuts that to minutes. Switch once the first backups have worked and no other backup tool is running.{% endif %}</p>
+    </div>
+    <a class="btn" href="/settings?lang={{ lang }}&theme={{ theme }}#section-cutover">{% if is_de %}Umstieg ansehen →{% else %}Review the Switch →{% endif %}</a>
+  </div>
+  {% endif %}
 </section>
 
 <!-- ==================== VIEW 2: WIZARD 1 — BACKUP SERVER ==================== -->
@@ -636,7 +645,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <input type="hidden" id="w1_preset" value="standard" />
         <div class="field-grid-2" style="margin-top:12px;">
           <div class="field">
-            <label class="field-label" for="w1_est_db_gb">{% if is_de %}Geschätzte DB-Größe gesamt (GiB, automatisch aus DB-Scan oder manuell){% else %}Estimated Total DB Size (GiB, auto-filled from DB scan or manual){% endif %}</label>
+            <label class="field-label" for="w1_est_db_gb">{% if is_de %}Größe der Datenbanken vor der Komprimierung (GiB){% else %}Size of the databases before compression (GiB){% endif %}</label>
             <input id="w1_est_db_gb" type="number" min="0" max="1000000" placeholder="e.g. 100" oninput="onW1EstDbManualInput()" />
           </div>
           <div class="field" style="justify-content:flex-end;">
@@ -706,7 +715,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div id="w1-cutover-confirm-wrap" class="alert alert-warn hidden" style="margin-top:10px; margin-bottom:0;">
             <label class="check-row">
               <input id="w1_confirm_no_competing" type="checkbox" />
-              <span>{% if is_de %}Ich bestätige, dass auf diesem frischen Server <strong>kein konkurrierendes Backup-Tool</strong> (z. B. SqlBak, Veeam, SQL-Agent-Backup-Jobs) läuft. Bestehende TEST-Installationen wechseln über <em>Einstellungen → Cutover</em>.{% else %}I confirm <strong>no competing backup tool</strong> (e.g., SqlBak, Veeam, SQL Agent backup jobs) is running on this fresh server. Existing TEST installations switch via <em>Settings → Guided Cutover</em>.{% endif %}</span>
+              <span>{% if is_de %}Ich bestätige, dass auf diesem frischen Server <strong>kein konkurrierendes Backup-Tool</strong> (z. B. SqlBak, Veeam, SQL-Agent-Backup-Jobs) läuft. Bestehende TEST-Installationen wechseln über <em>Einstellungen → Vom Testbetrieb zum Produktivbetrieb</em>.{% else %}I confirm <strong>no competing backup tool</strong> (e.g., SqlBak, Veeam, SQL Agent backup jobs) is running on this fresh server. Existing TEST installations switch via <em>Settings → From Test to Production</em>.{% endif %}</span>
             </label>
           </div>
           <label class="check-row" style="margin-top:10px;">
@@ -727,11 +736,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           {% if is_de %}
           <li><strong>Im <code>TEST</code>-Modus starten:</strong> DB2WORM erzeugt ausschließlich <code>COPY_ONLY FULL</code>-Sicherungen — Transaktionslogs werden <strong>nicht</strong> abgeschnitten, bestehende SqlBak-/Veeam-/SQL-Agent-Ketten bleiben völlig unberührt.</li>
           <li><strong>Prüfen &amp; Testen:</strong> <em>Jetzt prüfen</em> anklicken, erstes <code>COPY_ONLY FULL</code> auf den WORM-Speicher senden und einen nicht-destruktiven Restore-Test durchführen.</li>
-          <li><strong>Erst danach umstellen:</strong> Sobald Backups &amp; Restore-Test grün sind, altes Backup-Tool abschalten und über <em>Einstellungen → Geführter Cutover</em> kontrolliert auf <code>PRODUCTION</code> wechseln.</li>
+          <li><strong>Erst danach umstellen:</strong> Sobald Backups &amp; Restore-Test grün sind, altes Backup-Tool abschalten und über <em>Einstellungen → Vom Testbetrieb zum Produktivbetrieb</em> kontrolliert auf <code>PRODUCTION</code> wechseln.</li>
           {% else %}
           <li><strong>Start in <code>TEST</code> mode:</strong> DB2WORM runs strictly <code>COPY_ONLY FULL</code> backups — transaction logs are <strong>never</strong> truncated and existing SqlBak / Veeam / SQL Agent chains remain untouched.</li>
           <li><strong>Verify first:</strong> Click <em>Check Now</em>, upload the first <code>COPY_ONLY FULL</code> to WORM storage, and verify a non-destructive restore test passes.</li>
-          <li><strong>Cut over later:</strong> Only after backups and restore tests are green, disable the competing backup tool and switch to <code>PRODUCTION</code> via <em>Settings → Guided Cutover</em>.</li>
+          <li><strong>Cut over later:</strong> Only after backups and restore tests are green, disable the competing backup tool and switch to <code>PRODUCTION</code> via <em>Settings → From Test to Production</em>.</li>
           {% endif %}
         </ol>
       </details>

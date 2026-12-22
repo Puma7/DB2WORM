@@ -127,6 +127,9 @@ header {
   opacity: 0.9;
   transform: translateY(-1px);
 }
+.brand-text { display: inline-flex; flex-direction: column; line-height: 1.15; }
+.version-link { color: var(--muted); font-size: 0.72rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.version-link:hover { color: var(--accent); text-decoration: underline; }
 .brand-icon {
   width: 28px;
   height: 28px;
@@ -388,6 +391,7 @@ input:focus, select:focus, textarea:focus {
 input[type="checkbox"] {
   width: 16px;
   height: 16px;
+  margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
   flex-shrink: 0;
@@ -401,6 +405,10 @@ input[type="checkbox"] {
   cursor: pointer;
   padding: 6px 0;
 }
+
+/* A checkbox beside input fields: on the same line as the inputs, not as their labels. */
+.field-check { align-self: end; }
+.field-check .check-row { min-height: 38px; padding: 0; }
 
 /* Buttons */
 .btn, button {
@@ -723,6 +731,13 @@ details.card-details summary::after {
 details.card-details[open] summary::after { transform: rotate(90deg); }
 
 .details-body { margin-top: 16px; }
+/* Divider between the few needed and the many optional parts of a form */
+.field-hint a { color: var(--accent); }
+.form-divider { margin: 22px 0 0; }
+.form-divider h3 { margin: 0; }
+/* Next step after the setup */
+.next-step { display: flex; align-items: center; justify-content: space-between; gap: 12px 20px; flex-wrap: wrap; }
+.next-step > div { flex: 1 1 420px; }
 /* Rarely needed fields */
 details.advanced { margin-top: 14px; border-top: 1px dashed var(--border); padding-top: 10px; }
 details.advanced > summary { cursor: pointer; font-weight: 700; font-size: 0.9rem; color: var(--accent); margin-bottom: 10px; }
@@ -772,6 +787,7 @@ details[open] > summary.sub-panel-title::after { transform: rotate(90deg); }
 }
 .health-findings li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .health-findings a { color: var(--accent); font-weight: 600; }
+.health-findings form { margin: 0; }
 .health-finding-text { min-width: 0; overflow-wrap: anywhere; }
 .start-card a:not(.btn) { color: var(--accent); }
 .start-steps { list-style: none; margin: 16px 0; padding: 0; display: grid; gap: 10px; }

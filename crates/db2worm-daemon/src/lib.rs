@@ -86,8 +86,8 @@ pub use executor::{
     execute_one_time_disaster_restore_with_storage_and_progress, execute_scheduled_action,
     execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
     execute_standby_mirror_task, execute_standby_mirror_task_with_progress,
-    format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
-    save_observed_worm_level,
+    format_restore_test_target_label, load_observed_worm_level, load_worm_probe_state,
+    promote_standby_mirror_task, save_observed_worm_level,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,

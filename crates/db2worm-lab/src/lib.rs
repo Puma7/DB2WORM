@@ -1075,7 +1075,7 @@ mod tests {
             direct_prod_json["summary"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Geführte Umstellung"),
+                .contains("Vom Testbetrieb zum Produktivbetrieb"),
             "expected Cutover safeguard message, got: {direct_prod_json}"
         );
 

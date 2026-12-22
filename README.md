@@ -179,8 +179,8 @@ Designed to run 24/7 on busy production database servers without competing with 
 1. Download **`db2worm-*-windows-x64.msi`** (production Windows Service) or **`db2worm-*-windows-x64.zip`** (portable quick test) from [GitHub Releases](https://github.com/Puma7/DB2WORM/releases).
    - The **MSI** installs and starts the `DB2WORM` Windows Service (`DelayedAutoStart`), bundles build-time SHA-256 verified official 7-Zip `26.06`, creates Start Menu shortcuts, and opens `http://127.0.0.1:8742` at the end of interactive installs (silent `/qn` skips launching a browser).
    - The **Portable ZIP** requires no database to test your WORM NAS: extract and double-click **`Start-DB2WORM.cmd`**.
-2. Open **`http://127.0.0.1:8742/setup`** to follow one of the 3 guided wizards — or jump straight to **`/settings`** to store your NAS credentials in the encrypted Secret Vault and click **Send WORM Test File** + **Run WORM Probe**.
-3. Switch from `TEST` (`COPY_ONLY FULL`) to `PRODUCTION` (`FULL`/`DIFF`/`LOG`) via the top-bar badge, optionally opt in to scheduled weekly restore verification (recommended on a dedicated standby server), and check for SHA-256-verified updates anytime in **Settings -> Software Updates** (`Stable` or `Release Candidate` channel).
+2. Open **`http://127.0.0.1:8742/setup`** to follow one of the 3 guided wizards — or jump straight to **`/settings`** to store your NAS credentials in the encrypted Secret Vault and click **Check Protection Now**.
+3. Switch from `TEST` (`COPY_ONLY FULL`) to `PRODUCTION` (`FULL`/`DIFF`/`LOG`) via the top-bar badge or the setup page, optionally opt in to scheduled weekly restore verification (recommended on a dedicated standby server), and check for SHA-256-verified updates anytime in **Settings -> Software Updates** (`Stable` or `Release Candidate` channel).
 
 ### Option B — Headless Linux Server (`systemd`, Terminal `status` & Secure Remote Access)
 
