@@ -7,10 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Fastest Profile Beside the Recommendation (`db2worm-daemon`):** The compression benchmark adds the upload time to every suggestion and names two profiles: the best one that can be encrypted, and the one that is done first, including unencrypted LZLab. The upload speed comes from the last large backup or the upload benchmark, if that ran with the same storage and connection settings. The recommendation itself still never picks an unencrypted format.
-- **LZLab Profiles `plain` and `utf16` (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, #153):** Both can be chosen in the job form and are part of the compression benchmark. In one SQL Server test they made archives about 5 % smaller than `compact`, which stays the default. They need LZLab 0.9.0, and a hotspare or restore server needs this DB2WORM version or newer. Update it before the first backup with one of them.
 
 ### Changed
 - **Upload Benchmark With Real Sizes (`db2worm-daemon`):** The test file grows up to 2 GiB on SMB3 targets instead of 64 MiB, and "Automatic" picks a size that takes long enough to judge. A small upload before the measurement wakes the link, so a Tailscale connection that starts on a relay is no longer reported as relayed. If the slower pass takes under ten seconds, the result says so and suggests no setting. When the baseline wins, the advice names exactly the settings that were measured. A test file that cannot be deleted is tried again and named in the result, including the one of the first small upload.
+
+## [1.0.0-rc.27] - 2026-12-22
+
+### Added
+- **LZLab Profiles `plain` and `utf16` (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, #153):** Both can be chosen in the job form and are part of the compression benchmark. In one SQL Server test they made archives about 5 % smaller than `compact`, which stays the default. They need LZLab 0.9.0, and a hotspare or restore server needs this DB2WORM version or newer. Update it before the first backup with one of them.
+
+### Changed
 - **Read-Back and Downloads Use Parallel SMB3 Connections (`db2worm-storage`):** The check that reads an archive back after the upload used one connection, while the upload used `storage.smb_parallel_streams` (default 2). Both now use the same number, and so do downloads for restores and the hotspare. This helps when each connection is limited, not when the line itself is full. If an extra connection cannot be opened, the read continues with the others.
 - **LZLab Archives Are Verified Once Instead of Twice (`db2worm-archiver`, #152):** `lzlab pack-verified` already reads the archive back and checks its content. DB2WORM no longer repeats that check. It compares its own SHA-256 of the `.lzl` and `.lzr` files with the ones LZLab verified, so a file that changes in between now fails the job before the upload. LZLab 0.7.x copies keep the second check.
 - **LZLab Uses the Displayed Thread Count (`db2worm-archiver`, `db2worm-daemon`, #151):** A job on "Auto" packed with 2 threads and verified with 1, whatever the form said. Both now follow the CPU cores (2 to 4). A chosen thread count now applies to the verification as well, in jobs and in the compression benchmark. With `lzlab.max_memory_mib` they shrink until the plan fits. Explicit values stay as they are.
