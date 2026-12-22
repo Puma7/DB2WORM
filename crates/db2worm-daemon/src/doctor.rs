@@ -476,12 +476,20 @@ pub async fn run_doctor_with_options(
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty());
                 let has_unencrypted_lzl_job = cfg.jobs.iter().any(|j| {
-                    j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
+                    j.enabled
+                        && j.compression.format == crate::jobs::ArchiveFormat::LzLab
+                        && !j.compression.encrypt
                 });
                 let mut fatal_errors = Vec::new();
                 for j in cfg.jobs.iter().filter(|j| {
                     j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
                 }) {
+                    if j.compression.encrypt && !report.capabilities.supports_encryption() {
+                        fatal_errors.push(format!(
+                            "job '{}' is encrypted, but lzlab {} cannot encrypt (needs 0.9.0)",
+                            j.name, report.capabilities.version
+                        ));
+                    }
                     if j.compression.lzlab_codec == db2worm_core::LzLabCodec::Lz4
                         && !report.capabilities.supports_lz4()
                     {
@@ -1213,7 +1221,7 @@ pub async fn run_doctor_with_options(
         checks.push(DoctorCheck {
             name: "encryption_policy".to_string(),
             status: CheckStatus::Warn,
-            detail: "Archive encryption is disabled — backups will be stored unencrypted on the NAS (enable 7-Zip AES-256 encryption + recovery key before storing personal/GDPR data)".to_string(),
+            detail: "Archive encryption is disabled — backups will be stored unencrypted on the NAS (enable AES-256 encryption + recovery key before storing personal/GDPR data)".to_string(),
         });
     }
 

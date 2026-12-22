@@ -184,7 +184,7 @@ pub enum ArchiveFormat {
     Zip,
     /// Store native database backup uncompressed without wrapping in an archive.
     None,
-    /// LZLab container + paired parity (`.lzl` + `.lzr`, unencrypted; Zstd / Zstd Fast 1 / LZ4).
+    /// LZLab container + paired parity (`.lzl` + `.lzr`, AES-256-GCM when encrypted; Zstd / Zstd Fast 1 / LZ4).
     LzLab,
 }
 
@@ -1149,13 +1149,12 @@ pub fn validate_multi_server_config_with_legacy(
         }
         if job.compression.format == ArchiveFormat::None && job.compression.encrypt {
             return Err(format!(
-                "Backup job '{}': encrypt = true cannot be combined with archive_format = none (use 7z or zip for AES-256 encryption, or disable encrypt explicitly, #89)",
+                "Backup job '{}': encrypt = true cannot be combined with archive_format = none (use 7z, zip or lz_lab for AES-256 encryption, or disable encrypt explicitly, #89)",
                 job.name
             ));
         }
         validate_lzlab_job_settings_with_codec(
             job.compression.format == ArchiveFormat::LzLab,
-            job.compression.encrypt,
             job.compression.lzlab_profile,
             job.compression.lzlab_codec,
             job.compression.lzlab_zstd_level,
@@ -4247,6 +4246,7 @@ mod tests {
                 projected_duration_minutes: 40.0,
                 exceeds_timeout_budget: false,
                 is_beta: false,
+                can_encrypt: true,
                 lzlab_profile: None,
                 lzlab_codec: None,
                 parity_k: None,
@@ -4569,6 +4569,7 @@ mod tests {
                 projected_duration_minutes: 1.0,
                 exceeds_timeout_budget: false,
                 is_beta: true,
+                can_encrypt: true,
                 lzlab_profile: Some(db2worm_core::LzLabProfile::Compact),
                 lzlab_codec: Some(LzLabCodec::Zstd),
                 parity_k: Some(8),

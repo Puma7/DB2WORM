@@ -99,7 +99,7 @@ pub fn default_benchmark_profiles() -> Vec<BenchmarkProfileSpec> {
 }
 
 /// Additional LZLab benchmark profiles, appended when the run includes LZLab:
-/// compares encrypted `7z L1 + .lzf K=32` against unencrypted LZLab (`compact` Zstd L2 / Zstd Fast 1 / LZ4
+/// compares `7z L1 + .lzf K=32` against LZLab (`compact` Zstd L2 / Zstd Fast 1 / LZ4
 /// and `lean` Zstd L2, each with paired `.lzr` K=32).
 #[must_use]
 pub fn default_lzlab_profiles() -> Vec<BenchmarkProfileSpec> {
@@ -241,6 +241,9 @@ pub struct BenchmarkProfileResult {
     pub exceeds_timeout_budget: bool,
     #[serde(default)]
     pub is_beta: bool,
+    /// Whether a job can store this profile encrypted. Older history entries lack it for `.lzl`.
+    #[serde(default)]
+    pub can_encrypt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lzlab_profile: Option<LzLabProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,14 +265,14 @@ pub struct BenchmarkRecommendation {
     pub reason_de: String,
 }
 
-/// Profile that is done first when packing and upload are added up, unencrypted `.lzl` included.
-/// Shown beside [`BenchmarkRecommendation`], which only considers formats that can be encrypted.
+/// Profile that is done first when packing and upload are added up, LZLab included.
+/// Shown beside [`BenchmarkRecommendation`], which only considers 7-Zip and ZIP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastestBenchmarkProfile {
     #[serde(flatten)]
     pub spec: BenchmarkProfileSpec,
     pub label: String,
-    /// `false` for `.lzl`, which lies on the storage unencrypted.
+    /// `false` for `.lzl` when the LZLab program in use cannot encrypt.
     pub can_encrypt: bool,
     pub reason_en: String,
     pub reason_de: String,
@@ -630,6 +633,7 @@ pub fn compute_profile_metrics(
         projected_duration_minutes: projected_minutes,
         exceeds_timeout_budget,
         is_beta: format == ArchiveFormat::LzLab,
+        can_encrypt: format != ArchiveFormat::LzLab,
         lzlab_profile: None,
         lzlab_codec: None,
         parity_k: None,
@@ -654,8 +658,8 @@ pub fn select_recommendation(
     let Some(first) = results.first() else {
         return fallback;
     };
-    // Leave LZLab rows out of the automatic recommendation, so unencrypted `.lzl` rows
-    // are displayed side-by-side without silently overriding encrypted production recommendations.
+    // Leave LZLab rows out of the automatic recommendation. They are displayed side-by-side,
+    // and choosing them stays a decision of the operator.
     let stable_pool: Vec<&BenchmarkProfileResult> = results.iter().filter(|r| !r.is_beta).collect();
     let candidates: Vec<&BenchmarkProfileResult> = if stable_pool.is_empty() {
         results.iter().collect()
@@ -888,7 +892,7 @@ pub fn add_time_estimates(
         .into_iter()
         .find(|r| r.projected_archive_gb <= smallest_fast_gb * EQUALLY_SMALL_FACTOR)?;
 
-    let can_encrypt = fastest.format != ArchiveFormat::LzLab;
+    let can_encrypt = fastest.can_encrypt || fastest.format != ArchiveFormat::LzLab;
     let saved = recommended.total_minutes(speed) - fastest.total_minutes(speed);
     let (time_en, time_de) = fastest.describe_total(speed);
     let (warning_en, warning_de) = if can_encrypt {
@@ -1138,6 +1142,7 @@ pub async fn run_compression_benchmark(
             .iter()
             .any(|p| p.format == ArchiveFormat::LzLab || p.parity_k.is_some());
 
+    let mut lzlab_can_encrypt = false;
     let (lzlab_runner, lzlab_version, lzlab_sha256_prefix, lzlab_simd_path) =
         if wants_lzlab_profiles {
             let base_lz = req
@@ -1153,6 +1158,7 @@ pub async fn run_compression_benchmark(
             lcfg.command_timeout = Duration::from_secs(MAX_BENCHMARK_PROFILE_TIMEOUT_SECS);
             let lz = LzLabArchiver::new(lcfg).map_err(|e| format!("init LZLab archiver: {e}"))?;
             let st = ensure_lzlab_self_tested(data_dir, &lz).await?;
+            lzlab_can_encrypt = st.capabilities.supports_encryption();
             if req.include_lzlab {
                 for lzlab_spec in lzlab_profiles_for_caps(&st.capabilities) {
                     if !effective_profiles.contains(&lzlab_spec) {
@@ -1245,6 +1251,7 @@ pub async fn run_compression_benchmark(
                     codec,
                     spec.level,
                     k,
+                    ephemeral_pw.as_ref().filter(|_| lzlab_can_encrypt),
                     &ArchiveProgressHooks::default(),
                 )
                 .await
@@ -1270,6 +1277,7 @@ pub async fn run_compression_benchmark(
             );
             m.label = format_spec_label(spec);
             m.is_beta = true;
+            m.can_encrypt = lzlab_can_encrypt;
             m.lzlab_profile = Some(profile);
             m.lzlab_codec = Some(codec);
             m.parity_k = Some(k);

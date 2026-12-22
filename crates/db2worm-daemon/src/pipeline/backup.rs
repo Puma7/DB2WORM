@@ -175,10 +175,7 @@ pub async fn execute_backup_pipeline_with_options(
 
     // 1b. Fail-closed encryption & LZLab gates BEFORE touching database or staging disk (#58, #89)
     if cfg.encrypt_archives {
-        if matches!(
-            opts.archive_format,
-            ArchiveFormat::None | ArchiveFormat::LzLab
-        ) {
+        if opts.archive_format == ArchiveFormat::None {
             return Err(PipelineError::UnencryptedArchiveRejected);
         }
         if archive_password.is_none_or(|p| p.expose().trim().is_empty()) {
@@ -187,7 +184,6 @@ pub async fn execute_backup_pipeline_with_options(
     }
     validate_lzlab_job_settings_with_codec(
         opts.archive_format == ArchiveFormat::LzLab,
-        cfg.encrypt_archives,
         opts.lzlab_profile,
         opts.lzlab_codec,
         opts.lzlab_zstd_level,
@@ -612,9 +608,6 @@ pub async fn execute_backup_pipeline_with_options(
             (fname, native_path, size, sha, false, false, 0u8)
         }
         ArchiveFormat::LzLab => {
-            if cfg.encrypt_archives {
-                return Err(PipelineError::UnencryptedArchiveRejected);
-            }
             let lz = active_lzlab.as_ref().ok_or_else(|| {
                 PipelineError::Producer(
                     "LZLab CLI is required for LZLab (.lzl) archive format".to_string(),
@@ -633,6 +626,7 @@ pub async fn execute_backup_pipeline_with_options(
                     opts.lzlab_zstd_level,
                     produced.original_size_bytes,
                     eff_k,
+                    cfg.encrypt_archives,
                 )
                 .await
                 .map_err(PipelineError::LzLab)?;
@@ -723,6 +717,7 @@ pub async fn execute_backup_pipeline_with_options(
                     opts.lzlab_codec,
                     opts.lzlab_zstd_level,
                     eff_k,
+                    archive_password.filter(|_| cfg.encrypt_archives),
                     &hooks,
                 )
                 .await
@@ -742,13 +737,16 @@ pub async fn execute_backup_pipeline_with_options(
                 }
                 Err(err) => return Err(PipelineError::LzLab(err)),
             };
+            if cfg.encrypt_archives && !packed.encrypted {
+                return Err(PipelineError::UnencryptedArchiveRejected);
+            }
             v2_archive_codec = Some(ArchiveCodec::LzLabV1);
             v2_original_sha256 = Some(packed.original_sha256);
             v2_recovery_sidecar = Some(RecoverySidecarMetadata {
                 file_name: lzr_fname,
                 size_bytes: packed.sidecar_size_bytes,
                 sha256: packed.sidecar_sha256,
-                format: RecoverySidecarFormat::Lzlr01,
+                format: paired_recovery_format(packed.encrypted),
                 parity_k: packed.parity_k,
                 tool_version: packed.tool_version,
                 tool_sha256: Some(packed.tool_sha256),
@@ -760,8 +758,8 @@ pub async fn execute_backup_pipeline_with_options(
                 packed.archive_path,
                 packed.archive_size_bytes,
                 packed.archive_sha256,
-                false,
-                false,
+                packed.encrypted,
+                packed.encrypted,
                 opts.lzlab_zstd_level,
             )
         }
@@ -2092,12 +2090,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
         ),
     };
 
-    if wal_ctx.encrypt
-        && matches!(
-            wal_ctx.archive_format,
-            ArchiveFormat::None | ArchiveFormat::LzLab
-        )
-    {
+    if wal_ctx.encrypt && wal_ctx.archive_format == ArchiveFormat::None {
         return Err(PipelineError::UnencryptedArchiveRejected);
     }
     let mut effective_cfg = cfg.clone();
@@ -2192,10 +2185,7 @@ pub async fn archive_postgres_wal_segment(
     }
     let wal_ctx = resolve_pg_wal_job_context(cfg, db_name)?;
     let archive_pw = if wal_ctx.encrypt {
-        if matches!(
-            wal_ctx.archive_format,
-            ArchiveFormat::None | ArchiveFormat::LzLab
-        ) {
+        if wal_ctx.archive_format == ArchiveFormat::None {
             return Err(PipelineError::UnencryptedArchiveRejected);
         }
         match crate::secrets::resolve_secret(&cfg.data_dir, &wal_ctx.password_env) {

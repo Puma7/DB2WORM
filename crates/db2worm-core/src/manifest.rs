@@ -329,9 +329,11 @@ impl BackupManifest {
             ));
         }
         if self.archive_codec == Some(ArchiveCodec::LzLabV1) {
-            if self.encrypted || self.header_encrypted {
+            // Encrypted `.lzl` archives (LZLAB02) also hide the size and the compression methods, so
+            // both flags always agree.
+            if self.encrypted != self.header_encrypted {
                 return Err(CoreError::InvalidManifest(
-                    "LZLab V1 (.lzl) archives do not support built-in encryption; encrypted and header_encrypted must be false"
+                    "LZLab (.lzl) archives encrypt content and metadata together; encrypted and header_encrypted must match"
                         .to_string(),
                 ));
             }
@@ -415,12 +417,17 @@ impl BackupManifest {
                     sc.format.as_str()
                 )));
             }
-            let is_lzl = self.effective_codec() == ArchiveCodec::LzLabV1;
-            if (sc.format == RecoverySidecarFormat::Lzlr01) != is_lzl {
-                return Err(CoreError::InvalidManifest(
-                    "LZLR01 (.lzr) sidecars are only valid with lzlab_v1 archives; use LZRF01 (.lzf) for external archives"
-                        .to_string(),
-                ));
+            let expected_format = match (self.effective_codec(), self.encrypted) {
+                (ArchiveCodec::LzLabV1, false) => RecoverySidecarFormat::Lzlr01,
+                (ArchiveCodec::LzLabV1, true) => RecoverySidecarFormat::Lzlr02,
+                _ => RecoverySidecarFormat::Lzrf01,
+            };
+            if sc.format != expected_format {
+                return Err(CoreError::InvalidManifest(format!(
+                    "this archive needs {} repair data, but the manifest names {} (LZLR01: unencrypted .lzl, LZLR02: encrypted .lzl, LZRF01: every other archive)",
+                    expected_format.as_str(),
+                    sc.format.as_str()
+                )));
             }
         }
         if let Some(lsn) = &self.mssql_lsn {

@@ -457,11 +457,8 @@ pub async fn execute_scheduled_action_with_job_options(
         job_opts.archive_password_env.trim()
     };
     let archive_pw = if cfg.encrypt_archives {
-        if matches!(
-            job_opts.archive_format,
-            ArchiveFormat::None | ArchiveFormat::LzLab
-        ) {
-            let msg = "encrypt_archives = true cannot be combined with unencrypted archive_format (none / lz_lab) — aborting to prevent plaintext WORM upload (#89)".to_string();
+        if job_opts.archive_format == ArchiveFormat::None {
+            let msg = "encrypt_archives = true cannot be combined with archive_format = none — aborting to prevent plaintext WORM upload (#89)".to_string();
             if let Ok(cat) = catalog.lock() {
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,

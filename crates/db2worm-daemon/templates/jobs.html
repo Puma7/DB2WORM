@@ -468,7 +468,7 @@
             <option value="seven_zip"{% if editing.archive_format == "seven_zip" %} selected{% endif %}>7-Zip (.7z · AES-256)</option>
             <option value="zip"{% if editing.archive_format == "zip" %} selected{% endif %}>ZIP (.zip · AES-256)</option>
             <option value="none"{% if editing.archive_format == "none" %} selected{% endif %}>{% if is_de %}Keine Kompression{% else %}None (Native){% endif %}</option>
-            <option value="lz_lab"{% if editing.archive_format == "lz_lab" %} selected{% endif %}>LZLab (.lzl · {% if is_de %}unverschlüsselt{% else %}unencrypted{% endif %})</option>
+            <option value="lz_lab"{% if editing.archive_format == "lz_lab" %} selected{% endif %}>LZLab (.lzl)</option>
           </select>
         </div>
         <div class="field" id="field-compression-level">
@@ -571,13 +571,13 @@
         </div>
       </div>
 
-      <div id="lzlab-unencrypted-warning" class="alert alert-warn {% if editing.archive_format != "lz_lab" %}hidden{% endif %}" style="margin-top:10px; display:block;" role="status">
-        <strong>{% if is_de %}LZLab-Archive sind nicht verschlüsselt.{% else %}LZLab archives are not encrypted.{% endif %}</strong>
+      <div id="lzlab-unencrypted-warning" class="alert alert-warn {% if editing.archive_format != "lz_lab" || editing.encrypt %}hidden{% endif %}" style="margin-top:10px; display:block;" role="status">
+        <strong>{% if is_de %}Dieser Job speichert unverschlüsselt.{% else %}This job stores unencrypted archives.{% endif %}</strong>
         <span class="small">
           {% if is_de %}
-            Wer den Speicher lesen kann, kann auch die Datenbank lesen, und zwar bis die WORM-Sperre abläuft. Schalte unten die Verschlüsselung aus, wenn das für diesen Job in Ordnung ist. Sonst nimm <strong>7-Zip</strong> und dazu die Reparaturdaten von LZLab.
+            Wer den Speicher lesen kann, kann auch die Datenbank lesen, und zwar bis die WORM-Sperre abläuft. Schalte unten die Verschlüsselung ein, wenn das nicht gewollt ist.
           {% else %}
-            Anyone who can read the storage can read the database, and that stays so until the WORM lock expires. Turn off encryption below if that is acceptable for this job. Otherwise choose <strong>7-Zip</strong> and add LZLab repair data.
+            Anyone who can read the storage can read the database, and that stays so until the WORM lock expires. Turn on encryption below unless you want that.
           {% endif %}
         </span>
       </div>
@@ -604,7 +604,7 @@
       </div>
       <label class="check-row" style="margin-top:8px;">
         <input id="job_encrypt" type="checkbox" name="encrypt" value="true"{% if editing.encrypt %} checked{% endif %} onchange="syncCompressionFormatUi()" />
-        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen · für 7-Zip/ZIP; bei LZLab nicht verfügbar){% else %}Encrypt compressed archive with AES-256 (recommended · for 7-Zip/ZIP; not available with LZLab){% endif %}</span>
+        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen · 7-Zip, ZIP und LZLab){% else %}Encrypt compressed archive with AES-256 (recommended · 7-Zip, ZIP and LZLab){% endif %}</span>
       </label>
     </details>
 
@@ -1052,7 +1052,7 @@
     document.getElementById('field-lzlab-codec')?.classList.toggle('hidden', !isLzLab);
     document.getElementById('field-lzlab-profile')?.classList.toggle('hidden', !isLzLab);
     document.getElementById('field-lzlab-zstd-level')?.classList.toggle('hidden', !isLzLab || codecVal !== 'zstd');
-    document.getElementById('lzlab-unencrypted-warning')?.classList.toggle('hidden', !isLzLab);
+    document.getElementById('lzlab-unencrypted-warning')?.classList.toggle('hidden', !isLzLab || Boolean(document.getElementById('job_encrypt')?.checked));
     document.getElementById('field-compression-level')?.classList.toggle('optional-dim', isLzLab || fmt === 'none');
     updateJobWormLockEstimate();
   }
@@ -1424,14 +1424,10 @@
         status.textContent = data.error || (JOB_IS_DE ? 'Die Auswahl wurde nicht gespeichert.' : 'Failed to save selection');
         return;
       }
-      const encHint = (fmt === 'lz_lab' || fmt === 'lzlab') && document.getElementById('job_encrypt')?.checked
-        ? (JOB_IS_DE ? ' Hinweis: Für LZLab (.lzl) muss AES-256 im Editor explizit abgewählt werden.' : ' Note: For LZLab (.lzl) you must explicitly uncheck AES-256 in the editor.')
-        : '';
       status.className = 'inline-result show ok';
       status.textContent = (JOB_IS_DE ? 'Auswahl gespeichert: ' : 'Saved selection: ')
         + formatBenchProfileLabel(fmt, lvl, lzProf || null, parityK, lzCodec || null)
-        + (fmtSel ? (JOB_IS_DE ? ' (im Editor übernommen — jetzt Job speichern).' : ' (applied in editor — remember to save the job).') : '')
-        + encHint;
+        + (fmtSel ? (JOB_IS_DE ? ' (im Editor übernommen — jetzt Job speichern).' : ' (applied in editor — remember to save the job).') : '');
       await refreshBenchmarkHistory();
     } catch (e) {
       status.className = 'inline-result show err';

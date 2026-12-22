@@ -2593,7 +2593,7 @@ async fn lzlab_pipeline_lzf_and_lzl_upload_bitflip_autorepair_and_retention() {
     assert_eq!(lzf_meta.format, RecoverySidecarFormat::Lzrf01);
     assert_eq!(lzf_meta.parity_k, 16);
 
-    // 3. Encryption guard: `.lzl` with `encrypt_archives = true` MUST fail closed before touching DB!
+    // 3. A program that cannot encrypt must not store an `encrypt_archives = true` job in plain.
     let mut enc_cfg = cfg.clone();
     enc_cfg.encrypt_archives = true;
     let enc_err = execute_backup_pipeline_with_options(
@@ -2617,7 +2617,224 @@ async fn lzlab_pipeline_lzf_and_lzl_upload_bitflip_autorepair_and_retention() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(enc_err, PipelineError::UnencryptedArchiveRejected));
+    assert!(
+        matches!(enc_err, PipelineError::LzLab(_)),
+        "expected a clear LZLab error: {enc_err:?}"
+    );
+    assert!(
+        catalog
+            .lock()
+            .unwrap()
+            .list_backups(Some("BlockedEncDB"), 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Backup, damage, repair, restore test, changed password and replay with the bundled program.
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+#[tokio::test]
+async fn encrypted_lzl_backups_are_repaired_restored_and_replayed() {
+    struct FileProducer(Vec<u8>);
+
+    #[async_trait]
+    impl BackupProducer for FileProducer {
+        async fn produce_backup(
+            &self,
+            database_name: &str,
+            backup_kind: BackupKind,
+            copy_only: bool,
+            staging_dir: &Path,
+        ) -> Result<ProducedBackup, PipelineError> {
+            let fname = format!("{database_name}_FULL.bak");
+            let local = staging_dir.join(&fname);
+            std::fs::write(&local, &self.0)?;
+            Ok(ProducedBackup {
+                engine: DatabaseEngine::MsSql,
+                database_name: database_name.to_string(),
+                backup_kind,
+                is_copy_only: copy_only,
+                local_file_path: local,
+                original_file_name: fname,
+                original_size_bytes: self.0.len() as u64,
+                sidecar_files: Vec::new(),
+                mssql_lsn: Some(MsSqlLsnMetadata {
+                    first_lsn: "100".to_string(),
+                    last_lsn: "200".to_string(),
+                    checkpoint_lsn: "150".to_string(),
+                    database_backup_lsn: "100".to_string(),
+                    backup_set_guid: "00000000-0000-0000-0000-000000000101".to_string(),
+                    recovery_fork_id: "00000000-0000-0000-0000-000000000102".to_string(),
+                    ..Default::default()
+                }),
+                source_id: Some(format!("mssql:localhost:1433:-:{database_name}")),
+                pg_globals_status: None,
+                pg_pitr: None,
+            })
+        }
+    }
+
+    let program = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/lzlab")
+        .join(if cfg!(windows) {
+            "windows-x64/lzlab.exe"
+        } else {
+            "linux-x64/lzlab"
+        });
+    let dir = tempdir().unwrap();
+    let worm_dir = dir.path().join("worm");
+    let blocked_dir = dir.path().join("blocked");
+    std::fs::create_dir_all(&worm_dir).unwrap();
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    let cfg = DaemonConfig {
+        data_dir: dir.path().join("data"),
+        network_profile: NetworkProfile::OfflineLan,
+        encrypt_archives: true,
+        storage: crate::config::StorageTargetConfig {
+            local_path: Some(worm_dir.clone()),
+            smb_unc: None,
+            ..Default::default()
+        },
+        lzlab: crate::config::LzLabDaemonConfig {
+            binary_path: Some(program),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    let mut plain_cfg = cfg.clone();
+    plain_cfg.encrypt_archives = false;
+    let catalog = Mutex::new(CatalogStore::open(&cfg.data_dir.join("catalog.db")).unwrap());
+    let backend = LocalStorageBackend::new(&worm_dir).unwrap();
+    let guard = DiskGuardConfig::with_min_free_gb(0, 150);
+    let payload = b"MSSQL Bestellung Leipzig 1234567890;".repeat(4096);
+    let producer = FileProducer(payload.clone());
+    let password = SecretString::new("Current-Archive-Key-1");
+    let options = PipelineExecutionOptions {
+        archive_format: ArchiveFormat::LzLab,
+        preflight_already_verified: true,
+        ..Default::default()
+    };
+
+    let out = execute_backup_pipeline_with_options(
+        &cfg,
+        &producer,
+        None,
+        &backend,
+        &catalog,
+        "EncDB",
+        BackupKind::Full,
+        true,
+        payload.len() as u64,
+        Some(&password),
+        WormProtectionLevel::Configured,
+        &guard,
+        &options,
+    )
+    .await
+    .unwrap();
+    let manifest = &out.manifest;
+    manifest.validate().unwrap();
+    assert!(manifest.encrypted && manifest.header_encrypted);
+    assert_eq!(
+        manifest.recovery_sidecar.as_ref().unwrap().format,
+        RecoverySidecarFormat::Lzlr02
+    );
+
+    // Damage on the storage is repaired before the password is needed.
+    let remote = worm_dir.join(&out.remote_archive_path);
+    let mut bytes = std::fs::read(&remote).unwrap();
+    assert!(bytes.starts_with(b"LZLAB02"));
+    let half = bytes.len() / 2;
+    bytes[half] ^= 0xFF;
+    std::fs::write(&remote, &bytes).unwrap();
+    for (key, opens) in [
+        (Some(&password), true),
+        (Some(&SecretString::new("Some-Other-Key-2")), false),
+        (None, false),
+    ] {
+        let res = execute_automated_restore_test_with_timelines(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            "EncDB",
+            manifest.source_id.as_deref(),
+            key,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(res.is_ok(), opens, "{res:?}");
+    }
+
+    // Upload fails, then the job runs again: the pending backup is stored encrypted, also if it
+    // was packed before encryption was turned on.
+    let blocked = LocalStorageBackend::new(&blocked_dir).unwrap();
+    std::fs::remove_dir(&blocked_dir).unwrap();
+    std::fs::write(&blocked_dir, b"not a directory").unwrap();
+    for (name, first_cfg, key) in [
+        ("ReplayDB", &cfg, Some(&password)),
+        ("UpgradeDB", &plain_cfg, None),
+    ] {
+        execute_backup_pipeline_with_options(
+            first_cfg,
+            &producer,
+            None,
+            &blocked,
+            &catalog,
+            name,
+            BackupKind::Full,
+            false,
+            payload.len() as u64,
+            key,
+            WormProtectionLevel::Configured,
+            &guard,
+            &options,
+        )
+        .await
+        .unwrap_err();
+        let pending = list_pending_uploads(&cfg.data_dir, Some(name));
+        assert_eq!(pending.len(), 1, "{name}");
+        assert!(!pending[0].local_native_path.exists(), "{name}");
+        let replayed = replay_pending_uploads_with_disk_guard(
+            &cfg,
+            None,
+            &backend,
+            &catalog,
+            Some(name),
+            None,
+            Some(&password),
+            WormProtectionLevel::Configured,
+            Some(&guard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, 1, "{name}");
+        let rows = catalog
+            .lock()
+            .unwrap()
+            .list_backups(Some(name), 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{name}");
+        rows[0].manifest.validate().unwrap();
+        assert!(rows[0].manifest.encrypted, "{name}");
+        let stored = std::fs::read(worm_dir.join(&rows[0].rel_path)).unwrap();
+        assert!(stored.starts_with(b"LZLAB02"), "{name}");
+        execute_automated_restore_test_with_timelines(
+            &cfg,
+            &backend,
+            None,
+            &catalog,
+            name,
+            rows[0].manifest.source_id.as_deref(),
+            Some(&password),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
 }
 
 #[test]

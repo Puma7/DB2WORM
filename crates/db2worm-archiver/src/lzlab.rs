@@ -6,7 +6,7 @@ use db2worm_core::{
     CoreError, LZLAB_BLOCK_BYTES, LZLAB_DEFAULT_PARITY_K, LZLAB_DEFAULT_ZSTD_LEVEL,
     LZLAB_MAX_AUDIT_THREADS, LZLAB_MAX_DECODE_THREADS, LZLAB_MAX_RECOMMEND_BLOCKS,
     LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_RECOMMEND_BLOCKS, LZLAB_MIN_ZSTD_LEVEL, LzLabArchiveVariant,
-    LzLabCodec, LzLabProfile, OperationId, Sha256StreamHasher, atomic_replace_file,
+    LzLabCodec, LzLabProfile, OperationId, SecretString, Sha256StreamHasher, atomic_replace_file,
     available_space_bytes, is_valid_lzlab_parity_k, is_valid_sha256_hex, sha256_file,
     sha256_file_with_cancel,
 };
@@ -37,7 +37,7 @@ pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// - `0.7.3`: CLI 3, Exit Schema 2 (`0`, `2..=9`; separates internal failures `9` from data validation `4`, `adaptive`, `recommend`)
 /// - `0.7.4`: CLI 3, Exit Schema 2 (`0`, `2..=9`, `pack_checked`, `max_audit_threads=6`, late publication failure `3`)
 /// - `0.7.5`: CLI 3, Exit Schema 2 (`0`, `2..=9`, `hybrid`, `pack_stream`, `max_decode_threads=8`, `tune_resources`)
-/// - `0.9.0`: CLI 4, Exit Schema 2 (`recovery` is a list, optional `LZLAB02` encryption that DB2WORM never requests)
+/// - `0.9.0`: CLI 4, Exit Schema 2 (`recovery` is a list, `LZLAB02` encryption for jobs with `encrypt = true`)
 ///
 /// Unreviewed versions or mismatched `(version, exit_codes)` pairs are rejected fail-closed.
 pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 5] = [
@@ -55,6 +55,16 @@ pub const LZLAB_UTF16_METHOD: u8 = 10;
 pub const LZLAB_EXPECTED_ARCHIVE_FORMAT: &str = "LZLAB01";
 /// Expected paired archive recovery wire format reported by `lzlab --capabilities`.
 pub const LZLAB_EXPECTED_RECOVERY_FORMAT: &str = "LZLR01";
+/// Encrypted archive container that needs a password to read.
+pub const LZLAB_ENCRYPTED_ARCHIVE_FORMAT: &str = "LZLAB02";
+/// Recovery format of encrypted archives. Checking and repairing work without the password.
+pub const LZLAB_ENCRYPTED_RECOVERY_FORMAT: &str = "LZLR02";
+/// Cipher of encrypted archives (the default of LZLab, named explicitly in every call).
+pub const LZLAB_CIPHER: &str = "aes-256-gcm";
+/// Turns the archive password into the key that protects the random data key of each archive.
+pub const LZLAB_KDF: &str = "argon2id";
+/// Longest password in bytes that LZLab reads.
+const MAX_LZLAB_PASSWORD_BYTES: usize = 4096;
 /// Expected detached external-file recovery wire format reported by `lzlab --capabilities`.
 pub const LZLAB_EXPECTED_FILE_RECOVERY_FORMAT: &str = "LZRF01";
 /// Default wall-clock timeout for `lzlab --capabilities`, `plan`, and `self-test` (2 min).
@@ -122,6 +132,16 @@ pub enum LzLabError {
 
     #[error("Independent LZLab post-verification failed: {0}")]
     VerificationFailed(String),
+
+    #[error(
+        "The archive password must have 1 to {MAX_LZLAB_PASSWORD_BYTES} bytes and must not be blank or contain line breaks or NUL"
+    )]
+    InvalidPassword,
+
+    #[error(
+        "The LZLab archive could not be decrypted: the password is wrong or the archive was changed"
+    )]
+    DecryptionFailed,
 
     #[error("LZLab timed out after {0}s{hint}", hint = db2worm_core::long_command_timeout_hint(*.0))]
     Timeout(u64),
@@ -289,6 +309,15 @@ pub struct LzLabCapabilities {
     pub scan_source_bytes: bool,
     pub version: String,
     pub archive: String,
+    /// All archive containers the program reads and writes (CLI 4).
+    #[serde(default)]
+    pub archives: Vec<String>,
+    /// Ciphers for encrypted archives (CLI 4).
+    #[serde(default)]
+    pub ciphers: Vec<String>,
+    /// Key derivations for encrypted archives (CLI 4).
+    #[serde(default)]
+    pub kdf: Vec<String>,
     #[serde(default)]
     pub adaptive: bool,
     #[serde(default)]
@@ -407,8 +436,8 @@ impl LzLabCapabilities {
                     .to_string(),
             ));
         }
-        // CLI 4 can also write encrypted LZLAB02 archives. That needs an explicit key option, which
-        // DB2WORM never passes, so `.lzl` archives stay LZLAB01 for every supported version.
+        // CLI 4 can also write encrypted LZLAB02 archives. Without a password option it keeps writing
+        // LZLAB01, like every older version.
         let can_encrypt = self.cli >= 4;
         if self.encryption != can_encrypt || self.authentication != can_encrypt {
             return Err(LzLabError::ContractMismatch(format!(
@@ -423,6 +452,18 @@ impl LzLabCapabilities {
             )));
         }
         Ok(())
+    }
+
+    /// Returns `true` iff this LZLab binary writes, repairs and reads password-protected archives.
+    #[must_use]
+    pub fn supports_encryption(&self) -> bool {
+        let has = |list: &[String], name: &str| list.iter().any(|entry| entry == name);
+        self.encryption
+            && self.authentication
+            && has(&self.archives, LZLAB_ENCRYPTED_ARCHIVE_FORMAT)
+            && has(&self.recovery, LZLAB_ENCRYPTED_RECOVERY_FORMAT)
+            && has(&self.ciphers, LZLAB_CIPHER)
+            && has(&self.kdf, LZLAB_KDF)
     }
 
     /// Returns `true` iff this LZLab binary supports LZ4 packing and decoding (`codecs` includes
@@ -742,6 +783,7 @@ struct LzLabPackReceipt {
     archive_bytes: u64,
     sidecar_sha256: String,
     sidecar_bytes: u64,
+    encrypted: bool,
 }
 
 impl LzLabPackReceipt {
@@ -782,7 +824,16 @@ impl LzLabPackReceipt {
                 "LZLab pack-verified did not confirm the .lzl/.lzr pair".to_string(),
             ));
         }
+        // Both fields are printed only for encrypted archives. A single one is never valid.
+        let encrypted = stdout.contains("encryption=") || stdout.contains("kdf=");
+        if encrypted && (field("encryption")? != LZLAB_CIPHER || field("kdf")? != LZLAB_KDF) {
+            return Err(LzLabError::VerificationFailed(format!(
+                "LZLab pack-verified used an unexpected encryption: {}",
+                stdout.trim()
+            )));
+        }
         Ok(Self {
+            encrypted,
             archive_sha256: sha256("archive_sha256")?,
             archive_bytes: bytes("archive_bytes")?,
             sidecar_sha256: sha256("sidecar_sha256")?,
@@ -806,6 +857,8 @@ pub struct LzLabPackOutcome {
     pub codec: LzLabCodec,
     pub zstd_level: u8,
     pub parity_k: u8,
+    /// `true` for an LZLAB02 archive with LZLR02 repair data.
+    pub encrypted: bool,
     pub tool_version: String,
     pub tool_sha256: String,
     pub pack_duration_ms: u64,
@@ -842,7 +895,8 @@ pub struct LzLabSalvageReport {
 }
 
 /// Strict, zero-shell, SHA-256-verifiable adapter around the `lzlab` program.
-/// Never receives any encryption password or database credential.
+/// Receives the archive password only to pack or unpack an encrypted archive, and only through a
+/// pipe. Repairing and checking work without it. Never receives a database credential.
 #[derive(Debug, Clone)]
 pub struct LzLabArchiver {
     config: LzLabConfig,
@@ -1157,6 +1211,7 @@ impl LzLabArchiver {
         zstd_level: u8,
         source_bytes: u64,
         parity_k: u8,
+        encrypted: bool,
     ) -> Result<LzLabPlanReport, LzLabError> {
         validate_lzlab_codec_and_profile(profile, codec, zstd_level)?;
         validate_parity_k(parity_k)?;
@@ -1168,6 +1223,7 @@ impl LzLabArchiver {
             &codec.cli_token(zstd_level),
             source_bytes,
             parity_k,
+            encrypted,
         )
         .await
         .map(|(report, _, _)| report)
@@ -1306,13 +1362,15 @@ impl LzLabArchiver {
             LzLabCodec::Zstd,
             zstd_level,
             parity_k,
+            None,
             hooks,
         )
         .await
     }
 
-    /// Compresses a single input file into `.lzl` (`LZLAB01`) + paired `.lzr` (`LZLR01`) using
-    /// `pack-verified` (supporting `Zstd`, `ZstdFast1`, and `Lz4`). Before publishing, the files are
+    /// Compresses a single input file into `.lzl` + paired `.lzr` using `pack-verified`
+    /// (supporting `Zstd`, `ZstdFast1`, and `Lz4`). With a `password` the archive is encrypted
+    /// (`LZLAB02` + `LZLR02`), otherwise it is not (`LZLAB01` + `LZLR01`). Before publishing, the files are
     /// hashed independently in Rust and compared with the hashes LZLab verified (CLI 4). Programs
     /// with CLI 3 run a separate `audit --source-sha256` instead.
     #[allow(clippy::too_many_arguments)]
@@ -1325,6 +1383,7 @@ impl LzLabArchiver {
         codec: LzLabCodec,
         zstd_level: u8,
         parity_k: u8,
+        password: Option<&SecretString>,
         hooks: &ArchiveProgressHooks<'_>,
     ) -> Result<LzLabPackOutcome, LzLabError> {
         if hooks.is_cancelled() {
@@ -1335,6 +1394,7 @@ impl LzLabArchiver {
         ensure_regular_input(input_file).await?;
         let (binary_sha256, caps) = self.probe_capabilities().await?;
         check_pack_capabilities(profile, codec, &caps)?;
+        check_password(password, &caps)?;
         self.audit_threads_for_caps(&caps)?;
 
         hooks.report_phase("hashing_source");
@@ -1353,12 +1413,24 @@ impl LzLabArchiver {
 
         let codec_token = codec.cli_token(zstd_level);
         let (threads, audit_threads) = self
-            .threads_for_pack(&caps, profile, &codec_token, original_size_bytes, parity_k)
+            .threads_for_pack(
+                &caps,
+                profile,
+                &codec_token,
+                original_size_bytes,
+                parity_k,
+                password.is_some(),
+            )
             .await?;
         let pack_started = Instant::now();
         hooks.report_phase("compressing_and_verifying");
         let mut cmd = self.build_base_command();
         cmd.arg("pack-verified");
+        if password.is_some() {
+            cmd.arg("--passphrase-stdin")
+                .arg("--cipher")
+                .arg(LZLAB_CIPHER);
+        }
         self.push_global_options(&mut cmd, audit_threads);
         cmd.arg(profile.as_str())
             .arg(&codec_token)
@@ -1370,7 +1442,14 @@ impl LzLabArchiver {
             .arg(&original_sha256);
 
         let output = match self
-            .run_command(cmd, self.config.command_timeout, hooks, true)
+            .run_command_with_password(
+                cmd,
+                password,
+                self.config.command_timeout,
+                hooks,
+                true,
+                MAX_LZLAB_STDOUT_BYTES,
+            )
             .await
         {
             Ok(out) => out,
@@ -1450,6 +1529,7 @@ impl LzLabArchiver {
             archive_bytes: archive_size_bytes,
             sidecar_sha256: sidecar_sha256.clone(),
             sidecar_bytes: sidecar_size_bytes,
+            encrypted: password.is_some(),
         };
         if let Some(verified) = receipt
             && verified != on_disk
@@ -1502,6 +1582,7 @@ impl LzLabArchiver {
             codec,
             zstd_level,
             parity_k,
+            encrypted: password.is_some(),
             tool_version: caps.version,
             tool_sha256: binary_sha256,
             pack_duration_ms,
@@ -1601,7 +1682,7 @@ impl LzLabArchiver {
         // Without repair data less memory is needed, so the default K is a safe upper bound.
         let plan_k = output_lzr.map_or(LZLAB_DEFAULT_PARITY_K, |(_, k)| k);
         let (threads, audit_threads) = self
-            .threads_for_pack(&caps, profile, &codec_token, source_bytes, plan_k)
+            .threads_for_pack(&caps, profile, &codec_token, source_bytes, plan_k, false)
             .await?;
         let started = Instant::now();
         hooks.report_phase("compressing");
@@ -1938,6 +2019,7 @@ impl LzLabArchiver {
             expected_source_bytes,
             expected_source_sha256,
             variant,
+            None,
             hooks,
         )
         .await
@@ -1945,7 +2027,9 @@ impl LzLabArchiver {
 
     /// Variant-aware `unpack-verified` (`0.7.2`–`0.7.5`): validates LZ4 block decode methods for
     /// both explicit `Lz4` AND `0.7.5+` `Hybrid` archives, and passes `--decode-threads <n>` when
-    /// configured on `0.7.5+` binaries.
+    /// configured on `0.7.5+` binaries. An encrypted archive needs its `password`; an unencrypted one
+    /// is rejected when a `password` is given, so a swapped archive cannot pass for the real one.
+    #[allow(clippy::too_many_arguments)]
     pub async fn unpack_verified_for_variant(
         &self,
         archive_lzl: &Path,
@@ -1953,6 +2037,7 @@ impl LzLabArchiver {
         expected_source_bytes: u64,
         expected_source_sha256: &str,
         expected_variant: Option<LzLabArchiveVariant>,
+        password: Option<&SecretString>,
         hooks: &ArchiveProgressHooks<'_>,
     ) -> Result<LzLabUnpackOutcome, LzLabError> {
         if hooks.is_cancelled() {
@@ -1982,6 +2067,7 @@ impl LzLabArchiver {
                 caps.version
             )));
         }
+        check_password(password, &caps)?;
         let audit_threads = self.audit_threads_for_caps(&caps)?;
         let decode_threads = self.check_decode_threads_for_caps(&caps)?;
 
@@ -1995,6 +2081,9 @@ impl LzLabArchiver {
         hooks.report_phase("extracting");
         let mut cmd = self.build_base_command();
         cmd.arg("unpack-verified");
+        if password.is_some() {
+            cmd.arg("--passphrase-stdin");
+        }
         self.push_global_options_before_separator(&mut cmd, audit_threads);
         if let Some(dt) = decode_threads {
             cmd.arg("--decode-threads").arg(dt.to_string());
@@ -2005,7 +2094,14 @@ impl LzLabArchiver {
             .arg(expected_source_bytes.to_string())
             .arg(&expected_sha);
         let output = match self
-            .run_command(cmd, self.config.command_timeout, hooks, true)
+            .run_command_with_password(
+                cmd,
+                password,
+                self.config.command_timeout,
+                hooks,
+                true,
+                MAX_LZLAB_STDOUT_BYTES,
+            )
             .await
         {
             Ok(out) => out,
@@ -2016,6 +2112,13 @@ impl LzLabArchiver {
         };
         if !output.status.success() {
             remove_file_with_retry(&tmp_out).await;
+            if password.is_some()
+                && output.status.code() == Some(4)
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains("authentication or decryption failed")
+            {
+                return Err(LzLabError::DecryptionFailed);
+            }
             return Err(LzLabError::CommandFailed {
                 command: "unpack-verified".to_string(),
                 code: output.status.code(),
@@ -2242,6 +2345,7 @@ impl LzLabArchiver {
         codec_token: &str,
         source_bytes: u64,
         parity_k: u8,
+        encrypted: bool,
     ) -> Result<(LzLabPlanReport, u8, u8), LzLabError> {
         let mut pack = self.pack_threads();
         let mut audit = self.audit_threads_for_caps(caps)?;
@@ -2251,6 +2355,9 @@ impl LzLabArchiver {
         loop {
             let mut cmd = self.build_base_command();
             cmd.arg("plan");
+            if encrypted {
+                cmd.arg("--encrypted");
+            }
             self.push_global_options(&mut cmd, audit);
             cmd.arg(profile.as_str())
                 .arg(codec_token)
@@ -2300,14 +2407,22 @@ impl LzLabArchiver {
         codec_token: &str,
         source_bytes: u64,
         parity_k: u8,
+        encrypted: bool,
     ) -> Result<(u8, u8), LzLabError> {
         let audit = self.audit_threads_for_caps(caps)?;
         if self.config.max_memory_mib.is_none() {
             return Ok((self.pack_threads(), audit));
         }
-        self.fit_pack_threads(caps, profile, codec_token, source_bytes, parity_k)
-            .await
-            .map(|(_, pack, audit)| (pack, audit))
+        self.fit_pack_threads(
+            caps,
+            profile,
+            codec_token,
+            source_bytes,
+            parity_k,
+            encrypted,
+        )
+        .await
+        .map(|(_, pack, audit)| (pack, audit))
     }
 
     fn check_decode_threads_for_caps(
@@ -2377,12 +2492,37 @@ impl LzLabArchiver {
 
     async fn run_command_with_stdout_cap(
         &self,
-        mut cmd: Command,
+        cmd: Command,
         timeout: Duration,
         hooks: &ArchiveProgressHooks<'_>,
         enforce_disk_floor: bool,
         max_stdout_bytes: usize,
     ) -> Result<std::process::Output, LzLabError> {
+        self.run_command_with_password(
+            cmd,
+            None,
+            timeout,
+            hooks,
+            enforce_disk_floor,
+            max_stdout_bytes,
+        )
+        .await
+    }
+
+    /// Runs `cmd` and, if given, hands over the archive password through a pipe. The caller adds
+    /// `--passphrase-stdin`.
+    async fn run_command_with_password(
+        &self,
+        mut cmd: Command,
+        password: Option<&SecretString>,
+        timeout: Duration,
+        hooks: &ArchiveProgressHooks<'_>,
+        enforce_disk_floor: bool,
+        max_stdout_bytes: usize,
+    ) -> Result<std::process::Output, LzLabError> {
+        if password.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
         Box::pin(async move {
             if hooks.is_cancelled() {
                 return Err(LzLabError::Cancelled);
@@ -2404,6 +2544,7 @@ impl LzLabArchiver {
             };
 
             let timeout_secs = timeout.as_secs();
+            let stdin_pipe = child.stdin.take();
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
 
@@ -2471,6 +2612,12 @@ impl LzLabArchiver {
 
             let outcome = {
                 let fut = async {
+                    if let (Some(mut stdin), Some(secret)) = (stdin_pipe, password) {
+                        // A program that stopped early reports the reason itself, so a broken pipe
+                        // is not an error here.
+                        let _ = stdin.write_all(secret.expose().as_bytes()).await;
+                        let _ = stdin.shutdown().await;
+                    }
                     let read_stdout =
                         read_stream_capped(stdout_pipe, max_stdout_bytes, "LZLab");
                     let read_stderr =
@@ -2753,6 +2900,29 @@ fn create_private_scratch_dir(parent: &Path) -> Result<ScratchDirGuard, LzLabErr
         std::fs::DirBuilder::new().create(&path)?;
     }
     Ok(ScratchDirGuard(path))
+}
+
+/// Rejects passwords that LZLab would read differently and programs that cannot encrypt.
+fn check_password(
+    password: Option<&SecretString>,
+    caps: &LzLabCapabilities,
+) -> Result<(), LzLabError> {
+    let Some(raw) = password.map(SecretString::expose) else {
+        return Ok(());
+    };
+    if raw.trim().is_empty()
+        || raw.len() > MAX_LZLAB_PASSWORD_BYTES
+        || raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+    {
+        return Err(LzLabError::InvalidPassword);
+    }
+    if !caps.supports_encryption() {
+        return Err(LzLabError::ContractMismatch(format!(
+            "encrypted .lzl archives need LZLab 0.9.0+ (found v{}); use the LZLab program that ships with DB2WORM",
+            caps.version
+        )));
+    }
+    Ok(())
 }
 
 fn check_pack_capabilities(
@@ -3820,7 +3990,14 @@ mod tests {
 
         // 0.7.2 codecs (ZstdFast1 + Lz4), `plan_pack`, `assess_archive` (incl. `blocks_ok`), and `ratio` guard
         let plan_zstd = archiver
-            .plan_pack(LzLabProfile::Compact, LzLabCodec::Zstd, 2, 128 * 1024, 32)
+            .plan_pack(
+                LzLabProfile::Compact,
+                LzLabCodec::Zstd,
+                2,
+                128 * 1024,
+                32,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(plan_zstd.codec, "zstd:2");
@@ -3833,20 +4010,35 @@ mod tests {
                 2,
                 128 * 1024,
                 32,
+                false,
             )
             .await
             .unwrap();
         assert_eq!(plan_fast1.codec, "fast1");
 
         let plan_lz4 = archiver
-            .plan_pack(LzLabProfile::Lean, LzLabCodec::Lz4, 2, 128 * 1024, 32)
+            .plan_pack(
+                LzLabProfile::Lean,
+                LzLabCodec::Lz4,
+                2,
+                128 * 1024,
+                32,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(plan_lz4.codec, "lz4");
 
         assert!(matches!(
             archiver
-                .plan_pack(LzLabProfile::Ratio, LzLabCodec::Lz4, 2, 128 * 1024, 32)
+                .plan_pack(
+                    LzLabProfile::Ratio,
+                    LzLabCodec::Lz4,
+                    2,
+                    128 * 1024,
+                    32,
+                    false
+                )
                 .await,
             Err(LzLabError::InvalidConfig(_))
         ));
@@ -3857,7 +4049,8 @@ mod tests {
                     LzLabCodec::ZstdFast1,
                     2,
                     128 * 1024,
-                    32
+                    32,
+                    false,
                 )
                 .await,
             Err(LzLabError::InvalidConfig(_))
@@ -3876,6 +4069,7 @@ mod tests {
                     codec,
                     2,
                     32,
+                    None,
                     &hooks,
                 )
                 .await
@@ -3989,6 +4183,9 @@ mod tests {
             scan_source_bytes: false,
             version: "0.7.2".to_string(),
             archive: "LZLAB01".to_string(),
+            archives: Vec::new(),
+            ciphers: Vec::new(),
+            kdf: Vec::new(),
             adaptive: false,
             hybrid: false,
             utf16: false,
@@ -4291,13 +4488,20 @@ fn main() {
         let no_lz4 = make_fault_arch("no_lz4");
         assert!(matches!(
             no_lz4
-                .plan_pack(LzLabProfile::Compact, LzLabCodec::Lz4, 2, 1024, 32)
+                .plan_pack(LzLabProfile::Compact, LzLabCodec::Lz4, 2, 1024, 32, false)
                 .await,
             Err(LzLabError::ContractMismatch(_))
         ));
         assert!(matches!(
             no_lz4
-                .plan_pack(LzLabProfile::Compact, LzLabCodec::ZstdFast1, 2, 1024, 32)
+                .plan_pack(
+                    LzLabProfile::Compact,
+                    LzLabCodec::ZstdFast1,
+                    2,
+                    1024,
+                    32,
+                    false
+                )
                 .await,
             Err(LzLabError::ContractMismatch(_))
         ));
@@ -4311,6 +4515,7 @@ fn main() {
                     LzLabCodec::Lz4,
                     2,
                     32,
+                    None,
                     &hooks,
                 )
                 .await,
@@ -4723,6 +4928,9 @@ fn main() {
             scan_source_bytes: false,
             version: LZLAB_EXPECTED_VERSION.to_string(),
             archive: LZLAB_EXPECTED_ARCHIVE_FORMAT.to_string(),
+            archives: Vec::new(),
+            ciphers: Vec::new(),
+            kdf: Vec::new(),
             adaptive: false,
             hybrid: false,
             utf16: false,
@@ -4825,7 +5033,14 @@ fn main() {
 
         // 2. Plan & pack-verified with Adaptive (Zstd 2) and Hybrid (Zstd 2), plus unpack with --decode-threads 4
         let plan_h = arch_075
-            .plan_pack(LzLabProfile::Hybrid, LzLabCodec::Zstd, 2, payload_len, 32)
+            .plan_pack(
+                LzLabProfile::Hybrid,
+                LzLabCodec::Zstd,
+                2,
+                payload_len,
+                32,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(plan_h.audit_threads, 6);
@@ -4841,6 +5056,7 @@ fn main() {
                 LzLabCodec::Zstd,
                 2,
                 32,
+                None,
                 &hooks,
             )
             .await
@@ -4859,6 +5075,7 @@ fn main() {
                 LzLabCodec::Zstd,
                 2,
                 32,
+                None,
                 &hooks,
             )
             .await
@@ -4876,6 +5093,7 @@ fn main() {
                     profile: LzLabProfile::Hybrid,
                     codec: LzLabCodec::Zstd,
                 }),
+                None,
                 &hooks,
             )
             .await
@@ -4886,13 +5104,27 @@ fn main() {
         // Hybrid rejects non-default Zstd level and non-Zstd codecs
         assert!(matches!(
             arch_075
-                .plan_pack(LzLabProfile::Hybrid, LzLabCodec::Zstd, 3, payload_len, 32)
+                .plan_pack(
+                    LzLabProfile::Hybrid,
+                    LzLabCodec::Zstd,
+                    3,
+                    payload_len,
+                    32,
+                    false
+                )
                 .await,
             Err(LzLabError::InvalidConfig(_))
         ));
         assert!(matches!(
             arch_075
-                .plan_pack(LzLabProfile::Hybrid, LzLabCodec::Lz4, 2, payload_len, 32)
+                .plan_pack(
+                    LzLabProfile::Hybrid,
+                    LzLabCodec::Lz4,
+                    2,
+                    payload_len,
+                    32,
+                    false
+                )
                 .await,
             Err(LzLabError::InvalidConfig(_))
         ));
@@ -5042,7 +5274,14 @@ fn main() {
             LzLabArchiver::new(LzLabConfig::new(bin_072.clone()).with_audit_threads(4)).unwrap();
         assert!(matches!(
             arch_072_bad_audit
-                .plan_pack(LzLabProfile::Compact, LzLabCodec::Zstd, 2, payload_len, 32)
+                .plan_pack(
+                    LzLabProfile::Compact,
+                    LzLabCodec::Zstd,
+                    2,
+                    payload_len,
+                    32,
+                    false
+                )
                 .await,
             Err(LzLabError::ContractMismatch(_))
         ));
@@ -5080,13 +5319,27 @@ fn main() {
         let arch_072 = LzLabArchiver::new(LzLabConfig::new(bin_072)).unwrap();
         assert!(matches!(
             arch_072
-                .plan_pack(LzLabProfile::Adaptive, LzLabCodec::Zstd, 2, payload_len, 32)
+                .plan_pack(
+                    LzLabProfile::Adaptive,
+                    LzLabCodec::Zstd,
+                    2,
+                    payload_len,
+                    32,
+                    false
+                )
                 .await,
             Err(LzLabError::ContractMismatch(_))
         ));
         assert!(matches!(
             arch_072
-                .plan_pack(LzLabProfile::Hybrid, LzLabCodec::Zstd, 2, payload_len, 32)
+                .plan_pack(
+                    LzLabProfile::Hybrid,
+                    LzLabCodec::Zstd,
+                    2,
+                    payload_len,
+                    32,
+                    false
+                )
                 .await,
             Err(LzLabError::ContractMismatch(_))
         ));
@@ -5201,6 +5454,7 @@ fn main() {
         assert_eq!(
             LzLabPackReceipt::parse(&good).unwrap(),
             LzLabPackReceipt {
+                encrypted: false,
                 archive_sha256: "ab".repeat(32),
                 archive_bytes: 10,
                 sidecar_sha256: b.clone(),
@@ -5242,7 +5496,7 @@ fn main() {
 
         for profile in [LzLabProfile::Plain, LzLabProfile::Utf16] {
             let err = arch
-                .plan_pack(profile, LzLabCodec::Zstd, 2, 1000, 32)
+                .plan_pack(profile, LzLabCodec::Zstd, 2, 1000, 32, false)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -5260,6 +5514,7 @@ fn main() {
                     profile: LzLabProfile::Utf16,
                     codec: LzLabCodec::Zstd,
                 }),
+                None,
                 &ArchiveProgressHooks::default(),
             )
             .await
