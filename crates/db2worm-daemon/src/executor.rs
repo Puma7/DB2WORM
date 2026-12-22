@@ -2916,6 +2916,48 @@ async fn finalize_standby_alerts(
         AlertDecision::SuppressDuplicate => 1,
         AlertDecision::HealthyNoOp => 0,
     };
+    // Without results the storage was not read, so an open incident stays as it is.
+    let silent_scope = format!("{base_scope}:silent");
+    let mut silent_decision = AlertDecision::HealthyNoOp;
+    let mut silent_body = String::new();
+    if !summary.results.is_empty()
+        && let Some(task) = cfg
+            .restore_tasks
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(summary.task_id.trim()))
+        && let Ok(store) = crate::standby::StandbyStateStore::load_checked(&cfg.data_dir)
+    {
+        let clock = cfg.display_clock(db2worm_core::Locale::En);
+        let silent = store.silent_sources(task);
+        let keys: Vec<ProblemKey> = silent
+            .iter()
+            .map(|e| {
+                ProblemKey::new(
+                    &e.source_database,
+                    &silent_scope,
+                    "E_STANDBY_NO_NEW_BACKUPS",
+                )
+            })
+            .collect();
+        silent_body = silent
+            .iter()
+            .map(|e| {
+                let reached = e.covered_until_utc.map_or_else(
+                    || "unknown".to_string(),
+                    |t| clock.format(t, "%Y-%m-%d %H:%M"),
+                );
+                format!("[{}] last backup: {reached}", e.source_database)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (silent_decision, next_state) = plan_scoped_alert_transition(
+            &next_state,
+            &silent_scope,
+            &keys,
+            cfg.notify.reminder_hours,
+            now,
+        );
+    }
     let mut checkdb_decision = AlertDecision::HealthyNoOp;
     let mut checkdb_send_alert = false;
     let mut checkdb_recovered_dbs: Vec<String> = Vec::new();
@@ -2951,11 +2993,12 @@ async fn finalize_standby_alerts(
             checkdb_decision = db_dec;
         }
     }
-    let primary_decision = if decision_rank(&checkdb_decision) >= decision_rank(&sync_decision) {
-        &checkdb_decision
-    } else {
-        &sync_decision
-    };
+    let mut primary_decision = &sync_decision;
+    for other in [&silent_decision, &checkdb_decision] {
+        if decision_rank(other) >= decision_rank(primary_decision) {
+            primary_decision = other;
+        }
+    }
     summary.alert_decision = match primary_decision {
         AlertDecision::SendNewAlert { .. } => "send_new_alert",
         AlertDecision::SendReminder { .. } => "send_reminder",
@@ -3052,6 +3095,37 @@ async fn finalize_standby_alerts(
                             sync_keys.len()
                         ),
                         body: sync_body,
+                    },
+                ));
+            }
+            AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
+        }
+        match &silent_decision {
+            AlertDecision::SendRecovery => messages.push((
+                "Silent source",
+                NotificationMessage {
+                    operation_id: summary.operation_id,
+                    severity: "RECOVERY".to_string(),
+                    title: format!(
+                        "ALL CLEAR: new backups arrive again for '{}'",
+                        summary.task_name
+                    ),
+                    body: "The main server delivers backups again.".to_string(),
+                },
+            )),
+            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
+                messages.push((
+                    "Silent source",
+                    NotificationMessage {
+                        operation_id: summary.operation_id,
+                        severity: "CRITICAL".to_string(),
+                        title: format!(
+                            "DB2WORM: no new backups from the main server for '{}'",
+                            summary.task_name
+                        ),
+                        body: format!(
+                            "{silent_body}\nNext step: check on the main server whether DB2WORM is running and its backups succeed."
+                        ),
                     },
                 ));
             }
@@ -4044,6 +4118,80 @@ mod tests {
         filter_notify_config_for_success_confirmation(&mut push_only, true, false);
         assert_eq!(push_only.webhook_urls.len(), 1);
         assert!(push_only.telegram.is_some());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_silent_main_server_raises_and_clears_its_own_alert() {
+        use super::{
+            CatalogStore, DaemonConfig, Mutex, OperationId, StandbyTaskRunSummary,
+            finalize_standby_alerts,
+        };
+        use crate::standby::{StandbyDbRunResult, StandbyDbState, StandbyStateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            restore_tasks: vec![crate::jobs::RestoreMirrorTaskConfig {
+                id: "Mirror".to_string(),
+                source_database: "*".to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..DaemonConfig::default()
+        };
+        let cat = Mutex::new(CatalogStore::open(&dir.path().join("catalog.db")).unwrap());
+        let summary = |scanned: bool| StandbyTaskRunSummary {
+            operation_id: OperationId::new(),
+            task_id: "Mirror".to_string(),
+            task_name: "Mirror".to_string(),
+            results: scanned
+                .then(|| StandbyDbRunResult {
+                    source_database: "erp".to_string(),
+                    target_database: "erp".to_string(),
+                    sync_action: "up_to_date".to_string(),
+                    applied_steps: 0,
+                    covered_until_utc: None,
+                    checkdb_ran: false,
+                    checkdb_passed: None,
+                    checkdb_summary: None,
+                    error: None,
+                })
+                .into_iter()
+                .collect(),
+            succeeded_dbs: Vec::new(),
+            failed_dbs: Vec::new(),
+            alert_decision: String::new(),
+            cancelled: false,
+        };
+        let next_backup_due = |in_hours: i64| {
+            let now = chrono::Utc::now();
+            let engine = db2worm_core::DatabaseEngine::MsSql;
+            let mut entry = StandbyDbState::empty("Mirror", "erp", "erp", "erp", engine);
+            entry.last_sync_utc = Some(now);
+            entry.newer_backup_expected_by_utc = Some(now + chrono::Duration::hours(in_hours));
+            let mut store = StandbyStateStore::default();
+            store.upsert(entry);
+            store.save(dir.path()).unwrap();
+        };
+        let is_open = || {
+            db2worm_notify::AlertState::load(&dir.path().join("daemon_alert_state.json"))
+                .unwrap()
+                .scoped
+                .contains_key("standby:mirror:silent")
+        };
+        next_backup_due(-1);
+        let first = finalize_standby_alerts(&cfg, &cat, summary(true)).await;
+        assert_eq!(first.alert_decision, "send_new_alert");
+        assert!(is_open());
+        let again = finalize_standby_alerts(&cfg, &cat, summary(true)).await;
+        assert_eq!(again.alert_decision, "suppress_duplicate");
+        // A run that never read the storage says nothing about the main server.
+        next_backup_due(1);
+        finalize_standby_alerts(&cfg, &cat, summary(false)).await;
+        assert!(is_open());
+        let recovered = finalize_standby_alerts(&cfg, &cat, summary(true)).await;
+        assert_eq!(recovered.alert_decision, "send_recovery");
+        assert!(!is_open());
     }
 
     #[tokio::test]

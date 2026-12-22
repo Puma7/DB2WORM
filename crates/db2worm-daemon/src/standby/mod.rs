@@ -239,8 +239,8 @@ pub use self::planner::{
     validate_mssql_restore_volume_space_with_existing,
 };
 pub use self::state::{
-    OWNED_RESTORE_TEST_DBS_FILE, RestoreTestOwnershipStore, STANDBY_STATE_FILE, StandbyDbState,
-    StandbyStateStore,
+    OWNED_RESTORE_TEST_DBS_FILE, RestoreTestOwnershipStore, STANDBY_STATE_FILE, SeedFailure,
+    StandbyDbState, StandbyStateStore,
 };
 
 #[cfg(test)]
@@ -256,6 +256,7 @@ use self::executor::{
     resolve_mssql_relocate_dirs, step_recovery_for_mode,
 };
 use self::planner::{
-    check_mssql_target_volume_space, follow_seeded_chain, has_active_checkdb_failure,
-    opt_eq_ignore_ascii_case,
+    check_mssql_target_volume_space, check_volume_space_before_download, follow_seeded_chain,
+    has_active_checkdb_failure, newer_backup_expected_by, opt_eq_ignore_ascii_case,
+    seed_retry_not_before,
 };

@@ -26,6 +26,29 @@
     <div id="restore-live-jobs-items" style="margin-top:8px;"></div>
   </div>
 
+  {% if !setup_facts.is_empty() %}
+  <div class="sub-panel" id="second-server-guide">
+    <div class="sub-panel-title">{% if is_de %}Der Ersatzserver wird auf dem zweiten Server eingerichtet, nicht hier{% else %}Set up the standby server on the second server, not here{% endif %}</div>
+    <p class="small muted">{% if is_de %}Dieser Server legt seine Sicherungen nur im Speicher ab. Der zweite Server sieht dort selbst nach, holt neue Sicherungen, spielt sie ein und prüft sie. Die beiden Server verbinden sich nie direkt.{% else %}This server only puts its backups into the storage. The second server looks there on its own, fetches new backups, restores and checks them. The two servers never connect to each other.{% endif %}</p>
+    <ol class="guide-steps">
+      <li>{% if is_de %}Lege im NAS oder S3-Speicher einen Benutzer an, der die Sicherungen nur lesen darf.{% else %}Create a user in the NAS or S3 storage that may only read the backups.{% endif %}</li>
+      <li>{% if is_de %}Installiere auf dem zweiten Server SQL Server oder PostgreSQL und dieselbe DB2WORM-Version. Mit SQL Server braucht er freien Platz für rund das 3,5-Fache der Datenbankgröße: Kopie, Prüfkopie und die ausgepackte Sicherung.{% else %}Install SQL Server or PostgreSQL and the same DB2WORM version on the second server. With SQL Server it needs free space of about 3.5 times the database size: the copy, the check copy and the unpacked backup.{% endif %}</li>
+      <li>{% if is_de %}Öffne dort DB2WORM, wähle <strong>Assistenten → Ersatzserver einrichten</strong> und trage diese Werte ein:{% else %}Open DB2WORM there, choose <strong>Setup Wizards → Set Up a Standby Server</strong> and enter these values:{% endif %}
+        <ul>
+          {% for fact in setup_facts %}
+          <li>{{ fact.0 }}: <code>{{ fact.1 }}</code></li>
+          {% endfor %}
+        </ul>
+      </li>
+    </ol>
+  </div>
+  {% else if restore_tasks.is_empty() %}
+  <div class="alert alert-info">
+    <div>{% if is_de %}Soll dieser Server die Sicherungen eines anderen Servers holen? Der Assistent richtet alles ein und testet jeden Schritt.{% else %}Should this server fetch the backups of another server? The wizard sets everything up and tests every step.{% endif %}</div>
+    <a class="btn btn-sm" href="/setup?wizard=hotspare&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Assistent starten{% else %}Start the wizard{% endif %}</a>
+  </div>
+  {% endif %}
+
   {% if !restore_tasks.is_empty() %}
   <div class="table-wrap" style="margin-bottom:16px;">
     <table>
@@ -153,9 +176,9 @@
   <pre id="standby-preview-script" class="hidden"></pre>
   {% endif %}
 
-  <details class="sub-panel" id="standby-editor"{% if restore_tasks.is_empty() %} open{% endif %}>
+  <details class="sub-panel" id="standby-editor"{% if restore_tasks.is_empty() && setup_facts.is_empty() %} open{% endif %}>
     <summary class="sub-panel-title">
-      <span id="rt-editor-title">{% if is_de %}Neue Spiegelung einrichten{% else %}Set up a new mirror{% endif %}</span>
+      <span id="rt-editor-title">{% if setup_facts.is_empty() %}{% if is_de %}Neue Spiegelung einrichten{% else %}Set up a new mirror{% endif %}{% else %}{% if is_de %}Stattdessen von diesem Server aus spiegeln{% else %}Mirror from this server instead{% endif %}{% endif %}</span>
       <span id="rt-editing-badge" class="badge badge-warn hidden"></span>
     </summary>
     <form id="standby-task-form" method="post" action="/restore/tasks/save" data-default-worm-subdir="{{ default_worm_subdir }}" onreset="clearStandbyTaskEditor()">

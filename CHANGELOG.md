@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Alert When the Main Server Goes Silent (`db2worm-daemon`):** A standby server stayed green when no new backups arrived. It now learns the usual rhythm from the stored backups. If the longest gap of the last week is exceeded by half (at least 6 hours), the overview turns red and a notification goes out. In a `*` mirror, one database that stays silent for two weeks while others still get backups counts as removed.
+- **Setup Guide on the Standby Page (`db2worm-daemon`):** On a backup server, `/standby` explains that the standby server is set up on the second server, and lists the storage values to enter there. The restore page says how it differs from the standby server.
+
+### Changed
+- **Integrity Check After Every New Full Backup (`db2worm-daemon`):** The standby wizard always entered 03:00 for `DBCC CHECKDB`, even with the field cleared. A full backup that arrived later was checked a night late, and the old one was downloaded again. Blank now means "after every new full backup" and is the default. Existing mirrors keep their hour.
+
+### Fixed
+- **Failed Rebuilds No Longer Download in a Loop (`db2worm-daemon`):** When a SQL Server mirror could not be rebuilt, every poll downloaded the whole full backup again. The pause now grows from 10 minutes to 6 hours. A new full backup or **Sync Now** tries at once. Free space on the SQL Server volumes is checked before the download if the manifest contains the file sizes.
+
 ## [1.0.0-rc.28] - 2026-12-22
 
 ### Added

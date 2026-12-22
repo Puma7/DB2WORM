@@ -226,6 +226,34 @@ class StandbyTests(PageChecks, LabTestCase):
         expect(takeover).to_be_visible()
         self.assertIsNone(takeover.get_attribute("open"))
 
+    def test_wizard_checks_every_new_full_backup_unless_an_hour_is_given(self):
+        page = self.open("/setup?wizard=hotspare", "en")
+        sent = []
+
+        def answer(route):
+            sent.append(route.request.post_data_json)
+            route.fulfill(json={"ok": False, "summary": "", "job_ids": []})
+
+        page.route("**/api/wizard/hotspare/apply", answer)
+        page.evaluate("applyHotspareWizard()")
+        page.evaluate("document.getElementById('w2_checkdb_hour').value = '0'")
+        page.evaluate("applyHotspareWizard()")
+        self.assertEqual([body["checkdb_hour_utc"] for body in sent], [None, 0])
+
+
+class SecondServerGuideTests(LabTestCase):
+    scenario = "windows-prod-safe-onboarding"
+
+    def test_backup_server_explains_the_setup_on_the_second_server(self):
+        for lang, title in [("en", "on the second server, not here"), ("de", "nicht hier")]:
+            for viewport in [DESKTOP, PHONE]:
+                page = self.open("/standby", lang, viewport)
+                guide = page.locator("#second-server-guide")
+                expect(guide).to_contain_text(title)
+                expect(guide.locator("code").first).not_to_be_empty()
+                self.assertIsNone(page.locator("#standby-editor").get_attribute("open"))
+                self.assert_clean(page)
+
 
 class BenchmarkTests(LabTestCase):
     scenario = "windows-prod-safe-onboarding"

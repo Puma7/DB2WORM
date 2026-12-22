@@ -7936,3 +7936,258 @@ async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
     publish(BackupKind::Log, 50, 520, 600, None).await;
     assert_eq!(sync().await.0, "full_reseed");
 }
+
+#[test]
+fn silent_main_server_is_judged_by_the_rhythm_of_its_backups() {
+    let t0 = Utc::now();
+    let expected_after_hours = |hours: &[i64]| {
+        let manifests: Vec<BackupManifest> = hours
+            .iter()
+            .map(|h| BackupManifest {
+                created_at_utc: t0 + chrono::Duration::hours(*h),
+                ..sample_mssql_manifest()
+            })
+            .collect();
+        let newest = manifests.iter().map(|m| m.created_at_utc).max();
+        planner::newer_backup_expected_by(&manifests)
+            .zip(newest)
+            .map(|(expected, newest)| (expected - newest).num_minutes())
+    };
+    assert_eq!(expected_after_hours(&[]), None);
+    assert_eq!(expected_after_hours(&[0]), Some(36 * 60));
+    assert_eq!(expected_after_hours(&[24, 0, 48]), Some(36 * 60));
+    // Frequent LOGs still leave time for a long FULL.
+    assert_eq!(expected_after_hours(&[0, 1, 2, 3]), Some(6 * 60));
+    // A weekend without backups and a weekly schedule are normal.
+    assert_eq!(expected_after_hours(&[0, 72, 96, 120]), Some(108 * 60));
+    assert_eq!(expected_after_hours(&[0, 168]), Some(252 * 60));
+    // An outage more than a week ago does not hide a new one.
+    assert_eq!(
+        expected_after_hours(&[0, 300, 324, 348, 468, 492]),
+        Some(180 * 60)
+    );
+    assert_eq!(
+        expected_after_hours(&[0, 300, 468, 469, 470]),
+        Some(252 * 60)
+    );
+    assert_eq!(
+        expected_after_hours(&[0, 300, 469, 470]),
+        Some(253 * 60 + 30)
+    );
+    assert_eq!(
+        expected_after_hours(&[0, 300, 301, 302, 470]),
+        Some(252 * 60)
+    );
+    assert_eq!(
+        expected_after_hours(&[0, 200, 224, 248, 272, 296, 320, 344, 368]),
+        Some(36 * 60)
+    );
+
+    let mirror = |db: &str, silent_days: i64| {
+        let mut e = StandbyDbState::empty("Mirror", db, db, db, DatabaseEngine::MsSql);
+        e.last_sync_utc = Some(t0);
+        e.newer_backup_expected_by_utc = Some(t0 - chrono::Duration::days(silent_days));
+        e
+    };
+    let mut task = RestoreMirrorTaskConfig {
+        id: "mirror".to_string(),
+        source_database: "*".to_string(),
+        ..Default::default()
+    };
+    let names = |entries: Vec<StandbyDbState>, task: &RestoreMirrorTaskConfig| {
+        let mut store = StandbyStateStore::default();
+        entries.into_iter().for_each(|e| store.upsert(e));
+        store
+            .silent_sources(task)
+            .iter()
+            .map(|e| e.source_database.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(names(vec![mirror("erp", 0), mirror("shop", -1)], &task).is_empty());
+    assert_eq!(
+        names(vec![mirror("erp", 1), mirror("shop", -1)], &task),
+        ["erp"]
+    );
+    // Removed from the main server, while the other database still gets backups.
+    assert!(names(vec![mirror("erp", 15), mirror("shop", -1)], &task).is_empty());
+    // The whole main server is gone: this never goes quiet.
+    assert_eq!(
+        names(vec![mirror("erp", 15), mirror("shop", 15)], &task),
+        ["erp", "shop"]
+    );
+    let mut promoted = mirror("erp", 1);
+    promoted.promoted_at_utc = Some(t0);
+    assert!(names(vec![promoted], &task).is_empty());
+    task.source_database = "SHOP".to_string();
+    assert_eq!(
+        names(vec![mirror("erp", 15), mirror("shop", 15)], &task),
+        ["shop"]
+    );
+}
+
+#[test]
+fn failed_rebuilds_are_spaced_out_until_a_new_full_arrives() {
+    let failed_at = Utc::now();
+    let wait = |count: u32, full: &str| {
+        let failure = SeedFailure {
+            full_guid: "FULL-1".to_string(),
+            count,
+            last_failed_utc: failed_at,
+        };
+        seed_retry_not_before(Some(&failure), full).map(|t| (t - failed_at).num_minutes())
+    };
+    assert_eq!(seed_retry_not_before(None, "full-1"), None);
+    assert_eq!(wait(1, "full-1"), Some(10));
+    assert_eq!(wait(2, "full-1"), Some(20));
+    assert_eq!(wait(3, "full-1"), Some(40));
+    assert_eq!(wait(6, "full-1"), Some(320));
+    assert_eq!(wait(7, "full-1"), Some(360));
+    assert_eq!(wait(u32::MAX, "full-1"), Some(360));
+    assert_eq!(wait(1, "full-2"), None);
+}
+
+#[tokio::test]
+async fn failing_rebuild_neither_downloads_in_a_loop_nor_blocks_a_manual_retry() {
+    let Ok(sz_cfg) = db2worm_archiver::SevenZipConfig::discover() else {
+        assert!(std::env::var_os("CI").is_none(), "7-Zip must exist in CI");
+        return;
+    };
+    let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let backend = db2worm_storage::LocalStorageBackend::new(dir.path().join("worm")).unwrap();
+    let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+    let right = SecretString::new("StandbyTestPass#2026!".to_string());
+    let wrong = SecretString::new("WrongTestPass#2026!".to_string());
+    let executor = MockStandbyExecutor::new();
+    let conn = hotspare_conn("sql-b", DatabaseEngine::MsSql);
+    let task = RestoreMirrorTaskConfig {
+        id: "rt-sql".to_string(),
+        source_database: "erp".to_string(),
+        source_worm_subdir: "DB2WORM".to_string(),
+        target_connection_id: "sql-b".to_string(),
+        restore_mode: RestoreMirrorMode::NoRecovery,
+        overwrite_existing: true,
+        verify_checkdb: false,
+        ..Default::default()
+    };
+    let created = Utc::now() - chrono::Duration::hours(2);
+    let publish = |guid: &str, lsn: u32| {
+        publish_test_archive(
+            &backend,
+            &archiver,
+            "DB2WORM",
+            "erp",
+            DatabaseEngine::MsSql,
+            BackupKind::Full,
+            "erp.bak",
+            b"MSSQL-PAYLOAD",
+            &right,
+            created + chrono::Duration::minutes(i64::from(lsn)),
+            Some(MsSqlLsnMetadata {
+                first_lsn: lsn.to_string(),
+                last_lsn: (lsn + 1).to_string(),
+                checkpoint_lsn: lsn.to_string(),
+                database_backup_lsn: "0".to_string(),
+                backup_set_guid: guid.to_string(),
+                recovery_fork_id: "fork-1".to_string(),
+                logical_files: vec![
+                    MsSqlLogicalFile {
+                        logical_name: "erp".to_string(),
+                        physical_name: r"C:\Old\erp.mdf".to_string(),
+                        file_type: "D".to_string(),
+                        size_bytes: Some(10 * GIB),
+                    },
+                    MsSqlLogicalFile {
+                        logical_name: "erp_log".to_string(),
+                        physical_name: r"C:\Old\erp_log.ldf".to_string(),
+                        file_type: "L".to_string(),
+                        size_bytes: Some(GIB),
+                    },
+                ],
+                ..Default::default()
+            }),
+        )
+    };
+    let sync = async |pw: &SecretString| {
+        let run = execute_standby_task_with_executor(
+            &task,
+            &conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        (
+            run.results[0].sync_action.clone(),
+            run.results[0].error.clone().unwrap_or_default(),
+        )
+    };
+    let failures = || {
+        StandbyStateStore::load(&data_dir)
+            .get("rt-sql", "erp")
+            .unwrap()
+            .seed_failure
+            .clone()
+            .map(|f| f.count)
+    };
+    publish("guid-1", 10).await;
+
+    // A full disk is found before the download, so every poll may look again.
+    let full_disk = ["D:\\", "E:\\"].map(|mount| MsSqlVolumeInfo {
+        volume_mount_point: mount.to_string(),
+        available_bytes: GIB,
+        total_bytes: 500 * GIB,
+        is_linux_path_fallback: false,
+    });
+    *executor.volume_stats_override.lock().unwrap() = Some(Ok(full_disk.to_vec()));
+    for _ in 0..2 {
+        let (action, err) = sync(&wrong).await;
+        assert_eq!(action, "full_reseed");
+        assert!(
+            !err.contains("staging"),
+            "must fail before the download: {err}"
+        );
+        assert_eq!(failures(), None);
+    }
+    *executor.volume_stats_override.lock().unwrap() = None;
+
+    // The archive is downloaded but cannot be opened: the next poll waits and keeps the message.
+    let (action, err) = sync(&wrong).await;
+    assert_eq!(action, "full_reseed");
+    assert!(
+        err.contains("next automatic attempt in 10 minutes"),
+        "{err}"
+    );
+    assert_eq!(sync(&wrong).await, ("waiting_to_retry".to_string(), err));
+    assert_eq!(failures(), Some(1));
+
+    // Sync Now ends the pause, another failure doubles it.
+    StandbyStateStore::retry_failed_seeds_now(&data_dir, "other").unwrap();
+    assert_eq!(failures(), Some(1));
+    StandbyStateStore::retry_failed_seeds_now(&data_dir, "RT-SQL").unwrap();
+    assert_eq!(failures(), None);
+    assert_eq!(sync(&wrong).await.0, "full_reseed");
+
+    // A new FULL is tried at once, and success clears the record.
+    publish("guid-2", 20).await;
+    assert_eq!(
+        sync(&right).await,
+        ("full_reseed".to_string(), String::new())
+    );
+    assert_eq!(failures(), None);
+    let state = StandbyStateStore::load(&data_dir);
+    assert!(
+        state
+            .get("rt-sql", "erp")
+            .unwrap()
+            .newer_backup_expected_by_utc
+            .is_some()
+    );
+}

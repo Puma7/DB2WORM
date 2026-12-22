@@ -671,6 +671,50 @@ pub(super) async fn standby_handler(
     render_standby_page(state, cfg, locale, theme, message, is_error).await
 }
 
+/// What the setup on the second server asks for, as configured on this one. Contains no secrets.
+fn second_server_facts(cfg: &DaemonConfig, locale: Locale) -> Vec<(&'static str, String)> {
+    let is_de = locale == Locale::De;
+    let pick = |de: &'static str, en: &'static str| if is_de { de } else { en };
+    let storage = &cfg.storage;
+    let mut facts = Vec::new();
+    let addresses = [
+        (pick("NAS-Freigabe", "NAS share"), &storage.smb_unc),
+        ("S3 Endpoint", &storage.s3_endpoint),
+        ("S3 Bucket", &storage.s3_bucket),
+    ];
+    for (label, value) in addresses {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            facts.push((label, value.to_string()));
+        }
+    }
+    facts.push((
+        pick("Ordner", "Folder"),
+        if storage.subdir.trim().is_empty() {
+            pick("(leer lassen)", "(leave blank)").to_string()
+        } else {
+            storage.subdir.clone()
+        },
+    ));
+    let encrypted = if cfg.jobs.is_empty() {
+        cfg.encrypt_archives
+    } else {
+        cfg.jobs.iter().any(|j| j.compression.encrypt)
+    };
+    facts.push((
+        pick("Archiv-Passwort", "Archive password"),
+        if encrypted {
+            pick("nötig, dasselbe wie hier", "needed, the same as here")
+        } else {
+            pick(
+                "nicht nötig, die Archive sind unverschlüsselt",
+                "not needed, the archives are not encrypted",
+            )
+        }
+        .to_string(),
+    ));
+    facts
+}
+
 /// Page of the mirrored databases on this server, with an optional result message.
 pub(super) async fn render_standby_page(
     state: Arc<AppState>,
@@ -702,6 +746,14 @@ pub(super) async fn render_standby_page(
             css_version: chrome.css_version,
             current_path: "/standby".to_string(),
             default_worm_subdir: cfg.storage.subdir.clone(),
+            setup_facts: if cfg.server.role == ServerRole::Backup
+                && cfg.restore_tasks.is_empty()
+                && !cfg.is_unused()
+            {
+                second_server_facts(&cfg, locale)
+            } else {
+                Vec::new()
+            },
             restore_tasks: build_restore_task_views(&cfg, locale),
             connections: build_connection_views_with_vault(&cfg, &vault_snap),
             jobs: cfg
@@ -1110,6 +1162,21 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
         .collect()
 }
 
+/// Ends the pause after failed rebuilds. A running sync keeps the state file to itself.
+async fn retry_failed_seeds_now(data_dir: &std::path::Path, task_id: &str) {
+    let Ok(_guard) = crate::standby::STANDBY_LOCK.try_lock() else {
+        return;
+    };
+    let (dir, id) = (data_dir.to_path_buf(), task_id.to_string());
+    let done =
+        tokio::task::spawn_blocking(move || StandbyStateStore::retry_failed_seeds_now(&dir, &id))
+            .await;
+    if let Ok(Err(err)) = done {
+        // The sync itself refuses to run with an unreadable state and reports it.
+        tracing::warn!(error = %err, "Could not end the pause after failed standby rebuilds");
+    }
+}
+
 /// Mode for a form without `restore_mode`: the saved one, else a mirror that follows single LOGs.
 /// `Recovery` on MS SQL restores the complete chain for every LOG, so nobody should get it by accident.
 fn default_restore_mode(
@@ -1513,6 +1580,7 @@ pub(super) async fn dispatch_restore_task_action(
         .await
         .into_response();
     }
+    retry_failed_seeds_now(&cfg.data_dir, &task.id).await;
     let op_id =
         state
             .coordinator

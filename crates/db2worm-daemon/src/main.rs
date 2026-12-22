@@ -994,6 +994,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
+            // An operator started this run, so it does not wait after earlier failures.
+            db2worm_daemon::StandbyStateStore::retry_failed_seeds_now(&cfg.data_dir, &task)?;
             let summary = Box::pin(execute_standby_mirror_task(
                 &cfg, &cat, &task, verify_now, op_id,
             ))
@@ -4266,6 +4268,8 @@ mod tests {
             applied_restore_mode: None,
             applied_logical_files: Vec::new(),
             pg_write_protected: false,
+            newer_backup_expected_by_utc: None,
+            seed_failure: None,
         });
         sb.save(&data_dir).unwrap();
 
@@ -7147,6 +7151,8 @@ mod tests {
                 applied_restore_mode: None,
                 applied_logical_files: Vec::new(),
                 pg_write_protected: false,
+                newer_backup_expected_by_utc: None,
+                seed_failure: None,
             },
         );
         sb.save(&cfg.data_dir).unwrap();

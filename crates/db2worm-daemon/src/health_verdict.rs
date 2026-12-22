@@ -632,6 +632,7 @@ fn judge_standby(
     let mut reach: Option<DateTime<Utc>> = None;
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
         let found_before = found.list.len();
+        let silent = facts.standby.silent_sources(task);
         for db in facts.standby.entries_for_task(&task.id) {
             if db.promoted_at_utc.is_some() {
                 continue;
@@ -656,6 +657,17 @@ fn judge_standby(
                     (
                         format!("„{name}“ wird nicht mehr auf den Ersatzserver übertragen."),
                         format!("'{name}' is no longer copied to the standby server."),
+                    ),
+                    SHOW_CAUSE,
+                    "/standby",
+                );
+            } else if silent.contains(&db) {
+                let name = &db.source_database;
+                found.add(
+                    HealthLevel::Problem,
+                    (
+                        format!("Vom Hauptserver kommt keine neue Sicherung von „{name}“ mehr an."),
+                        format!("No new backup of '{name}' arrives from the main server."),
                     ),
                     SHOW_CAUSE,
                     "/standby",
@@ -1263,6 +1275,18 @@ mod tests {
         // The run failed before it reached a database, so only the alert knows.
         fx = fx.alert("standby:mirror:sync");
         assert!(fx.judge(&cfg).headline.contains("ist fehlgeschlagen"));
+        fx.alerts.scoped.clear();
+        db.last_sync_utc = Some(at(10, 11, 0));
+        db.newer_backup_expected_by_utc = Some(at(10, 10, 0));
+        fx.standby.upsert(db.clone());
+        fx = fx.alert("standby:mirror:silent");
+        let verdict = fx.judge(&cfg);
+        assert!(
+            verdict.headline.contains("keine neue Sicherung von „shop“"),
+            "{verdict:?}"
+        );
+        assert_eq!(verdict.findings.len(), 1, "one cause, one line");
+        db.newer_backup_expected_by_utc = Some(at(10, 12, 0));
         db.last_error = Some("offline".to_string());
         fx.standby.upsert(db.clone());
         let verdict = fx.judge(&cfg);

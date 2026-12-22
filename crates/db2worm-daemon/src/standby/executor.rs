@@ -775,6 +775,13 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
             p.set_staging_dir(None);
             p.set_current_db(None, db_idx + 1, total_dbs);
         }
+        if let Some(mut state) = state_store
+            .get_for_engine(target_conn.engine, &task.id, &source_key)
+            .cloned()
+        {
+            state.newer_backup_expected_by_utc = newer_backup_expected_by(&timeline.manifests);
+            state_store.upsert(state);
+        }
 
         let was_cancelled = db_result.sync_action == "cancelled";
         if was_cancelled {
@@ -1055,6 +1062,7 @@ async fn execute_single_mssql_standby_db_with_progress(
     let mut cached_logical_files: Option<Vec<MsSqlLogicalFile>> = None;
     let mut sync_action = "up_to_date".to_string();
     let mut applied_steps = 0usize;
+    let mut seed_attempted = false;
 
     let sync_res: Result<(), PreCommitError> = match decision {
         StandbySyncDecision::UpToDate => Ok(()),
@@ -1310,7 +1318,32 @@ async fn execute_single_mssql_standby_db_with_progress(
                 Err(PreCommitError::Failed(format!(
                     "Target database '{target_db}' already exists ({db_state:?}) and overwrite_existing = false"
                 )))
+            } else if !force_verify
+                && let Some(prev) = prev_state.as_ref()
+                && let Some(last_error) = prev.last_error.clone()
+                && seed_retry_not_before(prev.seed_failure.as_ref(), &full_step.backup_set_guid)
+                    .is_some_and(|t| now_utc < t)
+            {
+                sync_action = "waiting_to_retry".to_string();
+                Err(PreCommitError::Failed(last_error))
+            } else if let Err(e) = async {
+                let (data_d, log_d) = resolve_mssql_relocate_dirs(task, executor).await?;
+                check_volume_space_before_download(
+                    executor,
+                    &plan.steps,
+                    target_db,
+                    (db_state != TargetDbState::NotFound).then_some(target_db),
+                    &data_d,
+                    &log_d,
+                    work_dir,
+                )
+                .await
+            }
+            .await
+            {
+                Err(PreCommitError::Failed(e))
             } else {
+                seed_attempted = true;
                 let sync_dir = work_dir.join("sync");
                 let extracted = stage_and_decrypt_chain_with_hooks(
                     backend,
@@ -1533,7 +1566,28 @@ async fn execute_single_mssql_standby_db_with_progress(
         Err(PreCommitError::Cancelled) => {
             return make_cancelled();
         }
-        Err(PreCommitError::Failed(err)) => {
+        Err(PreCommitError::Failed(mut err)) => {
+            if seed_attempted {
+                let full_guid = full_step.backup_set_guid.clone();
+                let earlier = cur_state
+                    .seed_failure
+                    .take()
+                    .filter(|f| f.full_guid.eq_ignore_ascii_case(&full_guid))
+                    .map_or(0, |f| f.count);
+                let failed_at = Utc::now();
+                let failure = SeedFailure {
+                    full_guid,
+                    count: earlier.saturating_add(1),
+                    last_failed_utc: failed_at,
+                };
+                if let Some(next) = seed_retry_not_before(Some(&failure), &failure.full_guid) {
+                    err = format!(
+                        "{err} (next automatic attempt in {} minutes, or press Sync Now)",
+                        (next - failed_at).num_minutes()
+                    );
+                }
+                cur_state.seed_failure = Some(failure);
+            }
             cur_state.last_sync_utc = Some(now_utc);
             cur_state.last_error = Some(err.clone());
             state_store.upsert(cur_state);
@@ -1551,6 +1605,10 @@ async fn execute_single_mssql_standby_db_with_progress(
             };
         }
         Ok(()) => {}
+    }
+
+    if seed_attempted {
+        cur_state.seed_failure = None;
     }
 
     // Commit Spur 1 progress immediately so Spur 2 failures never lose standby LSN cursor,
@@ -1605,6 +1663,26 @@ async fn execute_single_mssql_standby_db_with_progress(
             let files = if let Some(reused) = reusable_full_chain {
                 reused
             } else {
+                if cached_dirs.is_none() {
+                    cached_dirs = Some(
+                        resolve_mssql_relocate_dirs(task, executor)
+                            .await
+                            .map_err(PreCommitError::Failed)?,
+                    );
+                }
+                if let Some((data_d, log_d)) = &cached_dirs {
+                    check_volume_space_before_download(
+                        executor,
+                        &plan.steps,
+                        &check_db,
+                        Some(&check_db),
+                        data_d,
+                        log_d,
+                        work_dir,
+                    )
+                    .await
+                    .map_err(PreCommitError::Failed)?;
+                }
                 let verify_dir = work_dir.join("verify");
                 let staged = stage_and_decrypt_chain_with_hooks(
                     backend,
