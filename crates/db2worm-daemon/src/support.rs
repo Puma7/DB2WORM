@@ -3366,6 +3366,7 @@ mod tests {
                 archive: "LZLAB01".to_string(),
                 adaptive: false,
                 hybrid: false,
+                utf16: false,
                 default_codec: "zstd".to_string(),
                 default_level: 2,
                 codecs: vec!["zstd".to_string(), "fast1".to_string(), "lz4".to_string()],

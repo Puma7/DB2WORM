@@ -357,10 +357,8 @@ impl BackupManifest {
                     "lzlab_variant is only valid when archive_codec is lzlab_v1".to_string(),
                 ));
             }
-            if variant.profile == LzLabProfile::Ratio && variant.codec != LzLabCodec::Zstd {
-                return Err(CoreError::InvalidManifest(
-                    "LZLab ratio profile only supports Zstandard codec".to_string(),
-                ));
+            if let Some(conflict) = variant.profile.codec_conflict(variant.codec) {
+                return Err(CoreError::InvalidManifest(conflict.to_string()));
             }
             if variant.profile == LzLabProfile::Hybrid
                 && (variant.codec != LzLabCodec::Zstd

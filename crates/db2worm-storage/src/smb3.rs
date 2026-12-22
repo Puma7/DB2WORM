@@ -361,8 +361,8 @@ impl Smb3StorageBackend {
             share_root,
             base_subpath,
             negotiated: RwLock::new(negotiated),
-            last_chunk_bytes: AtomicUsize::new(SMB_IO_CHUNK_BYTES),
-            last_active_streams: AtomicU8::new(1),
+            last_chunk_bytes: AtomicUsize::new(0),
+            last_active_streams: AtomicU8::new(0),
             last_resumes_used: AtomicU32::new(0),
         })
     }
@@ -529,7 +529,8 @@ impl Smb3StorageBackend {
         self.negotiated.read().await.clone()
     }
 
-    /// Returns telemetry (effective chunk size, active streams, resume count) from the last upload.
+    /// Returns telemetry (effective chunk size, active streams, resume count) of the current or last
+    /// upload. Chunk size and streams are `0` until the first upload has opened its streams.
     #[must_use]
     pub fn last_upload_telemetry(&self) -> Smb3UploadTelemetry {
         Smb3UploadTelemetry {
@@ -1217,6 +1218,11 @@ impl StorageBackend for Smb3StorageBackend {
             }
 
             let active_streams = u8::try_from(stream_files.len()).unwrap_or(1);
+            // Visible in the live view from here on, not only after the upload.
+            self.last_chunk_bytes
+                .store(effective_chunk, Ordering::Relaxed);
+            self.last_active_streams
+                .store(active_streams, Ordering::Relaxed);
             let per_stream_depth = per_stream_pipeline_depth(effective_chunk, active_streams);
 
             if attempt_err.is_none() && (total_expected == 0 || current_offset < total_expected) {
@@ -1356,10 +1362,6 @@ impl StorageBackend for Smb3StorageBackend {
 
             match attempt_err.or(flush_close_err) {
                 None => {
-                    self.last_chunk_bytes
-                        .store(effective_chunk, Ordering::Relaxed);
-                    self.last_active_streams
-                        .store(active_streams, Ordering::Relaxed);
                     self.last_resumes_used
                         .store(resumes_used, Ordering::Relaxed);
                     throttle.finish(current_offset);
@@ -1381,10 +1383,6 @@ impl StorageBackend for Smb3StorageBackend {
                         );
                         continue;
                     }
-                    self.last_chunk_bytes
-                        .store(effective_chunk, Ordering::Relaxed);
-                    self.last_active_streams
-                        .store(active_streams, Ordering::Relaxed);
                     self.last_resumes_used
                         .store(resumes_used, Ordering::Relaxed);
                     return Err(err);

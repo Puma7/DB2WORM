@@ -510,6 +510,7 @@ pub async fn execute_backup_pipeline_with_options(
             lzlab_profile: opts.lzlab_profile,
             lzlab_codec: opts.lzlab_codec,
             lzlab_zstd_level: opts.lzlab_zstd_level,
+            lzlab_threads: active_lzlab.as_ref().and_then(|lz| lz.config().max_threads),
             recovery_parity_k: opts.recovery_parity_k,
             manifest: None,
             server_free_bytes: disk.available_bytes,
@@ -645,6 +646,7 @@ pub async fn execute_backup_pipeline_with_options(
                 estimated_mib = plan.estimated_mib,
                 extra_disk_bytes = plan.extra_disk_bytes,
                 workers = plan.workers,
+                audit_threads = plan.audit_threads,
                 "LZLab preflight plan verified"
             );
             let lz_required = planned_extra
@@ -1140,9 +1142,6 @@ pub async fn execute_backup_pipeline_with_options(
             return Err(PipelineError::Cancelled);
         }
         p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
-        if let Some(ref pre_tel) = backend.transport_telemetry().await {
-            p.set_transport_detail(Some(format_transport_telemetry_badge(pre_tel)));
-        }
     }
     let upload_opts = UploadOptions {
         subfolder_per_database: opts.subfolder_per_database,
@@ -1156,13 +1155,17 @@ pub async fn execute_backup_pipeline_with_options(
     let upload_started = Instant::now();
     let progress_cb =
         make_transfer_progress_callback(opts.progress.as_ref(), manifest.archive_file_name.clone());
-    let uploaded = upload_backup_atomic_with_progress(
+    let uploaded = with_live_transport_badge(
         backend,
-        &cfg.storage.subdir,
-        &local_archive_path,
-        &manifest,
-        &upload_opts,
-        progress_cb,
+        opts.progress.as_ref(),
+        upload_backup_atomic_with_progress(
+            backend,
+            &cfg.storage.subdir,
+            &local_archive_path,
+            &manifest,
+            &upload_opts,
+            progress_cb,
+        ),
     )
     .await?;
     // Propagate server-verified per-object WORM lock status (e.g. S3 Object Lock HEAD

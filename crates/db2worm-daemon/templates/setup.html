@@ -2677,6 +2677,7 @@ ELSE
           let tLine = fmtBytes(tr.bytes_done) + ' / ' + fmtBytes(tr.total_bytes) + ' (' + pct.toFixed(1) + '%)';
           if (Number(tr.throughput_mb_s || 0) > 0) tLine += ' · ' + Number(tr.throughput_mb_s).toFixed(1) + ' MB/s';
           if (!tr.stalled && tr.eta_secs !== undefined && tr.eta_secs !== null) tLine += ' · ETA ' + fmtDur(tr.eta_secs);
+          if (typeof window.db2wormFormatTransferPlan === 'function') tLine += window.db2wormFormatTransferPlan(tr);
           meta.textContent = tLine;
           if (tr.network_path) {
             const np = document.createElement('span');

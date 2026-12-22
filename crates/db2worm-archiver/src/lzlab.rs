@@ -17,7 +17,7 @@ use tokio::process::Command;
 use tracing::{debug, info};
 
 use crate::{
-    ArchiveProgressHooks, DEFAULT_MAX_THREADS, DISK_FLOOR_CHECK_INTERVAL, read_stream_capped,
+    ArchiveProgressHooks, DISK_FLOOR_CHECK_INTERVAL, read_stream_capped, recommended_auto_threads,
     remove_file_with_retry,
 };
 
@@ -49,6 +49,8 @@ pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 5] = [
 ];
 /// Archive block methods required for LZ4 support in LZLab 0.7+.
 pub const LZLAB_LZ4_REQUIRED_METHODS: [u8; 4] = [0, 6, 7, 8];
+/// Archive block method that `utf16` archives use. LZLab 0.8.0 and older cannot read it.
+pub const LZLAB_UTF16_METHOD: u8 = 10;
 /// Expected archive container wire format reported by `lzlab --capabilities`.
 pub const LZLAB_EXPECTED_ARCHIVE_FORMAT: &str = "LZLAB01";
 /// Expected paired archive recovery wire format reported by `lzlab --capabilities`.
@@ -158,10 +160,12 @@ pub struct LzLabConfig {
     pub expected_sha256: Option<String>,
     pub low_priority: bool,
     /// Bounded compression/parity worker thread cap (`1..=16`) so DB servers stay responsive.
+    /// `None` picks [`recommended_auto_threads`], lowered if needed to fit `max_memory_mib`.
     pub max_threads: Option<u8>,
     /// Optional `--max-memory <MiB>` preflight ceiling enforced by LZLab.
     pub max_memory_mib: Option<u64>,
     /// Optional `--audit-threads <1..=6>` concurrency cap for LZLab verification passes (`1..=2` on `0.7.2`–`0.7.3`, `1..=6` since `0.7.4`).
+    /// `None` picks [`recommended_auto_threads`] within the limits of the program and `max_memory_mib`.
     pub audit_threads: Option<u8>,
     /// Optional `--decode-threads <1..=8>` parallel decode worker cap for `unpack-verified` (`0.7.5+`).
     pub decode_threads: Option<u8>,
@@ -176,9 +180,9 @@ impl LzLabConfig {
             binary_path,
             expected_sha256: None,
             low_priority: true,
-            max_threads: Some(DEFAULT_MAX_THREADS),
+            max_threads: None,
             max_memory_mib: None,
-            audit_threads: Some(1),
+            audit_threads: None,
             decode_threads: None,
             command_timeout: Duration::from_secs(db2worm_core::long_command_timeout_secs()),
             self_test_timeout: Duration::from_secs(DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS),
@@ -289,6 +293,8 @@ pub struct LzLabCapabilities {
     pub adaptive: bool,
     #[serde(default)]
     pub hybrid: bool,
+    #[serde(default)]
+    pub utf16: bool,
     #[serde(default)]
     pub default_codec: String,
     #[serde(default)]
@@ -449,6 +455,24 @@ impl LzLabCapabilities {
         self.hybrid && self.supports_lz4()
     }
 
+    /// Returns `true` iff this LZLab binary has the reviewed `plain` profile (CLI 4, `0.9.0+`).
+    #[must_use]
+    pub const fn supports_plain(&self) -> bool {
+        self.cli >= 4
+    }
+
+    /// Returns `true` iff this LZLab binary can write and read `utf16` archives (`0.9.0+`).
+    #[must_use]
+    pub fn supports_utf16(&self) -> bool {
+        self.utf16 && self.methods.contains(&LZLAB_UTF16_METHOD)
+    }
+
+    /// Returns `true` iff `pack-verified` prints the sizes and SHA-256 of the pair it verified (CLI 4).
+    #[must_use]
+    pub const fn reports_pack_receipt(&self) -> bool {
+        self.cli >= 4
+    }
+
     /// Returns `true` iff this LZLab binary supports known-length `pack-stream` (`0.7.5+`).
     #[must_use]
     pub const fn supports_pack_stream(&self) -> bool {
@@ -517,6 +541,12 @@ impl LzLabCapabilities {
         if self.supports_hybrid() {
             items.push("hybrid".to_string());
         }
+        if self.supports_plain() {
+            items.push("plain".to_string());
+        }
+        if self.supports_utf16() {
+            items.push("utf16".to_string());
+        }
         if self.supports_pack_stream() {
             items.push("pack-stream".to_string());
         }
@@ -534,7 +564,7 @@ impl LzLabCapabilities {
 /// Options for opt-in `lzlab recommend` calibration (`0.7.3+`, resource tuning `0.7.5+`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LzLabRecommendOptions {
-    /// Worker ceiling (`1..=16`; `None` uses `LzLabConfig::max_threads` or `DEFAULT_MAX_THREADS`).
+    /// Worker ceiling (`1..=16`; `None` uses `LzLabConfig::max_threads` or the automatic count).
     pub threads: Option<u8>,
     /// Parity group size `K` (`8`, `16`, `32`, or `64`).
     pub parity_k: u8,
@@ -704,7 +734,64 @@ pub struct LzLabSidecarOutcome {
     pub audit_duration_ms: u64,
 }
 
-/// Result of `pack-verified` + independent `audit` + Rust SHA-256 verification of `.lzl` + `.lzr`.
+/// Sizes and SHA-256 of a `.lzl` + `.lzr` pair, as printed by `lzlab pack-verified` after it verified
+/// the pair on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LzLabPackReceipt {
+    archive_sha256: String,
+    archive_bytes: u64,
+    sidecar_sha256: String,
+    sidecar_bytes: u64,
+}
+
+impl LzLabPackReceipt {
+    /// Parses the `key=value` output. A missing, repeated or malformed field is an error.
+    fn parse(stdout: &str) -> Result<Self, LzLabError> {
+        let field = |key: &str| {
+            let mut values = stdout
+                .split_whitespace()
+                .filter_map(|token| token.split_once('='))
+                .filter_map(|(k, value)| (k == key).then_some(value));
+            match (values.next(), values.next()) {
+                (Some(value), None) => Ok(value),
+                _ => Err(LzLabError::VerificationFailed(format!(
+                    "LZLab pack-verified did not report exactly one '{key}': {}",
+                    stdout.trim()
+                ))),
+            }
+        };
+        let sha256 = |key: &str| {
+            let value = field(key)?;
+            if !is_valid_sha256_hex(value) {
+                return Err(LzLabError::VerificationFailed(format!(
+                    "LZLab pack-verified reported an invalid {key} '{value}'"
+                )));
+            }
+            Ok(value.to_ascii_lowercase())
+        };
+        let bytes = |key: &str| {
+            let value = field(key)?;
+            value.parse::<u64>().map_err(|_| {
+                LzLabError::VerificationFailed(format!(
+                    "LZLab pack-verified reported an invalid {key} '{value}'"
+                ))
+            })
+        };
+        if field("verified_pair")? != "true" {
+            return Err(LzLabError::VerificationFailed(
+                "LZLab pack-verified did not confirm the .lzl/.lzr pair".to_string(),
+            ));
+        }
+        Ok(Self {
+            archive_sha256: sha256("archive_sha256")?,
+            archive_bytes: bytes("archive_bytes")?,
+            sidecar_sha256: sha256("sidecar_sha256")?,
+            sidecar_bytes: bytes("sidecar_bytes")?,
+        })
+    }
+}
+
+/// Result of `pack-verified` + Rust SHA-256 verification of `.lzl` + `.lzr`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LzLabPackOutcome {
     pub archive_path: PathBuf,
@@ -722,6 +809,7 @@ pub struct LzLabPackOutcome {
     pub tool_version: String,
     pub tool_sha256: String,
     pub pack_duration_ms: u64,
+    /// Time after `pack-verified`: hashing the pair, plus the separate audit on CLI 3.
     pub audit_duration_ms: u64,
 }
 
@@ -882,7 +970,7 @@ impl LzLabArchiver {
         let expected_sha = normalize_sha256_arg(archive_sha256, "archive_sha256")?;
         ensure_regular_input(sealed_archive).await?;
         let (binary_sha256, caps) = self.probe_capabilities().await?;
-        self.check_audit_threads_for_caps(&caps)?;
+        let audit_threads = self.audit_threads_for_caps(&caps)?;
 
         let tmp_lzf = build_temp_lzlab_path(output_lzf, "lzf");
         let _ = tokio::fs::remove_file(&tmp_lzf).await;
@@ -891,7 +979,7 @@ impl LzLabArchiver {
         hooks.report_phase("protecting");
         let mut cmd = self.build_base_command();
         cmd.arg("protect-file");
-        self.push_global_options(&mut cmd);
+        self.push_global_options(&mut cmd, audit_threads);
         cmd.arg(sealed_archive)
             .arg(&tmp_lzf)
             .arg(parity_k.to_string())
@@ -926,7 +1014,13 @@ impl LzLabArchiver {
         let audit_started = Instant::now();
         hooks.report_phase("auditing_parity");
         if let Err(err) = self
-            .audit_file_verified(sealed_archive, &tmp_lzf, &expected_sha, hooks)
+            .audit_file_verified(
+                sealed_archive,
+                &tmp_lzf,
+                &expected_sha,
+                audit_threads,
+                hooks,
+            )
             .await
         {
             remove_file_with_retry(&tmp_lzf).await;
@@ -989,9 +1083,15 @@ impl LzLabArchiver {
         ensure_regular_input(sealed_archive).await?;
         ensure_regular_input(lzf_sidecar).await?;
         let (_, caps) = self.probe_capabilities().await?;
-        self.check_audit_threads_for_caps(&caps)?;
-        self.audit_file_verified(sealed_archive, lzf_sidecar, &expected_sha, hooks)
-            .await
+        let audit_threads = self.audit_threads_for_caps(&caps)?;
+        self.audit_file_verified(
+            sealed_archive,
+            lzf_sidecar,
+            &expected_sha,
+            audit_threads,
+            hooks,
+        )
+        .await
     }
 
     async fn audit_file_verified(
@@ -999,11 +1099,12 @@ impl LzLabArchiver {
         sealed_archive: &Path,
         lzf_sidecar: &Path,
         expected_archive_sha256: &str,
+        audit_threads: u8,
         hooks: &ArchiveProgressHooks<'_>,
     ) -> Result<(), LzLabError> {
         let mut cmd = self.build_base_command();
         cmd.arg("audit-file");
-        self.push_global_options(&mut cmd);
+        self.push_global_options(&mut cmd, audit_threads);
         cmd.arg(sealed_archive)
             .arg(lzf_sidecar)
             .arg(expected_archive_sha256);
@@ -1061,34 +1162,15 @@ impl LzLabArchiver {
         validate_parity_k(parity_k)?;
         let (_, caps) = self.probe_capabilities().await?;
         check_pack_capabilities(profile, codec, &caps)?;
-        self.check_audit_threads_for_caps(&caps)?;
-        let threads = self.config.max_threads.unwrap_or(DEFAULT_MAX_THREADS);
-        let mut cmd = self.build_base_command();
-        cmd.arg("plan");
-        self.push_global_options(&mut cmd);
-        cmd.arg(profile.as_str())
-            .arg(codec.cli_token(zstd_level))
-            .arg(threads.to_string())
-            .arg(source_bytes.to_string())
-            .arg(parity_k.to_string());
-        let output = self
-            .run_command(
-                cmd,
-                self.config.self_test_timeout,
-                &ArchiveProgressHooks::default(),
-                false,
-            )
-            .await?;
-        if !output.status.success() {
-            return Err(LzLabError::CommandFailed {
-                command: "plan".to_string(),
-                code: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        serde_json::from_str::<LzLabPlanReport>(stdout.trim())
-            .map_err(|e| LzLabError::CapabilitiesParse(format!("plan JSON: {e}")))
+        self.fit_pack_threads(
+            &caps,
+            profile,
+            &codec.cli_token(zstd_level),
+            source_bytes,
+            parity_k,
+        )
+        .await
+        .map(|(report, _, _)| report)
     }
 
     /// Runs read-only `lzlab assess-file` on an external archive + `.lzf` sidecar.
@@ -1130,11 +1212,11 @@ impl LzLabArchiver {
         ensure_regular_input(archive).await?;
         ensure_regular_input(sidecar).await?;
         let (_, caps) = self.probe_capabilities().await?;
-        self.check_audit_threads_for_caps(&caps)?;
+        let audit_threads = self.audit_threads_for_caps(&caps)?;
 
         let mut cmd = self.build_base_command();
         cmd.arg(subcommand);
-        self.push_global_options(&mut cmd);
+        self.push_global_options(&mut cmd, audit_threads);
         cmd.arg(archive).arg(sidecar).arg(&expected_sha);
         let output = self
             .run_command_with_stdout_cap(
@@ -1230,8 +1312,9 @@ impl LzLabArchiver {
     }
 
     /// Compresses a single input file into `.lzl` (`LZLAB01`) + paired `.lzr` (`LZLR01`) using
-    /// LZLab 0.7.2 `pack-verified` (supporting `Zstd`, `ZstdFast1`, and `Lz4`), then runs CLI 3
-    /// `audit --source-sha256` and independent Rust SHA-256 checks before publishing.
+    /// `pack-verified` (supporting `Zstd`, `ZstdFast1`, and `Lz4`). Before publishing, the files are
+    /// hashed independently in Rust and compared with the hashes LZLab verified (CLI 4). Programs
+    /// with CLI 3 run a separate `audit --source-sha256` instead.
     #[allow(clippy::too_many_arguments)]
     pub async fn pack_verified_with_codec(
         &self,
@@ -1252,7 +1335,7 @@ impl LzLabArchiver {
         ensure_regular_input(input_file).await?;
         let (binary_sha256, caps) = self.probe_capabilities().await?;
         check_pack_capabilities(profile, codec, &caps)?;
-        self.check_audit_threads_for_caps(&caps)?;
+        self.audit_threads_for_caps(&caps)?;
 
         hooks.report_phase("hashing_source");
         let (original_sha256, original_size_bytes) =
@@ -1268,13 +1351,15 @@ impl LzLabArchiver {
         let _ = tokio::fs::remove_file(&tmp_lzl).await;
         let _ = tokio::fs::remove_file(&tmp_lzr).await;
 
-        let threads = self.config.max_threads.unwrap_or(DEFAULT_MAX_THREADS);
         let codec_token = codec.cli_token(zstd_level);
+        let (threads, audit_threads) = self
+            .threads_for_pack(&caps, profile, &codec_token, original_size_bytes, parity_k)
+            .await?;
         let pack_started = Instant::now();
-        hooks.report_phase("compressing");
+        hooks.report_phase("compressing_and_verifying");
         let mut cmd = self.build_base_command();
         cmd.arg("pack-verified");
-        self.push_global_options(&mut cmd);
+        self.push_global_options(&mut cmd, audit_threads);
         cmd.arg(profile.as_str())
             .arg(&codec_token)
             .arg(threads.to_string())
@@ -1313,19 +1398,27 @@ impl LzLabArchiver {
             return Err(LzLabError::Cancelled);
         }
 
-        // Explicitly audit the archive + recovery pair against the independently computed source SHA-256.
+        // `pack-verified` reads the pair back, decodes every block and compares the content with
+        // `original_sha256` before it publishes the files. CLI 4 also prints the hashes of the pair
+        // it verified; comparing them with our own hashes below binds that result to these files.
+        // Older programs do not have to report them, so they run a separate audit instead.
         let audit_started = Instant::now();
         hooks.report_phase("verifying");
-        if let Err(err) = self
-            .audit_archive_verified(&tmp_lzl, &tmp_lzr, &original_sha256, hooks)
-            .await
-        {
-            remove_file_with_retry(&tmp_lzl).await;
-            remove_file_with_retry(&tmp_lzr).await;
-            return Err(err);
-        }
-        let audit_duration_ms =
-            u64::try_from(audit_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let receipt = if caps.reports_pack_receipt() {
+            LzLabPackReceipt::parse(&String::from_utf8_lossy(&output.stdout)).map(Some)
+        } else {
+            self.audit_archive_verified(&tmp_lzl, &tmp_lzr, &original_sha256, audit_threads, hooks)
+                .await
+                .map(|()| None)
+        };
+        let receipt = match receipt {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                remove_file_with_retry(&tmp_lzl).await;
+                remove_file_with_retry(&tmp_lzr).await;
+                return Err(err);
+            }
+        };
 
         let (archive_sha256, archive_size_bytes) =
             match hash_file_with_cancel(&tmp_lzl, hooks).await {
@@ -1352,6 +1445,23 @@ impl LzLabArchiver {
                 "LZLab pack-verified produced an empty .lzl or .lzr file".to_string(),
             ));
         }
+        let on_disk = LzLabPackReceipt {
+            archive_sha256: archive_sha256.clone(),
+            archive_bytes: archive_size_bytes,
+            sidecar_sha256: sidecar_sha256.clone(),
+            sidecar_bytes: sidecar_size_bytes,
+        };
+        if let Some(verified) = receipt
+            && verified != on_disk
+        {
+            remove_file_with_retry(&tmp_lzl).await;
+            remove_file_with_retry(&tmp_lzr).await;
+            return Err(LzLabError::VerificationFailed(format!(
+                "the .lzl/.lzr files changed after LZLab verified them: verified {verified:?}, on disk {on_disk:?}; check the staging disk and run the backup again"
+            )));
+        }
+        let audit_duration_ms =
+            u64::try_from(audit_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         if let Err(err) = atomic_replace_file(&tmp_lzl, output_lzl) {
             remove_file_with_retry(&tmp_lzl).await;
@@ -1411,9 +1521,15 @@ impl LzLabArchiver {
         ensure_regular_input(archive_lzl).await?;
         ensure_regular_input(sidecar_lzr).await?;
         let (_, caps) = self.probe_capabilities().await?;
-        self.check_audit_threads_for_caps(&caps)?;
-        self.audit_archive_verified(archive_lzl, sidecar_lzr, &expected_sha, hooks)
-            .await
+        let audit_threads = self.audit_threads_for_caps(&caps)?;
+        self.audit_archive_verified(
+            archive_lzl,
+            sidecar_lzr,
+            &expected_sha,
+            audit_threads,
+            hooks,
+        )
+        .await
     }
 
     /// Streams a known-length payload directly into `lzlab pack-stream` (`0.7.5+`) without
@@ -1460,7 +1576,7 @@ impl LzLabArchiver {
             )));
         }
         check_pack_capabilities(profile, codec, &caps)?;
-        self.check_audit_threads_for_caps(&caps)?;
+        self.audit_threads_for_caps(&caps)?;
 
         if let Some(parent) = output_lzl.parent()
             && !parent.as_os_str().is_empty()
@@ -1481,14 +1597,18 @@ impl LzLabArchiver {
             let _ = tokio::fs::remove_file(p).await;
         }
 
-        let threads = self.config.max_threads.unwrap_or(DEFAULT_MAX_THREADS);
         let codec_token = codec.cli_token(zstd_level);
+        // Without repair data less memory is needed, so the default K is a safe upper bound.
+        let plan_k = output_lzr.map_or(LZLAB_DEFAULT_PARITY_K, |(_, k)| k);
+        let (threads, audit_threads) = self
+            .threads_for_pack(&caps, profile, &codec_token, source_bytes, plan_k)
+            .await?;
         let started = Instant::now();
         hooks.report_phase("compressing");
         let mut cmd = self.build_base_command();
         cmd.stdin(Stdio::piped());
         cmd.arg("pack-stream");
-        self.push_global_options_before_separator(&mut cmd);
+        self.push_global_options_before_separator(&mut cmd, audit_threads);
         if let Some(ref hash) = expected_sha {
             cmd.arg("--source-sha256").arg(hash);
         }
@@ -1675,10 +1795,7 @@ impl LzLabArchiver {
                 opts.sample_blocks
             )));
         }
-        let threads = opts
-            .threads
-            .or(self.config.max_threads)
-            .unwrap_or(DEFAULT_MAX_THREADS);
+        let threads = opts.threads.unwrap_or_else(|| self.pack_threads());
         if !(1..=16).contains(&threads) {
             return Err(LzLabError::InvalidConfig(format!(
                 "LZLab recommend threads ({threads}) must be within 1..=16"
@@ -1702,12 +1819,12 @@ impl LzLabArchiver {
                 caps.version
             )));
         }
-        self.check_audit_threads_for_caps(&caps)?;
+        let audit_threads = self.audit_threads_for_caps(&caps)?;
 
         let scratch_guard = create_private_scratch_dir(scratch_parent)?;
         let mut cmd = self.build_base_command();
         cmd.arg("recommend");
-        self.push_global_options_before_separator(&mut cmd);
+        self.push_global_options_before_separator(&mut cmd, audit_threads);
         if opts.include_lz4 {
             cmd.arg("--include-lz4");
         }
@@ -1749,11 +1866,12 @@ impl LzLabArchiver {
         archive_lzl: &Path,
         sidecar_lzr: &Path,
         expected_source_sha256: &str,
+        audit_threads: u8,
         hooks: &ArchiveProgressHooks<'_>,
     ) -> Result<(), LzLabError> {
         let mut cmd = self.build_base_command();
         cmd.arg("audit");
-        self.push_global_options_before_separator(&mut cmd);
+        self.push_global_options_before_separator(&mut cmd, audit_threads);
         // LZLab 0.7.2 (CLI 3) parses all options before `--` and treats everything after `--` as positional.
         cmd.arg("--source-sha256")
             .arg(expected_source_sha256)
@@ -1856,7 +1974,15 @@ impl LzLabArchiver {
                     .to_string(),
             ));
         }
-        self.check_audit_threads_for_caps(&caps)?;
+        if expected_variant.is_some_and(|v| v.profile == LzLabProfile::Utf16)
+            && !caps.supports_utf16()
+        {
+            return Err(LzLabError::ContractMismatch(format!(
+                "this backup uses the 'utf16' profile and needs LZLab 0.9.0+ to unpack (found v{}); use the LZLab program that ships with DB2WORM",
+                caps.version
+            )));
+        }
+        let audit_threads = self.audit_threads_for_caps(&caps)?;
         let decode_threads = self.check_decode_threads_for_caps(&caps)?;
 
         if let Some(parent) = output_file.parent() {
@@ -1869,7 +1995,7 @@ impl LzLabArchiver {
         hooks.report_phase("extracting");
         let mut cmd = self.build_base_command();
         cmd.arg("unpack-verified");
-        self.push_global_options_before_separator(&mut cmd);
+        self.push_global_options_before_separator(&mut cmd, audit_threads);
         if let Some(dt) = decode_threads {
             cmd.arg("--decode-threads").arg(dt.to_string());
         }
@@ -1970,11 +2096,11 @@ impl LzLabArchiver {
             ));
         }
         let (_, caps) = self.probe_capabilities().await?;
-        self.check_audit_threads_for_caps(&caps)?;
+        let audit_threads = self.audit_threads_for_caps(&caps)?;
 
         let mut cmd = self.build_base_command();
         cmd.arg("salvage");
-        self.push_global_options(&mut cmd);
+        self.push_global_options(&mut cmd, audit_threads);
         cmd.arg(damaged_lzl).arg(sidecar_lzr).arg(new_output_dir);
         let output = self
             .run_command(cmd, self.config.command_timeout, hooks, true)
@@ -2005,7 +2131,7 @@ impl LzLabArchiver {
         ensure_regular_input(damaged_archive).await?;
         ensure_regular_input(sidecar).await?;
         let (_, caps) = self.probe_capabilities().await?;
-        self.check_audit_threads_for_caps(&caps)?;
+        let audit_threads = self.audit_threads_for_caps(&caps)?;
 
         if let Some(parent) = output_repaired.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -2017,7 +2143,7 @@ impl LzLabArchiver {
         hooks.report_phase("repairing");
         let mut cmd = self.build_base_command();
         cmd.arg(subcommand);
-        self.push_global_options_before_separator(&mut cmd);
+        self.push_global_options_before_separator(&mut cmd, audit_threads);
         if subcommand == "repair" {
             // CLI 3 (0.7.2) requires explicit `--archive-sha256 HASH` BEFORE `--` (never `--allow-unbound`),
             // with all paths strictly positional after `--`.
@@ -2082,17 +2208,106 @@ impl LzLabArchiver {
         })
     }
 
-    fn check_audit_threads_for_caps(&self, caps: &LzLabCapabilities) -> Result<(), LzLabError> {
-        if let Some(t) = self.config.audit_threads
-            && t > caps.effective_max_audit_threads()
-        {
-            return Err(LzLabError::ContractMismatch(format!(
-                "Configured lzlab.audit_threads={t} exceeds binary max_audit_threads={} (LZLab v{}; upgrade to 0.7.4+ or lower audit_threads)",
-                caps.effective_max_audit_threads(),
+    /// Compression threads: the configured count or the automatic one.
+    fn pack_threads(&self) -> u8 {
+        self.config
+            .max_threads
+            .unwrap_or_else(recommended_auto_threads)
+    }
+
+    /// Verification threads for this program: the configured count (rejected if the program cannot
+    /// use it) or the automatic one. With a memory limit the automatic count is 1, the smallest
+    /// working set; [`Self::fit_pack_threads`] raises it where `lzlab plan` can prove that more fits.
+    fn audit_threads_for_caps(&self, caps: &LzLabCapabilities) -> Result<u8, LzLabError> {
+        let max = caps.effective_max_audit_threads();
+        match self.config.audit_threads {
+            Some(t) if t > max => Err(LzLabError::ContractMismatch(format!(
+                "Configured lzlab.audit_threads={t} exceeds binary max_audit_threads={max} (LZLab v{}; upgrade to 0.7.4+ or lower audit_threads)",
                 caps.version
-            )));
+            ))),
+            Some(t) => Ok(t),
+            None if self.config.max_memory_mib.is_some() => Ok(1),
+            None => Ok(recommended_auto_threads().min(max)),
         }
-        Ok(())
+    }
+
+    /// Runs `lzlab plan` and returns the report with the `(pack, audit)` thread counts it is valid for.
+    ///
+    /// With a memory limit, automatic counts are lowered one at a time until the plan fits.
+    /// Configured counts are never changed.
+    async fn fit_pack_threads(
+        &self,
+        caps: &LzLabCapabilities,
+        profile: LzLabProfile,
+        codec_token: &str,
+        source_bytes: u64,
+        parity_k: u8,
+    ) -> Result<(LzLabPlanReport, u8, u8), LzLabError> {
+        let mut pack = self.pack_threads();
+        let mut audit = self.audit_threads_for_caps(caps)?;
+        if self.config.audit_threads.is_none() {
+            audit = recommended_auto_threads().min(caps.effective_max_audit_threads());
+        }
+        loop {
+            let mut cmd = self.build_base_command();
+            cmd.arg("plan");
+            self.push_global_options(&mut cmd, audit);
+            cmd.arg(profile.as_str())
+                .arg(codec_token)
+                .arg(pack.to_string())
+                .arg(source_bytes.to_string())
+                .arg(parity_k.to_string());
+            let output = self
+                .run_command(
+                    cmd,
+                    self.config.self_test_timeout,
+                    &ArchiveProgressHooks::default(),
+                    false,
+                )
+                .await?;
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let report = serde_json::from_str::<LzLabPlanReport>(stdout.trim())
+                    .map_err(|e| LzLabError::CapabilitiesParse(format!("plan JSON: {e}")))?;
+                return Ok((report, pack, audit));
+            }
+            let code = output.status.code();
+            let lower_audit = self.config.audit_threads.is_none() && audit > 1;
+            let lower_pack = self.config.max_threads.is_none() && pack > 1;
+            if code != Some(2)
+                || self.config.max_memory_mib.is_none()
+                || !(lower_audit || lower_pack)
+            {
+                return Err(LzLabError::CommandFailed {
+                    command: "plan".to_string(),
+                    code,
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                });
+            }
+            if lower_audit && (audit >= pack || !lower_pack) {
+                audit -= 1;
+            } else {
+                pack -= 1;
+            }
+        }
+    }
+
+    /// Thread counts for a pack command. Asks `lzlab plan` only when a memory limit is set.
+    async fn threads_for_pack(
+        &self,
+        caps: &LzLabCapabilities,
+        profile: LzLabProfile,
+        codec_token: &str,
+        source_bytes: u64,
+        parity_k: u8,
+    ) -> Result<(u8, u8), LzLabError> {
+        let audit = self.audit_threads_for_caps(caps)?;
+        if self.config.max_memory_mib.is_none() {
+            return Ok((self.pack_threads(), audit));
+        }
+        self.fit_pack_threads(caps, profile, codec_token, source_bytes, parity_k)
+            .await
+            .map(|(_, pack, audit)| (pack, audit))
     }
 
     fn check_decode_threads_for_caps(
@@ -2129,19 +2344,17 @@ impl LzLabArchiver {
 
     /// Appends LZLab 0.7.2 (CLI 3) global options (`--max-memory`, `--audit-threads`) without
     /// emitting `--`, for commands that still need subcommand-specific options before `--`.
-    fn push_global_options_before_separator(&self, cmd: &mut Command) {
+    fn push_global_options_before_separator(&self, cmd: &mut Command, audit_threads: u8) {
         if let Some(mib) = self.config.max_memory_mib {
             cmd.arg("--max-memory").arg(mib.to_string());
         }
-        if let Some(t) = self.config.audit_threads {
-            cmd.arg("--audit-threads").arg(t.to_string());
-        }
+        cmd.arg("--audit-threads").arg(audit_threads.to_string());
     }
 
     /// Appends LZLab 0.7.2 (CLI 3) global options (`--max-memory`, `--audit-threads`) after the
     /// subcommand and terminates option scanning with `--` so option-like file paths stay safe.
-    fn push_global_options(&self, cmd: &mut Command) {
-        self.push_global_options_before_separator(cmd);
+    fn push_global_options(&self, cmd: &mut Command, audit_threads: u8) {
+        self.push_global_options_before_separator(cmd, audit_threads);
         cmd.arg("--");
     }
 
@@ -2570,6 +2783,18 @@ fn check_pack_capabilities(
             caps.version
         )));
     }
+    if profile == LzLabProfile::Plain && !caps.supports_plain() {
+        return Err(LzLabError::ContractMismatch(format!(
+            "the 'plain' profile requires LZLab 0.9.0+ (found v{}); use the bundled LZLab or choose 'compact'",
+            caps.version
+        )));
+    }
+    if profile == LzLabProfile::Utf16 && !caps.supports_utf16() {
+        return Err(LzLabError::ContractMismatch(format!(
+            "the 'utf16' profile requires LZLab 0.9.0+ (found v{}); use the bundled LZLab or choose 'compact'",
+            caps.version
+        )));
+    }
     Ok(())
 }
 
@@ -2716,10 +2941,8 @@ fn validate_lzlab_codec_and_profile(
             "LZLab Zstandard level must be {LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL} (got {zstd_level})"
         )));
     }
-    if profile == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
-        return Err(LzLabError::InvalidConfig(
-            "LZLab 'ratio' profile accepts only numeric Zstandard levels (1..=19)".to_string(),
-        ));
+    if let Some(conflict) = profile.codec_conflict(codec) {
+        return Err(LzLabError::InvalidConfig(conflict.to_string()));
     }
     if profile == LzLabProfile::Hybrid
         && (codec != LzLabCodec::Zstd || zstd_level != LZLAB_DEFAULT_ZSTD_LEVEL)
@@ -3768,6 +3991,7 @@ mod tests {
             archive: "LZLAB01".to_string(),
             adaptive: false,
             hybrid: false,
+            utf16: false,
             default_codec: "zstd".to_string(),
             default_level: 2,
             codecs: vec!["zstd".to_string(), "fast1".to_string(), "lz4".to_string()],
@@ -4501,6 +4725,7 @@ fn main() {
             archive: LZLAB_EXPECTED_ARCHIVE_FORMAT.to_string(),
             adaptive: false,
             hybrid: false,
+            utf16: false,
             default_codec: "zstd".to_string(),
             default_level: 2,
             codecs: vec!["zstd".to_string(), "lz4".to_string()],
@@ -4965,5 +5190,81 @@ fn main() {
         assert!(!is_bundled_lzlab_for(&bin, &own));
         assert!(!is_bundled_lzlab_for(&bin, &foreign.join("missing")));
         assert!(!is_bundled_lzlab(&own));
+    }
+
+    #[test]
+    fn pack_receipt_needs_every_field_exactly_once() {
+        let (a, b) = ("AB".repeat(32), "cd".repeat(32));
+        let good = format!(
+            "bypass=1 codec=zstd:2 verified_pair=true archive_sha256={a} archive_bytes=10 sidecar_sha256={b} sidecar_bytes=4\n"
+        );
+        assert_eq!(
+            LzLabPackReceipt::parse(&good).unwrap(),
+            LzLabPackReceipt {
+                archive_sha256: "ab".repeat(32),
+                archive_bytes: 10,
+                sidecar_sha256: b.clone(),
+                sidecar_bytes: 4,
+            }
+        );
+        for bad in [
+            String::new(),
+            good.replace("verified_pair=true", "verified_pair=false"),
+            good.replace("verified_pair=true ", ""),
+            good.replace("archive_bytes=10", "archive_bytes=ten"),
+            good.replace("archive_bytes=10", ""),
+            good.replace("sidecar_bytes=4", "sidecar_bytes=-4"),
+            good.replace(&b, "cd"),
+            good.replace("sidecar_sha256=", "other="),
+            format!("{good} archive_bytes=10"),
+        ] {
+            assert!(
+                matches!(
+                    LzLabPackReceipt::parse(&bad),
+                    Err(LzLabError::VerificationFailed(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn older_programs_reject_new_profiles_and_keep_their_thread_limit() {
+        let old = mock_lzlab::build_mock_lzlab_binary();
+        let dir = tempdir().unwrap();
+        let arch = LzLabArchiver::new(LzLabConfig::new(old)).unwrap();
+        let (_, caps) = arch.probe_capabilities().await.unwrap();
+        assert!(!caps.supports_plain() && !caps.supports_utf16() && !caps.reports_pack_receipt());
+        assert_eq!(arch.audit_threads_for_caps(&caps).unwrap(), 2);
+        let mut only_flag = caps.clone();
+        only_flag.utf16 = true;
+        assert!(!only_flag.supports_utf16(), "method 10 is required as well");
+
+        for profile in [LzLabProfile::Plain, LzLabProfile::Utf16] {
+            let err = arch
+                .plan_pack(profile, LzLabCodec::Zstd, 2, 1000, 32)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("requires LZLab 0.9.0+"), "{err}");
+        }
+        let archive = dir.path().join("x.lzl");
+        std::fs::write(&archive, b"x").unwrap();
+        let err = arch
+            .unpack_verified_for_variant(
+                &archive,
+                &dir.path().join("x.bak"),
+                1,
+                &"a".repeat(64),
+                Some(LzLabArchiveVariant {
+                    profile: LzLabProfile::Utf16,
+                    codec: LzLabCodec::Zstd,
+                }),
+                &ArchiveProgressHooks::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs LZLab 0.9.0+"), "{err}");
     }
 }

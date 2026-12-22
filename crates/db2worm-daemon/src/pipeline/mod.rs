@@ -699,3 +699,4 @@ use self::backup::{ConditionalStagingGuard, resolve_pg_wal_job_context};
 #[cfg(test)]
 use self::replay::pending_uploads_dir;
 use self::replay::{make_transfer_progress_callback, pending_record_path, save_pending_record};
+use self::storage::with_live_transport_badge;

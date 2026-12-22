@@ -48,6 +48,9 @@ pub struct PendingUploadRecord {
     pub lzlab_codec: LzLabCodec,
     #[serde(default = "default_pending_lzlab_zstd_level")]
     pub lzlab_zstd_level: u8,
+    /// Compression threads the job asked for; `None` picks them automatically.
+    #[serde(default)]
+    pub lzlab_threads: Option<u8>,
     #[serde(default)]
     pub recovery_parity_k: Option<u8>,
     #[serde(default)]
@@ -431,7 +434,7 @@ pub(super) fn make_transfer_progress_callback(
         if ev.direction == TransferDirection::VerifyRead && ev.bytes_done == 0 {
             handle.set_phase("verifying_remote", Some(archive_label.clone()));
         }
-        handle.update_transfer_progress(ev.direction, ev.bytes_done, ev.total_bytes);
+        handle.record_transfer(ev);
     }))
 }
 
@@ -844,7 +847,7 @@ pub async fn replay_pending_uploads_filtered(
                 let replay_lzlab = if rec.archive_format == ArchiveFormat::LzLab
                     || rec.recovery_parity_k.is_some()
                 {
-                    let lz = resolve_lzlab_archiver(cfg, None, true)
+                    let lz = resolve_lzlab_archiver(cfg, rec.lzlab_threads, true)
                         .map_err(PipelineError::Producer)?
                         .ok_or_else(|| PipelineError::Producer(LZLAB_MISSING.to_string()))?;
                     ensure_lzlab_self_tested(&cfg.data_dir, &lz)
@@ -1434,19 +1437,20 @@ pub async fn replay_pending_uploads_filtered(
             if let Some(p) = progress {
                 p.set_protected_phase(Some(crate::ProtectedCancelPhase::Uploading));
                 p.set_phase("uploading", Some(replay_label.clone()));
-                if let Some(ref pre_tel) = backend.transport_telemetry().await {
-                    p.set_transport_detail(Some(format_transport_telemetry_badge(pre_tel)));
-                }
             }
             let upload_started = Instant::now();
             let progress_cb = make_transfer_progress_callback(progress, replay_label);
-            let upload_res = upload_backup_atomic_with_progress(
+            let upload_res = with_live_transport_badge(
                 backend,
-                &cfg.storage.subdir,
-                &local_archive_path,
-                &manifest,
-                &upload_opts,
-                progress_cb,
+                progress,
+                upload_backup_atomic_with_progress(
+                    backend,
+                    &cfg.storage.subdir,
+                    &local_archive_path,
+                    &manifest,
+                    &upload_opts,
+                    progress_cb,
+                ),
             )
             .await;
             if let Some(p) = progress {

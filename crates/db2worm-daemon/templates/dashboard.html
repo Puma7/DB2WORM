@@ -532,6 +532,7 @@
           const spd = Number(tr.throughput_mb_s || 0);
           if (spd > 0) txt += ' · ' + spd.toFixed(1) + ' MB/s (' + Number(tr.throughput_mbit_s || 0).toFixed(0) + ' Mbit/s)';
           if (!tr.stalled && tr.eta_secs !== undefined && tr.eta_secs !== null) txt += ' · ETA ' + fmtDur(tr.eta_secs);
+          if (typeof window.db2wormFormatTransferPlan === 'function') txt += window.db2wormFormatTransferPlan(tr);
           const s = document.createElement('span');
           s.textContent = txt;
           meta.appendChild(s);

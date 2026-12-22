@@ -174,6 +174,34 @@ pub fn effective_smb_require_encryption(cfg: &DaemonConfig) -> bool {
     )
 }
 
+/// Pause between two updates of the transport badge during an upload.
+const TRANSPORT_BADGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Runs `upload` and keeps the transport badge of the live view up to date while it runs.
+pub(super) async fn with_live_transport_badge<T>(
+    backend: &dyn StorageBackend,
+    progress: Option<&crate::JobProgressHandle>,
+    upload: impl Future<Output = T>,
+) -> T {
+    let Some(progress) = progress else {
+        return upload.await;
+    };
+    // Both futures are polled side by side: the telemetry may wait for a lock that the upload holds
+    // while it reconnects.
+    let refresh_badge = async {
+        loop {
+            if let Some(telemetry) = backend.transport_telemetry().await {
+                progress.set_transport_detail(Some(format_transport_telemetry_badge(&telemetry)));
+            }
+            tokio::time::sleep(TRANSPORT_BADGE_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        out = upload => out,
+        () = refresh_badge => unreachable!("the badge refresh never ends"),
+    }
+}
+
 /// Formats negotiated storage transport telemetry (SMB3 dialect/cipher/chunk/streams/resumes or
 /// S3 multipart) into a concise human-readable badge for live transfer cards and audit logs.
 #[must_use]
@@ -201,6 +229,8 @@ pub fn format_transport_telemetry_badge(
         }
     } else if telemetry.active_streams > 1 {
         parts.push(format!("{} streams", telemetry.active_streams));
+    } else if telemetry.protocol == "smb3" {
+        parts.push("negotiating".to_string());
     }
     if telemetry.resumes_used > 0 {
         parts.push(format!("{} resume(s)", telemetry.resumes_used));

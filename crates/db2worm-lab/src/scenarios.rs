@@ -2761,6 +2761,7 @@ fn write_pending_upload_stub(data_dir: &Path, db_name: &str) -> Result<(), Strin
         lzlab_profile: db2worm_core::LzLabProfile::Compact,
         lzlab_codec: db2worm_core::LzLabCodec::Zstd,
         lzlab_zstd_level: db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL,
+        lzlab_threads: None,
         recovery_parity_k: None,
         manifest: None,
         server_free_bytes: 280 * GIB,
