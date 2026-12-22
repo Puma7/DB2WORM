@@ -1238,6 +1238,7 @@ pub async fn execute_backup_pipeline_with_options(
             .map_or(0, |sidecar| sidecar.size_bytes);
     super::benchmark::save_backup_upload_speed(
         &cfg.data_dir,
+        &cfg.storage,
         uploaded_bytes,
         pure_upload_elapsed,
         Utc::now(),

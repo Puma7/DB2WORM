@@ -1148,7 +1148,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 lzlab: lzlab_opt,
                 include_lzlab,
             };
-            let record = run_compression_benchmark(&cfg.data_dir, &req).await?;
+            let record = run_compression_benchmark(&cfg.data_dir, &cfg.storage, &req).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&record)?);
             } else {

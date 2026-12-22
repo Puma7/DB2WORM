@@ -261,12 +261,13 @@ pub(super) async fn benchmark_run_handler(
         return Json(serde_json::json!({ "ok": false, "error": err })).into_response();
     }
     let data_dir = cfg.data_dir.clone();
+    let storage = cfg.storage.clone();
     let job_op_id = state.coordinator.spawn_serialized_task(
         Arc::clone(&state),
         ScheduledAction::RestoreTest,
         "benchmark:compression".to_string(),
         move |st, op_id| async move {
-            match run_compression_benchmark(&data_dir, &bench_req).await {
+            match run_compression_benchmark(&data_dir, &storage, &bench_req).await {
                 Ok(rec) => {
                     let msg = format!(
                         "Compression benchmark completed (7-Zip v{}, {} profiles, rec={} L{})",

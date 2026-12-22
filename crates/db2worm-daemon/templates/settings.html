@@ -2857,8 +2857,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           lines.push((IS_DE ? 'Empfehlung: ' : 'Recommendation: ') + diagRec);
         }
       }
-      if (!a.cleanup_ok || !b.cleanup_ok) {
-        lines.push((IS_DE ? 'Warnung Bereinigung: ' : 'Cleanup warning: ') + [a.cleanup_warning, b.cleanup_warning].filter(Boolean).join('; '));
+      if (!a.cleanup_ok || !b.cleanup_ok || r.warmup_cleanup_warning) {
+        lines.push((IS_DE ? 'Warnung Bereinigung: ' : 'Cleanup warning: ') + [r.warmup_cleanup_warning, a.cleanup_warning, b.cleanup_warning].filter(Boolean).join('; '));
       } else {
         lines.push(IS_DE ? 'Bereinigung: Alle .part-Testdateien sofort gelöscht (kein WORM-Lock).' : 'Cleanup: All .part benchmark files deleted immediately (no WORM lock).');
       }

@@ -15,6 +15,7 @@ use db2worm_core::{
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+use crate::config::StorageTargetConfig;
 use crate::config::ensure_lzlab_self_tested;
 use crate::jobs::{ArchiveFormat, CompressionPriority};
 use crate::pipeline::{UploadSpeedEstimate, UploadSpeedSource, latest_upload_speed};
@@ -1111,8 +1112,10 @@ impl Drop for TempDirGuard {
 
 /// Runs all requested compression profiles sequentially, deletes temporary archives immediately,
 /// and appends the complete record (including 7-Zip version & hash prefix) to persistent history.
+/// `storage` is where backups go: only an upload speed measured there is used.
 pub async fn run_compression_benchmark(
     data_dir: &Path,
+    storage: &StorageTargetConfig,
     req: &CompressionBenchmarkRequest,
 ) -> Result<CompressionBenchmarkRecord, String> {
     validate_benchmark_request(req, MAX_SAMPLE_MIB)?;
@@ -1352,9 +1355,11 @@ pub async fn run_compression_benchmark(
 
     let mut recommendation = select_recommendation(&results, req.projected_db_gb);
     let speed_dir = data_dir.to_path_buf();
-    let upload_speed = tokio::task::spawn_blocking(move || latest_upload_speed(&speed_dir))
-        .await
-        .map_err(|e| format!("load upload speed task failed: {e}"))?;
+    let speed_storage = storage.clone();
+    let upload_speed =
+        tokio::task::spawn_blocking(move || latest_upload_speed(&speed_dir, &speed_storage))
+            .await
+            .map_err(|e| format!("load upload speed task failed: {e}"))?;
     let fastest = add_time_estimates(&results, &mut recommendation, upload_speed.as_ref());
     let cpu_count = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -2172,7 +2177,9 @@ mod tests {
             lzlab: None,
             include_lzlab: false,
         };
-        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        let rec = run_compression_benchmark(tmp.path(), &StorageTargetConfig::default(), &req)
+            .await
+            .unwrap();
         assert_eq!(rec.results.len(), 2);
         assert!(rec.results.iter().all(|r| r.archive_size_bytes > 0));
         assert!(!rec.seven_zip_sha256_prefix.is_empty());
@@ -2196,9 +2203,10 @@ mod tests {
             profiles: vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 0)],
             ..req
         };
-        let rec2 = run_compression_benchmark(tmp.path(), &req_file)
-            .await
-            .unwrap();
+        let rec2 =
+            run_compression_benchmark(tmp.path(), &StorageTargetConfig::default(), &req_file)
+                .await
+                .unwrap();
         assert_eq!(
             rec2.sample_source,
             BenchmarkSampleSource::ExistingFile {
@@ -2254,7 +2262,9 @@ mod tests {
             lzlab: Some(lzlab),
             include_lzlab: false,
         };
-        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        let rec = run_compression_benchmark(tmp.path(), &StorageTargetConfig::default(), &req)
+            .await
+            .unwrap();
         assert_eq!(rec.results.len(), 3);
         assert!(
             rec.results
@@ -2279,7 +2289,7 @@ mod tests {
             ..req.clone()
         };
         assert!(
-            run_compression_benchmark(tmp.path(), &missing_lz_req)
+            run_compression_benchmark(tmp.path(), &StorageTargetConfig::default(), &missing_lz_req)
                 .await
                 .is_err()
         );
@@ -2292,9 +2302,10 @@ mod tests {
                 include_lzlab: true,
                 ..req
             };
-            let mixed = run_compression_benchmark(tmp.path(), &mixed_req)
-                .await
-                .unwrap();
+            let mixed =
+                run_compression_benchmark(tmp.path(), &StorageTargetConfig::default(), &mixed_req)
+                    .await
+                    .unwrap();
             assert_eq!(mixed.results.len(), 6);
             assert!(
                 mixed
@@ -2376,7 +2387,9 @@ mod tests {
             lzlab: Some(lzlab),
             include_lzlab: false,
         };
-        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        let rec = run_compression_benchmark(tmp.path(), &StorageTargetConfig::default(), &req)
+            .await
+            .unwrap();
         assert_eq!(rec.lzlab_version.as_deref(), Some("0.7.5"));
         assert_eq!(rec.results.len(), 2);
         assert!(rec.results[0].label.contains("adaptive"));

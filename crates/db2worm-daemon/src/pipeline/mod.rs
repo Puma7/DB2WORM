@@ -671,7 +671,7 @@ pub use self::benchmark::{
     UploadBenchmarkStore, UploadSpeedEstimate, UploadSpeedSource, cleanup_expired_worm_probes,
     diagnose_upload_bottleneck, latest_upload_speed, parse_smb_transport_encryption_strict,
     render_upload_benchmark_text, run_storage_ab_upload_benchmark,
-    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
+    run_storage_ab_upload_benchmark_with_options, upload_target_key, upload_worm_test_file,
     upload_worm_test_file_to_backend,
 };
 pub use self::replay::{

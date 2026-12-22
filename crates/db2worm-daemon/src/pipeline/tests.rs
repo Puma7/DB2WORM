@@ -2621,12 +2621,14 @@ async fn lzlab_pipeline_lzf_and_lzl_upload_bitflip_autorepair_and_retention() {
 #[test]
 fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
     use super::benchmark::save_backup_upload_speed;
+    use crate::config::StorageTargetConfig;
     use std::time::Duration;
 
     let dir = tempdir().unwrap();
     let data_dir = dir.path();
     let now = Utc::now();
-    assert_eq!(latest_upload_speed(data_dir), None);
+    let nas = StorageTargetConfig::default();
+    assert_eq!(latest_upload_speed(data_dir, &nas), None);
 
     let run = |hours_ago: i64, elapsed_ms: u64, mb_per_sec: f64, code: &str| {
         let pass = UploadBenchmarkRunResult {
@@ -2663,10 +2665,12 @@ fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
                 recommendation_en: String::new(),
                 recommendation_de: String::new(),
             }),
+            warmup_cleanup_warning: None,
+            target_key: Some(upload_target_key(&nas)),
         };
         UploadBenchmarkStore::append(data_dir, &report).unwrap();
     };
-    let speed = || latest_upload_speed(data_dir).map(|s| (s.mb_per_sec, s.source));
+    let speed = || latest_upload_speed(data_dir, &nas).map(|s| (s.mb_per_sec, s.source));
 
     // A relayed run says nothing about the direct link; a short one is better than nothing.
     run(9, 20_000, 3.0, "derp_relay");
@@ -2680,13 +2684,64 @@ fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
 
     // A newer large backup wins, a quick one is not remembered, a newer long run wins again.
     let at = |hours: i64| now - chrono::Duration::hours(hours);
-    save_backup_upload_speed(data_dir, 340_000_000, Duration::from_secs(10), at(5));
+    save_backup_upload_speed(data_dir, &nas, 340_000_000, Duration::from_secs(10), at(5));
     assert_eq!(speed(), Some((34.0, UploadSpeedSource::Backup)));
-    save_backup_upload_speed(data_dir, 900_000_000, Duration::from_millis(9_999), at(4));
-    save_backup_upload_speed(data_dir, 0, Duration::from_secs(60), at(4));
+    save_backup_upload_speed(
+        data_dir,
+        &nas,
+        900_000_000,
+        Duration::from_millis(9_999),
+        at(4),
+    );
+    save_backup_upload_speed(data_dir, &nas, 0, Duration::from_secs(60), at(4));
     assert_eq!(speed(), Some((34.0, UploadSpeedSource::Backup)));
     run(3, 30_000, 55.0, "nas_or_link_ceiling");
     assert_eq!(speed(), Some((55.0, UploadSpeedSource::Benchmark)));
+
+    // Neither measurement counts for another storage, other settings of the same one do not matter.
+    let other = StorageTargetConfig {
+        smb_unc: Some(r"\\100.64.0.11\sqlbackup".to_string()),
+        ..nas.clone()
+    };
+    assert_eq!(latest_upload_speed(data_dir, &other), None);
+    save_backup_upload_speed(
+        data_dir,
+        &other,
+        500_000_000,
+        Duration::from_secs(10),
+        at(1),
+    );
+    assert_eq!(speed(), Some((55.0, UploadSpeedSource::Benchmark)));
+    assert_eq!(
+        latest_upload_speed(data_dir, &other).map(|s| s.mb_per_sec),
+        Some(50.0)
+    );
+    let tuned = StorageTargetConfig {
+        smb_unc: Some("//100.64.0.10/SQLBackup ".to_string()),
+        smb_parallel_streams: 4,
+        ..nas.clone()
+    };
+    assert_eq!(upload_target_key(&tuned), upload_target_key(&nas));
+    let bucket = |endpoint: &str, bucket: &str| {
+        upload_target_key(&StorageTargetConfig {
+            s3_endpoint: Some(endpoint.to_string()),
+            s3_bucket: Some(bucket.to_string()),
+            ..nas.clone()
+        })
+    };
+    let folder = upload_target_key(&StorageTargetConfig {
+        local_path: Some("/backup".into()),
+        ..nas.clone()
+    });
+    let keys = std::collections::HashSet::from([
+        upload_target_key(&nas),
+        upload_target_key(&other),
+        bucket("https://s3.example", "a"),
+        bucket("https://s3.example", "b"),
+        bucket("https://s4.example", "a"),
+        folder,
+    ]);
+    assert_eq!(keys.len(), 6);
 
     // 60 GB at 100 MB/s take ten minutes.
     let estimate = UploadSpeedEstimate {
@@ -2872,6 +2927,14 @@ async fn upload_benchmark_store_diagnosis_strict_parser_and_text_rendering_work(
     let txt_de = render_upload_benchmark_text(&report, Locale::De);
     assert!(txt_en.contains("Speedup (B/A):"));
     assert!(txt_de.contains("Diagnose:"));
+    assert!(!txt_en.contains("Cleanup:"));
+    // A leftover warm-up file is named although both measured files were deleted.
+    let mut leftover = report.clone();
+    leftover.warmup_cleanup_warning = Some("Failed to delete 'w.part'".to_string());
+    assert!(
+        render_upload_benchmark_text(&leftover, Locale::En)
+            .contains("Cleanup:           Failed to delete 'w.part'")
+    );
 
     // The automatic size stays small and large sizes are cut for targets other than SMB3.
     let auto = run_storage_ab_upload_benchmark(&cfg, None, UPLOAD_AB_BENCHMARK_AUTO_MIB)

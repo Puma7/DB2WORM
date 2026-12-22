@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::StorageTargetConfig;
 
 /// Maximum size (16 MiB) allowed for unencrypted `--file` test uploads into `_worm_probes/`.
 pub const MAX_TEST_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -98,6 +99,25 @@ pub struct UploadAbBenchmarkReport {
     pub preflight_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnosis: Option<UploadBenchmarkDiagnosis>,
+    /// Set when the unmeasured warm-up file could not be deleted from the storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_cleanup_warning: Option<String>,
+    /// [`upload_target_key`] of the measured storage. Missing in runs of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_key: Option<String>,
+}
+
+impl UploadAbBenchmarkReport {
+    /// Test files that are still on the storage, one message each.
+    pub fn cleanup_warnings(&self) -> impl Iterator<Item = &str> {
+        [
+            &self.warmup_cleanup_warning,
+            &self.profile_a.cleanup_warning,
+            &self.profile_b.cleanup_warning,
+        ]
+        .into_iter()
+        .filter_map(|warning| warning.as_deref())
+    }
 }
 
 /// Classifies the primary throughput bottleneck observed during an A/B upload benchmark so
@@ -394,9 +414,43 @@ impl UploadSpeedEstimate {
     }
 }
 
+/// The latest backup measurement as stored in [`UPLOAD_SPEED_FILE`].
+#[derive(Serialize, Deserialize)]
+struct StoredUploadSpeed {
+    target_key: String,
+    #[serde(flatten)]
+    estimate: UploadSpeedEstimate,
+}
+
+/// Identifies where uploads go, so that a speed measured on one storage is never used for another.
+/// A hash, because the history file and API answers need no host names or paths.
+#[must_use]
+pub fn upload_target_key(storage: &StorageTargetConfig) -> String {
+    use sha2::Digest as _;
+    let filled = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    // Same precedence as when the storage is opened: local folder, S3, SMB3.
+    let target = if let Some(path) = &storage.local_path {
+        format!("local|{}", path.display())
+    } else if let Some(endpoint) = filled(&storage.s3_endpoint) {
+        let bucket = filled(&storage.s3_bucket).unwrap_or_default();
+        format!("s3|{}|{bucket}", endpoint.to_ascii_lowercase())
+    } else {
+        let unc = filled(&storage.smb_unc).unwrap_or_default();
+        format!("smb3|{}", unc.replace('/', "\\").to_lowercase())
+    };
+    hex::encode(&sha2::Sha256::digest(target.as_bytes())[..8])
+}
+
 /// Remembers the upload speed of a real backup. Uploads under ten seconds say little and are skipped.
 pub(super) fn save_backup_upload_speed(
     data_dir: &Path,
+    storage: &StorageTargetConfig,
     bytes: u64,
     elapsed: std::time::Duration,
     now_utc: DateTime<Utc>,
@@ -405,13 +459,16 @@ pub(super) fn save_backup_upload_speed(
     if elapsed.as_millis() < u128::from(UPLOAD_AB_MIN_CONCLUSIVE_MS) || mb_per_sec <= 0.0 {
         return;
     }
-    let estimate = UploadSpeedEstimate {
-        mb_per_sec,
-        source: UploadSpeedSource::Backup,
-        measured_at_utc: now_utc,
+    let stored = StoredUploadSpeed {
+        target_key: upload_target_key(storage),
+        estimate: UploadSpeedEstimate {
+            mb_per_sec,
+            source: UploadSpeedSource::Backup,
+            measured_at_utc: now_utc,
+        },
     };
     let tmp = data_dir.join(format!(".{UPLOAD_SPEED_FILE}.{}.tmp", OperationId::new()));
-    let saved = serde_json::to_string_pretty(&estimate)
+    let saved = serde_json::to_string_pretty(&stored)
         .map_err(std::io::Error::other)
         .and_then(|json| std::fs::write(&tmp, json))
         .and_then(|()| atomic_replace_file(&tmp, &data_dir.join(UPLOAD_SPEED_FILE)));
@@ -421,19 +478,26 @@ pub(super) fn save_backup_upload_speed(
     }
 }
 
-/// Best known upload speed: the newer of the latest large backup and the latest long enough
+/// Best known upload speed of `storage`: the newer of the latest large backup and the latest long enough
 /// benchmark. A short benchmark only counts while nothing better exists, a relayed one never.
 #[must_use]
-pub fn latest_upload_speed(data_dir: &Path) -> Option<UploadSpeedEstimate> {
+pub fn latest_upload_speed(
+    data_dir: &Path,
+    storage: &StorageTargetConfig,
+) -> Option<UploadSpeedEstimate> {
+    let target_key = upload_target_key(storage);
     let backup = std::fs::read_to_string(data_dir.join(UPLOAD_SPEED_FILE))
         .ok()
-        .and_then(|raw| serde_json::from_str::<UploadSpeedEstimate>(&raw).ok())
+        .and_then(|raw| serde_json::from_str::<StoredUploadSpeed>(&raw).ok())
+        .filter(|stored| stored.target_key == target_key)
+        .map(|stored| stored.estimate)
         .filter(|speed| speed.mb_per_sec > 0.0);
     let runs: Vec<UploadAbBenchmarkReport> = UploadBenchmarkStore::load_newest_first(data_dir)
         .unwrap_or_default()
         .into_iter()
         .filter(|run| {
             run.profile_b.mb_per_sec > 0.0
+                && run.target_key.as_ref() == Some(&target_key)
                 && run
                     .diagnosis
                     .as_ref()
@@ -576,6 +640,13 @@ pub fn render_upload_benchmark_text(report: &UploadAbBenchmarkReport, locale: Lo
             }
         );
     }
+    for warning in report.cleanup_warnings() {
+        let _ = writeln!(
+            out,
+            "{:<18} {warning}",
+            if is_de { "Bereinigung:" } else { "Cleanup:" }
+        );
+    }
     out
 }
 
@@ -676,8 +747,18 @@ async fn run_smb_benchmark_pass(
     let written = backend.write_file_from_local(payload, rel).await;
     let elapsed = started.elapsed();
     let telemetry = backend.last_upload_telemetry();
-    let deleted = backend.delete_file(rel).await;
+    let mut deleted = backend.delete_file(rel).await;
     let _ = backend.close().await;
+    if deleted.is_err()
+        && let Ok(retry) = Smb3StorageBackend::connect(smb).await
+    {
+        deleted = match retry.delete_file(rel).await {
+            // The first attempt got through, only its answer was lost.
+            Err(StorageError::NotFound(_)) => Ok(()),
+            result => result,
+        };
+        let _ = retry.close().await;
+    }
     let bytes_uploaded = written?;
     let (mb_per_sec, mbit_per_sec) = compute_mb_and_mbit_per_sec(bytes_uploaded, elapsed);
     let cleanup_warning = deleted
@@ -870,6 +951,8 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
             speedup_factor,
             preflight_warnings: preflight.warnings,
             diagnosis,
+            warmup_cleanup_warning: warmup.cleanup_warning,
+            target_key: Some(upload_target_key(&cfg.storage)),
         };
         if let Err(err) = UploadBenchmarkStore::append(&cfg.data_dir, &report) {
             warn!(operation_id = %op_id, error = %err, "Failed persisting upload benchmark history");
@@ -973,6 +1056,8 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
         speedup_factor,
         preflight_warnings: preflight.warnings,
         diagnosis,
+        warmup_cleanup_warning: None,
+        target_key: Some(upload_target_key(&cfg.storage)),
     };
     if let Err(err) = UploadBenchmarkStore::append(&cfg.data_dir, &report) {
         warn!(operation_id = %op_id, error = %err, "Failed persisting upload benchmark history");
