@@ -16,9 +16,9 @@ pub use retention::{
 };
 pub use store::{
     AuditEventQuery, AuditSortField, BackupWindowAggregate, CatalogBackupRow, CatalogStore,
-    CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE,
-    MAX_MANIFEST_BYTES, RestoreTestRecord, SortDirection, audit_outcome_as_str,
-    parse_audit_outcome_filter,
+    ChainBreak, CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED,
+    LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES, RestoreTestRecord, SortDirection,
+    audit_outcome_as_str, parse_audit_outcome_filter,
 };
 
 #[cfg(test)]
@@ -3942,6 +3942,23 @@ mod tests {
             .record_backup("s3-1", "pg_pitr_ok/LOG/wal05", &wal_05_detached)
             .unwrap();
 
+        // The same gap an hour later is reported.
+        for (rel_path, age_mins, src) in [
+            ("pg_gap/base", 300, &base_ok),
+            ("pg_gap/wal02", 299, &wal_02),
+            ("pg_gap/wal05", 5, &wal_05_detached),
+        ] {
+            let mut m = src.clone();
+            m.backup_id = BackupId::new();
+            m.database_name = "pg_gap".to_string();
+            m.created_at_utc = now - Duration::minutes(age_mins);
+            m.created_at_epoch = m.created_at_utc.timestamp();
+            if let Some(commit) = m.pg_pitr.as_mut().and_then(|p| p.last_commit_utc.as_mut()) {
+                *commit = m.created_at_utc;
+            }
+            store.record_backup("s3-1", rel_path, &m).unwrap();
+        }
+
         // 2. Broken physical base (missing mandatory `start_wal = 02`) must fail closed (`None`)!
         let base_broken = mk_pg(
             "pg_pitr_broken",
@@ -3974,8 +3991,13 @@ mod tests {
         assert_eq!(ok_sum.recoverable_until_utc, Some(commit_03));
         assert_eq!(ok_sum.worm_level, WormProtectionLevel::Standard);
         assert!(ok_sum.pg_physical_pitr);
+        // Segment `04` may still arrive, so a young gap is not reported yet.
+        assert_eq!(ok_sum.chain_break, None);
         // Standard-level chain must never advertise an exact WORM lock expiry.
         assert_eq!(ok_sum.worm_lock_until_utc, None);
+
+        let gap_sum = sums.iter().find(|s| s.database_name == "pg_gap").unwrap();
+        assert_eq!(gap_sum.chain_break, Some(ChainBreak::LogGap));
 
         let broken_sum = sums
             .iter()

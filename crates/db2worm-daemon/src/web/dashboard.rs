@@ -179,6 +179,7 @@ pub(super) async fn dashboard_handler(
                     worm_level: WormProtectionLevel::Standard,
                     worm_lock_until_utc: None,
                     pg_physical_pitr: false,
+                    chain_break: None,
                 },
             );
         }
@@ -223,6 +224,7 @@ pub(super) async fn dashboard_handler(
                         worm_level: WormProtectionLevel::Standard,
                         worm_lock_until_utc: None,
                         pg_physical_pitr: false,
+                        chain_break: None,
                     },
                 );
             }

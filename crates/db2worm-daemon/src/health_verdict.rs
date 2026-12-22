@@ -4,7 +4,7 @@
 //! recent backup, no incident is open and the last checks passed.
 
 use chrono::{DateTime, Duration, Utc};
-use db2worm_catalog::{DatabaseSummary, RestoreTestRecord};
+use db2worm_catalog::{ChainBreak, DatabaseSummary, RestoreTestRecord};
 use db2worm_core::{DatabaseEngine, Locale, NetworkProfile, WormProtectionLevel};
 use db2worm_notify::{AlertState, Notifier};
 use db2worm_storage::NasVendorProfile;
@@ -359,6 +359,7 @@ fn judge_databases(
     let mut late_log = LateGroup::default();
     let covered = covered_databases(cfg, facts, clock, found);
     note_uncovered(cfg, facts, &covered, found);
+    note_broken_chains(&covered, found);
     for db in covered {
         let Some(last_full) = db.summary.and_then(|s| s.latest_full_utc) else {
             without_backup.push(db.name);
@@ -457,6 +458,49 @@ fn judge_databases(
         );
     }
     reach.filter(|_| all_covered)
+}
+
+/// Points out databases whose newest backups are stored but cannot be restored, because something
+/// before them is missing.
+fn note_broken_chains(covered: &[Covered<'_>], found: &mut Findings) {
+    let names = |kind: ChainBreak| -> Vec<String> {
+        covered
+            .iter()
+            .filter(|db| {
+                // Without any recoverable point the database is reported on its own.
+                db.summary.is_some_and(|s| {
+                    s.recoverable_until_utc.is_some() && s.chain_break == Some(kind)
+                })
+            })
+            .map(|db| db.name.clone())
+            .collect()
+    };
+    let gaps = names(ChainBreak::LogGap);
+    if !gaps.is_empty() {
+        let (names_de, names_en) = name_list(&gaps);
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("Bei {names_de} fehlt eine LOG-Sicherung. Die neueren lassen sich deshalb nicht wiederherstellen. Eine Vollsicherung behebt das."),
+                format!("A LOG backup of {names_en} is missing, so the newer ones cannot be restored. A full backup fixes this."),
+            ),
+            ("Vollsicherung starten", "Run a full backup"),
+            "/backup-jobs",
+        );
+    }
+    let orphans = names(ChainBreak::DiffWithoutBase);
+    if !orphans.is_empty() {
+        let (names_de, names_en) = name_list(&orphans);
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("Die neueste DIFF-Sicherung von {names_de} ist unbrauchbar: Ihre Vollsicherung stammt nicht von DB2WORM. Eine neue Vollsicherung behebt das."),
+                format!("The newest DIFF backup of {names_en} is useless: the full backup it builds on is not one of DB2WORM's. A new full backup fixes this."),
+            ),
+            ("Vollsicherung starten", "Run a full backup"),
+            "/backup-jobs",
+        );
+    }
 }
 
 /// Points out databases with old backups that no enabled job covers anymore.
@@ -960,6 +1004,7 @@ mod tests {
             worm_level: WormProtectionLevel::Verified,
             worm_lock_until_utc: None,
             pg_physical_pitr: false,
+            chain_break: None,
         }
     }
 
@@ -1148,6 +1193,31 @@ mod tests {
         );
         // No promise for all databases.
         assert!(verdict.detail.is_empty(), "{}", verdict.detail);
+    }
+
+    #[test]
+    fn a_broken_chain_is_a_problem_even_with_fresh_backups() {
+        for (kind, de, en) in [
+            (
+                ChainBreak::LogGap,
+                "Bei „crm“ fehlt eine LOG-Sicherung",
+                "A LOG backup of 'crm' is missing",
+            ),
+            (
+                ChainBreak::DiffWithoutBase,
+                "DIFF-Sicherung von „crm“ ist unbrauchbar",
+                "newest DIFF backup of 'crm' is useless",
+            ),
+        ] {
+            let mut fx = Fixture::healthy(&["shop", "crm"]);
+            fx.summaries[1].chain_break = Some(kind);
+            let cfg = config(&["shop", "crm"]);
+            let verdict = fx.judge(&cfg);
+            assert_eq!(verdict.level, HealthLevel::Problem);
+            assert!(verdict.headline.contains(de), "{}", verdict.headline);
+            let verdict = judge_health(&cfg, &fx.facts(), noon(), Locale::En);
+            assert!(verdict.headline.contains(en), "{}", verdict.headline);
+        }
     }
 
     #[test]

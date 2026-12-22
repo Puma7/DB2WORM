@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, SevenZipConfig};
-use db2worm_catalog::CatalogStore;
+use db2worm_catalog::{CatalogStore, ChainBreak};
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
     LzLabCodec, LzLabProfile, OperationId, SecretString, WormProtectionLevel,
@@ -1361,6 +1361,18 @@ pub async fn execute_scheduled_action_with_job_options(
                                 &db.name,
                                 "after_backup_sql",
                                 "E_AFTER_BACKUP_SQL",
+                            ));
+                        }
+                        if db.engine == DatabaseEngine::MsSql
+                            && let Some(detail) =
+                                broken_chain_detail(cfg, catalog, &db.name, &source_id, kind)
+                        {
+                            error!(operation_id = %op_id, db = %db.name, "{detail}");
+                            failed_dbs.push((format!("{}:chain", db.name), detail));
+                            problem_keys.push(ProblemKey::new(
+                                &db.name,
+                                "chain",
+                                "E_BACKUP_CHAIN_BROKEN",
                             ));
                         }
                         // Instance-wide msdb cleanup is decoupled from NAS retention and requires explicit opt-in (#36).
@@ -4010,6 +4022,33 @@ async fn missing_base_full(
     match backend.file_size(&rel_path).await {
         Ok(None) => Some(format!(
             "The last FULL backup of '{database_name}' is not on the storage target (expected '{rel_path}'), so new DIFF and LOG backups cannot be restored there. Next step: run a FULL backup now. If the storage settings were changed, check that they point to the right target"
+        )),
+        _ => None,
+    }
+}
+
+/// Says so when the backup that was just stored cannot be restored, because something before it is
+/// missing. Every later run finds the gap again, so the incident stays open until a DIFF or FULL
+/// closes it.
+pub(crate) fn broken_chain_detail(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    source_id: &str,
+    kind: BackupKind,
+) -> Option<String> {
+    let chain_break = catalog
+        .lock()
+        .ok()?
+        .mssql_chain_break(database_name, source_id, &cfg.storage.target_id)
+        .map_err(|err| warn!(db = database_name, error = %err, "Could not check the backup chain"))
+        .ok()??;
+    match (chain_break, kind) {
+        (ChainBreak::LogGap, BackupKind::Log) => Some(format!(
+            "The LOG backup of '{database_name}' is stored, but the one before it is missing, so everything since that gap cannot be restored. Next step: run a DIFF or FULL backup now; it closes the gap for all later backups. If another program backs up the log of this database, switch that off"
+        )),
+        (ChainBreak::DiffWithoutBase, BackupKind::Diff) => Some(format!(
+            "The DIFF backup of '{database_name}' is stored, but DB2WORM does not have the FULL backup it builds on, so it cannot be restored. Next step: run a FULL backup now. If another program makes FULL backups of this database, set it to copy-only"
         )),
         _ => None,
     }
