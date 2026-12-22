@@ -1339,6 +1339,11 @@ jobs:
           PY
           echo "SCENARIO D PASSED: Ultra-least-privilege login (db_backupoperator + 3 msdb SELECTs; ZERO CREATE DATABASE / VIEW SERVER STATE) passed doctor + FULL backup on SQL Server ${MSSQL_LABEL}"
 
+      - name: Run the LZL hotspare chain (primary -> .lzl on SMB3 -> repair, unpack, CHECKDB on a second SQL Server ${{ matrix.label }})
+        env:
+          MSSQL_IMAGE: ${{ matrix.image }}
+        run: .github/scripts/lzlab_hotspare_chain.sh target/debug
+
   windows-msi-service-sql2019-gate:
     name: Native Windows MSI + DB2WORM Service + SQL Server 2019 Gate
     runs-on: windows-latest
@@ -1392,6 +1397,9 @@ jobs:
           Copy-Item LICENSE dist-win\LICENSE
           Copy-Item COMMERCIAL-LICENSE.md dist-win\COMMERCIAL-LICENSE.md
           Copy-Item $szLic dist-win\7-Zip-License.txt
+          Copy-Item vendor\lzlab\windows-x64\lzlab.exe "dist-win\lzlab.exe"
+          Copy-Item vendor\lzlab\LICENSE.md "dist-win\LZLab-License.md"
+          Copy-Item vendor\lzlab\THIRD-PARTY-NOTICES.txt "dist-win\LZLab-Third-Party-Notices.txt"
 
           $prevComputer = $env:COMPUTERNAME
           $env:COMPUTERNAME = "DB2WORM-Server"
@@ -1433,6 +1441,7 @@ jobs:
             "C:\Program Files\DB2WORM\db2worm-watch.exe",
             "C:\Program Files\DB2WORM\7z.exe",
             "C:\Program Files\DB2WORM\7z.dll",
+            "C:\Program Files\DB2WORM\lzlab.exe",
             "C:\ProgramData\DB2WORM\db2worm.toml"
           )) {
             if (-not (Test-Path $f)) { throw "Expected installed file missing: $f" }
@@ -1603,8 +1612,11 @@ jobs:
           # and MUST auto-grant (OI)(CI)M ONLY on D:\db2worm-staging without exposing C:\ProgramData\DB2WORM!
           & $db2wormd run-once --config $cfgFile --job job-win-sql2019 --action full
           if ($LASTEXITCODE -ne 0) { throw "Windows FULL backup failed (automatic staging ACL grant did not work)" }
-          & $db2wormd doctor --config $cfgFile
-          if ($LASTEXITCODE -ne 0) { throw "Windows doctor failed after automatic staging ACL grant" }
+          $docOut = (& $db2wormd doctor --config $cfgFile) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "Windows doctor failed after automatic staging ACL grant:`n$docOut" }
+          Write-Host $docOut
+          # The installed service must find the LZLab from the MSI without any setting.
+          if ($docOut -notmatch "\[OK\]\s+lzlab\s+LZLab v0\.9\.0") { throw "doctor did not accept the bundled LZLab" }
 
           # Re-verify C:\ProgramData\DB2WORM still excludes SQL Server & BUILTIN\Users (Vault stays locked!)
           $postDataAcl = (icacls "C:\ProgramData\DB2WORM") -join "`n"

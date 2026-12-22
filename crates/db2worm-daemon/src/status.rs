@@ -576,7 +576,7 @@ pub struct DaemonStatusReport {
     pub storage_usage_percent: u8,
     pub worm_locked_estimate_bytes: u64,
     pub smb_streaming: Option<StatusSmbStreaming>,
-    pub lzlab_beta_enabled: bool,
+    pub lzlab_in_use: bool,
     pub active_backup_count: u64,
     pub configured_connections: usize,
     pub configured_jobs: usize,
@@ -870,7 +870,7 @@ where
         storage_usage_percent,
         worm_locked_estimate_bytes,
         smb_streaming,
-        lzlab_beta_enabled: cfg.lzlab.enabled_beta,
+        lzlab_in_use: cfg.uses_lzlab(),
         active_backup_count: active_backup_count as u64,
         configured_connections: cfg.connections.iter().filter(|c| c.enabled).count(),
         configured_jobs: cfg.jobs.iter().filter(|j| j.enabled).count(),
@@ -1101,12 +1101,12 @@ pub fn render_status_text(
             smb.remote_verify_mode
         );
     }
-    if report.lzlab_beta_enabled {
+    if report.lzlab_in_use {
         let _ = writeln!(
             out,
             "{:<18} {}",
-            "LZLab Beta:",
-            if is_de { "aktiviert" } else { "enabled" }
+            "LZLab:",
+            if is_de { "in Benutzung" } else { "in use" }
         );
     }
     if let Some(ref ca) = report.s3_ca_cert_path {

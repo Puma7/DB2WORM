@@ -24,12 +24,12 @@ use crate::{
 #[cfg(windows)]
 use crate::BELOW_NORMAL_PRIORITY_CLASS;
 
-/// Expected LZLab CLI protocol generation (CLI 3: mandatory identity on `repair`, versioned exit codes).
-pub const LZLAB_EXPECTED_CLI: u32 = 3;
 /// Minimum reviewed LZLab release version (retained for backward-compatible callers/constants).
 pub const LZLAB_EXPECTED_VERSION: &str = "0.7.2";
 /// Latest reviewed LZLab release version supported by DB2WORM.
-pub const LZLAB_LATEST_REVIEWED_VERSION: &str = "0.7.5";
+///
+/// This release also ships inside the DB2WORM packages (`vendor/lzlab`).
+pub const LZLAB_LATEST_REVIEWED_VERSION: &str = "0.9.0";
 /// Exit-code schema version for LZLab `0.7.2` (`exit_codes = 1`, codes `0` and `2..=8`).
 pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// Reviewed `(version, cli, exit_codes)` contract allowlist accepted by DB2WORM:
@@ -37,13 +37,15 @@ pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// - `0.7.3`: CLI 3, Exit Schema 2 (`0`, `2..=9`; separates internal failures `9` from data validation `4`, `adaptive`, `recommend`)
 /// - `0.7.4`: CLI 3, Exit Schema 2 (`0`, `2..=9`, `pack_checked`, `max_audit_threads=6`, late publication failure `3`)
 /// - `0.7.5`: CLI 3, Exit Schema 2 (`0`, `2..=9`, `hybrid`, `pack_stream`, `max_decode_threads=8`, `tune_resources`)
+/// - `0.9.0`: CLI 4, Exit Schema 2 (`recovery` is a list, optional `LZLAB02` encryption that DB2WORM never requests)
 ///
 /// Unreviewed versions or mismatched `(version, exit_codes)` pairs are rejected fail-closed.
-pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 4] = [
+pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 5] = [
     ("0.7.2", 3, 1),
     ("0.7.3", 3, 2),
     ("0.7.4", 3, 2),
     ("0.7.5", 3, 2),
+    ("0.9.0", 4, 2),
 ];
 /// Archive block methods required for LZ4 support in LZLab 0.7+.
 pub const LZLAB_LZ4_REQUIRED_METHODS: [u8; 4] = [0, 6, 7, 8];
@@ -148,18 +150,18 @@ pub enum LzLabError {
     ProcessIo(#[from] std::io::Error),
 }
 
-/// Configuration for invoking an external, user-supplied `lzlab` 0.7.2–0.7.5 (CLI 3) binary.
+/// Configuration for invoking the bundled `lzlab` program or a copy that the operator configured.
 #[derive(Debug, Clone)]
 pub struct LzLabConfig {
     pub binary_path: PathBuf,
-    /// Optional expected 64-char hex SHA-256 digest of the external `lzlab` binary.
+    /// Optional expected 64-char hex SHA-256 digest of the `lzlab` binary.
     pub expected_sha256: Option<String>,
     pub low_priority: bool,
     /// Bounded compression/parity worker thread cap (`1..=16`) so DB servers stay responsive.
     pub max_threads: Option<u8>,
-    /// Optional `--max-memory <MiB>` preflight ceiling enforced by LZLab 0.7.2–0.7.5.
+    /// Optional `--max-memory <MiB>` preflight ceiling enforced by LZLab.
     pub max_memory_mib: Option<u64>,
-    /// Optional `--audit-threads <1..=6>` concurrency cap for LZLab verification passes (`1..=2` on `0.7.2`–`0.7.3`, `1..=6` on `0.7.4`–`0.7.5`).
+    /// Optional `--audit-threads <1..=6>` concurrency cap for LZLab verification passes (`1..=2` on `0.7.2`–`0.7.3`, `1..=6` since `0.7.4`).
     pub audit_threads: Option<u8>,
     /// Optional `--decode-threads <1..=8>` parallel decode worker cap for `unpack-verified` (`0.7.5+`).
     pub decode_threads: Option<u8>,
@@ -256,7 +258,20 @@ impl LzLabConfig {
     }
 }
 
-/// Capabilities JSON returned by `lzlab --capabilities` (CLI 3 / v0.7.2–0.7.5).
+fn string_or_list<'de, D: serde::Deserializer<'de>>(raw: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrList {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match StringOrList::deserialize(raw)? {
+        StringOrList::One(one) => vec![one],
+        StringOrList::Many(many) => many,
+    })
+}
+
+/// Capabilities JSON returned by `lzlab --capabilities`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LzLabCapabilities {
     pub cli: u32,
@@ -282,7 +297,9 @@ pub struct LzLabCapabilities {
     pub codecs: Vec<String>,
     #[serde(default)]
     pub methods: Vec<u8>,
-    pub recovery: String,
+    /// Paired recovery formats: one string up to CLI 3, a list since CLI 4.
+    #[serde(deserialize_with = "string_or_list")]
+    pub recovery: Vec<String>,
     #[serde(default)]
     pub pack_protected: bool,
     #[serde(default)]
@@ -336,16 +353,10 @@ pub struct LzLabCapabilities {
 }
 
 impl LzLabCapabilities {
-    /// Strictly validates the reviewed LZLab 0.7.2–0.7.5 (CLI 3, exit_codes 1/2) contract;
+    /// Strictly validates the reviewed contracts in [`LZLAB_SUPPORTED_CONTRACTS`];
     /// unknown versions, mismatched exit-code schemas, missing identity binding, or changed
     /// encryption semantics are rejected fail-closed.
     pub fn validate_contract(&self) -> Result<(), LzLabError> {
-        if self.cli != LZLAB_EXPECTED_CLI {
-            return Err(LzLabError::ContractMismatch(format!(
-                "unsupported CLI protocol {} (expected {LZLAB_EXPECTED_CLI})",
-                self.cli
-            )));
-        }
         let contract_allowed = LZLAB_SUPPORTED_CONTRACTS
             .iter()
             .any(|&(ver, cli, exit_codes)| {
@@ -353,14 +364,13 @@ impl LzLabCapabilities {
             });
         if !contract_allowed {
             return Err(LzLabError::ContractMismatch(format!(
-                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — reviewed allowlist: 0.7.2 (exit_codes=1), 0.7.3 (exit_codes=2), 0.7.4 (exit_codes=2), 0.7.5 (exit_codes=2)",
+                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — supported: 0.7.2 to 0.7.5 (CLI 3) and 0.9.0 (CLI 4)",
                 self.version, self.cli, self.exit_codes
             )));
         }
         if !self.repair_requires_identity_or_opt_out {
             return Err(LzLabError::ContractMismatch(
-                "LZLab CLI 3 binary must advertise repair_requires_identity_or_opt_out=true"
-                    .to_string(),
+                "LZLab binary must advertise repair_requires_identity_or_opt_out=true".to_string(),
             ));
         }
         if self.archive != LZLAB_EXPECTED_ARCHIVE_FORMAT {
@@ -369,10 +379,14 @@ impl LzLabCapabilities {
                 self.archive
             )));
         }
-        if self.recovery != LZLAB_EXPECTED_RECOVERY_FORMAT {
+        if !self
+            .recovery
+            .iter()
+            .any(|f| f == LZLAB_EXPECTED_RECOVERY_FORMAT)
+        {
             return Err(LzLabError::ContractMismatch(format!(
-                "unsupported recovery format '{}' (expected '{LZLAB_EXPECTED_RECOVERY_FORMAT}')",
-                self.recovery
+                "unsupported recovery formats '{}' (expected '{LZLAB_EXPECTED_RECOVERY_FORMAT}')",
+                self.recovery.join(", ")
             )));
         }
         if self.file_recovery != LZLAB_EXPECTED_FILE_RECOVERY_FORMAT {
@@ -387,11 +401,14 @@ impl LzLabCapabilities {
                     .to_string(),
             ));
         }
-        if self.encryption || self.authentication {
-            return Err(LzLabError::ContractMismatch(
-                "LZLab 0.7.2–0.7.5 contract requires encryption=false and authentication=false"
-                    .to_string(),
-            ));
+        // CLI 4 can also write encrypted LZLAB02 archives. That needs an explicit key option, which
+        // DB2WORM never passes, so `.lzl` archives stay LZLAB01 for every supported version.
+        let can_encrypt = self.cli >= 4;
+        if self.encryption != can_encrypt || self.authentication != can_encrypt {
+            return Err(LzLabError::ContractMismatch(format!(
+                "LZLab CLI {} must report encryption={can_encrypt} and authentication={can_encrypt}",
+                self.cli
+            )));
         }
         if self.block_bytes != LZLAB_BLOCK_BYTES {
             return Err(LzLabError::ContractMismatch(format!(
@@ -736,7 +753,7 @@ pub struct LzLabSalvageReport {
     pub stderr: String,
 }
 
-/// Strict, zero-shell, SHA-256-verifiable adapter around an external `lzlab` 0.7.2 (CLI 3) binary.
+/// Strict, zero-shell, SHA-256-verifiable adapter around the `lzlab` program.
 /// Never receives any encryption password or database credential.
 #[derive(Debug, Clone)]
 pub struct LzLabArchiver {
@@ -780,7 +797,7 @@ impl LzLabArchiver {
             .map_err(|e| LzLabError::ProcessIo(std::io::Error::other(e.to_string())))?
     }
 
-    /// Verifies the binary hash, invokes `lzlab --capabilities`, and enforces the exact 0.7.2 (CLI 3) contract.
+    /// Verifies the binary hash, invokes `lzlab --capabilities`, and enforces the reviewed contract.
     pub async fn probe_capabilities(&self) -> Result<(String, LzLabCapabilities), LzLabError> {
         let binary_sha256 = self.verify_binary_async().await?;
         let mut cmd = self.build_base_command();
@@ -2602,32 +2619,80 @@ fn resolve_executable_path(raw: &Path) -> Result<PathBuf, LzLabError> {
     Ok(canonical)
 }
 
-/// Optional convenience discovery of a user-installed external `lzlab` CLI binary next to the
-/// current executable or on `PATH`. Never activates LZLab unless explicitly enabled in config.
+/// Finds the `lzlab` program for restores, repairs and new backups.
+///
+/// The copy that ships with DB2WORM wins: next to the executable (Windows, portable packages) or
+/// in `../lib/db2worm` (`install.sh`). An `lzlab` on `PATH` is only the fallback.
 #[must_use]
 pub fn find_lzlab_binary() -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "lzlab.exe" } else { "lzlab" };
-    if let Ok(cur_exe) = std::env::current_exe()
-        && let Some(dir) = cur_exe.parent()
-    {
-        let sibling = dir.join(exe_name);
-        if sibling.is_file() {
-            return Some(std::fs::canonicalize(&sibling).unwrap_or(sibling));
-        }
-        let bundled = dir.join("tools").join(exe_name);
-        if bundled.is_file() {
-            return Some(std::fs::canonicalize(&bundled).unwrap_or(bundled));
+    lzlab_candidates().into_iter().next()
+}
+
+/// Like [`find_lzlab_binary`], but prefers the program whose SHA-256 matches `pinned_sha256`.
+///
+/// Installations from before LZLab was bundled may pin their own copy on `PATH`; the bundled copy
+/// must not take its place. Without a match the first candidate is returned, and the pin check
+/// then rejects it.
+#[must_use]
+pub fn find_pinned_lzlab_binary(pinned_sha256: Option<&str>) -> Option<PathBuf> {
+    pick_pinned(lzlab_candidates(), pinned_sha256)
+}
+
+fn pick_pinned(candidates: Vec<PathBuf>, pinned_sha256: Option<&str>) -> Option<PathBuf> {
+    if let Some(pin) = pinned_sha256.map(str::trim).filter(|p| !p.is_empty()) {
+        let matching = candidates.iter().find(|path| {
+            sha256_file(path).is_ok_and(|(actual, _)| actual.eq_ignore_ascii_case(pin))
+        });
+        if let Some(path) = matching {
+            return Some(path.clone());
         }
     }
+    candidates.into_iter().next()
+}
+
+/// `true` when `path` is the copy that ships with DB2WORM. Its origin is covered by the signed
+/// release checksums, so it needs no separate SHA-256 pin.
+#[must_use]
+pub fn is_bundled_lzlab(path: &Path) -> bool {
+    current_exe_dir().is_some_and(|dir| is_bundled_lzlab_for(&dir, path))
+}
+
+fn is_bundled_lzlab_for(exe_dir: &Path, path: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|path| bundled_lzlab_in(exe_dir).contains(&path))
+}
+
+const LZLAB_EXE_NAME: &str = if cfg!(windows) { "lzlab.exe" } else { "lzlab" };
+
+fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+}
+
+fn bundled_lzlab_in(exe_dir: &Path) -> Vec<PathBuf> {
+    existing_lzlab_files([
+        exe_dir.to_path_buf(),
+        exe_dir.join("tools"),
+        exe_dir.join("..").join("lib").join("db2worm"),
+    ])
+}
+
+fn lzlab_candidates() -> Vec<PathBuf> {
+    let mut found = current_exe_dir().map_or_else(Vec::new, |dir| bundled_lzlab_in(&dir));
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
-            }
-        }
+        found.extend(existing_lzlab_files(
+            std::env::split_paths(&path_var).filter(|d| d.is_absolute()),
+        ));
     }
-    None
+    found
+}
+
+fn existing_lzlab_files(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    dirs.into_iter()
+        .map(|dir| dir.join(LZLAB_EXE_NAME))
+        .filter(|path| path.is_file())
+        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+        .collect()
 }
 
 fn validate_parity_k(parity_k: u8) -> Result<(), LzLabError> {
@@ -3707,7 +3772,7 @@ mod tests {
             default_level: 2,
             codecs: vec!["zstd".to_string(), "fast1".to_string(), "lz4".to_string()],
             methods: vec![0, 1, 3, 5, 6, 7, 8],
-            recovery: "LZLR01".to_string(),
+            recovery: vec!["LZLR01".to_string()],
             pack_protected: true,
             pack_checked: false,
             pack_stream: false,
@@ -3831,7 +3896,7 @@ mod tests {
         assert!(c.validate_contract().is_err());
 
         let mut c = valid.clone();
-        c.recovery = "LZLR02".to_string();
+        c.recovery = vec!["LZLR02".to_string()];
         assert!(c.validate_contract().is_err());
 
         let mut c = valid.clone();
@@ -4427,7 +4492,7 @@ fn main() {
 
         // Capabilities `effective_max_audit_threads` & `effective_max_decode_threads` fallback/clamp & `LzLabAssessReport::to_pretty_json`
         let mut caps = LzLabCapabilities {
-            cli: LZLAB_EXPECTED_CLI,
+            cli: 3,
             exit_codes: LZLAB_EXPECTED_EXIT_CODES,
             repair_requires_identity_or_opt_out: true,
             best_effort_scan: true,
@@ -4440,7 +4505,7 @@ fn main() {
             default_level: 2,
             codecs: vec!["zstd".to_string(), "lz4".to_string()],
             methods: vec![0, 6, 7, 8],
-            recovery: LZLAB_EXPECTED_RECOVERY_FORMAT.to_string(),
+            recovery: vec![LZLAB_EXPECTED_RECOVERY_FORMAT.to_string()],
             pack_protected: true,
             pack_checked: true,
             pack_stream: false,
@@ -4518,7 +4583,7 @@ fn main() {
         )
         .unwrap();
         let st = arch_075.run_self_test().await.unwrap();
-        assert_eq!(st.capabilities.version, LZLAB_LATEST_REVIEWED_VERSION);
+        assert_eq!(st.capabilities.version, "0.7.5");
         assert_eq!(st.capabilities.exit_codes, 2);
         assert!(st.capabilities.supports_adaptive());
         assert!(st.capabilities.supports_hybrid());
@@ -4827,5 +4892,78 @@ fn main() {
                 .await,
             Err(LzLabError::ContractMismatch(_))
         ));
+    }
+
+    #[test]
+    fn cli_4_contract_accepts_the_real_release_only_with_its_encryption_flags() {
+        // Real `lzlab --capabilities` output of 0.9.0.
+        let raw = r#"{"adaptive":true,"allow_fsync":false,"archive":"LZLAB01","archives":["LZLAB01","LZLAB02"],"assess":true,"audit_threads":2,"authentication":true,"best_effort_scan":true,"block_bytes":4194304,"checked_stdio":true,"ciphers":["aes-256-gcm","xchacha20-poly1305"],"classifier":"avx512bw","cli":4,"codecs":["zstd","fast1","lz4"],"columns":true,"default_codec":"zstd","default_level":2,"encryption":true,"exit_codes":2,"extra_parity_threads":1,"fallback":false,"file_recovery":"LZRF01","hybrid":true,"index_merge":true,"interleaved_file_recovery":"LZRF02","interleaved_recovery":["LZLR03","LZLR04"],"kdf":["hkdf-sha256","argon2id"],"max_audit_threads":6,"max_decode_threads":8,"max_interleave":1024,"max_parity_rows":16,"methods":[0,1,3,5,6,7,8,9,10],"pack_checked":true,"pack_protected":true,"pack_stdout":true,"pack_stream":true,"pack_verified":true,"paired_pages":true,"parity":"avx512bw","plan":true,"rebuild":true,"recommend":1,"recovery":["LZLR01","LZLR02"],"repair_requires_identity_or_opt_out":true,"requested":{"classifier":null,"parity":null,"sha256":null},"restore_group_read":true,"salvage_scan":true,"scan_source_bytes":true,"sha256":"avx512vl","space_reserve":true,"split_audit":true,"sql_profiles":true,"tail":true,"tree":1,"tree_links":true,"tune_resources":true,"unpack_range":true,"unpack_verified":true,"utf16":true,"verify_stdin":true,"version":"0.9.0","wide_file_recovery":"LZRF03","wide_recovery":["LZLR05","LZLR06"],"zstd":"1.6.0"}"#;
+        let caps: LzLabCapabilities = serde_json::from_str(raw).unwrap();
+        assert_eq!(caps.recovery, ["LZLR01", "LZLR02"]);
+        caps.validate_contract().unwrap();
+
+        for change in [
+            |c: &mut LzLabCapabilities| c.cli = 3,
+            |c: &mut LzLabCapabilities| c.exit_codes = 1,
+            |c: &mut LzLabCapabilities| c.encryption = false,
+            |c: &mut LzLabCapabilities| c.authentication = false,
+            |c: &mut LzLabCapabilities| c.recovery = vec!["LZLR02".to_string()],
+        ] {
+            let mut changed = caps.clone();
+            change(&mut changed);
+            assert!(changed.validate_contract().is_err(), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_program_wins_over_the_bundled_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("bundled");
+        let own = dir.path().join("own");
+        std::fs::write(&bundled, b"bundled").unwrap();
+        std::fs::write(&own, b"own").unwrap();
+        let candidates = vec![bundled.clone(), own.clone()];
+        let (own_sha256, _) = sha256_file(&own).unwrap();
+        let pin = format!(" {} ", own_sha256.to_uppercase());
+
+        assert_eq!(pick_pinned(candidates.clone(), Some(&pin)), Some(own));
+        for no_match in [None, Some(" "), Some("00")] {
+            assert_eq!(
+                pick_pinned(candidates.clone(), no_match),
+                Some(bundled.clone())
+            );
+        }
+        assert_eq!(pick_pinned(Vec::new(), Some(&pin)), None);
+    }
+
+    #[test]
+    fn bundled_program_is_found_in_every_package_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let layouts = [
+            bin.clone(),
+            bin.join("tools"),
+            root.path().join("lib").join("db2worm"),
+        ];
+        let foreign = root.path().join("foreign");
+        for dir in layouts.iter().chain([&foreign]) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert!(bundled_lzlab_in(&bin).is_empty());
+
+        let mut expected = Vec::new();
+        for dir in &layouts {
+            let program = dir.join(LZLAB_EXE_NAME);
+            std::fs::write(&program, b"lzlab").unwrap();
+            expected.push(std::fs::canonicalize(&program).unwrap());
+            assert!(is_bundled_lzlab_for(&bin, &program));
+        }
+        assert_eq!(bundled_lzlab_in(&bin), expected);
+
+        let own = foreign.join(LZLAB_EXE_NAME);
+        std::fs::write(&own, b"lzlab").unwrap();
+        assert!(!is_bundled_lzlab_for(&bin, &own));
+        assert!(!is_bundled_lzlab_for(&bin, &foreign.join("missing")));
+        assert!(!is_bundled_lzlab(&own));
     }
 }

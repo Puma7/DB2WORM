@@ -3,14 +3,14 @@ pub mod lzlab;
 #[cfg(any(test, feature = "test-utils"))]
 pub use lzlab::mock_lzlab;
 pub use lzlab::{
-    DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS, LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_CLI,
-    LZLAB_EXPECTED_EXIT_CODES, LZLAB_EXPECTED_FILE_RECOVERY_FORMAT, LZLAB_EXPECTED_RECOVERY_FORMAT,
-    LZLAB_EXPECTED_VERSION, LZLAB_LATEST_REVIEWED_VERSION, LZLAB_LZ4_REQUIRED_METHODS,
-    LZLAB_SUPPORTED_CONTRACTS, LzLabArchiver, LzLabAssessReport, LzLabCapabilities, LzLabConfig,
-    LzLabError, LzLabPackOutcome, LzLabPlanReport, LzLabRecommendCandidate, LzLabRecommendOptions,
-    LzLabRecommendReport, LzLabRecommendRoundWinner, LzLabRepairOutcome, LzLabSalvageReport,
-    LzLabSelfTestReport, LzLabSidecarOutcome, LzLabStreamPackOutcome, LzLabUnpackOutcome,
-    classify_lzlab_exit_code, find_lzlab_binary,
+    DEFAULT_LZLAB_SELF_TEST_TIMEOUT_SECS, LZLAB_EXPECTED_ARCHIVE_FORMAT, LZLAB_EXPECTED_EXIT_CODES,
+    LZLAB_EXPECTED_FILE_RECOVERY_FORMAT, LZLAB_EXPECTED_RECOVERY_FORMAT, LZLAB_EXPECTED_VERSION,
+    LZLAB_LATEST_REVIEWED_VERSION, LZLAB_LZ4_REQUIRED_METHODS, LZLAB_SUPPORTED_CONTRACTS,
+    LzLabArchiver, LzLabAssessReport, LzLabCapabilities, LzLabConfig, LzLabError, LzLabPackOutcome,
+    LzLabPlanReport, LzLabRecommendCandidate, LzLabRecommendOptions, LzLabRecommendReport,
+    LzLabRecommendRoundWinner, LzLabRepairOutcome, LzLabSalvageReport, LzLabSelfTestReport,
+    LzLabSidecarOutcome, LzLabStreamPackOutcome, LzLabUnpackOutcome, classify_lzlab_exit_code,
+    find_lzlab_binary, find_pinned_lzlab_binary, is_bundled_lzlab,
 };
 
 use std::ffi::OsString;

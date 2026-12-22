@@ -184,7 +184,7 @@ pub enum ArchiveFormat {
     Zip,
     /// Store native database backup uncompressed without wrapping in an archive.
     None,
-    /// External LZLab 0.7.2 container + paired parity (`.lzl` + `.lzr`, Beta — unencrypted; Zstd / Zstd Fast 1 / LZ4).
+    /// LZLab container + paired parity (`.lzl` + `.lzr`, unencrypted; Zstd / Zstd Fast 1 / LZ4).
     LzLab,
 }
 
@@ -251,17 +251,17 @@ pub struct CompressionOptions {
     pub custom_7z_switches: Vec<String>,
     pub encrypt: bool,
     pub password_env: String,
-    /// LZLab 0.7.2 compression profile (`compact`, `lean`, `ratio`) when `format = lz_lab` (Beta).
+    /// LZLab compression profile (`compact`, `lean`, `ratio`) when `format = lz_lab`.
     #[serde(default)]
     pub lzlab_profile: LzLabProfile,
-    /// LZLab 0.7.2 codec preset (`zstd`, `zstd_fast1`, `lz4`) when `format = lz_lab` (Beta).
+    /// LZLab codec preset (`zstd`, `zstd_fast1`, `lz4`) when `format = lz_lab`.
     #[serde(default)]
     pub lzlab_codec: LzLabCodec,
-    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `format = lz_lab` and `lzlab_codec = zstd` (Beta).
+    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `format = lz_lab` and `lzlab_codec = zstd`.
     #[serde(default = "default_lzlab_zstd_level")]
     pub lzlab_zstd_level: u8,
     /// Optional LZLab parity group size `K` (`8`, `16`, `32`, `64`) for detached `.lzf` protection
-    /// on 7-Zip/ZIP/None archives or paired `.lzr` protection on `.lzl` archives (Beta).
+    /// on 7-Zip/ZIP/None archives or paired `.lzr` protection on `.lzl` archives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_parity_k: Option<u8>,
 }
@@ -1059,25 +1059,6 @@ pub fn validate_multi_server_config_with_legacy(
     jobs: &[BackupJobConfig],
     restore_tasks: &[RestoreMirrorTaskConfig],
 ) -> Result<(), String> {
-    validate_multi_server_config_with_lzlab(
-        server,
-        legacy_databases,
-        connections,
-        jobs,
-        restore_tasks,
-        false,
-    )
-}
-
-/// Full multi-server validator including Single Source of Truth LZLab Beta policy checks.
-pub fn validate_multi_server_config_with_lzlab(
-    server: &ServerIdentityConfig,
-    legacy_databases: &[DatabaseTargetConfig],
-    connections: &[DbmsConnectionConfig],
-    jobs: &[BackupJobConfig],
-    restore_tasks: &[RestoreMirrorTaskConfig],
-    lzlab_beta_enabled: bool,
-) -> Result<(), String> {
     if server.server_name.trim().is_empty() {
         return Err("server.server_name must not be empty".to_string());
     }
@@ -1179,7 +1160,6 @@ pub fn validate_multi_server_config_with_lzlab(
             job.compression.lzlab_codec,
             job.compression.lzlab_zstd_level,
             job.compression.recovery_parity_k,
-            lzlab_beta_enabled,
         )
         .map_err(|err| format!("Backup job '{}': {err}", job.name))?;
         if job.compression.encrypt {
@@ -4577,7 +4557,7 @@ mod tests {
             results: vec![crate::benchmark::BenchmarkProfileResult {
                 format: ArchiveFormat::LzLab,
                 level: 2,
-                label: "LZLab compact L2 + .lzr K8 [Beta]".to_string(),
+                label: "LZLab compact L2 + .lzr K8".to_string(),
                 archive_size_bytes: archive_only + sidecar_bytes,
                 compression_ratio_percent: 50.0,
                 space_savings_percent: 50.0,
@@ -4893,28 +4873,20 @@ mod tests {
 
         // Valid SevenZip and Zip physical PITR jobs succeed.
         assert!(
-            validate_multi_server_config_with_lzlab(
-                &srv,
-                &[],
-                &conns,
-                &[base_job.clone()],
-                &[],
-                true
-            )
-            .is_ok()
+            validate_multi_server_config_with_legacy(&srv, &[], &conns, &[base_job.clone()], &[])
+                .is_ok()
         );
         let mut zip_job = base_job.clone();
         zip_job.compression.format = ArchiveFormat::Zip;
         assert!(
-            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[zip_job], &[], true)
-                .is_ok()
+            validate_multi_server_config_with_legacy(&srv, &[], &conns, &[zip_job], &[]).is_ok()
         );
 
         // Reject PhysicalBaseAndWal on an MS SQL connection.
         let mut ms_job = base_job.clone();
         ms_job.connection_id = "ms-1".to_string();
         assert!(
-            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[ms_job], &[], true)
+            validate_multi_server_config_with_legacy(&srv, &[], &conns, &[ms_job], &[])
                 .unwrap_err()
                 .contains("only valid for PostgreSQL")
         );
@@ -4923,7 +4895,7 @@ mod tests {
         let mut all_job = base_job.clone();
         all_job.selection_mode = DatabaseSelectionMode::AllNonSystem;
         assert!(
-            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[all_job], &[], true)
+            validate_multi_server_config_with_legacy(&srv, &[], &conns, &[all_job], &[])
                 .unwrap_err()
                 .contains("exactly 1 database/cluster name")
         );
@@ -4932,13 +4904,12 @@ mod tests {
         let mut empty_job = base_job.clone();
         empty_job.selected_databases.clear();
         assert!(
-            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[empty_job], &[], true)
-                .is_err()
+            validate_multi_server_config_with_legacy(&srv, &[], &conns, &[empty_job], &[]).is_err()
         );
         let mut two_db_job = base_job.clone();
         two_db_job.selected_databases.push("second_db".to_string());
         assert!(
-            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[two_db_job], &[], true)
+            validate_multi_server_config_with_legacy(&srv, &[], &conns, &[two_db_job], &[])
                 .is_err()
         );
 
@@ -4946,14 +4917,14 @@ mod tests {
         let mut none_fmt = base_job.clone();
         none_fmt.compression.format = ArchiveFormat::None;
         assert!(
-            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[none_fmt], &[], true)
+            validate_multi_server_config_with_legacy(&srv, &[], &conns, &[none_fmt], &[])
                 .unwrap_err()
                 .contains("seven_zip")
         );
         let mut lzlab_fmt = base_job;
         lzlab_fmt.compression.format = ArchiveFormat::LzLab;
         assert!(
-            validate_multi_server_config_with_lzlab(&srv, &[], &conns, &[lzlab_fmt], &[], true)
+            validate_multi_server_config_with_legacy(&srv, &[], &conns, &[lzlab_fmt], &[])
                 .unwrap_err()
                 .contains("seven_zip")
         );

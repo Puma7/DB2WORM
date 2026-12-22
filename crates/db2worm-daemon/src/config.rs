@@ -340,7 +340,7 @@ pub struct DaemonConfig {
     pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
     #[serde(default)]
     pub updates: UpdateConfig,
-    /// Optional external LZLab 0.7.2 (CLI 3) integration (Beta — `.lzf` repair parity & `.lzl` Zstd/Fast1/LZ4 container).
+    /// Overrides for the bundled LZLab program (`.lzl` archives and `.lzf` repair data).
     #[serde(default)]
     pub lzlab: LzLabDaemonConfig,
     /// Optional explicit path to a `db2worm-watch` status JSON file (`watcher_status.json`).
@@ -349,130 +349,105 @@ pub struct DaemonConfig {
     pub watcher_status_path: Option<PathBuf>,
 }
 
-/// Configuration for the optional, user-supplied external `lzlab` 0.7.2–0.7.5 (CLI 3) binary (Beta).
+/// Optional overrides for the bundled LZLab program.
+///
+/// The former `enabled_beta` key is ignored: LZLab ships with DB2WORM and each job decides whether
+/// to use it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LzLabDaemonConfig {
-    /// Explicit opt-in enabling LZLab 0.7.2–0.7.5 Beta features in jobs and benchmarks.
-    pub enabled_beta: bool,
-    /// Path to the user-supplied external `lzlab` 0.7.2–0.7.5 binary (never bundled in public DB2WORM).
+    /// Path to a different `lzlab` program than the bundled one.
     pub binary_path: Option<PathBuf>,
-    /// Optional 64-char hex SHA-256 digest pinning the exact external `lzlab` binary.
+    /// Optional 64-char hex SHA-256 digest pinning the exact `lzlab` program.
     pub expected_sha256: Option<String>,
     /// Optional `--max-memory <MiB>` preflight RAM ceiling passed to `lzlab` (protects RAM-tight DB hosts).
     pub max_memory_mib: Option<u64>,
-    /// Optional `--audit-threads <1..=6>` concurrency cap for LZLab verification passes (`1..=2` on `0.7.2`–`0.7.3`, `1..=6` on `0.7.4`–`0.7.5`).
+    /// Optional `--audit-threads <1..=6>` concurrency cap for LZLab verification passes (`1..=2` on `0.7.2`–`0.7.3`, `1..=6` since `0.7.4`).
     pub audit_threads: Option<u8>,
     /// Optional `--decode-threads <1..=8>` parallel decode worker cap for `unpack-verified` (`0.7.5+`).
     pub decode_threads: Option<u8>,
 }
 
+impl LzLabDaemonConfig {
+    /// The explicitly configured program path; blank counts as unset.
+    #[must_use]
+    pub fn configured_binary_path(&self) -> Option<&Path> {
+        self.binary_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
 /// Filename of the cached per-binary-SHA-256 `lzlab self-test` verification receipt inside `<data_dir>/`.
 pub const LZLAB_SELFTEST_CACHE_FILE: &str = "lzlab_selftest.json";
 
-/// Resolves the configured external LZLab 0.7.2 archiver for new backups / benchmarks (requires `enabled_beta = true`).
+/// Shown when a job or archive needs LZLab and no `lzlab` program was found.
+pub const LZLAB_MISSING: &str = "the LZLab program that ships with DB2WORM was not found; reinstall DB2WORM or set its path under Settings -> System -> LZLab";
+
+/// Resolves the LZLab program: the path from `[lzlab]`, else the bundled copy, else `PATH`.
+/// Returns `None` when there is none.
 pub fn resolve_lzlab_archiver(
     cfg: &DaemonConfig,
     threads_override: Option<u8>,
     low_priority: bool,
 ) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
-    if !cfg.lzlab.enabled_beta {
-        return Ok(None);
-    }
-    build_lzlab_from_config(&cfg.lzlab, threads_override, low_priority).map(Some)
+    resolve_lzlab_archiver_with_discovery(
+        cfg,
+        threads_override,
+        low_priority,
+        db2worm_archiver::find_pinned_lzlab_binary,
+    )
 }
 
-/// Resolves the external LZLab 0.7.2 archiver for restore / hotspare / doctor even if `enabled_beta`
-/// was later disabled for new backups (including installations using automatic `PATH` discovery),
-/// so existing `.lzl`/`.lzf` archives remain restorable and repairable with their configured pin.
-pub fn resolve_lzlab_archiver_for_restore(
-    cfg: &DaemonConfig,
-) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
-    resolve_lzlab_archiver_for_restore_with_discovery(cfg, db2worm_archiver::find_lzlab_binary)
-}
-
-/// Resolves and verifies (`ensure_lzlab_self_tested`) the optional external LZLab 0.7.2 archiver
-/// for restore / standby / disaster-recovery operations:
-/// - When `[lzlab]` is explicitly configured (`enabled_beta = true` or `binary_path` is set),
-///   any missing binary, SHA-256 pin mismatch, or CLI contract failure is surfaced fail-closed.
-/// - When `[lzlab]` is unconfigured (opportunistic `PATH` discovery only), failures log a warning
-///   and fall back to `None` so an unrelated binary on `PATH` cannot break pure 7-Zip restores.
+/// Resolves and self-tests the LZLab program for restore, hotspare and disaster recovery.
+///
+/// A broken program is an error when the configuration relies on LZLab ([`DaemonConfig::uses_lzlab`]).
+/// Otherwise it only logs a warning, so plain 7-Zip restores keep working.
 pub async fn resolve_verified_lzlab_for_restore(
     cfg: &DaemonConfig,
 ) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
-    resolve_verified_lzlab_for_restore_with_discovery(cfg, db2worm_archiver::find_lzlab_binary)
-        .await
+    resolve_verified_lzlab_for_restore_with_discovery(
+        cfg,
+        db2worm_archiver::find_pinned_lzlab_binary,
+    )
+    .await
 }
 
 async fn resolve_verified_lzlab_for_restore_with_discovery(
     cfg: &DaemonConfig,
-    discover: impl FnOnce() -> Option<PathBuf>,
+    discover: impl FnOnce(Option<&str>) -> Option<PathBuf>,
 ) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
-    let explicitly_configured = cfg.lzlab.enabled_beta
-        || cfg
-            .lzlab
-            .binary_path
-            .as_ref()
-            .is_some_and(|p| !p.as_os_str().is_empty());
-    let lz_opt = match resolve_lzlab_archiver_for_restore_with_discovery(cfg, discover) {
-        Ok(opt) => opt,
-        Err(err) if explicitly_configured => return Err(err),
-        Err(err) => {
-            tracing::warn!(error = %err, "Ignoring unconfigured PATH-discovered lzlab binary error during restore");
-            return Ok(None);
-        }
+    let checked = match resolve_lzlab_archiver_with_discovery(cfg, None, true, discover) {
+        Ok(None) => return Ok(None),
+        Ok(Some(lz)) => ensure_lzlab_self_tested(&cfg.data_dir, &lz)
+            .await
+            .map(|_| lz),
+        Err(err) => Err(err),
     };
-    let Some(lz) = lz_opt else {
-        return Ok(None);
-    };
-    match ensure_lzlab_self_tested(&cfg.data_dir, &lz).await {
-        Ok(_) => Ok(Some(lz)),
-        Err(err) if explicitly_configured => Err(err),
+    match checked {
+        Ok(lz) => Ok(Some(lz)),
+        Err(err) if cfg.uses_lzlab() => Err(err),
         Err(err) => {
-            tracing::warn!(error = %err, "Ignoring unconfigured PATH-discovered lzlab self-test failure during restore");
+            tracing::warn!(error = %err, "LZLab is not usable; continuing the restore without it");
             Ok(None)
         }
     }
 }
 
-fn resolve_lzlab_archiver_for_restore_with_discovery(
+fn resolve_lzlab_archiver_with_discovery(
     cfg: &DaemonConfig,
-    discover: impl FnOnce() -> Option<PathBuf>,
-) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
-    let explicit_path = cfg
-        .lzlab
-        .binary_path
-        .as_ref()
-        .filter(|p| !p.as_os_str().is_empty());
-    let path = if let Some(p) = explicit_path {
-        p.clone()
-    } else if let Some(found) = discover() {
-        found
-    } else if cfg.lzlab.enabled_beta {
-        return Err(
-            "LZLab Beta is enabled, but no external `lzlab` 0.7.2–0.7.5 binary was found (set [lzlab].binary_path in Settings)".to_string(),
-        );
-    } else {
-        return Ok(None);
-    };
-    let mut effective = cfg.lzlab.clone();
-    effective.binary_path = Some(path);
-    build_lzlab_from_config(&effective, None, true).map(Some)
-}
-
-fn build_lzlab_from_config(
-    lz: &LzLabDaemonConfig,
     threads_override: Option<u8>,
     low_priority: bool,
-) -> Result<db2worm_archiver::LzLabArchiver, String> {
-    let path = lz
-        .binary_path
-        .clone()
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(db2worm_archiver::find_lzlab_binary)
-        .ok_or_else(|| {
-            "LZLab Beta is enabled, but no external `lzlab` 0.7.2–0.7.5 binary was found (set [lzlab].binary_path in Settings)".to_string()
-        })?;
+    discover: impl FnOnce(Option<&str>) -> Option<PathBuf>,
+) -> Result<Option<db2worm_archiver::LzLabArchiver>, String> {
+    let lz = &cfg.lzlab;
+    let Some(path) = lz
+        .configured_binary_path()
+        .map(Path::to_path_buf)
+        .or_else(|| discover(lz.expected_sha256.as_deref()))
+    else {
+        return Ok(None);
+    };
     let mut lcfg = db2worm_archiver::LzLabConfig::new(path);
     lcfg.low_priority = low_priority;
     if let Some(t) = threads_override {
@@ -495,7 +470,9 @@ fn build_lzlab_from_config(
     if let Some(decode) = lz.decode_threads {
         lcfg = lcfg.with_decode_threads(decode);
     }
-    db2worm_archiver::LzLabArchiver::new(lcfg).map_err(|e| e.to_string())
+    db2worm_archiver::LzLabArchiver::new(lcfg)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 /// Runs `lzlab --capabilities` + `lzlab self-test` at least once per binary SHA-256 and caches the
@@ -564,6 +541,16 @@ impl Default for DaemonConfig {
 }
 
 impl DaemonConfig {
+    /// `true` when a job writes LZLab archives or repair data, or a program path is configured.
+    #[must_use]
+    pub fn uses_lzlab(&self) -> bool {
+        self.lzlab.configured_binary_path().is_some()
+            || self.jobs.iter().any(|job| {
+                job.compression.format == crate::jobs::ArchiveFormat::LzLab
+                    || job.compression.recovery_parity_k.is_some()
+            })
+    }
+
     /// Creates a starter configuration whose `data_dir` is anchored to `explicit_data_dir` or
     /// the config file's parent directory (never writing into `System32` or `/` under SCM/systemd, #23, #46).
     #[must_use]
@@ -978,7 +965,7 @@ impl DaemonConfig {
             .is_some_and(|t| !(1..=db2worm_core::LZLAB_MAX_AUDIT_THREADS).contains(&t))
         {
             return Err(ConfigError::Validation(format!(
-                "lzlab.audit_threads must be within 1..={} for LZLab 0.7.2–0.7.5",
+                "lzlab.audit_threads must be within 1..={} for LZLab",
                 db2worm_core::LZLAB_MAX_AUDIT_THREADS
             )));
         }
@@ -988,17 +975,16 @@ impl DaemonConfig {
             .is_some_and(|t| !(1..=db2worm_core::LZLAB_MAX_DECODE_THREADS).contains(&t))
         {
             return Err(ConfigError::Validation(format!(
-                "lzlab.decode_threads must be within 1..={} for LZLab 0.7.5+",
+                "lzlab.decode_threads must be within 1..={} for LZLab",
                 db2worm_core::LZLAB_MAX_DECODE_THREADS
             )));
         }
-        crate::jobs::validate_multi_server_config_with_lzlab(
+        crate::jobs::validate_multi_server_config_with_legacy(
             &self.server,
             &self.databases,
             &self.connections,
             &self.jobs,
             &self.restore_tasks,
-            self.lzlab.enabled_beta,
         )
         .map_err(ConfigError::Validation)?;
         Ok(())
@@ -1722,7 +1708,6 @@ trust_server_certificate = true\n"
         // Invalid expected_sha256 rejected by DaemonConfig::validate
         let bad_sha = DaemonConfig {
             lzlab: LzLabDaemonConfig {
-                enabled_beta: true,
                 binary_path: None,
                 expected_sha256: Some("not-a-sha256".to_string()),
                 ..Default::default()
@@ -1791,53 +1776,32 @@ trust_server_certificate = true\n"
         };
         assert!(ok_min_threads.validate().is_ok());
 
-        // Disabled beta returns None for backup resolution and restore resolution when not installed
-        let disabled = DaemonConfig::default();
-        assert!(
-            resolve_lzlab_archiver(&disabled, None, true)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            resolve_lzlab_archiver_for_restore_with_discovery(&disabled, || None)
-                .unwrap()
-                .is_none()
-        );
-
-        // Enabled beta with missing binary fails fast on restore resolution
-        let enabled_missing = DaemonConfig {
-            lzlab: LzLabDaemonConfig {
-                enabled_beta: true,
-                binary_path: None,
-                expected_sha256: None,
-                ..Default::default()
-            },
-            ..Default::default()
+        // Nothing configured and nothing installed: no archiver, no error.
+        let discover = |cfg: &DaemonConfig, found: Option<PathBuf>| {
+            resolve_lzlab_archiver_with_discovery(cfg, None, true, |_| found)
         };
-        assert!(
-            resolve_lzlab_archiver_for_restore_with_discovery(&enabled_missing, || None).is_err()
-        );
+        assert!(discover(&DaemonConfig::default(), None).unwrap().is_none());
 
-        // Restore resolution still works when enabled_beta=false for BOTH explicit binary_path AND PATH discovery!
+        // The bundled program is used without any setting, and the configured pin reaches it.
         let bin = mock_lzlab::build_mock_lzlab_binary();
         let (bin_sha, _) = sha256_file(&bin).unwrap();
         let discovered_restore = DaemonConfig {
             lzlab: LzLabDaemonConfig {
-                enabled_beta: false,
                 binary_path: None,
                 expected_sha256: Some(bin_sha.clone()),
                 ..Default::default()
             },
             ..Default::default()
         };
+        let mut asked_pin = None;
         let via_path =
-            resolve_lzlab_archiver_for_restore_with_discovery(&discovered_restore, || {
+            resolve_lzlab_archiver_with_discovery(&discovered_restore, None, true, |pin| {
+                asked_pin = pin.map(str::to_string);
                 Some(bin.clone())
             })
             .unwrap()
-            .expect(
-                "restore archiver must still resolve via PATH discovery after Beta is disabled",
-            );
+            .unwrap();
+        assert_eq!(asked_pin.as_deref(), Some(bin_sha.as_str()));
         assert_eq!(
             via_path.config().expected_sha256.as_deref(),
             Some(bin_sha.as_str())
@@ -1845,7 +1809,6 @@ trust_server_certificate = true\n"
 
         let restore_only = DaemonConfig {
             lzlab: LzLabDaemonConfig {
-                enabled_beta: false,
                 binary_path: Some(bin.clone()),
                 expected_sha256: Some(bin_sha.clone()),
                 ..Default::default()
@@ -1853,19 +1816,13 @@ trust_server_certificate = true\n"
             ..Default::default()
         };
         assert!(restore_only.validate().is_ok());
-        assert!(
-            resolve_lzlab_archiver(&restore_only, None, true)
-                .unwrap()
-                .is_none()
-        );
-        let resolved_restore = resolve_lzlab_archiver_for_restore(&restore_only)
+        let resolved_restore = resolve_lzlab_archiver(&restore_only, None, true)
             .unwrap()
-            .expect("restore archiver must resolve when binary_path is set");
+            .unwrap();
 
-        // Enabled beta resolves with explicit threads, memory cap, audit_threads, decode_threads & runs + caches self-test
+        // Resolves with explicit threads, memory cap, audit_threads, decode_threads & runs + caches self-test
         let enabled = DaemonConfig {
             lzlab: LzLabDaemonConfig {
-                enabled_beta: true,
                 binary_path: Some(bin),
                 expected_sha256: Some(bin_sha.clone()),
                 max_memory_mib: Some(512),
@@ -1908,10 +1865,9 @@ trust_server_certificate = true\n"
             .unwrap();
         assert_eq!(refreshed.binary_sha256, bin_sha);
 
-        // Enabled beta with nonexistent binary_path fails fast
+        // A nonexistent binary_path fails fast
         let missing_bin = DaemonConfig {
             lzlab: LzLabDaemonConfig {
-                enabled_beta: true,
                 binary_path: Some(PathBuf::from("/nonexistent/path/to/lzlab_missing_bin")),
                 expected_sha256: None,
                 ..Default::default()
@@ -1937,13 +1893,11 @@ trust_server_certificate = true\n"
         bad_lzl_enc.jobs = vec![bad_job];
         assert!(bad_lzl_enc.validate().is_err());
 
-        // `resolve_verified_lzlab_for_restore` enforces fail-closed on explicit config and
-        // fail-open only on opportunistic PATH discovery:
+        // `resolve_verified_lzlab_for_restore` fails only when the configuration relies on LZLab:
         let verify_dir = tempfile::tempdir().unwrap();
         let valid_explicit = DaemonConfig {
             data_dir: verify_dir.path().to_path_buf(),
             lzlab: LzLabDaemonConfig {
-                enabled_beta: false,
                 binary_path: Some(enabled.lzlab.binary_path.clone().unwrap()),
                 expected_sha256: Some(bin_sha.clone()),
                 ..Default::default()
@@ -1958,27 +1912,33 @@ trust_server_certificate = true\n"
             "explicit binary_path with valid self-test must return Some(archiver)"
         );
 
-        // 1) Explicit via enabled_beta=true only + missing binary -> Err
-        let beta_only_missing = DaemonConfig {
-            data_dir: verify_dir.path().to_path_buf(),
-            lzlab: LzLabDaemonConfig {
-                enabled_beta: true,
-                binary_path: None,
+        // 1) A job uses LZLab + broken program -> Err
+        for (format, parity) in [
+            (crate::jobs::ArchiveFormat::LzLab, None),
+            (crate::jobs::ArchiveFormat::SevenZip, Some(32)),
+        ] {
+            let mut job = BackupJobConfig::default();
+            job.compression.format = format;
+            job.compression.recovery_parity_k = parity;
+            let job_uses_lzlab = DaemonConfig {
+                data_dir: verify_dir.path().to_path_buf(),
+                jobs: vec![job],
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(
-            resolve_verified_lzlab_for_restore_with_discovery(&beta_only_missing, || None)
+            };
+            assert!(job_uses_lzlab.uses_lzlab());
+            assert!(
+                resolve_verified_lzlab_for_restore_with_discovery(&job_uses_lzlab, |_| {
+                    Some(PathBuf::from("/nonexistent/path/to/broken_path_lzlab"))
+                })
                 .await
                 .is_err()
-        );
+            );
+        }
 
         // 2) Explicit via binary_path only + missing binary -> Err
         let path_only_missing = DaemonConfig {
             data_dir: verify_dir.path().to_path_buf(),
             lzlab: LzLabDaemonConfig {
-                enabled_beta: false,
                 binary_path: Some(PathBuf::from("/nonexistent/path/to/lzlab_missing_bin")),
                 ..Default::default()
             },
@@ -1994,14 +1954,13 @@ trust_server_certificate = true\n"
         let unconfigured_empty_path = DaemonConfig {
             data_dir: verify_dir.path().to_path_buf(),
             lzlab: LzLabDaemonConfig {
-                enabled_beta: false,
                 binary_path: Some(PathBuf::new()),
                 ..Default::default()
             },
             ..Default::default()
         };
         assert!(
-            resolve_verified_lzlab_for_restore_with_discovery(&unconfigured_empty_path, || {
+            resolve_verified_lzlab_for_restore_with_discovery(&unconfigured_empty_path, |_| {
                 Some(PathBuf::from("/nonexistent/path/to/broken_path_lzlab"))
             })
             .await
@@ -2016,7 +1975,7 @@ trust_server_certificate = true\n"
             ..Default::default()
         };
         assert!(
-            resolve_verified_lzlab_for_restore_with_discovery(&unconfigured_none, || None)
+            resolve_verified_lzlab_for_restore_with_discovery(&unconfigured_none, |_| None)
                 .await
                 .unwrap()
                 .is_none()
@@ -2027,7 +1986,6 @@ trust_server_certificate = true\n"
         let explicit_bad_pin = DaemonConfig {
             data_dir: verify_dir.path().to_path_buf(),
             lzlab: LzLabDaemonConfig {
-                enabled_beta: false,
                 binary_path: Some(valid_bin_path.clone()),
                 expected_sha256: Some("0".repeat(64)),
                 ..Default::default()
@@ -2044,7 +2002,6 @@ trust_server_certificate = true\n"
         let opportunistic_bad_pin = DaemonConfig {
             data_dir: verify_dir.path().to_path_buf(),
             lzlab: LzLabDaemonConfig {
-                enabled_beta: false,
                 binary_path: None,
                 expected_sha256: Some("0".repeat(64)),
                 ..Default::default()
@@ -2052,13 +2009,26 @@ trust_server_certificate = true\n"
             ..Default::default()
         };
         assert!(
-            resolve_verified_lzlab_for_restore_with_discovery(&opportunistic_bad_pin, || {
+            resolve_verified_lzlab_for_restore_with_discovery(&opportunistic_bad_pin, |_| {
                 Some(valid_bin_path)
             })
             .await
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn former_lzlab_switch_is_ignored() {
+        for value in ["true", "false"] {
+            let current = DaemonConfig::default().to_pretty_toml().unwrap();
+            let former =
+                current.replace("[lzlab]\n", &format!("[lzlab]\nenabled_beta = {value}\n"));
+            assert_ne!(former, current);
+            let cfg: DaemonConfig = toml::from_str(&former).unwrap();
+            assert_eq!(cfg.lzlab, LzLabDaemonConfig::default());
+            assert!(!cfg.uses_lzlab());
+        }
     }
 
     #[test]

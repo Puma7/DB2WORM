@@ -61,15 +61,15 @@ pub struct PipelineExecutionOptions {
     pub preflight_already_verified: bool,
     /// Optional live coordinator handle for phase/PID/staging progress and cooperative cancellation.
     pub progress: Option<crate::JobProgressHandle>,
-    /// LZLab 0.7.2 compression profile (`compact`/`lean`/`ratio`) when `archive_format = LzLab` (Beta).
+    /// LZLab compression profile (`compact`/`lean`/`ratio`) when `archive_format = LzLab`.
     pub lzlab_profile: LzLabProfile,
-    /// LZLab 0.7.2 codec preset (`zstd`/`zstd_fast1`/`lz4`) when `archive_format = LzLab` (Beta).
+    /// LZLab codec preset (`zstd`/`zstd_fast1`/`lz4`) when `archive_format = LzLab`.
     pub lzlab_codec: LzLabCodec,
-    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab` (Beta).
+    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab`.
     pub lzlab_zstd_level: u8,
-    /// Optional LZLab parity group size `K` (`8`/`16`/`32`/`64`) generating `.lzf` or `.lzr` sidecar (Beta).
+    /// Optional LZLab parity group size `K` (`8`/`16`/`32`/`64`) generating `.lzf` or `.lzr` sidecar.
     pub recovery_parity_k: Option<u8>,
-    /// Optional pre-resolved external LZLab 0.7.2 (CLI 3) binary adapter.
+    /// Optional pre-resolved LZLab adapter.
     pub lzlab: Option<LzLabArchiver>,
     /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
     pub override_stuck_part_breaker: bool,
@@ -173,7 +173,7 @@ pub async fn execute_backup_pipeline_with_options(
         }
     }
 
-    // 1b. Fail-closed encryption & LZLab Beta gates BEFORE touching database or staging disk (#58, #89)
+    // 1b. Fail-closed encryption & LZLab gates BEFORE touching database or staging disk (#58, #89)
     if cfg.encrypt_archives {
         if matches!(
             opts.archive_format,
@@ -192,30 +192,23 @@ pub async fn execute_backup_pipeline_with_options(
         opts.lzlab_codec,
         opts.lzlab_zstd_level,
         opts.recovery_parity_k,
-        cfg.lzlab.enabled_beta,
     )
     .map_err(PipelineError::Producer)?;
-    let active_lzlab: Option<LzLabArchiver> = if opts.archive_format == ArchiveFormat::LzLab
-        || opts.recovery_parity_k.is_some()
-    {
-        let lz = match opts.lzlab.clone() {
+    let active_lzlab: Option<LzLabArchiver> =
+        if opts.archive_format == ArchiveFormat::LzLab || opts.recovery_parity_k.is_some() {
+            let lz = match opts.lzlab.clone() {
                 Some(lz) => lz,
                 None => resolve_lzlab_archiver(cfg, None, true)
                     .map_err(PipelineError::Producer)?
-                    .ok_or_else(|| {
-                        PipelineError::Producer(
-                        "LZLab Beta is requested, but no external `lzlab` 0.7.2–0.7.5 CLI is configured"
-                            .to_string(),
-                    )
-                    })?,
+                    .ok_or_else(|| PipelineError::Producer(LZLAB_MISSING.to_string()))?,
             };
-        ensure_lzlab_self_tested(&cfg.data_dir, &lz)
-            .await
-            .map_err(PipelineError::Producer)?;
-        Some(lz)
-    } else {
-        None
-    };
+            ensure_lzlab_self_tested(&cfg.data_dir, &lz)
+                .await
+                .map_err(PipelineError::Producer)?;
+            Some(lz)
+        } else {
+            None
+        };
 
     // 1c. Before taking a new non-copy-only backup (LOG, DIFF, or FULL), replay any previously
     // interrupted committed LOG or regular MS SQL FULL base for this DB so LSN and differential
@@ -652,7 +645,7 @@ pub async fn execute_backup_pipeline_with_options(
                 estimated_mib = plan.estimated_mib,
                 extra_disk_bytes = plan.extra_disk_bytes,
                 workers = plan.workers,
-                "LZLab 0.7.2 preflight plan verified"
+                "LZLab preflight plan verified"
             );
             let lz_required = planned_extra
                 .saturating_add(reserve_for_backup_kind(disk_guard, produced.backup_kind));
@@ -895,7 +888,7 @@ pub async fn execute_backup_pipeline_with_options(
         }
     };
 
-    // Path 1 (LZLab 0.7.2 Beta): Attach detached `.lzf` (`LZRF01`) parity protection to an existing
+    // Path 1 (LZLab): Attach detached `.lzf` (`LZRF01`) parity protection to an existing
     // sealed `.7z`/`.zip`/raw backup without touching encryption or modifying the archive bytes.
     if opts.archive_format != ArchiveFormat::LzLab
         && let Some(parity_k) = opts.recovery_parity_k
@@ -2105,7 +2098,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
         ArchiveFormat::None
     };
     let disk_guard = DiskGuardConfig::with_min_free_gb(cfg.server.min_free_disk_gb, 200);
-    let lzlab_archiver = if wal_ctx.recovery_parity_k.is_some() && cfg.lzlab.enabled_beta {
+    let lzlab_archiver = if wal_ctx.recovery_parity_k.is_some() {
         match resolve_lzlab_archiver(cfg, None, true) {
             Ok(Some(arch)) => {
                 ensure_lzlab_self_tested(&cfg.data_dir, &arch)
@@ -2114,9 +2107,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
                 Some(arch)
             }
             Ok(None) => {
-                return Err(PipelineError::Producer(
-                    "LZLab parity sidecar is configured on this PostgreSQL PITR job, but no `lzlab` binary is available for `archive-wal`".to_string(),
-                ));
+                return Err(PipelineError::Producer(LZLAB_MISSING.to_string()));
             }
             Err(err) => return Err(PipelineError::Producer(err)),
         }

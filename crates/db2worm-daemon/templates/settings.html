@@ -1104,56 +1104,41 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     </div>
   </div>
 
-  <!-- LZLAB (BETA) -->
-  <details class="card-details" id="section-lzlab-beta" data-area="system">
-    <summary>{% if is_de %}Erweitert: LZLab-Integration (Beta){% else %}Advanced: LZLab integration (Beta){% endif %}</summary>
+  <!-- LZLAB -->
+  <details class="card-details" id="section-lzlab" data-area="system">
+    <summary>{% if is_de %}Erweitert: LZLab{% else %}Advanced: LZLab{% endif %}</summary>
     <div class="sub-panel">
       <div class="sub-panel-title">
-        <span>
-          {% if is_de %}LZLab 0.7.2–0.7.5 Integration (Optionaler externer CLI-3-Adapter){% else %}LZLab 0.7.2–0.7.5 Integration (Optional External CLI 3 Adapter){% endif %}
-          <span class="badge badge-warn" style="margin-left:6px;">BETA</span>
-        </span>
-        <span id="badge-lzlab-selftest" class="badge {% if lzlab_selftest_ok %}badge-ok{% else if cfg_lzlab_enabled_beta %}badge-warn{% else %}badge-info{% endif %}">
+        <span>{% if is_de %}LZLab ist in DB2WORM enthalten{% else %}LZLab is included in DB2WORM{% endif %}</span>
+        <span id="badge-lzlab-selftest" class="badge {% if lzlab_selftest_ok %}badge-ok{% else %}badge-info{% endif %}">
           {% if lzlab_selftest_ok %}
-            ✓ {% if is_de %}Self-Test verifiziert{% else %}Self-Test Verified{% endif %}
-          {% else if cfg_lzlab_enabled_beta %}
-            {% if is_de %}Beta aktiv — Self-Test ausführen{% else %}Beta Enabled — Run Self-Test{% endif %}
+            ✓ {% if is_de %}Selbsttest bestanden{% else %}Self-test passed{% endif %}
           {% else %}
-            {% if is_de %}Deaktiviert (Standard){% else %}Disabled (Default){% endif %}
+            {% if is_de %}Selbsttest läuft vor der ersten Nutzung{% else %}Self-test runs before first use{% endif %}
           {% endif %}
         </span>
       </div>
-      <div class="small muted" id="lzlab-beta-desc" style="margin-bottom:10px;">
+      <div class="small muted" id="lzlab-desc" style="margin-bottom:10px;">
         {% if is_de %}
-          <strong>Zwei optionale Beta-Pfade mit externer <code>lzlab</code>-0.7.2–0.7.5-Binary (CLI 3 · Exit-Schema 1/2 · nicht in DB2WORM enthalten):</strong>
-          <strong>Pfad 1 (Empfohlen · <code>.lzf</code> Parität):</strong> Schützt bestehende AES-256-verschlüsselte <code>.7z</code>/<code>.zip</code>-Archive mit zusätzlicher Reparatur-Parität, ohne das Archiv zu verändern oder das Passwort an LZLab zu übergeben — intakte <code>.7z</code>-Dateien bleiben 100 % unabhängig mit 7-Zip wiederherstellbar.
-          <strong>Pfad 2 (Test/Benchmark · <code>.lzl + .lzr</code>):</strong> Schneller Container mit <strong>Zstd 2 (Standard)</strong>, <strong>Adaptive (0.7.3+)</strong>, <strong>Hybrid Zstd2+LZ4 (0.7.5+)</strong>, <strong>Zstd Fast 1</strong> oder <strong>LZ4</strong> + Parität (<em>LZLab 0.7.2–0.7.5 enthält noch keine Verschlüsselung — nur bei explizit deaktivierter Job-Verschlüsselung wählbar</em>).
+          Du musst nichts installieren oder einschalten. Ob ein Backup LZLab nutzt, wählst du im Job unter „Archivformat“ und „Reparaturdaten“. Die Felder hier braucht nur, wer eine andere LZLab-Version oder Grenzen für RAM und CPU vorgeben will.
         {% else %}
-          <strong>Two optional Beta paths powered by your own external <code>lzlab</code> 0.7.2–0.7.5 binary (CLI 3 · Exit Schema 1/2 · not bundled with DB2WORM):</strong>
-          <strong>Path 1 (Recommended · <code>.lzf</code> parity):</strong> Protects existing AES-256-encrypted <code>.7z</code>/<code>.zip</code> archives with detached repair parity without modifying the archive or passing any password to LZLab — intact <code>.7z</code> files remain 100% restorable with 7-Zip alone.
-          <strong>Path 2 (Benchmark/Eval · <code>.lzl + .lzr</code>):</strong> Fast container supporting <strong>Zstd 2 (Default)</strong>, <strong>Adaptive (0.7.3+)</strong>, <strong>Hybrid Zstd2+LZ4 (0.7.5+)</strong>, <strong>Zstd Fast 1</strong>, or <strong>LZ4</strong> + paired parity (<em>LZLab 0.7.2–0.7.5 has no encryption yet — strictly blocked unless job encryption is explicitly turned off</em>).
+          There is nothing to install or switch on. Each job decides under "Archive format" and "Repair data" whether it uses LZLab. The fields here are only for running a different LZLab version or limiting RAM and CPU.
         {% endif %}
       </div>
 
-      <input type="hidden" name="lzlab_enabled_beta_present" value="1" />
-      <label class="check-row">
-        <input id="lzlab_enabled_beta" type="checkbox" name="lzlab_enabled_beta" value="true"{% if cfg_lzlab_enabled_beta %} checked{% endif %} aria-describedby="lzlab-beta-desc" onchange="toggleLzLabSettings()" />
-        <span><strong>{% if is_de %}LZLab 0.7.2–0.7.5 Beta-Integration aktivieren (Opt-In für Paritätsschutz &amp; Benchmarks){% else %}Enable LZLab 0.7.2–0.7.5 Beta integration (opt-in for parity protection &amp; benchmarks){% endif %}</strong></span>
-      </label>
-
-      <div id="lzlab-controls-wrap" class="vault-inline-box{% if !cfg_lzlab_enabled_beta %} optional-dim{% endif %}">
+      <div id="lzlab-controls-wrap" class="vault-inline-box">
         <div class="field-grid-2">
           <div class="field">
             <label class="field-label" for="lzlab_binary_path">
-              {% if is_de %}Pfad zur externen <code>lzlab</code>-Binary (0.7.2–0.7.5){% else %}External <code>lzlab</code> 0.7.2–0.7.5 Binary Path{% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Vollständiger Pfad zur selbst bereitgestellten lzlab-0.7.2–0.7.5-Datei (CLI 3, z. B. C:\Tools\lzlab\lzlab.exe oder /usr/local/bin/lzlab). Leer = automatische Suche im PATH.{% else %}Absolute path to your user-supplied lzlab 0.7.2–0.7.5 (CLI 3) executable (e.g. C:\Tools\lzlab\lzlab.exe or /usr/local/bin/lzlab). Leave blank to search PATH.{% endif %}">?</span>
+              {% if is_de %}Pfad zu einem anderen LZLab-Programm (optional){% else %}Path to a different LZLab program (optional){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer lassen, um das mitgelieferte LZLab zu nutzen. Unterstützt werden 0.7.2 bis 0.7.5 und 0.9.0.{% else %}Leave blank to use the included LZLab. Supported versions are 0.7.2 to 0.7.5 and 0.9.0.{% endif %}">?</span>
             </label>
-            <input id="lzlab_binary_path" type="text" name="lzlab_binary_path" value="{{ cfg_lzlab_binary_path }}" placeholder="C:\Tools\lzlab\lzlab.exe / /usr/local/bin/lzlab" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            <input id="lzlab_binary_path" type="text" name="lzlab_binary_path" value="{{ cfg_lzlab_binary_path }}" placeholder="{% if is_de %}Leer = mitgeliefertes LZLab{% else %}Blank = included LZLab{% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" />
           </div>
           <div class="field">
             <label class="field-label" for="lzlab_expected_sha256">
-              {% if is_de %}Gepinnter Binary SHA-256 (empfohlen){% else %}Pinned Binary SHA-256 (recommended){% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}64-stelliger Hex-SHA-256 der externen lzlab-Binary. Wenn gesetzt, prüft DB2WORM den Hash vor jeder Ausführung und lehnt manipulierte oder abweichende Dateien ab.{% else %}64-character hex SHA-256 digest of the external lzlab binary. When set, DB2WORM verifies the digest before every invocation and refuses mismatched binaries.{% endif %}">?</span>
+              {% if is_de %}SHA-256 dieses Programms (optional){% else %}SHA-256 of that program (optional){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}64-stelliger Hex-SHA-256 des LZLab-Programms. Wenn gesetzt, prüft DB2WORM den Hash vor jeder Ausführung und lehnt manipulierte oder abweichende Dateien ab.{% else %}64-character hex SHA-256 digest of the LZLab program. When set, DB2WORM verifies the digest before every invocation and refuses mismatched binaries.{% endif %}">?</span>
             </label>
             <input id="lzlab_expected_sha256" type="text" name="lzlab_expected_sha256" value="{{ cfg_lzlab_expected_sha256 }}" maxlength="64" placeholder="{% if is_de %}Optional, 64 Hex-Zeichen (per Self-Test ermittelbar){% else %}Optional, 64 hex chars (discoverable via Self-Test){% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" />
           </div>
@@ -1167,33 +1152,33 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div class="field">
             <label class="field-label" for="lzlab_audit_threads">
               {% if is_de %}Audit-Threads <code>--audit-threads</code> (optional){% else %}Audit Threads <code>--audit-threads</code> (optional){% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl paralleler Threads für LZLab-Prüfungen (1–2 auf 0.7.2–0.7.3; bis zu 6 auf 0.7.4–0.7.5). Leer = LZLab-Standard.{% else %}Parallel threads used during LZLab audit verification passes (1–2 on 0.7.2–0.7.3; up to 6 on 0.7.4–0.7.5). Blank = LZLab default.{% endif %}">?</span>
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl paralleler Threads für LZLab-Prüfungen. Leer = LZLab-Standard.{% else %}Parallel threads used during LZLab audit verification passes. Blank = LZLab default.{% endif %}">?</span>
             </label>
             <select id="lzlab_audit_threads" name="lzlab_audit_threads">
               <option value=""{% if cfg_lzlab_audit_threads.is_empty() %} selected{% endif %}>{% if is_de %}Standard (LZLab-Vorgabe){% else %}Default (LZLab default){% endif %}</option>
               <option value="1"{% if cfg_lzlab_audit_threads == "1" %} selected{% endif %}>1 Thread ({% if is_de %}CPU-schonend{% else %}Low CPU{% endif %})</option>
               <option value="2"{% if cfg_lzlab_audit_threads == "2" %} selected{% endif %}>2 Threads ({% if is_de %}Schnellere Prüfung{% else %}Faster audit{% endif %})</option>
-              <option value="3"{% if cfg_lzlab_audit_threads == "3" %} selected{% endif %}>3 Threads (0.7.4+)</option>
-              <option value="4"{% if cfg_lzlab_audit_threads == "4" %} selected{% endif %}>4 Threads (0.7.4+)</option>
-              <option value="5"{% if cfg_lzlab_audit_threads == "5" %} selected{% endif %}>5 Threads (0.7.4+)</option>
-              <option value="6"{% if cfg_lzlab_audit_threads == "6" %} selected{% endif %}>6 Threads ({% if is_de %}Maximal · 0.7.4+{% else %}Max · 0.7.4+{% endif %})</option>
+              <option value="3"{% if cfg_lzlab_audit_threads == "3" %} selected{% endif %}>3 Threads</option>
+              <option value="4"{% if cfg_lzlab_audit_threads == "4" %} selected{% endif %}>4 Threads</option>
+              <option value="5"{% if cfg_lzlab_audit_threads == "5" %} selected{% endif %}>5 Threads</option>
+              <option value="6"{% if cfg_lzlab_audit_threads == "6" %} selected{% endif %}>6 Threads ({% if is_de %}Maximal{% else %}Max{% endif %})</option>
             </select>
           </div>
           <div class="field">
             <label class="field-label" for="lzlab_decode_threads">
-              {% if is_de %}Decode-Threads <code>--decode-threads</code> (0.7.5+, optional){% else %}Decode Threads <code>--decode-threads</code> (0.7.5+, optional){% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Parallele Entpack-Threads bei Restore/Hotspare über unpack-verified (1–8 in LZLab 0.7.5+; 1 = Standard und kompatibel zu 0.7.2–0.7.4).{% else %}Parallel unpack worker threads during Restore/Hotspare via unpack-verified (1–8 in LZLab 0.7.5+; 1 = default and 0.7.2–0.7.4 compatible).{% endif %}">?</span>
+              {% if is_de %}Decode-Threads <code>--decode-threads</code> (optional){% else %}Decode Threads <code>--decode-threads</code> (optional){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Parallele Entpack-Threads bei Restore/Hotspare über unpack-verified (1 = Standard).{% else %}Parallel unpack worker threads during Restore/Hotspare via unpack-verified (1 = default).{% endif %}">?</span>
             </label>
             <select id="lzlab_decode_threads" name="lzlab_decode_threads">
               <option value=""{% if cfg_lzlab_decode_threads.is_empty() %} selected{% endif %}>{% if is_de %}Standard (1 Thread){% else %}Default (1 thread){% endif %}</option>
               <option value="1"{% if cfg_lzlab_decode_threads == "1" %} selected{% endif %}>1 Thread ({% if is_de %}Minimaler RAM/CPU{% else %}Minimal RAM/CPU{% endif %})</option>
-              <option value="2"{% if cfg_lzlab_decode_threads == "2" %} selected{% endif %}>2 Threads (0.7.5+)</option>
-              <option value="3"{% if cfg_lzlab_decode_threads == "3" %} selected{% endif %}>3 Threads (0.7.5+)</option>
-              <option value="4"{% if cfg_lzlab_decode_threads == "4" %} selected{% endif %}>4 Threads ({% if is_de %}Schneller Restore · 0.7.5+{% else %}Fast restore · 0.7.5+{% endif %})</option>
-              <option value="5"{% if cfg_lzlab_decode_threads == "5" %} selected{% endif %}>5 Threads (0.7.5+)</option>
-              <option value="6"{% if cfg_lzlab_decode_threads == "6" %} selected{% endif %}>6 Threads (0.7.5+)</option>
-              <option value="7"{% if cfg_lzlab_decode_threads == "7" %} selected{% endif %}>7 Threads (0.7.5+)</option>
-              <option value="8"{% if cfg_lzlab_decode_threads == "8" %} selected{% endif %}>8 Threads ({% if is_de %}Maximal · 0.7.5+{% else %}Max · 0.7.5+{% endif %})</option>
+              <option value="2"{% if cfg_lzlab_decode_threads == "2" %} selected{% endif %}>2 Threads</option>
+              <option value="3"{% if cfg_lzlab_decode_threads == "3" %} selected{% endif %}>3 Threads</option>
+              <option value="4"{% if cfg_lzlab_decode_threads == "4" %} selected{% endif %}>4 Threads ({% if is_de %}Schneller Restore{% else %}Fast restore{% endif %})</option>
+              <option value="5"{% if cfg_lzlab_decode_threads == "5" %} selected{% endif %}>5 Threads</option>
+              <option value="6"{% if cfg_lzlab_decode_threads == "6" %} selected{% endif %}>6 Threads</option>
+              <option value="7"{% if cfg_lzlab_decode_threads == "7" %} selected{% endif %}>7 Threads</option>
+              <option value="8"{% if cfg_lzlab_decode_threads == "8" %} selected{% endif %}>8 Threads ({% if is_de %}Maximal{% else %}Max{% endif %})</option>
             </select>
           </div>
         </div>
@@ -3575,11 +3560,6 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   let lastDetectedLzLabSha = null;
-
-  function toggleLzLabSettings() {
-    const enabled = !!document.getElementById('lzlab_enabled_beta')?.checked;
-    document.getElementById('lzlab-controls-wrap')?.classList.toggle('optional-dim', !enabled);
-  }
 
   function applyDetectedLzLabPin() {
     if (!lastDetectedLzLabSha) return;

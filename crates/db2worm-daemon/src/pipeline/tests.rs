@@ -2404,7 +2404,7 @@ async fn smb_encryption_guard_throughput_telemetry_and_fast_verify_pipeline() {
 }
 
 #[tokio::test]
-async fn lzlab_beta_pipeline_lzf_and_lzl_upload_bitflip_autorepair_and_retention() {
+async fn lzlab_pipeline_lzf_and_lzl_upload_bitflip_autorepair_and_retention() {
     use db2worm_archiver::lzlab::mock_lzlab;
     use db2worm_core::sha256_file;
 
@@ -2470,7 +2470,6 @@ async fn lzlab_beta_pipeline_lzf_and_lzl_upload_bitflip_autorepair_and_retention
             ..Default::default()
         },
         lzlab: crate::config::LzLabDaemonConfig {
-            enabled_beta: true,
             binary_path: Some(bin),
             expected_sha256: Some(bin_sha),
             ..Default::default()

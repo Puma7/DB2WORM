@@ -937,7 +937,7 @@ async fn settings_ui_saves_and_validates_smb_encryption_remote_verify_and_test_u
 }
 
 #[tokio::test]
-async fn lzlab_beta_web_api_settings_jobs_and_estimate_roundtrip() {
+async fn lzlab_web_api_settings_jobs_and_estimate_roundtrip() {
     let dir = tempdir().unwrap();
     let data_dir = dir.path().join("data");
     let worm_dir = dir.path().join("worm");
@@ -1046,7 +1046,7 @@ async fn lzlab_beta_web_api_settings_jobs_and_estimate_roundtrip() {
     let pin = ok_test["binary_sha256"].as_str().unwrap().to_string();
     assert_eq!(pin.len(), 64);
 
-    // 3. `/settings/save` persists LZLab Beta opt-in, path, and SHA-256 pin
+    // 3. `/settings/save` persists the LZLab path and SHA-256 pin
     let save_settings = client
         .post(format!("{base}/settings/save"))
         .header(header::ORIGIN, &base)
@@ -1062,8 +1062,6 @@ async fn lzlab_beta_web_api_settings_jobs_and_estimate_roundtrip() {
             ("full_hour_utc", "1"),
             ("full_minute_utc", "5"),
             ("log_interval_minutes", "10"),
-            ("lzlab_enabled_beta_present", "1"),
-            ("lzlab_enabled_beta", "true"),
             ("lzlab_binary_path", mock_bin_str.as_str()),
             ("lzlab_expected_sha256", pin.as_str()),
         ]))
@@ -1072,7 +1070,7 @@ async fn lzlab_beta_web_api_settings_jobs_and_estimate_roundtrip() {
         .unwrap();
     assert_eq!(save_settings.status(), StatusCode::OK);
     let snap = state.config_snapshot();
-    assert!(snap.lzlab.enabled_beta);
+    assert_eq!(snap.lzlab.binary_path.as_deref(), Some(mock_bin.as_path()));
     assert_eq!(snap.lzlab.expected_sha256.as_deref(), Some(pin.as_str()));
 
     // 4. `/backup-jobs/save` accepts Path 1 (encrypted 7-Zip + .lzf K32), rejects encrypted `.lzl`,
@@ -1325,8 +1323,6 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
             ("full_hour_utc", "1"),
             ("full_minute_utc", "5"),
             ("log_interval_minutes", "10"),
-            ("lzlab_enabled_beta_present", "1"),
-            ("lzlab_enabled_beta", "true"),
             ("lzlab_binary_path", mock_075_str.as_str()),
             ("lzlab_expected_sha256", pin.as_str()),
             ("lzlab_audit_threads", "5"),
@@ -1347,8 +1343,8 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
         .text()
         .await
         .unwrap();
-    assert!(settings_html.contains(r#"<option value="5" selected>5 Threads (0.7.4+)</option>"#));
-    assert!(settings_html.contains(r#"<option value="7" selected>7 Threads (0.7.5+)</option>"#));
+    assert!(settings_html.contains(r#"<option value="5" selected>5 Threads</option>"#));
+    assert!(settings_html.contains(r#"<option value="7" selected>7 Threads</option>"#));
 
     // 3. `/backup-jobs/save` accepts Hybrid (Zstd 2) and rejects Hybrid (Zstd 3)
     let bad_hyb = client
@@ -1748,7 +1744,6 @@ async fn login_blocks_cross_origin_before_rate_limit_and_cli_helper_includes_lzl
     };
     cfg.storage.local_path = Some(dir.path().join("nas"));
     cfg.storage.smb_unc = None;
-    cfg.lzlab.enabled_beta = true;
     cfg.lzlab.binary_path = Some(PathBuf::from("/opt/lzlab/lzlab"));
     cfg.lzlab.expected_sha256 = Some("a".repeat(64));
 

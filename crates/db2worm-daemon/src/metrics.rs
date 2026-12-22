@@ -534,7 +534,7 @@ mod tests {
             storage_usage_percent: 25,
             worm_locked_estimate_bytes: 400 * GIB,
             smb_streaming: None,
-            lzlab_beta_enabled: false,
+            lzlab_in_use: false,
             active_backup_count: 14,
             configured_connections: 1,
             configured_jobs: 1,

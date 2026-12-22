@@ -17,7 +17,7 @@ use db2worm_tailscale::PreflightReport;
 use serde::Serialize;
 use tracing::{error, info, warn};
 
-use crate::config::{DaemonConfig, resolve_lzlab_archiver};
+use crate::config::{DaemonConfig, LZLAB_MISSING, resolve_lzlab_archiver};
 use crate::jobs::{
     ArchiveFormat, BrokenChainBehavior, CompressionPriority, DbmsConnectionConfig,
     JobOptionsConfig, SqlServerCompressionMode,
@@ -78,13 +78,13 @@ pub struct JobExecutionOptions {
     pub estimated_db_bytes_fallback: Option<u64>,
     /// Optional live progress and cooperative cancellation handle from `JobCoordinator`.
     pub progress: Option<crate::JobProgressHandle>,
-    /// LZLab 0.7.2 compression profile when `archive_format = LzLab` (Beta).
+    /// LZLab compression profile when `archive_format = LzLab`.
     pub lzlab_profile: LzLabProfile,
-    /// LZLab 0.7.2 codec preset (`zstd`, `zstd_fast1`, `lz4`) when `archive_format = LzLab` (Beta).
+    /// LZLab codec preset (`zstd`, `zstd_fast1`, `lz4`) when `archive_format = LzLab`.
     pub lzlab_codec: LzLabCodec,
-    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab` (Beta).
+    /// LZLab Zstandard compression level (`1..=19`, default `2`) when `archive_format = LzLab`.
     pub lzlab_zstd_level: u8,
-    /// Optional LZLab parity group size `K` (`8`, `16`, `32`, `64`) for `.lzf` or `.lzr` (Beta).
+    /// Optional LZLab parity group size `K` (`8`, `16`, `32`, `64`) for `.lzf` or `.lzr`.
     pub recovery_parity_k: Option<u8>,
     /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
     pub override_stuck_part_breaker: bool,
@@ -716,7 +716,7 @@ pub async fn execute_scheduled_action_with_job_options(
         match resolve_lzlab_archiver(cfg, job_opts.compression_threads, low_prio) {
             Ok(Some(lz)) => Some(lz),
             Ok(None) => {
-                let msg = "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta before running LZLab jobs".to_string();
+                let msg = LZLAB_MISSING.to_string();
                 if let Ok(cat) = catalog.lock() {
                     let _ = cat.record_audit_event(&AuditEvent::failure(
                         op_id,

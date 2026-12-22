@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # DB2WORM Linux installer & upgrader (#23, #75)
-# - Installs binaries + bundled hash-verified 7zz
+# - Installs binaries + bundled hash-verified 7zz and LZLab
 # - Creates dedicated unprivileged `db2worm` system user & group
 # - Anchors `data_dir` to `/var/lib/db2worm` (never relative `./db2worm-data`)
 # - Preserves local systemd overrides in `/etc/systemd/system/db2worm.service.d/`
@@ -23,6 +23,8 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="/usr/local/bin"
+# Bundled LZLab; not in ${BIN_DIR}, so an lzlab you installed there yourself stays untouched.
+LZLAB_DIR="/usr/local/lib/db2worm"
 ETC_DIR="/etc/db2worm"
 CONFIG_PATH="${ETC_DIR}/db2worm.toml"
 DATA_DIR="/var/lib/db2worm"
@@ -114,13 +116,17 @@ if systemctl is-active --quiet db2worm.service 2>/dev/null; then
   fi
 fi
 
-# 3. Back up existing binaries/unit and install new binaries & bundled 7-Zip (#77)
-BINS=(db2wormd db2worm-restore db2worm-watch db2worm)
-if [[ -f "${SCRIPT_DIR}/7zz" ]]; then
-  BINS+=(7zz)
-fi
-for bin in db2wormd db2worm-restore db2worm-watch db2worm 7zz; do
-  rm -f "${BIN_DIR}/${bin}.prev"
+# 3. Back up existing binaries/unit and install new binaries, bundled 7-Zip (#77) & LZLab
+BINS=(
+  "${BIN_DIR}/db2wormd"
+  "${BIN_DIR}/db2worm-restore"
+  "${BIN_DIR}/db2worm-watch"
+  "${BIN_DIR}/db2worm"
+  "${BIN_DIR}/7zz"
+  "${LZLAB_DIR}/lzlab"
+)
+for bin in "${BINS[@]}"; do
+  rm -f "${bin}.prev"
 done
 UPGRADE_IN_PROGRESS=0
 rm -f "${UNIT_PATH}.prev"
@@ -129,9 +135,9 @@ UNIT_TMP=""
 rollback_upgrade() {
   UPGRADE_IN_PROGRESS=0
   for bin in "${BINS[@]}"; do
-    if [[ -f "${BIN_DIR}/${bin}.prev" ]]; then
-      echo "Rolling back binary ${BIN_DIR}/${bin} from .prev..." >&2
-      mv -f "${BIN_DIR}/${bin}.prev" "${BIN_DIR}/${bin}" || true
+    if [[ -f "${bin}.prev" ]]; then
+      echo "Rolling back binary ${bin} from .prev..." >&2
+      mv -f "${bin}.prev" "${bin}" || true
     fi
   done
   if [[ -f "${UNIT_PATH}.prev" ]]; then
@@ -161,8 +167,8 @@ cleanup_and_rollback_on_error() {
 trap cleanup_and_rollback_on_error EXIT
 
 for bin in "${BINS[@]}"; do
-  if [[ -f "${BIN_DIR}/${bin}" ]]; then
-    cp -pf "${BIN_DIR}/${bin}" "${BIN_DIR}/${bin}.prev"
+  if [[ -f "${bin}" ]]; then
+    cp -pf "${bin}" "${bin}.prev"
   fi
 done
 if [[ -f "${UNIT_PATH}" ]]; then
@@ -177,6 +183,10 @@ install -m 0755 "${SCRIPT_DIR}/db2worm" "${BIN_DIR}/db2worm"
 
 if [[ -f "${SCRIPT_DIR}/7zz" ]]; then
   install -m 0755 "${SCRIPT_DIR}/7zz" "${BIN_DIR}/7zz"
+fi
+if [[ -f "${SCRIPT_DIR}/lzlab" ]]; then
+  install -d -m 0755 "${LZLAB_DIR}"
+  install -m 0755 "${SCRIPT_DIR}/lzlab" "${LZLAB_DIR}/lzlab"
 fi
 
 # 4. Provision state & config directories on fresh installs without clobbering custom admin ACLs/ownership on upgrades (#23, #125)
@@ -298,8 +308,8 @@ fi
 
 UPGRADE_IN_PROGRESS=0
 rm -f "${UNIT_PATH}.prev"
-for bin in db2wormd db2worm-restore db2worm-watch db2worm 7zz; do
-  rm -f "${BIN_DIR}/${bin}.prev"
+for bin in "${BINS[@]}"; do
+  rm -f "${bin}.prev"
 done
 
 echo "DB2WORM ${INSTALLED_VER} installed and running. Put local unit overrides in ${DROPIN_DIR}/override.conf."

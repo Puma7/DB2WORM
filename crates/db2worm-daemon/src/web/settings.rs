@@ -212,12 +212,6 @@ pub(super) async fn save_settings_handler(
 
     let clean_opt =
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    if form.lzlab_enabled_beta_present.as_deref() == Some("1") {
-        candidate.lzlab.enabled_beta = form
-            .lzlab_enabled_beta
-            .as_deref()
-            .is_some_and(|v| v == "true" || v == "on" || v == "1");
-    }
     if form.lzlab_binary_path.is_some() {
         candidate.lzlab.binary_path = clean_opt(form.lzlab_binary_path).map(PathBuf::from);
     }
@@ -5507,7 +5501,6 @@ pub(super) fn render_settings_page(
         cfg_restore_test_hour_utc: cfg.schedule.restore_test_hour_utc,
         cfg_restore_test_minute_utc: cfg.schedule.restore_test_minute_utc,
         cfg_recovery_key_confirmed: cfg.recovery_key_confirmed,
-        cfg_lzlab_enabled_beta: cfg.lzlab.enabled_beta,
         cfg_lzlab_binary_path: cfg
             .lzlab
             .binary_path
@@ -6166,7 +6159,7 @@ pub(super) struct TestLzLabRequest {
     pub(super) expected_sha256: Option<String>,
 }
 
-/// Live external LZLab 0.7.2 (CLI 3) Beta verification endpoint (`--capabilities` + `self-test` + SHA-256 pin check).
+/// Live LZLab verification endpoint (`--capabilities` + `self-test` + SHA-256 pin check).
 pub(super) async fn test_lzlab_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6192,17 +6185,21 @@ pub(super) async fn test_lzlab_handler(
         }
         _ => match cfg
             .lzlab
-            .binary_path
-            .clone()
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(db2worm_archiver::find_lzlab_binary)
-        {
+            .configured_binary_path()
+            .map(PathBuf::from)
+            .or_else(|| {
+                db2worm_archiver::find_pinned_lzlab_binary(
+                    req.expected_sha256
+                        .as_deref()
+                        .or(cfg.lzlab.expected_sha256.as_deref()),
+                )
+            }) {
             Some(p) => p,
             None => {
                 return Json(serde_json::json!({
                     "ok": false,
                     "operation_id": op_id.to_string(),
-                    "error": "No external lzlab 0.7.2–0.7.5 binary configured or found in PATH. Enter the path to your external lzlab binary."
+                    "error": LZLAB_MISSING
                 }))
                 .into_response();
             }
@@ -6289,7 +6286,7 @@ pub(super) async fn test_lzlab_handler(
                 report.capabilities.version,
                 report.capabilities.cli,
                 report.capabilities.archive,
-                report.capabilities.recovery,
+                report.capabilities.recovery.join("+"),
                 report.capabilities.file_recovery,
                 simd,
                 report.duration_ms,
@@ -6462,7 +6459,7 @@ pub(super) async fn recommend_lzlab_handler(
             return Json(serde_json::json!({
                 "ok": false,
                 "operation_id": op_id.to_string(),
-                "error": "LZLab Beta is disabled. Enable LZLab 0.7.3–0.7.5 (Beta) and save Settings first."
+                "error": LZLAB_MISSING
             }))
             .into_response();
         }
@@ -6491,7 +6488,7 @@ pub(super) async fn recommend_lzlab_handler(
             "ok": false,
             "operation_id": op_id.to_string(),
             "error": format!(
-                "LZLab v{} does not support `recommend` calibration (upgrade to LZLab 0.7.3–0.7.5).",
+                "LZLab v{} does not support `recommend` calibration (use the bundled version).",
                 st.capabilities.version
             )
         }))

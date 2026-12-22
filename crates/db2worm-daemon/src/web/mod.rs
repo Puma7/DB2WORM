@@ -59,9 +59,9 @@ use crate::benchmark::{
     run_compression_benchmark, validate_benchmark_request,
 };
 use crate::config::{
-    DaemonConfig, DatabaseTargetConfig, LZLAB_SELFTEST_CACHE_FILE, OperatingMode, RemoteVerifyMode,
-    SmbTransportEncryption, Theme, UpdateChannel, extract_tailscale_ip_from_storage,
-    is_loopback_bind, resolve_lzlab_archiver,
+    DaemonConfig, DatabaseTargetConfig, LZLAB_MISSING, LZLAB_SELFTEST_CACHE_FILE, OperatingMode,
+    RemoteVerifyMode, SmbTransportEncryption, Theme, UpdateChannel,
+    extract_tailscale_ip_from_storage, is_loopback_bind, resolve_lzlab_archiver,
 };
 use crate::config_history::{
     ConfigDiffLine, build_redacted_rollback_diff, capture_config_snapshot_if_changed,
@@ -949,8 +949,6 @@ pub struct SettingsForm {
     pub encrypt_archives: Option<String>,
     pub recovery_key_confirmed_present: Option<String>,
     pub recovery_key_confirmed: Option<String>,
-    pub lzlab_enabled_beta_present: Option<String>,
-    pub lzlab_enabled_beta: Option<String>,
     pub lzlab_binary_path: Option<String>,
     pub lzlab_expected_sha256: Option<String>,
     pub lzlab_max_memory_mib: Option<String>,
@@ -1570,7 +1568,6 @@ struct BenchmarkResultRowView {
     lzlab_codec: String,
     parity_k: String,
     sidecar_mib: String,
-    is_beta: bool,
     label: String,
     ratio_pct: String,
     savings_pct: String,
@@ -1634,7 +1631,6 @@ struct BackupJobsTemplate {
     show_editor: bool,
     smtp_configured: bool,
     archive_pw_set: bool,
-    lzlab_enabled_beta: bool,
     benchmark_history: Vec<BenchmarkRecordView>,
     default_projected_db_gb: u64,
     auto_threads: u8,
@@ -1940,7 +1936,6 @@ struct SettingsTemplate {
     cfg_restore_test_hour_utc: u32,
     cfg_restore_test_minute_utc: u32,
     cfg_recovery_key_confirmed: bool,
-    cfg_lzlab_enabled_beta: bool,
     cfg_lzlab_binary_path: String,
     cfg_lzlab_expected_sha256: String,
     cfg_lzlab_max_memory_mib: String,

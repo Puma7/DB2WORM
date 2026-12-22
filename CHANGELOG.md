@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- **LZLab 0.9.0 Is Included (`packaging`, `db2worm-archiver`, `db2worm-daemon`, `db2worm-restore`):** MSI, Windows ZIP and Linux package contain LZLab, and DB2WORM finds it without any setting. The beta switch is gone (an old `lzlab.enabled_beta` is ignored): a job that picks `.lzl` or repair data uses it. The hotspare fetches, repairs, unpacks and checks `.lzl` backups with the same package. A copy pinned by SHA-256 keeps working. `.lzl` archives stay unencrypted and need encryption turned off for the job.
+- **LZL Hotspare Chain Test (`.github/scripts/lzlab_hotspare_chain.sh`):** The integration run sends `.lzl` backups from one SQL Server over SMB3 to a second one, damages an archive on the way, and checks repair, restore, `DBCC CHECKDB` and `db2worm-restore`.
 - **Status Light on the Overview (`db2worm-daemon`):** The top of the page says whether everything is backed up and until when. If not, it names the most important problem and links to its solution. Old, missing and failed backups, broken chains, full storage and an unreachable watcher all count.
 - **`db2worm` Command for Linux (`packaging/linux`):** `sudo db2worm` opens a menu; `status`, `check`, `web`, `password`, `support`, `sheet`, `logs` and `restart` replace the long `sudo -u db2worm db2wormd … --config …` calls. Every call runs as the service user, so root no longer creates vault files the service cannot read.
 - **Standby Server Page (`db2worm-daemon`):** Mirrors moved from the restore page to `/standby`.
