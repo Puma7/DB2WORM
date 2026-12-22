@@ -729,8 +729,7 @@ pub async fn stage_and_decrypt_chain_with_hooks(
     }
 
     // Check disk space BEFORE downloading the first archive (#65), preserving any caller floor.
-    std::fs::create_dir_all(extract_dir)?;
-    restrict_dir_permissions(extract_dir);
+    create_private_dir_all(extract_dir)?;
     let required_bytes =
         estimate_required_extract_bytes(&ordered_manifests).saturating_add(hooks.disk_floor_bytes);
     check_available_space(extract_dir, required_bytes)?;
@@ -738,7 +737,6 @@ pub async fn stage_and_decrypt_chain_with_hooks(
     let mut cleanup_guard = RestoreCleanupGuard::default();
     let archive_tmp = extract_dir.join("_archives");
     create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
-    restrict_dir_permissions(&archive_tmp);
 
     let root = normalize_rel_path(base_subdir)?;
     let db_dir = join_rel(&root, &sanitize_identifier(&plan.database_name));
@@ -802,7 +800,6 @@ pub async fn stage_and_decrypt_chain_with_hooks(
         // Dedicated directory per backup ID so sequential `<db>_LOG.trn` files never overwrite each other (#6)!
         let step_dir = extract_dir.join(format!("step_{idx:03}_{}", manifest.backup_id));
         create_dir_tracked(&step_dir, &mut cleanup_guard)?;
-        restrict_dir_permissions(&step_dir);
 
         let native_file = step_dir.join(&manifest.original_file_name);
         let extract_label = format!(
@@ -1138,6 +1135,7 @@ fn create_dir_tracked(dir: &Path, guard: &mut RestoreCleanupGuard) -> Result<(),
     match std::fs::create_dir(dir) {
         Ok(()) => {
             guard.track(dir.to_path_buf());
+            restrict_dir_permissions(dir);
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
@@ -1651,8 +1649,7 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
         all_selected.push(*wm);
     }
 
-    std::fs::create_dir_all(extract_dir)?;
-    restrict_dir_permissions(extract_dir);
+    create_private_dir_all(extract_dir)?;
     let required_bytes =
         estimate_required_extract_bytes(&all_selected).saturating_add(hooks.disk_floor_bytes);
     check_available_space(extract_dir, required_bytes)?;
@@ -1664,9 +1661,6 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
     create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
     create_dir_tracked(&base_dir, &mut cleanup_guard)?;
     create_dir_tracked(&wal_dir, &mut cleanup_guard)?;
-    restrict_dir_permissions(&archive_tmp);
-    restrict_dir_permissions(&base_dir);
-    restrict_dir_permissions(&wal_dir);
 
     let root = normalize_rel_path(base_subdir)?;
     let safe_db = sanitize_identifier(&base_manifest.database_name);
@@ -1996,8 +1990,7 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
     if hooks.is_cancelled() {
         return Err(RestoreError::Cancelled);
     }
-    std::fs::create_dir_all(extract_dir)?;
-    restrict_dir_permissions(extract_dir);
+    create_private_dir_all(extract_dir)?;
     let required_bytes =
         estimate_required_extract_bytes(&[manifest]).saturating_add(hooks.disk_floor_bytes);
     check_available_space(extract_dir, required_bytes)?;
@@ -2005,7 +1998,6 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
     let mut cleanup_guard = RestoreCleanupGuard::default();
     let archive_tmp = extract_dir.join("_archives");
     create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
-    restrict_dir_permissions(&archive_tmp);
 
     let root = normalize_rel_path(base_subdir)?;
     let safe_db = sanitize_identifier(&manifest.database_name);
@@ -2049,7 +2041,6 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
     // Isolated per-backup extraction dir prevents picking up a stale `globals.sql` from an earlier run (#54).
     let step_dir = extract_dir.join(format!("pg_{}", manifest.backup_id));
     create_dir_tracked(&step_dir, &mut cleanup_guard)?;
-    restrict_dir_permissions(&step_dir);
 
     let dump_file = step_dir.join(&manifest.original_file_name);
     let extract_res = extract_verified_archive_step(
@@ -2270,6 +2261,17 @@ fn ps_quote_safe(raw: &str) -> Result<String, RestoreError> {
     }
     escaped.push('\'');
     Ok(escaped)
+}
+
+/// Creates `dir` for the current user only. A directory that exists already keeps its permissions:
+/// it may be `/tmp` or belong to someone else.
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    restrict_dir_permissions(dir);
+    Ok(())
 }
 
 fn restrict_dir_permissions(path: &Path) {

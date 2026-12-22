@@ -376,7 +376,10 @@ cargo test --workspace
 
 # 2. Portables Zero-SQLite-Notfall-Restore
 db2worm-restore --local-dir /mnt/worm-nas scan
-db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --output-dir ./restore-kit
+db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --output-dir /srv/restore-kit
+# Archiv-Passwort irgendwann geändert? Das aktuelle und das frühere übergeben, jedes in einer eigenen Datei
+db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --output-dir /srv/restore-kit \
+  --archive-password-file aktuell.txt --archive-password-file frueher.txt
 
 # 3. Multi-System-Docker-Integrationsstack (MS SQL 2022 + PostgreSQL 17 + Samba SMB3 + db2worm-watch)
 # Siehe docker/README.md und docker/docker-compose.test.yml
